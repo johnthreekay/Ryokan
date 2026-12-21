@@ -1,16 +1,8 @@
-// The list a <select> opens.
-//
-// A select's own list is drawn by the browser and takes none of the
-// theme, so `base.js` stops it from opening and shows the app's menu
-// (`.select-menu`) at the select instead. The select stays the form's
-// control: choosing a row has to be the `change` a real pick is, for
-// inline handlers, htmx triggers and page scripts alike. Only a
-// browser shows that: the press being stopped, the list drawn where
-// the select is and on top of a dialog, the keys, and what a pick
-// sets off.
-//
-// Playwright's `selectOption` sets a select directly and never opens
-// a list, so the rest of the suite does not pass through this code.
+// The list a <select> opens. The browser's own list takes no theme, so
+// `base.js` stops it and shows the app's `.select-menu` instead. The
+// select stays the form control: a pick must fire the same `change` a
+// native one does. Playwright's `selectOption` bypasses all of this, so
+// only these tests exercise it.
 
 import { test, expect, assertHtmxLoaded, exec } from './harness.js';
 
@@ -18,7 +10,6 @@ const menu = (page) => page.locator('.select-menu');
 const rows = (page) => page.locator('.select-menu .dropdown-item');
 const current = (page) => page.locator('.select-menu .dropdown-item.is-current');
 
-// The options a select offers, as the list should show them.
 const labels = (select) =>
   select.evaluate((el) =>
     Array.from(el.options)
@@ -34,8 +25,8 @@ test('a_select_opens_the_apps_list_and_a_pick_is_a_real_change', async ({ page, 
   const before = await select.inputValue();
   const target = before === 'native' ? 'English' : 'Native';
 
-  // Count what a pick sets off, and see whether the press that would
-  // open the browser's list was stopped.
+  // Count change events, and whether the native list's press was
+  // stopped.
   await select.evaluate((el) => {
     window.__changes = 0;
     window.__inputs = 0;
@@ -53,17 +44,15 @@ test('a_select_opens_the_apps_list_and_a_pick_is_a_real_change', async ({ page, 
   await expect(page.locator('.select-menu .dropdown-item.active')).toHaveCount(1);
   await expect(current(page)).toHaveClass(/active/);
 
-  // Drawn at the select: under it, starting at its left edge, at
-  // least as wide.
+  // Under the select, from its left edge, at least as wide.
   const at = await select.boundingBox();
   const list = await menu(page).boundingBox();
   expect(list.y).toBeGreaterThanOrEqual(at.y + at.height);
   expect(Math.abs(list.x - at.x)).toBeLessThanOrEqual(1);
   expect(list.width).toBeGreaterThanOrEqual(at.width - 1);
 
-  // A row is the pick: the select changes, the page hears it (the
-  // toolbar's Save fills in for the unsaved change), and the list is
-  // gone.
+  // A pick changes the select, the page hears it (Save fills in), and
+  // the list closes.
   await rows(page).filter({ hasText: target }).click();
   await expect(menu(page)).toHaveCount(0);
   await expect(select).toHaveValue(target.toLowerCase());
@@ -77,8 +66,7 @@ test('a_select_opens_the_apps_list_and_a_pick_is_a_real_change', async ({ page, 
   await expect(menu(page)).toHaveCount(0);
   expect(await page.evaluate(() => window.__changes)).toBe(1);
 
-  // A second press on the select closes it, and so does a click
-  // anywhere else. Neither changes the select.
+  // A second press or a click elsewhere closes it without a change.
   await select.click();
   await expect(menu(page)).toBeVisible();
   await select.click();
@@ -109,8 +97,8 @@ test('the_list_is_worked_from_the_keyboard', async ({ page, app }) => {
   // The arrows move the mark and stop at either end.
   await page.keyboard.press('ArrowDown');
   await expect(current(page)).toHaveText(names[1]);
-  // The focus stays on the select, so the row the keys land on is
-  // spoken through a live region, and the list says what it is.
+  // Focus stays on the select, so the current row is announced through
+  // a live region.
   await expect(menu(page)).toHaveAttribute('role', 'listbox');
   await expect(current(page)).toHaveAttribute('role', 'option');
   await expect(page.locator('#select-menu-live')).toHaveText(`${names[1]}, 2 of ${names.length}`);
@@ -166,9 +154,8 @@ test('in_a_dialog_the_list_is_on_top_and_escape_closes_it_first', async ({ page,
   await expect(clients.locator('option:checked')).toContainText('Torrent Box');
   await expect(dialog).toBeVisible();
 
-  // The form's own script hears a pick: a newznab indexer cannot use
-  // a torrent client, so that option is taken away, and the list
-  // leaves a hidden option out.
+  // The form's script hears the pick (newznab hides the torrent client),
+  // and the list leaves the hidden option out.
   await kind.click();
   await rows(page).filter({ hasText: /newznab/i }).first().click();
   await expect(kind).toHaveValue('newznab');
@@ -177,8 +164,7 @@ test('in_a_dialog_the_list_is_on_top_and_escape_closes_it_first', async ({ page,
   await expect(rows(page)).toHaveText(await labels(clients));
   await expect(rows(page).filter({ hasText: 'Torrent Box' })).toHaveCount(0);
 
-  // Escape closes the list and leaves the dialog. The next one
-  // closes the dialog.
+  // The first Escape closes the list, the second the dialog.
   await page.keyboard.press('Escape');
   await expect(menu(page)).toHaveCount(0);
   await expect(dialog).toBeVisible();

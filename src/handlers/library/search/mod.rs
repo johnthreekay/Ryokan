@@ -1,22 +1,6 @@
-//! Search/grab/auto-expand handlers for the library section.
-//!
-//! Split from a single 2596-line `search.rs` into a directory in
-//! v1.5: see `auto_search`, `interactive`, `grab` siblings + the
-//! `tests/` topic-split. This `mod.rs` retains the two cheap API
-//! endpoints (`anilist_search`, `api_series_detail`) and the public
-//! re-export surface that `main.rs`'s router declarations call.
-//!
-//! - `auto_search` — auto-search pipeline (`auto_search_series`,
-//!   `auto_search_episode`, the inner `run_auto_search_targets_with_upgrades`
-//!   loop) **and** the auto-expand sibling-pack detector that
-//!   `auto_search_targets_with_upgrades` calls back into. The two
-//!   directions of the call edge are too tightly coupled to live
-//!   apart, so they share a file.
-//! - `interactive` — user-driven search variants (`search_batch_releases`,
-//!   `interactive_search_episode`, `interactive_search_batches`).
-//! - `grab` — `grab_batch_result` + `grab_interactive_result`.
-//! - `tests` — the auto-expand cumulative-offset / sibling-routing
-//!   suite.
+//! Search, grab and auto-expand handlers for the library. This file holds
+//! the Add New search (`anilist_search`), `api_series_detail`, the shims'
+//! search queue and the re-exports the router uses.
 
 use askama::Template;
 use axum::{
@@ -141,18 +125,15 @@ fn reserve_shim_search_in(
     Ok(ShimSearchSlot { queue, series_id })
 }
 
-/// Start a series' auto-search in the background for the Sonarr /
-/// Radarr shims (Seerr's SeriesSearch and MoviesSearch commands, an add
-/// with "search on add"). Each call used to spawn its own full search,
-/// so a loop of commands queued thousands on the Nyaa semaphore and the
-/// AniList budget and starved RSS and the scheduled searches. Now a
-/// series already queued or searching is not queued again, at most
-/// [`SHIM_SEARCH_QUEUE_CAP`] wait, and two run at a time. Returns
-/// whether the search was queued.
+/// Start a series' auto-search in the background for the Sonarr / Radarr
+/// shims (Seerr's SeriesSearch and MoviesSearch commands, search on add).
+/// A series already queued or searching is not queued again, at most
+/// [`SHIM_SEARCH_QUEUE_CAP`] wait, and two run at a time, so a loop of
+/// commands can't starve RSS and the scheduled searches. Returns whether
+/// the search was queued.
 ///
-/// The id must be a series in the library. One Seerr still holds for a
-/// series removed since would reach `auto_search_series` as an AniList
-/// id, and search (and grab, through the search-before-add path) for
+/// The id must be a series in the library: a stale id from Seerr would
+/// reach `auto_search_series` as an AniList id and search, and grab, for
 /// whatever show has that number.
 pub(crate) async fn queue_shim_search(
     state: AppState,
@@ -216,46 +197,33 @@ pub(crate) async fn queue_shim_search(
     true
 }
 
-/// Pre-computed display fields for one search result row. Built by
-/// `build_search_results_partial` from a raw `AnimeEntry` so the Askama
-/// template stays simple — title-language picking, status-class
-/// flattening, external-link selection, and the JSON-in-attribute
-/// `data-entry` payload that `addSeries(...)` reads all happen in Rust.
+/// One Add New result card, its display fields computed in Rust so the
+/// template stays simple.
 struct SearchResultRow {
     entry: anilist::AnimeEntry,
     title: String,
     subtitle: String,
-    /// The boxes under the title, the ones the series page shows for
-    /// the same facts: format, episode count and year, whichever of
-    /// them the provider knows.
+    /// The tag boxes: format, episode count and year, whichever is known.
     tags: Vec<String>,
     status_label: String,
     external_href: Option<String>,
     source_label: &'static str,
-    /// Pre-serialized JSON of `entry`. Embedded into the `data-entry`
-    /// attribute on the Add button; `static/js/index.js::addSeries`
-    /// reads it back via `JSON.parse(btn.dataset.entry)` to seed the
-    /// monitor-mode modal without re-querying.
+    /// `entry` as JSON for the card's `data-entry`, which `addSeries`
+    /// reads to fill the monitor dialog without another request.
     data_entry_json: String,
-    /// The library row this result already is, if any. The result then
-    /// links to its page in place of the Add button: adding it again
-    /// went through the monitor picker, whose preselected "All
-    /// episodes" replaced the series' monitoring with a manual pin.
+    /// The library row this result already is, if any. The card then links
+    /// to its page instead of opening the monitor dialog, whose choice would
+    /// replace the series' monitoring.
     library_id: Option<i64>,
 }
 
-/// Which results are already in the library, by AniList id and by MAL
-/// id (a series added through the MAL fallback has no AniList id of
-/// its own to match on).
+/// Which results are already in the library, by AniList id and by MAL id.
 ///
-/// A MAL id is not a series identity (#292): AniList splits some MAL
-/// entries in two, so two library rows can share one. The rule is
-/// `series::get_by_mal_id_for_entry`'s. An AniList result is found by
-/// its AniList id, and by its MAL id only in a row added through the
-/// MAL fallback (`by_mal_fallback`). A MAL result has nothing but its
-/// MAL id and matches any row holding it (`by_mal`). With one map for
-/// both, Steel Ball Run's 2nd - 3rd STAGE showed as "In library" and
-/// linked to 1st STAGE's page, so it could not be added from Add New.
+/// A MAL id is not a series identity: AniList splits some MAL entries in
+/// two, so two rows can share one. As in `series::get_by_mal_id_for_entry`,
+/// an AniList result matches its AniList id, and its MAL id only in a row
+/// added through the MAL fallback (`by_mal_fallback`). A MAL result matches
+/// any row holding its MAL id (`by_mal`).
 #[derive(Default)]
 pub(crate) struct LibraryIds {
     by_anilist: std::collections::HashMap<i64, i64>,
@@ -301,9 +269,8 @@ struct AnilistSearchResultsPartial {
     error: String,
 }
 
-/// Pick the user-facing title for a result given a language hint. Mirrors
-/// `getTitleByLang` in `static/js/add_series.js`: native and romaji fall back
-/// through the same chain JS used; anything unknown coerces to english.
+/// The result's title in the preferred language, falling back through the
+/// others; an unknown preference reads as English.
 fn pick_title<'a>(entry: &'a anilist::AnimeEntry, lang: &str) -> &'a str {
     let pick_first_non_empty = |a: &'a str, b: &'a str, c: &'a str| -> &'a str {
         if !a.is_empty() {
@@ -333,9 +300,8 @@ fn pick_title<'a>(entry: &'a anilist::AnimeEntry, lang: &str) -> &'a str {
     }
 }
 
-/// A result card's boxes: the format, the episode count and the year,
-/// in the order the series page shows them, each only when known, so
-/// an unannounced count is left out and not shown as a question mark.
+/// A result card's boxes: format, episode count and year, in the series
+/// page's order, each only when known.
 fn result_tags(entry: &anilist::AnimeEntry) -> Vec<String> {
     let mut tags: Vec<String> = Vec::with_capacity(3);
     if !entry.format.is_empty() {
@@ -389,10 +355,7 @@ fn build_search_results_partial(
                 Some(format!("https://anilist.co/anime/{}", entry.id))
             };
             let source_label = if is_mal { "MAL" } else { "AniList" };
-            // Pre-serialize so the template can inline it as the
-            // `data-entry` attribute. Askama's auto-escape turns `"`
-            // into `&quot;`, which the browser parses back to a literal
-            // `"` inside the attribute — no manual escAttr needed.
+            // Askama's escaping makes it safe inside the attribute.
             let data_entry_json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
             let library_id = library.find(&entry);
             SearchResultRow {
@@ -431,11 +394,8 @@ pub async fn anilist_search(
     HxRequest(is_htmx): HxRequest,
     Query(params): Query<AnilistSearchQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    // Per-search override (?source=al|mal) takes precedence over the
-    // ambient config flag. Only `al`, `mal`, or omitted are valid —
-    // surface a 400 on anything else so a client with a typo in its
-    // query param doesn't silently drop into the config default and
-    // look like the toggle is broken.
+    // `?source=al|mal` overrides the config flag. Anything else is a 400
+    // rather than a silent fall back to the default.
     let force_fallback = match params.source.as_deref() {
         Some("mal") => true,
         Some("al") => false,
@@ -461,11 +421,8 @@ pub async fn anilist_search(
                 &e,
             )
             .await;
-            // The Add Series modal swaps this response into its results
-            // area, and error statuses are never swapped (`noSwap`), so
-            // a plain error left the area blank: a failed search looked
-            // like a search that had not answered yet. Say it in the
-            // results' place. An API caller gets the upstream failure.
+            // htmx never swaps an error status, so the page gets a 200
+            // saying the search failed. An API caller gets the error.
             if is_htmx {
                 let html = AnilistSearchResultsPartial {
                     entries: Vec::new(),

@@ -6,7 +6,7 @@ fn ep(template: &str, ctx: &NameContext) -> String {
         .name
 }
 
-// ── Defaults reproduce the pre-#124 layout ──────────────────────────
+// ── Defaults ────────────────────────────────────────────────────────
 
 #[test]
 fn defaults_render_the_previous_hardcoded_layout() {
@@ -29,8 +29,7 @@ fn defaults_render_the_previous_hardcoded_layout() {
         ep(DEFAULT_EPISODE_FILE_FORMAT, &sample),
         "Sousou no Frieren - S01E07 - Like a Fairy Tale.mkv"
     );
-    // No episode title: the ` - ` before it goes too, exactly like the
-    // old conditional `dest_stem`.
+    // No episode title: the ` - ` before it goes too.
     assert_eq!(
         ep(DEFAULT_EPISODE_FILE_FORMAT, &sparse_context()),
         "Sousou no Frieren - S01E07.mkv"
@@ -326,11 +325,8 @@ fn truncation_respects_char_boundaries() {
 
 #[test]
 fn a_shortened_episode_name_leaves_room_for_ryokans_own_suffixes() {
-    // Cut to exactly 255 bytes, a name could be made by a hard link or
-    // a rename and by nothing else: a copy writes `<name>.ryokan-tmp`
-    // first and an upgrade stages `.<name>.ryokan-new`, both past the
-    // limit, so the import failed with "File name too long" and the
-    // release was blocklisted.
+    // Not cut to exactly 255 bytes: a copy writes `<name>.ryokan-tmp` and
+    // an upgrade stages `.<name>.ryokan-new`, and both must fit.
     for title in ["A".repeat(300), "葬送のフリーレン".repeat(20)] {
         let mut s = sample_context();
         s.series_title = title;
@@ -513,7 +509,7 @@ async fn series_upsert_without_a_config_row_uses_the_default_layout() {
     assert_eq!(row.folder_name, "Cowboy Bebop");
 }
 
-// ── Multi-episode files (issue #246) ────────────────────────────────
+// ── Multi-episode files ─────────────────────────────────────────────
 
 #[test]
 fn multi_episode_context_renders_a_range_that_parses_back() {
@@ -649,8 +645,7 @@ fn validate_accepts_absolute_after_the_episode_number_and_rejects_it_in_front() 
     // Not a folder token.
     assert!(validate(TemplateKind::SeasonFolder, "Season {episode.absolute}").is_err());
     // Glued to the episode number with a dash it reads as a range
-    // (`S01E07-019`), which the multi-episode check catches. Pinned so
-    // a change to the span rules does not open it.
+    // (`S01E07-019`), which the multi-episode check catches.
     assert!(
         validate(
             TemplateKind::EpisodeFile,
@@ -674,8 +669,8 @@ fn absolute_token_ignores_a_non_positive_number() {
 
 #[test]
 fn a_pad_wider_than_any_number_needs_is_refused_not_a_panic() {
-    // `format!("{n:0pad$}")` panics past 65535; a stored template like
-    // this (a restored backup) panicked every import.
+    // `format!("{n:0pad$}")` panics past 65535; a stored template (a
+    // restored backup) must not panic every import.
     let template = format!(
         "{{series.title}} - S{{season.number:{}}}E{{episode.number:00}}{{ext}}",
         "0".repeat(65_536)
@@ -693,7 +688,7 @@ fn a_pad_wider_than_any_number_needs_is_refused_not_a_panic() {
 
 #[test]
 fn a_dots_only_title_falls_back_instead_of_naming_the_media_root() {
-    // " . .. . " used to render the series folder "..", and " . . . "
+    // " . .. . " must not render the series folder "..", nor " . . . "
     // the media root itself (".").
     for title in [" . .. . ", " . . . ", "\u{3000}..\u{3000}"] {
         let names = SeriesNames {

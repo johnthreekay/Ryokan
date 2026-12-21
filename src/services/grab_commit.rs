@@ -1,28 +1,9 @@
-//! Shared grab-commit helper for issue #83's interactive file-picker.
-//!
-//! Two paths end up with a live, file-priority-applied, resumed torrent
-//! that Ryokan wants to attribute to the library:
-//!
-//!   1. **User-confirmed** — `handlers::grab::grab_confirm` applies the
-//!      user's selections and resumes the torrent. Filenames here are
-//!      the user-kept subset (decision #7).
-//!   2. **Walkaway auto-commit** — `services::grab_sweep::auto_commit_row`
-//!      marks every file wanted on a heartbeat-lapsed row (decision #3).
-//!      Filenames here are the full file list.
-//!
-//! Both paths need the same downstream work: write a `grabbed_torrents`
-//! row so post-processing picks up the download, and run sibling
-//! auto-expand so a batch pack's sequels/prequels/side-stories get
-//! their own library rows and per-file routing.
-//!
-//! The auto-search path in `handlers::library::search` already does this
-//! with a pre-computed classification from the scoring pipeline. The
-//! interactive path doesn't — the modal doesn't run source
-//! classification. We fall back to `ClassificationResult::unknown()`
-//! and let post-processing backfill the real `(source, resolution,
-//! is_remux)` verdict once files land on disk. `needs_review` flips
-//! true on the unknown row so the classifier review page surfaces it
-//! if post-processing can't confidently classify it either.
+//! Commit for the interactive file picker. Two paths end with a live,
+//! resumed torrent Ryokan should attribute to the library: the user's
+//! confirm (`handlers::grab::grab_confirm`, the kept files) and the walkaway
+//! auto-commit (`services::grab_sweep`, every file). Both write the
+//! `grabbed_torrents` row, tag the episodes, and start sibling auto-expand
+//! so a pack's other series get their own rows and routes.
 
 use sqlx::SqlitePool;
 
@@ -41,25 +22,18 @@ use crate::services::release_title::{self, SeriesAnchors};
 use crate::services::source::ClassificationResult;
 use crate::services::{media, post_processing};
 
-/// Write the `grabbed_torrents` row and kick off sibling auto-expand
-/// for a pending grab that's now live on the download client. Returns
-/// `Some(grab_id)` on success, `None` when library attribution was
-/// skipped (no series context, empty title, DB insert deduped against
-/// an in-flight row).
+/// Writes the `grabbed_torrents` row and starts sibling auto-expand for a
+/// pending grab now live on the client. `None` when nothing was attributed
+/// (no series, empty title, or a live row for the hash that this series
+/// can't join).
 ///
-/// `filenames` is the file list to feed into auto-expand
-/// ([`selected_file_names`]): the client's whole list in the client's
-/// order, with an empty name in place of each file the selection left
-/// out. Auto-expand writes `grabbed_torrent_series` routes only for
-/// files named in the list, so sibling library attribution is limited
-/// to what is going to import (decision #7's post-confirm timing
-/// shift), and the routes it writes hold the client's own file indices,
-/// which is what the import reads them as.
+/// `filenames` comes from [`selected_file_names`]: the client's whole list in
+/// its order, an empty name for each file left out. Auto-expand routes only
+/// named files, and its routes hold the client's file indices, which is how
+/// the import reads them.
 ///
-/// Auto-expand fires as a `tokio::spawn` — the caller returns to the
-/// HTTP response before the metadata-bound relation walk completes.
-/// Post-processing has its own auto-expand safety net so a failure
-/// here doesn't prevent eventual library attribution.
+/// Auto-expand is spawned and not awaited; post-processing runs it again at
+/// import, so a failure here is not final.
 pub async fn commit_grab_and_expand(
     state: &AppState,
     row: &PendingGrab,
@@ -67,17 +41,13 @@ pub async fn commit_grab_and_expand(
     release_title: &str,
     is_batch: bool,
 ) -> Option<i64> {
-    // A grab from the Search page carries no series: the library series
-    // its title names is found, or added when the Search page's auto-add
-    // is on, the way the same grab without the picker is linked
-    // (`handlers::search::grab_release`). It used to be skipped here, so
-    // a batch picked on the Search page downloaded with no grab row and
-    // was never imported. `grab_confirm` resolves it first, to report
-    // the outcome; the walkaway auto-commit arrives here with none.
+    // A Search-page grab carries no series: link it the way the same grab
+    // without the picker is (`handlers::search::grab_release`), or it never
+    // imports. `grab_confirm` resolves it first to report the outcome; the
+    // walkaway auto-commit arrives here with none.
     let series_id = match row.series_id {
         Some(id) => id,
-        // The callers pass the info hash for a release with no title,
-        // which names no series to look up.
+        // For a release with no title the callers pass the info hash.
         None if release_title == row.info_hash => {
             logger::debug(
                 &state.db,
@@ -91,10 +61,7 @@ pub async fn commit_grab_and_expand(
         None => match link_series(state, release_title, is_batch).await.0 {
             Some(id) => id,
             None => {
-                // No library series and none added: the torrent still
-                // downloads (the caller already issued the resume), and
-                // post-processing has no `grabbed_torrents` row to key
-                // off.
+                // Nothing to link: the torrent still downloads, but nothing imports it.
                 logger::info(
                     &state.db,
                     LogCategory::Grab,
@@ -118,14 +85,13 @@ pub async fn commit_grab_and_expand(
         return None;
     }
 
-    // The series' absolute-numbering offset, so a pack whose files are
-    // numbered `25..48` for the second season records episodes 1..24
-    // the way the Wanted page asked for them and the import files them.
+    // Carries the absolute-numbering offset, so a second season's pack
+    // numbered `25..48` records episodes 1..24, as the Wanted page and the
+    // import number them.
     let series = GrabSeries::load(&state.db, series_id).await;
     let ep_nums = episode_numbers_for_commit(release_title, &filenames, &series);
 
-    // Set when the release was downloading for this series already and
-    // the pick joined that grab.
+    // Set when the pick joined this series' existing grab of the release.
     let mut joined = false;
     let grab_id = match grabbed_torrents::record_grab(
         &state.db,
@@ -138,15 +104,8 @@ pub async fn commit_grab_and_expand(
     .await
     {
         Ok(Some(id)) => {
-            // Stamp the dispatch client id captured at preview time so
-            // post-processing's `resolve_grab_client` routes the import /
-            // delete back through the same client even if defaults change.
-            // Without this, picker-confirm and walkaway-auto-commit grabs
-            // land NULL-stamped: SAB rows are still rescued by the
-            // `SABnzbd_nzo_` hash heuristic, but a BT grab routed to a
-            // non-default client (e.g. indexer pinned to seedbox-qBit
-            // while local-qBit is the default) silently falls through to
-            // the torrent default at import time.
+            // The client the preview added the torrent to, so the import and delete
+            // go back through it even when it isn't the protocol default.
             if let Err(e) =
                 grabbed_torrents::set_download_client(&state.db, id, row.download_client_id).await
             {
@@ -158,9 +117,7 @@ pub async fn commit_grab_and_expand(
                 )
                 .await;
             }
-            // The source indexer's seed rules, as on every grab path.
-            // The preview kept the indexer on its row; the client is the
-            // one the preview added the torrent to.
+            // The preview kept the indexer on its row.
             if let Some(client) = state
                 .resolve_grab_client(row.download_client_id, &row.info_hash)
                 .await
@@ -177,14 +134,11 @@ pub async fn commit_grab_and_expand(
             id
         }
         Ok(None) => {
-            // The release is a `pending` grab already. For this series
-            // the picked episodes join it, by hand, as a pick from an
-            // interactive list does (`join_pending_grab`): they are
-            // tagged below with a grab behind them, and a release
-            // Ryokan had taken by itself is the person's from here on.
-            // The grab's own flow drives auto-expand. For another
-            // series nothing is recorded (the callers refuse that
-            // before the client is asked).
+            // The release is a `pending` grab already. For this series the picked
+            // episodes join it by hand (`join_pending_grab`), and a grab Ryokan began
+            // by itself becomes the person's. The grab's own flow drives auto-expand.
+            // For another series nothing is recorded (the callers refuse that before
+            // the client is asked).
             let Some(id) = grabbed_torrents::join_pending_grab(
                 &state.db,
                 &row.info_hash,
@@ -218,25 +172,19 @@ pub async fn commit_grab_and_expand(
         }
     };
 
-    // The grab's own episodes read as downloading from here on. The
-    // direct grab endpoints write these rows themselves; this path
-    // (picker confirm, walkaway auto-commit) used to leave the parent
-    // untagged, so the Wanted page kept listing a picked episode as
-    // missing until the import landed. Auto-expand only backfills what
-    // the grab did not already claim, so nothing is written twice.
+    // The grab's own episodes read as downloading from here on, so the Wanted
+    // page stops listing them. Auto-expand only fills what the grab didn't
+    // claim, so nothing is written twice.
     let classification = crate::services::source::classify_release_sync(release_title, None);
     let release_group = release_group_from_metadata(&row.release_metadata_json);
     let tags = crate::models::episode_tags::get_for_series(&state.db, series_id)
         .await
         .unwrap_or_default();
     for ep in &ep_nums {
-        // An episode with a file on disk keeps its `completed` row. The
-        // upsert would replace the file's classification with the
-        // pack's, and a cancelled download would then delete the row
-        // (`clear_tags_for_removal`) with the file still there. The
-        // walkaway auto-commit takes a whole pack, episodes on disk
-        // included; a hand-picked upgrade reads as downloading only
-        // once the import has replaced the file.
+        // An episode with a file keeps its `completed` row: the upsert would take
+        // the pack's classification, and a cancelled download would then delete the
+        // row (`clear_tags_for_removal`) with the file still there. A hand-picked
+        // upgrade reads as downloading only once the import replaces the file.
         if tags.get(ep).is_some_and(|t| t.state == "completed") {
             continue;
         }
@@ -270,19 +218,10 @@ pub async fn commit_grab_and_expand(
         }
     }
 
-    // Issue #118 — fire `NotificationEvent::Grabbed` for this commit.
-    // No-op early-return when no providers are configured (the
-    // foundation PR ships an always-empty cache); subsequent provider
-    // PRs flip this from a tree-fall into a real outbound dispatch
-    // without further changes here. Indexer name + score aren't
-    // resolvable from the picker/walkaway path's `PendingGrab` row
-    // (the modal doesn't carry the auto_search scoring context);
-    // both default to None. Episode number is the lowest in the
-    // parsed range — single-episode grabs use it directly, batches
-    // pick the first.
+    // The picker path has no indexer name or score. The episode is the lowest
+    // of the list.
     if joined {
-        // Announced, and expanded to its sibling series, by the grab
-        // that was joined.
+        // The joined grab already announced and expanded it.
         return Some(grab_id);
     }
     notifications::emit_grabbed(
@@ -296,14 +235,8 @@ pub async fn commit_grab_and_expand(
     )
     .await;
 
-    // Fire-and-forget the sibling auto-expand. Don't block the HTTP
-    // response — the transitive relation walk can take several
-    // seconds on cold DETAIL_CACHE, and confirm / auto-commit both
-    // want to return as soon as the client-side work is done.
-    //
-    // A failed fetch or panic inside the spawn drops the auto-expand
-    // silently; the import-time call in `services::post_processing`
-    // is the safety net that guarantees siblings land eventually.
+    // Not awaited: the relation walk can take seconds on a cold cache. The
+    // import-time auto-expand catches whatever this misses.
     if filenames.iter().any(|name| !name.is_empty()) {
         let db_task = state.db.clone();
         let title_task = release_title.to_string();
@@ -326,17 +259,14 @@ pub async fn commit_grab_and_expand(
     Some(grab_id)
 }
 
-/// The picker's selection as the file list [`commit_grab_and_expand`]
-/// takes: every file of the preview in its place, the ones left
-/// unticked as empty names, which every name-reading pass skips.
+/// The picker's selection as the file list [`commit_grab_and_expand`] takes:
+/// every file in its place, unticked ones as empty names (which every
+/// name-reading pass skips).
 ///
-/// The list used to be the ticked names alone. Auto-expand records each
-/// routed file by its position in the list it is given, and the import
-/// reads those positions as the client's file indices, so one unticked
-/// file ahead of a sibling's (a README left out of a two-series pack)
-/// shifted every route by one: the sibling's last file had no route,
-/// fell back to the pack's own series, and replaced that series'
-/// episode of the same number.
+/// Keep the positions. Auto-expand's routes are indices into this list and
+/// the import reads them as the client's file indices: dropping an unticked
+/// README ahead of a sibling's files shifted every route, and the sibling's
+/// last file overwrote an episode of the pack's own series.
 pub(crate) fn selected_file_names<'a>(
     names: impl IntoIterator<Item = &'a str>,
     wanted: &[usize],
@@ -391,21 +321,15 @@ pub async fn link_series(
     (series_id, Some(outcome))
 }
 
-/// The episodes a confirmed grab is for: the selected files' own
-/// numbers when any of them parse (a picker grab that kept two files
-/// of a twelve-episode batch is a grab for those two, so the Wanted
-/// page and the series page show only those as downloading and the
-/// import claims only those), else the episodes the release title
-/// names for the series ([`relative_title_episodes`]: a single, a
-/// range, an absolute-numbered range); an unparseable title yields an
-/// empty list, which post-processing tolerates.
+/// The episodes a confirmed grab is for: the kept files' own numbers when
+/// any parse (two files kept from a twelve-episode batch is a grab for those
+/// two), else what the title names ([`relative_title_episodes`]). An
+/// unparseable title gives an empty list, which post-processing tolerates.
 ///
-/// A special (`OVA 01`) is no episode slot, and a pick made only of
-/// specials is a grab for no episode at all: the title's range must
-/// not stand in for it, or one OVA would tag a whole pack as
-/// downloading. Numbers are series-relative: `cumulative_prior_episodes`
-/// is taken off an absolute-numbered file the way the import does it
-/// (`fallback_ep_offset`), so the row's list matches what the Wanted
+/// A special is no episode slot, so a pick of specials only is a grab for no
+/// episode: the title's range must not stand in for it, or one OVA would tag a
+/// whole pack. Numbers are series-relative, the offset taken off the way the
+/// import does (`fallback_ep_offset`).
 /// page asked for and the tag on the imported slot is the one promoted.
 pub(crate) fn episode_numbers_for_commit(
     release_title: &str,
@@ -441,10 +365,9 @@ pub(crate) fn episode_numbers_for_commit(
     eps
 }
 
-/// The series a grab records its episode list for: its names (so a bare
-/// number right after one is read, a number inside one never is), its
-/// format, its numbering (#303: the absolute offset and which reading
-/// counts) and its episode count.
+/// The series a grab records its episode list for: its names (a bare
+/// number right after one is read, one inside it never is), format,
+/// numbering, and episode count.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GrabSeries {
     anchors: SeriesAnchors,
@@ -536,10 +459,9 @@ pub(crate) fn relative_title_episodes(
 /// past `cumulative_prior_episodes` is absolute, judged on its first
 /// number (`fallback_ep_offset`), unless `searched` shows the numbering.
 ///
-/// That is `Reading::Either`. A series with one reading (#303) reads
-/// every bare run that way, tags aside: a split part's `- 07` is its
-/// episode 6 whatever was searched, and `01-12` is `1-11` with 1st
-/// STAGE's `01` dropped.
+/// That is `Reading::Either`. A series with one reading reads every bare run
+/// that way, tags aside: a split part's `- 07` is its episode 6 whatever was
+/// searched, and `01-12` is `1-11` with 1st STAGE's `01` dropped.
 fn relative_episodes(
     parsed: &release_title::ParsedTitle,
     series: &GrabSeries,
@@ -586,15 +508,13 @@ fn relative_episodes(
         .collect()
 }
 
-/// The episodes a grab records (the grab row's list and its `grabbed`
-/// tags), series-relative so a sequel's pack `25-48` is its episodes
-/// 1-24. One episode searched for or clicked: a single release holds
-/// the run its title names around it (`- 05-06`, one file with both,
-/// #246), else that episode alone. A pack: the episodes its title
-/// names, else every episode of the series (up to
-/// [`WHOLE_SERIES_CAP`]), unless the title is a special, an extra or a
-/// half episode (an OVA pack of a TV series holds no regular episode). A
-/// [`GrabFor::Single`] release that names nothing is episode 1.
+/// The episodes a grab records (the row's list and its `grabbed` tags),
+/// series-relative, so a sequel's pack `25-48` is its episodes 1-24. One
+/// episode searched for or clicked: the run a single release's title names
+/// around it (`- 05-06`, one file holding both), else that episode alone. A
+/// pack: the episodes its title names, else every episode of the series (up to
+/// [`WHOLE_SERIES_CAP`]), unless the title is a special, an extra or a half
+/// episode. A [`GrabFor::Single`] release that names nothing is episode 1.
 ///
 /// For a batch the searched episode does not pick the numbering: the
 /// import's pack preflight reads every file without it.
@@ -638,8 +558,8 @@ pub(crate) fn grab_episode_list(
     }
 }
 
-/// Which numbering a grab's recorded episode list is in, against its
-/// series' current reading (#303, [`grab_list_numbering`]).
+/// Which numbering a grab's recorded episode list is in, against the
+/// series' current reading ([`grab_list_numbering`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListNumbering {
     /// The series' reading: the list was recorded with it, or the series
@@ -655,14 +575,12 @@ pub(crate) enum ListNumbering {
     Undecided,
 }
 
-/// How a grab's recorded `list` reads for `series`. Only the single
-/// absolute reading has two numberings to tell apart: under
-/// [`Reading::Either`] a list may hold either and the import's claim rule
-/// reads both, as it did before #303. The title decides: a list it
-/// reproduces under the series' reading is [`ListNumbering::Series`],
-/// one it reproduces with no offset is [`ListNumbering::TitlesOwn`]; a
-/// title that names no episode under either reading is
-/// [`ListNumbering::Undecided`].
+/// How a grab's recorded `list` reads for `series`. Only the single absolute
+/// reading has two numberings to tell apart; under [`Reading::Either`] the
+/// import's claim rule reads both. The title decides: a list it reproduces
+/// under the series' reading is [`ListNumbering::Series`], one it reproduces
+/// with no offset is [`ListNumbering::TitlesOwn`], and a title naming no
+/// episode either way is [`ListNumbering::Undecided`].
 pub(crate) fn grab_list_numbering(
     title: &str,
     list: &[i32],
@@ -698,11 +616,9 @@ pub(crate) fn grab_list_numbering(
     }
 }
 
-/// The library slots a file's parsed span lands in: the import's own
-/// rule (`resolve_episode`), a `SxxExx` name is already relative and a
-/// bare number is read the way the series' numbering says (#303; a
-/// bare offset reads as #30's rule: past `cumulative_prior_episodes` is
-/// absolute).
+/// The library slots a file's parsed span lands in, by the import's rule
+/// (`resolve_episode`): a `SxxExx` name is already relative, and a bare number
+/// is read as the series' numbering says.
 pub(crate) fn file_slot_episodes(
     span: crate::services::media::EpisodeSpan,
     numbering: impl Into<Numbering>,
@@ -724,9 +640,7 @@ fn release_group_from_metadata(release_metadata_json: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Resolve the parent series's AL detail and invoke `expand_from_files`.
-/// Broken out of the spawn so the `?`-style control flow reads cleanly
-/// without making every step inside the spawn an `if let Some` ladder.
+/// Resolves the parent's detail and runs `expand_from_files`.
 async fn run_auto_expand(
     db: SqlitePool,
     info_hash: String,
@@ -736,13 +650,8 @@ async fn run_auto_expand(
     title: String,
     filenames: Vec<String>,
 ) {
-    // Look up anilist_id from series_id. Negative AL IDs (MAL-fallback
-    // sentinel per CLAUDE.md) route to Jikan inside
-    // `get_anime_detail_with_options`, which correctly returns an
-    // AnimeDetail for display purposes but carries the negated id —
-    // sibling detection still runs against that shape since
-    // expand_from_files already filters `parent_detail.id <= 0`
-    // internally.
+    // A MAL-fallback series (negative id) gets a Jikan-shaped detail;
+    // `expand_from_files` skips it.
     let anilist_id =
         match sqlx::query_scalar::<_, i64>("SELECT anilist_id FROM series WHERE id = ?")
             .bind(series_id)
@@ -791,11 +700,6 @@ async fn run_auto_expand(
         release_group: String::new(),
         size_bytes: 0,
     };
-    // `expand_from_files` returns `newly_added_siblings: usize` and
-    // handles its own per-sibling error logging; we only surface the
-    // count here so a zero-sibling detection run is visible in the
-    // logs alongside a match-heavy one. Matches the style of the
-    // two DB fetches above which log their outcomes explicitly.
     let newly_added = auto_expand::expand_from_files(
         &db, &filenames, &detail, series_id, &ep_nums, grab_id, &title, &ctx,
     )
@@ -809,9 +713,7 @@ async fn run_auto_expand(
         )
         .await;
     } else {
-        // Emit a debug tombstone for the zero-sibling run too — makes
-        // "did auto-expand even fire on this grab?" answerable from
-        // logs without re-deriving from the absence of an info line.
+        // Logged at debug, so "did auto-expand run?" has an answer.
         logger::debug(
             &db,
             LogCategory::Grab,
@@ -835,10 +737,8 @@ mod tests {
     }
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
-    /// The list the commit hands auto-expand has every file of the
-    /// preview in its place: a route written from it holds the client's
-    /// own file indices. With the unticked files dropped, every index
-    /// after one was off by the number dropped before it.
+    /// The list handed to auto-expand keeps every file in its place, so a
+    /// route written from it holds the client's own file indices.
     #[test]
     fn a_selection_keeps_every_file_in_its_place() {
         let files = [
@@ -882,11 +782,8 @@ mod tests {
 
     #[tokio::test]
     async fn commit_returns_none_when_pending_grab_has_no_series_id_and_no_title() {
-        // Bare-magnet grab from the global search page (no series
-        // attribution) with nothing to look a series up by: the callers
-        // pass the info hash for a release with no title. The handler
-        // still issues the resume — this helper just bails on the
-        // library-attribution write.
+        // No series and no title (the callers pass the info hash): nothing to
+        // look up, so no row.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db.clone(), None);
         let row = pending_grab_for(None, "deadbeef");
@@ -902,9 +799,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_links_a_grab_with_no_series_to_the_series_its_title_names() {
-        // The Search page's picker (and the walkaway commit of one)
-        // carries no series. It wrote no row, so the download was never
-        // imported.
+        // The Search page's picker (and its walkaway commit) carries no series.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 4242, "Linked Show").await;
         let state = build_test_app_state(db.clone(), None);
@@ -933,10 +828,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_returns_none_when_release_title_is_empty() {
-        // Defensive — the handler shouldn't be calling with an empty
-        // title, but if it does we don't want to write a grab row
-        // with `release_title = ''` (post-processing keys naming
-        // off this column).
+        // An empty title writes no row: post-processing names files from it.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 1, "Show").await;
         let state = build_test_app_state(db.clone(), None);
@@ -952,12 +844,8 @@ mod tests {
 
     #[tokio::test]
     async fn commit_writes_grab_row_with_parsed_episode_numbers() {
-        // Happy path: series attribution + a parseable single-episode
-        // title → record_grab returns Some(id), the row lands with
-        // episode_numbers=[1]. We pass empty `filenames` so the
-        // fire-and-forget auto_expand spawn no-ops (the
-        // `if !filenames.is_empty()` guard skips it), keeping the
-        // test deterministic.
+        // Empty `filenames` keeps the auto-expand spawn from running (it needs a
+        // non-empty name), so the test is deterministic.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 100, "Show").await;
         let state = build_test_app_state(db.clone(), None);
@@ -1026,8 +914,7 @@ mod tests {
 
     #[test]
     fn a_pick_of_specials_only_is_a_grab_for_no_episode() {
-        // One OVA out of a twelve-episode pack used to fall through to
-        // the title's range and tag all twelve as downloading.
+        // One OVA from a twelve-episode pack tags none of the twelve.
         let title = "[Group] Show - 01-12 (BD 1080p) [Batch]";
         let ova = vec!["Show/[Group] Show - OVA 01 (BD 1080p).mkv".to_string()];
         assert!(episode_numbers_for_commit(title, &ova, &offset(0)).is_empty());
@@ -1075,10 +962,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_handles_unparseable_title_with_empty_episode_list() {
-        // A title that the parser can't decode (no number tokens at
-        // all) writes the grab row with an empty episode_numbers
-        // array. Post-processing per-file classification picks up
-        // the slack at import time.
+        // A title with no number tokens records an empty list.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 200, "Movie").await;
         let state = build_test_app_state(db.clone(), None);
@@ -1155,11 +1039,8 @@ mod tests {
 
     #[tokio::test]
     async fn commit_stamps_download_client_id_from_pending_grab() {
-        // Picker confirm + walkaway auto-commit both flow through this
-        // helper. Without the stamp, post-processing's resolve_grab_client
-        // can't route the import / delete back through the same client
-        // that received the grab — a non-default-client BT pin would
-        // silently fall through to the torrent default at import.
+        // Without the stamp, an import from a non-default client would go
+        // through the torrent default.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 500, "Show").await;
         let state = build_test_app_state(db.clone(), None);
@@ -1179,9 +1060,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_leaves_download_client_id_null_when_pending_row_has_none() {
-        // Bare-magnet / legacy pending rows with no client capture still
-        // round-trip cleanly: the stamp call writes NULL, which is the
-        // sentinel post-processing's heuristic chain expects.
+        // A pending row with no client captured stamps NULL.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 501, "Show").await;
         let state = build_test_app_state(db.clone(), None);
@@ -1228,8 +1107,8 @@ mod tests {
         }
     }
 
-    /// #303: Steel Ball Run 2nd - 3rd STAGE, offset 1 from its split,
-    /// reads every bare number absolute only.
+    /// Steel Ball Run 2nd - 3rd STAGE, offset 1 from its split, reads every
+    /// bare number absolute only.
     fn split_part() -> GrabSeries {
         GrabSeries {
             anchors: SeriesAnchors::new(&["Steel Ball Run"]),
@@ -1290,9 +1169,9 @@ mod tests {
         );
     }
 
-    /// #303: tags of the TVDB season the split was confirmed in count on
-    /// from 1st STAGE (`S06E07` is episode 6); a season-bound bare number
-    /// is a bare number under the absolute reading, as the import reads it.
+    /// Tags of the TVDB season the split was confirmed in count on from 1st
+    /// STAGE (`S06E07` is episode 6); a season-bound bare number is a bare
+    /// number under the absolute reading, as the import reads it.
     #[test]
     fn a_split_part_reads_its_tvdb_season_tags_and_season_bound_numbers_absolute() {
         let sbr = split_part();
@@ -1325,9 +1204,9 @@ mod tests {
         );
     }
 
-    /// #303: a single file reaching back into 1st STAGE (`01-02`) is one
-    /// the import refuses, so the picker, the commit and the title list
-    /// record nothing for it; a pack only loses 1st STAGE's number.
+    /// A single file reaching back into 1st STAGE (`01-02`) is one the import
+    /// refuses, so the picker, the commit and the title list record nothing
+    /// for it; a pack only loses 1st STAGE's number.
     #[test]
     fn a_split_part_records_nothing_for_a_straddling_file() {
         let sbr = split_part();
@@ -1368,7 +1247,7 @@ mod tests {
             ),
             (1..=11).collect::<Vec<_>>()
         );
-        // Either never had the rule: a bare offset keeps #30's reading.
+        // `Either`: past the offset is absolute.
         let either = GrabSeries {
             numbering: Numbering::either(1),
             ..sbr.clone()
@@ -1379,9 +1258,9 @@ mod tests {
         );
     }
 
-    /// #303: a list recorded before a split part's offset was stored holds
-    /// its title's own numbers; one recorded since, the series' reading; a
-    /// title that names no episode cannot say which.
+    /// A list recorded before a split part's offset was stored holds its
+    /// title's own numbers; one recorded since, the series' reading; a title
+    /// that names no episode cannot say which.
     #[test]
     fn a_raw_list_is_told_apart_from_the_series_reading() {
         let sbr = split_part();
@@ -1503,7 +1382,7 @@ mod tests {
             ),
             vec![9]
         );
-        // EternalAnimes' dashless pack (#296).
+        // EternalAnimes' dashless pack.
         let dark = series("Dark Gathering", 0, Some(25));
         assert_eq!(
             grab_episode_list(

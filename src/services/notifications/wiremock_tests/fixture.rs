@@ -1,6 +1,5 @@
-//! Shared fixture for webhook wiremock tests. Spins up a fresh
-//! `MockServer` per test (so test parallelism doesn't share state)
-//! and builds a `WebhookProvider` pointed at it.
+//! Shared fixture: a `WebhookProvider` pointed at a test's own
+//! `MockServer`.
 
 use crate::services::notifications::NotificationEvent;
 use crate::services::notifications::webhook::{WebhookConfig, WebhookProvider};

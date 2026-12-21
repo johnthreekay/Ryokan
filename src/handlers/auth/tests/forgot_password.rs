@@ -1,7 +1,5 @@
-//! `/forgot-password` page coverage. The page is deliberately on
-//! the unauthenticated route group (a locked-out user can't pass
-//! `require_auth`, and that's the one page they need), and renders
-//! a standalone template with no nav — confirmed by its content.
+//! `/forgot-password`: public (a locked-out user can't pass
+//! `require_auth`) and naming both recovery triggers.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -11,12 +9,8 @@ use tower::ServiceExt;
 use crate::handlers;
 use crate::test_support::{build_test_app_state, in_memory_pool};
 
-/// The shared `handler_router` helper only mounts `/login` and
-/// `/setup` in the public group. This lightweight variant adds
-/// `/forgot-password` so the recovery page can be exercised without
-/// bloating the shared helper. A future change can promote this
-/// route back into the shared `handler_router` if
-/// more tests need it.
+/// The public group with `/forgot-password`, which the shared
+/// `handler_router` doesn't mount.
 fn router_with_forgot_password(state: crate::AppState) -> axum::Router {
     use axum::Router;
     use axum::middleware;
@@ -76,12 +70,7 @@ async fn forgot_password_page_mentions_recovery_recipe_markers() {
         .await
         .unwrap();
     let body = String::from_utf8_lossy(&body_bytes);
-    // Two low-ceremony content assertions: the page must talk about
-    // the reset sentinel filename (how the user triggers recovery)
-    // and the `RYOKAN_RESET_AUTH` env var (the other trigger). If
-    // future copy edits rename these, update both here and the
-    // template together — these tests fence the template's most
-    // load-bearing strings.
+    // The sentinel file and the env var: the two halves of a reset.
     assert!(
         body.contains(".reset-auth") || body.contains("reset-auth"),
         "forgot-password page should mention the reset-auth sentinel"

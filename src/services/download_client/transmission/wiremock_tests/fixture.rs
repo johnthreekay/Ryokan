@@ -1,16 +1,8 @@
 //! Shared Transmission wiremock fixture.
 //!
-//! Transmission's RPC lives at `/transmission/rpc`. Every call is
-//! JSON-RPC-ish:
-//!   * Request body: `{"method": "...", "arguments": {...}}`
-//!   * Response body: `{"result": "success"|"error-string",
-//!     "arguments": {...}}`
-//!
-//! Method dispatch is by the `method` field in the body. The
-//! fixture pre-seeds the session-id handshake (first request
-//! without `X-Transmission-Session-Id` returns 409 + header; the
-//! impl retries with the header and subsequent calls land at the
-//! real mock).
+//! The RPC lives at `/transmission/rpc`. Requests are
+//! `{"method": ..., "arguments": {...}}`; responses are
+//! `{"result": "success" | <error text>, "arguments": {...}}`.
 
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -20,17 +12,10 @@ use crate::services::download_client::transmission::TransmissionClient;
 
 pub(super) const TEST_SESSION_ID: &str = "test-session-id-aabbcc";
 
-/// Install the CSRF handshake: the first request on this server
-/// responds with 409 + `X-Transmission-Session-Id`. The impl
-/// captures the header and retries; subsequent requests carry the
-/// header and are matched by `install_rpc`'s header-requiring
-/// matcher instead of this one.
-///
-/// `up_to_n_times(1)` exhausts the 409 mock after a single hit so
-/// later requests (which would otherwise still match the "method +
-/// path" matcher here — we can't easily match on "header absent"
-/// in wiremock) fall through to the per-method mocks that require
-/// the session-id header.
+/// The first request gets 409 + `X-Transmission-Session-Id`, as Transmission's
+/// CSRF handshake does. `up_to_n_times(1)` stands in for a "header absent"
+/// matcher, which wiremock lacks: later requests fall through to the
+/// header-requiring mocks.
 pub(super) async fn install_session_handshake(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -42,11 +27,8 @@ pub(super) async fn install_session_handshake(server: &MockServer) {
         .await;
 }
 
-/// Register a mock for `method_name` that returns `result` inside
-/// the `{"result": "success", "arguments": ...}` envelope. The
-/// `body_partial_json` matcher pins the Transmission request body's
-/// `method` field; the `header_exists` matcher ensures the
-/// session-id handshake has already completed.
+/// Answers `method_name` with `arguments` in a success envelope, only once the
+/// session-id handshake is done.
 pub(super) async fn install_rpc(server: &MockServer, method_name: &str, arguments: Value) {
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -61,9 +43,7 @@ pub(super) async fn install_rpc(server: &MockServer, method_name: &str, argument
         .await;
 }
 
-/// Register a mock that returns a non-success result — Transmission
-/// signals errors via the top-level `result` field on an HTTP-200
-/// response. The `arguments` object is empty.
+/// Transmission reports errors in the top-level `result` of an HTTP 200.
 pub(super) async fn install_rpc_error(server: &MockServer, method_name: &str, result: &str) {
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -78,9 +58,7 @@ pub(super) async fn install_rpc_error(server: &MockServer, method_name: &str, re
         .await;
 }
 
-/// Spin up a mock server, pre-install the session handshake, and
-/// return a `TransmissionClient` wired to it. Callers add the
-/// per-test method mocks on top.
+/// A mock server with the handshake installed and a client pointed at it.
 pub(super) async fn new_fixture() -> (MockServer, TransmissionClient) {
     let server = MockServer::start().await;
     install_session_handshake(&server).await;

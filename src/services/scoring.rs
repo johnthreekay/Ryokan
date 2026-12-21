@@ -8,29 +8,21 @@ use crate::services::custom_formats::{self, CompiledCustomFormat, EvalContext};
 use crate::services::nyaa::{SearchOptions, SearchResult};
 use crate::services::source::{ClassificationResult, Resolution, Source, WebKind};
 
-// Word-boundary "dub" / "dubbed" — anchors prevent the prior bare-
-// substring match from false-positiving on "redub", "dubsoon",
-// "dubbing", or release tags that happen to contain those bytes.
+// Whole words only: a substring match fires on "redub" or "dubbing".
 static DUB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:dub|dubbed)\b").expect("dub regex compiles"));
 
-/// One line of a score breakdown: what fired, what it contributed,
-/// and an optional human-readable detail (which group matched, how
-/// many seeders, what threshold crossed, etc.). Surfaced on the
-/// /api/search response and persisted alongside grab history so the
-/// "why this score" UI can show users exactly what happened.
+/// One line of a score breakdown: what fired, what it contributed, and an
+/// optional detail. Shown in search results and stored with grab history.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ScoreComponent {
-    /// What counted, in sentence case: "Seeders", "Preferred group".
-    /// These are the names `docs/scoring.md` lists.
+    /// What counted, in sentence case ("Seeders", "Preferred group"): the
+    /// names `docs/scoring.md` lists.
     pub label: String,
-    /// Signed point contribution. Positive = bonus, negative =
-    /// penalty. Sum of all `delta`s in a breakdown equals the total
-    /// score — invariant pinned by tests.
+    /// Signed contribution. The deltas of a breakdown sum to its total.
     pub delta: i32,
-    /// The value behind it, when there is one, and nothing the label
-    /// already says: "190" beside Seeders, "1080p" beside Preferred
-    /// resolution. Shown dim at the end of the label's line.
+    /// The value behind it, when the label doesn't already say it ("190"
+    /// beside Seeders). Shown dim after the label.
     pub detail: Option<String>,
 }
 
@@ -43,8 +35,7 @@ impl ScoreComponent {
         }
     }
 
-    /// The contribution with its sign, as the breakdown prints it:
-    /// "+30", "-15", "0".
+    /// The contribution with its sign: "+30", "-15", "0".
     pub fn signed(&self) -> String {
         if self.delta > 0 {
             format!("+{}", self.delta)
@@ -63,10 +54,9 @@ impl ScoreComponent {
     }
 }
 
-/// A breakdown in the order it is shown: the largest contribution
-/// first, penalties last. The stored order is the order the rules ran
-/// in, which reads as no order at all (+30, +20, +15, +10, +15, +10).
-/// Ties keep the rules' order.
+/// A breakdown in display order: largest contribution first, penalties
+/// last, ties in rule order. The stored order is rule order, which reads
+/// as no order at all.
 pub fn breakdown_by_size(parts: &[ScoreComponent]) -> Vec<&ScoreComponent> {
     let mut sorted: Vec<&ScoreComponent> = parts.iter().collect();
     sorted.sort_by_key(|c| std::cmp::Reverse(c.delta));
@@ -86,16 +76,13 @@ pub(crate) fn group_digits(n: i32) -> String {
     if n < 0 { format!("-{out}") } else { out }
 }
 
-/// Score a search result based on multiple factors.
-/// `prefer_subs` controls whether dual audio/dub releases are penalized (default true).
+/// Score with subs preferred.
 #[allow(dead_code)]
 pub fn score_result(r: &SearchResult, opts: &SearchOptions) -> i32 {
     score_result_with_sub_pref(r, opts, true)
 }
 
-/// Scalar score. Delegates to `score_result_with_breakdown` and
-/// discards the component list — use the breakdown variant directly
-/// when you need both total and per-component detail.
+/// [`score_result_with_breakdown`]'s total alone.
 pub fn score_result_with_sub_pref(
     r: &SearchResult,
     opts: &SearchOptions,
@@ -104,10 +91,9 @@ pub fn score_result_with_sub_pref(
     score_result_with_breakdown(r, opts, prefer_subs).0
 }
 
-/// Score bonus for a release revision above the plain release: +10 for
-/// a v2 (or PROPER / REPACK), +5 more per further version, capped at
-/// +20. `None` for a plain release. Shared by the Nyaa scorer and the
-/// RSS scorer so both rank a `v2` the same way.
+/// Bonus for a release revision: +10 for a v2 (or PROPER / REPACK), +5 per
+/// further version, capped at +20. `None` for a plain release. Shared by
+/// the Nyaa and RSS scorers.
 pub fn revision_bonus(revision: crate::services::media::ReleaseRevision) -> Option<(i32, String)> {
     if revision.version < 2 {
         return None;
@@ -121,15 +107,9 @@ pub fn revision_bonus(revision: crate::services::media::ReleaseRevision) -> Opti
     Some((delta, detail))
 }
 
-/// Same total as `score_result_with_sub_pref`, plus the ordered
-/// list of components that contributed to the score. Invariant:
-/// `breakdown.iter().map(|c| c.delta).sum::<i32>() == total`.
-///
-/// Components are emitted in the evaluation order (seeders first,
-/// then group, resolution, and so on). Zero-delta checks are
-/// omitted — a "no preferred group configured, didn't penalize"
-/// non-event doesn't add noise to the UI. The invariant holds
-/// because we only push when we actually mutate `score`.
+/// The score plus the components behind it, in evaluation order. A check
+/// that changes nothing pushes no component, so the deltas always sum to
+/// the total.
 #[allow(clippy::cognitive_complexity)]
 pub fn score_result_with_breakdown(
     r: &SearchResult,
@@ -181,11 +161,10 @@ pub fn score_result_with_breakdown(
         }
     }
 
-    // Release revision: a fansub `v2` or a scene PROPER / REPACK edges
-    // out the plain release it fixes when both are on offer. Sized to
-    // beat the seeder tiers and lose to every quality and group
-    // signal, the way Sonarr's comparer only reads the revision after
-    // the quality. Off under the `do_not_prefer` proper policy.
+    // Release revision: a `v2` or PROPER / REPACK edges out the release it
+    // fixes. Sized to beat the seeder tiers and lose to every quality and
+    // group signal, as Sonarr's comparer reads the revision only after the
+    // quality. Off under the `do_not_prefer` proper policy.
     if opts.prefer_revisions
         && let Some((delta, detail)) =
             revision_bonus(crate::services::media::parse_release_revision(&r.title))
@@ -232,14 +211,8 @@ pub fn score_result_with_breakdown(
         );
     }
 
-    // Dub vs Sub scoring.
-    //
-    // Detecting the bare substring `"multi"` false-positived on titles
-    // that contained words like "multimedia" or group/release tags
-    // ending in "multi" — those got tagged as dual-audio and shifted
-    // under the sub/dub preference logic, nudging scoring in the wrong
-    // direction. Tighten to the actual release-naming conventions for
-    // multi-audio releases.
+    // Dub vs sub. Only the real multi-audio spellings: a bare "multi"
+    // matches words like "multimedia".
     let is_dual = lower.contains("dual audio")
         || lower.contains("dual.audio")
         || lower.contains("dual-audio")
@@ -247,11 +220,7 @@ pub fn score_result_with_breakdown(
         || lower.contains("multi.audio")
         || lower.contains("multi-audio")
         || lower.contains("multiaudio");
-    // Match "dub"/"dubbed" only as whole words. The earlier `multi`
-    // tightening missed this companion case — bare contains("dub")
-    // would fire on "redub", "dubsoon", and any release tag whose bytes
-    // happened to include "dub". `english dub` stays as a literal
-    // substring because the space anchors it.
+    // `english dub` is a literal: the space anchors it.
     let is_dub = is_dual || DUB_RE.is_match(&lower) || lower.contains("english dub");
     if prefer_subs {
         if is_dub {
@@ -278,7 +247,7 @@ pub fn score_result_with_breakdown(
         add("Downloads", 5, Some(group_digits(r.downloads)));
     }
 
-    // Small batch bonus (under ~25GB).
+    // Compact batch bonus (under 25 GiB).
     if r.is_batch && r.size_bytes > 0 && r.size_bytes < 25 * 1024 * 1024 * 1024 {
         add("Compact batch", 10, Some("under 25 GiB".to_string()));
     }
@@ -286,10 +255,10 @@ pub fn score_result_with_breakdown(
     (total, parts)
 }
 
-/// [`score_result_with_breakdown`] for a torznab / newznab result, with
-/// the subs preference read from `opts`. `has_peers` is false for a
-/// Usenet result: an NZB has no seeders, and the seeder line is left
-/// out for it instead of costing it the "none" penalty.
+/// [`score_result_with_breakdown`] for a torznab / newznab result, subs
+/// preference from `opts`. `has_peers` is false for Usenet: an NZB has no
+/// seeders, so the seeder line is dropped rather than costing the "none"
+/// penalty.
 pub fn score_indexer_result(
     r: &SearchResult,
     opts: &SearchOptions,
@@ -309,12 +278,9 @@ pub fn score_indexer_result(
     (total, parts)
 }
 
-/// Rehydrate a `ClassificationResult` from the already-populated source
-/// fields on a `SearchResult`. The scraper stores `source` / `resolution`
-/// / `web_kind` as display strings plus `is_remux` / `is_bdmv` booleans;
-/// the CF evaluator wants the typed enums. `evidence` / `confidence` /
-/// `needs_review` / `decision_rule` aren't available at manual-search
-/// time, so they default — CF evaluation doesn't read them.
+/// A `ClassificationResult` rebuilt from a `SearchResult`'s display strings
+/// for the CF evaluator. Confidence, evidence and the decision rule are
+/// defaults: CF evaluation doesn't read them.
 fn classification_from_search_result(r: &SearchResult) -> ClassificationResult {
     let web_kind = if r.web_kind.is_empty() {
         WebKind::Unknown
@@ -334,18 +300,10 @@ fn classification_from_search_result(r: &SearchResult) -> ClassificationResult {
     }
 }
 
-/// Evaluate the compiled CF set against each result in `results`,
-/// adding matching CF contributions to both `result.score` and
-/// `result.score_breakdown`. Used by the manual-search path so the
-/// "why this score" expander shows CF deltas alongside the base rules.
-///
-/// `seadex_hashes` can be empty — the manual search has no series
-/// context, so SeaDex specs simply never fire. That's fine for now;
-/// the manual search isn't the SeaDex surface.
-///
-/// Appends one `ScoreComponent` per matching CF with a non-zero score,
-/// labeled `"CF: <name>"` so the UI can distinguish them from the
-/// base-score rules at a glance.
+/// Add each matching CF's score to `result.score` and push a `"CF: <name>"`
+/// breakdown entry, so manual search shows CF deltas beside the base rules.
+/// `seadex_hashes` may be empty (manual search has no series), and then
+/// SeaDex specs never fire.
 pub fn apply_cf_breakdown(
     results: &mut [SearchResult],
     cfs: &[CompiledCustomFormat],
@@ -356,10 +314,7 @@ pub fn apply_cf_breakdown(
     }
     for r in results.iter_mut() {
         let classification = classification_from_search_result(r);
-        // Borrowed ctx needs the result to live for the whole call,
-        // but we're about to mutate the result's score. Capture the
-        // breakdown first with an immutable borrow, drop it, then
-        // mutate.
+        // Compute the breakdown under a shared borrow before mutating the score.
         let (cf_total, breakdown) = {
             let ctx = EvalContext {
                 result: r,
@@ -470,8 +425,7 @@ mod tests {
 
     #[test]
     fn every_spelling_of_dual_audio_gets_the_audio_line() {
-        // `Dual-Audio` was the one spelling the marker list left out,
-        // though it took all three separators for multi audio.
+        // `Dual-Audio` was once missed.
         for title in [
             "[Arid] Show [Dual Audio][BDRip 1280x720 x264 FLAC]",
             "[Arid] Show [Dual.Audio][BDRip 1280x720 x264 FLAC]",
@@ -492,8 +446,6 @@ mod tests {
 
     #[test]
     fn breakdown_sum_equals_total_always() {
-        // Invariant: components[].delta.sum() == total_score.
-        // Exercise a handful of realistic shapes to pin it.
         let cases: Vec<(SearchResult, SearchOptions, bool)> = vec![
             (
                 result(150, "[SubsPlease] Frieren - 01 (1080p)"),
@@ -540,8 +492,6 @@ mod tests {
                 "invariant violated for {:?} — total={} sum={} parts={:?}",
                 r.title, total, sum, parts
             );
-            // Every component should have a non-zero delta (we don't
-            // emit no-op entries).
             for p in &parts {
                 assert_ne!(p.delta, 0, "zero-delta component: {:?}", p);
             }
@@ -565,37 +515,23 @@ mod tests {
         assert_eq!(scalar, breakdown_total);
     }
 
-    // ─── Boundary-pinning tests for `score_result_with_breakdown` ───
-    //
-    // Mutation-testing audit (mutants.out.pre-pull) found every comparison
-    // operator in the seeders ladder (lines 89/91/93/95), the downloads
-    // ladder (lines 211/217/223), and the compact-batch guard (line 232)
-    // survived a hostile mutation. Existing tests asserted the
-    // sum-of-deltas invariant but never that crossing a threshold
-    // produced a different score band — so `>` flipped to `<`/`==`/`>=`
-    // would not fail any test.
-    //
-    // Each rstest case below pins the value on each side of a threshold
-    // and asserts the resulting `ScoreComponent.delta` matches the band
-    // the production code intends. Showing each (input, expected_delta)
-    // case as its own test name makes mutation-testing failure messages
-    // point straight at the broken band. See mutants.out/PLAN.md Item 2.
+    // Boundary cases: each case sits on one side of a threshold, so a
+    // flipped comparison in a ladder fails a named case.
 
-    /// Find a component by label. None when the band's "no contribution"
-    /// case fires (e.g. zero-downloads doesn't push a Downloads entry).
+    /// `None` when the rule pushed no component.
     fn delta_of(parts: &[ScoreComponent], label: &str) -> Option<i32> {
         parts.iter().find(|c| c.label == label).map(|c| c.delta)
     }
 
     #[rstest]
-    #[case(0, -10)] // zero seeders penalty (else branch, line 98)
-    #[case(1, 10)] // r.seeders > 0 → +10 (line 95)
+    #[case(0, -10)] // zero seeders penalty
+    #[case(1, 10)] // r.seeders > 0 → +10
     #[case(10, 10)] // 10 is NOT > 10, still in the >0 band → +10
-    #[case(11, 20)] // crosses > 10 boundary → +20 (line 93)
+    #[case(11, 20)] // crosses > 10 boundary → +20
     #[case(50, 20)] // 50 is NOT > 50, still in the >10 band → +20
-    #[case(51, 25)] // crosses > 50 boundary → +25 (line 91)
+    #[case(51, 25)] // crosses > 50 boundary → +25
     #[case(100, 25)] // 100 is NOT > 100, still in the >50 band → +25
-    #[case(101, 30)] // crosses > 100 boundary → +30 (line 89)
+    #[case(101, 30)] // crosses > 100 boundary → +30
     fn seeders_band_pins_each_threshold_boundary(
         #[case] seeders: i32,
         #[case] expected_delta: i32,
@@ -612,19 +548,16 @@ mod tests {
     #[rstest]
     #[case(0, None)] // no Downloads component when below all thresholds
     #[case(1000, None)] // 1000 is NOT > 1000 — still no entry
-    #[case(1001, Some(5))] // crosses > 1000 → +5 (line 223)
+    #[case(1001, Some(5))] // crosses > 1000 → +5
     #[case(5000, Some(5))] // 5000 NOT > 5000, still in >1000 band
-    #[case(5001, Some(10))] // crosses > 5000 → +10 (line 217)
+    #[case(5001, Some(10))] // crosses > 5000 → +10
     #[case(10000, Some(10))] // 10000 NOT > 10000, still in >5000 band
-    #[case(10001, Some(15))] // crosses > 10000 → +15 (line 211)
+    #[case(10001, Some(15))] // crosses > 10000 → +15
     fn downloads_band_pins_each_threshold_boundary(
         #[case] downloads: i32,
         #[case] expected: Option<i32>,
     ) {
-        // Hold seeders constant in the +20 band so the rest of the
-        // breakdown is stable across cases — only the Downloads entry
-        // varies. Title is the same; opts() defaults are empty so the
-        // group/resolution/CF branches don't fire.
+        // Seeders held in one band so only the Downloads entry varies.
         let mut r = result(25, "[G] Show - 01.mkv");
         r.downloads = downloads;
         let (_total, parts) = score_result_with_breakdown(&r, &opts(), true);
@@ -636,28 +569,20 @@ mod tests {
         );
     }
 
-    /// 25 GiB — the literal upper bound on the compact-batch size guard
-    /// at line 232. Spelled out as a const so the mutation that flips
-    /// `*` to `+` (which collapses the constant to 25 + 1024 + 1024 +
-    /// 1024 = ~3K bytes) is observably broken even by the "1 byte"
-    /// boundary case below.
+    /// Spelled out so a mutation of `*` to `+` in the guard is caught even by
+    /// the 1-byte case.
     const TWENTY_FIVE_GIB: i64 = 25 * 1024 * 1024 * 1024;
 
     #[rstest]
-    // is_batch=false: never emits Compact Batch regardless of size.
-    // Pins the leading `r.is_batch &&` — `||` would let size_bytes
-    // alone trigger the bonus.
+    // Not a batch: never, whatever the size.
     #[case(false, 1, None)]
     #[case(false, 5_000_000_000, None)]
-    // is_batch=true with size_bytes=0: NOT > 0 → no emit. Pins the
-    // `r.size_bytes > 0` guard. Mutating `>` to `>=` would emit at 0.
+    // Size 0 is unknown.
     #[case(true, 0, None)]
-    // is_batch=true with size_bytes=1: just over 0, well under 25 GiB
-    // → emit.
     #[case(true, 1, Some(10))]
     // Just under 25 GiB (the upper bound) → emit.
     #[case(true, TWENTY_FIVE_GIB - 1, Some(10))]
-    // Exactly 25 GiB: NOT < 25 GiB → no emit. Pins `<` against `<=`.
+    // Exactly 25 GiB is out: `<`, not `<=`.
     #[case(true, TWENTY_FIVE_GIB, None)]
     // Over 25 GiB → no emit.
     #[case(true, TWENTY_FIVE_GIB + 1, None)]
@@ -678,22 +603,10 @@ mod tests {
         );
     }
 
-    // ─── Stretch tests from PLAN.md Item 2 deferred ─────────────────
-    //
-    // The original boundary-table tests pinned the seeders / downloads /
-    // compact-batch comparison ladders. These additions extend the
-    // coverage to the encoding-keyword chain, dual-audio detection,
-    // preferred-resolution match, and the legacy `score_result` wrapper.
-    // Each test isolates one branch so mutating one `||` to `&&` or
-    // dropping one `!` produces an observable score change.
+    // One branch per test, so a flipped `||` or dropped `!` changes a score.
 
     #[rstest]
-    // Each row is a release-title fragment that triggers ONE keyword
-    // arm in the encoding chain (lines 155-166). Using isolated
-    // fragments — rather than a soup of every keyword — pins each
-    // `||` operator: a mutation flipping one to `&&` would require
-    // ALL keywords in the chain, breaking the case that was relying
-    // on this single match.
+    // One keyword per case, so each `||` in the chain is pinned.
     #[case::ten_bit_word("[G] Show 01 10bit.mkv")]
     #[case::ten_bit_hyphen("[G] Show 01 10-bit.mkv")]
     #[case::x265("[G] Show 01 x265.mkv")]
@@ -706,10 +619,6 @@ mod tests {
     #[case::bracket_bd("[BD] Show 01.mkv")]
     #[case::paren_bd("(BD) Show 01.mkv")]
     fn encoding_keyword_each_alone_triggers_quality_bonus(#[case] title: &str) {
-        // Each isolated keyword must produce the +5 "Encoding / Source
-        // Quality" component. With seeders=0 (not in any seeder band),
-        // the only positive delta will be this bonus, plus -10 zero-
-        // seeders. Total should be -5.
         let mut r = result(0, title);
         r.is_batch = false;
         r.is_trusted = false;
@@ -727,11 +636,6 @@ mod tests {
 
     #[test]
     fn encoding_keyword_no_match_skips_quality_bonus() {
-        // Sanity: a release with NO encoding token in the title gets
-        // no Encoding component at all. Pins the negative case so the
-        // chain stays a guarded gate — without this, an `||` to `&&`
-        // mutation flipping every match arm to AND-required would
-        // never fire and look like a no-op.
         let r = result(0, "[G] Show 01 (1080p).mkv");
         let (_total, parts) = score_result_with_breakdown(&r, &opts(), true);
         assert!(
@@ -741,8 +645,7 @@ mod tests {
     }
 
     #[rstest]
-    // Each case isolates one of the six dual-audio variants at lines
-    // 182-187. Same `||`-chain shape as the encoding-keyword test.
+    // One case per dual-audio spelling.
     #[case::dual_audio_space("[G] Show 01 Dual Audio.mkv")]
     #[case::dual_audio_dot("[G] Show 01 Dual.Audio.mkv")]
     #[case::multi_audio_space("[G] Show 01 Multi Audio.mkv")]
@@ -761,10 +664,7 @@ mod tests {
     }
 
     #[rstest]
-    // The is_dub final assembly at line 193:
-    //     is_dual || DUB_RE.is_match(&lower) || lower.contains("english dub")
-    // Pin the two `||` operators by exercising each path individually
-    // without the dual-audio case (already covered above).
+    // `DUB_RE` and the literal `english dub`, each alone.
     #[case::dub_word("[G] Show 01 Dub.mkv")]
     #[case::dubbed_word("[G] Show 01 Dubbed.mkv")]
     #[case::english_dub_literal("[G] Show 01 English Dub.mkv")]
@@ -779,9 +679,6 @@ mod tests {
 
     #[test]
     fn dub_inverts_to_bonus_when_user_prefers_dubs() {
-        // prefer_subs=false flips the penalty into a bonus. Pin exact
-        // values on both sides so a `delete -` on either branch is
-        // observable (line 198 for the penalty side).
         let r = result(0, "[G] Show 01 English Dub.mkv");
 
         let (_, parts_subs) = score_result_with_breakdown(&r, &opts(), true);
@@ -800,13 +697,7 @@ mod tests {
     }
 
     #[rstest]
-    // Pin all three branches of `if !opts.preferred_resolution.is_empty()
-    // && r.resolution == opts.preferred_resolution` at line 135:
-    //   * empty preferred → no bonus regardless of release resolution
-    //     (catches `delete !`)
-    //   * non-empty preferred matching release → +20 (catches `==`/`!=`)
-    //   * non-empty preferred mismatched against release → no bonus
-    //     (catches `&&`/`||`)
+    // Empty preference, a match, and a mismatch.
     #[case::empty_preferred_skipped("", "1080p", false)]
     #[case::matching_preferred_adds_20("1080p", "1080p", true)]
     #[case::mismatched_preferred_skipped("720p", "1080p", false)]
@@ -839,9 +730,6 @@ mod tests {
 
     #[test]
     fn non_preferred_group_penalty_is_exactly_minus_15() {
-        // Pin line 121's `delete -` on -15. The release has a
-        // [Group] tag that's NOT in the preferred list, so the
-        // "Non-preferred group" branch fires.
         let mut r = result(50, "[OtherGroup] Show - 01.mkv");
         r.group = "OtherGroup".to_string();
         let opts_case = SearchOptions {
@@ -858,8 +746,6 @@ mod tests {
 
     #[test]
     fn no_group_tag_penalty_is_exactly_minus_10() {
-        // Pin line 128's `delete -` on -10. The release has an empty
-        // group field, so the "No group tag" branch fires.
         let mut r = result(50, "Show - 01.mkv");
         r.group = String::new();
         let opts_case = SearchOptions {
@@ -876,11 +762,6 @@ mod tests {
 
     #[test]
     fn score_result_wrapper_delegates_to_with_sub_pref_true() {
-        // Pin line 52's `pub fn score_result(...) -> i32` against the
-        // three return-substitution mutations (0 / 1 / -1). The wrapper
-        // is a one-liner — the cheapest assertion is "calling it
-        // produces the same value as calling the explicit prefer_subs
-        // form with true."
         let mut r = result(75, "[Group] Show - 01 (1080p) [BluRay].mkv");
         r.group = "Group".to_string();
         r.downloads = 3000;
@@ -892,8 +773,6 @@ mod tests {
         let via_wrapper = score_result(&r, &opts_case);
         let via_explicit = score_result_with_sub_pref(&r, &opts_case, true);
         assert_eq!(via_wrapper, via_explicit);
-        // And the value is non-trivial — replacing with 0/1/-1 would
-        // not match any of those.
         assert!(
             via_wrapper.abs() > 1,
             "wrapper score must be non-trivial (got {via_wrapper})"
@@ -913,9 +792,6 @@ mod tests {
 
     #[test]
     fn apply_cf_breakdown_appends_cf_prefixed_entries_and_bumps_score() {
-        // Compile a tiny CF that matches any release whose title
-        // contains "x265". Using the real parser so this test stays
-        // honest about how CF scoring actually fires.
         let cf = crate::services::custom_formats::compile_from_json(
             r#"{
                 "name": "x265 bonus",

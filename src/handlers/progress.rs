@@ -49,44 +49,22 @@ pub async fn poll_progress(
         .ok_or((StatusCode::NOT_FOUND, "unknown progress job"))
 }
 
-/// How often the SSE stream re-checks the registry for new events when
-/// no new events have arrived since the last poll. Same number as the
-/// frontend polling interval used by `ryokanProgressToast` (500 ms in
-/// `static/js/base.js`) so the perceived responsiveness matches; users
-/// migrating from the polling client to the SSE one shouldn't notice.
+/// How often the SSE stream re-checks the registry while idle, the same
+/// as the polling client's interval.
 ///
-/// Server-side polling instead of pub-sub via `Notify` is a deliberate
-/// simplicity trade-off — `ProgressRegistry`'s emit path stays
-/// unchanged, no broadcast plumbing, and the wakeup latency under
-/// 500 ms is below human-perceivable for toast updates. If the latency
-/// becomes a concern (e.g. the SSE endpoint gets reused for tighter
-/// real-time signals), swap to per-job `tokio::sync::Notify` here.
-/// Avoid "optimizing" with exponential backoff without measuring first.
-/// A long-running auto-search produces 120 wakeups across a minute of
-/// idle, which sounds like a lot but each wakeup is a `tokio::sleep`
-/// plus a quick mutex-guarded `Vec::skip(cursor).cloned()` over a
-/// typical 0–5-event buffer. Keepalive every `SSE_KEEPALIVE_INTERVAL`
-/// is the real proxy-disconnect backstop; the inner-poll cadence is
-/// only about user-visible latency on event arrival.
+/// Polling rather than a per-job `Notify` is deliberate: the emit path
+/// stays simple, and a wakeup is a sleep plus a short locked read of a
+/// few events. Measure before adding a backoff. The keepalive, not this,
+/// is what holds the connection through a proxy.
 const SSE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Cap on how long the stream waits for new events before sending a
-/// keepalive comment. Without this, a long-idle job (slow upstream
-/// auto-search) plus a corporate proxy with a 60 s read timeout would
-/// silently drop the SSE connection. Axum's `Sse::keep_alive` already
-/// emits keepalive comments at a configurable interval; we set it
-/// explicitly to 15 s so it always fires under the typical proxy
-/// idle timeout (30–60 s) but not so often it spams the wire.
+/// Keepalive comment interval, under a typical proxy's 30-60 s idle
+/// timeout, which would otherwise drop a long-idle stream.
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// State threaded through the `unfold`-based SSE generator.
-///
-/// `queue` carries events that came back in a single `registry.poll()`
-/// batch but haven't been yielded yet — the stream yields one item per
-/// poll, so a poll that returned 5 events drains across 5 stream
-/// iterations. `cursor` tracks how far we've read from the registry's
-/// buffer, `terminal_seen` ends the stream once the terminal event has
-/// been yielded.
+/// State of the `unfold`-based SSE generator. `queue` holds a poll's
+/// events not yet yielded (one per stream item), `cursor` how far the
+/// registry's buffer has been read, and `terminal_seen` ends the stream.
 struct SseStreamState {
     cursor: usize,
     queue: VecDeque<ProgressEvent>,
@@ -111,9 +89,8 @@ pub async fn stream_progress(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, &'static str)> {
-    // 404 the unknown-job case before opening the stream so callers
-    // get a synchronous failure to fall back on. After this point the
-    // SSE generator handles "job swept mid-stream" by closing.
+    // An unknown job is a 404 before the stream opens, so the page can
+    // fall back to polling. A job swept mid-stream closes it.
     if state.progress.poll(&job_id, 0).await.is_none() {
         return Err((StatusCode::NOT_FOUND, "unknown progress job"));
     }
@@ -129,12 +106,9 @@ pub async fn stream_progress(
         let registry = registry.clone();
         let job_id = job_id.clone();
         async move {
-            // End the stream once the terminal event has been yielded
-            // and any post-terminal queue items are drained.
             if s.terminal_seen && s.queue.is_empty() {
                 return None;
             }
-            // Drain queued events one per stream iteration.
             if let Some(ev) = s.queue.pop_front() {
                 let json = serde_json::to_string(&ev).unwrap_or_default();
                 let event = Event::default().event("progress").data(json);
@@ -143,9 +117,6 @@ pub async fn stream_progress(
                 }
                 return Some((Ok::<_, Infallible>(event), s));
             }
-            // Empty queue → poll registry until something arrives or
-            // the job ends. We loop on poll-then-sleep so the stream
-            // wakes promptly on new emits without blocking the runtime.
             loop {
                 let poll = match registry.poll(&job_id, s.cursor).await {
                     Some(p) => p,
@@ -163,8 +134,6 @@ pub async fn stream_progress(
                     }
                     return Some((Ok(event), s));
                 }
-                // Buffer is empty but the registry says terminal was
-                // already observed — close the stream cleanly.
                 if poll.terminal {
                     return None;
                 }
@@ -184,19 +153,13 @@ mod tests {
     use axum::body::to_bytes;
     use axum::response::IntoResponse;
 
-    /// Build a minimal `AppState` with a fresh progress registry.
-    /// Other state fields aren't touched by the SSE handler so we
-    /// reuse the test-support builder.
     async fn state_with_progress() -> AppState {
         let pool = crate::test_support::in_memory_pool().await;
         crate::test_support::build_test_app_state(pool, None)
     }
 
-    /// Pre-seed all events into the registry, THEN call the handler.
-    /// The stream should drain the buffer and close on the terminal
-    /// event without needing the test to keep emitting. This is the
-    /// minimum-viable assertion against the wire shape: events arrive,
-    /// terminal closes the stream.
+    /// Events emitted before the handler is called all arrive, and the
+    /// terminal one closes the stream.
     #[tokio::test]
     async fn stream_drains_buffered_events_and_closes_on_terminal() {
         let state = state_with_progress().await;
@@ -221,16 +184,12 @@ mod tests {
             "SSE responses must carry text/event-stream content-type"
         );
 
-        // Drain the body. The stream closes on terminal so this
-        // returns finite bytes — no timeout needed.
         let bytes = to_bytes(resp.into_body(), 64 * 1024)
             .await
             .expect("collect body");
         let body = String::from_utf8(bytes.to_vec()).expect("utf-8 body");
 
-        // Each event is `event: progress\ndata: <json>\n\n`. Three
-        // events plus axum's own framing should produce exactly three
-        // `data:` lines whose JSON parses to our event struct.
+        // Each event is `event: progress\ndata: <json>\n\n`.
         let data_lines: Vec<&str> = body
             .lines()
             .filter_map(|l| l.strip_prefix("data: "))
@@ -240,11 +199,7 @@ mod tests {
             3,
             "expected 3 events buffered before terminal; got body: {body}"
         );
-        // First and third events' shape — checking title is enough to
-        // confirm the JSON payload round-trips. Parse into
-        // `serde_json::Value` so the test doesn't force `Deserialize`
-        // onto the production `ProgressEvent` struct (it's serialize-
-        // only by design — server emits, never consumes).
+        // As `Value`: `ProgressEvent` is serialize-only by design.
         let first: serde_json::Value =
             serde_json::from_str(data_lines[0]).expect("first event parses");
         assert_eq!(first["title"], "Searching");
@@ -255,9 +210,8 @@ mod tests {
         assert_eq!(last["terminal"], true);
     }
 
-    /// Unknown job id should 404 synchronously rather than open a
-    /// stream that hangs. The frontend uses this synchronous failure
-    /// to fall back to the polling endpoint cleanly.
+    /// An unknown job id is a 404, not a stream that hangs: the page falls
+    /// back to polling on it.
     #[tokio::test]
     async fn stream_returns_404_for_unknown_job() {
         let state = state_with_progress().await;

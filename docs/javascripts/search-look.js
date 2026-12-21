@@ -1,14 +1,11 @@
 // The search dialog in the app's look.
 //
-// The dialog is a component of the docs theme's that keeps its styles
-// to itself (a shadow root), so the site's stylesheet cannot reach it:
-// from outside it takes only its four colors (ryokan.css sets them).
-// Its shape is given here, by adding a few rules inside it: the one
-// corner every rectangle in the app has, and a solid panel like the
-// app's dialogs in place of the see-through, blurred one. The rules
-// name no class of the component's, which are regenerated with each
-// release of the theme, only its structure; if that changes they stop
-// matching and the dialog falls back to the theme's own shape.
+// The theme's search dialog keeps its styles in a shadow root, so the
+// site stylesheet only reaches its four colors (set in ryokan.css). This
+// adds rules inside it: the app's 4px corner and a solid panel instead of
+// the blurred one. The rules match structure, not the component's
+// classes (regenerated each theme release). If the structure changes
+// they stop matching and the dialog falls back to the theme's shape.
 (function () {
     'use strict';
 
@@ -21,9 +18,8 @@
         'dialog > div + div { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; background-color: rgb(var(--color-background)) !important; border-color: rgb(var(--color-foreground) / 0.14) !important; }',
     ].join('\n');
 
-    // The component fills its root in when the search is first opened
-    // and may draw it again, so the rules are put back whenever they
-    // are found missing.
+    // The component fills its root on first open and may redraw it, so
+    // the rules are re-added whenever they go missing.
     function dress(host) {
         var root = host && host.shadowRoot;
         if (!root) return;

@@ -1,21 +1,11 @@
-//! Wiremock-driven coverage for the Sonarr/Radarr shim's resource-tier
-//! `add_series` / `add_movie` endpoints. Inline tests in
-//! `handlers/{sonarr,radarr}_compat/tests/{series,movie}.rs` cover the
-//! rest of the shim surface (lookup stub, list, get, update, command);
-//! this file fills in the most-hit Seerr path: `POST /series` and
-//! `POST /movie` with a valid TVDB/TMDB id mapped through anibridge.
+//! The Sonarr/Radarr shims' `POST /series` and `POST /movie`, the path
+//! Seerr hits most, with TVDB/TMDB ids mapped through anibridge. The rest
+//! of the shim surface is tested inline under
+//! `handlers/{sonarr,radarr}_compat/tests/`.
 //!
-//! Self-contained orchestration: anibridge's TVDB/TMDB index is seeded
-//! via `anibridge::seed_external_mappings_for_tests` (no on-disk
-//! cache fetch, no network), then AL's GraphQL detail endpoint is
-//! redirected to a wiremock server via `RYOKAN_ANILIST_API_BASE`.
-//! This is the same shape as `tests/external_sync_e2e.rs` and
-//! `tests/metadata_sync_e2e.rs` — three integration-test crates each
-//! get their own process so the env-var override doesn't bleed across
-//! workspace tests.
-//!
-//! Tests within this binary share an env-var serializer to keep the
-//! `RYOKAN_ANILIST_API_BASE` write race-free.
+//! anibridge is seeded with `anibridge::seed_external_mappings_for_tests`
+//! (no network), and AniList points at a wiremock via
+//! `RYOKAN_ANILIST_API_BASE`. Tests here serialize on `ENV_LOCK`.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -39,15 +29,12 @@ const RADARR_KEY: &str = "test-radarr-key-arr-e2e-1";
 
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-/// Send every provider request of this process to `mock`. The variables
-/// are never removed afterwards: an add starts the series' background
-/// metadata fetch, and one still running after its test would go to the
-/// real providers if the variables were gone. A late request from an
-/// earlier test finds a mock that has shut down, and nothing more.
+/// Sends every provider request of this process to `mock`. The variables
+/// are never removed: an add starts a background metadata fetch, and one
+/// outliving its test must hit a dead mock, not the real providers.
 fn point_providers_at(mock: &MockServer) {
-    // SAFETY: ENV_LOCK serializes env-var access within this binary;
-    // each `tests/*.rs` file is its own process, so cross-binary
-    // races aren't possible.
+    // SAFETY: ENV_LOCK serializes env access within this binary, and each
+    // `tests/*.rs` file is its own process.
     unsafe {
         std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
         std::env::set_var("JIKAN_API_BASE", mock.uri());
@@ -55,10 +42,8 @@ fn point_providers_at(mock: &MockServer) {
     }
 }
 
-/// AL Media-detail response. Self-contained shape (MOVIE format,
-/// `episodes: 1`, empty relations) so `metadata_sync::build_episode_cache`
-/// and `hydrate_relation_tree` don't fan out to Jikan or to extra AL
-/// queries.
+/// AL Media-detail response: MOVIE, `episodes: 1`, no relations, so the
+/// background metadata fetch doesn't fan out to more queries.
 fn media_detail_response(id: i64, title: &str) -> serde_json::Value {
     json!({
         "data": {
@@ -171,19 +156,16 @@ async fn sonarr_add_series_creates_db_row_and_returns_payload() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    // Response carries the Sonarr-shape payload built from the
-    // newly-inserted series row.
     assert_eq!(body["title"], "Seerr Add");
     assert_eq!(body["seriesType"], "anime");
 
-    // DB-side: the `series` row landed with the AL id from the mapping.
     let row = series::get_by_anilist_id(&db, 88888)
         .await
         .unwrap()
         .expect("series row should exist after add_series");
     assert_eq!(row.title_english, "Seerr Add");
     assert_eq!(row.format, "MOVIE");
-    // Monitor mode pinned to "all" because seasons[0].monitored=true.
+    // seasons[0].monitored=true gives "all".
     assert_eq!(row.monitor_mode, "all");
 
     anilist::reset_state_for_tests();
@@ -194,10 +176,8 @@ async fn sonarr_add_series_creates_db_row_and_returns_payload() {
 async fn sonarr_add_series_returns_400_when_no_mapping_and_no_title() {
     let _gate = ENV_LOCK.lock().await;
     anibridge::clear_cache_for_tests().await;
-    // Seed empty anibridge so lookup_by_tvdb / lookup_by_tmdb both
-    // return empty Vecs — the title-fallback branch fires, but with
-    // an empty `title` field the handler returns 400 before any AL
-    // call.
+    // No mappings sends the add to the title search, and an empty title
+    // is a 400 before any AL call.
     anibridge::seed_external_mappings_for_tests(&[], &[]).await;
 
     let db = in_memory_pool().await;
@@ -224,9 +204,8 @@ async fn sonarr_add_series_returns_400_when_no_mapping_and_no_title() {
 
 #[tokio::test]
 async fn sonarr_add_series_pins_monitor_mode_to_none_when_seerr_unmonitors() {
-    // Seerr can send `seasons: [{monitored: false}]` to add but not
-    // monitor. The handler maps that to MonitorMode::None on the
-    // upserted row.
+    // `seasons: [{monitored: false}]` adds without monitoring
+    // (MonitorMode::None).
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -293,10 +272,9 @@ async fn get_json(app: axum::Router, uri: &str, api_key: &str) -> serde_json::Va
 
 #[tokio::test]
 async fn sonarr_series_report_the_tvdb_id_seerr_resolves_them_by() {
-    // Seerr's Sonarr scan resolves every listed series by `tvdbId`, and
-    // asks `GET /series?tvdbId=` before declining a request whose show
-    // it didn't see. The shim reported the TMDB id there and ignored the
-    // filter, so every request Seerr sent was declined on the next scan.
+    // Seerr's Sonarr scan resolves every listed series by `tvdbId` and
+    // asks `GET /series?tvdbId=` before declining a request whose show it
+    // didn't see. A wrong id or an ignored filter declines every request.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -393,8 +371,8 @@ async fn a_series_added_in_ryokan_reports_its_mapped_tvdb_id() {
 
 #[tokio::test]
 async fn a_tvdb_id_that_only_matches_some_animes_tmdb_id_is_not_that_anime() {
-    // The TVDB-to-TMDB fallback read an unmapped TVDB id as a TMDB id,
-    // so a show the mappings don't know could add an unrelated anime.
+    // An unmapped TVDB id is never read as a TMDB id, which could add an
+    // unrelated anime.
     let _gate = ENV_LOCK.lock().await;
     anibridge::clear_cache_for_tests().await;
     anibridge::seed_external_mappings_for_tests(&[], &[(7070, 1, Some(55555), None)]).await;
@@ -428,9 +406,9 @@ async fn a_tvdb_id_that_only_matches_some_animes_tmdb_id_is_not_that_anime() {
 
 #[tokio::test]
 async fn a_show_the_mappings_lack_keeps_the_tvdb_id_seerr_added_it_under() {
-    // No mapping: the add finds the series by title, and the shim has
-    // nothing to report as its TVDB id but the one Seerr sent, which it
-    // now stores. Reported as 0, Seerr declined the request on its scan.
+    // No mapping: the add finds the series by title and stores the TVDB
+    // id Seerr sent, the only one it can report. Reported as 0, Seerr
+    // declines the request on its scan.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -490,11 +468,10 @@ async fn a_show_the_mappings_lack_keeps_the_tvdb_id_seerr_added_it_under() {
 
 #[tokio::test]
 async fn a_specials_entry_is_season_zero_of_its_show() {
-    // TVDB files OVAs and minis under season 0, Specials, which Seerr
-    // ignores. Clamped to 1, such an entry read as season 1 of its
-    // parent show, and an OVA with its files on disk marked that season
-    // Available. Season 0 is not an unscoped catch-all either: a
-    // request for a season the mappings lack used to add the OVA.
+    // TVDB files OVAs and minis under season 0 (Specials), which Seerr
+    // ignores. Reported as season 1, an OVA on disk would mark the parent
+    // show's season 1 Available. Season 0 is no catch-all either: a
+    // request for an unmapped season must not add the OVA.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -617,9 +594,8 @@ async fn seed_show_with_specials() {
 
 #[tokio::test]
 async fn a_specials_only_request_adds_the_specials_and_nothing_else() {
-    // A8-1. Seerr's "Specials" request monitors season 0 alone. The
-    // season filter skipped season 0, the request read as "no season",
-    // and every entry of the show was added, monitored.
+    // Seerr's "Specials" request monitors season 0 alone. Read as "no
+    // season", it would add and monitor every entry of the show.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -666,9 +642,8 @@ async fn a_specials_only_request_adds_the_specials_and_nothing_else() {
 
 #[tokio::test]
 async fn a_request_naming_no_season_adds_the_seasons_without_the_specials() {
-    // A8-1, the other half: with no `seasons` at all the add resolves
-    // the whole show. That is its regular seasons; the Specials are
-    // separate entries nobody asked for.
+    // With no `seasons` at all the add takes the show's regular seasons,
+    // not the Specials.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -711,9 +686,9 @@ fn seerr_request(tvdb_id: i64, monitored_seasons: &[i32]) -> serde_json::Value {
 
 #[tokio::test]
 async fn a_request_for_several_seasons_adds_and_monitors_each() {
-    // Seerr sends one POST for a request of several seasons, each of
-    // them monitored. Read as "the highest one", seasons 1 to N-1 were
-    // never added and stayed Processing in Seerr for good.
+    // Seerr sends one POST for a request of several seasons, each
+    // monitored. Every one is added, not just the highest, or the rest
+    // stay Processing in Seerr for good.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -759,9 +734,8 @@ async fn a_request_for_several_seasons_adds_and_monitors_each() {
 
 #[tokio::test]
 async fn a_request_for_a_series_already_here_keeps_its_monitor_choices() {
-    // The series is in the library under Missing Episodes with an
-    // episode the user turned off by hand. A Seerr request for its
-    // season used to set it to All Episodes and rebuild every row.
+    // A series under Missing Episodes with an episode turned off by hand:
+    // a Seerr request for its season keeps the mode and the rows.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -833,10 +807,8 @@ async fn a_request_for_a_series_already_here_keeps_its_monitor_choices() {
 
 #[tokio::test]
 async fn a_series_added_by_request_gets_its_metadata_fetched() {
-    // An add from the Add New page starts the series' metadata fetch,
-    // air dates and classify scan. A Seerr add wrote the row and
-    // stopped: no cached detail, no episode list and nothing on the
-    // calendar until the 12-hour sweeps came round.
+    // A shim add starts the metadata fetch, air dates and classify scan
+    // as the Add New page does, not just the row.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -917,9 +889,8 @@ async fn a_show_mapped_only_under_specials_still_resolves_without_a_season() {
 #[tokio::test]
 async fn a_later_request_never_moves_a_series_to_another_season() {
     // Season 1 is added under (4242, 1). Seerr then asks for season 2,
-    // which the mappings don't know yet: the title search lands on the
-    // season 1 row, and storing the request's ids there moved it to
-    // season 2 for good, out of the season 1 request's sight.
+    // which the mappings don't know: the title search lands on the
+    // season 1 row, and the request's ids must not be stored over it.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -982,9 +953,9 @@ async fn a_later_request_never_moves_a_series_to_another_season() {
 
 #[tokio::test]
 async fn an_id_is_not_resolved_by_guesswork_while_the_mappings_are_down() {
-    // A8-5. No mappings in memory, none on disk, and the download
-    // failing: every id read as "unmapped", so lookups answered a stub
-    // and adds went to the title search and took AniList's first hit.
+    // No mappings in memory or on disk and the download failing: ids are
+    // unknown, not unmapped, so the shim answers 503 rather than a stub or
+    // AniList's first title-search hit.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -1115,9 +1086,9 @@ async fn radarr_add_movie_creates_db_row_and_returns_payload() {
 
 #[tokio::test]
 async fn radarr_resolves_a_movie_id_among_the_movies_never_the_shows() {
-    // A8-2. TMDB numbers movies and shows separately. Movie 8080 is
-    // AniList 71002; an unrelated series has TMDB *show* id 8080. The
-    // shim read the show table, so this request added the series.
+    // TMDB numbers movies and shows separately. Movie 8080 is AniList
+    // 71002; an unrelated series has TMDB show id 8080, which must not be
+    // read for a movie.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -1275,7 +1246,7 @@ async fn radarr_add_movie_pins_monitor_mode_to_none_when_seerr_unmonitors() {
     anibridge::clear_cache_for_tests().await;
 }
 
-// ─── #292: AniList entries sharing a MAL id ─────────────────────────
+// ─── AniList entries sharing a MAL id ──────────────────────────────
 
 /// MAL 61469's own detail, what the shims fall back to while AniList
 /// is down. AniList splits it into Steel Ball Run's 1st STAGE (190327)

@@ -2,11 +2,9 @@ use super::*;
 use std::collections::HashMap;
 use std::io::Read;
 
-/// `create_backup` and `stage_restore` take the process-wide
-/// [`BACKUP_LOCK`] with `try_lock` and answer `Busy` when it is held.
-/// Tests that share a process (plain `cargo test`; nextest gives each
-/// its own) would trip over each other, so the two wrappers below,
-/// which shadow the real functions for this module, run one at a time.
+/// The real functions answer `Busy` when [`BACKUP_LOCK`] is held, so under
+/// plain `cargo test` (one process) the wrappers below, which shadow them
+/// here, run one at a time.
 pub(crate) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn create_backup(
@@ -46,9 +44,8 @@ fn temp_paths(tag: &str) -> BackupPaths {
     }
 }
 
-/// A migrated, file-backed pool at `paths.db_path`. File-backed on
-/// purpose: `VACUUM INTO` writes nothing for sqlx's shared in-memory
-/// database, and production is a file anyway.
+/// A migrated pool at `paths.db_path`. File-backed: `VACUUM INTO` writes
+/// nothing for sqlx's shared in-memory database.
 async fn pool_at(paths: &BackupPaths) -> SqlitePool {
     let pool = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", paths.db_path.display()))
         .await
@@ -120,8 +117,7 @@ async fn backup_holds_manifest_db_key_and_recent_writes() {
     let parsed: BackupManifest = serde_json::from_slice(&entries["manifest.json"]).unwrap();
     assert_eq!(parsed, manifest);
 
-    // The snapshot is a real database carrying the row written just
-    // before the backup: VACUUM INTO, not a stale file copy.
+    // Carries the row written just before the backup (no stale copy).
     let extracted = paths.data_dir.join("extracted.db");
     fs::write(&extracted, &entries["ryokan.db"]).unwrap();
     let copy = open_file_db(&extracted).await;
@@ -221,9 +217,8 @@ async fn sanitized_backup_omits_key_and_hostname_and_trims_logs() {
 async fn busy_lock_refuses_a_second_backup() {
     let paths = temp_paths("busy");
     let db = pool_at(&paths).await;
-    // Held for the whole test: while this test holds the real lock,
-    // no other test may start a backup. The real function is called
-    // directly because the wrapper would wait on `SERIAL` forever.
+    // Holds the real lock, so call the real function: the wrapper would
+    // wait on `SERIAL` forever.
     let _serial = SERIAL.lock().await;
     let _held = BACKUP_LOCK.lock().await;
     let err = super::create_backup(
@@ -429,10 +424,8 @@ async fn stage_restore_rejects_non_backups_and_newer_schemas() {
 
 #[tokio::test]
 async fn a_backup_from_a_database_with_more_migrations_is_refused() {
-    // Dogfood a7. The gate above only ever saw hand-written manifests:
-    // a real backup carried `max_migration_id: 0` whatever the
-    // database held, and the running side read 0 too, so a backup from
-    // a newer build of the same version string staged and applied.
+    // A real backup's manifest, not a hand-written one, against a build
+    // with the same version string.
     let paths = temp_paths("newer-ledger");
     let db = pool_at(&paths).await;
     let backup_dir = paths.data_dir.join("backups");
@@ -543,9 +536,7 @@ fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
     assert_eq!(fs::read(&paths.key_path).unwrap(), vec![9u8; 32]);
     assert!(paths.artwork_dir.join("blobs/bb.jpg").is_file());
     assert!(!paths.artwork_dir.join("blobs/aa.jpg").exists());
-    // o19: the cache that was replaced stayed beside the new one as
-    // `artwork.pre-restore-<ts>`, read by nothing, named nowhere and
-    // never removed (gigabytes on a real library, once more a restore).
+    // The replaced cache doesn't stay behind as `artwork.pre-restore-<ts>`.
     let old_caches: Vec<_> = fs::read_dir(paths.artwork_dir.parent().unwrap())
         .unwrap()
         .filter_map(|e| e.ok())
@@ -729,11 +720,10 @@ async fn stage_restore_refuses_links_bad_keys_and_foreign_schema_objects() {
         "views, triggers",
     );
 
-    // 4. The same purge-survivors, each in a shape the label check above
-    //    missed: a trigger stored as `Trigger` (SQLite loads the type
-    //    case-insensitively, so it fires), a virtual table (stored as
-    //    `table`), and a plain table whose foreign key into `sessions`
-    //    made the ignored `DELETE FROM sessions` fail.
+    // 4. Purge survivors a plain label check misses: a trigger stored as
+    //    `Trigger` (the type loads case-insensitively), a virtual table
+    //    (stored as `table`), and a foreign key into `sessions` that
+    //    makes the delete fail.
     sqlx::query("INSERT INTO users (username, password_hash) VALUES ('u', 'h')")
         .execute(&db)
         .await
@@ -795,10 +785,9 @@ async fn stage_restore_refuses_links_bad_keys_and_foreign_schema_objects() {
 
 #[tokio::test]
 async fn a_sanitized_backup_with_redacted_sessions_restores_to_first_run_setup() {
-    // Sanitized backups made before every snapshot dropped its sessions
-    // hold the admin's session as `[REDACTED-session-N]`. Restoring one
-    // left the admin with an emptied hash instead of sending the first
-    // page load to /setup.
+    // Older sanitized backups hold the admin's session as
+    // `[REDACTED-session-N]`. The restore must send the first page load
+    // to /setup, not leave an admin with an emptied hash.
     let paths = temp_paths("sanitized-sessions");
     let db = pool_at(&paths).await;
     sqlx::query("INSERT INTO users (username, password_hash) VALUES ('admin', 'h')")
@@ -887,8 +876,7 @@ fn extraction_caps_read_the_pax_size_not_the_header() {
         Ok(()) => panic!("expected Invalid({needle}), got an extracted archive"),
     };
 
-    // A 2 MiB manifest behind a ustar size of 0 passed the 1 MiB cap and
-    // was unpacked whole.
+    // A 2 MiB manifest behind a ustar size of 0 must hit the 1 MiB cap.
     let mut manifest = b"{}".to_vec();
     manifest.resize(2 << 20, b' ');
     let big_manifest = paths.data_dir.join("big-manifest.tar.gz");
@@ -941,8 +929,7 @@ async fn snapshots_and_staged_files_are_owner_only() {
         .map(|e| e.header().mode().unwrap() & 0o777);
     assert_eq!(db_mode, Some(0o600));
 
-    // An archive whose headers say 0644 (one made before the snapshot
-    // was created owner-only) still stages owner-only.
+    // Headers saying 0644 (an older backup) still stage owner-only.
     let manifest = BackupManifest {
         ryokan_version: env!("CARGO_PKG_VERSION").to_string(),
         backup_timestamp: 1,
@@ -972,8 +959,7 @@ async fn snapshots_and_staged_files_are_owner_only() {
 
 #[tokio::test]
 async fn work_databases_open_under_a_data_dir_with_url_characters() {
-    // A formatted `sqlite://` URL cut the path at `?` and decoded `%41`
-    // to `A`, so the snapshot could not be opened and every backup failed.
+    // A `sqlite://` URL would cut the path at `?` and decode `%41` to `A`.
     let paths = temp_paths("url?chars%41");
     let db = SqlitePool::connect_with(
         sqlx::sqlite::SqliteConnectOptions::new()
@@ -1010,12 +996,8 @@ async fn work_databases_open_under_a_data_dir_with_url_characters() {
     cleanup(&paths);
 }
 
-/// o19: "Back up now" awaited the backup in the request. A request
-/// dropped before it ended (the page left, a proxy's timeout) dropped
-/// the backup's future with it: the lock was released while the archive
-/// was still being written, and the snapshot in the work dir, a whole
-/// copy of the database with every stored credential, stayed there
-/// until the next start.
+/// A dropped caller must not release the lock mid-write or strand the
+/// snapshot in the work dir.
 #[tokio::test]
 async fn a_backup_whose_caller_goes_away_still_finishes_and_tidies_up() {
     let paths = temp_paths("dropped");
@@ -1048,10 +1030,8 @@ async fn a_backup_whose_caller_goes_away_still_finishes_and_tidies_up() {
     cleanup(&paths);
 }
 
-/// o19: a backup cut by a stop leaves its `.partial` in the backup
-/// folder, and nothing removed one: the listing does not show it and
-/// the pruning does not count it. The next backup clears what the last
-/// one left, and nothing else in the folder.
+/// The next backup clears a `.partial` a cut backup left, and nothing
+/// else in the folder.
 #[tokio::test]
 async fn a_stale_partial_in_the_backup_folder_goes_with_the_next_backup() {
     let paths = temp_paths("partial");
@@ -1091,10 +1071,6 @@ async fn a_stale_partial_in_the_backup_folder_goes_with_the_next_backup() {
     cleanup(&paths);
 }
 
-/// o19: the task row is marked `running` before the snapshot is taken,
-/// so every folder backup held its own run as still going, and a
-/// restore of it showed the Backup task as "interrupted by process
-/// restart" although that very run had written the archive.
 #[tokio::test]
 async fn the_snapshot_does_not_say_its_own_backup_is_still_running() {
     let paths = temp_paths("own-row");
@@ -1164,12 +1140,8 @@ fn work_dir_listing(paths: &BackupPaths) -> Vec<String> {
         .collect()
 }
 
-/// A download's request can end while the snapshot is still being
-/// taken: the tab is closed, or a proxy gives up, since nothing reaches
-/// the browser until the archive is whole. The backup goes on to its
-/// end, and used to write the finished archive, database and encryption
-/// key, into a folder the dropped request had already removed and
-/// nothing else would before the next start.
+/// A download's request can go away while the snapshot is taken; the
+/// backup runs on and must not leave its archive (key included) behind.
 #[tokio::test]
 async fn a_download_whose_request_goes_away_leaves_no_archive() {
     let paths = temp_paths("dropped-download");
@@ -1193,8 +1165,7 @@ async fn a_download_whose_request_goes_away_leaves_no_archive() {
         return;
     }
 
-    // The backup that went on holds the lock until it is done, and its
-    // folder goes as its task ends, a moment later.
+    // The lock frees when the backup ends; its folder goes a moment later.
     let _free = BACKUP_LOCK.lock().await;
     let mut left = work_dir_listing(&paths);
     for _ in 0..100 {
@@ -1269,10 +1240,8 @@ async fn a_download_s_folder_lasts_as_long_as_its_answer() {
     cleanup(&paths);
 }
 
-/// A leftover `.partial` is near the size of a whole archive, so on a
-/// tight disk it is the reason there is no room for the next backup.
-/// The room was measured first and the leftover removed after, so every
-/// later backup was refused and the leftover stayed for good.
+/// On a tight disk a near-full-size leftover `.partial` is why there is no
+/// room, so it must go before the room is measured.
 #[tokio::test]
 async fn a_stale_partial_goes_before_the_room_is_measured() {
     let paths = temp_paths("partial-no-room");

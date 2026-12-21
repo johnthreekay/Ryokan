@@ -1,12 +1,8 @@
 {% import "ui.html" as ui %}
-        {# Hidden inputs preserve the legacy single-slot config columns
-           through the bulk Settings POST so the parser doesn't drop the
-           values. Multi-client routing reads from `download_clients` /
-           `indexers.download_client_id` / `config.nyaa_download_client_id`
-           instead, but the legacy columns are kept as a one-release
-           rollback hatch (a follow-up will strip them entirely). Their
-           passwords are never sent to the browser: the save keeps
-           what is stored. #}
+        {# Hidden inputs carry the legacy single-slot download-client columns
+           through the save so the form parser keeps their values. Routing reads
+           `download_clients` and the indexer and Nyaa pins instead. Their
+           passwords are never sent: the save keeps what is stored. #}
         <input type="hidden" name="active_client" value="{{ config.active_client }}">
         <input type="hidden" name="qbit_url" value="{{ config.qbit_url }}">
         <input type="hidden" name="qbit_user" value="{{ config.qbit_user }}">
@@ -25,9 +21,9 @@
         <input type="hidden" name="rtorrent_download_path" value="{{ config.rtorrent_download_path }}">
 
         <div class="cf-section">
-            {# #315: one connection, three kinds. The ids, field names and
+            {# One connection, three server kinds. Ids, field names and
                endpoints keep the `jellyfin` name; `media_server_kind` says
-               which server the URL and key belong to. #}
+               which server it is. #}
             <h3>Media Server <span id="jellyfin-health" class="form-hint"></span></h3>
             <div class="form-row">
                 {% call ui::field("Type", for_id = "media_server_kind") %}
@@ -58,12 +54,11 @@
                         hx-disable="this">Refresh Library</button>
                 <span id="jellyfin-test-result" class="form-hint" aria-live="polite"></span>
             </div>
-            {# The files Ryokan writes for the server to read a series
-               by: NFOs, or Plex's `.plexmatch`. The row is named for
-               the saved Type here, and `settings_form.js` renames it
-               from the picked option when the Type changes. The hidden
-               field says the box was on the page (an unticked box posts
-               nothing). #}
+            {# The files Ryokan writes for the server to read a series by (NFOs,
+               or Plex's `.plexmatch`). The row is named for the saved Type and
+               renamed when the Type changes (`settings_form.js`). The hidden
+               field says the box was on the page, since an unticked box posts
+               nothing. #}
             {% let files_switch %}{{ crate::services::jellyfin::MediaServerKind::parse(config.media_server_kind).files_switch_label() }}{% endlet %}
             <input type="hidden" name="write_nfo_files_shown" value="1">
             <div class="setting-rows">
@@ -113,24 +108,10 @@
             {% endcall %}
         {% endcall %}
 
-        {# Issue #62 — External account linkage. Same fieldset
-           + form-group + settings-inline-actions vocabulary as every
-           other section in this tab (Download Client, qBit, Jellyfin,
-           Seerr) so the page reads as one rhythm. The structural
-           flow from the PR-E redesign is preserved — provider
-           identity → sync state → banners → prefs → skip-watched →
-           interval → actions — but rebuilt entirely from the
-           connections-tab primitives. No bespoke card surface. #}
         <div class="cf-section">
-            {# Legend health badge — same visual primitive
-               qBittorrent / Jellyfin / Deluge / Transmission /
-               rTorrent use. Server-rendered (we have the data; JS
-               on the other sections fills theirs because they
-               require a live network probe). The badge color
-               encodes connection state:
-                 • green (.log-badge-info)  → linked + auth healthy
-                 • red   (.log-badge-error) → linked + re-link required
-                 • neutral (.log-badge)     → not linked #}
+            {# Health badge, server-rendered (the other sections probe live from
+               script): green when linked and healthy, red when a re-link is
+               needed, neutral when not linked. #}
             <h3>
                 External Accounts
                 {% match external_account %}
@@ -145,10 +126,7 @@
             </h3>
             {% match external_account %}
                 {% when Some with (acct) %}
-                    {# Banners — sticky flags cleared on the next
-                       successful sync. Sized + spaced like Seerr's
-                       intro paragraph so they sit naturally inside
-                       the fieldset. #}
+                    {# Sticky flags, cleared by the next successful sync. #}
                     <div class="ext-alert ext-alert-error" role="alert" data-ext-auth-banner {% if !acct.last_sync_auth_failed %}hidden{% endif %}>
                         <strong>Re-link required.</strong>
                         Your {{ acct.provider_label }} authentication has expired or was revoked. Sync stopped working until you unlink and link again.
@@ -160,19 +138,11 @@
                     </div>
                     {% endif %}
 
-                    {# Import-list checkboxes. Wrap-flex so 2-3 fit
-                       per row on a wide viewport, falling back to
-                       one-per-row on narrow without a separate media
-                       query — same physical pattern as the existing
-                       checkbox-row primitive, just laid out
-                       horizontally inside one form-group. #}
-                    {# The account's options are saved with the form,
-                       like everything else on the page. They used to
-                       save the moment one was ticked, with no word that
-                       they had, beside a sync interval that waited for
-                       Save. An unticked box posts nothing, so this
-                       field is what tells the save the options were on
-                       the page at all. #}
+                    {# Wrapping flex: two or three per row on a wide window, one
+                       per row on a narrow one. #}
+                    {# The account's options save with the form. An unticked box
+                       posts nothing, so this field tells the save the options
+                       were on the page. #}
                     <input type="hidden" name="ext_prefs" value="1">
                     <div class="form-group">
                         <label>Import lists</label>
@@ -206,11 +176,8 @@
                         {% endcall %}
                     </div>
 
-                    {# #62 — sync cadence. Range: 15 minutes to
-                       7 days (10080 minutes). Saved as part of the
-                       outer Save Settings button (resolver coerces
-                       out-of-range values back to the 30-minute
-                       default). #}
+                    {# 15 minutes to 7 days; the save resets an out-of-range
+                       value to 30. #}
                     {% call ui::field("Sync interval (minutes)", for_id = "external_sync_interval_minutes") %}
                         <input type="number"
                                id="external_sync_interval_minutes"
@@ -221,19 +188,12 @@
                                value="{{ config.external_sync_interval_minutes }}">
                     {% endcall %}
 
-                    {# Same .settings-inline-actions row qBit/Jellyfin
-                       use for their Test buttons. Sync now is the
-                       primary; Unlink is secondary. The trailing
-                       form-hint mirrors the Test-result span pattern
-                       — gives the user one more place to see auto-sync
-                       interval + last-sync at a glance. #}
                     <div class="settings-inline-actions">
                         <button type="button" class="btn btn-primary" onclick="syncWatchListNow()">Sync now</button>
-                        {# Unlink asks first, through the shared confirm
-                           dialog (`data-ryokan-confirm-*`), and reloads
-                           once the server has done it, since the whole
-                           card changes. A button and not a form: this
-                           partial sits inside the Integrations form. #}
+                        {# Unlink confirms through the shared dialog
+                           (`data-ryokan-confirm-*`) and reloads once done,
+                           since the whole card changes. A button, not a form:
+                           this partial sits inside the Integrations form. #}
                         <button type="button" class="btn btn-secondary"
                                 hx-post="/settings/oauth/unlink"
                                 hx-swap="none"
@@ -244,16 +204,10 @@
                                 hx-on::after:request="if (event.detail.ctx.response.status < 400) window.location.reload()"
                                 hx-on::response:error="window.ryokanToast({kind: 'error', title: 'Account not unlinked', body: 'The account could not be unlinked. It is still linked.'})"
                                 hx-on::error="window.ryokanToast({kind: 'error', title: 'Account not unlinked', body: 'The server could not be reached. The account is still linked.'})">Unlink</button>
-                        {# Auto-syncs + last-sync hint. The last-sync
-                           span is a `data-ts` element like every
-                           other "time ago" in the app: base.js draws
-                           it ("4m ago"), sets the exact time as its
-                           tooltip and keeps it ticking (base.css
-                           keeps a `data-ts` element invisible until it
-                           has, so the server's label inside is only
-                           what a reader of the source sees). When
-                           `last_sync_unix_ts` is None
-                           there is no span and "Never" stays. #}
+                        {# The last-sync span is a `data-ts` element: base.js
+                           draws it ("4m ago"), sets the exact time as its
+                           tooltip and keeps it ticking. With no last sync there
+                           is no span and "Never" stays. #}
                         <span class="form-hint">
                             Auto-syncs every {{ config.external_sync_interval_minutes }} min. Last sync:
                             {% match acct.last_sync_unix_ts %}
@@ -265,10 +219,6 @@
                         </span>
                     </div>
                 {% when None %}
-                    {# Unlinked: a single form-group whose action row
-                       carries both Link buttons, mirroring how the
-                       Sonarr/Radarr fieldsets present their enable
-                       checkbox at the top. #}
                     {% call ui::field("Provider") %}
                         <div class="settings-inline-actions">
                             <button type="button" class="btn btn-primary" onclick="startExternalAccountLink('anilist')">Link AniList</button>
@@ -276,11 +226,9 @@
                         </div>
                     {% endcall %}
             {% endmatch %}
-            {# Shown once the list has a use: an account is linked, or a
-               series is already on it (an exclusion recorded before the
-               account was unlinked still needs its "Allow again"). The
-               field is a partial of its own, which "Allow again"
-               answers with: see its comment. #}
+            {# Shown once the list has a use: an account is linked, or an
+               exclusion remains (it still needs its "Allow again"). The field
+               is its own partial, which "Allow again" answers with. #}
             {% let show_sync_exclusions = external_account.is_some() || !sync_exclusions.is_empty() %}
             {% let exclusion_notice = "" %}
             {% let exclusion_notice_kind = "" %}

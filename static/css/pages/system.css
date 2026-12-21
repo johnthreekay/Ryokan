@@ -1,20 +1,15 @@
-/* pages/system.css — auto-split from style.css. */
+/* The System pages: Logs, RSS, Tasks, Needs Review, Notifications,
+   Backup, Misgrabs. */
 
 /* ── Logs ─────────────────────────────────────────────────────────
-   The Search page's shape (pages/search.css), since it is the same
-   kind of page: a search box with its filters, a line that counts the
-   results, a table the page itself scrolls, the pager. The form's
-   fields are `.search-bar`'s and the table is `.results-table`; what
-   is here is the layout of this form and the log's own columns.
-
-   It was a row of toolbar-size filters with a search button, over a
-   table in a box that scrolled on its own inside the page. */
+   Shaped like the Search page (`.search-bar`, `.results-table`). Only
+   this form's layout and the log's columns are here. */
 .logs-page {
     container: logs / inline-size;
 }
 
-/* The box takes the line and the two lists sit beside it where there
-   is room, under it where there is not (the Search form's rule). */
+/* The two lists sit beside the box where there is room, else under
+   it. */
 .logs-search {
     display: grid;
     max-width: 1052px;
@@ -46,8 +41,7 @@
     }
 }
 
-/* The page links under the log: the app's pager (base.css) with a
-   "Page [n] of N" box at its end, on the toolbar field recipe. */
+/* The pager's "Page [n] of N" box. */
 .logs-jump {
     display: flex;
     align-items: center;
@@ -80,9 +74,8 @@
     border-color: var(--accent);
 }
 
-/* The log's columns. Widths with the padding in them (the results
-   table's layout is fixed); the message takes the rest. A log is read
-   down a long list, so its rows are closer set than a search result's. */
+/* Column widths include padding (fixed layout). The message takes the
+   rest. Rows are set closer than search results. */
 .log-table td {
     padding: 8px 10px;
 }
@@ -118,9 +111,7 @@
     overflow-wrap: anywhere;
 }
 
-/* What the entry carries beside its message (a path, an id, an
-   error): one line in the mono face, opened to its whole length under
-   the pointer. */
+/* An entry's detail: one mono line, shown whole on hover. */
 .log-detail {
     display: block;
     margin-top: 2px;
@@ -137,9 +128,8 @@
     word-break: break-word;
 }
 
-/* The copy button: a quiet icon at the row's end, shown while the row
-   is pointed at or the button has the keyboard. Where there is no
-   pointer to hover with it is always there. */
+/* The copy button shows on row hover or focus, and always where there
+   is no hover. */
 .log-table .log-col-copy {
     width: 44px;
     padding-top: 4px;
@@ -184,17 +174,9 @@
 }
 
 .rss-reason-cell {
-    /* Pre-fix this was `min-width: 420px`, which combined with
-     * the Time/Series/Release/Decision columns' natural widths
-     * pushed the whole table past the viewport on the System →
-     * RSS tab. Browser-level horizontal scroll is the wrong
-     * affordance for a tabular wall-of-rows — the user has to
-     * scroll horizontally on every row to see the reason, which
-     * is exactly the column they came here to read. The reason
-     * text already has `white-space: pre-wrap` + `word-break:
-     * break-word` so it wraps cleanly into a narrow column.
-     * Keep a soft floor so a short reason like "below seed
-     * threshold" doesn't squish to a 1-word-per-line strip. */
+    /* A soft floor: the reason wraps rather than widening the table
+     * past the window, but a short one doesn't squeeze to a word per
+     * line. */
     min-width: 200px;
 }
 
@@ -204,11 +186,7 @@
     line-height: 1.45;
 }
 
-/* Release column wraps long release titles instead of forcing the
- * column wider. Same justification as the reason cell: horizontal
- * scroll on a per-row table is the wrong affordance. The release
- * title was the dominant width-forcer alongside the reason cell's
- * old 420px min — wrap both and the table fits in viewport. */
+/* Long release titles wrap instead of widening the table. */
 #rss-decision-table td:nth-child(3) {
     word-break: break-word;
     max-width: 360px;
@@ -233,13 +211,9 @@
     --tag-color: var(--blue);
 }
 
-/* The task table's columns (the results table's layout is fixed, so
-   the widths carry the padding): the result takes what is left. The
-   table measures its own column (`.tasks-page`, static/AGENTS.md
-   "Layout by the room there is"), not the window: its fixed widths
-   came to 706px and it only changed shape at a 640px window, so in
-   between the Result column shrank to nothing (a 980px window with the
-   sidebar docked) and Run now went off the right edge (700px). */
+/* Task table. Widths include padding (fixed layout); the result takes
+   the rest. The rules query the page column (`.tasks-page`), not the
+   window, since the docked sidebar changes the room. */
 .tasks-page {
     container: tasks / inline-size;
 }
@@ -268,8 +242,7 @@
 .task-detail-text {
     overflow-wrap: anywhere;
     word-break: break-word;
-    /* A backup path or a long error can run to 15 lines in this column;
-       show three and keep the whole text on the cell's tooltip. */
+    /* Clamp to three lines. The cell's tooltip has the whole text. */
     display: -webkit-box;
     -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
@@ -279,7 +252,6 @@
     white-space: nowrap;
 }
 
-/* A status pill stands on the line over the run's detail. */
 .task-detail-cell .pill {
     margin-bottom: 4px;
 }
@@ -288,8 +260,7 @@
     margin-left: 6px;
 }
 
-/* A middling column: the name and the schedule give some of their
-   width to the result. */
+/* Medium width: name and schedule give width to the result. */
 @container tasks (max-width: 959px) {
     .task-table .task-name {
         width: 220px;
@@ -300,10 +271,9 @@
     }
 }
 
-/* In a narrow column a task is a block, not a row squeezed into five
-   columns: its name with Run now beside it, then the schedule, the
-   last run and what the run said. The heading row is gone there, so
-   the last run says what it is. */
+/* Narrow: each task is a block (name with Run now, then schedule,
+   last run and result). The heading row is hidden, so the last run
+   labels itself. */
 @container tasks (max-width: 759px) {
     .task-table thead {
         display: none;
@@ -366,14 +336,12 @@
     }
 }
 
-/* Needs Review tab — bulk action bar that appears when ≥1 row is
-   selected. Sticky so scrolling a long review list keeps the Apply
-   button reachable. */
+/* Needs Review bulk bar, shown when a row is selected. Sticky so Apply
+   stays reachable. */
 .review-bulk-bar {
     position: sticky;
-    /* Under the top bar and the page toolbar, which pins at the same
-       place and is drawn over this: at the top bar's height alone the
-       bar slid behind the toolbar as soon as the list scrolled. */
+    /* Below both the top bar and the pinned page toolbar, or it slides
+       behind the toolbar. */
     top: calc(var(--topbar-h) + var(--page-toolbar-h));
     z-index: 20;
     display: flex;
@@ -392,16 +360,9 @@
     margin-right: 6px;
 }
 
-/* ── Notifications card+modal (issue gh-121) ──────────────────────
-   System → Notifications tab. Visual primitives mirror the
-   `.dc-card-*` rules in static/css/pages/settings.css; class
-   names stay namespace-distinct so a future per-section tweak
-   doesn't bleed across.
-
-   Order is layout (flex/grid) → state colors → kind badges. The
-   `.notif-status-pill` is binary enabled/disabled (no live probe
-   path like DC's `dc-status-pill`); `.notif-kind-pill` is its own
-   thing (DC has `.dc-default-pill` for a similar slot). */
+/* ── Notifications cards and dialog ───────────────────────────────
+   Mirrors the `.dc-card-*` rules in pages/settings.css under its own
+   names, so a tweak to one doesn't bleed into the other. */
 .notif-card-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
@@ -440,19 +401,14 @@
     justify-content: space-between;
     align-items: flex-start;
     gap: 10px;
-    /* Reserve space on the right for the corner × delete button
-       (absolute-positioned). ~36px covers a 20px button + spacing.
-       Pre-PR there was also a per-card Test button doubled up here;
-       Test moved exclusively to the modal so the reservation halves.
-       Mobile bumps the button to a 44×44 touch target (`forms.css`
-       mobile @media), so the mobile reservation below grows to
-       ~60px to clear the larger button. */
+    /* Room for the absolute-positioned corner delete button. It is 44px
+       on a phone (forms.css), hence the wider reservation below. */
     padding-right: 36px;
 }
 
 @media (max-width: 640px) {
     .notif-card-header {
-        /* 44px button + 10px right offset + ~6px breathing room. */
+        /* 44px button, 10px offset, 6px spare. */
         padding-right: 60px;
     }
 }
@@ -503,7 +459,7 @@
     font-size: inherit;
 }
 
-/* Status pill — binary enabled/disabled, no live probe path. */
+/* Enabled or disabled only: there is no live probe. */
 .notif-status-pill {
     flex-shrink: 0;
     white-space: nowrap;
@@ -515,9 +471,8 @@
     --tag-color: var(--text-dim);
 }
 
-/* Kind badge — webhook / discord / script. Faint background tint so the
-   badge reads as "tag" not "alert" — reserved alert colors stay
-   for the status pill. */
+/* Kind badge (webhook, Discord, script): a faint tint, so it reads as
+   a tag. Alert colors are for the status pill. */
 .notif-kind-pill {
     flex-shrink: 0;
 }
@@ -531,9 +486,7 @@
     --tag-color: var(--orange);
 }
 
-/* Corner × delete action. Test is modal-only; both DC and
-   notifications expose connection-test inside the edit modal so
-   the card surface stays uncluttered. */
+/* The corner delete button. Test lives in the edit dialog. */
 .notif-card-actions {
     position: absolute;
     top: 10px;
@@ -569,13 +522,9 @@
     font-weight: 500;
 }
 
-/* Modal body container needs flex routing so the inner
-   `.modal-body` (which carries `overflow-y: auto`) actually has
-   a constrained height to scroll inside. Without this the form
-   collapses to its content height and tall forms (kind picker +
-   secret + headers + 8-event matrix) get clipped at the bottom
-   of the modal's `overflow: hidden` bound. Same shape settings.css
-   uses for `#dc-modal-body` and `#indexer-modal-body`. */
+/* A flex container, so the inner `.modal-body` has a bounded height to
+   scroll in. Without it a tall form is clipped by the modal's
+   `overflow: hidden`. Same as `#dc-modal-body` in settings.css. */
 #notif-modal-body {
     flex: 1;
     min-height: 0;
@@ -584,12 +533,8 @@
 }
 
 .notif-modal-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-/* The dialog is rows (`dialog-rows`, forms.css), as the download
-   client and indexer dialogs are. The events are a group of their
-   own: its name over its rows, which the rows' hairlines part. It was
-   a bordered box with a caption in capitals on its border, under
-   fields that were captions over boxes, two side by side, and on a
-   phone the pair was cut off at the screen's edge. */
+/* The dialog uses `dialog-rows` (forms.css). The events are their own
+   group: a name over its rows. */
 .notif-modal-form fieldset.settings-subform {
     margin: 0;
     padding: 14px 0 0;
@@ -610,7 +555,7 @@
     clear: both;
 }
 
-/* ── Backup tab (issue #126) ─────────────────────────────────────── */
+/* ── Backup tab ─────────────────────────────────────────────────── */
 .backup-options {
     margin: 12px 0 16px;
 }
@@ -646,16 +591,14 @@
     max-width: 100%;
 }
 
-/* System → Misgrabs. Same `.rss-table` shell as Downloads → Blocklist,
-   with a fixed column layout (the template's colgroup) so an expanded
-   file list or a long release name wraps inside its column instead of
-   pushing the status and actions past the card edge. */
+/* Misgrabs. Fixed layout (the template's colgroup), so a file list or
+   long name wraps in its column instead of pushing the actions off the
+   card. */
 .misgrab-table {
     table-layout: fixed;
 }
-/* Below the sidebar-plus-content breakpoint the card is too narrow for
-   six fixed shares; fall back to natural widths and let the wrap scroll
-   sideways, as the Backup and Blocklist tables do. */
+/* Too narrow for six fixed shares: natural widths, and the wrap
+   scrolls sideways. */
 @media (max-width: 1200px) {
     .misgrab-table {
         table-layout: auto;
@@ -691,9 +634,8 @@
 .misgrab-files li + li {
     margin-top: 4px;
 }
-/* Buttons sit side by side and fall onto a second line when the column
-   is too narrow. The confirm-bridge forms wrap single buttons; `contents`
-   lets the buttons be the flex items (same trick as the Backup rows). */
+/* Buttons wrap when the column is narrow. `contents` on the
+   confirm-bridge forms makes the buttons the flex items. */
 .misgrab-actions-wrap {
     display: flex;
     flex-wrap: wrap;
@@ -703,11 +645,9 @@
     display: contents;
 }
 
-/* Logs on a phone: an entry is a card, as a search result is there.
-   Its time, level and category share the first line and the message
-   has the card's width. Kept after the desktop rules above and after
-   pages/search.css in the page's sheets: these selectors have the
-   specificity of the table rules they undo. */
+/* Logs on a phone: each entry is a card. Must come after the desktop
+   rules and after pages/search.css: these selectors have the same
+   specificity as the table rules they undo. */
 @media (max-width: 640px) {
     .rss-reason-cell {
         min-width: 0;
@@ -761,9 +701,7 @@
     }
 }
 
-/* ── Needs Review table ───────────────────────────────────────────
-   The cells' padding, rule and alignment, which every cell used to
-   carry as its own inline style. */
+/* ── Needs Review table ─────────────────────────────────────────── */
 .review-table {
     width: 100%;
     border-collapse: collapse;
@@ -786,8 +724,7 @@
     text-align: right;
 }
 
-/* The series link is the row's way to the series: the tap size where
-   there is one (with no cover it was one line of text tall). */
+/* Tap-sized where touch applies. */
 .review-series-link {
     min-height: var(--tap, auto);
 }
@@ -799,10 +736,8 @@
     white-space: nowrap;
 }
 
-/* Needs Review on a phone (the `.table-stacks` blocks, base.css): the
-   row's box stands before the series on the first line, and the
-   heading row stays for its one cell that does something, the box
-   that ticks every row, which gets its words there. */
+/* Needs Review on a phone (`.table-stacks`, base.css): the box leads
+   the first line. The heading row stays for its select-all box. */
 @media (max-width: 640px) {
     table.table-stacks.table-stacks.review-table thead,
     table.table-stacks.table-stacks.review-table thead tr {
@@ -817,8 +752,7 @@
         padding: 0 12px;
         text-align: left;
     }
-    /* The box stands at the block's top left, in a column of its own
-       that the rest of the block is indented by. */
+    /* The box gets its own column at the top left. */
     table.table-stacks.table-stacks.review-table tbody tr {
         position: relative;
         padding-left: calc(var(--tap) + 12px);
@@ -831,9 +765,7 @@
     table.table-stacks.table-stacks.review-table td.review-col-release {
         white-space: normal;
     }
-    /* The bar is five controls on four lines here, too much to keep
-       pinned over a phone's list: it scrolls away with the page. Its
-       two lists share a line and each button has one. */
+    /* Too tall to pin on a phone: it scrolls with the page. */
     .review-bulk-bar {
         position: static;
     }

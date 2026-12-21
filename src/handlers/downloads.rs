@@ -15,21 +15,13 @@ use crate::AppState;
 use crate::models::grabbed_torrents;
 use crate::services::download_client::{DownloadClient, DownloadItemState};
 
-/// Route a queue-action (pause/resume/delete) to the right client by
-/// looking up the grab row for `hash` and resolving its
-/// `download_client_id`. The composed fallback chain via
-/// `resolve_grab_client` handles legacy NULL stamps for SAB grabs
-/// (nzo_id-shape heuristic) and finally the torrent default.
-/// Returns `None` only when no client is configured at all.
-///
-/// `listed_by` is the client whose queue listed the item, which the
-/// row carries (`data-client`) and the page sends back. It wins: the
-/// queue shows every client's items, and one with no grab row (added to
-/// the category by hand, a row that went with its series) fell through
-/// to the torrent default, which does not hold it and answers 200 to a
-/// hash it does not know, so Pause and Remove did nothing and said
-/// nothing. A client that has left the pool since falls back to the
-/// grab table.
+/// The client a queue action (pause, resume, delete) goes to. `listed_by`,
+/// the client whose queue listed the item (the row's `data-client`),
+/// wins: an item with no grab row would otherwise fall to the torrent
+/// default, which answers 200 to a hash it doesn't hold, so the action
+/// silently does nothing. Without it (or once that client is gone), the
+/// grab row's client through `resolve_grab_client`. `None` only when no
+/// client is configured.
 async fn resolve_client_for_hash(
     state: &AppState,
     hash: &str,
@@ -58,9 +50,7 @@ struct QueueTorrentView {
     is_paused: bool,
 }
 
-/// A size as the rest of the app writes one: counted in 1024s and named
-/// that way (`GiB`, `MiB`), through the formatter Recycle Bin and
-/// Library Import use. The queue said `GB` for the same number.
+/// A size in 1024s, named that way (`GiB`, `MiB`), as elsewhere in the app.
 fn format_size(bytes: i64) -> String {
     if bytes <= 0 {
         return "0 B".to_string();
@@ -162,9 +152,8 @@ pub struct DownloadsQuery {
     tab: Option<String>,
 }
 
-/// User-facing label for a `download_clients.kind` value. Matches the
-/// option labels in the Settings → Download Clients add/edit forms so
-/// error copy and the form speak the same names.
+/// User-facing label for a `download_clients.kind`, as the Settings form
+/// names it.
 fn client_kind_display(kind: &str) -> &'static str {
     match kind {
         "qbittorrent" => "qBittorrent",
@@ -189,18 +178,16 @@ fn normalize_tab(tab: Option<String>) -> String {
 pub(crate) struct QueueLoad {
     /// Downloading first, then by progress; whatever answered.
     pub items: Vec<crate::services::download_client::DownloadItem>,
-    /// Interface-voice notice, empty when every client answered (and
-    /// at least one is configured). The whole of it as plain text, for
-    /// the JSON queue; the page shows `lead` and words the pointer
-    /// itself, as links.
+    /// The notice, empty when every client answered (and one is
+    /// configured). Plain text for the JSON queue; the page shows
+    /// `lead` and words the pointer itself, as links.
     pub error: String,
     /// `error` without the sentences that say where to go (all of it
     /// when there is no `pointer`).
     pub lead: String,
-    /// Which pointer the page adds after `lead`: `"add"` (no client is
-    /// configured), `"check"` (one answered with an error or could not
-    /// be reached), or none (a client that only ran out of time is
-    /// working, and its settings are not the thing to look at).
+    /// The pointer the page adds after `lead`: `"add"` (no client
+    /// configured), `"check"` (one failed or was unreachable), or none
+    /// (a client that only ran out of time is working).
     pub pointer: &'static str,
     /// No client answered (or none is configured): `items` is empty
     /// because nothing could be read, not because nothing is queued.
@@ -209,26 +196,19 @@ pub(crate) struct QueueLoad {
     pub client_of: std::collections::HashMap<String, i64>,
 }
 
-/// Fan out across every enabled client so SAB / Usenet jobs appear
-/// alongside torrent jobs in the queue. A single client erroring (e.g.
-/// SAB unreachable) doesn't blank the queue: the others still list,
-/// and `error` names the one that failed. Shared by the Downloads page
-/// and its poll (`/api/torrents`) so the two cannot disagree: the page
-/// used to show the notice and no rows, and the poll five seconds
-/// later replaced it with "No active downloads" while every client was
-/// down.
+/// Every enabled client's queue. One failing client doesn't blank the
+/// queue: the others still list, and `error` names it. The one loader
+/// for the Downloads page, its poll and `/api/torrents`, so they agree.
 pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
     load_queue_within(state, QUEUE_LIST_TIMEOUT).await
 }
 
-/// How long one client gets to list its queue for the Queue page and
-/// the series page's progress poll (`library::episodes`). The clients'
-/// own timeouts run 10 to 30 seconds, and the page waited for the
-/// slowest of them. A client that works but lists slowly (SABnzbd with
-/// a long history, Deluge on a slow NAS) still answers within this; one
-/// past it is named as not answering in time, never as down and never
-/// as an empty queue. Not the Sonarr / Radarr shims' 5 seconds
-/// (`arr_queue`), which Seerr's own 10-second limit sets.
+/// How long one client gets to list its queue for the Queue page and the
+/// series page's progress poll; the clients' own timeouts run 10 to 30
+/// seconds. A slow but working client (a long SABnzbd history, Deluge on
+/// a slow NAS) fits within it; one past it is named as slow, never as
+/// down or empty. The shims use 5 seconds (`arr_queue`), set by Seerr's
+/// 10-second limit.
 pub(crate) const QUEUE_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// `limit` in words for the notice, whole seconds rounded up: "15
@@ -259,8 +239,8 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     // and clients that had not answered when `client_limit` ran out.
     let mut errors: Vec<(i64, String)> = Vec::new();
     let mut slow: Vec<i64> = Vec::new();
-    // All clients at once, each within `client_limit`, so one dead
-    // client costs the page that limit rather than its own timeout.
+    // All at once, each within `client_limit`, so a dead client costs
+    // that limit rather than its own timeout.
     let mut lists = futures_util::future::join_all(pool.clients.iter().map(|(id, c)| async move {
         (
             *id,
@@ -310,13 +290,9 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
             client_of,
         };
     }
-    // Interface-voice summary: identify the failing client(s) by
-    // configured name AND kind — with a multi-client pool a bare row
-    // name like "qbit" is ambiguous — and say whether the rest of the
-    // queue still rendered. A client named after its kind is said
-    // once: `"Deluge" (Deluge)` read as a stutter. The raw transport
-    // error (reqwest URL, connect detail) goes to the DB log instead
-    // of the page; it's diagnostic material, not direction.
+    // Name failing clients by name and kind (a bare "qbit" is ambiguous
+    // in a pool), the kind once when the name is it. The raw transport
+    // error goes to the log, not the page.
     let rows = crate::models::download_clients::list_all(&state.db)
         .await
         .unwrap_or_default();
@@ -366,10 +342,8 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
         )
         .await;
     }
-    // A client that answered with an error is unreachable, and the
-    // pointer to its connection details follows. One that only ran out
-    // of time is working, so it is named as slow and nothing is said
-    // about its settings.
+    // An error gets the pointer to its connection settings. A client
+    // that only ran out of time is named as slow, with no pointer.
     let mut sentences: Vec<String> = Vec::new();
     match errors.len() {
         0 => {}
@@ -447,16 +421,10 @@ struct QueuePartial {
     queue_nothing_loaded: bool,
 }
 
-/// `GET /downloads/queue`: the queue, rendered. The Downloads page
-/// polls this every five seconds and puts the answer where the last
-/// one was. Always 200: a client that did not answer is the notice
-/// inside the markup, as on the page itself. (`/api/torrents` is the
-/// same queue as JSON, for other callers.)
-///
-/// The page used to draw each poll in script from that JSON, a second
-/// copy of the rows beside the template's. The copies had drifted: the
-/// script's rows had no tooltip on the name and its empty state had
-/// lost a line, so both changed five seconds after the page loaded.
+/// `GET /downloads/queue`: the queue partial the Downloads page polls
+/// every five seconds. Always 200: a client that did not answer is the
+/// notice inside the markup. The page renders the rows only from this
+/// template; don't add a second copy in script.
 pub async fn downloads_queue(State(state): State<AppState>) -> Html<String> {
     let (queue, queue_error, queue_pointer, queue_nothing_loaded) = queue_views(&state).await;
     Html(
@@ -477,9 +445,7 @@ pub async fn downloads_page(
 ) -> Html<String> {
     let tab = normalize_tab(params.tab);
 
-    // Load once up-front so history/blocklist queries can honor the
-    // user's title_language preference. Queue doesn't need it — the
-    // torrent client reports the release filename, not the series.
+    // For the history and blocklist tabs; the queue shows release names.
     let title_language = crate::models::config::get_config(&state.db)
         .await
         .ok()
@@ -660,8 +626,7 @@ pub async fn api_blocklist_remove(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if is_htmx {
-        // Empty 200 — `hx-swap=outerHTML` on the row strips it from
-        // the DOM. Same shape as the Phase 1 settings deletes.
+        // Empty 200: the row's `hx-swap=outerHTML` removes it.
         Ok(StatusCode::OK.into_response())
     } else {
         Ok(Redirect::to("/downloads?tab=blocklist&msg=Entry+removed").into_response())
@@ -793,9 +758,8 @@ mod tests {
         (status, warning, String::from_utf8_lossy(&body).into_owned())
     }
 
-    // Dogfood a4. The page showed the notice and no rows whenever any
-    // client failed, and its poll answered `[]` when all of them did,
-    // which the page drew as "No active downloads."
+    // Rows and the notice together when one client fails, and never
+    // "No active downloads" when all do.
 
     #[tokio::test]
     async fn one_failing_client_leaves_the_other_queue_on_the_page_and_in_the_poll() {
@@ -823,10 +787,8 @@ mod tests {
         );
     }
 
-    /// o09: one client answered with an empty queue and another was
-    /// down. The notice said "Queues from the other clients are still
-    /// shown" over nothing at all: the branch meant for "nothing could
-    /// be read" was taken whenever any client failed.
+    /// One client answers with an empty queue and another is down: that
+    /// is not "nothing could be read".
     #[tokio::test]
     async fn an_empty_queue_beside_a_client_that_is_down_still_says_it_is_empty() {
         let state = state_with_clients(&[Some(""), None]).await;
@@ -926,12 +888,9 @@ mod tests {
         }
     }
 
-    /// o09: the queue lists every client's items, and an action knew
-    /// only the hash. For an item with no grab row (added to the
-    /// category by hand, a row lost with its series) it went to the
-    /// torrent default, which does not hold the hash and answers 200:
-    /// Pause and Remove did nothing and said nothing. The row carries
-    /// its client, and the action goes there.
+    /// An item with no grab row: the action goes to the client the row
+    /// names, not the torrent default (which answers 200 to an unknown
+    /// hash and does nothing).
     #[tokio::test]
     async fn a_queue_rows_actions_go_to_the_client_that_listed_it() {
         const HASH: &str = "1234567890abcdef1234567890abcdef12345678";
@@ -989,8 +948,7 @@ mod tests {
             default_client.asked()
         );
 
-        // A caller that names no client (the JSON API as it was) is
-        // routed by the grab table, as before.
+        // A caller that names no client is routed by the grab table.
         let _ = api_pause_torrent(State(state.clone()), Json(action(None)))
             .await
             .expect("pause");
@@ -1027,12 +985,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_past_the_time_limit_is_named_as_slow_not_unreachable() {
-        // The clients were listed one after another with no limit, so a
-        // hung client held the page for its own 10 to 30 second timeout.
-        // Cut off at the limit, a client that works but lists slowly (a
-        // long SABnzbd history, Deluge on a slow NAS) was then worded
-        // like one that is down, with a pointer to its connection
-        // settings. It is cut off, and said to be slow.
+        // A hung client is cut off at the limit and said to be slow,
+        // with no pointer to its settings.
         let state = state_with_queue_clients(vec![
             QueueClient {
                 item: Some("[G] Show - 02.mkv"),
@@ -1230,12 +1184,8 @@ mod tests {
         assert!(!fragment.contains("No active downloads."), "{fragment}");
     }
 
-    // Mirror of the exhaustive-match pattern in
-    // `services::download_client::tests::all_variants_with_slugs` —
-    // a new enum variant has to be added to the inner match before
-    // the test compiles, which forces both state_label and
-    // state_badge_class to get an explicit mapping instead of
-    // falling through to a fallback arm.
+    // Exhaustive match: a new variant doesn't compile until it has a
+    // label and a badge class here.
     fn all_variants_with_expected() -> Vec<(DownloadItemState, &'static str, &'static str, bool)> {
         // (variant, expected_label, expected_badge_class, expected_is_paused)
         use DownloadItemState::*;
@@ -1281,19 +1231,14 @@ mod tests {
 
     #[test]
     fn format_size_zero_or_negative_renders_zero_bytes() {
-        // Negative bytes can't physically happen, but i64 lets the
-        // value through. The defensive `<= 0` arm exists for that
-        // case; pin it with both 0 and a negative input. The string
-        // is a literal "0 B" so the queue row renders something
-        // rather than an empty cell.
+        // i64 lets a negative through; it reads "0 B", not an empty cell.
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(-1), "0 B");
     }
 
     #[test]
     fn format_size_under_1_kib_uses_b_with_no_decimals() {
-        // First-tier units render with no decimal — "12 B" reads more
-        // naturally than "12.0 B" for tiny values.
+        // Bytes have no decimal.
         assert_eq!(format_size(1), "1 B");
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(1023), "1023 B");
@@ -1311,8 +1256,7 @@ mod tests {
 
     #[test]
     fn format_size_clamps_at_top_unit() {
-        // Beyond TiB (1024^4) the unit stays TiB, so a hypothetical
-        // PiB-sized torrent doesn't run off the end of the unit list.
+        // Past TiB the unit stays TiB.
         let huge = 1024i64.pow(5);
         assert!(format_size(huge).ends_with(" TiB"), "{}", format_size(huge));
     }
@@ -1321,8 +1265,7 @@ mod tests {
 
     #[test]
     fn format_speed_zero_renders_blank() {
-        // 0 bps means "no transfer in flight" — surface as blank so
-        // the queue row reads cleanly rather than "0 B/s".
+        // No transfer: blank, not "0 B/s".
         assert_eq!(format_speed(0), "");
         assert_eq!(format_speed(-1), "");
     }
@@ -1339,8 +1282,7 @@ mod tests {
     fn format_eta_zero_or_sentinel_renders_blank() {
         assert_eq!(format_eta(0), "");
         assert_eq!(format_eta(-1), "");
-        // 8_640_000s = 100 days. qBit returns this as the "infinity"
-        // sentinel; treat as unknown, render blank.
+        // qBittorrent's "no estimate" (100 days): blank.
         assert_eq!(format_eta(8_640_000), "");
         assert_eq!(format_eta(9_999_999), "");
     }
@@ -1359,8 +1301,7 @@ mod tests {
 
     #[test]
     fn format_eta_hours_and_minutes_at_or_above_one_hour() {
-        // Seconds drop out at the hour level — "1h 30m 5s" would be
-        // visual noise for an ETA estimate that's already coarse.
+        // Seconds drop out once there are hours.
         assert_eq!(format_eta(3600), "1h 0m");
         assert_eq!(format_eta(3661), "1h 1m");
         assert_eq!(format_eta(7320), "2h 2m");
@@ -1376,8 +1317,7 @@ mod tests {
 
     #[test]
     fn normalize_tab_unknown_or_missing_defaults_to_queue() {
-        // Queue is the natural landing — opening /downloads with no
-        // explicit tab should show what's currently transferring.
+        // No tab is the queue.
         assert_eq!(normalize_tab(None), "queue");
         assert_eq!(normalize_tab(Some("garbage".into())), "queue");
         assert_eq!(normalize_tab(Some("".into())), "queue");
@@ -1385,11 +1325,8 @@ mod tests {
 
     #[test]
     fn torrent_view_is_paused_flag_matches_enum() {
-        // Drives the pause/resume button on the queue row. Reading
-        // a client-native "paused" prefix from the legacy
-        // `state.starts_with("paused")` path would silently break
-        // for Transmission (numeric states) and rtorrent (computed
-        // strings) — the derivation has to go through state_kind.
+        // Must come from `state_kind`: Transmission (numeric states) and
+        // rTorrent (computed strings) have no "paused" prefix to read.
         for (v, _, _, expected_paused) in all_variants_with_expected() {
             let item = crate::services::download_client::DownloadItem {
                 hash: "a".repeat(40),

@@ -11,12 +11,9 @@ use crate::services::anilist::{AnimeDetail, AnimeEntry, RelatedEntry, StreamingE
 use crate::services::http_body::CappedBody;
 use crate::services::logger;
 
-/// Default base URL for the MAL metadata fallback. Tenrai's v1 API is a
-/// drop-in continuation of Jikan v4 (identical response schema, authless);
-/// Jikan's public API at api.jikan.moe is being discontinued October 1,
-/// 2026 and its search endpoint is already failing intermittently (#193).
-/// Point `JIKAN_API_BASE` at any Jikan-v4-compatible base (e.g. a
-/// self-hosted Jikan) to override.
+/// Default base for the MAL fallback. Tenrai's v1 API has Jikan v4's
+/// schema and needs no auth; Jikan's public API closes October 1, 2026.
+/// `JIKAN_API_BASE` overrides it with any Jikan-v4-compatible base.
 const JIKAN_API: &str = "https://api.tenrai.org/v1";
 
 /// Most episode-list pages fetched for one series (100 episodes each).
@@ -37,15 +34,8 @@ struct DetailCacheEntry {
 static DETAIL_CACHE: LazyLock<RwLock<HashMap<i64, DetailCacheEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Shared reqwest client. Six call sites in this module previously
-/// rebuilt the client per request — wasteful given how often Jikan
-/// gets hit (search, details, episodes, relations, all routed
-/// through different helpers). One shared client lets the connection
-/// pool reuse TLS sessions across calls.
-///
-/// Timeouts: 10s connect, 30s overall — same rationale as the AniList
-/// client. Callers' cooldown/backoff logic is unaffected; this just
-/// stops a hung connection from pinning a pool slot for hours.
+/// One shared client, so connections and TLS sessions are reused. The
+/// timeouts keep a hung connection from holding a pool slot.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -54,9 +44,8 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("building the Jikan reqwest client should not fail")
 });
 
-/// When Jikan rate-limits us, remember "unavailable until Instant" so
-/// `search_anime` returns a clean cooldown error immediately rather than
-/// hammering the API and piling up more 429s.
+/// Set by a 429: until then every Jikan call fails at once instead of
+/// earning more 429s.
 static JIKAN_COOLDOWN_UNTIL: LazyLock<StdMutex<Option<Instant>>> =
     LazyLock::new(|| StdMutex::new(None));
 
@@ -80,8 +69,8 @@ fn set_jikan_cooldown(retry_after_secs: Option<u64>) {
     }
 }
 
-/// Parse Jikan's JSON error body (shape: `{"status":"429","type":"...","message":"..."}`)
-/// into a human-readable one-liner. Falls back to a short snippet if parsing fails.
+/// Jikan's JSON error body (`{"status":"429","type":"...","message":"..."}`)
+/// as one line; a short snippet when it doesn't parse.
 fn parse_jikan_error(status: reqwest::StatusCode, body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
         && let Some(msg) = v["message"].as_str()
@@ -136,11 +125,8 @@ async fn get_text_with_retry(client: &reqwest::Client, url: &str) -> Result<Stri
             return Ok(text);
         }
 
-        // chars().take() instead of byte-slice — Jikan error bodies
-        // often contain non-ASCII characters (curly apostrophes etc.)
-        // and a byte-slice at index 200 panics if a multi-byte char
-        // straddles the boundary. Mirrors the pattern in
-        // parse_jikan_error above.
+        // By chars: a byte slice can split a multi-byte character and
+        // panic.
         let preview: String = text.chars().take(200).collect();
         last_err = format!("HTTP {status}: {preview}");
         if is_rate_limited(status, &text) && attempt < 3 {
@@ -149,14 +135,8 @@ async fn get_text_with_retry(client: &reqwest::Client, url: &str) -> Result<Stri
             continue;
         }
 
-        // Falling out of the retry loop on a rate-limited response
-        // (final attempt or non-retryable status). Set the global
-        // cooldown so subsequent jikan calls — including episode
-        // pagination, relations fetches, and other endpoints that go
-        // through this helper — skip the round trip entirely instead
-        // of burning another ~9s of retry sleep on the same 429 storm.
-        // The search caller already does this for its own path; this
-        // brings the rest of the helpers into the same backoff regime.
+        // Retries spent on a rate limit: arm the cooldown so every later
+        // call skips the round trip and the ~9 s of retry sleep.
         if is_rate_limited(status, &text) {
             set_jikan_cooldown(retry_after_secs);
         }
@@ -206,10 +186,7 @@ struct SearchAnime {
     anime_type: Option<String>,
     status: Option<String>,
     episodes: Option<i32>,
-    /// MAL's 1-10 community score, e.g. `7.85`. `None` for entries
-    /// with no rating yet. Multiplied by 10 on conversion to
-    /// `AnimeEntry::average_score` (Option<i32> on the AL 0-100
-    /// scale) so both providers feed the same downstream sink.
+    /// MAL's 1-10 score, e.g. `7.85`; times 10 for AniList's 0-100 scale.
     score: Option<f64>,
     /// The year of a TV premiere. A search result carries it as the
     /// detail does; for a film or an OVA it is null and `aired.from`
@@ -284,14 +261,8 @@ struct FullAnime {
     themes: Option<Vec<NamedItem>>,
     demographics: Option<Vec<NamedItem>>,
     aired: Option<AiredInfo>,
-    /// `/anime/{id}/full` already returns the same relation graph that
-    /// `/anime/{id}/relations` would — pulling it out of the full payload
-    /// avoids a second round-trip per detail fetch. Falls through empty
-    /// (no implicit fallback to the dedicated endpoint) if Jikan ever
-    /// changes the contract; the relations panel for that fetch will
-    /// just be empty until the next refresh sweep. The dedicated
-    /// `/relations` helper still exists (used by `fetch_sequel_chain_ids`)
-    /// if a future caller needs an explicit fallback.
+    /// `/full` carries the relation graph, saving a `/relations` request.
+    /// Empty if it ever doesn't: there is no fallback to `/relations`.
     #[serde(default)]
     relations: Option<Vec<RelationGroupResponse>>,
 }
@@ -322,10 +293,8 @@ struct AiredInfo {
     to: Option<String>,
 }
 
-/// Parse the year out of a Jikan ISO-8601 air date (`YYYY-MM-DDT...`).
-/// Used to populate `end_year` from `aired.to` for finished shows so
-/// Layer 4 temporal inference can distinguish "finished last year" from
-/// "started years ago, still airing."
+/// The year of a Jikan ISO-8601 air date (`YYYY-MM-DDT...`), for
+/// `end_year` from `aired.to`.
 fn parse_air_year(value: Option<&str>) -> Option<i32> {
     value
         .and_then(|s| s.get(0..4))
@@ -338,9 +307,8 @@ pub async fn search_anime(query: &str) -> Result<Vec<AnimeEntry>, String> {
         return Ok(Vec::new());
     }
 
-    // Short-circuit if a prior request told us Jikan is rate-limiting us.
-    // Prevents the "AL 429 → Jikan 429" cascade that drains Jikan's budget
-    // whenever AniList enters its cooldown window.
+    // Honor the cooldown: when AniList is throttled every search falls
+    // back here, and ignoring a 429 would drain Jikan's budget too.
     if let Some(remaining) = jikan_cooldown_remaining() {
         return Err(format!(
             "Jikan rate-limited (cooldown {}s remaining)",
@@ -406,10 +374,7 @@ pub async fn search_anime(query: &str) -> Result<Vec<AnimeEntry>, String> {
                     parse_air_year(anime.aired.as_ref().and_then(|a| a.from.as_deref()))
                 }),
                 source: "mal".to_string(),
-                // MAL ships a 0-10 float; AnimeEntry stores 0-100 to
-                // match AL's `averageScore` shape. `(s * 10.0).round()`
-                // keeps the typical "7.85" → 79 mapping (AL would
-                // call this 79).
+                // 7.85 becomes 79 on AniList's scale.
                 average_score: anime
                     .score
                     .filter(|s| *s > 0.0)
@@ -496,24 +461,12 @@ async fn fetch_relation_card_detail(mal_id: i64, fallback_name: &str) -> Related
     }
 }
 
-/// Build the per-relation card list given an already-fetched relation
-/// group set. Hits `/anime/{id}` once per ANIME entry (up to
-/// `MAX_RELATION_FETCHES`) for cover/title detail; the relation-group
-/// fetch itself is now done as part of `/anime/{id}/full`, so this no
-/// longer pays for a separate `/relations` round-trip.
+/// Relation cards for the groups `/full` returned: one `/anime/{id}`
+/// request per anime entry, for its cover and title.
 async fn enrich_relations(groups: Vec<RelationGroupResponse>) -> Vec<RelatedEntry> {
-    // Jikan's documented anonymous limit is ~3 req/s AND ~60 req/min.
-    // The per-second budget is the easy one; the per-minute budget is
-    // tight enough that a 10-entry relations graph (sequels, prequels,
-    // OVAs, ONAs, side-stories) at 400 ms per call adds 10 requests in
-    // 4 s on top of whatever else the metadata path is doing — and a
-    // single 429 here flips set_jikan_cooldown, blocking every concurrent
-    // search for the cooldown window.
-    //
-    // Bump the sleep to 500 ms (2 req/s) and cap the fan-out at 8
-    // cards total. The relations panel is a "what else exists in this
-    // franchise" affordance, not a comprehensive graph; the first 8
-    // entries are plenty for the UI.
+    // Jikan allows about 3 req/s and 60 req/min anonymously, and one 429
+    // here arms the cooldown for every search. 2 req/s and 8 cards keep
+    // a big franchise inside the budget; the panel needs no more.
     const MAX_RELATION_FETCHES: usize = 8;
     const RELATION_FETCH_INTERVAL_MS: u64 = 500;
 
@@ -550,11 +503,7 @@ fn non_empty(value: &str, fallback: &str) -> String {
     }
 }
 
-/// Test-only: pre-populate the in-memory detail cache so a unit test
-/// can exercise the cache-hit code path without needing the live
-/// Jikan API. Stamped with `Instant::now()` so it stays valid for the
-/// next 15 minutes (the cache TTL) — well beyond any test suite
-/// runtime.
+/// Test-only: seed the detail cache, fresh for its 15-minute TTL.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_detail_cache_for_tests(mal_id: i64, detail: AnimeDetail) {
     let mut cache = DETAIL_CACHE.write().await;
@@ -567,21 +516,15 @@ pub async fn seed_detail_cache_for_tests(mal_id: i64, detail: AnimeDetail) {
     );
 }
 
-/// Test-only: drop a single entry from the detail cache so a follow-up
-/// test exercising the cache-miss branch isn't contaminated by a
-/// previous seed. The cache is process-global; tests sharing it have
-/// to clean up after themselves.
+/// Test-only: drop one detail-cache entry (the cache is process-wide).
 #[cfg(any(test, feature = "test-support"))]
 pub async fn clear_detail_cache_entry_for_tests(mal_id: i64) {
     let mut cache = DETAIL_CACHE.write().await;
     cache.remove(&mal_id);
 }
 
-/// Test-only: clear the entire detail cache + the rate-limit cooldown
-/// guard. Both are process-wide statics that survive across tests; a
-/// stray cooldown left over from one test (e.g. a wiremock that
-/// returned 429) would short-circuit every subsequent call with
-/// "Jikan rate-limited" before the wiremock even gets a request.
+/// Test-only: clear the detail cache and the cooldown. A cooldown left
+/// by one test's 429 fails every later call before its mock is reached.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn reset_state_for_tests() {
     {
@@ -614,10 +557,7 @@ pub async fn get_anime_detail_cached(mal_id: i64) -> Result<AnimeDetail, String>
                 fetched_at: Instant::now(),
             },
         );
-        // Cap the cache so a long-running process can't accumulate
-        // every MAL ID it ever touched. Mirrors anilist::DETAIL_CACHE
-        // eviction (drop expired first, then drop oldest if still
-        // over).
+        // Bounded like anilist::DETAIL_CACHE: expired first, then oldest.
         if cache.len() > DETAIL_CACHE_MAX_ENTRIES {
             let expired: Vec<i64> = cache
                 .iter()
@@ -639,10 +579,9 @@ pub async fn get_anime_detail_cached(mal_id: i64) -> Result<AnimeDetail, String>
 }
 
 /// A MAL entry's romaji and English titles, in that order (either may be
-/// empty). The detail cache answers when it holds the entry; otherwise
-/// one `/anime/{id}` request, with none of `get_anime_detail`'s relation
-/// fetches (up to eight more requests 500 ms apart). For #303's split
-/// MAL entries, whose titles are all the metadata refresh keeps.
+/// empty). From the detail cache, else one `/anime/{id}` request without
+/// `get_anime_detail`'s relation fetches. For split MAL entries, whose
+/// titles are all the metadata refresh keeps.
 pub async fn get_anime_titles(mal_id: i64) -> Result<(String, String), String> {
     {
         let cache = DETAIL_CACHE.read().await;
@@ -708,8 +647,7 @@ pub async fn get_anime_detail(mal_id: i64) -> Result<AnimeDetail, String> {
     let end_year = parse_air_year(anime.aired.as_ref().and_then(|a| a.to.as_deref()));
     let (format, _) = normalize_enum_label(anime.anime_type.clone());
     let (status, status_display) = normalize_enum_label(anime.status.clone());
-    // Relations come pre-baked in the `/full` payload (Jikan v4 — confirmed
-    // 2026-04). Skip the redundant `/anime/{id}/relations` round-trip.
+    // Relations come in the `/full` payload.
     let relations = enrich_relations(anime.relations.take().unwrap_or_default()).await;
 
     Ok(AnimeDetail {
@@ -831,12 +769,10 @@ pub async fn fetch_episode_titles(db: &SqlitePool, mal_id: i64) -> HashMap<i32, 
     }
 }
 
-/// The `System → Logs` line for a failed episode-list fetch. Until #235
-/// this only reached the console as a `tracing` warn, so a user whose
-/// titles had silently switched to the Kitsu fallback had nothing in
-/// the UI to explain why. The cooldown short-circuit is left to
-/// `tracing`: the 429 that armed it was the actionable event, and one
-/// line per series for the rest of the cooldown window is noise.
+/// The System → Logs line for a failed episode-list fetch, which
+/// explains titles that fell back to Kitsu. A cooldown refusal goes to
+/// `tracing` only: the 429 that armed it was the event, and a line per
+/// series for the rest of the window is noise.
 async fn log_episode_fetch_failure(db: &SqlitePool, mal_id: i64, err: &str) {
     if err.starts_with(COOLDOWN_ERROR_PREFIX) {
         tracing::debug!("Jikan episode fetch skipped for mal_id {}: {}", mal_id, err);
@@ -863,12 +799,9 @@ pub async fn fetch_episode_titles_for_detail(
         return HashMap::new();
     };
 
-    // Currently-airing series have `episodes: null` on AniList, so
-    // `detail.episodes.unwrap_or(0)` is 0 and the cache check below would
-    // accept whatever short-count is already stored. Use `nextAiringEpisode
-    // - 1` as a lower bound for what a "complete enough" cache looks like;
-    // otherwise a broken partial fetch (see the Jikan pagination bug with
-    // One Piece) would get pinned in the cache forever.
+    // An airing series has `episodes: null`, so without
+    // `nextAiringEpisode - 1` as a floor any short cached list would pass
+    // and a broken partial fetch would stay cached.
     let effective_target = detail.episodes.unwrap_or(0).max(
         detail
             .next_airing_episode
@@ -876,27 +809,18 @@ pub async fn fetch_episode_titles_for_detail(
             .unwrap_or(0),
     );
 
-    // MAL lags AniList by a few episodes for long-running series (One Piece
-    // is the canonical case — AniList's airing schedule is always ahead of
-    // what MAL has indexed). Accept a small gap so we don't re-fetch Jikan
-    // on every page load just because the last 1-2 episodes haven't made it
-    // into MAL's database yet.
-    //
-    // Keep this tight. With tolerance=10 a 12-episode airing season with a
-    // 2-episode partial cache would happily satisfy the check (2 + 10 ≥ 12)
-    // and the background sweep would never refetch — the cache stayed pinned
-    // for the full 7-day TTL even though new episodes had aired. Tolerance=2
-    // still absorbs the normal 1-episode MAL indexing lag for long runners
-    // while forcing a refetch as soon as the gap grows beyond that.
+    // MAL trails AniList by an episode or so on long runners; this gap
+    // doesn't refetch on every view. Keep it tight: at 10, a 12-episode
+    // season with 2 cached (2 + 10 >= 12) never refetched for the 7-day
+    // TTL.
     const JIKAN_LAG_TOLERANCE: i32 = 2;
 
     let cached = get_cached_episodes(db, mal_id).await.ok().flatten();
     if let Some(cached) = &cached {
         let cached_count = cached.len() as i32;
-        // A finished entry's list is as complete as MAL will make it:
-        // MAL lists fewer episodes than AniList for some (Haruhi 2009,
-        // 14 of 28), and fetching every visit never changed that. It is
-        // asked again when the TTL lapses or the manual rebuild drops it.
+        // A finished entry's list is as complete as MAL makes it (MAL
+        // lists fewer for some: Haruhi 2009, 14 of 28). It is asked again
+        // when the TTL lapses or the manual rebuild drops it.
         if effective_target <= 0
             || cached.is_empty()
             || detail.is_finished()
@@ -906,11 +830,10 @@ pub async fn fetch_episode_titles_for_detail(
         }
     }
 
-    // Cache missing or insufficient — fetch fresh from Jikan directly so we
-    // don't reuse the same insufficient cache via `fetch_episode_titles`.
-    // A failed fetch leaves the cache alone (a short list stays a short
-    // list, a miss stays a miss) and serves whatever was cached, so the
-    // next tick asks again instead of reading a 7-day sentinel (#235).
+    // Fetch directly, not through `fetch_episode_titles`, which would
+    // return the same short cache. A failure leaves the cache alone and
+    // serves what was cached, so the next tick asks again instead of
+    // reading a 7-day sentinel.
     let fresh = match fetch_from_jikan(mal_id).await {
         Ok((fresh, true)) => fresh,
         // A later page failed: served for this call, never cached, since
@@ -993,12 +916,8 @@ async fn cache_episodes(
     mal_id: i64,
     episodes: &HashMap<i32, EpisodeInfo>,
 ) -> Result<(), sqlx::Error> {
-    // Wrap DELETE + N INSERTs in one transaction. SQLite's WAL only
-    // fsyncs at commit, so a 1100-episode One Piece refresh becomes
-    // one fsync instead of 1101 — orders-of-magnitude difference on
-    // any non-tmpfs disk. As a bonus the writer lock is held once and
-    // released once, which keeps concurrent readers (the rest of the
-    // app) from being chunked into 1100 tiny windows.
+    // One transaction: one fsync and one writer-lock hold instead of
+    // one per row (1,100 for One Piece).
     let mut tx = db.begin().await?;
 
     sqlx::query("DELETE FROM episode_cache WHERE mal_id = ?")
@@ -1040,11 +959,9 @@ async fn cache_episodes(
 }
 
 /// Drop every cached episode row for a MAL id, sentinel included, so
-/// the next read fetches. The manual metadata rebuild calls this for
-/// each tracked series: its "re-fetch" promise has to cover episode
-/// titles too, or a `__RYOKAN_EMPTY__` row left by an empty or cold
-/// Tenrai answer outlives every rebuild for its 7-day TTL and keeps the
-/// Kitsu fallback in charge of that series' titles (#235).
+/// the next read fetches. The manual metadata rebuild calls it: a
+/// sentinel left by a cold answer would otherwise keep Kitsu's titles
+/// for its 7-day TTL.
 pub async fn invalidate_episode_cache(db: &SqlitePool, mal_id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM episode_cache WHERE mal_id = ?")
         .bind(mal_id)
@@ -1055,15 +972,12 @@ pub async fn invalidate_episode_cache(db: &SqlitePool, mal_id: i64) -> Result<()
 
 /// The episode list from `/anime/{id}/episodes`, walking pages.
 ///
-/// `Err` means nothing was fetched (first page failed: network, 5xx,
-/// rate limit, or an active cooldown) and callers must not cache it.
-/// The negative-cache sentinel means "MAL has no episode list"; writing
-/// it on a transient failure pinned the Kitsu fallback for seven days
-/// (#235). A later page failing still returns the short list, with
-/// `false` beside it: callers serve it and do not cache it.
+/// `Err` means the first page failed (network, 5xx, rate limit,
+/// cooldown) and must not be cached: the negative sentinel means "MAL
+/// has no list", and writing it for a transient failure pins Kitsu for
+/// seven days. A later page failing returns the short list with `false`:
+/// serve it, don't cache it.
 async fn fetch_from_jikan(mal_id: i64) -> Result<(HashMap<i32, EpisodeInfo>, bool), String> {
-    // Same short-circuit as `search_anime`: a prior 429 already told us
-    // to back off, so don't burn the retry ladder on the same storm.
     if let Some(remaining) = jikan_cooldown_remaining() {
         return Err(format!(
             "{} {}s remaining)",
@@ -1105,8 +1019,7 @@ async fn fetch_from_jikan(mal_id: i64) -> Result<(HashMap<i32, EpisodeInfo>, boo
 
         for (idx, ep) in body.data.iter().enumerate() {
             let aired = ep.aired.as_deref().unwrap_or("").to_string();
-            // `get`, not `[..10]`: a byte 10 inside a multi-byte character
-            // (provider data) used to panic the episode fetch.
+            // `get`, not `[..10]`: byte 10 may be inside a character.
             let aired_short = aired.get(..10).unwrap_or(&aired).to_string();
 
             let number = ep.episode_id.unwrap_or((page - 1) * 100 + idx as i32 + 1);
@@ -1121,18 +1034,13 @@ async fn fetch_from_jikan(mal_id: i64) -> Result<(HashMap<i32, EpisodeInfo>, boo
             );
         }
 
-        // Jikan v4's pagination metadata is unreliable for some anime — One
-        // Piece (mal_id 21), for example, reports `has_next_page: false` on
-        // every page despite having 12 pages of real data. Drive termination
-        // off the payload size instead: Jikan serves 100 episodes per page,
-        // so anything smaller means we're past the last full page.
+        // `has_next_page` is unreliable (One Piece reports false on every
+        // page): stop on a page short of 100 instead.
         if body.data.len() < 100 {
             break;
         }
-        // The loop otherwise ends only on a short page, and episode
-        // numbers are derived from `page`, so an API that ignores
-        // `?page=` repeated page 1 forever: an endless loop holding the
-        // metadata sweep's lock. 50 pages is 5,000 episodes.
+        // An API that ignores `?page=` would repeat page 1 forever while
+        // holding the metadata sweep's lock.
         if page >= MAX_EPISODE_PAGES {
             tracing::warn!(
                 target: "ryokan::jikan",
@@ -1247,9 +1155,6 @@ mod tests {
 
     #[test]
     fn parse_jikan_error_extracts_first_sentence_of_message_on_429() {
-        // Jikan error bodies carry a verbose message + docs link.
-        // The impl trims to the first sentence so the log line stays
-        // short and actionable.
         let body = r#"{"status":429,"type":"RateLimitException","message":"You are being rate limited. See docs at https://docs.api.jikan.moe"}"#;
         let err = parse_jikan_error(reqwest::StatusCode::TOO_MANY_REQUESTS, body);
         assert!(err.starts_with("Jikan rate-limited"));
@@ -1267,8 +1172,7 @@ mod tests {
 
     #[test]
     fn parse_jikan_error_falls_back_to_snippet_on_non_json_body() {
-        // HTML error pages from a CDN in front of Jikan — no
-        // `message` field to extract.
+        // A CDN's HTML error page.
         let body = "<html><body>502 Bad Gateway</body></html>";
         let err = parse_jikan_error(reqwest::StatusCode::BAD_GATEWAY, body);
         assert!(err.contains("502"));
@@ -1277,10 +1181,8 @@ mod tests {
 
     #[test]
     fn parse_jikan_error_caps_non_json_snippet_length() {
-        // 500 chars of noise — must not flood the log line.
         let body = "x".repeat(500);
         let err = parse_jikan_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &body);
-        // Impl caps at 120 chars of body + the "Jikan HTTP N:" prefix.
         assert!(
             err.len() < 200,
             "error should be capped; got {} bytes: {err}",
@@ -1348,8 +1250,7 @@ mod tests {
 
     #[test]
     fn score_class_none_is_red_on_both_scales() {
-        // "Unrated" is a signal the user should be cautious about —
-        // red matches that — not a neutral state.
+        // Unrated is a caution, not neutral.
         assert_eq!(score_class(None, true), "tag-score-red");
         assert_eq!(score_class(None, false), "tag-score-red");
     }
@@ -1370,10 +1271,6 @@ mod tests {
 
     #[test]
     fn normalize_enum_label_produces_stable_enum_and_human_display() {
-        // Jikan returns "Currently Airing" with spaces; the AniList-
-        // compatible shape uses "CURRENTLY_AIRING". normalize_enum_label
-        // produces both from a single raw input so call sites can
-        // pick whichever they need.
         let (enum_value, display) = normalize_enum_label(Some("Currently Airing".into()));
         assert_eq!(enum_value, "CURRENTLY_AIRING");
         assert_eq!(display, "CURRENTLY AIRING");
@@ -1395,11 +1292,8 @@ mod tests {
 
     #[test]
     fn parse_duration_minutes_handles_hr_min_combinations() {
-        // Jikan's actual format is comma-separated: "1 hr, 30 min" /
-        // "24 min" / "1 hr" / "2 hrs". The parser splits on comma
-        // and accumulates each part — a single-string "1 hr 30 min"
-        // (no comma) doesn't match either the " hr" or " min" suffix
-        // on the whole string and parses as None.
+        // Jikan writes "1 hr, 30 min"; without the comma it doesn't
+        // parse.
         assert_eq!(parse_duration_minutes(Some("1 hr, 30 min")), Some(90));
         assert_eq!(parse_duration_minutes(Some("24 min")), Some(24));
         assert_eq!(parse_duration_minutes(Some("1 hr")), Some(60));
@@ -1408,9 +1302,7 @@ mod tests {
 
     #[test]
     fn parse_duration_minutes_returns_none_on_unrecognized_format() {
-        // Jikan also uses "Unknown" for series where no episode
-        // duration is set. Must not mis-parse to 0 — callers
-        // distinguish None from Some(0).
+        // None, not Some(0).
         assert_eq!(parse_duration_minutes(Some("Unknown")), None);
         assert_eq!(parse_duration_minutes(None), None);
         assert_eq!(parse_duration_minutes(Some("")), None);
@@ -1503,8 +1395,6 @@ mod tests {
 
     #[test]
     fn estimate_next_airing_fires_only_for_currently_airing_status() {
-        // Only status strings containing "currently" (case-insensitive)
-        // get the next-airing estimate — finished/upcoming shouldn't.
         assert!(estimate_next_airing(&Some("Currently Airing".into()), None).is_some());
         assert!(estimate_next_airing(&Some("Finished Airing".into()), None).is_none());
         assert!(estimate_next_airing(&None, None).is_none());

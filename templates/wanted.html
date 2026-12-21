@@ -4,20 +4,14 @@
 {% block title %} - Wanted - {% if tab == "cutoff" %}Quality Cutoff Unmet{% else %}Missing{% endif %}{% endblock %}
 
 {% block content %}
-{# Missing and Quality Cutoff Unmet are two sub-pages of Wanted in the
-   sidebar (the `nav_wanted_sub` block at the end of this file), as in
-   Sonarr; they were a pair of tabs over the list. The page toolbar
-   names the open one. Its one button searches every series on the
-   page, or only the ticked ones once any is ticked, and says which
-   (wanted.js keeps the label, as the library does for Refresh all).
-   wanted.js hears it by `data-wanted-search` from the document, and
-   reads which page this is off `#wanted-page`. #}
+{# The search button covers every series on the page, or only the ticked
+   ones (wanted.js keeps the label). wanted.js listens for
+   `data-wanted-search` on the document and reads the page off
+   `#wanted-page`. #}
 <div class="page-toolbar">
     <h2>{% if tab == "cutoff" %}Quality Cutoff Unmet{% else %}Missing{% endif %}</h2>
     <div class="page-toolbar-end">
-        {# Ticks every row, or unticks them once all are ticked, and
-           says which (the library's Select all). Hidden while the
-           list is empty; wanted.js keeps both. #}
+        {# wanted.js keeps the label and hides it while the list is empty. #}
         <button type="button" class="btn btn-flat btn-sm" id="wanted-select-all"{% if rows.is_empty() %} hidden{% endif %}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 6 7 17 2 12"/><polyline points="22 10 13.5 18.5 12 17"/></svg>
             <span id="wanted-select-all-label">Select all</span>
@@ -35,12 +29,9 @@
 </div>
 </div>
 
-{# Interactive search modal: the series page's #isearch-modal shape,
-   fed by the same endpoints with ?from=wanted so the Grab buttons
-   come back carrying data attributes for wanted.js instead of the
-   series page's inline handlers. The "Search for" dropdown is the
-   server-rendered menu from /wanted/search-menu: batch releases, the
-   whole wanted set in one search (no batches), or one episode. #}
+{# The series page's search endpoints with ?from=wanted, so Grab buttons
+   carry data attributes for wanted.js. "Search for" comes from
+   /wanted/search-menu: batches, the whole wanted set, or one episode. #}
 {% call ui::modal_shell("wanted-isearch-modal", "wanted-isearch-title", box_class = "modal-ep") %}
         <div class="modal-header">
             <div class="wanted-isearch-heading">
@@ -57,8 +48,7 @@
 {% endcall %}
 
 <script>
-// Same flag the series page sets: a batch grab from the modal opens
-// the file picker unless grab_preview_mode is `never`.
+// A batch grab opens the file picker unless grab_preview_mode is `never`.
 window.GRAB_PREVIEW_MODE = {% if grab_preview_mode == "never" %}"never"{% else %}"batches_only"{% endif %};
 </script>
 
@@ -68,8 +58,7 @@ window.GRAB_PREVIEW_MODE = {% if grab_preview_mode == "never" %}"never"{% else %
 {% block page_js %}<script src="/static/js/grab_picker.js?v={{ crate::asset_version() }}" defer></script>
 <script src="/static/js/wanted.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}
 
-{# The sidebar's Wanted section: this page knows which of the two is
-   open, so it fills base.html's `nav_wanted_sub` block itself. #}
+{# Filled here: only this page knows which of the two is open. #}
 {% block nav_wanted_sub %}
 <a href="/wanted?tab=missing" class="side-link side-sub{% if tab != "cutoff" %} active{% endif %}"{% if tab != "cutoff" %} aria-current="page"{% endif %}>Missing</a>
 <a href="/wanted?tab=cutoff" class="side-link side-sub{% if tab == "cutoff" %} active{% endif %}"{% if tab == "cutoff" %} aria-current="page"{% endif %}>Quality Cutoff Unmet</a>

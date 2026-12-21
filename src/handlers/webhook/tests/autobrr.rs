@@ -1,6 +1,5 @@
-//! Payload shape + dispatch for `POST /api/webhook/autobrr`.
-//! Pins the validation, dedup, indexer-match, and series-match
-//! branches so a future refactor can't silently drop one path.
+//! Payload validation, dedup, indexer and series matching, and dispatch
+//! for `POST /api/webhook/autobrr`.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -52,10 +51,7 @@ async fn seed_indexer(db: &SqlitePool, name: &str) -> i64 {
     .unwrap()
 }
 
-/// Reload `state.indexers` from the test DB via the same helper
-/// the production Settings handlers call after upsert/delete
-/// (PR #108 review round 2 #2). Keeps tests honest about
-/// exercising the same swap-on-write code path.
+/// Reload `state.indexers` through the helper the Settings handlers use.
 async fn rebuild_indexer_cache(state: &crate::AppState) {
     crate::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
 }
@@ -99,8 +95,7 @@ async fn empty_torrent_name_returns_400() {
 
 #[tokio::test]
 async fn no_download_url_returns_400() {
-    // Both magnet_uri and torrent_url empty — handler can't
-    // dispatch. Pin the 400 + the message hint.
+    // Neither magnet_uri nor torrent_url: 400 with a hint.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
@@ -126,8 +121,7 @@ async fn malformed_json_returns_400() {
 
 #[tokio::test]
 async fn no_tracked_series_skips_with_200() {
-    // Indexer matches but no series in the library matches the
-    // release title. Skip with 200, log it.
+    // The indexer matches, no series does: skipped with 200.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     seed_indexer(&db, "Nyaa").await;
@@ -144,8 +138,7 @@ async fn no_tracked_series_skips_with_200() {
 
 #[tokio::test]
 async fn duplicate_hash_skips_with_200() {
-    // Hash already exists in grabbed_torrents in `pending` state.
-    // The handler must skip without dispatching.
+    // A `pending` row with the hash: skipped, nothing sent.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     seed_indexer(&db, "Nyaa").await;
@@ -172,11 +165,9 @@ async fn duplicate_hash_skips_with_200() {
 
 #[tokio::test]
 async fn blocklisted_hash_skips_with_200() {
-    // Hash exists in `grabbed_torrents` in `failed` state — i.e.
-    // the user blocklisted it. `is_known_hash` filters to
-    // pending/imported and would let this through; the handler's
-    // separate `is_blocklisted` check must catch it so an IRC
-    // re-announce can't silently re-grab a blocklisted release.
+    // A `failed` (blocklisted) row with the hash. `is_known_hash` reads
+    // only pending / imported, so the separate `is_blocklisted` check
+    // must catch a re-announce.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     seed_indexer(&db, "Nyaa").await;
@@ -208,9 +199,8 @@ async fn blocklisted_hash_skips_with_200() {
 
 #[tokio::test]
 async fn no_download_client_returns_503() {
-    // Indexer + series both match but no download client is
-    // configured. The grab can't be dispatched — return 503 so
-    // autobrr can retry once the user wires up a client.
+    // Everything matches but no download client is configured: 503, so
+    // autobrr retries once one is.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     seed_indexer(&db, "Nyaa").await;
@@ -300,9 +290,6 @@ impl crate::services::download_client::DownloadClient for AcceptingClient {
 }
 
 // ── the grab row is written before the client is asked ──
-//
-// The order used to be: send to the client, then write the row. A
-// process that died in between left a download Ryokan had no row for.
 
 /// What the client does with a release, having first noted what the
 /// grab table held when it was asked.
@@ -480,8 +467,8 @@ async fn a_grab_cut_off_while_the_client_answers_can_still_be_found() {
 
 #[tokio::test]
 async fn a_push_without_a_hash_records_the_torrents_own() {
-    // With no hash the grab could only be found in the client by name,
-    // which a single-file torrent named after its file never matched.
+    // With no hash the grab can only be found in the client by name,
+    // which never matches a single-file torrent named after its file.
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let info = b"d6:lengthi1e4:name5:a.mkv12:piece lengthi16384e6:pieces0:e";
@@ -549,9 +536,7 @@ async fn a_magnet_push_without_a_hash_takes_the_magnets() {
 
 #[tokio::test]
 async fn a_torrent_name_over_the_title_cap_is_refused() {
-    // A huge title only exists to stress the parsers behind it
-    // (the anitomy parser Ryokan used to run aborted the process on an
-    // ~8,000-character token).
+    // A huge title, to stress the title parsers behind the receiver.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     let app = autobrr_webhook_router(build_test_app_state(db, None));
@@ -569,10 +554,9 @@ async fn a_torrent_name_over_the_title_cap_is_refused() {
 
 #[tokio::test]
 async fn an_unknown_indexer_grabs_through_the_default_client() {
-    // autobrr sends its own identifier ("animebytes"), the user named
-    // the Ryokan row something else. The push used to be skipped as
-    // "indexer not configured"; it is grabbed with the default client
-    // and no seed rules, the way Sonarr's push API takes any release.
+    // autobrr sends its own identifier ("animebytes") and the user named
+    // the Ryokan row something else. The push is grabbed with the default
+    // client and no seed rules, as Sonarr's push API takes any release.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     seed_indexer(&db, "Prowlarr AnimeBytes").await;
@@ -602,9 +586,8 @@ async fn an_unknown_indexer_grabs_through_the_default_client() {
 #[tokio::test]
 async fn an_unknown_indexer_push_goes_to_the_torrent_client_only_as_a_torrent() {
     // With no indexer row there is no protocol to go on. A Usenet push's
-    // `torrent_url` is an NZB, which the torrent client used to be
-    // handed (and the grab recorded with no hash). It is skipped; a
-    // .torrent behind the same kind of push is still grabbed.
+    // `torrent_url` is an NZB the torrent client must not be handed, so
+    // it is skipped. A .torrent behind the same kind of push is grabbed.
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let info = b"d6:lengthi1e4:name5:a.mkv12:piece lengthi16384e6:pieces0:e";
@@ -770,9 +753,8 @@ async fn an_unknown_indexer_push_on_a_usenet_only_install_is_skipped() {
 
 #[tokio::test]
 async fn a_nyaa_push_follows_the_built_in_nyaa_client() {
-    // Nyaa is built in, not an indexer row, so autobrr's "nyaa" never
-    // matched one. It now routes like a Nyaa grab: the Nyaa client
-    // setting first.
+    // Nyaa is built in, not an indexer row, so autobrr's "nyaa" routes
+    // like a Nyaa grab: the Nyaa client setting first.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     // Only the Nyaa card's own save writes this column.
@@ -808,7 +790,7 @@ async fn a_nyaa_push_follows_the_built_in_nyaa_client() {
     assert_eq!(client_id, Some(2), "the client pinned for Nyaa");
 }
 
-// ── #330: the release group filter ──
+// ── the release group filter ──
 
 /// `watched_app` with the group lists and the series' own list set.
 async fn filtered_app(
@@ -884,11 +866,10 @@ async fn the_series_list_lifts_the_global_block_for_its_groups() {
     assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
 }
 
-// ── A push is judged as RSS judges a feed item (bug hunt 2026-12) ──
+// ── A push is judged as RSS judges a feed item ──
 //
-// Any push that named a library series and passed the group filter was
-// grabbed: an unmonitored episode, one already on disk, one already
-// downloading. And the grab wrote no tag or history row.
+// Monitoring, the file on disk and what is downloading all count, and a
+// grab writes its tag and history rows.
 
 /// A library series with every episode monitored, plus the app and the
 /// count of adds its client took.
@@ -955,7 +936,7 @@ fn adds(count: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
 
 #[tokio::test]
 async fn a_push_for_an_unmonitored_series_is_skipped() {
-    // Instance 20: ONE PIECE on monitor None, and the push was grabbed.
+    // Monitor None: not grabbed.
     let (state, id, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
     let title = "[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv";
     sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE id = ?")
@@ -989,8 +970,7 @@ async fn a_push_for_an_unmonitored_series_is_skipped() {
 
 #[tokio::test]
 async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
-    // Instance 21: episode 5 was on disk as BD 1080p, the 480p push was
-    // grabbed, and its import replaced the BD file.
+    // Episode 5 is on disk as BD 1080p: a 480p push is no upgrade.
     let (state, id, count) = pushed_app(
         "FX Senshi Kurumi-chan",
         "FX Senshi Kurumi-chan",
@@ -1074,7 +1054,7 @@ async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
 
 #[tokio::test]
 async fn a_pushed_season_pack_is_recorded_as_a_batch() {
-    // Instance 20: no episode numbers, so the row said `is_batch = 0`.
+    // A pack by title alone, with no episode numbers, is still a batch.
     let (state, _, count) = pushed_app(
         "Sousou no Frieren",
         "Frieren: Beyond Journey's End",
@@ -1126,8 +1106,7 @@ async fn a_push_naming_more_than_the_series_is_skipped() {
 
 #[tokio::test]
 async fn a_push_under_the_franchise_name_goes_to_the_sequel_its_number_maps_into() {
-    // Instance 20: SubsPlease numbers the third season on (`- 50`), and
-    // the push matched no series.
+    // SubsPlease carries the numbering on into the third season (`- 50`).
     let (state, id, count) = pushed_app(
         "Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen",
         "JUJUTSU KAISEN Season 3: The Culling Game Part 1",
@@ -1186,8 +1165,7 @@ fn hashless_push(title: &str) -> String {
 #[tokio::test]
 async fn a_push_of_a_release_marked_failed_is_skipped_under_another_hash() {
     // Mark failed blocks a release for its series by title as well as by
-    // hash. The receiver asked about the hash alone, so the same release
-    // announced again under another hash, or with none, was grabbed.
+    // hash, so the same release under another hash, or none, is refused.
     use crate::models::grabbed_torrents as gt;
     let (state, id, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
     let title = "[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv";
@@ -1219,8 +1197,8 @@ async fn a_push_of_a_release_marked_failed_is_skipped_under_another_hash() {
 
 #[tokio::test]
 async fn two_pushes_for_one_episode_at_once_are_one_grab() {
-    // Each push was judged against what stood when it arrived, so two
-    // groups' releases of one episode pushed together were both sent.
+    // Two groups' releases of one episode pushed together: only one is
+    // sent.
     let (state, _, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
     let first = push("[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv", 'a');
     let second = push("[Erai-raws] One Piece - 1100 [1080p][ABCDEF34].mkv", 'b');

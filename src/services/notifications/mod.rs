@@ -1,39 +1,10 @@
-//! Outbound notification dispatch (issue #118).
+//! Outbound notification dispatch: the provider trait, the event
+//! taxonomy, the swap-on-write provider cache and the fan-out.
 //!
-//! Foundation for the per-provider issues (#119 webhook, #120 Discord)
-//! and the settings UI (#121). This module ships the trait, the
-//! event taxonomy, the cache shape, and the per-provider fan-out
-//! dispatcher — but no concrete provider impls. With an empty cache
-//! every `dispatch` call is a no-op `tokio::spawn` that exits on the
-//! `pool.is_empty()` early-return.
-//!
-//! ## Storage shape
-//!
-//! ```text
-//! AppState.notification_providers : Arc<RwLock<Arc<Vec<Arc<dyn NotificationProvider>>>>>
-//!         └── outer RwLock owns swap (Settings save → rebuild)
-//!             └── inner Arc<Vec<_>> cheap-cloned out per dispatch
-//!                 └── per-provider Arc<dyn NotificationProvider>
-//! ```
-//!
-//! Mirrors `CompiledCfCache` / `DownloadClientsCache` / `IndexerCache`
-//! exactly. The dispatch hot path clones the inner `Arc` once under
-//! the read lock and runs lock-free over the snapshot.
-//!
-//! ## Dispatch is fire-and-forget
-//!
-//! `dispatch` spawns a task and returns immediately so a hung
-//! receiver can't block the user-visible operation that triggered
-//! the event. Per-provider `send` is wrapped in
-//! `tokio::time::timeout(5s)` so even one wedged Discord webhook
-//! can't keep the dispatch task alive forever.
-//!
-//! ## No persistent retry queue
-//!
-//! Failed sends log via `LogCategory::Notifications` and drop. A
-//! durable queue (dedup, backoff, ordering) is real follow-up work
-//! and gets deferred until users report dropped events as a real
-//! problem.
+//! `dispatch` is fire-and-forget: it spawns a task so a hung receiver
+//! can't block the operation that raised the event, and each provider's
+//! `send` runs under a 5 s timeout. Failed sends are logged under
+//! `LogCategory::Notifications` and dropped. There is no retry queue.
 
 use async_trait::async_trait;
 use sqlx::SqlitePool;
@@ -55,79 +26,49 @@ pub use event::{ALL_EVENT_KINDS, DEFAULT_ON_EVENT_KINDS, NotificationEvent};
 
 use crate::models::log::LogCategory;
 
-/// Per-provider send budget. One slow / hung receiver must not stall
-/// the dispatch task indefinitely. 5 s matches the issue spec; the
-/// actual receiver-side budget is whatever the provider impl picks
-/// for its `reqwest::Client::timeout` — this is an outer ceiling.
+/// Outer ceiling on one provider's send. The provider's own client
+/// timeout may be shorter.
 const PROVIDER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One configured outbound destination (one webhook URL, one
-/// Discord webhook, one future Telegram bot, etc.). Object-safe
-/// so `Arc<dyn NotificationProvider>` storage on the cache works.
+/// One configured outbound destination (one webhook URL, one Discord
+/// webhook, one script).
 #[async_trait]
 pub trait NotificationProvider: Send + Sync {
-    /// Stable id from `notification_providers.id`. Lets the per-event
-    /// matrix key by provider without round-tripping through `name`,
-    /// and lets the test-send endpoint (`/api/notifications/{id}/test`,
-    /// landing in the per-provider issues) target a single provider
-    /// from the snapshot.
+    /// `notification_providers.id`: keys the per-event matrix and the
+    /// test-send endpoint.
     fn id(&self) -> i64;
 
-    /// User-given label. Used in log lines + Settings UI.
+    /// User-given label, for log lines and the Settings UI.
     fn name(&self) -> &str;
 
-    /// Trait-impl discriminator. `&'static str` so we get it for
-    /// log-line tagging at zero cost. Must match the `kind` column
-    /// in `notification_providers` so the cache rebuild can pick the
-    /// right impl per row.
+    /// Must match the row's `kind` column.
     fn kind(&self) -> &'static str;
 
-    /// Per-provider send. `Result<_, String>` matches the project
-    /// convention; the dispatcher prefix-tags failures into the
-    /// `Notifications` log category. Implementations return Err on
-    /// transport failures and on receiver-returned errors that are
-    /// not 2xx; they should not return Err for "I logged it locally
-    /// instead" — that path is for the dispatcher.
+    /// `Err` on a transport failure or a non-2xx answer. The dispatcher
+    /// does the logging.
     async fn send(&self, event: &NotificationEvent) -> Result<(), String>;
 }
 
-/// Outcome of a `send_test` round-trip — the receiver's HTTP status
-/// plus a truncated body. Returned to the Settings UI's "Send test"
-/// button so users can see what the receiver said inline rather than
-/// opening browser devtools. Generic across providers, so it works
-/// both for the generic webhook (body is whatever the receiver echoes)
-/// and Discord (success bodies are usually empty `204 No Content`,
-/// failure bodies are JSON error envelopes).
+/// The receiver's HTTP status and a truncated body, shown inline by the
+/// Settings UI's "Send test" button.
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub struct TestSendResult {
     pub status: u16,
     pub body: String,
 }
 
-/// Same swap-on-write shape as `IndexerCache` / `CompiledCfCache`.
-/// Outer `RwLock` owns swap; the inner `Arc<Vec<_>>` is cheap-cloned
+/// Swap-on-write, like `IndexerCache`: the inner `Arc<Vec<_>>` is cloned
 /// out under the read lock and walked lock-free.
 pub type NotificationProviders = Arc<RwLock<Arc<Vec<Arc<dyn NotificationProvider>>>>>;
 
-/// Empty cache, used at process boot before
-/// `rebuild_notification_providers_cache` runs and as the default
-/// for tests that don't care about notifications.
+/// The cache before the first rebuild.
 pub fn empty_cache() -> NotificationProviders {
     Arc::new(RwLock::new(Arc::new(Vec::new())))
 }
 
-/// Production dispatch. Fire-and-forget — spawns a task, returns
-/// immediately. The user-visible operation (grab, import, classify)
-/// must not block on Discord webhook latency.
-///
-/// 1. Cheap-clone the inner `Arc<Vec<_>>` under the read lock.
-/// 2. Per-provider, look up the per-event opt-in from
-///    `notification_settings`. Default-deny on missing rows.
-/// 3. Per-provider, call `send` wrapped in
-///    `tokio::time::timeout(PROVIDER_SEND_TIMEOUT)`.
-/// 4. Per-provider failures (timeout or `Err`) emit a
-///    `LogCategory::Notifications` warn row with the provider name
-///    + kind + event kind + truncated error.
+/// Sends `event` to every provider that has its kind ticked in
+/// `notification_settings` (a missing row means off). Returns at once;
+/// each failure or timeout is a `Notifications` warn row.
 pub fn dispatch(cache: &NotificationProviders, db: SqlitePool, event: NotificationEvent) {
     let cache = cache.clone();
     tokio::spawn(async move {
@@ -135,15 +76,8 @@ pub fn dispatch(cache: &NotificationProviders, db: SqlitePool, event: Notificati
         if providers.is_empty() {
             return;
         }
-        // Build per-provider futures concurrently. Each runs in its
-        // own `tokio::spawn` for **panic-isolation specifically**:
-        // `join_all` would propagate a panic from any provider up to
-        // the outer dispatch task and abort the remaining concurrent
-        // sends. The JoinHandle boundary catches the panic so a
-        // misbehaving provider impl can't take its peers down with
-        // it. Per-provider Err returns and timeouts are already
-        // handled cooperatively inside `fan_out_one`; the spawn is
-        // strictly for the panic case.
+        // One task per provider so a panicking provider can't abort its
+        // peers' sends (`join_all` would propagate the panic).
         let mut handles = Vec::with_capacity(providers.len());
         for provider in providers.iter().cloned() {
             let db = db.clone();
@@ -158,12 +92,8 @@ pub fn dispatch(cache: &NotificationProviders, db: SqlitePool, event: Notificati
     });
 }
 
-/// Single-provider awaited send for the test endpoint
-/// (`POST /api/notifications/{id}/test` — landing in the per-provider
-/// issues). Bypasses the per-event matrix so testing a `Health`
-/// event from the Settings UI fires even when Health is default-off,
-/// and returns the provider's `send` result so the caller can render
-/// it in the UI.
+/// Awaited send to one provider, bypassing the per-event matrix so a
+/// test of an event kind that is off still goes out.
 pub async fn send_to(
     cache: &NotificationProviders,
     provider_id: i64,
@@ -191,11 +121,8 @@ async fn fan_out_one(
     db: SqlitePool,
     event: NotificationEvent,
 ) {
-    // Per-event opt-in matrix. Default-deny on missing rows: the
-    // settings handler seeds `DEFAULT_ON_EVENT_KINDS` rows at
-    // provider creation, so a fresh provider receives the
-    // conservative defaults; everything else is explicitly opted
-    // in via the Settings UI.
+    // A missing row means off. Provider creation seeds
+    // `DEFAULT_ON_EVENT_KINDS`.
     let matrix = match store::matrix_for_provider(&db, provider.id()).await {
         Ok(m) => m,
         Err(e) => {
@@ -275,13 +202,9 @@ async fn fan_out_one(
     }
 }
 
-/// Char-iterator-based truncation, UTF-8-safe at multi-byte
-/// boundaries. Returns `s` unchanged when `s.chars().count() <= max`,
-/// otherwise the first `max - 1` chars plus an ellipsis. Shared
-/// across the dispatcher's log-line truncation, the webhook
-/// receiver-body cap, and Discord's per-field embed limits — every
-/// site has the same shape and the same UTF-8-safety requirement
-/// (anime release titles legitimately contain CJK characters).
+/// At most `max` chars: `s` unchanged when it fits, else the first
+/// `max - 1` chars plus an ellipsis. Counts chars, not bytes, so CJK
+/// titles never split mid-character. `max == 0` passes `s` through.
 pub fn truncate(s: &str, max: usize) -> String {
     if max == 0 || s.chars().count() <= max {
         return s.to_string();
@@ -291,11 +214,8 @@ pub fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-/// Resolve `indexer_id` to its display name via the live indexer
-/// cache snapshot. Returns `None` for `indexer_id = None` (Nyaa-direct
-/// path) and for ids that aren't currently in the cache (recently
-/// deleted indexer). Centralized so the per-call-site `emit_grabbed`
-/// wiring doesn't have to repeat the snapshot-walk pattern.
+/// The indexer's name from the live cache. `None` for Nyaa-direct
+/// (`indexer_id = None`) and for an indexer no longer in the cache.
 pub async fn resolve_indexer_name(
     state: &crate::AppState,
     indexer_id: Option<i64>,
@@ -307,15 +227,11 @@ pub async fn resolve_indexer_name(
         .map(|i| i.name().to_string())
 }
 
-/// Resolve `series_id` to a non-empty display title via the standard
-/// romaji → english → native → bare-title fallback chain. Returns
-/// `None` when the series row is missing OR every title column is
-/// empty (a partial-fetch path may insert a row before any title
-/// source resolved). Centralized so every `emit_*` helper that needs
-/// a series title flows through one SQL shape — drift between four
-/// hand-maintained copies surfaces as the wire-event title drifting
-/// across event kinds, which would break downstream receivers
-/// matching on the value.
+/// The series title for an event: romaji, then english, native, bare
+/// title. Ignores `config.title_language` on purpose, since the event
+/// JSON is a stable wire contract and every event kind must carry the
+/// same title. `None` when the row is missing or every title is empty;
+/// callers then skip the event rather than send an empty title.
 async fn resolve_series_title(db: &SqlitePool, series_id: i64) -> Option<String> {
     sqlx::query_scalar(
         "SELECT CASE
@@ -334,22 +250,7 @@ async fn resolve_series_title(db: &SqlitePool, series_id: i64) -> Option<String>
     .filter(|s: &String| !s.is_empty())
 }
 
-/// Convenience: build a `Grabbed` event from the call-site context
-/// and dispatch it through the cache. Centralizes the field shape so
-/// every call site builds the same struct — adding a field on the
-/// event later means updating one place + one signature instead of
-/// chasing every caller.
-///
-/// `series_title` is fetched lazily from the `series` row, walking
-/// the romaji → english → native → bare-title chain so callers don't
-/// have to `JOIN` it in just for the event. The chain matches the
-/// classifier's display preference; `config.title_language` isn't
-/// honored deliberately — the event JSON is a stable wire contract,
-/// and re-deriving the user's localization preference per-receiver
-/// belongs in the receiver. Failure to resolve a non-empty title
-/// (missing series row OR every title column empty) logs at debug
-/// and short-circuits the dispatch — emitting with an empty title
-/// is a worse UX signal than no event at all.
+/// Dispatches a `Grabbed` event.
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_grabbed(
     state: &crate::AppState,
@@ -385,8 +286,8 @@ pub async fn emit_grabbed(
     );
 }
 
-/// Misgrab guardrails: a grab's files named a different series. One
-/// event per grab row by construction (the verdict is stamped once).
+/// A grab's files named a different series. One event per grab row,
+/// since the verdict is stamped once.
 pub async fn emit_misgrabbed(
     state: &crate::AppState,
     series_id: i64,
@@ -419,12 +320,7 @@ pub async fn emit_misgrabbed(
     );
 }
 
-/// Convenience: dispatch an `Imported` event from
-/// `services::post_processing` after a per-file copy/hardlink/move
-/// succeeds. Resolves `series_title` and `quality_tag` from the DB
-/// the same way `emit_grabbed` resolves `series_title`. The event is
-/// fire-and-forget on top of the dispatch task so the post-processing
-/// loop doesn't block on receiver latency.
+/// Dispatches an `Imported` event for one imported file.
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_imported(
     state: &crate::AppState,
@@ -443,9 +339,7 @@ pub async fn emit_imported(
         );
         return;
     };
-    // Quality tag is best-effort — the row may not exist for an
-    // unmonitored episode the user grabbed manually, in which case
-    // we surface an empty tag rather than skipping the event.
+    // Best effort: no tag row sends an empty tag, not no event.
     let quality_tag: String = sqlx::query_scalar::<_, String>(
         "SELECT COALESCE(quality_tag, '') FROM episode_quality_tags
              WHERE series_id = ? AND episode_number = ?",
@@ -471,10 +365,8 @@ pub async fn emit_imported(
     );
 }
 
-/// Convenience: dispatch an `ImportFailed` event from
-/// `services::post_processing`. Fired on per-file failures (couldn't
-/// parse episode number, file not video, fs op error). `episode_number`
-/// is optional because some failure paths happen before parse.
+/// Dispatches an `ImportFailed` event. `episode_number` is `None` when
+/// the failure came before the file's number was read.
 pub async fn emit_import_failed(
     state: &crate::AppState,
     series_id: i64,
@@ -505,12 +397,8 @@ pub async fn emit_import_failed(
     );
 }
 
-/// Convenience: dispatch a `ClassifierNeedsReview` event from
-/// `models::episode_tags::update_classification` when the row being
-/// written has `needs_review = true`. Single write site; one event
-/// per row that flips into the needs-review state. Default-off in
-/// the per-event matrix because classifier reclassify sweeps can
-/// produce hundreds of rows in a short window.
+/// Dispatches a `ClassifierNeedsReview` event. Off by default in the
+/// matrix because a reclassify sweep can raise hundreds at once.
 pub async fn emit_classifier_needs_review(
     state: &crate::AppState,
     series_id: i64,
@@ -541,17 +429,10 @@ pub async fn emit_classifier_needs_review(
     );
 }
 
-/// Per-id "fired recently" state for `IndexerDown` and
-/// `DownloadClientUnreachable`. Both events are emitted opportunistically
-/// from hot paths (RSS poll, status probe) that can re-fire dozens of
-/// times an hour for a single broken target — without dedup, a
-/// misconfigured indexer would spam every Discord webhook on every RSS
-/// tick. The cooldown is per-id so two different broken indexers don't
-/// suppress each other's first ping.
-///
-/// `Instant` is the firing time; `remaining` returns `None` once the
-/// stamp is older than [`HEALTH_DEDUP_WINDOW`]. Lazily evicts on read so
-/// the table doesn't grow forever on long-lived processes.
+/// Per-id cooldown for `IndexerDown` and `DownloadClientUnreachable`,
+/// which come from paths (RSS poll, status probe) that fail dozens of
+/// times an hour for one broken target. Per id, so two broken indexers
+/// each get their first ping.
 const HEALTH_DEDUP_WINDOW: Duration = Duration::from_secs(60 * 60);
 
 static INDEXER_DOWN_FIRED: LazyLock<StdMutex<HashMap<i64, Instant>>> =
@@ -560,12 +441,10 @@ static INDEXER_DOWN_FIRED: LazyLock<StdMutex<HashMap<i64, Instant>>> =
 static DC_UNREACHABLE_FIRED: LazyLock<StdMutex<HashMap<i64, Instant>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-/// Returns true if the caller should fire the event. Stamps `now`
-/// when allowed so the next call within the window short-circuits.
+/// True when the event should fire, and then stamps `now`.
 fn dedup_check(map: &StdMutex<HashMap<i64, Instant>>, id: i64) -> bool {
     let Ok(mut guard) = map.lock() else {
-        // Poisoned lock — rather than swallow the event, allow the
-        // fire. The next successful lock will overwrite the stamp.
+        // Poisoned: send rather than swallow the event.
         return true;
     };
     let now = Instant::now();
@@ -594,18 +473,8 @@ pub fn reset_dc_unreachable_dedup_for_tests(id: i64) {
     }
 }
 
-/// Convenience: dispatch an `IndexerDown` event with per-id dedup
-/// (1h cooldown per `indexer_id`). Fired from the RSS-tick indexer poll
-/// when an `Indexer::search()` call returns Err — that's the continuous
-/// background poll that surfaces "your indexer started failing"
-/// without waiting on a user to open the Settings UI. Subsequent
-/// failures during the cooldown window are suppressed; once the
-/// indexer recovers and a single window passes without a fire, the
-/// next failure re-fires.
-///
-/// `indexer_name` is resolved from the live indexer cache snapshot
-/// (matching `resolve_indexer_name`'s shape); a stale id that's been
-/// deleted from the cache short-circuits with no event.
+/// Dispatches an `IndexerDown` event, at most once an hour per indexer.
+/// An indexer no longer in the cache sends nothing.
 pub async fn emit_indexer_down(state: &crate::AppState, indexer_id: i64, reason: &str) {
     let providers = state.notification_providers.read().await.clone();
     if providers.is_empty() {
@@ -630,24 +499,20 @@ pub async fn emit_indexer_down(state: &crate::AppState, indexer_id: i64, reason:
     );
 }
 
-/// How long after a start a download client that does not answer goes
-/// unreported, in seconds, measured against `AppState.start_time`.
-/// Ryokan and its client usually start together (`docker compose up`, a
-/// host coming back), and the client's web UI is rarely listening in
-/// Ryokan's first seconds, least of all behind a VPN container: every
-/// start of the stack sent "Download client unreachable" for a client
-/// that was fine a moment later. A client that is still down when this
-/// is over is reported by whichever sender asks next: the startup probe
-/// asks again right then, and post-processing at its next pass.
+/// Seconds after `AppState.start_time` during which an unreachable
+/// download client goes unreported. Ryokan and its client usually start
+/// together, and the client (least of all behind a VPN container) is
+/// rarely listening in Ryokan's first seconds. A client still down
+/// afterwards is reported by the next sender: the startup probe asks
+/// again right then, post-processing at its next pass.
 pub const DC_UNREACHABLE_STARTUP_GRACE_SECS: i64 = 90;
 
 /// What is left of [`DC_UNREACHABLE_STARTUP_GRACE_SECS`], or `None`
 /// once it is over.
 pub fn dc_unreachable_grace_left(state: &crate::AppState) -> Option<std::time::Duration> {
     let uptime = (crate::services::datetime::now() - state.start_time).whole_seconds();
-    // A clock set back since the start reads as a negative uptime,
-    // which says nothing: that is no grace, or it would last until the
-    // clock had caught up.
+    // A clock set back reads as negative uptime: no grace, or it would
+    // last until the clock caught up.
     (0..DC_UNREACHABLE_STARTUP_GRACE_SECS)
         .contains(&uptime)
         .then(|| {
@@ -655,17 +520,11 @@ pub fn dc_unreachable_grace_left(state: &crate::AppState) -> Option<std::time::D
         })
 }
 
-/// Convenience: dispatch a `DownloadClientUnreachable` event with
-/// per-id dedup (1h cooldown per `download_client_id`), and never in
-/// the first [`DC_UNREACHABLE_STARTUP_GRACE_SECS`] after a start. Every
-/// sender goes through here (`src/services/download_client/AGENTS.md`
-/// lists them), so the grace holds for all of them. A failure inside
-/// the grace leaves no dedup stamp: the next one after it is sent.
-///
-/// `client_kind` is the wire kind discriminator ("qbittorrent",
-/// "deluge", etc.) resolved from the row, so the event payload can be
-/// correlated to the impl. `client_label` is the kind-pretty-print used
-/// in the log line.
+/// Dispatches a `DownloadClientUnreachable` event, at most once an hour
+/// per client and never within [`DC_UNREACHABLE_STARTUP_GRACE_SECS`] of
+/// a start. Every sender goes through here, so the grace holds for all.
+/// A failure inside the grace leaves no dedup stamp. `client_kind` is
+/// the row's kind (`qbittorrent`, `deluge`, ...).
 pub async fn emit_download_client_unreachable(
     state: &crate::AppState,
     client_id: i64,
@@ -692,9 +551,8 @@ pub async fn emit_download_client_unreachable(
     );
 }
 
-/// Convenience: dispatch an `ExternalSyncReLinkRequired` event for a
-/// given provider string (`"anilist"` / `"mal"`). Fired at the same
-/// point the sticky `last_sync_auth_failed` flag is flipped on.
+/// Dispatches an `ExternalSyncReLinkRequired` event; `provider` is
+/// `"anilist"` or `"mal"`.
 pub fn emit_external_sync_relink_required(state: &crate::AppState, provider: &str) {
     dispatch(
         &state.notification_providers,
@@ -705,25 +563,16 @@ pub fn emit_external_sync_relink_required(state: &crate::AppState, provider: &st
     );
 }
 
-/// Atomically swap in a fresh `Vec<Arc<dyn NotificationProvider>>`
-/// built from every enabled row in `notification_providers`. Called
-/// at startup (after `migrations::migrate`) and from the Settings
-/// handler that mutates the table.
-///
-/// The per-kind constructors are in [`build_providers`].
+/// Swaps in providers built from every enabled `notification_providers`
+/// row. Run at startup and after every settings change to the table.
 pub async fn rebuild_notification_providers_cache(cache: &NotificationProviders, db: &SqlitePool) {
     // One rebuild at a time, from the table read to the swap, so the
     // rebuild of an earlier save never swaps in after a later one's
     // (`download_client::rebuild_clients_cache` has the reason).
     static REBUILD_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _in_order = REBUILD_ORDER.lock().await;
-    // On DB-load failure, keep the existing snapshot live. A
-    // transient blip (lock contention, brief WAL checkpoint stall,
-    // a concurrent migration) shouldn't silence every notification
-    // provider until the next rebuild — we'd rather keep delivering
-    // events with the last-known config than no events at all. The
-    // previously-installed snapshot stays valid until the next
-    // successful rebuild after a settings save.
+    // A failed read keeps the previous snapshot: a transient DB blip
+    // shouldn't silence every provider until the next save.
     let rows = match store::list_enabled(db).await {
         Ok(r) => r,
         Err(e) => {
@@ -737,15 +586,10 @@ pub async fn rebuild_notification_providers_cache(cache: &NotificationProviders,
     *cache.write().await = Arc::new(providers);
 }
 
-/// One provider object per row. `scripts_enabled` is
-/// [`script::enabled`], passed in so the "off" behavior is testable
-/// without touching the process environment.
-///
-/// Per-kind constructor dispatch. New `kind` strings land here
-/// alongside their per-impl module: `webhook` is #119, `discord` is
-/// #120, `script` is #288. A row with an unrecognized kind is logged
-/// and dropped so a hand-edited DB surfaces in the console rather than
-/// silently swallowing.
+/// One provider object per row; a row that fails to build (unknown kind,
+/// bad config, scripts off) is logged and skipped. `scripts_enabled` is
+/// [`script::enabled`], passed in so tests cover "off" without touching
+/// the process environment.
 fn build_providers(
     rows: Vec<store::ProviderRow>,
     db: &SqlitePool,
@@ -765,8 +609,7 @@ fn build_providers(
                 db.clone(),
             )
             .map(|p| Arc::new(p) as Arc<dyn NotificationProvider>),
-            // The row stays in the table and on the page, so turning
-            // the switch back on brings it back as it was.
+            // The row stays, so turning the switch back on restores it.
             "script" if !scripts_enabled => {
                 Err(format!("custom scripts are off ({})", script::SWITCH_VAR))
             }
@@ -799,9 +642,7 @@ mod tests {
     use crate::test_support::in_memory_pool;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Mock provider that records every event it received. Used to
-    /// cover dispatch concurrency, isolation, and the per-event
-    /// matrix.
+    /// Counts the sends it receives.
     struct RecordingProvider {
         id: i64,
         name: String,
@@ -903,10 +744,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_isolates_per_provider_failures() {
-        // Provider A returns Err, provider B must still receive the
-        // event. Per-provider failure isolation is the core invariant
-        // that prevents a single bad webhook from blackholing every
-        // other receiver.
+        // A's Err must not stop B's send.
         let db = in_memory_pool().await;
         let id_a = build_provider(&db, 1, "a", true).await;
         let id_b = build_provider(&db, 2, "b", true).await;
@@ -935,11 +773,7 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_default_deny_skips_provider_without_rows() {
-        // No matrix rows seeded — provider must be skipped, not
-        // default-on'd. Pinned because a regression that flipped
-        // default to "on" would suddenly fan out every event to
-        // every provider on a fresh schema, defeating the
-        // per-event matrix entirely.
+        // No matrix rows: the provider is skipped, not defaulted on.
         let db = in_memory_pool().await;
         let id = build_provider(&db, 1, "a", false).await;
         let sent = Arc::new(AtomicUsize::new(0));
@@ -981,12 +815,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_does_not_block_on_a_hung_provider() {
-        // The hung provider's send sleeps past `PROVIDER_SEND_TIMEOUT`.
-        // The healthy provider must still receive the event well
-        // within that window — pinned at "the dispatch task scheduled
-        // both before sleeping," not "the dispatch task blocked
-        // serially on the hung send." The fan-out shape uses a per-
-        // provider tokio::spawn so this is a reachable state.
+        // The healthy provider is sent to well before the hung one's
+        // timeout: sends run concurrently, not in series.
         let db = in_memory_pool().await;
         let id_hang = build_provider(&db, 1, "hung", true).await;
         let id_ok = build_provider(&db, 2, "ok", true).await;
@@ -1006,8 +836,6 @@ mod tests {
             }),
         ]);
         dispatch(&cache, db, grabbed());
-        // Healthy provider must complete well before the hung
-        // provider's timeout (5s).
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             sent_ok.load(Ordering::SeqCst),
@@ -1020,19 +848,15 @@ mod tests {
     async fn dispatch_with_empty_cache_is_a_no_op() {
         let db = in_memory_pool().await;
         let cache = empty_cache();
-        // Just must not panic / hang. No assertion necessary beyond
-        // "this returns within the test budget."
+        // Must not panic or hang.
         dispatch(&cache, db, grabbed());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     #[tokio::test]
     async fn send_to_bypasses_matrix() {
-        // Test endpoint should fire even when the event_kind is
-        // default-off. Pinned because the Settings UI surfaces this
-        // as a "Send test" button — defaulting it to a Health event
-        // (default-off) and silently no-op'ing through the matrix
-        // would misrepresent the receiver as broken.
+        // Send test fires for an event kind that is off (Health), or the
+        // receiver would look broken.
         let db = in_memory_pool().await;
         let id = build_provider(&db, 1, "a", false).await;
         let sent = Arc::new(AtomicUsize::new(0));
@@ -1073,13 +897,8 @@ mod tests {
 
     #[test]
     fn truncate_handles_unicode_grapheme_count() {
-        // The `Notifications` log lines pass receiver error bodies
-        // through `truncate`. A naive byte-slice would panic on a
-        // multi-byte UTF-8 boundary; the chars-based form must hold.
-        // Output must NEVER exceed `max` chars — receivers like
-        // Discord enforce hard caps (1024 for embed field values),
-        // so a `max + 1` shape would 400 the request right at the
-        // boundary case.
+        // No panic on a multi-byte boundary, and never more than `max`
+        // chars: Discord rejects an embed field over its cap.
         let long = "あいうえお".repeat(100);
         let out = truncate(&long, 5);
         assert!(out.ends_with('…'));
@@ -1094,17 +913,11 @@ mod tests {
 
     #[test]
     fn truncate_zero_max_is_passthrough() {
-        // max=0 → return unchanged (don't crash). Defensive — no
-        // call site uses 0 today, but the saturating_sub and the
-        // edge condition cost nothing.
         assert_eq!(truncate("hi", 0), "hi");
     }
 
-    // Dedup tests live in their own private map so they can't race
-    // against the production `INDEXER_DOWN_FIRED` /
-    // `DC_UNREACHABLE_FIRED` tables under nextest's default parallelism.
-    // The production paths exercise the same `dedup_check` function;
-    // the production maps just hold the live state.
+    // A private map, so these tests don't race others on the
+    // process-wide ones.
     fn private_map() -> StdMutex<HashMap<i64, Instant>> {
         StdMutex::new(HashMap::new())
     }
@@ -1139,9 +952,6 @@ mod tests {
 
     #[test]
     fn dedup_check_re_fires_after_window_elapses() {
-        // Inject an Instant from > HEALTH_DEDUP_WINDOW ago. Without
-        // this, the test would have to actually sleep 1h. The
-        // production path observes the same comparison.
         let map = private_map();
         let stale = Instant::now() - HEALTH_DEDUP_WINDOW - Duration::from_secs(1);
         map.lock().unwrap().insert(1, stale);
@@ -1153,10 +963,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_import_runs_a_saved_script_and_a_grab_does_not() {
-        // The whole path a real import takes (#288): the saved row, the
-        // cache rebuild, the per-event matrix, the process-wide queue,
-        // the run, and its log row. The row is as the Add form saves a
-        // script: Imported on, everything else off.
+        // The whole path: saved row, cache rebuild, matrix, queue, run,
+        // log row. The row is as the Add form saves a script: Imported
+        // on, everything else off.
         use std::os::unix::fs::PermissionsExt;
         let db = in_memory_pool().await;
         let dir = tempfile::tempdir().unwrap();

@@ -1,9 +1,5 @@
-//! `pause` / `resume` / `delete` RPC shapes. Transmission uses
-//! `torrent-stop` / `torrent-start` / `torrent-remove` as method
-//! names (distinct from qBit's `/torrents/{pause,resume,delete}`
-//! and Deluge's `core.{pause,resume,remove}_torrent`). The
-//! `ids` arg takes a list even for a single hash, and
-//! `torrent-remove` carries the `delete-local-data` flag.
+//! `pause` / `resume` / `delete` as `torrent-stop` / `torrent-start` /
+//! `torrent-remove`. `ids` is a list even for one hash.
 
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -82,8 +78,7 @@ async fn delete_sends_torrent_remove_with_delete_local_data_true() {
 
 #[tokio::test]
 async fn delete_with_delete_local_data_false_preserves_on_disk_data() {
-    // Blocklist flow keeps files. The flag name (`delete-local-data`)
-    // is kebab-case unlike the method names — pin it.
+    // The blocklist flow keeps the files.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -108,8 +103,6 @@ async fn delete_with_delete_local_data_false_preserves_on_disk_data() {
 
 #[tokio::test]
 async fn control_rpc_errors_surface_to_caller() {
-    // Any non-"success" result string is propagated. Distinct from
-    // qBit where delete-by-status-code is the error signal.
     let (server, client) = new_fixture().await;
     super::fixture::install_rpc_error(&server, "torrent-stop", "torrent not found").await;
     let err = client.pause(HASH).await.unwrap_err();
@@ -121,10 +114,7 @@ async fn control_rpc_errors_surface_to_caller() {
 
 #[tokio::test]
 async fn hash_is_lowercased_before_sending() {
-    // Contract boundary: callers pass hash in any case; impl must
-    // lowercase before sending to Transmission (case-sensitive
-    // on the wire even though BT v1 hashes are case-insensitive
-    // conceptually).
+    // Transmission matches `ids` hashes case-sensitively; callers pass any case.
     let (server, client) = new_fixture().await;
     let upper_hash = "AABBCC0011223344";
     Mock::given(method("POST"))

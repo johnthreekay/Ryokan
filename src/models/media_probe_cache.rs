@@ -1,25 +1,7 @@
-//! Cache of ffprobe output keyed by `(path, mtime, size)`.
-//!
-//! Backs Layer 5 of the classification pipeline. ffprobe is a shell-out and
-//! we don't want to re-run it on every library scan or re-classification —
-//! the output is deterministic for a given file, so we cache the raw JSON
-//! blob and invalidate by comparing the file's current mtime and size
-//! against the cached values. That three-tuple is also how Sonarr and the
-//! ffprobe-based tools in the broader *-arr ecosystem invalidate their
-//! caches, so it's well-understood by users.
-//!
-//! Writes are best-effort: a failed cache write never breaks the
-//! classification path. On a cache hit the probe JSON is returned verbatim
-//! and re-parsed by the Layer 5 scanner, so the cache layer knows nothing
-//! about stream codecs or PGS tracks.
-//!
-//! Rows are keyed on file path, so deleted or renamed files leave orphaned
-//! entries that will never be invalidated organically — `classify_ffprobe`
-//! only sees live files, so a cached row for a path that no longer exists
-//! just sits there. [`cleanup`] is the eviction path for those: the hourly
-//! cleanup task calls it to drop rows that haven't been touched in a long
-//! time, which naturally sweeps up orphans from library reorganizations,
-//! deleted series, and moved media roots.
+//! Cache of raw ffprobe JSON for the classifier's ffprobe layer, keyed by
+//! path and invalidated when the file's mtime or size changes. Writes are
+//! best effort. Rows for deleted or moved files are never invalidated by a
+//! lookup, so [`cleanup`] drops them by age.
 
 use sqlx::{Row, SqlitePool};
 
@@ -40,10 +22,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Look up a cached probe JSON for `path`. Returns `None` when the row is
-/// missing, when mtime/size no longer match (file was modified), or when
-/// the DB lookup fails — Layer 5 falls back to a live shell-out in every
-/// such case.
+/// Cached probe JSON for `path`. `None` when the row is missing, stale
+/// (mtime or size changed) or the lookup fails: the caller probes live.
 pub async fn get(db: &SqlitePool, path: &str, mtime: i64, size: i64) -> Option<String> {
     if path.is_empty() {
         return None;
@@ -63,9 +43,8 @@ pub async fn get(db: &SqlitePool, path: &str, mtime: i64, size: i64) -> Option<S
     Some(row.get::<String, _>("probe_json"))
 }
 
-/// Insert or replace a probe JSON blob. Errors are swallowed so a cache
-/// write failure never bubbles up into the classifier. The next lookup
-/// will simply miss and Layer 5 will re-probe.
+/// Insert or replace a probe JSON blob. Errors are swallowed: the next
+/// lookup just misses.
 pub async fn upsert(db: &SqlitePool, path: &str, mtime: i64, size: i64, probe_json: &str) {
     if path.is_empty() {
         return;
@@ -87,18 +66,9 @@ pub async fn upsert(db: &SqlitePool, path: &str, mtime: i64, size: i64, probe_js
     .await;
 }
 
-/// Drop rows whose `cached_at` is older than `max_age_days`. Called from the
-/// hourly cleanup task to evict orphaned entries — rows for files that have
-/// been deleted, moved, or renamed will never get their `cached_at`
-/// refreshed (nothing re-probes them), so they accumulate indefinitely
-/// without this sweep.
-///
-/// Live files whose mtime/size never change also have their `cached_at`
-/// frozen, so they get evicted at the same rate as orphans — but that's
-/// fine, the cost of re-probing a still-live file once per TTL window is
-/// one ffprobe shell-out, which is exactly what the cache was already
-/// saving for more frequent accesses. Use a generous TTL (90 days) so the
-/// common case is still a cache hit.
+/// Drop rows whose `cached_at` is older than `max_age_days`, which evicts
+/// orphans. Unchanged live files age out too and cost one re-probe per
+/// window, so keep the window generous.
 pub async fn cleanup(db: &SqlitePool, max_age_days: i32) -> Result<u64, sqlx::Error> {
     let cutoff = format!("-{} days", max_age_days);
     let res = sqlx::query("DELETE FROM media_probe_cache WHERE cached_at < datetime('now', ?)")

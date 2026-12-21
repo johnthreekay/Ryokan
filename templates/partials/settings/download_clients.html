@@ -1,11 +1,6 @@
-{# Tab body for Settings → Download Clients. The tab-bar entry
-   lives in templates/settings.html alongside Connections,
-   Indexers, Quality, etc. Sits in its own tab (was previously
-   wedged below the Connections "Save Settings" button outside
-   the bulk form because per-row delete forms can't nest inside
-   the bulk POST). #}
+{# Settings, Download Clients. A tab of its own because the per-row delete forms
+   can't nest inside another tab's form. #}
 <div class="dc-page">
-    {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="Download Clients" hidden>{{ msg }}</div>
     {% endif %}

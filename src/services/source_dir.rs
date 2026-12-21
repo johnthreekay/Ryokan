@@ -1,10 +1,7 @@
-//! Layer 6 — directory / file-structure analysis.
+//! Layer 6: directory and file-structure analysis.
 //!
-//! Scans the series root directory for BD-exclusive content that only
-//! appears in Blu-ray releases. Catches cases where the individual video
-//! file's filename is generic (`E01.mkv`) but the surrounding layout
-//! gives the source away — a `BDMV/` folder next to it, a `Scans/`
-//! sibling with cover art, creditless OP/ED files, etc.
+//! Scans the series root for content only Blu-ray releases carry, for when
+//! a file name is generic (`E01.mkv`) but the layout gives the source away.
 //!
 //! | Signal                                                  | Confidence |
 //! |---------------------------------------------------------|------------|
@@ -12,22 +9,12 @@
 //! | NCOP / NCED creditless opening/ending file              | 0.90       |
 //! | `Specials/`, `Extras/`, `Bonus/` subdirectory           | 0.80       |
 //!
-//! The disc-marker and creditless-file rules walk two levels deep so they
-//! still fire when the release is nested one folder below the series
-//! root — e.g. `Series Name/[Group] Series Name/BDMV/` or
-//! `Series Name/Vol 1/BDMV/`. Without this the rules were blind to the
-//! common layout where a group's release folder sits inside the tracked
-//! series directory. The `Specials/Extras/Bonus` rule stays top-level
-//! only because it's weaker and more prone to false positives at depth.
+//! The disc-marker and creditless-file rules also look one folder down
+//! (`Series/[Group] Series/BDMV/`, `Series/Vol 1/BDMV/`). The
+//! `Specials/Extras/Bonus` rule is top-level only: it is weaker and too noisy
+//! at depth.
 //!
-//! The public entry point reads directory entries from the filesystem,
-//! but the rule evaluation is split into a pure function ([`scan_entries`])
-//! that operates on an in-memory `Vec<DirItem>` so unit tests can feed
-//! canned inputs without touching disk.
-//!
-//! This module does NOT fold evidence into a final decision. It emits
-//! a bag of [`SourceEvidence`] for the caller to hand to
-//! [`crate::services::source::aggregate`].
+//! Evidence is folded into a verdict by [`crate::services::source::aggregate`].
 
 use std::path::Path;
 
@@ -35,18 +22,12 @@ use crate::services::source::{Origin, Source, SourceEvidence, contains_word};
 
 const ORIGIN: Origin = Origin::Dir;
 
-/// A directory entry as seen by the Layer 6 scanner. The public walker
-/// populates one of these per `read_dir` result; tests construct them
-/// directly to cover rule edge cases without tempdirs.
+/// A directory entry as seen by the Layer 6 scanner.
 #[derive(Debug, Clone)]
 pub struct DirItem {
     pub name: String,
     pub is_dir: bool,
     /// 0 for immediate children of the series root, 1 for grandchildren.
-    /// Rules consult this to decide whether the signal they emit should
-    /// only fire at the top level (weak/ambiguous rules) or whether it's
-    /// OK to let the rule match on a nested release folder (strong disc
-    /// markers).
     pub depth: u8,
 }
 
@@ -85,9 +66,8 @@ impl DirItem {
     }
 }
 
-/// Walk `dir` (and its immediate subdirectories) and run the Layer 6
-/// rules on the combined listing. Empty or unreadable directories return
-/// no evidence (Layer 6 is additive, not required).
+/// Walk `dir` and its immediate subdirectories and run the Layer 6 rules.
+/// An unreadable directory yields no evidence.
 pub fn classify_dir(dir: &Path) -> Vec<SourceEvidence> {
     let items = match read_dir_items(dir) {
         Ok(items) => items,
@@ -96,19 +76,12 @@ pub fn classify_dir(dir: &Path) -> Vec<SourceEvidence> {
     scan_entries(&items)
 }
 
-/// Maximum number of entries to read per subdirectory during the
-/// grandchild walk. Caps the cost of scanning pathologically large
-/// directories (cache folders, user-organized libraries with hundreds
-/// of files per season) — if the release folder really contains
-/// hundreds of items we'd have already caught the BD markers well
-/// before this limit bites.
+/// Entries read per subdirectory in the grandchild walk, to bound the cost
+/// of huge folders.
 const MAX_NESTED_ENTRIES: usize = 200;
 
-/// Subdirectories we never recurse into, regardless of depth. These are
-/// either tool metadata (`.DS_Store` etc.), symlink roots that could
-/// introduce cycles, or directories we already know fire their own rule
-/// at depth 0 (Scans/Specials/etc.) so descending into them just wastes
-/// I/O.
+/// Subdirectories never descended into: hidden and tool metadata folders,
+/// and folders that fire their own rule at depth 0 (Scans, Specials, ...).
 fn is_skipped_subdir(name: &str) -> bool {
     if name.starts_with('.') {
         return true;
@@ -119,11 +92,8 @@ fn is_skipped_subdir(name: &str) -> bool {
     )
 }
 
-/// Read the children of `dir` as a `Vec<DirItem>`. Walks up to two levels
-/// (the top-level entries at depth 0, plus the immediate contents of
-/// each top-level subdirectory at depth 1). Split out from
-/// [`classify_dir`] so the pure scanner can be covered by unit tests.
-/// Silently drops entries whose name isn't valid UTF-8.
+/// Read the children of `dir` (depth 0) and of each top-level subdirectory
+/// (depth 1). Entries whose name isn't valid UTF-8 are dropped.
 fn read_dir_items(dir: &Path) -> std::io::Result<Vec<DirItem>> {
     let mut out = Vec::new();
     let mut top_dirs = Vec::new();
@@ -144,10 +114,8 @@ fn read_dir_items(dir: &Path) -> std::io::Result<Vec<DirItem>> {
         });
     }
 
-    // Second pass: walk one level into each top-level subdirectory.
-    // Read_dir failures on a single child are swallowed — the layer is
-    // additive, a missing grandchild listing just means we fall back to
-    // whatever the top-level listing already told us.
+    // Second pass: one level into each top-level subdirectory. A child that
+    // can't be read is skipped.
     for (parent_name, parent_path) in top_dirs {
         if is_skipped_subdir(&parent_name) {
             continue;
@@ -155,10 +123,6 @@ fn read_dir_items(dir: &Path) -> std::io::Result<Vec<DirItem>> {
         let Ok(nested) = std::fs::read_dir(&parent_path) else {
             continue;
         };
-        // `.take` caps the nested walk at MAX_NESTED_ENTRIES without
-        // needing a manual counter — clippy likes this better and the
-        // behavior is identical: stop after N items even if there are
-        // more on disk.
         for entry in nested.take(MAX_NESTED_ENTRIES) {
             let Ok(entry) = entry else { continue };
             let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
@@ -176,25 +140,14 @@ fn read_dir_items(dir: &Path) -> std::io::Result<Vec<DirItem>> {
     Ok(out)
 }
 
-/// Pure rule evaluator — takes a flat list of directory children and
-/// emits zero or more pieces of evidence. Unit tests call this directly.
-///
-/// Rules fire independently and can overlap (a folder with both `BDMV/`
-/// and `Specials/` produces two records). The aggregator de-duplicates
-/// by source when summing.
-///
-/// Strong rules (BDMV, .iso, Scans, NCOP/NCED) accept items at any
-/// depth so a nested release folder still lights them up. The weaker
-/// Specials/Extras/Bonus rule only fires on top-level directories
-/// (`depth == 0`) — seeing a `Specials` folder one level deep inside a
-/// group release folder is too noisy to count as a BD signal on its
-/// own.
+/// Pure rule evaluator over a flat listing. Rules fire independently and can
+/// overlap; the aggregator de-duplicates by source. Strong rules (BDMV,
+/// .iso, Scans, NCOP/NCED) accept any depth, the Specials/Extras/Bonus rule
+/// only `depth == 0`.
 pub fn scan_entries(items: &[DirItem]) -> Vec<SourceEvidence> {
     let mut out = Vec::new();
 
-    // Rule: BD menu / disc artifacts → BluRay 0.95. These files only
-    // exist when a release was sourced from the physical disc. Accept
-    // matches at any depth so nested release folders still fire.
+    // Rule: disc artifacts, BluRay 0.95, any depth.
     for item in items {
         if item.is_dir && eq_ci(&item.name, "BDMV") {
             out.push(SourceEvidence::new(
@@ -229,11 +182,8 @@ pub fn scan_entries(items: &[DirItem]) -> Vec<SourceEvidence> {
         }
     }
 
-    // Rule: NCOP / NCED files → BluRay 0.90. Creditless OP/ED versions
-    // ship only on BD releases, typically named `NCOP1.mkv`, `NCED 01.mkv`,
-    // `[Group] Series - NCOP01.mkv`, etc. Match the token anywhere in
-    // the filename; `contains_word` handles the digit/punctuation boundary
-    // so `NCOP01` hits but `Syncopation` doesn't.
+    // Rule: NCOP / NCED files (creditless OP/ED ship only on BD), BluRay
+    // 0.90. `contains_word` keeps `NCOP01` a hit and `Syncopation` not.
     for item in items {
         if item.is_dir {
             continue;
@@ -249,12 +199,10 @@ pub fn scan_entries(items: &[DirItem]) -> Vec<SourceEvidence> {
         }
     }
 
-    // Rule: Specials / Extras / Bonus subdirectory → BluRay 0.80. Weaker
-    // than the BDMV rule because user-organized libraries sometimes have
-    // a Specials folder even for streaming content, but still leans BD.
-    // Top-level only: a `Specials` folder one level deeper (inside a
-    // group release dir) could just as easily mean "the group organized
-    // the stream rips this way."
+    // Rule: Specials / Extras / Bonus subdirectory, BluRay 0.80. Weaker
+    // because libraries sometimes have one for streaming content too, and
+    // top-level only: inside a group's folder it may just be how the group
+    // organized its web rips.
     for item in items {
         if !item.is_dir || item.depth != 0 {
             continue;
@@ -276,13 +224,12 @@ pub fn scan_entries(items: &[DirItem]) -> Vec<SourceEvidence> {
     out
 }
 
-/// Case-insensitive string equality. Cheaper than allocating a lowercase
-/// copy for single comparisons.
+/// Case-insensitive string equality without allocating.
 fn eq_ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// Case-insensitive extension check — `"foo.ISO"` matches `"iso"`.
+/// Case-insensitive extension check: `"foo.ISO"` matches `"iso"`.
 fn has_extension_ci(name: &str, ext: &str) -> bool {
     Path::new(name)
         .extension()
@@ -397,8 +344,7 @@ mod tests {
 
     #[test]
     fn rules_stack_when_multiple_signals_present() {
-        // A fully-laid-out BD dump: video files, NCOPs, Specials dir,
-        // and Scans dir. All three distinct rules should fire.
+        // A full BD dump: all three rules fire.
         let items = vec![
             DirItem::file("Series - S01E01.mkv"),
             DirItem::file("Series - NCOP01.mkv"),
@@ -412,8 +358,7 @@ mod tests {
 
     #[test]
     fn specials_as_filename_does_not_fire() {
-        // Matching is on directories for the subdirectory rules — a file
-        // named "Specials.mkv" should not fire the specials rule.
+        // The subdirectory rules match directories only.
         let items = vec![DirItem::file("Specials.mkv")];
         assert!(scan_entries(&items).is_empty());
     }
@@ -426,9 +371,7 @@ mod tests {
 
     #[test]
     fn integration_classify_dir_reads_real_tempdir() {
-        // Quick end-to-end check that the public walker sees the files
-        // it's supposed to. Uses std::env::temp_dir() + a uniquely-named
-        // subdirectory so parallel tests don't clobber each other.
+        // A uniquely named temp subdirectory so parallel tests don't clash.
         let nonce = format!(
             "ryokan_source_dir_test_{}_{}",
             std::process::id(),
@@ -448,10 +391,8 @@ mod tests {
 
     #[test]
     fn nested_bdmv_fires_disc_rule() {
-        // Common layout: `Series Name/[Group] Series Name (BD 1080p)/BDMV/`
-        // — the series root only has a single child dir, and the disc
-        // markers live one level deeper. The rule must still fire or
-        // the BD signal is invisible to the classification pipeline.
+        // `Series Name/[Group] Series Name (BD 1080p)/BDMV/`: the disc
+        // markers sit one level below the series root.
         let items = vec![
             DirItem::dir("[Group] Series Name (BD 1080p)"),
             DirItem::nested_dir("BDMV"),
@@ -488,9 +429,7 @@ mod tests {
 
     #[test]
     fn nested_specials_dir_does_not_fire_top_level_rule() {
-        // `Series/[Group]/Specials/` — the Specials folder is one level
-        // too deep to be a reliable signal. The weaker Specials rule
-        // must NOT fire.
+        // `Series/[Group]/Specials/` is too deep for the Specials rule.
         let items = vec![
             DirItem::dir("[Group] Series Name"),
             DirItem::nested_dir("Specials"),
@@ -500,8 +439,7 @@ mod tests {
 
     #[test]
     fn top_level_specials_still_fires() {
-        // Regression-guard for the depth gating: a user-organized root
-        // with a top-level Specials directory keeps the old behavior.
+        // A top-level Specials directory still fires.
         let items = vec![
             DirItem::file("Series - S01E01.mkv"),
             DirItem::dir("Specials"),
@@ -512,8 +450,7 @@ mod tests {
 
     #[test]
     fn integration_nested_bdmv_walked() {
-        // End-to-end: a BDMV dir one level inside a group folder should
-        // still be surfaced by the public walker.
+        // The walker surfaces a BDMV dir one level inside a group folder.
         let nonce = format!(
             "ryokan_source_dir_nested_{}_{}",
             std::process::id(),

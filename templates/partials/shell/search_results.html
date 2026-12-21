@@ -1,11 +1,8 @@
-{# The dropdown under the top bar's search box
-   (`handlers::library::shell::search`). Series already in the library
-   come first, each linking to its page by library id; the last row
-   opens Add New with the same text. Every title language is rendered
-   and the page's `html[data-title-language]` shows one, as on the
-   library cards; the handler resolved the fallbacks. Blank text never
-   reaches this template: the handler answers it with an empty body,
-   which the page shows as no dropdown. #}
+{# The top bar's search dropdown (`handlers::library::shell::search`): library
+   matches first, linked by library id, then a row opening Add New with the same
+   text. Every title language is rendered and the page's
+   `html[data-title-language]` shows one. Blank text never reaches this
+   template: the handler answers it with an empty body. #}
 {% if !matches.is_empty() %}
 <div class="tsr-heading">In library</div>
 {% for m in matches %}

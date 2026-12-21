@@ -1,11 +1,8 @@
 use serde::Serialize;
 use sqlx::SqlitePool;
 
-// sqlx row-tuple shapes for the `rss_runs` and `rss_seen` SELECTs.
-// Aliased so the call-site annotations don't blow past Clippy's
-// `type_complexity` lint and — more importantly — so a schema change
-// has exactly one place to edit instead of two parallel tuple
-// declarations that have to stay in lock-step.
+// Row tuples for the `rss_runs` and `rss_seen` SELECTs (aliased for
+// clippy's `type_complexity`).
 type RssRunRow = (
     i64,
     String,
@@ -66,10 +63,7 @@ pub async fn start_run(db: &SqlitePool, trigger_source: &str) -> Result<i64, sql
     Ok(result.last_insert_rowid())
 }
 
-/// Per-run counters that `finish_run` writes back to `rss_runs`. Named
-/// fields instead of four positional `i32`s so callers can't swap
-/// `matched` and `grabbed` (or similar) by mistake at the callsite —
-/// the compiler won't catch it when every slot is the same type.
+/// Per-run counters `finish_run` writes back to `rss_runs`.
 pub struct RunSummary<'a> {
     pub status: &'a str,
     pub items_seen: i32,
@@ -107,20 +101,8 @@ pub async fn finish_run(
     Ok(())
 }
 
-/// Returns every item_key in `rss_seen` with `decision = 'grabbed'`
-/// as a `HashSet` so callers can do membership checks in O(1) without
-/// a DB round-trip per lookup. The hourly cleanup task prunes rows
-/// older than 30 days, so the working set stays bounded for any active
-/// install.
-///
-/// Used by the RSS sync loop, which previously did one SELECT per
-/// feed item — Nyaa returns ~100 items per feed × multiple categories,
-/// so a single sync was ~100+ sequential round-trips against the same
-/// table before any other work happened.
-///
-/// **Source-blind**: returns just the item_key, ignoring source +
-/// source_id. Use [`grabbed_item_keys_scoped`] when the per-source
-/// dedup scoping (multi-rss commit E) matters.
+/// Every `item_key` with `decision = 'grabbed'`, ignoring the source. The
+/// sync's dedup uses [`grabbed_item_keys_scoped`].
 pub async fn grabbed_item_keys(
     db: &SqlitePool,
 ) -> Result<std::collections::HashSet<String>, sqlx::Error> {
@@ -131,16 +113,9 @@ pub async fn grabbed_item_keys(
     Ok(rows.into_iter().map(|(k,)| k).collect())
 }
 
-/// multi-rss commit F — source-scoped variant of
-/// [`grabbed_item_keys`]. Returns a set of `(item_key, source,
-/// source_id)` triples so the sync loop's dedup check honors the
-/// per-source scoping introduced in commit E.
-///
-/// Without this, three sources can produce identical numeric GUIDs
-/// (different sites' internal IDs) and a SubsPlease item silently
-/// dedups against an unrelated Nyaa item that happens to share the
-/// GUID. The composite index `idx_rss_seen_source_key` covers this
-/// query shape.
+/// The grabbed set as `(item_key, source, source_id)`, read once per sync.
+/// Scoped by source because different sites can share a numeric GUID, and
+/// an unscoped check would dedup one site's item against another's.
 pub async fn grabbed_item_keys_scoped(
     db: &SqlitePool,
 ) -> Result<std::collections::HashSet<(String, String, Option<i64>)>, sqlx::Error> {
@@ -152,17 +127,9 @@ pub async fn grabbed_item_keys_scoped(
     Ok(rows.into_iter().collect())
 }
 
-/// Payload for `record_decision`. Named fields instead of six `&str`s
-/// in a row — swapping `title`/`link` or `decision`/`reason` at a
-/// callsite was a silent-corruption risk the compiler couldn't catch,
-/// and Clippy was already complaining about the arg count.
-///
-/// `source` + `source_id` (multi-rss commit F) carry the per-source
-/// dedup scope: `('nyaa', None)` for the Nyaa-direct path,
-/// `('indexer', Some(indexer_id))` for indexer-RSS,
-/// `('direct', Some(feed_id))` for direct feeds. Without the
-/// scoping, three sources can produce identical numeric GUIDs and
-/// silently dedup against each other.
+/// Payload for `record_decision`. `source` + `source_id` are the dedup
+/// scope: `('nyaa', None)` for Nyaa direct, `('indexer', Some(indexer_id))`
+/// for indexer RSS, `('direct', Some(feed_id))` for direct feeds.
 pub struct DecisionRecord<'a> {
     pub item_key: &'a str,
     pub title: &'a str,
@@ -178,10 +145,9 @@ pub struct DecisionRecord<'a> {
 }
 
 /// Upserts the decision for `item_key`. A `grabbed` row is the dedup
-/// tombstone [`grabbed_item_keys_scoped`] reads, so a later decision
-/// that is not itself a grab never replaces it (the `WHERE` on the
-/// conflict arm): overwriting it with "skipped" took the item out of
-/// the dedup set, and the sync after that grabbed it again.
+/// tombstone, so a later decision that is not a grab never replaces it
+/// (the `WHERE` on the conflict arm). Overwriting it would take the item
+/// out of the dedup set and the next sync would grab it again.
 pub async fn record_decision(
     db: &SqlitePool,
     record: DecisionRecord<'_>,
@@ -262,11 +228,8 @@ pub async fn recent_decisions(
     recent_decisions_paginated(db, limit, None).await
 }
 
-/// Cursor-paginated variant of [`recent_decisions`]. Pass
-/// `Some(before_id)` to fetch entries with `id < before_id`. Used by
-/// the System → RSS tab's "Older →" pagination link.
-/// Same row shape as `recent_decisions` so the template renders both
-/// the first-page and the older-page paths through one loop.
+/// [`recent_decisions`] with a cursor: `Some(before_id)` returns rows with
+/// `id < before_id`.
 pub async fn recent_decisions_paginated(
     db: &SqlitePool,
     limit: i64,
@@ -319,10 +282,9 @@ pub async fn recent_decisions_paginated(
         .collect())
 }
 
-/// What every grab on record is known by in a download client: its
-/// hash, or its title when it has none (a grab with no hash is looked
-/// for by name). The sync reads it to tell a torrent in the client that
-/// some grab accounts for, in whatever state, from one nobody knows.
+/// What every grab on record is known by in a download client: its hash,
+/// or its title when it has none. Tells a torrent some grab accounts for
+/// (in any state) from one nobody knows.
 #[derive(Debug, Default)]
 pub struct GrabIdentities {
     hashes: std::collections::HashSet<String>,
@@ -352,10 +314,9 @@ pub async fn grab_identities(db: &SqlitePool) -> Result<GrabIdentities, sqlx::Er
     Ok(grabs)
 }
 
-/// Delete all RSS decisions older than `days` days (grabbed included).
-/// Nyaa's RSS feed only holds items for ~2 days, so 30-day retention is
-/// more than enough to prevent re-grabs while still allowing re-downloads
-/// after a file is deleted from disk.
+/// Delete all RSS decisions older than `days` days, grabbed included.
+/// Nyaa's feed holds items for about 2 days, so 30 days of tombstones is
+/// plenty to prevent re-grabs.
 pub async fn cleanup_old_decisions(db: &SqlitePool, days: i64) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         r#"DELETE FROM rss_seen
@@ -448,8 +409,7 @@ mod tests {
         let run = latest_run(&db).await.unwrap().expect("latest");
         assert_eq!(run.id, second);
         assert_eq!(run.trigger_source, "manual");
-        // Unfinished run reads back finished_at as empty string (the
-        // NULL→default in `latest_run`'s map).
+        // An unfinished run reads back an empty finished_at.
         assert!(run.finished_at.is_empty());
     }
 
@@ -459,8 +419,6 @@ mod tests {
         record_decision(&db, record("guid:1", "Title v1", "skipped"))
             .await
             .unwrap();
-        // Re-record the same key with a different decision — ON
-        // CONFLICT(item_key) overwrites in place.
         record_decision(&db, record("guid:1", "Title v2", "grabbed"))
             .await
             .unwrap();
@@ -473,9 +431,8 @@ mod tests {
 
     #[tokio::test]
     async fn record_decision_never_downgrades_a_grabbed_row() {
-        // A8-3: the sync's "already grabbed, skipping" write replaced
-        // the grabbed row, so the item left the dedup set and every
-        // second sync grabbed it again.
+        // A later "already grabbed, skipping" write must not take the item
+        // out of the dedup set.
         let db = in_memory_pool().await;
         record_decision(&db, record("guid:1", "Grabbed title", "grabbed"))
             .await
@@ -537,9 +494,8 @@ mod tests {
 
     #[tokio::test]
     async fn recent_decisions_paginated_skips_entries_at_or_above_cursor() {
-        // Cursor semantics: `before_id = N` returns rows with `id < N`,
-        // not `id <= N`. Pin so a regression that flips the comparison
-        // (and double-counts the boundary row across pages) fails here.
+        // `before_id = N` means `id < N`, so the boundary row isn't on two
+        // pages.
         let db = in_memory_pool().await;
         for i in 0..6 {
             record_decision(
@@ -554,8 +510,6 @@ mod tests {
         assert_eq!(first_page[0].title, "Title 5");
         assert_eq!(first_page[2].title, "Title 3");
 
-        // Use the last row's id as the next-page cursor (the
-        // `+1`-truncate trick the handler uses).
         let cursor = first_page.last().unwrap().id;
         let second_page = recent_decisions_paginated(&db, 3, Some(cursor))
             .await
@@ -620,7 +574,6 @@ mod tests {
     #[tokio::test]
     async fn cleanup_old_decisions_removes_only_aged_rows() {
         let db = in_memory_pool().await;
-        // Three rows with rolled-back created_at: 5d, 35d, 60d.
         record_decision(&db, record("k:5d", "Recent", "grabbed"))
             .await
             .unwrap();

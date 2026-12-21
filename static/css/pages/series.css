@@ -1,4 +1,4 @@
-/* pages/series.css — auto-split from style.css. */
+/* The series page and its dialogs. */
 
 .remove-series-header {
     align-items: flex-start;
@@ -131,9 +131,7 @@
 
 .detail-banner {
     position: relative;
-    /* Full-bleed across the area beside the sidebar. `--shell-inset`
-       is the sidebar's width while it is docked and 0 once it is a
-       drawer, where this is the plain viewport breakout again. */
+    /* Full-bleed across the area beside the sidebar. */
     width: var(--bleed-w);
     margin-left: calc(50% - var(--bleed-w) / 2);
     height: 260px;
@@ -142,10 +140,9 @@
     margin-bottom: -60px;
 }
 
-/* Under the page toolbar the banner starts where the toolbar ends. The
-   -32px above is for a banner that is first in the content; after the
-   toolbar it collapses with the toolbar's 24px bottom margin and left
-   the banner's top 8px behind the toolbar. */
+/* After the page toolbar, start where the toolbar ends. The -32px above
+   is for a banner first in the content; here it would tuck 8px behind
+   the toolbar. */
 .page-toolbar + .detail-banner {
     margin-top: -24px;
 }
@@ -210,10 +207,8 @@
     margin-bottom: 10px;
 }
 
-/* What the series is about, then what there is to look up about it,
-   one under the other. Side by side was tried and taken out: the
-   page's column leaves the header's text under 900px, and a path in
-   the 200px that left the list wrapped onto three lines. */
+/* Synopsis, then facts, stacked. Side by side leaves the facts too
+   narrow: a path wraps onto three lines. */
 .detail-info > .alert {
     max-width: 700px;
     margin: 4px 0 16px;
@@ -231,9 +226,8 @@
     min-width: 0;
 }
 
-/* Four lines until it is opened. Cut here and not by the script, so
-   the header does not start tall and jump: `series.js` only shows the
-   More button when the text is longer than what shows. */
+/* Clamped here, not by script, so the header doesn't load tall and
+   jump. series.js shows More only when the text overflows. */
 .synopsis-body {
     font-size: 14px;
     line-height: 24px;
@@ -248,11 +242,11 @@
     overflow: hidden;
 }
 
-/* A link in the text's own size, not a button: it sits under a
-   paragraph, and a 32px block there read as an action on the series. */
+/* A text link, not a button: a button here reads as an action on the
+   series. */
 .synopsis-toggle {
-    /* The tap size where there is one, without the line taking more
-       room: the box grows evenly over and under it. */
+    /* Tap-sized without taking more line room: the box grows evenly
+       over and under. */
     min-width: var(--tap, auto);
     min-height: var(--tap, auto);
     margin-block: calc(2px + (20px - max(20px, var(--tap, 0px))) / 2) calc((20px - max(20px, var(--tap, 0px))) / 2);
@@ -278,8 +272,7 @@
     border-radius: var(--radius-sm);
 }
 
-/* Name and value, one fact a line: the names in one dim column as
-   wide as the longest, the values in the rest. */
+/* One fact a line: dim names in a column as wide as the longest. */
 .detail-facts {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
@@ -305,18 +298,15 @@
     overflow-wrap: anywhere;
 }
 
-/* The path is long and has no spaces: it wraps where it must. */
+/* A path has no spaces: break anywhere. */
 .detail-facts .folder-path {
     white-space: normal;
 }
 
-/* ── Series toolbar ───────────────────────────────────────────────
-   The page toolbar's buttons on this page. Delete is `.btn-flat-danger`
-   (forms.css): an ordinary toolbar button until it is pointed at. */
+/* ── Series toolbar ─────────────────────────────────────────────── */
 
-/* Below this width the six labelled buttons no longer fit on one row
-   beside the sidebar: they keep their icons and tooltips and drop the
-   text. */
+/* Below this width the labels don't fit beside the sidebar: the
+   buttons keep icons and tooltips and drop the text. */
 @media (max-width: 1200px) {
     .series-toolbar .btn-flat .btn-label {
         position: absolute;
@@ -331,8 +321,7 @@
         min-width: max(40px, var(--tap, 0px));
         justify-content: center;
     }
-    /* A running job says so in words: the label comes back while the
-       button is busy ("Refreshing…"). */
+    /* The label returns while busy ("Refreshing…"). */
     .series-toolbar .btn-flat.is-loading .btn-label {
         position: static;
         width: auto;
@@ -357,8 +346,7 @@
     font-family: var(--font-body);
 }
 
-/* The episodes table is a data grid, not a card: its corners are only
-   just rounded (Sonarr's are square). */
+/* A data grid, not a card: barely rounded corners. */
 .season-section {
     background: var(--bg-card);
     border: 1px solid var(--border);
@@ -418,9 +406,9 @@
     font-size: 13px;
 }
 
-/* Not drawn while a full load is parsing the page (`ep-parsing`, which
-   base.html's opening script sets and takes off): the half-parsed
-   table was painted several times on a long series. */
+/* Hidden while a full load parses (`ep-parsing`, set by base.html's
+   opening script), or a long series paints the half-parsed table
+   several times. */
 html.ep-parsing .episode-table {
     display: none;
 }
@@ -438,20 +426,15 @@ html.ep-parsing .episode-table {
     background: var(--bg-card);
 }
 
-/* A heading sits over its cells. The head row is left-aligned as a
-   rule, which put "#" and "Actions" at the left of columns whose cells
-   are centered and right-aligned; it barely showed at their default
-   widths and shows plainly once Table options hides the title and the
-   other columns spread out. */
+/* Align headings with their cells (the head row is left-aligned by
+   default). */
 .episode-table thead th.ep-col-num { text-align: center; }
 .episode-table thead th.ep-col-actions { text-align: right; }
 .episode-table thead th.ep-col-size { text-align: right; }
 
-/* A table wider than its card scrolls sideways inside it. The card
-   clips (`overflow: hidden` on `.season-section`, for its corners), and
-   with the File name and Size columns turned on at a narrower window
-   the Actions column was cut off with no way to reach it. A phone lays
-   the rows out as a grid and has nothing to scroll. */
+/* A table wider than its card scrolls inside it: the card clips for its
+   corners, which cut off Actions with optional columns on. The phone
+   layout has nothing to scroll. */
 @media (min-width: 641px) {
     .season-body {
         overflow-x: auto;
@@ -484,18 +467,15 @@ html.ep-parsing .episode-table {
 
 .ep-col-quality { width: 140px; text-align: center; }
 
-/* Optional columns, off until turned on in Table options. The type
-   is the cells' only: the headings keep the table's own. */
+/* Optional columns (off by default). The type is for the cells only. */
 td.ep-col-file {
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--text-dim);
 }
 
-/* The name is cut to 280px with an ellipsis on a block inside the
-   cell. On the cell itself `max-width` is not a limit the table has to
-   honor (Firefox ignores it there), and with `nowrap` the column was
-   as wide as the longest file name. */
+/* Ellipsis on a block inside the cell: a table cell's `max-width` isn't
+   honored (Firefox ignores it), so the column grew to the longest name. */
 .ep-file-name {
     display: block;
     max-width: 280px;
@@ -515,10 +495,9 @@ td.ep-col-size {
     color: var(--text-dim);
 }
 
-/* Table options: `<html data-ep-hide>` lists the columns the browser
-   has turned off (the inline script in base.html sets it before first
-   paint). With no script the attribute is absent and the two optional
-   columns stay off. */
+/* Table options: `<html data-ep-hide>` lists the hidden columns, set by
+   base.html's inline script before first paint. With no script the
+   optional columns stay off. */
 html[data-ep-hide~="status"] .ep-col-status,
 html[data-ep-hide~="num"] .ep-col-num,
 html[data-ep-hide~="title"] .ep-col-title,
@@ -533,17 +512,8 @@ html:not([data-ep-hide]) .ep-col-size {
 }
 
 /* ── Table options dialog ─────────────────────────────────────────
-   One list, one row per column: a grip at the left to drag the row
-   by, the column's name, and at the right a box that shows or hides
-   it. The rows share a single outlined panel with hairlines between
-   them (separate boxes read as separate settings, and this is one),
-   with the episodes table's corner.
-
-   The dialog stays one column at every width. It grows with the
-   window like every dialog (`modals.css`; this one was the first to,
-   and the rule it had is now the base one). Only the size follows
-   Sonarr; the row is ours (the box stays at the right, as on every
-   setting row). */
+   One row per column: drag grip, name, show box. The rows share one
+   panel, since together they are one setting. */
 
 .table-options-body .form-hint {
     display: block;
@@ -573,9 +543,8 @@ html:not([data-ep-hide]) .ep-col-size {
     border-bottom: none;
 }
 
-/* The grip: six dots, flat like the other icon buttons, the full
-   height of its row. `touch-action: none` keeps a finger's drag from
-   scrolling the dialog instead. */
+/* `touch-action: none` keeps a finger's drag from scrolling the
+   dialog. */
 .col-grip {
     display: inline-flex;
     align-items: center;
@@ -602,8 +571,7 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .col-grip svg { display: block; }
 
-/* Name at the left, box at the right. The whole strip is the box's
-   label, so a click anywhere on the name ticks it. */
+/* The whole strip is the box's label. */
 .col-item-label {
     display: flex;
     align-items: center;
@@ -624,13 +592,11 @@ html:not([data-ep-hide]) .ep-col-size {
     transition: color 0.15s;
 }
 
-/* A column that is turned off steps back. */
 .col-item.is-off .col-item-name {
     color: var(--text-dim);
 }
 
-/* The row being dragged, and the whole list while a drag is on: the
-   grabbing cursor everywhere, and no text selection under it. */
+/* While dragging: grabbing cursor, no text selection. */
 .col-item.is-dragging {
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     box-shadow: inset 2px 0 0 var(--accent);
@@ -646,16 +612,13 @@ html:not([data-ep-hide]) .ep-col-size {
     user-select: none;
 }
 
-/* The status cell draws its icon itself, on its own `::before`: a
-   block centered in the cell (a flex item, centered the same, in the
-   phone layout). */
+/* The status cell draws its own icon on `::before`, centered. */
 .ep-col-status.ep-status-icon::before { display: block; margin: 0 auto; }
 
-/* The episode row's icons are masks from the `--icon-*` tokens in
-   base.css, drawn in the element's own color: a row holds no SVG, which
-   on a 1,000-episode series was half the page's elements. Each is the
-   size its inline SVG was. series.js and series_episode_actions.js
-   write the same empty elements. */
+/* Row icons are masks from base.css's `--icon-*` tokens in
+   `currentColor`, so rows hold no SVG (on a long series that was half
+   the page's elements). series.js and series_episode_actions.js write
+   the same empty elements. */
 .ep-status-icon::before,
 .ep-mon-btn::before,
 .btn-episode-search::before,
@@ -690,8 +653,8 @@ html:not([data-ep-hide]) .ep-col-size {
     mask-image: var(--icon-bookmark-filled);
 }
 
-/* Auto search, and the tick or the cross it shows for a moment after
-   a search (`setEpisodeButtonState`); the spinner is an element. */
+/* Auto search, and its brief tick or cross after a search
+   (`setEpisodeButtonState`). The spinner is an element. */
 .btn-episode-search::before {
     width: 12px;
     height: 12px;
@@ -727,12 +690,9 @@ html:not([data-ep-hide]) .ep-col-size {
     mask-image: var(--icon-sliders);
 }
 
-/* Forced colors (Windows High Contrast) paint every background in the
-   page's own color, so a mask filled with its background vanished.
-   Unforced, `currentColor` is the theme's color (a pale green or gray
-   on the forced page), so the fill is the palette's own text color:
-   system colors, the one place outside a theme that names a color.
-   A state still reads, from the icon's shape. */
+/* Forced colors repaint backgrounds, so a mask filled by its background
+   vanishes. Fill with a system color instead (the one place outside a
+   theme that names a color). The state still reads from the shape. */
 @media (forced-colors: active) {
     .ep-status-icon::before,
     .ep-mon-btn::before,
@@ -750,13 +710,11 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .ep-have { color: var(--green); }
 
-/* Dimmed by the color's alpha, not `opacity`, which gave each icon a
-   layer of its own to blend. */
+/* Dimmed by alpha, not `opacity`, which gives each icon its own
+   compositing layer. */
 .ep-missing { color: color-mix(in srgb, var(--red) 50%, transparent); }
 
-/* Unaired (no file, air date in the future or unknown on a still-
-   airing series): deliberately neutral. Red is reserved for
-   aired-but-absent episodes, where "go grab it" is a real action. */
+/* Unaired is deliberately neutral. Red is for aired but missing. */
 .ep-unaired { color: color-mix(in srgb, var(--text-dim) 50%, transparent); }
 
 .ep-row-have .ep-col-num { color: var(--text); }
@@ -765,11 +723,9 @@ html:not([data-ep-hide]) .ep-col-size {
     color: var(--text-dim);
 }
 
-/* A quality cell with no tag says Missing or Unaired in its own text
-   (series.html, series.js), in a small type. The empty box before the
-   text holds the table's own type (13px, 12px on a phone, as
-   `.episode-table`), so the line, and the text on it, sit where they
-   did when the label was a span inside the cell. */
+/* A quality cell with no tag says Missing or Unaired in small type.
+   The empty `::before` keeps the table's font size, so the line box
+   and the text sit where a tagged cell's do. */
 .episode-table td.ep-q-missing,
 .episode-table td.ep-q-unaired {
     font-size: 11px;
@@ -794,10 +750,8 @@ html:not([data-ep-hide]) .ep-col-size {
     .detail-cover { width: 120px; }
     .detail-title { font-size: 20px; }
     .detail-banner { height: 160px; margin-bottom: -40px; }
-    /* The four buttons are the tap size here, and the heading still
-       has to fit beside them: no room between them (each has its own
-       inside its box), and the count goes under the name before
-       anything is pushed off the edge. */
+    /* Tap-sized buttons with no gap (each has its own padding), and
+       the count wraps under the name before anything overflows. */
     .season-header { padding: 4px 6px 4px 14px; gap: 8px; }
     .season-header-left { min-width: 0; flex-wrap: wrap; row-gap: 2px; }
     /* `.season-header` in front: the base rule comes later in the file. */
@@ -808,21 +762,14 @@ html:not([data-ep-hide]) .ep-col-size {
     .episode-table thead { display: none; }
     .episode-table tbody,
     .episode-table { display: block; width: 100%; }
-    /* A row is two lines of the tap size. The first is what a finger
-       reads and presses most: the bookmark, the number and the title,
-       which has the rest of the row's width. The second is the facts
-       (the status icon under the bookmark, then quality, air date and
-       size) with the three actions at its end. The file name, when it
-       is turned on, has a line of its own between the two. The row
-       used to end on a third line that held nothing but the actions.
+    /* A row is two tap-sized lines: bookmark, number and title; then
+       status, quality, air date, size and the actions. The file name,
+       when on, gets a line between them.
 
-       It is a wrapping flex row and not a grid, because the facts are
-       not the same width from row to row and a 360px screen has no
-       room to spare: the air date is the part that gives way (it goes
-       when it does not fit whole), and if the rest still does not fit
-       the actions take a line of their own. Each cell is placed by
-       `order`, since Table options moves the cells about in the
-       markup. */
+       A wrapping flex row, not a grid: the facts vary in width and a
+       360px screen has no room to spare. The air date gives way first,
+       then the actions take their own line. Cells are placed by
+       `order`, since Table options reorders the markup. */
     .episode-table tr {
         display: flex;
         flex-wrap: wrap;
@@ -840,8 +787,8 @@ html:not([data-ep-hide]) .ep-col-size {
         border: none;
         vertical-align: middle;
     }
-    /* `.episode-table td` in front of each: the base rules for some of
-       these cells come later in the file and would otherwise win. */
+    /* `.episode-table td` prefix: some base rules come later in the
+       file and would otherwise win. */
     .episode-table td.ep-col-monitor {
         order: 0;
         flex: 0 0 var(--tap);
@@ -888,9 +835,8 @@ html:not([data-ep-hide]) .ep-col-size {
         padding-right: 10px;
         white-space: nowrap;
     }
-    /* The air date takes the room that is left, and shows only when it
-       fits whole: the cell is one line tall, and a date too wide for
-       it wraps to a second line that the cell cuts off. */
+    /* Takes the leftover room and shows only when it fits whole: a
+       date too wide wraps to a second line the one-line cell clips. */
     .episode-table td.ep-col-aired {
         order: 7;
         flex: 1 1 0;
@@ -931,16 +877,15 @@ html:not([data-ep-hide]) .ep-col-size {
         padding: 0;
         margin: 0;
     }
-    /* The phone row is not a table row: its cells sit by `order`, so
-       the grips would do nothing here. The half of the hint about
-       order goes too. */
+    /* Reordering does nothing here (cells sit by `order`): hide the
+       grips and that half of the hint. */
     .table-options-order-hint,
     .col-grip { display: none; }
     .col-item-label { padding-left: 14px; }
 }
 
-/* Where a finger scrolls the row, the two arrows are in its way: each
-   would be the tap size, a quarter of a phone's width between them. */
+/* No arrows where a finger scrolls the row: two tap-sized arrows take
+   a quarter of a phone's width. */
 @media (pointer: coarse) {
     .relation-scroll-btn { display: none; }
 }
@@ -970,13 +915,9 @@ html:not([data-ep-hide]) .ep-col-size {
     gap: 8px;
 }
 
-/* A row that scrolls sideways clips up and down as well (`overflow-x:
-   auto` makes the other axis `auto` too), so the padding is the room a
-   hovered card has: it lifts 4px and its poster gains a 1px ring. With
-   2px on top the ring's upper edge was cut off. That went unseen while
-   a leftover rule padded every card by 12px, which is also what kept
-   the posters at 112px. The negative margin gives the extra 4px back,
-   so the row sits where it did. */
+/* `overflow-x: auto` clips vertically too, so the padding is room for
+   a hovered card's 4px lift and 1px ring. The negative margin gives
+   that room back to the layout. */
 .relation-cards {
     flex: 1 1 auto;
     min-width: 0;
@@ -990,8 +931,6 @@ html:not([data-ep-hide]) .ep-col-size {
     scroll-behavior: smooth;
 }
 
-/* The arrows beside the cards: flat like the other icon buttons, a
-   faint square under the pointer. */
 .relation-scroll-btn {
     flex: 0 0 max(28px, var(--tap, 0px));
     height: max(28px, var(--tap, 0px));
@@ -1012,10 +951,8 @@ html:not([data-ep-hide]) .ep-col-size {
     color: var(--text-bright);
 }
 
-/* At its end of the row an arrow has nothing to scroll to: it goes
-   invisible but keeps its slot, so the cards stay where they are.
-   Not the `hidden` attribute, which base.css turns into `display:
-   none` whatever a rule here says. */
+/* At the row's end the arrow goes invisible but keeps its slot, so the
+   cards don't shift. Not `hidden`: base.css makes that `display: none`. */
 .relation-scroll-btn.is-edge {
     visibility: hidden;
     pointer-events: none;
@@ -1048,18 +985,9 @@ html:not([data-ep-hide]) .ep-col-size {
 .relation-card-cover {
     position: relative;
     width: 100%;
-    /* Explicit pixel height instead of `aspect-ratio: 85/115`. The
-     * card is `flex: 0 0 136px`, so the deterministic cover size at
-     * default zoom is 136 * (115/85) ≈ 184px. We previously relied
-     * solely on aspect-ratio, but in practice browsers occasionally
-     * fall back to the child <img>'s intrinsic size when the image
-     * has odd natural dimensions (the Koyomi-History case — a tall
-     * portrait poster whose intrinsic height was less than the
-     * aspect-ratio-derived height, so the box collapsed around it).
-     * A hard `height` is the load-bearing line; `aspect-ratio` stays
-     * as a fallback for any future variant where the card width
-     * might fluid up via media query — both remaining true keeps
-     * the contract consistent. */
+    /* A fixed height (136px card x 115/85): with `aspect-ratio` alone,
+     * an image with odd natural dimensions can collapse the box to
+     * its intrinsic size. `aspect-ratio` stays as a fallback. */
     height: 184px;
     aspect-ratio: 85 / 115;
     overflow: hidden;
@@ -1070,9 +998,7 @@ html:not([data-ep-hide]) .ep-col-size {
     transition: border-color 0.2s ease-out, box-shadow 0.2s ease-out;
 }
 
-/* Bottom vignette on hover — mirrors the library-card treatment so
- * related-series scanning has the same affordance as the library
- * grid. Fades in over 0.25s, darkening the bottom ~30% of the cover. */
+/* Bottom vignette on hover, as on library cards. */
 .relation-card-cover::after {
     content: '';
     position: absolute;
@@ -1110,14 +1036,8 @@ html:not([data-ep-hide]) .ep-col-size {
 
 .relation-card-info {
     padding: 0 2px;
-    /* min-height (not height) so users at large-text zoom or system-
-     * level font scaling get the box growing rather than silently
-     * clipping content. The 96px floor is what pins uniform card
-     * heights at the default font size; the title's line-clamp + meta-
-     * row min-height keep their own bounded heights so the floor still
-     * lands cleanly. overflow:hidden remains as a defensive cap when
-     * a single card legitimately overflows (kind label running long
-     * with a translated locale, etc.) so it doesn't push neighbors. */
+    /* `min-height`, not `height`, so large text grows the box instead
+     * of clipping. The floor keeps cards uniform at the default size. */
     min-height: 96px;
     overflow: hidden;
 }
@@ -1151,19 +1071,9 @@ html:not([data-ep-hide]) .ep-col-size {
 .relation-card-meta {
     display: flex;
     align-items: center;
-    /* `nowrap` + `overflow:hidden` instead of the prior `wrap` keeps
-     * every card's meta row at a single line. Combined with the
-     * cover's fixed `aspect-ratio: 85/115` and the title's
-     * `-webkit-line-clamp: 2 + min-height: 2.7em`, this pins the
-     * total card height so the relations row reads as a uniform
-     * grid. Long combinations (long format + 3-digit episode count)
-     * clip at the right edge — acceptable, since the format word is
-     * already a category hint and the episode count is the
-     * higher-signal datum.
-     *
-     * `min-height: 18px` covers the inverse case: cards with no
-     * episode count (TBA / unaired) render only one tag and would
-     * otherwise sit slightly shorter without the reservation. */
+    /* One line, clipped at the right, so every card is the same
+     * height. `min-height` keeps a card with one tag (no episode
+     * count) as tall as the rest. */
     flex-wrap: nowrap;
     overflow: hidden;
     min-height: 18px;
@@ -1176,10 +1086,7 @@ html:not([data-ep-hide]) .ep-col-size {
     padding: 0;
 }
 
-/* Force svg to block so the button's flex center aligns on the
- * svg's own box rather than its inline-text baseline. Without this
- * the svg gets vertically shifted by the parent span's font-metric
- * baseline, which reads as subtle off-center drift. */
+/* Block, so the svg centers on its own box, not the text baseline. */
 .icon-btn svg { display: block; }
 
 .icon-btn:disabled {
@@ -1199,12 +1106,8 @@ html:not([data-ep-hide]) .ep-col-size {
     color: var(--red);
 }
 
-/* `is-manual-override` flags the quality-override button when the
- * episode currently carries a pinned classification: the icon is
- * red at rest, with no ring or fill (the icon buttons are flat), and
- * a red tint under the pointer. The persistent red signals "an
- * override is active here" — replaces the prior 📌 emoji on the
- * quality tag, which was easy to miss in dense episode lists. */
+/* The quality-override button is red while the episode has a pinned
+ * classification. */
 .icon-btn.is-manual-override {
     color: var(--red);
 }
@@ -1222,9 +1125,8 @@ html:not([data-ep-hide]) .ep-col-size {
     opacity: 0.8;
 }
 
-/* The episode's monitor bookmark, first in its row: a bare icon with a
-   28px hit area, filled while monitored. No border or fill of its own;
-   a ring per row would make a column of 12 circles out of one state. */
+/* The monitor bookmark: a bare icon, filled while monitored. No ring:
+   a column of rings would be noise for one state. */
 .ep-mon-btn {
     display: inline-flex;
     align-items: center;
@@ -1260,7 +1162,6 @@ html:not([data-ep-hide]) .ep-col-size {
     cursor: default;
 }
 
-/* The episode's title is the button's own text. */
 .ep-title-btn {
     background: none;
     border: none;
@@ -1281,8 +1182,7 @@ html:not([data-ep-hide]) .ep-col-size {
     color: var(--accent);
 }
 
-/* A row with no title says "Episode N" (`.ep-missing-text`) in the
-   button's own type, as the browser draws a button. */
+/* No title: "Episode N" (`.ep-missing-text`) in the button's type. */
 .ep-title-btn.ep-title-none {
     font-size: revert;
     font-weight: revert;
@@ -1305,8 +1205,7 @@ html:not([data-ep-hide]) .ep-col-size {
     padding-right: 4px;
 }
 
-/* The episode dialog: what is known about the file as a list of name
-   and value (the series header's `.detail-facts`), then the history. */
+/* The episode dialog's file facts, like `.detail-facts`. */
 .ep-detail-info {
     display: flex;
     flex-direction: column;
@@ -1329,8 +1228,7 @@ html:not([data-ep-hide]) .ep-col-size {
 .episode-table th.ep-col-monitor,
 .episode-table td.ep-col-monitor { padding-right: 0; }
 
-/* Every episode monitored: the bookmark is filled (the script draws
-   it) and bright, the same as a monitored row's. No ring or fill. */
+/* Every episode monitored: filled bookmark, as on a monitored row. */
 .monitor-all-btn.is-active {
     color: var(--text-bright);
 }
@@ -1341,10 +1239,8 @@ html:not([data-ep-hide]) .ep-col-size {
     white-space: nowrap;
 }
 
-/* The gap after the two search buttons, at every width (it was an
-   inline style, which the phone rule's `margin: 0` did not reach).
-   Wider, the 3px of a space between the buttons is in it too: the
-   template writes none (a phone's cell is flex, where it never showed). */
+/* The gap after the two search buttons. It includes the 3px a space
+   would give, since the template writes none between them. */
 .episode-table .ep-col-actions .btn-episode-search,
 .episode-table .ep-col-actions .btn-episode-isearch {
     margin-right: 4px;
@@ -1402,8 +1298,7 @@ html:not([data-ep-hide]) .ep-col-size {
     border-bottom: none;
 }
 
-/* The release takes the room the other columns leave, on one line:
-   its whole name is the cell's tooltip. */
+/* One line in the leftover room. The tooltip has the whole name. */
 .grab-history-table .grab-history-release {
     width: 100%;
     max-width: 0;
@@ -1421,17 +1316,15 @@ html:not([data-ep-hide]) .ep-col-size {
     color: var(--text-dim);
 }
 
-/* A dim aside in a row: how the release was matched, "pack" beside a
-   pack's size. */
+/* Dim asides: how it matched, "pack" by a pack's size. */
 .grab-history-note {
     color: var(--text-dim);
     font-size: 11px;
     white-space: normal;
 }
 
-/* A grab's state is a label in its state's color. `removed` is the
-   plain one. The last two are what the download client says while it
-   still has the torrent (`grabStateCell`, series_episode_modal.js). */
+/* Grab state labels. `removed` is plain. The last two are the download
+   client's states (`grabStateCell`, series_episode_modal.js). */
 .grab-state-grabbed { --tag-color: var(--green); }
 
 .grab-state-completed { --tag-color: var(--accent); }
@@ -1451,12 +1344,8 @@ html:not([data-ep-hide]) .ep-col-size {
     white-space: nowrap;
 }
 
-/* Inline save-status pill returned by the HTMX-aware
-   `set_search_overrides` handler. Replaces the JS-driven status text
-   that lived at `series_config.js::saveSeriesSearchOverrides`. The OK
-   variant auto-fades after a beat so a stale "Saved" doesn't sit on
-   the page indefinitely; the error variant stays visible until the
-   user retries (the next swap replaces it). */
+/* Save-status pill from `set_search_overrides`. OK fades out so a
+   stale "Saved" doesn't linger; an error stays until the next swap. */
 .save-status-pill-ok {
     --tag-color: var(--green);
     animation: save-status-pill-fade 2.5s linear forwards;

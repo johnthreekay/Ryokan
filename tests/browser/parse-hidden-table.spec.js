@@ -1,13 +1,10 @@
 // The episode table hidden while a full load parses the page.
 //
-// The opening script in templates/base.html puts `ep-parsing` on
-// <html> while a full load is still parsing, and pages/series.css hides
-// the episode table under it: on One Piece's 1,180 rows the browser
-// painted the half-parsed table four or five times. `<html>` outlives a
-// boosted navigation, so a page that kept the class would hide the next
-// series page's table for good. Every full load takes it off (the
-// table's own script, or DOMContentLoaded on a page without one), and a
-// boosted navigation never sets it.
+// base.html's opening script puts `ep-parsing` on <html> during a full
+// load, and pages/series.css hides the episode table under it so a long
+// table isn't painted half-parsed. `<html>` outlives a boosted navigation,
+// so every full load must take the class off (the table's script, or
+// DOMContentLoaded) and a boosted navigation must never set it.
 
 import { test, expect, assertHtmxLoaded, clickSidebarLink } from './harness.js';
 

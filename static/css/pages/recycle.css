@@ -1,6 +1,5 @@
-/* Recycle Bin page (/library/recycle). Tables reuse the shared
-   .rss-table styling; this file covers the page chrome and pins the
-   column layout so every date group lines up. */
+/* Recycle Bin (/library/recycle). The column layout is pinned so every
+   date group's table lines up. */
 
 .recycle-summary {
     display: flex;
@@ -53,12 +52,11 @@
     max-width: 340px;
 }
 
-/* One table per date bucket (the separated look), normal auto layout so
-   the actions column is exactly its two buttons plus the cell's 12px
-   padding. Every non-path column has a pinned width wider than its
-   content, and the path column absorbs the remainder, so each group's
-   table computes identical column positions. The min-width makes narrow
-   viewports scroll the wrap instead of crushing columns. */
+/* One table per date group, auto layout so the actions column is just
+   its buttons. Every column but the path has a pinned width and the
+   path takes the rest, so each group computes the same column
+   positions. The min-width makes narrow windows scroll the wrap
+   instead of crushing columns. */
 .recycle-table {
     table-layout: auto;
     width: 100%;
@@ -66,12 +64,9 @@
 }
 
 /* Auto layout ignores <col> widths once the path cell claims 100%, but
-   it honors `min-width` on the cells as a floor even against the
-   percentage column, and the column only grows past it if a single word
-   can't fit. Wrapping stays
-   allowed in these columns for exactly that reason: a fixed width plus
-   nowrap would let a long value push the column wider in one group and
-   break the alignment with the others. */
+   honors `min-width` on cells as a floor. Wrapping stays allowed here:
+   nowrap would let a long value widen the column in one group and break
+   the alignment with the others. */
 .recycle-table th:nth-child(1),
 .recycle-table td:nth-child(1) {
     min-width: 170px;
@@ -127,27 +122,20 @@
     overflow-wrap: anywhere;
 }
 
-/* Numeric cells prefer one line but may wrap rather than widen their
-   column (see the width pins above). */
+/* Prefer one line, but wrap rather than widen the column. */
 .recycle-nowrap {
     white-space: normal;
 }
 
-/* Auto layout sizes this column to the buttons; the cell's own 12px
-   padding is the gap to the table edge, the same inset the text on the
-   left gets. */
+/* Sized to the buttons. The cell's 12px padding is the inset to the
+   table edge. */
 .recycle-table td.recycle-actions,
 .recycle-table th:last-child {
     white-space: nowrap;
 }
 
-/* Auto layout would otherwise squeeze the wrappable columns to their
-   narrowest and hand the space to the path; these floors keep titles on
-   one or two lines. */
-
-
-/* Filters apply on change; the submit button is a no-JS / keyboard
-   fallback, hidden when scripting is available. */
+/* Filters apply on change. The submit button is the no-JS fallback,
+   hidden when scripting is available. */
 .recycle-filter-apply {
     display: none;
 }

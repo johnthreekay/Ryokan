@@ -93,10 +93,8 @@ async fn a_file_lands_where_tmdb_counts_its_episode() {
     clear_cache_for_tests().await;
 }
 
-/// A file with no line is read by its own name, which in a sequel's
-/// show is the first season's episode. One file that cannot be placed
-/// therefore takes every line with it, and the show's id too. What is
-/// left is the year, which keeps Plex from a show of another time.
+/// All or nothing: one file that cannot be placed takes every line and
+/// the show's id with it, leaving the year.
 #[tokio::test]
 async fn a_series_that_cannot_be_placed_gives_its_year_alone() {
     let _cache = TEST_CACHE_LOCK.lock().await;

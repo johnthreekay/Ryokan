@@ -1,5 +1,4 @@
-//! Webhook handler tests, topic-split per the auth/payload/grab
-//! distinct surfaces.
+//! Webhook handler tests.
 
 mod auth;
 mod autobrr;

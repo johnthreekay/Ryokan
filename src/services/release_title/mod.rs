@@ -1,4 +1,4 @@
-//! One parser for anime release titles (and, in time, file names).
+//! One parser for anime release titles and file names.
 //!
 //! `parse` reads a title into a [`ParsedTitle`]: release group, CRC, year,
 //! resolution, seasons, the episode claim, specials / extras / half
@@ -125,9 +125,7 @@ pub struct ParsedTitle {
     pub title: Option<String>,
     /// Everything the title says about which show it is: markers,
     /// subtitles and alternates kept, up to the episode or the metadata
-    /// (`Kimetsu no Yaiba - Yuukaku-hen`). What anitomy's `AnimeTitle`
-    /// gave the sequel gate, the Search auto-add, manual import and the
-    /// misgrab verdict.
+    /// (`Kimetsu no Yaiba - Yuukaku-hen`).
     pub series_title: Option<String>,
     pub year: Option<i32>,
     /// Vertical resolution (1080 for `1080p` or `1920x1080`).
@@ -233,10 +231,9 @@ pub fn release_fields_of(parsed: ParsedTitle) -> ReleaseFields {
     }
 }
 
-/// The standard tier (480, 576, 720, 1080, 2160) a height falls in, the
-/// bounds `Resolution::from_dimensions` uses: `540` is the 480 tier,
-/// `1036` / `1040` the 1080 tier. Scoring's preferred resolution, Custom
-/// Format Resolution specs and the result labels all read a tier.
+/// The standard tier (480, 576, 720, 1080, 2160) a height falls in, with
+/// `Resolution::from_dimensions`' bounds: `540` is the 480 tier, `1036` /
+/// `1040` the 1080 tier.
 pub fn resolution_tier(height: u32) -> Option<u32> {
     match height {
         2000.. => Some(2160),
@@ -251,9 +248,7 @@ pub fn resolution_tier(height: u32) -> Option<u32> {
 /// The season a series name advertises (`2nd Season`, `Season 3`,
 /// `Made in Abyss III`, `Part 2`), read the way a release title is, plus a
 /// Roman numeral before a subtitle colon (`DanMachi IV: Fuka Shou`), which
-/// release titles do not read. For AniList titles and aliases: the
-/// auto-search's expected season and the RSS matcher's series season both
-/// come from here.
+/// release titles do not read. For AniList titles and aliases.
 pub fn season_marker(name: &str) -> Option<i32> {
     parse(name)
         .season_hint()
@@ -356,11 +351,11 @@ impl ParsedTitle {
                 });
             }
             let first = claim.list.first().copied().unwrap_or(claim.first);
-            // A loose range reads its own first number where the old file
-            // branches kept it: a tag or `Episode 5-6` (no follow-set), or
-            // a spaced pair (`- 05 - 06`, the dash slot's own number). A
-            // glued malformed run in any other slot (`- 5-10`) names no
-            // file. A run longer than one file holds is a pack.
+            // A loose range keeps its first number for a tag or `Episode
+            // 5-6` (no follow-set), or a spaced pair (`- 05 - 06`, the dash
+            // slot's own number). A glued malformed run in any other slot
+            // (`- 5-10`) names no file. A run longer than one file holds is
+            // a pack.
             let keeps_first =
                 matches!(claim.rule, ClaimRule::Tag | ClaimRule::EpisodeWord) || !claim.glued;
             let last = if !claim.list.is_empty() || claim.last < first {
@@ -480,15 +475,13 @@ impl ParsedTitle {
 
     /// A release that names the show and nothing of what it holds: no
     /// episode, season, special, extra or movie, and not one video file
-    /// (`[UTW] Angel Beats! [BD][h264-720p AC3]`). Over the 29k-title
-    /// corpus such disc titles held four or more files 68% of the time
-    /// and one file (a movie, an archive) 19%, so only the interactive
-    /// batch list offers one, and its grab opens the file picker; the
-    /// automatic batch grab never takes it. A number the series' own name
-    /// holds is no episode (`Mob Psycho 100 (BD)` is a pack of "Mob
-    /// Psycho 100"); any other bare number is something the title names
-    /// (`Mob Psycho 100 3 [BD]` is the third season's pack, not the
-    /// first's).
+    /// (`[UTW] Angel Beats! [BD][h264-720p AC3]`). Over the AnimeTosho
+    /// corpus such titles held four or more files 68% of the time and one
+    /// file 19%, so only the interactive batch list offers one (its grab
+    /// opens the file picker), never the automatic batch grab. A number the
+    /// series' own name holds is no episode (`Mob Psycho 100 (BD)`). Any
+    /// other bare number is something the title names (`Mob Psycho 100 3
+    /// [BD]` is the third season's pack).
     pub fn is_unnumbered_pack_for(&self, anchors: &SeriesAnchors) -> bool {
         let special = self.is_special_for(anchors) && !anchors.specials_are_episodes();
         let bare_number_is_the_names = self
@@ -587,8 +580,7 @@ mod tests {
 
     #[test]
     fn a_huge_season_range_is_no_range() {
-        // An unbounded range end used to expand into a vector of its size:
-        // nine digits is gigabytes, an abort on every RSS sync.
+        // The range must not be expanded: nine digits is gigabytes.
         let start = std::time::Instant::now();
         for title in [
             "Season 1-999999999",
@@ -705,7 +697,7 @@ mod tests {
             st("[SubsPlease] Kimetsu no Yaiba - Yuukaku-hen - 05 (1080p)").as_deref(),
             Some("Kimetsu no Yaiba - Yuukaku-hen")
         );
-        // A bare number ending the zone is the episode's place, as anitomy read it.
+        // A bare number ending the zone is the episode's place.
         assert_eq!(
             st("[G] Mob Psycho 100 (BD 1080p)").as_deref(),
             Some("Mob Psycho")

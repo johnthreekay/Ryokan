@@ -1,16 +1,13 @@
 //! The file-list verdict: does what a download client says is inside a
 //! grab actually belong to the series it was grabbed for?
 //!
-//! This is the second line of defense behind the title gate. The gate
-//! judges a release *title*; this judges the *file names*, which an
-//! indexer cannot rename and a misleading title cannot hide. It is
-//! deliberately conservative in the other direction from the gate:
-//! matching here is permissive (any own or sibling alias, verbatim or
-//! fuzzy, on any single media file) because a match means "leave it
-//! alone", and a misgrab verdict requires at least one file that
-//! clearly names *something* (title signal) and no file that names
-//! *us*. Files with no title signal at all (`01.mkv`, `S01E01.mkv`
-//! without a titled folder) are unverifiable, never a misgrab.
+//! The second line of defense behind the title gate: this judges the file
+//! names, which a misleading release title cannot hide. Matching is
+//! deliberately permissive (any own or sibling alias, verbatim or fuzzy,
+//! on any one media file), because a match means "leave it alone". A
+//! misgrab needs at least one file that clearly names something and no
+//! file that names the series. Files with no title signal (`01.mkv`, a
+//! bare `S01E01.mkv`) are unverifiable, never a misgrab.
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +24,7 @@ pub const TITLE_SIGNAL_MIN_TOKENS: usize = 2;
 /// How many file names the stored detail keeps for the review tab.
 pub const SAMPLE_LIMIT: usize = 5;
 /// Share of an alias's distinctive tokens a file must carry to count as
-/// naming that alias. Same figure the title gate uses.
+/// naming that alias. The title gate's figure.
 pub const FILE_MATCH_RATIO: f32 = 0.6;
 
 /// Release-side words that appear in file names without saying which
@@ -301,15 +298,13 @@ fn is_structural_token(t: &str) -> bool {
 }
 
 /// What a path claims as its title: the series title from the file name
-/// and from every folder above it, tokenized the way an alias is. Only
-/// these words may condemn a download. Descriptor words ("Dual
-/// Audio", "10 bits"), the group name, and episode titles ("All
-/// That's Left") are real words too, and on a series whose title is a
-/// number ("86") they used to be the only Latin words in the path.
+/// and every folder above it, tokenized the way an alias is. Only these
+/// words may condemn a download. Descriptors ("Dual Audio"), the group
+/// and episode titles are real words too, and for a series titled with a
+/// number ("86") they can be the only Latin words in the path.
 ///
-/// `memo` shares the per-segment parse across files: every
-/// file in a pack sits under the same one or two folders, so a
-/// 100-file batch parses each folder name once instead of 100 times.
+/// `memo` shares the per-segment parse across files of one pack, which sit
+/// under the same folders.
 pub(crate) fn claimed_title_tokens(
     path: &str,
     memo: &mut HashMap<String, HashSet<String>>,
@@ -333,10 +328,9 @@ fn segment_title_tokens(segment: &str) -> HashSet<String> {
         return HashSet::new();
     };
     let normalized = normalize_title(&title);
-    // "S01E21-All That's Left": a name that opens with an episode
-    // or season marker (or a bare number) goes on to an episode
-    // title, which no parser can tell from a series title. It is
-    // not a claim about which show this is.
+    // "S01E21-All That's Left": a name opening with an episode or season
+    // marker (or a bare number) goes on to an episode title, which no
+    // parser can tell from a series title. Not a claim about the show.
     if normalized
         .split_whitespace()
         .next()
@@ -347,12 +341,10 @@ fn segment_title_tokens(segment: &str) -> HashSet<String> {
     content_tokens(&normalized)
 }
 
-/// Only tokens written with Latin letters count as signal. Aliases
-/// come from AniList in romaji, English, and the native script, and a
-/// file named only in a third script (a Chinese raw group's "死神
-/// 千年血战篇 - 01" for a Japanese series) matches none of them even
-/// when it is the right show; judging it would condemn a correct
-/// download, so it is unverifiable instead.
+/// Only tokens written with Latin letters count as signal. A file named
+/// only in a script the aliases lack (a Chinese raw group's "死神
+/// 千年血战篇 - 01" for a Japanese series) matches none of them even when
+/// it is the right show, so it is unverifiable instead.
 pub(crate) fn has_title_signal(tokens: &HashSet<String>) -> bool {
     tokens
         .iter()
@@ -379,9 +371,8 @@ fn alias_forms(alias: &str) -> Vec<String> {
     forms
 }
 
-/// An alias with its forms normalized and tokenized once per verdict
-/// rather than once per file: a 100-file pack against 100 sibling
-/// aliases is 10k regex normalizations otherwise.
+/// An alias normalized and tokenized once per verdict rather than once
+/// per file.
 pub(crate) struct PreparedAlias {
     alias: String,
     /// `(normalized form, its token set)` for the alias and each of its
@@ -389,10 +380,10 @@ pub(crate) struct PreparedAlias {
     forms: Vec<(String, HashSet<String>)>,
 }
 
-/// A segment form equal to one of `franchise_names` is left out
-/// (issue #300): "JoJo no Kimyou na Bouken - 01" is the 2012 series,
-/// and the head of Steel Ball Run's "JoJo no Kimyou na Bouken: Steel
-/// Ball Run" verified it. The alias itself is always kept.
+/// A segment form equal to one of `franchise_names` is left out:
+/// "JoJo no Kimyou na Bouken - 01" is the 2012 series, and the head of
+/// Steel Ball Run's "JoJo no Kimyou na Bouken: Steel Ball Run" must not
+/// verify it. The alias itself is always kept.
 pub(crate) fn prepare_aliases(
     aliases: &[String],
     franchise_names: &[String],
@@ -423,8 +414,8 @@ pub(crate) fn prepare_aliases(
 }
 
 /// The first alias the file names, verbatim or by distinctive-token
-/// overlap. No surplus budget on purpose: a file that says our title
-/// plus more words is still our file.
+/// overlap. No surplus budget on purpose: a file with the title plus
+/// more words is still the series' file.
 pub(crate) fn file_matches_any(
     normalized_path: &str,
     path_tokens: &HashSet<String>,
@@ -482,13 +473,12 @@ fn identify_file(
     }
 }
 
-/// The franchise's say over a verdict, one way only: the failure mode
-/// of a false misgrab (deleting a correct download) is worse than a
-/// missed one, so `identify` never condemns a grab. A misgrab whose
-/// files `identify` reads as the series, a tie or a pack across its
-/// entries is unverifiable; a verified grab whose every titled file is
-/// another entry's by name or structure (tiers A and S) is unverifiable
-/// too.
+/// The franchise's say over a verdict, one way only: a false misgrab
+/// (deleting a correct download) is worse than a missed one, so
+/// `identify` never condemns a grab. A misgrab whose files `identify`
+/// reads as the series, a tie or a pack across its entries becomes
+/// unverifiable, and so does a verified grab whose every titled file is
+/// another entry's by name or structure (tiers A and S).
 pub(crate) fn apply_identity(
     verdict: Verdict,
     filenames: &[String],
@@ -583,12 +573,10 @@ fn assess_names(input: &VerdictInput<'_>) -> Verdict {
                 notes,
             };
         }
-        // The words the name claims as its title are words of the path
-        // too. The normalized path has no bracketed text in it, and
-        // some groups write every field in brackets
-        // (`[Group][Show Title][05][1080p].mkv`): the claim below read
-        // the title there, the match above could not, so a file that
-        // named the series exactly had "a title, and not ours".
+        // The claimed title words count as path words too. Some groups
+        // bracket every field (`[Group][Show Title][05][1080p].mkv`), and
+        // the normalized path drops bracketed text: without this a file
+        // naming the series exactly would read "a title, and not ours".
         let claimed = claimed_title_tokens(file, &mut claimed_memo);
         if !claimed.is_subset(&path_tokens) {
             path_tokens.extend(claimed.iter().cloned());
@@ -666,10 +654,9 @@ mod tests {
 
     #[test]
     fn a_franchise_name_does_not_name_a_later_entry() {
-        // Issue #300: the 2012 series' files named Steel Ball Run's
-        // "JoJo no Kimyou na Bouken: Steel Ball Run" through its head.
-        // AniList 210482's titles and synonyms, and its relations' titles
-        // (the 1st STAGE and the manga) as siblings.
+        // The 2012 series' files must not name Steel Ball Run through the
+        // franchise head. AniList 210482's titles and synonyms, and its
+        // relations' titles (the 1st STAGE and the manga) as siblings.
         let own = strs(&[
             "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE",
             "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
@@ -709,11 +696,8 @@ mod tests {
 
     #[test]
     fn a_title_written_only_in_brackets_names_the_series() {
-        // Some groups put every field in brackets. Matching read the
-        // name with its brackets dropped (nothing left to match), while
-        // the "does it claim a title" check read the bracketed title:
-        // the file named something and could never name the series,
-        // which is the misgrab condition.
+        // Every field in brackets: the bracketed title must count for the
+        // match as it does for the "claims a title" check.
         let v = run(
             &["Tengen Toppa Gurren Lagann", "Gurren Lagann"],
             &[],
@@ -744,7 +728,7 @@ mod tests {
 
     #[test]
     fn grisaia_pack_against_kowaremono_aliases_is_misgrab() {
-        // Issue #219: file 2 of the batch the reporter's grab came from.
+        // File 2 of a reported batch.
         let v = run(
             KOWAREMONO,
             &[
@@ -793,11 +777,9 @@ mod tests {
 
     #[test]
     fn file_named_only_in_another_script_is_unverifiable_not_misgrab() {
-        // Found on a real qBittorrent: the re-search after a misgrab
-        // grabbed a correct BLEACH release from a Chinese raw group
-        // whose file name carries only the Chinese title. It shares no
-        // token with the romaji, English, or Japanese aliases, and the
-        // old rule condemned it as a misgrab and deleted it.
+        // A correct BLEACH release from a Chinese raw group, named only in
+        // Chinese: it shares no token with any alias and must not be
+        // condemned.
         let bleach = &[
             "BLEACH: Thousand-Year Blood War - The Conflict",
             "Bleach: Sennen Kessen-hen - Soukoku-tan",
@@ -832,10 +814,9 @@ mod tests {
 
     #[test]
     fn numeric_title_batch_with_descriptor_words_is_unverifiable_not_misgrab() {
-        // Found on a real qBittorrent: EMBER's "86" batch. The only word
-        // naming the series is a number, which the tokenizer drops, and
-        // the rest of the path is descriptors, the group name, and
-        // episode titles. Those are not a claim to be another show.
+        // EMBER's "86" batch: the only word naming the series is a number,
+        // which the tokenizer drops, and the rest is descriptors, the group
+        // and episode titles. Those are no claim to be another show.
         let eighty_six = &["86 EIGHTY-SIX", "86: Eighty Six", "86－エイティシックス－"];
         let files = &[
             "86 S01+SP 1080p Dual Audio BDRip 10 bits DD+ x265-EMBER/86 S01P02+SP 1080p Dual Audio BDRip 10 bits DD+ x265-EMBER/S01E21-All That's Left [B97854B3].mkv",
@@ -904,9 +885,8 @@ mod tests {
             0,
         );
         assert!(v.is_misgrab(), "{v:?}");
-        // A title whose only distinctive word travels with a number
-        // ("Persona 5") leaves one content token, below the signal
-        // floor: unverifiable, not a misgrab. Conservative on purpose.
+        // "Persona 5" leaves one content token, below the signal floor:
+        // unverifiable, not a misgrab.
         let v = run(
             &["Kowaremono: Risa THE ANIMATION"],
             &[],
@@ -932,8 +912,8 @@ mod tests {
 
     #[test]
     fn multi_episode_file_names_the_series() {
-        // Issue #246: the range in the episode slot is structural, not
-        // a title word, in both the dash and the SxxExx shapes.
+        // A range in the episode slot is structural, not a title word, in
+        // both the dash and the SxxExx shapes.
         let v = run(
             &["Saimin Seishidou"],
             &[],

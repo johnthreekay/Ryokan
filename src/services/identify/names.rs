@@ -321,8 +321,8 @@ fn strip_markers(tokens: Vec<String>) -> Vec<String> {
 }
 
 /// An uppercase Roman number (`II`..`IX`, and `I` right before a colon;
-/// never `X`, which is `Hunter X Hunter`'s)
-/// after the first word is a sequence number, not a word of the name.
+/// never `X`, which is `Hunter X Hunter`'s) after the first word is a
+/// sequence number, not a word of the name.
 fn strip_roman_sequence(raw: &str) -> (String, Option<i32>) {
     let mut out = String::with_capacity(raw.len());
     let mut sequence = None;

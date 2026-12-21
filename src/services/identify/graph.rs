@@ -1,10 +1,9 @@
 //! The franchise as plain data, and its build into entry cards.
 //!
 //! [`FranchiseGraph`] is what the loader reads out of the metadata caches
-//! and what the test fixtures vendor: entries, relation edges, TVDB
-//! seasons and curated absolute offsets. [`FranchiseGraph::build`] turns
-//! it into a [`Franchise`] with the numbering frames worked out, so the
-//! fixtures run the same build production does.
+//! and what the test fixtures vendor: entries, relation edges, TVDB seasons
+//! and curated absolute offsets. [`FranchiseGraph::build`] works out the
+//! numbering frames, so fixtures run the same build production does.
 
 use std::collections::{HashMap, HashSet};
 
@@ -218,10 +217,9 @@ pub struct EntryCard {
     /// Reached from the target through `PREQUEL` / `SEQUEL` / `PARENT`
     /// edges alone (the target included).
     pub on_chain: bool,
-    /// The entry's Latin titles (romaji, English, synonyms, and the
-    /// target's alternate titles) as `names::clean_title` reads them: a
-    /// title that is exactly one of these names the entry outright, the
-    /// way Sonarr matches a release to a series.
+    /// The entry's Latin titles (romaji, English, synonyms, the target's
+    /// alternates) as `names::clean_title` reads them: a title that is exactly
+    /// one of these names the entry outright, as Sonarr matches a series.
     pub(super) exact_names: Vec<String>,
 }
 
@@ -385,9 +383,8 @@ impl FranchiseGraph {
     }
 
     /// False when `row` is an anime-relations rule for another entry than
-    /// AniList's, as `anime_relations::offset_for_entry` decides it for
-    /// the library's own offset: there the cached rows say how the entry
-    /// and the rule's source are related, here this graph's edges do.
+    /// AniList's, decided as `anime_relations::offset_for_entry` decides it,
+    /// but from this graph's edges instead of the cached rows.
     fn rule_describes(&self, node: &GraphNode, row: &OffsetRow) -> bool {
         let Some(rule) = anime_relations::offset_for(node.id, node.mal_id)
             .filter(|rule| rule.episodes == row.episodes)
@@ -635,7 +632,7 @@ mod tests {
         assert!(graph.build(99, &[]).is_none());
     }
 
-    /// The two wrong offsets the library's own rule no longer makes
+    /// The two wrong offsets the library's own rule avoids
     /// (`local_metadata::compute_cumulative_prior_episodes`,
     /// `anime_relations::offset_for_entry`), by the same two checks.
     #[test]

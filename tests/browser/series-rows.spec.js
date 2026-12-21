@@ -1,26 +1,13 @@
-// The series page's episode rows, on a real series page.
-//
-// A row's bookmark carries no hx-* attributes: one click listener in
-// series_episode_actions.js posts its clicks through `htmx.ajax` and
-// swaps in the handler's partial. htmx used to set up each of One
-// Piece's 1,180 bookmarks on its own.
-//
-// A forced refresh (`refreshEpisodeRows({ force: true })`, after every
-// grab, search, delete and cancel) writes only what changed: it used to
-// rewrite every row's status and quality cells and its file facts, over
-// 100 ms on One Piece. The markup the page's script writes has to be
-// the markup series.html renders, or the first refresh after a load
-// rewrites the rows that differ.
-//
-// The table carries `hx-ignore`, and a listener in base.html's head
-// keeps htmx's processing walk out of it (One Piece: 15 ms of a load),
-// on a full load and on a boosted one.
-//
-// The row's other buttons (title, auto search, interactive search, tag
-// override) carry no onclick: one listener in series_episode_actions.js
-// takes their clicks, and the override's prefill is its `data-class`,
-// which a forced refresh keeps current. The status cell draws its icon
-// itself: its classes and title are the status.
+// The series page's episode rows. These are built for long series (1,000+
+// rows), so:
+// - Row buttons carry no hx-* attributes or onclick: one listener in
+//   series_episode_actions.js takes their clicks (the bookmark posts
+//   through `htmx.ajax`), and the override's prefill is its `data-class`.
+// - A forced refresh (`refreshEpisodeRows({ force: true })`) writes only
+//   what changed, so the script's markup must match what series.html
+//   renders, or the first refresh rewrites the rows that differ.
+// - The table carries `hx-ignore`, and a listener in base.html's head
+//   keeps htmx's processing walk out of it, on full and boosted loads.
 
 import {
   test,
@@ -31,8 +18,7 @@ import {
   waitForPath,
 } from './harness.js';
 
-// The page's own script errors (a real page, not a fixture: nothing
-// installs `__ryokanFixtureErrors` on it).
+// Script errors on a real page, which has no `__ryokanFixtureErrors`.
 function collectErrors(page) {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -69,8 +55,6 @@ async function forcedRefreshMutations(page) {
   );
 }
 
-// Row `n`'s classes, status cell (its classes and tooltip) and quality
-// cell.
 async function rowState(page, n) {
   return page.evaluate((n) => {
     for (const row of document.querySelectorAll('.episode-table tbody tr')) {
@@ -90,14 +74,12 @@ async function rowState(page, n) {
   }, n);
 }
 
-// Row `n` of the episode table.
 function row(page, n) {
   return page
     .locator('.episode-table tbody tr')
     .filter({ has: page.locator('td.ep-col-num', { hasText: new RegExp(`^${n}$`) }) });
 }
 
-// A forced refresh, waited out.
 async function forcedRefresh(page) {
   await page.evaluate(() => refreshEpisodeRows({ force: true }));
   await page.waitForFunction(() => !dlPoll.refreshing);
@@ -219,8 +201,8 @@ test('forced_refresh_writes_only_what_changed', async ({ app, page }) => {
 test('episode_table_is_left_out_of_htmx_processing', async ({ app, page }) => {
   const errors = collectErrors(page);
   const seriesId = await app.seed('episode_series', { anilist_id: 7103, title: 'Pruned Rows', episodes: 3 });
-  // Every element htmx's processing walk starts from: the context of
-  // its `hx-on` XPath, which visits each element under it.
+  // Record where htmx's processing walk starts: the context node of its
+  // `hx-on` XPath, which visits every element under it.
   await page.addInitScript(() => {
     window.__htmxWalked = [];
     const evaluate = XPathExpression.prototype.evaluate;

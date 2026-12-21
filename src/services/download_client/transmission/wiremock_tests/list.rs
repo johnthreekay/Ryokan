@@ -1,7 +1,5 @@
-//! `list_scoped` — Transmission's `torrent-get` has no server-side
-//! label filter, so the impl filters client-side by the `labels`
-//! array. This file pins that filter behavior and the response
-//! parsing.
+//! `list_scoped`. `torrent-get` has no label filter, so the impl filters on
+//! the `labels` array itself.
 
 use serde_json::json;
 use wiremock::MockServer;
@@ -37,8 +35,6 @@ fn torrent(
 
 #[tokio::test]
 async fn list_scoped_filters_by_label_client_side() {
-    // Two torrents: one carrying "ryokan-test", one without.
-    // Only the labeled one should appear in `list_scoped`.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -59,8 +55,7 @@ async fn list_scoped_filters_by_label_client_side() {
 
 #[tokio::test]
 async fn list_scoped_includes_torrents_with_our_label_among_multiple_labels() {
-    // Transmission allows multiple labels on a torrent. Our label
-    // being ANY of the values should include the torrent.
+    // A torrent may carry several labels; ours being any of them is enough.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -79,8 +74,8 @@ async fn list_scoped_includes_torrents_with_our_label_among_multiple_labels() {
 
 #[tokio::test]
 async fn list_scoped_excludes_torrents_without_any_labels() {
-    // Unlabeled torrents (added manually outside Ryokan) must not
-    // appear — otherwise post-processing would try to import them.
+    // Torrents added outside Ryokan must not appear, or post-processing would
+    // import them.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -102,9 +97,8 @@ async fn list_scoped_excludes_torrents_without_any_labels() {
 
 #[tokio::test]
 async fn list_scoped_maps_transmission_status_codes_to_normalized_enum() {
-    // Transmission status codes: 0=stopped, 1=check-wait,
-    // 2=checking, 3=download-wait, 4=downloading, 5=seed-wait,
-    // 6=seeding. Pin the mapping via a representative sample.
+    // Status codes: 0 stopped, 1 check-wait, 2 checking, 3 download-wait,
+    // 4 downloading, 5 seed-wait, 6 seeding.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -123,11 +117,8 @@ async fn list_scoped_maps_transmission_status_codes_to_normalized_enum() {
         .iter()
         .map(|i| (i.hash.clone(), i.state_kind))
         .collect();
-    // Status 4 = downloading → not complete.
     assert!(!by_hash[&"h4".to_string()].is_complete());
-    // Status 6 = seeding → complete.
     assert!(by_hash[&"h6".to_string()].is_complete());
-    // Status 2 = checking → checking-family, not complete.
     assert!(!by_hash[&"h2".to_string()].is_complete());
 }
 
@@ -141,9 +132,7 @@ async fn list_scoped_empty_torrents_array_returns_empty_vec() {
 
 #[tokio::test]
 async fn list_scoped_missing_torrents_key_returns_empty_vec() {
-    // Transmission is loose about the `arguments` shape — if the
-    // key is absent (edge case) the impl should default to empty
-    // rather than error.
+    // A reply without `arguments.torrents` reads as an empty list, not an error.
     let server = MockServer::start().await;
     install_session_handshake(&server).await;
     install_rpc(&server, "torrent-get", json!({})).await;
@@ -154,10 +143,8 @@ async fn list_scoped_missing_torrents_key_returns_empty_vec() {
 
 #[tokio::test]
 async fn list_scoped_requests_is_finished_and_maps_it_to_seeding_done() {
-    // Issue #228: `isFinished` is Transmission's own "seed limit
-    // reached, stopped" flag. It has to be in the requested field list
-    // or it never arrives, and a stopped complete torrent without it
-    // is a user pause, not a finished seed.
+    // `isFinished` (seed limit reached, stopped) only arrives when requested;
+    // without it a stopped complete torrent reads as a user pause.
     let (server, client) = new_fixture().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/transmission/rpc"))
@@ -196,10 +183,9 @@ async fn list_scoped_requests_is_finished_and_maps_it_to_seeding_done() {
 
 #[tokio::test]
 async fn list_scoped_detects_a_ratio_stop_without_is_finished() {
-    // Transmission 3.x sets isFinished only for idle stops; a torrent
-    // stopped at its ratio reports isFinished false. The effective
-    // ratio limit (per torrent, or the daemon's global one) fills the
-    // gap.
+    // Transmission 3.x sets isFinished only for idle stops, so a torrent
+    // stopped at its ratio is recognized by the effective ratio limit (per
+    // torrent, or the daemon's global one).
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,

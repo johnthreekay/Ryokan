@@ -1,5 +1,4 @@
 {% import "ui.html" as ui %}
-    {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="Release Groups" hidden>{{ msg }}</div>
     {% endif %}
@@ -7,17 +6,15 @@
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Release Groups">{{ err }}</div>
     {% endif %}
 
-    {# A `.cf-section` card, not a <div class="cf-section">: Firefox paints rows
-       scrolling under a sticky table header over the band when the
-       scroll box sits inside a fieldset, and this tab holds the one
-       scrolling table on Settings. #}
+    {# A `ui::card` (a div), not a fieldset: Firefox paints rows scrolling under
+       a sticky table header over the band when the scroll box sits inside a
+       fieldset, and this tab holds the one scrolling table on Settings. #}
     {% call ui::card("Release Group Source Map") %}
         <p class="form-hint">The source each release group usually releases, for files whose names do not say.</p>
 
         {% if !suggestions.is_empty() %}
-        {# Suggested mappings — promoted to the top so the user sees
-           what's actionable without scrolling past the (long)
-           current-entries table. #}
+        {# Suggestions first: they are what needs action, and the current table
+           is long. #}
         <div class="settings-label">Suggested mappings ({{ suggestions.len() }})</div>
         <p class="form-hint">From your own overrides.</p>
         <div class="rss-table-wrap group-table-wrap">
@@ -60,11 +57,8 @@
         </div>
         {% endif %}
 
-        {# A row is edited from the row: its pencil opens the dialog
-           below with the row's values, and the toolbar's Add Group
-           opens it empty. There used to be one "Add or Update Group"
-           form under the table, and changing a group meant typing its
-           name there again. #}
+        {# A row is edited from its pencil, which opens the dialog below with
+           its values; the toolbar's Add Group opens it empty. #}
         <div class="settings-label">Current entries ({{ groups.len() }})</div>
         <div class="rss-table-wrap group-table-wrap">
         <table class="rss-table group-source-table">
@@ -112,10 +106,9 @@
         </div>
     {% endcall %}
 
-    {# Add and edit share this dialog. `settings.js` fills it when it
-       opens: from the pressed row's `data-group-*`, or empty for the
-       toolbar's Add Group. A group's name is its key, so an edit shows
-       it and does not let it be changed. #}
+    {# settings.js fills this dialog on open, from the row's `data-group-*` or
+       empty. A group's name is its key, so an edit shows it but can't change
+       it. #}
     {% call ui::modal("group-edit-modal", "Add group") %}
         <form method="post" action="/settings/groups" class="dc-modal-form" id="group-edit-form">
             <div class="modal-body dialog-rows">

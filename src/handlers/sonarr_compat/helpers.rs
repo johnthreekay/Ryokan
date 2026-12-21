@@ -1,7 +1,6 @@
-//! Construction helpers for SonarrSeries payloads: resolving an
-//! AniList entry from a TVDB ID, fetching AL detail, and building
-//! SonarrSeries DTOs from either a live search result or a tracked
-//! series row.
+//! Building `SonarrSeries` payloads: resolving AniList entries from a
+//! TVDB id, fetching detail, and building from a search result or a
+//! library row.
 
 use axum::{Json, http::StatusCode};
 
@@ -15,14 +14,11 @@ use super::types::{
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
-/// Map AL's 0-100 `averageScore` (also Jikan's 0-10 score multiplied
-/// by 10 inside `services::jikan`) onto Sonarr's `ratings.value`,
-/// which is a float on the 0-10 scale. `None` flattens to a zeroed
-/// `SonarrRatings` so the JSON payload keeps the same shape Seerr's
-/// `radarr-models` expects. `votes` stays at 0 — neither AL nor MAL
-/// gives us a vote count we can map cleanly onto Sonarr's notion of
-/// "vote count," and 0-with-a-non-zero-value is a shape Sonarr itself
-/// emits for unrated newer entries.
+/// AniList's 0-100 score (Jikan's 0-10 is scaled up in `services::jikan`)
+/// as Sonarr's 0-10 `ratings.value`. `None` gives zeroed ratings so the
+/// payload keeps its shape. `votes` is always 0: neither provider has a
+/// count that maps onto Sonarr's, and Sonarr itself sends a value with 0
+/// votes for new entries.
 pub(super) fn ratings_from_score(score: Option<i32>) -> SonarrRatings {
     match score {
         Some(s) if s > 0 => SonarrRatings {
@@ -36,12 +32,9 @@ pub(super) fn ratings_from_score(score: Option<i32>) -> SonarrRatings {
     }
 }
 
-/// Pull the cached `AnimeDetail` for `series_id`, or `None` on a cache
-/// miss / decode error. Used by `build_sonarr_series_from_tracked` to
-/// recover the average_score that the `series` row doesn't carry —
-/// metadata_cache is the canonical store. A miss falls through to a
-/// zeroed rating, which is the same shape Sonarr emits for entries
-/// whose metadata hasn't been refreshed yet.
+/// The cached `AnimeDetail` for `series_id`, for the score the `series`
+/// row doesn't carry. `None` on a miss or decode error, which reports a
+/// zeroed rating.
 pub(super) async fn cached_detail_for(
     db: &sqlx::SqlitePool,
     series_id: i64,
@@ -61,16 +54,13 @@ pub(super) struct ShimIds {
 }
 
 /// `tvdbId` is the TVDB show Seerr asked for when it added the series
-/// (`stored`, `series::tvdb_ids`), else the one the anibridge mappings
-/// give, else 0. Never a TMDB id: Seerr's Sonarr scan resolves every
-/// listed series by TVDB id, and the TMDB id reported here before named
-/// another show (or none), so the scan declined the request that had
-/// added the series.
+/// (`stored`), else the anibridge mappings' one, else 0. Never a TMDB id:
+/// Seerr's Sonarr scan resolves every listed series by TVDB id and declines
+/// a request whose show it doesn't find.
 ///
 /// The season is reported as mapped, 0 included. Season 0 is TVDB's
-/// Specials, which Seerr ignores; clamped to 1, an OVA or minis entry
-/// read as season 1 of its parent show, and one with every file on disk
-/// marked that season Available in Seerr.
+/// Specials, which Seerr ignores; clamped to 1, an OVA would read as
+/// season 1 of its parent show and could mark that season Available.
 pub(super) async fn shim_ids(
     stored: Option<(i64, i32)>,
     anilist_id: i64,
@@ -89,13 +79,12 @@ pub(super) async fn shim_ids(
     }
 }
 
-/// Look up anime by TVDB ID through the anibridge TVDB index. Sonarr and
-/// Seerr send real TVDB IDs; there is no TMDB fallback, since a TVDB id
-/// that happens to equal some anime's TMDB id would add the wrong show.
+/// Look up anime by TVDB id through the anibridge TVDB index. There is no
+/// TMDB fallback: a TVDB id equal to some anime's TMDB id would add the
+/// wrong show.
 ///
-/// Returns a SINGLE series with multiple seasons (one per AniList entry) when
-/// the TVDB ID maps to multiple anibridge seasons. This matches how real Sonarr
-/// returns multi-season shows, allowing Seerr to request specific seasons.
+/// Returns one series with a season per AniList entry, as Sonarr returns a
+/// multi-season show, so Seerr can request single seasons.
 pub(super) async fn lookup_by_external_id(
     _state: &AppState,
     cfg: &config::Config,
@@ -114,11 +103,9 @@ pub(super) async fn lookup_by_external_id(
         return Ok(Json(vec![build_stub_series(tvdb_id, cfg)]));
     }
 
-    // Fetch metadata for the first entry to use as the "show-level" info.
-    // Note: for multi-season shows (e.g. JoJo), this uses season 1's AniList entry
-    // for the title and cover art. This is fine since Seerr keys on tvdb_id, not
-    // the title — but a Jikan fallback may return a part-specific title here.
-    // A numbered season's entry, not a season-0 special, as the face.
+    // The show-level title and art come from a numbered season's first
+    // entry, never a season-0 special. Seerr keys on the TVDB id, so a
+    // part-specific title (a Jikan fallback) is harmless.
     let first_ids = &season_entries
         .iter()
         .find(|(season, _)| *season > 0)
@@ -168,8 +155,7 @@ pub(super) async fn lookup_by_external_id(
         .and_then(|d| d.season_year)
         .unwrap_or(0);
 
-    // The folder a fresh add would create, from the series-folder
-    // template (#124), so Seerr shows the same path Ryokan uses.
+    // The folder a fresh add would create, so Seerr shows Ryokan's path.
     let folder = crate::services::naming::series_folder(
         &cfg.series_folder_format,
         &cfg.title_language,
@@ -371,11 +357,10 @@ pub(super) async fn build_sonarr_series_from_search(
     }
 }
 
-/// How many of a series' own episodes its files hold, as the library
-/// card counts them: each episode once whatever number of files has it, a
-/// multi-episode file for every one it holds (#246), no other season's
-/// file (`services::own_season`) and no number past the count. Seerr
-/// compares this with the episode count to call a season available.
+/// How many of a series' own episodes its files hold, as the library card
+/// counts them: each episode once, a multi-episode file for each it holds,
+/// no other season's file (`services::own_season`), nothing past the count.
+/// Seerr compares this with the episode count to call a season available.
 async fn episodes_on_disk(
     db: &sqlx::SqlitePool,
     cfg: &config::Config,
@@ -492,8 +477,8 @@ pub(super) fn map_status(anilist_status: &str) -> String {
     }
 }
 
-/// Build a minimal stub SonarrSeries for TVDB IDs that anibridge can't resolve.
-/// This lets Seerr proceed to the add step, where we resolve via AniList title search.
+/// A minimal series for a TVDB id the mappings don't have, so Seerr goes on
+/// to the add step, which falls back to an AniList title search.
 pub(super) fn build_stub_series(tvdb_id: i64, cfg: &config::Config) -> SonarrSeries {
     let path = if cfg.media_root.is_empty() {
         "/media/Unknown".to_string()

@@ -1,11 +1,8 @@
 //! End-to-end tests for `services::library_link::resolve_or_add_series_for_grab`.
 //!
-//! Each test stands up a wiremock server, points Ryokan at it via
-//! `RYOKAN_ANILIST_API_BASE`, drives the resolver with a release
-//! title, and asserts the outcome variant + side effects (series row
-//! upserted vs not, etc.). The cheap-fuzzy-match path is also covered
-//! here — that branch doesn't hit the wiremock at all but we want one
-//! integration assertion that it short-circuits as expected.
+//! Each test points `RYOKAN_ANILIST_API_BASE` at a wiremock, drives the
+//! resolver with a release title, and checks the outcome and whether a
+//! series row was written.
 
 use std::sync::LazyLock;
 
@@ -18,22 +15,12 @@ use tokio::sync::Mutex;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// One-at-a-time gate around `RYOKAN_ANILIST_API_BASE` writes so
-/// nextest's parallel-by-default scheduler can't race two tests on
-/// the process-wide env var. Without this, two tests racing
-/// `set_var` would overwrite each other's wiremock URIs and one
-/// would route AL requests to the *other* test's mock — producing
-/// nondeterministic flakes that nextest retries may or may not
-/// absorb. Same pattern + rationale as
-/// `tests/metadata_sync_e2e.rs::ENV_LOCK` and
-/// `tests/external_sync_e2e.rs::ENV_LOCK`.
+/// Serializes tests that set the process-wide `RYOKAN_ANILIST_API_BASE`,
+/// so no test sends AniList requests to another test's mock.
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-/// AL `Page.media` search response shape — matches the
-/// `query ($search) { Page(...) { media(search:..., sort: SEARCH_MATCH) }}`
-/// query in `services::anilist::search_anime_with_options`. The
-/// AnimeEntry deserializer reads `id`, `title`, `coverImage.large`,
-/// `format`, `status`, `episodes`, `seasonYear`, `averageScore`.
+/// AniList `Page.media` search response, in the shape
+/// `services::anilist::search_anime_with_options` reads.
 fn search_response_for(id: i64, romaji: &str, english: &str, native: &str) -> serde_json::Value {
     json!({
         "data": {
@@ -60,15 +47,13 @@ fn search_response_for(id: i64, romaji: &str, english: &str, native: &str) -> se
     })
 }
 
-/// Empty AL search response — used to drive the NoMatch outcome
-/// when the title parses but AL has nothing for it.
+/// Empty AniList search response.
 fn empty_search_response() -> serde_json::Value {
     json!({ "data": { "Page": { "media": [] } } })
 }
 
-/// AL `Media(id:...)` detail-fetch response. Required for the
-/// auto-add path (case A) — the resolver fetches the full detail to
-/// build a `SeriesCore` for upsert.
+/// AniList `Media(id:...)` detail response, which the auto-add path
+/// fetches to build the series row.
 fn detail_response(id: i64, title: &str) -> serde_json::Value {
     json!({
         "data": {
@@ -104,10 +89,8 @@ fn detail_response(id: i64, title: &str) -> serde_json::Value {
     })
 }
 
-/// Helper: install AL wiremock, set the env var, reset rate-limit
-/// state. Returns the server so the caller can install per-test
-/// mocks. Caller is responsible for unset-on-drop via a tear-down
-/// at the end of each test.
+/// Starts the AniList mock, points the env var at it and resets the
+/// rate-limit state. The caller unsets the variable at the end.
 async fn al_mock_server() -> MockServer {
     anilist::reset_state_for_tests();
     let mock = MockServer::start().await;
@@ -127,10 +110,8 @@ fn teardown() {
 #[tokio::test]
 async fn linked_existing_short_circuits_without_al_call() {
     let _gate = ENV_LOCK.lock().await;
-    // Wiremock is live but no expectations set; if the resolver hits
-    // it, the test still passes (any-method any-path falls back to
-    // 404), but the assertion below — that the seeded fuzzy-matched
-    // series came back — proves the cheap path fired first.
+    // No mocks: the seeded series coming back shows the local title
+    // match answered before AniList.
     let mock = al_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/"))
@@ -165,10 +146,8 @@ async fn linked_existing_short_circuits_without_al_call() {
 async fn linked_by_anilist_finds_existing_series_via_al_id() {
     let _gate = ENV_LOCK.lock().await;
     let mock = al_mock_server().await;
-    // Search returns id=999. The local series is seeded with that
-    // id but a title the fuzzy matcher won't catch (different
-    // wording so `match_library_title` misses), forcing the
-    // resolver to fall through to the AL-ID lookup branch.
+    // Search returns id=999, seeded below under a title
+    // `match_library_title` misses, so the AniList-id lookup answers.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_string_contains("SEARCH_MATCH"))
@@ -185,8 +164,6 @@ async fn linked_by_anilist_finds_existing_series_via_al_id() {
 
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
-    // Seed a series with the AL id but a wildly different title so
-    // the RSS fuzzy matcher cannot link via title-similarity.
     seed_series(&db, 999, "ZZZZZZZZZZZZZZZZ").await;
 
     let outcome =
@@ -234,8 +211,7 @@ async fn auto_added_inserts_series_and_links_when_toggle_on() {
 
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
-    // No seed — auto_add toggle defaults to ON.
-    // Confirm pre-state: no row for id=777.
+    // Auto-add defaults to on.
     assert!(
         series::get_by_anilist_id(&db, 777).await.unwrap().is_none(),
         "pre-condition: no series row for id=777"
@@ -251,7 +227,6 @@ async fn auto_added_inserts_series_and_links_when_toggle_on() {
         }
         other => panic!("expected AutoAdded, got {:?}", other),
     }
-    // The upsert side effect must have actually landed.
     assert!(
         series::get_by_anilist_id(&db, 777).await.unwrap().is_some(),
         "AutoAdded outcome must have written a series row"
@@ -279,7 +254,6 @@ async fn auto_add_disabled_returns_disabled_outcome_without_upsert() {
 
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
-    // Flip the auto-add toggle off via direct config save.
     let mut cfg = config::get_config(&db).await.unwrap().unwrap_or_default();
     cfg.manual_search_auto_add = false;
     config::save_config(&db, &cfg).await.expect("save config");
@@ -304,9 +278,8 @@ async fn auto_add_disabled_returns_disabled_outcome_without_upsert() {
 #[tokio::test]
 async fn ambiguous_match_refuses_unrelated_al_top_hit() {
     let _gate = ENV_LOCK.lock().await;
-    // AL search returns a series whose title shares no substantive
-    // tokens with the parsed title. Resolver should refuse to
-    // auto-add and surface AmbiguousMatch.
+    // A search hit sharing no real token with the parsed title is
+    // refused as AmbiguousMatch, not added.
     let mock = al_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/"))
@@ -353,16 +326,11 @@ async fn ambiguous_match_refuses_unrelated_al_top_hit() {
 #[tokio::test]
 async fn detail_fetch_failed_when_al_search_hits_but_detail_5xxs() {
     let _gate = ENV_LOCK.lock().await;
-    // AL search returns a hit; the second-stage detail fetch fails
-    // (HTTP 503 — transient outage between the two requests). The
-    // resolver must surface DetailFetchFailed (not NoMatch) so the
-    // toast can honestly say "matched on AniList but couldn't fetch
-    // details" rather than implying the show isn't on AL at all.
+    // The search hits but the detail fetch fails (503): that is
+    // DetailFetchFailed, not NoMatch, since the show is on AniList.
     //
     // Its own show and id: AniList's search and detail memo caches are
-    // process-wide, so reusing the Frieren query of
-    // `auto_added_inserts_series_and_links_when_toggle_on` answered
-    // this test from that test's cached hit under plain `cargo test`.
+    // process-wide, shared with other tests under plain `cargo test`.
     let mock = al_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/"))
@@ -386,7 +354,6 @@ async fn detail_fetch_failed_when_al_search_hits_but_detail_5xxs() {
 
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
-    // Pre-state: no series row for id=444.
     assert!(
         series::get_by_anilist_id(&db, 444).await.unwrap().is_none(),
         "pre-condition: no series row for id=444"
@@ -412,7 +379,7 @@ async fn detail_fetch_failed_when_al_search_hits_but_detail_5xxs() {
             other
         ),
     }
-    // No upsert side effect — detail fetch failed before upsert.
+    // No row: the detail fetch failed before the upsert.
     assert!(
         series::get_by_anilist_id(&db, 444).await.unwrap().is_none(),
         "DetailFetchFailed outcome must NOT have written a series row"
@@ -430,8 +397,7 @@ async fn no_match_when_al_search_empty() {
         .respond_with(ResponseTemplate::new(200).set_body_json(empty_search_response()))
         .mount(&mock)
         .await;
-    // Also short-circuit Jikan fallback paths so the AL search empty
-    // response doesn't bounce through to the live Jikan API.
+    // Mock the Jikan fallback too, so it never reaches the live API.
     Mock::given(method("GET"))
         .and(path("/anime"))
         .respond_with(
@@ -497,7 +463,7 @@ async fn search_failed_when_neither_provider_answers() {
 
 #[tokio::test]
 async fn a_mal_hit_shared_by_two_library_series_links_neither() {
-    // #292: AniList down, the search falls back to MAL and finds MAL
+    // AniList down, the search falls back to MAL and finds MAL
     // 61469, which AniList splits into Steel Ball Run's 1st STAGE and
     // 2nd - 3rd STAGE. With both in the library the grab could be for
     // either; with one, that one is the series.

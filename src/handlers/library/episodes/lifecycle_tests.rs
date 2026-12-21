@@ -290,11 +290,9 @@ async fn poll(state: &AppState, anilist_id: i64) -> Vec<EpisodeProgress> {
 
 #[tokio::test]
 async fn cancel_leaves_the_episodes_imported_download_alone() {
-    // An upgrade in flight turns the tag `grabbed`, which the handler
-    // read as an import that forgot its tag, and so deleted every
-    // imported grab of the episode with its data: the seeding torrent
-    // of the file in the library, or a pack whose other files had not
-    // been imported yet.
+    // An upgrade in flight turns the tag `grabbed`. That is not an
+    // import that forgot its tag: the imported grabs (the seeding file in
+    // the library, a pack not yet fully imported) must not be deleted.
     let db = in_memory_pool().await;
     let series_id = seed_series(&db, 9001, "Lifecycle Show").await;
     let kept = on_disk(&db, series_id, 2, ON_DISK, HASH_A).await;
@@ -322,9 +320,8 @@ async fn cancel_leaves_the_episodes_imported_download_alone() {
 
 #[tokio::test]
 async fn cancel_with_nothing_downloading_deletes_no_download() {
-    // The case the old branch was written for: the import landed and
-    // the tag still says `grabbed`. The tag is put right; the imported
-    // download stays.
+    // The import landed and the tag still says `grabbed`: the tag is
+    // put right and the imported download stays.
     let db = in_memory_pool().await;
     let series_id = seed_series(&db, 9002, "Lifecycle Show").await;
     let imported = on_disk(&db, series_id, 4, ON_DISK, HASH_A).await;
@@ -440,10 +437,8 @@ async fn a_cancel_preview_says_what_would_go_and_removes_nothing() {
 
 #[tokio::test]
 async fn cancel_leaves_a_download_alone_while_it_is_being_imported() {
-    // The import had begun putting the upgrade's file in place. The
-    // cancel marked the grab removed under it and deleted the download,
-    // and the file replaced the one on disk all the same. Now the
-    // cancel says the import is under way and changes nothing.
+    // The import has begun putting the upgrade's file in place: the
+    // cancel changes nothing and says so, since the file lands anyway.
     let db = in_memory_pool().await;
     let series_id = seed_series(&db, 9006, "Lifecycle Show").await;
     on_disk(&db, series_id, 2, ON_DISK, HASH_A).await;
@@ -481,9 +476,8 @@ async fn cancel_leaves_a_download_alone_while_it_is_being_imported() {
 
 #[tokio::test]
 async fn mark_failed_touches_no_other_download() {
-    // It used to delete every imported grab of the episode from the
-    // client with its data, and leave the grab it was pressed on
-    // `pending`, so that one was imported when it finished after all.
+    // Only the pressed grab fails (and is not imported when it
+    // finishes); no imported grab of the episode is deleted.
     let db = in_memory_pool().await;
     let series_id = seed_series(&db, 9010, "Lifecycle Show").await;
     let kept = on_disk(&db, series_id, 3, ON_DISK, HASH_A).await;
@@ -581,8 +575,7 @@ async fn mark_failed_refuses_a_grab_that_is_not_under_way() {
 
 #[tokio::test]
 async fn mark_failed_refuses_a_grab_that_is_being_imported() {
-    // Failed under an import that had begun, the grab's file landed
-    // anyway, over a row that said it never would.
+    // Refused once the import has begun: its file lands anyway.
     let db = in_memory_pool().await;
     let series_id = seed_series(&db, 9014, "Lifecycle Show").await;
     on_disk(&db, series_id, 3, ON_DISK, HASH_A).await;
@@ -611,9 +604,8 @@ async fn mark_failed_refuses_a_grab_that_is_being_imported() {
 
 #[tokio::test]
 async fn the_poll_leaves_a_grab_with_no_hash_pending() {
-    // The poll looked a grab up by hash only, so one recorded without a
-    // hash was never found and was marked removed after 30 seconds
-    // while it downloaded.
+    // A grab with no hash is looked up by name, never marked removed
+    // while it downloads.
     let db = in_memory_pool().await;
     let series_id = seed_series(&db, 9020, "Lifecycle Show").await;
     let hashless = in_flight(&db, series_id, &[12], UPGRADE, "").await;
@@ -628,7 +620,7 @@ async fn the_poll_leaves_a_grab_with_no_hash_pending() {
     assert_eq!(progress.len(), 1);
     assert_eq!(progress[0].episode, 12);
 
-    // And not found at all, it is still post-processing's to judge.
+    // Not found at all, it is still post-processing's to judge.
     let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
     assert!(poll(&state, 9020).await.is_empty());
     assert_eq!(grab_state(&db, hashless).await, "pending");
@@ -705,10 +697,9 @@ async fn a_removed_upgrade_gives_the_file_its_tag_back() {
 
 #[tokio::test]
 async fn a_grab_imported_while_the_poll_listed_stays_imported() {
-    // The poll reads the pending grabs, then lists the clients. An
-    // import that finishes in between (and removes the item, as every
-    // usenet and move-mode import does) left the poll holding a stale
-    // `pending` it then marked removed, clearing the new file's tag.
+    // An import that finishes between the poll's read and its listing
+    // (and removes the item, as usenet and move imports do) must not be
+    // marked removed from the stale `pending`.
     let db = in_memory_pool().await;
     let series_id = seed_series(&db, 9024, "Lifecycle Show").await;
     let grab = in_flight(&db, series_id, &[1], UPGRADE, HASH_B).await;
@@ -841,9 +832,8 @@ fn usenet_client() -> Arc<Recorder> {
 
 #[tokio::test]
 async fn deleting_a_file_leaves_the_upgrade_in_flight_its_rows() {
-    // The delete cleared the episode's tag and flipped its newest live
-    // history row, both of which were the upgrade's while it was still
-    // downloading; the deleted file's own row stayed `completed`.
+    // The tag and the `grabbed` history row are the upgrade's: they
+    // stay, and the deleted file's own `completed` row is marked removed.
     let lib = library(9030).await;
     on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
     let upgrade = in_flight(&lib.db, lib.series_id, &[5], UPGRADE, HASH_B).await;
@@ -869,10 +859,9 @@ async fn deleting_a_file_leaves_the_upgrade_in_flight_its_rows() {
 
 #[tokio::test]
 async fn deleting_an_episode_leaves_a_torrents_source_path_alone() {
-    // A torrent's files are the client's to delete, the very file the
-    // import hardlinked from included: taken out from under a torrent
-    // that stays, it breaks the torrent. And the path a grab imported
-    // from can since have been taken by another download.
+    // A torrent's files are the client's to delete, even the one the
+    // import hardlinked from: unlinking it breaks the torrent. And a
+    // stamped path can since hold another download.
     let lib = library(9031).await;
     let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
     let source = lib.downloads.join("Lifecycle Show - 05.mkv");
@@ -965,10 +954,9 @@ async fn deleting_an_episode_leaves_the_path_of_a_job_already_removed() {
 
 #[tokio::test]
 async fn deleting_an_episode_asks_no_client_for_a_download_that_had_left_it() {
-    // Ryokan had seen the grab's download leave its client. What sits
-    // there under that hash by now was added again by someone else, and
-    // the delete took it with its data. A download still in the client
-    // goes with the file, as before.
+    // A download Ryokan saw leave its client is not deleted: whatever
+    // has that hash now was added by someone else. One still in the
+    // client goes with the file.
     for (anilist_id, left_client) in [(9036, true), (9037, false)] {
         let lib = library(anilist_id).await;
         let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
@@ -1080,10 +1068,8 @@ async fn removing_a_series_leaves_source_paths_it_cannot_show_are_its_own() {
 
 // ─── A download Ryokan cannot reach or cannot tell ──────────────────
 
-/// A grab recorded with no hash is followed by name, and its row is
-/// drawn as downloading. Cancel marked it removed and answered that the
-/// download was removed, with no client asked: the row has no hash to
-/// ask by. The download went on, with nothing following it.
+/// A grab with no hash is found by name for the cancel, and the client is
+/// asked to delete that download before the answer says it was removed.
 #[tokio::test]
 async fn cancel_of_a_grab_with_no_hash_removes_the_download_it_is() {
     let db = in_memory_pool().await;
@@ -1102,10 +1088,9 @@ async fn cancel_of_a_grab_with_no_hash_removes_the_download_it_is() {
     assert_eq!(client.deleted(), vec![HASH_C.to_string()]);
 }
 
-/// When the download cannot be told (two of its name, or the one of its
-/// name is another grab's), none is deleted, and the answer says the
-/// download is still in the client. The page words an answer with no
-/// failure as "removed from the download client".
+/// When the download can't be told apart (two of its name, or the one is
+/// another grab's), none is deleted and the answer says it is still in
+/// the client.
 #[tokio::test]
 async fn cancel_of_a_grab_it_cannot_find_says_the_download_is_still_there() {
     for another_grabs in [false, true] {
@@ -1136,12 +1121,10 @@ async fn cancel_of_a_grab_it_cannot_find_says_the_download_is_still_there() {
     }
 }
 
-/// A grab sent to a client that is switched off in Settings. Its
-/// download is still in that client, which nobody lists. The import
-/// keeps such a grab for when the client is back; the page's poll
-/// marked it removed in the meantime, and a cancel asked the default
-/// client, which answers a delete of a hash it does not hold with
-/// success, and said the download was removed.
+/// A grab on a client switched off in Settings is kept for when it is
+/// back: the poll doesn't mark it removed, and a cancel doesn't ask the
+/// default client (which answers a delete of a hash it lacks with
+/// success).
 #[tokio::test]
 async fn a_grab_on_a_client_that_is_turned_off_is_not_judged_by_the_other_clients() {
     use crate::models::download_clients::{DownloadClientForm, insert};

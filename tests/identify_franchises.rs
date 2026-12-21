@@ -58,8 +58,8 @@ use Tier::{Marker, NamesFully, NamesMore, Structure};
 /// `(franchise, target AniList id, title, expected)`. Titles are from
 /// the AnimeTosho corpus unless the row's comment says otherwise.
 const CASES: &[(&str, i64, &str, Expect)] = &[
-    // #300: the franchise title alone is the 2012 series' name.
-    // (The issue's title.)
+    // The franchise title alone is the 2012 series' name. (From a bug
+    // report.)
     (
         "jojo",
         210482,
@@ -93,7 +93,7 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "JUJUTSU KAISEN S03E08 Tokyo Colony No 1-Part 2 1080p CR WEB-DL AAC2.0 H 264-VARYG (Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen, Multi-Subs)",
         Rival(Structure, 172463),
     ),
-    // The gate's old sibling-overlap cases, now identify's.
+    // Sibling-overlap cases.
     (
         "jujutsu-kaisen",
         113415,

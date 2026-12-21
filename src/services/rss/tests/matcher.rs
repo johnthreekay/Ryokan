@@ -1,7 +1,7 @@
 //! `best_series_match` reads episodes through `release_title`: a number
 //! inside a series' name is never an episode, a bare number right after
 //! it is, an absolute number past `cumulative_prior_episodes` maps to the
-//! series' own numbering, and an exact tie no longer goes to list order.
+//! series' own numbering, and an exact tie never goes to list order.
 
 use super::super::*;
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
@@ -94,7 +94,7 @@ fn an_absolute_number_maps_through_the_series_offset() {
 
 #[test]
 fn a_bare_number_after_the_series_name_is_its_episode() {
-    // EternalAnimes' dashless weekly (#296).
+    // EternalAnimes' dashless weekly.
     let meta = vec![SeriesMeta::from_series(&series(1, "Dark Gathering", 25, 0))];
     let found = best_series_match(
         &item("[EA]Dark_Gathering_24_[1920x1080][HEVC][831E9094].mkv"),
@@ -155,8 +155,8 @@ fn a_part_dash_episode_scores_as_a_season_dash_episode() {
 #[test]
 fn a_bracket_only_item_matches_no_series_by_its_empty_name() {
     // `[Group][Show][01][1080p]` normalizes to nothing, and an empty
-    // title is contained in every alias: it used to score 1.0 against
-    // every library row.
+    // title is contained in every alias: it must not score 1.0 against
+    // every row.
     let mut oshi = series(1, "Oshi no Ko", 11, 0);
     oshi.title_english = "[Oshi No Ko]".to_string();
     let meta = vec![
@@ -179,7 +179,7 @@ fn a_bracket_only_item_matches_no_series_by_its_empty_name() {
     );
 }
 
-/// #303: Steel Ball Run 2nd - 3rd STAGE (offset 1 from its split) reads
+/// Steel Ball Run 2nd - 3rd STAGE (offset 1 from its split) reads
 /// every bare number absolute only, and 1st STAGE takes its own `- 01`.
 #[test]
 fn a_split_part_reads_feed_numbers_absolute_only() {
@@ -258,7 +258,7 @@ fn a_split_part_reads_feed_numbers_absolute_only() {
     assert_eq!(resolved(&found), vec![7]);
 }
 
-// ── #303: Steel Ball Run under its real titles ─────────────────────────────
+// ── Steel Ball Run under its real titles ──────────────────────────────────
 
 /// A vendored franchise graph (`tests/fixtures/franchises/<name>.json`).
 fn franchise_graph(name: &str) -> FranchiseGraph {
@@ -751,8 +751,8 @@ fn a_title_inside_an_alias_counts_only_on_word_boundaries_with_nothing_more_left
 
 #[test]
 fn a_franchise_name_alone_is_not_inside_an_entry_alias() {
-    // Used to score 1.0: the collapsed franchise name sat inside the
-    // collapsed MAL English title with no word boundary to stop it.
+    // The collapsed franchise name sits inside the collapsed MAL English
+    // title, but not on word boundaries.
     let graph = jojo_graph();
     let metas = sbr_metas(&graph, true);
     for meta in &metas {
@@ -812,8 +812,7 @@ fn fixture_metas(graph: &FranchiseGraph, rows: &[(i64, i64)]) -> Vec<SeriesMeta>
 /// season (`JUJUTSU KAISEN S03E08`). No alias of the third season holds
 /// that name with nothing more left over, but its own names say season
 /// 3 ("JUJUTSU KAISEN Season 3: The Culling Game Part 1"), so the rest
-/// of an alias may be its entry name. The pre-#303 matcher took these
-/// through any substring; the word-boundary rule lost them.
+/// of an alias may be its entry name.
 #[test]
 fn a_season_the_series_names_lets_an_alias_hold_its_entry_name() {
     let graph = franchise_graph("jujutsu-kaisen");
@@ -875,7 +874,7 @@ fn a_season_the_series_names_lets_an_alias_hold_its_number() {
 /// A season read only from `Part N` / `Cour N` is no season the series
 /// names (a movie's second part, a split cour) and lets an alias hold no
 /// more. A split part's TVDB season is not in its names either, but a
-/// release tagged with it is the part's (#303).
+/// release tagged with it is the part's.
 #[test]
 fn a_part_is_no_season_the_series_names_and_a_split_season_tag_is() {
     assert_eq!(
@@ -919,9 +918,9 @@ fn a_part_is_no_season_the_series_names_and_a_split_season_tag_is() {
     assert!(alias_score(tagged, &anilist_only[1]) >= 1.0);
 }
 
-/// "Part 1 & 2" in a series' own title leaves its core whole: the
-/// regex's `part\s*\d+` used to leave the "2", and the season 4 weekly
-/// went to "4th Season Part 3" instead.
+/// "Part 1 & 2" in a series' own title is cut from its core whole, not
+/// leaving the "2", so the season 4 weekly doesn't go to "4th Season
+/// Part 3".
 #[test]
 fn a_list_of_parts_in_a_title_leaves_its_core_whole() {
     let mut both = series(
@@ -949,8 +948,7 @@ fn a_list_of_parts_in_a_title_leaves_its_core_whole() {
     for meta in &metas {
         assert!(alias_score(title, meta) >= 1.0, "{}", meta.series.title);
     }
-    // Both rows hold it exactly, as before the word-boundary rule; the
-    // tie goes to the older row, as it did then.
+    // Both rows hold it exactly; the tie goes to the older row.
     assert_eq!(sweep_takes(title, &metas), Some((1, vec![23])), "{title}");
     // A release title's part number is still its own.
     assert_eq!(normalize_core_title("show part 2 05"), "show 05");
@@ -998,10 +996,10 @@ fn only_franchise_and_generic_words_stand_beside_an_entry_name() {
     ));
 }
 
-// ── An alias inside a longer name (bug hunt 2026-12, a30) ──────────────────
+// ── An alias inside a longer name ──────────────────────────────────────────
 
-/// With NANA tracked, RSS grabbed `Banana Fish - 01` as NANA's episode 1:
-/// the alias sat inside another word and any substring counted.
+/// With NANA tracked, `Banana Fish - 01` is not NANA's episode 1: the
+/// alias sits inside another word.
 #[test]
 fn an_alias_inside_another_word_is_no_match() {
     let metas = [SeriesMeta::from_series(&series(1, "NANA", 47, 0))];
@@ -1028,10 +1026,9 @@ fn an_alias_inside_another_word_is_no_match() {
     assert_eq!(sweep_takes(inside, &rezero), None, "{inside}");
 }
 
-/// `Death Note The Musical - 30` was taken over the real episode 30, and
-/// `Toaru Majutsu no Index II - S01E05` for the first series: the alias
-/// is in the title on word boundaries, and the title names more. The
-/// search gate's rule (`names_more_than_the_series`), which RSS lacked.
+/// `Death Note The Musical - 30` and `Toaru Majutsu no Index II - S01E05`
+/// hold the first series' alias on word boundaries, but the title names
+/// more. The search gate's rule (`names_more_than_the_series`).
 #[test]
 fn a_release_naming_more_than_the_series_is_no_match() {
     let metas = [
@@ -1066,7 +1063,7 @@ fn a_release_naming_more_than_the_series_is_no_match() {
     }
 }
 
-// ── A sequel's usual names (bug hunt 2026-12, o04 / f22 / o20) ─────────────
+// ── A sequel's usual names ─────────────────────────────────────────────────
 
 fn mob_psycho() -> [SeriesMeta; 3] {
     [
@@ -1095,9 +1092,6 @@ fn jjk_first_and_third(bare: bool) -> Vec<SeriesMeta> {
 
 /// `Show S3 - 07`, `Show Season 3 - 07` and the scene's `Show S03E07 ...`
 /// for a sequel whose own titles carry a subtitle or a Roman numeral.
-/// Only `Show - S03E07 [brackets]` matched: the season forms were built
-/// on a name that still held the subtitle, and the title had to sit
-/// inside an alias whole, episode number and all.
 #[test]
 fn a_sequel_titled_with_a_subtitle_or_a_roman_numeral_matches_its_season_names() {
     let mob = mob_psycho();
@@ -1158,8 +1152,8 @@ fn a_sequel_titled_with_a_subtitle_or_a_roman_numeral_matches_its_season_names()
     }
 }
 
-/// SubsPlease numbers the third season on from the first (`- 55`). The
-/// row holds the offset, and had no name the release could match by.
+/// SubsPlease numbers the third season on from the first (`- 55`): the
+/// franchise name plus a number past the row's offset.
 #[test]
 fn a_franchise_name_with_an_absolute_number_maps_into_the_sequel() {
     for bare in [true, false] {
@@ -1240,8 +1234,7 @@ fn a_franchise_name_with_an_absolute_number_maps_into_the_sequel() {
 
 /// Erai-raws names the third season by its romaji title and numbers it
 /// from 1. The row has an offset and a season word in its English title,
-/// so `- 08` was read as "the first season's number" and nothing took
-/// the release ("Looks like <the tracked series itself>").
+/// and `- 08` under its own title is still its episode 8.
 #[test]
 fn a_sequel_named_by_its_own_title_keeps_a_number_under_its_offset() {
     let jjk = jjk_first_and_third(false);
@@ -1351,11 +1344,10 @@ async fn series_metas_gives_a_sequel_its_franchise_names_for_absolute_numbers() 
     }
 }
 
-// ── One-episode entries (bug hunt 2026-12, f22) ────────────────────────────
+// ── One-episode entries ────────────────────────────────────────────────────
 
-/// A film's or a one-episode ONA's release names no episode, so the
-/// matcher resolved none and the sync answered "Resolved episode is not
-/// monitored" for a monitored film. Only a tagged title was taken.
+/// A film's or a one-episode ONA's release names no episode: it is
+/// episode 1.
 #[test]
 fn a_one_episode_series_takes_a_release_that_names_no_episode() {
     let entry = |id: i64, title: &str, format: &str, episodes: Option<i32>| {
@@ -1497,10 +1489,9 @@ fn episodes_taken(title: &str, metas: &[SeriesMeta]) -> Vec<i32> {
         .unwrap_or_default()
 }
 
-/// A series' disc release names no episode, like a film's one release.
-/// A one-episode entry read every such title as its episode 1, so the
-/// 25-episode series' BD was sent for the film of the same name, and for
-/// a one-episode OVA or special whose series was not in the library.
+/// A series' disc release names no episode, like a film's one release:
+/// the 25-episode series' BD is not the film of the same name's, nor a
+/// one-episode OVA's whose series is not in the library.
 #[test]
 fn a_series_disc_release_is_not_its_one_episode_namesake() {
     // Both in the library, in either order.
@@ -1599,9 +1590,8 @@ fn a_series_disc_release_is_not_its_one_episode_namesake() {
     }
 }
 
-/// "Golden Kamuy 2nd Season OVA" was cut to "Golden Kamuy" and season 2
-/// like the season's own name, so every `S2` weekly named the OVA, and
-/// the older row took it.
+/// "Golden Kamuy 2nd Season OVA" cuts to "Golden Kamuy" and season 2 like
+/// the season's own name, but an `S2` weekly does not name the OVA.
 #[test]
 fn a_seasons_ova_is_not_named_by_its_season() {
     let mut ova = series(1, "Golden Kamuy 2nd Season OVA", 3, 0);
@@ -1661,8 +1651,8 @@ fn a_seasons_ova_is_not_named_by_its_season() {
 
 /// The second season's second cour holds a rule offset of 12, which
 /// counts within its season. SubsPlease numbered the first season 01 to
-/// 23, so `Mushoku Tensei - 18` mapped into the later cour as its
-/// episode 6.
+/// 23, so `Mushoku Tensei - 18` is the first season's, not the later
+/// cour's episode 6.
 #[test]
 fn a_franchise_name_with_a_number_an_earlier_entry_holds_is_not_the_sequels() {
     let graph = franchise_graph("mushoku-tensei");
@@ -1681,9 +1671,8 @@ fn a_franchise_name_with_a_number_an_earlier_entry_holds_is_not_the_sequels() {
 
 // ── A release titled in two languages ──────────────────────────────────────
 
-/// Chinese groups write the Chinese title before the romaji one. The
-/// Chinese words were "more than the series", so the alias in the title
-/// stopped counting and the release matched no row.
+/// Chinese groups write the Chinese title before the romaji one: the
+/// Chinese words are not "more than the series".
 #[test]
 fn a_title_in_two_languages_is_named_by_the_side_that_names_the_series() {
     let cases = [

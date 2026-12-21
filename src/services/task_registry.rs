@@ -1,27 +1,8 @@
-//! Named-task registry for the supervised background loops.
+//! Live status of the supervised background loops in `main.rs` (status,
+//! exit count, last exit cause, current backoff), shown on the System page.
 //!
-//! Pre-this PR, every long-running background task in `main.rs` was a
-//! free-standing `tokio::spawn` wrapped in [`supervise`] (the
-//! exponential-backoff respawn helper). The shape worked fine for ~5
-//! tasks but doesn't scale: at 10+ tasks (`rss_sync`,
-//! `metadata_refresh`, `cleanup`, `post_processing`,
-//! `library_classify`, `upgrade_search`, `anibridge_refresh`,
-//! `progress_sweep`, `grab_sweep`, `external_sync`) the operator has
-//! no surface to answer "is task X running, when did it last
-//! restart, what's its current backoff?" without grepping logs.
-//!
-//! This registry gives every supervised task a stable named handle
-//! with lifecycle state — current status, restart count, last exit
-//! cause, current backoff — that the System page can render. It
-//! deliberately does NOT introduce new lifecycle hooks (pre-stop,
-//! config-changed restart, etc.); those belong in a follow-up if a
-//! future task type (e.g. autobrr IRC announce listener) needs them.
-//!
-//! Shape mirrors the existing `*Cache` types on [`crate::AppState`]:
-//! `Arc<RwLock<HashMap<…>>>` so registration and snapshot reads
-//! don't contend on the supervise hot path. The supervise loop
-//! grabs a per-task `Arc<TaskState>` once at register time and
-//! mutates atomics on it; no further locking until the (rare)
+//! Each supervise loop takes its `Arc<TaskState>` once at registration and
+//! then only writes atomics on it, so the lock is touched again only by a
 //! snapshot read.
 
 use std::collections::HashMap;
@@ -31,16 +12,12 @@ use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
 use serde::Serialize;
 use tokio::sync::RwLock;
 
-/// Stable status discriminator. Numeric so a hot-path
-/// `AtomicU8::store` is cheap and the snapshot path can map to
-/// `&'static str` for JSON without a string allocation.
+/// Stored as a `u8` in an atomic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TaskStatus {
-    /// The wrapped future is currently executing.
     Running = 0,
-    /// The future returned (cleanly or via panic / join error) and
-    /// the supervise loop is sleeping before respawning.
+    /// The future ended and the loop is sleeping before respawning.
     Backoff = 1,
 }
 
@@ -60,26 +37,17 @@ impl TaskStatus {
     }
 }
 
-/// Why the task's last iteration ended. Surfaced on the System page
-/// so an operator looking at "task X is in backoff" can see whether
-/// the cause was a panic (real bug worth investigating) vs a normal
-/// return (unusual but not a crash).
+/// Why the task's last iteration ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ExitKind {
-    /// Never exited — the task has been running since registration.
+    /// Never exited.
     None = 0,
-    /// The wrapped future returned `()` from its outer loop. None of
-    /// the existing tasks should ever do this (their outer loops are
-    /// `loop { … }`), so this kind in the snapshot is a real signal
+    /// The future returned. Every task is an endless loop, so this means
     /// something is wrong.
     Normal = 1,
-    /// `tokio::JoinHandle::await` returned a panic'd join error. The
-    /// inner future hit a `.unwrap()` or similar — without supervise
-    /// this would silently kill the task forever.
     Panic = 2,
-    /// Non-panic join error (cancellation token, runtime drop). Rare
-    /// in production; tests can hit this on `tokio::test` timeout.
+    /// A join error other than a panic (cancellation, runtime drop).
     JoinError = 3,
 }
 
@@ -103,50 +71,22 @@ impl ExitKind {
     }
 }
 
-/// Per-task mutable state. Atomics on every field so the supervise
-/// hot path doesn't contend with snapshot readers. `Arc`-shared so
-/// the supervise closure and the registry's HashMap point at the
-/// same instance.
+/// Per-task state, all atomics.
 ///
-/// Snapshot reads are NOT atomic across fields. Writes go through
-/// `Ordering::Relaxed` and `mark_started` / `mark_exited` /
-/// `mark_backoff` each touch multiple atomics. A reader can interleave
-/// at the field-update granularity and observe transient
-/// inconsistency — e.g. `status = Backoff` paired with
-/// `started_at` already updated for the next iteration, or
-/// `current_backoff_ms = 0` paired with `status = Backoff` for a
-/// few microseconds. This is acceptable for the UI's polling cadence
-/// (the System page re-fetches every few seconds) but worth knowing
-/// before reading the snapshot programmatically. Don't alarm-trigger
-/// off a single inconsistent read; require the same shape across
-/// two consecutive polls if precision matters.
+/// A snapshot is not consistent across fields: each `mark_*` writes several
+/// atomics with `Relaxed`, so a reader can briefly see e.g. `Backoff` with
+/// `current_backoff_ms = 0`. Fine for the System page's polling; don't
+/// alert off a single read.
 pub struct TaskState {
     pub name: &'static str,
-    /// Unix seconds when the most recent iteration started. 0 until
-    /// the first start. Updated on every respawn so the snapshot
-    /// shows "currently-running iteration started N seconds ago"
-    /// rather than "task originally registered at boot."
+    /// Unix seconds when the latest iteration started, 0 before the first.
     started_at: AtomicI64,
-    /// Unix seconds of the most recent iteration's exit. 0 means the
-    /// task has never exited yet — i.e. either it just registered or
-    /// it's been running steadily since.
+    /// Unix seconds of the latest exit, 0 if it never exited.
     last_exit_at: AtomicI64,
     last_exit_kind: AtomicU8,
-    /// Total iteration exits since registration. Bumped on every
-    /// `mark_exited` call — i.e. once per completed iteration of the
-    /// supervise loop. After N exits the task has been started N+1
-    /// times (initial start + N restarts), so the count is the
-    /// "iterations completed" / "restart count + 1" reading rather
-    /// than literal "restart count" — a snapshot taken mid-backoff
-    /// shows the count incremented before the next iteration starts.
-    /// Monotonic; never reset (healthy-runtime backoff reset only
-    /// touches the sleep duration, not the counter).
+    /// Exits since registration, never reset.
     exit_count: AtomicU64,
-    /// Current sleep duration before the next respawn, in
-    /// milliseconds. Reads as 0 while `Running`. Reads as the
-    /// backoff value while `Backoff`. Surfaced so the System page
-    /// can show "next restart in 47s" rather than just "in
-    /// backoff."
+    /// Sleep before the next respawn, 0 while `Running`.
     current_backoff_ms: AtomicU64,
     status: AtomicU8,
 }
@@ -164,10 +104,7 @@ impl TaskState {
         }
     }
 
-    /// Called from the supervise loop right before each iteration's
-    /// `tokio::spawn(make_fut())`. Stamps the start time and flips
-    /// the status so a snapshot taken mid-iteration reads
-    /// `running`, not the prior `backoff`.
+    /// Called right before each iteration is spawned.
     pub fn mark_started(&self, unix_seconds: i64) {
         self.started_at.store(unix_seconds, Ordering::Relaxed);
         self.current_backoff_ms.store(0, Ordering::Relaxed);
@@ -175,20 +112,14 @@ impl TaskState {
             .store(TaskStatus::Running as u8, Ordering::Relaxed);
     }
 
-    /// Called when the iteration's join handle resolves. Records the
-    /// exit kind and bumps `exit_count` so the snapshot shows how
-    /// many iterations have completed without the supervise loop
-    /// having to hold a separate counter.
+    /// Called when the iteration's join handle resolves.
     pub fn mark_exited(&self, unix_seconds: i64, kind: ExitKind) {
         self.last_exit_at.store(unix_seconds, Ordering::Relaxed);
         self.last_exit_kind.store(kind as u8, Ordering::Relaxed);
         self.exit_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Called as the supervise loop enters its `tokio::time::sleep`
-    /// before respawning. Status flips to `backoff` and the snapshot
-    /// reports the configured wait so the System page can render a
-    /// countdown.
+    /// Called as the loop starts sleeping before a respawn.
     pub fn mark_backoff(&self, backoff_ms: u64) {
         self.current_backoff_ms.store(backoff_ms, Ordering::Relaxed);
         self.status
@@ -196,10 +127,7 @@ impl TaskState {
     }
 }
 
-/// Lock-shape mirrors `IndexerCache` / `CompiledCfCache`: an outer
-/// `RwLock` for the rarely-mutated registration table, with shared
-/// `Arc<TaskState>` clones held by each supervise loop so the hot
-/// path never touches the lock after registration.
+/// Registration table. Each supervise loop holds its own `Arc<TaskState>`.
 #[derive(Clone, Default)]
 pub struct TaskRegistry {
     tasks: Arc<RwLock<HashMap<&'static str, Arc<TaskState>>>>,
@@ -210,11 +138,7 @@ impl TaskRegistry {
         Self::default()
     }
 
-    /// Register a task and return a handle the supervise loop
-    /// retains for the life of the process. Re-registering the same
-    /// name returns the existing handle so a hot-reloading test
-    /// doesn't end up with two competing entries; in production
-    /// this only fires once per task at startup.
+    /// Register a task. A name already registered gets its existing handle.
     pub async fn register(&self, name: &'static str) -> Arc<TaskState> {
         let mut tasks = self.tasks.write().await;
         if let Some(existing) = tasks.get(name) {
@@ -225,9 +149,7 @@ impl TaskRegistry {
         state
     }
 
-    /// Read-only snapshot for the System page / `/api/system/tasks`.
-    /// Sorted by name so the rendered list is stable across
-    /// requests.
+    /// Snapshot for `/api/system/tasks`, sorted by name.
     pub async fn snapshot(&self) -> Vec<TaskSnapshot> {
         let tasks = self.tasks.read().await;
         let mut out: Vec<TaskSnapshot> = tasks.values().map(snapshot_one).collect();
@@ -236,48 +158,26 @@ impl TaskRegistry {
     }
 }
 
-/// Plain-data view for serialization. Captures the atomic-state
-/// snapshot at one instant; subsequent mutations on the source
-/// `TaskState` don't affect a previously-returned snapshot.
+/// One task's state as served by `/api/system/tasks`.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct TaskSnapshot {
     pub name: &'static str,
-    /// Current execution state: `running` (the wrapped future is
-    /// executing) or `backoff` (the future returned and the supervise
-    /// loop is sleeping before respawning). Field-level enum
-    /// documentation per the OpenAPI reviewer feedback so Swagger UI
-    /// shows the valid value set; the underlying `TaskStatus` enum
-    /// in the registry stays internal.
+    /// `running`, or `backoff` (the task ended and is waiting to respawn).
     #[schema(example = "running")]
     pub status: &'static str,
-    /// Unix seconds when the current (or most recent) iteration
-    /// started. 0 means the task hasn't run yet — only possible in
-    /// the narrow window between registration and the first
-    /// `mark_started` call.
+    /// Unix seconds when the latest iteration started, 0 before the first.
     pub started_at: i64,
-    /// Unix seconds when the most recent iteration ended. 0 when the
-    /// task has been running steadily since registration. Useful for
-    /// "task last restarted N seconds ago" UI labels.
+    /// Unix seconds when the latest iteration ended, 0 if it never has.
     pub last_exit_at: i64,
-    /// Cause of the most recent iteration's exit: `none` (still
-    /// running, never exited), `normal` (the wrapped future returned
-    /// `()` from its outer loop — anomalous; outer loops are
-    /// `loop { … }`), `panic` (the future panicked — supervise
-    /// caught it at the join boundary), or `join_error` (non-panic
-    /// JoinError — cancellation token, runtime drop). Lets the
-    /// System page distinguish a panic'd task in backoff from a
-    /// task that exited cleanly.
+    /// Cause of the latest exit: `none` (never exited), `normal` (the
+    /// task's loop returned, which it never should), `panic`, or
+    /// `join_error` (cancellation, runtime drop).
     #[schema(example = "none")]
     pub last_exit_kind: &'static str,
-    /// Total iteration exits since registration. Bumped on every
-    /// completed iteration of the supervise loop. Note this is "exits"
-    /// not "restarts": the count reflects the number of times the
-    /// wrapped future has returned (cleanly, panic'd, or join-errored),
-    /// so a snapshot taken mid-backoff shows the count already
-    /// incremented before the next iteration's restart fires. After
-    /// N exits the task has been spawned N+1 times.
+    /// Exits since registration. After N exits the task has been spawned
+    /// N+1 times.
     pub exit_count: u64,
-    /// Configured wait before the next respawn. 0 while running.
+    /// Wait before the next respawn, 0 while running.
     pub current_backoff_ms: u64,
 }
 
@@ -341,9 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn mark_started_clears_backoff_field() {
-        // After mark_started, the snapshot must read the backoff
-        // field as 0 — otherwise the System page would show "next
-        // restart in 5s" while the task is actually running.
+        // Otherwise the System page shows a countdown for a running task.
         let reg = TaskRegistry::new();
         let state = reg.register("t").await;
         state.mark_exited(100, ExitKind::Normal);

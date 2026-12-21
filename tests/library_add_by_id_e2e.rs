@@ -3,19 +3,14 @@
 //! page sends), against mocked AniList and MAL.
 //!
 //! Most cases ask `services::library_add::look_up` directly, since it
-//! decides which provider answers and what is refused. The last few go
-//! through the handler for the status codes and the row that is
-//! written.
+//! decides which provider answers and what is refused. The rest go
+//! through the handler for the status codes and the row written.
 //!
-//! The providers are reached through `RYOKAN_ANILIST_API_BASE`,
-//! `JIKAN_API_BASE` and `RYOKAN_KITSU_API_BASE`, which are process-wide:
-//! `ENV_LOCK` runs the tests of this binary one at a time, as in
-//! `tests/metadata_sync_e2e.rs`. The variables are left pointing at the
-//! test's mock when it ends, never removed: a handler test starts the
-//! series' background metadata fetch, and with the variables gone a
-//! fetch still running would go to the real providers. Every mock
-//! matches the ids of its own test, so a late fetch from an earlier one
-//! is an unmatched request and nothing more.
+//! The provider base variables are process-wide, so `ENV_LOCK` runs these
+//! tests one at a time. They are left pointing at the last mock, never
+//! removed: a handler test starts a background metadata fetch, and with
+//! the variables gone a late fetch would reach the real providers. Every
+//! mock matches only its own test's ids.
 
 use axum::Json;
 use axum::extract::State;
@@ -195,8 +190,7 @@ async fn an_anilist_id_is_looked_up_on_anilist() {
     let found = entry(&fx, Some(41001), None).await;
     assert_eq!(found.anilist_id, 41001);
     assert_eq!(found.mal_id, Some(51001), "AniList's own MAL id for it");
-    // The library's title language is English unless Settings says
-    // otherwise.
+    // The default title language is English.
     assert_eq!(found.title, "Lookup One EN");
     let core = found.core();
     assert_eq!(core.title_romaji, "Lookup One");
@@ -266,7 +260,7 @@ async fn anilist_down_with_a_mal_id_adds_mals_data_under_the_anilist_id() {
     assert_eq!(found.title, "From MAL EN");
 }
 
-/// #292: AniList split MAL 51006 in two and one part is in the library.
+/// AniList split MAL 51006 in two and one part is in the library.
 /// MAL's data describes both, so it cannot stand in for the other part.
 #[tokio::test]
 async fn anilist_down_and_the_other_part_of_the_mal_entry_in_the_library_is_refused() {
@@ -300,7 +294,7 @@ async fn a_mal_id_that_is_one_anilist_entry_is_added_as_that_entry() {
     assert_eq!(found.title, "By MAL EN");
 }
 
-/// #292: never a guessed part. The refusal names the entries, so the
+/// Never a guessed part. The refusal names the entries, so the
 /// caller can add the one it means by AniList id.
 #[tokio::test]
 async fn a_mal_id_that_is_two_anilist_entries_is_refused_by_name() {
@@ -351,7 +345,7 @@ async fn a_mal_id_while_anilist_is_down_is_a_mal_series() {
 
 /// MAL itself is down, and Kitsu answers for the MAL id through its
 /// mapping. A Kitsu detail carries Kitsu's own id (4243 here), which
-/// used to be stored as the series' AniList id.
+/// must not be stored as the series' AniList id.
 #[tokio::test]
 async fn a_mal_id_only_kitsu_answers_for_is_still_a_mal_series() {
     let fx = fixture().await;
@@ -478,8 +472,8 @@ async fn a_series_already_in_the_library_is_found_without_asking_anyone() {
 }
 
 /// An add is not a mode change. A script that posts its whole list with
-/// a mode on every run used to reset each series to that mode, pin it,
-/// and with "auto-grab on add" start a search of the whole series.
+/// a mode on every run must not reset each series to that mode, pin it,
+/// or (with "auto-grab on add") search the whole series.
 #[tokio::test]
 async fn adding_a_series_that_is_there_leaves_its_monitoring_alone() {
     let fx = fixture().await;
@@ -525,11 +519,10 @@ async fn adding_a_series_that_is_there_leaves_its_monitoring_alone() {
 
 // ─── Through the handler ────────────────────────────────────────────
 
-/// The request that adds a series writes its monitor rows from the
-/// search result's card, which says neither how many episodes there are
-/// nor how far the series has aired. The metadata that arrives a moment
-/// later decides the rows that were a guess. It used to apply the mode
-/// again, over an episode set by hand in between.
+/// The add writes monitor rows from the search card, which knows neither
+/// the episode count nor how far the series has aired. The metadata that
+/// arrives later decides only the rows that were a guess, not an episode
+/// set by hand in between.
 #[tokio::test]
 async fn a_new_series_metadata_decides_its_guessed_rows_and_no_hand_set_one() {
     use ryokan::models::monitoring::{self, MonitorMode};

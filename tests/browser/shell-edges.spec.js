@@ -1,19 +1,8 @@
-// The shell's bars and the page share their side edges.
-//
-// At every width there is one margin a page starts and ends at (24px,
-// 16px on a phone): the top bar's end icons, the page toolbar's title
-// and last tool, and the content under them all stand on it. Three
-// things used to break that, each by a few pixels a person sees when a
-// window is made narrower:
-//
-//   - The top bar had a padding of its own in the drawer layout and its
-//     buttons inside it, so its icons were 25px in on a phone, where
-//     everything under them is 16px in.
-//   - A page toolbar is as wide as the area beside the sidebar, worked
-//     out from `100vw`, which counts the window's scrollbar: with a
-//     15px scrollbar it was 7.5px too long at each end, its title left
-//     of the content and its last tool right of it.
-//   - Settings' Save moved sideways as it filled in (settings-forms).
+// The shell's bars and the page share one side margin (24px, 16px on a
+// phone): the top bar's end icons, the toolbar's title and last tool, and
+// the content. Traps: padding on both the top bar and its buttons in the
+// drawer layout, and a toolbar width from `100vw`, which counts the
+// scrollbar.
 
 import { test, expect, assertHtmxLoaded } from './harness.js';
 
@@ -65,8 +54,6 @@ for (const where of ['/settings?tab=general', '/']) {
       const at = `${where} at ${width}px (scrollbar ${m.scrollbar}px)`;
       const margin = width <= 640 ? 16 : 24;
 
-      // The page toolbar runs from one end of the area beside the
-      // sidebar to the other, and no further.
       expect(m.bar.left, `${at}: the toolbar starts where the area does`).toBeCloseTo(0, 0);
       expect(m.bar.right, `${at}: the toolbar ends where the area does`).toBeCloseTo(0, 0);
       expect(m.margin, `${at}: the toolbar's margin`).toEqual({ left: margin, right: margin });

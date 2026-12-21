@@ -1,21 +1,13 @@
 {% import "ui.html" as ui %}
-{# Card grid + add tile + shared edit/add modal. Each card click
-   fetches the edit form into the modal body; the "+ Add" tile
-   fetches the add form into the same body. Save returns the
-   whole #dc-section partial so a successful save re-renders the
-   cards (with the modal hidden + reset for free).
+{# Card grid, add tile and the shared add/edit modal. A save returns the whole
+   `#dc-section`, which re-renders the cards and resets the modal.
 
-   Click handlers go through `onclick="openDcEditModal(...)"` /
-   `openDcAddModal()` instead of `<button hx-get hx-on>` because
-   `<button>` is restricted to phrasing content — putting the
-   `<dl>` + `<div>` card layout inside it makes the parser auto-
-   close the button before the inner blocks, which strands all
-   the hx-* attrs on an empty (invisible) element. The JS
-   functions use `htmx.ajax()` to fetch + swap, so we still get
-   the same wire flow without fighting HTML semantics. #}
+   Cards open by `onclick` (`openDcEditModal` / `openDcAddModal`, which use
+   `htmx.ajax`), not a `<button hx-get>`: a button allows only phrasing content,
+   so the parser would close it before the card's `<dl>` and strand the hx-*
+   attributes on an empty element. #}
 <div id="dc-section" class="dc-section">
-    {# Pre-compute flags before the for-loop consumes `rows` —
-       askama IntoIterator semantics. #}
+    {# Computed before the loop consumes `rows`. #}
     {% let first_client = rows.is_empty() %}
     {% let show_empty_state = rows.is_empty() %}
     <div class="dc-card-grid">
@@ -40,16 +32,11 @@
                         <strong class="dc-card-name">{{ row.name }}</strong>
                         {% if row.is_default %}<span class="dc-default-pill" title="Default {% if row.kind == "sabnzbd" %}usenet{% else %}torrent{% endif %} client. Grabs go here unless their indexer names another client.">Default</span>{% endif %}
                     </div>
-                    {# Status pill — three render modes:
-                       (a) row disabled → static "Disabled" pill (no probe).
-                       (b) cached_status hit → render the probed pill
-                           directly server-side. Avoids the boost-nav
-                           "Probing… → real status" flash; the cache
-                           is kept fresh by the 60s TTL + the probe
-                           handler writing back on every fire.
-                       (c) cold cache → placeholder + hx-trigger="load"
-                           fires the probe (which writes the cache for
-                           subsequent renders). #}
+                    {# Status pill: "Disabled" for a disabled row (no probe);
+                       the cached probe when there is one
+                       (`DC_STATUS_CACHE_TTL`), so a page load doesn't flash
+                       "Probing..."; otherwise a placeholder that probes on
+                       load. #}
                     {% if !row.enabled %}
                     <span class="dc-status-pill dc-status-pill-disabled">Disabled</span>
                     {% else if let Some(cached) = cached_status.get(&row.id) %}
@@ -84,11 +71,8 @@
                     {% endif %}
                 </dl>
             </div>
-            {# Corner × delete — always visible (the user wants the action
-               discoverable without hovering). Stop-propagation on the form
-               so a click on the × doesn't bubble up to the dc-card-body
-               click handler and open the edit modal alongside the
-               delete confirm. #}
+            {# Stop propagation so a click on the × doesn't also open the edit
+               modal behind the delete confirm. #}
             <div class="dc-card-actions" onclick="event.stopPropagation()">
                 <form method="post" action="/settings/download-clients/delete"
                       hx-post="/settings/download-clients/delete"
@@ -107,9 +91,6 @@
         </article>
         {% endfor %}
 
-        {# "+ Add download client" tile — same pattern as the per-card
-           click. Fetches the add form into the modal body via
-           openDcAddModal(). #}
         <div class="dc-card dc-card-add"
              role="button"
              tabindex="0"
@@ -120,10 +101,9 @@
         </div>
     </div>
 
-    {# Shared modal — body content is replaced by HTMX on each open
-       (Add or Edit). Initial render is the Add form so a section-
-       partial swap (after a successful save) leaves the modal at
-       display:none with the right body for the next Add click. #}
+    {# The body is replaced on each open. It starts as the Add form so that
+       after a section swap the modal is hidden with the right body for the next
+       Add. #}
     {% call ui::modal("dc-modal", "Add download client", box_class = "modal-lg") %}
             <div id="dc-modal-body">
 {%~ include "partials/settings/download_clients/add_form_body.html" ~%}

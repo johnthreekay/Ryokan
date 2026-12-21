@@ -1,6 +1,4 @@
-//! Topic-split test submodule for `services::rss` (per the convention
-//! in `tests/CLAUDE.md` — sibling `tests/` directory once the parent
-//! module exceeds ~1500 LoC).
+//! Tests for `services::rss`, split by topic.
 
 mod bench;
 mod bucket;

@@ -1,8 +1,5 @@
-//! `get_files` + `set_file_wanted`. Transmission's file-priority
-//! model uses TWO separate keys on `torrent-set` — `files-wanted`
-//! (array of indices to enable) and `files-unwanted` (array to
-//! disable). Deliberately distinct from qBit's single integer
-//! priority and Deluge's full priority-array patch.
+//! `get_files` + `set_file_wanted`. `torrent-set` takes two index lists,
+//! `files-wanted` and `files-unwanted`, not a priority value.
 
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -57,8 +54,6 @@ fn files_status(wanted: &[bool]) -> serde_json::Value {
 
 #[tokio::test]
 async fn get_files_maps_wanted_bool_straight_through() {
-    // Transmission's `fileStats[].wanted` is already a bool — the
-    // simplest per-file flag of the three clients. Just round-trip.
     let (server, client) = new_fixture().await;
     install_rpc(&server, "torrent-get", files_status(&[true, false, true])).await;
     let files = client.get_files(HASH).await.expect("get_files");
@@ -97,10 +92,7 @@ async fn set_file_wanted_true_sends_files_wanted_key() {
 
 #[tokio::test]
 async fn set_file_wanted_false_sends_files_unwanted_key() {
-    // The KEY SWITCHES: `files-unwanted` instead of
-    // `files-wanted`. A refactor that re-used `files-wanted` with
-    // a negated sense would silently break every Transmission
-    // user's file filtering.
+    // Unwanting goes through `files-unwanted`; `files-wanted` has no negated form.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -136,10 +128,8 @@ async fn get_files_empty_array_returns_empty_vec() {
 
 #[tokio::test]
 async fn get_files_surfaces_torrent_not_found_when_empty_list() {
-    // Transmission's `torrent-get` with a filter that matches no
-    // torrents returns `{"torrents": []}`. The impl's get_torrent
-    // helper surfaces this as "torrent not found" rather than
-    // silently returning empty files.
+    // `torrent-get` for an unknown hash returns `{"torrents": []}`; that is an
+    // error, not an empty file list.
     let (server, client) = new_fixture().await;
     install_rpc(&server, "torrent-get", json!({"torrents": []})).await;
     let err = client.get_files(HASH).await.unwrap_err();

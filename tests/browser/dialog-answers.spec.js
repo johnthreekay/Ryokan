@@ -1,13 +1,8 @@
-// A dialog against an answer that comes back after the dialog has moved
-// on.
-//
-// A request sent from a dialog can take a while: a download client
-// asked to delete, a file moved to the recycle bin, a pack confirmed in
-// the file picker, a library's worth of files removed, a provider asked
-// about an account. The dialog can be closed meanwhile and opened for
-// something else, and the answer then closed that, or wrote into it.
-// A dialog is closed by the request it shows (`ryokanModal.opening`),
-// and the answer of an older one is a toast.
+// Answers that arrive after their dialog has moved on. A dialog request
+// can be slow (a client delete, a recycle-bin move, a pack confirm, a bulk
+// delete, an account check), and meanwhile the dialog may be reopened for
+// something else. Only the request of the current opening
+// (`ryokanModal.opening`) closes it; an older one's answer is a toast.
 
 import { test, expect, exec, clickSidebarLink } from './harness.js';
 
@@ -27,9 +22,8 @@ function row(page, episode) {
 // Time for an answer that was let through to act, if it is going to.
 const settle = (page) => page.waitForTimeout(700);
 
-// A series page with episodes 2 and 3 downloading, and a cancel whose
-// download client takes its time over the delete: each episode's cancel
-// waits at a gate of its own.
+// A series page with episodes 2 and 3 downloading; each episode's cancel
+// waits at its own gate, like a slow client delete.
 async function slowCancel(app, page, anilistId) {
   const seriesId = await app.seed('episode_series', { anilist_id: anilistId, title: 'Late Cancel', episodes: 3 });
   await app.sql(
@@ -83,8 +77,8 @@ test('a_late_cancel_does_not_close_another_episodes_dialog', async ({ app, page 
   await expect(page.locator('#ryokan-toast-stack')).toContainText('Episode 2 canceled');
 });
 
-// The same episode opened again is another opening: its buttons were
-// given back, and it is not the dialog the cancel was pressed in.
+// The same episode reopened is a new opening, not the one the cancel was
+// pressed in.
 test('a_late_cancel_does_not_close_its_own_episode_opened_again', async ({ app, page }) => {
   const { held, state } = await slowCancel(app, page, 7302);
   await pressCancel(page, 2);
@@ -99,8 +93,7 @@ test('a_late_cancel_does_not_close_its_own_episode_opened_again', async ({ app, 
   await expect(page.locator('#ep-detail-modal')).toBeVisible();
 });
 
-// The case that must still work: nobody went anywhere, and the answer
-// closes the dialog it was asked from.
+// Nobody moved: the answer closes the dialog it was asked from.
 test('a_cancel_closes_the_dialog_it_was_pressed_in', async ({ app, page }) => {
   const { held } = await slowCancel(app, page, 7303);
   await pressCancel(page, 2);
@@ -128,9 +121,9 @@ test('a_late_failed_cancel_leaves_another_episodes_button_alone', async ({ app, 
   await expect(page.locator('#btn-cancel-pending')).toBeEnabled();
 });
 
-// Delete file is htmx's own request (`hx-post` on the footer's button),
-// closed from its `hx-on::after:request`. Moving a file to the recycle
-// bin can take as long as copying it.
+// Delete file is htmx's own request (`hx-post` on the footer button),
+// closed from its `hx-on::after:request`. A recycle-bin move can take as
+// long as a copy.
 test('a_late_delete_does_not_close_another_episodes_dialog', async ({ app, page }) => {
   const seriesId = await app.seed('episode_series', { anilist_id: 7305, title: 'Late Delete', episodes: 3 });
   const held = gate();
@@ -211,10 +204,9 @@ test('a_delete_closes_the_dialog_it_was_pressed_in', async ({ app, page }) => {
   await expect(page.locator('#ep-detail-modal')).toBeHidden();
 });
 
-// A delete answered after its page was left. htmx raises the answer's
-// event on `document` when the button that asked is gone, which the
-// listener on `<body>` never heard: nothing was said, of a delete that
-// failed either. The next page's rows are not this series'.
+// A delete answered after its page was left. htmx raises the event on
+// `document` once the asking button is gone, which a `<body>` listener
+// misses. The next page's rows are not this series', so it's a toast only.
 test('a_delete_answered_after_its_page_was_left_still_says_how_it_went', async ({ app, page }) => {
   const seriesId = await app.seed('episode_series', { anilist_id: 7314, title: 'Left Delete', episodes: 3 });
   const other = await app.seed('episode_series', { anilist_id: 7315, title: 'Other Rows', episodes: 3 });
@@ -257,10 +249,9 @@ test('a_delete_answered_after_its_page_was_left_still_says_how_it_went', async (
   expect(await row(page, 2).getAttribute('class'), "the other series' row is as it was").toBe(before);
 });
 
-// The file picker, opened from an interactive search for a pack. Its
-// Confirm can be answered after the picker was closed (that is not a
-// cancel), and the search dialog under it may by then show another
-// episode's search.
+// The pack file picker over an interactive search. Confirm can be
+// answered after the picker closed (closing is not a cancel), when the
+// search under it may show another episode.
 const HASH = 'c'.repeat(40);
 
 async function pickerStandIns(page) {
@@ -381,8 +372,8 @@ test('a_late_picker_confirm_does_not_close_the_next_wanted_search', async ({ app
   await expect(page.locator('#wanted-isearch-modal'), 'the search opened since stays open').toBeVisible();
 });
 
-// The library's bulk dialogs. A delete with files can run for minutes;
-// its dialog can be closed and Set monitor mode opened meanwhile.
+// The library's bulk dialogs: a delete with files can run for minutes
+// while Set monitor mode is opened.
 test('a_late_bulk_delete_does_not_close_the_monitor_dialog', async ({ app, page }) => {
   const one = await app.seed('series', { anilist_id: 7310, title: 'Alpha Show' });
   await app.seed('series', { anilist_id: 7311, title: 'Beta Show' });
@@ -430,9 +421,8 @@ test('a_bulk_delete_closes_the_dialog_it_was_confirmed_in', async ({ app, page }
   await expect(page.locator('#bulk-delete-confirm-btn')).toBeEnabled();
 });
 
-// Add New's monitor dialog cannot be closed while its Add is on the way,
-// but the page can be left and come back to, and the dialog opened for
-// another series before the first add answers.
+// Add New's monitor dialog can't be closed while Add is out, but the page
+// can be left and the dialog reopened for another series meanwhile.
 async function resultCard(page, id) {
   await expect
     .poll(() => exec(page, "return typeof confirmAddSeries === 'function';").catch(() => false), { timeout: 5000 })
@@ -489,9 +479,9 @@ test('a_late_add_does_not_close_the_dialog_opened_for_another_series', async ({ 
   expect(answered).toBe(2);
 });
 
-// Linking an account asks the provider before it answers. The dialog
-// closed and the page left meanwhile: the answer is a toast, and the
-// page showing by then is not loaded again under what was typed in it.
+// Linking an account waits on the provider. If the dialog closed and the
+// page was left, the answer is a toast and the current page is not
+// reloaded under what was typed in it.
 async function pasteAndLink(page) {
   await page.goto('/settings?tab=integrations');
   await exec(page, "openExternalAccountPasteModal('anilist'); return true;");

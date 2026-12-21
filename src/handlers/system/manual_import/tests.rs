@@ -1,12 +1,10 @@
-//! Tests for the manual-import wizard handlers, split out of `mod.rs`
-//! per `tests/AGENTS.md` (the inline modules pushed the file past
-//! 1500 lines). Three topic modules: start-form validation, the
-//! preview routes, and the confirm / cancel / report routes.
+//! Tests for the manual-import wizard handlers: start-form validation,
+//! the preview routes, and the confirm / cancel / report routes.
 
 mod moved_tests {
     use super::super::*;
 
-    // The wizard was at /system/import through 2.4.x.
+    // The wizard's old address, kept for bookmarks.
     #[tokio::test]
     async fn the_old_address_goes_on_to_the_new_one_with_its_query() {
         let plain = moved(HxRequest(false), RawQuery(None)).await;
@@ -112,11 +110,9 @@ mod validate_tests {
     }
 }
 
-/// Handler-level coverage through a hand-built router (the shared
-/// `handler_router` only mounts `/api/health`). No auth layer: these
-/// exercise the handlers, not `require_auth`. The one background job
-/// test uses a fixture with no series hint so the pipeline finishes
-/// without touching AniList.
+/// Handlers through a hand-built router with no auth layer. The
+/// background-job test uses files with no series hint, so it never
+/// reaches AniList.
 mod router_tests {
     use axum::Router;
     use axum::body::Body;
@@ -315,7 +311,7 @@ mod router_tests {
             body.contains("href=\"/\" class=\"side-link active-parent\""),
             "{body}"
         );
-        // No longer a System section.
+        // Not a System section.
         assert!(!body.contains("/system?tab=logs"), "{body}");
         assert!(
             body.contains("No media root set"),
@@ -481,9 +477,8 @@ mod router_tests {
             body.contains("value=\"/definitely/missing/dir\""),
             "echoes the typed path"
         );
-        // How files reach the media root is chosen on the review now,
-        // so the start form has no select for it. A posted `mode` is
-        // still read, for a client that sends one.
+        // The import mode is chosen on the review, so the start form has
+        // no select for it. A posted `mode` is still read.
         assert!(!body.contains("id=\"import-mode\""), "{body}");
         assert!(
             body.contains("name=\"include_hidden\" value=\"1\" checked"),
@@ -766,8 +761,7 @@ mod router_tests {
         assert!(body.contains("Unknown monitor mode."), "{body}");
         post_form(&app, &row, "action=unskip", true).await;
 
-        // How files reach the media root, changed on the review. It
-        // used to be fixed before the scan.
+        // How files reach the media root, changed on the review.
         let body = body_text(post_form(&app, &bulk, "action=set_mode&mode=move", true).await).await;
         assert_eq!(now().mode, ImportMode::Move);
         assert!(
@@ -788,9 +782,8 @@ mod router_tests {
 
     #[tokio::test]
     async fn the_select_all_box_is_part_ticked_when_only_some_series_are() {
-        // Ticked for all, empty for none, and in between it carries
-        // the mark the stylesheet draws as a dash. It used to read as
-        // empty the moment one series was unticked.
+        // Ticked for all, empty for none, and in between the mark the
+        // stylesheet draws as a dash.
         let db = in_memory_pool().await;
         seed_media_root(&db, "/media").await;
         let state = build_test_app_state(db, None);
@@ -1261,10 +1254,8 @@ mod import_router_tests {
     #[tokio::test]
     async fn confirm_runs_the_job_and_page_shows_the_report() {
         let _gate = ENV_LOCK.lock().await;
-        // Closed port for every metadata provider: the hydration path
-        // runs, fails fast (AL, then the Jikan and Kitsu fallbacks),
-        // and the import carries on the way it would through an
-        // outage. Nothing here reaches the network.
+        // A closed port for every metadata provider: hydration fails fast
+        // and the import carries on as through an outage, offline.
         anilist::reset_state_for_tests();
         unsafe {
             std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9");

@@ -1,16 +1,7 @@
 {% import "ui.html" as ui %}
-{# Card grid + add tile + shared edit/add modal. Same pattern +
-   class names as templates/partials/settings/download_clients/list.html:
-   each card body click fetches the edit form into the modal body via
-   htmx.ajax(); the "+ Add" tile fetches the add form into the same
-   body. Save returns this whole #notif-section partial so a
-   successful save re-renders the cards (with the modal hidden + reset
-   for free).
-
-   `notif-card` / `notif-card-grid` / etc. are CSS-aliased to the
-   `dc-card-*` rules in static/css/pages/settings.css — same visual
-   primitives, namespace-distinct selectors so a future per-section
-   tweak doesn't bleed across. #}
+{# Card grid, add tile and shared modal, in the download clients' pattern. A
+   save returns this whole `#notif-section`, which re-renders the cards and
+   resets the modal. #}
 <div id="notif-section" class="notif-section">
     <div class="notif-card-grid">
         {% for p in notification_providers %}
@@ -40,9 +31,8 @@
                 </div>
                 <dl class="notif-card-meta">
                     {% if p.kind == "webhook" %}
-                        {# Write-only like the Discord URL: the card names
-                           the host, never the path or query that carries
-                           the token. #}
+                        {# The card names the host, never the path or query that
+                           carries the token. #}
                         {% if let Some(origin) = p.webhook_origin.as_ref() %}
                         <div class="notif-card-meta-row">
                             <dt>Host</dt>
@@ -86,12 +76,8 @@
                     {% endif %}
                 </dl>
             </div>
-            {# Corner × delete only. Test fires from the modal's
-               Send-test button (edit_form_body.html) — keeping a
-               second per-card test action wasn't pulling its weight
-               and rendered uncolored because the icon-only variant
-               had no styling. Stop-propagation so the click doesn't
-               bubble up to the body's edit-modal click handler. #}
+            {# Stop propagation so a click on the × doesn't also open the edit
+               modal. #}
             <div class="notif-card-actions" onclick="event.stopPropagation()">
                 <form method="post" action="/system/notifications/delete"
                       hx-post="/system/notifications/delete"
@@ -110,9 +96,6 @@
         </article>
         {% endfor %}
 
-        {# "+ Add provider" tile. Same pattern as the per-card click;
-           fetches the add form into the modal body via the
-           openNotificationAddModal() helper. #}
         <div class="notif-card notif-card-add"
              role="button"
              tabindex="0"
@@ -123,10 +106,9 @@
         </div>
     </div>
 
-    {# Shared modal — body content is replaced by HTMX on each open
-       (Add or Edit). Initial render is the Add form so a section-
-       partial swap (after a successful save) leaves the modal at
-       display:none with the right body for the next Add click. #}
+    {# The body is replaced on each open. It starts as the Add form so that
+       after a section swap the modal is hidden with the right body for the next
+       Add. #}
     {% call ui::modal("notif-modal", "Add notification provider", box_class = "modal-lg") %}
             <div id="notif-modal-body">
 {%~ include "partials/system/notifications/add_form_body.html" ~%}

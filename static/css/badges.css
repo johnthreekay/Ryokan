@@ -1,29 +1,15 @@
-/* badges.css — the app's small labels. */
+/* The app's small labels. */
 
 /* ── Label ────────────────────────────────────────────────────────
-   One shape for every small label in the app: a 20px box with the
-   app's 4px corner, 11px mono at weight 600, on a 15% tint of its own
-   color. A state on one page is the same object as a state on
-   another.
+   One shape for every small label: a 20px box, 4px corner, 11px mono
+   on a 15% tint of its own color. No round ends. `.tag` is the label by
+   its own name; the other classes are page hooks styled the same. A new
+   label is `.tag`.
 
-   There were three shapes (a square tag, a round filled pill, a round
-   outlined chip) in two faces, at 9px to 12px, on tints from 10% to
-   20%, and each page's pills had a shape rule of their own. The owner
-   wanted no round ends, and at 4px nothing told a pill from a tag but
-   its padding.
-
-   The classes are hooks. `.tag` is the label by its own name; the
-   rest are named for the page that uses them and kept so that no
-   template or script changes. A new label is `.tag`.
-
-   Color: a modifier sets `--tag-color` to one of the palette's colors
-   and nothing else. The fill and the text both come from it
-   here, so the tint's strength is written once. With no modifier a
-   label is the plain one, dim text on a dim tint, which shows on the
-   page, on a card and on a card's header band alike (`.tag-res` is
-   that one by name). This rule stands before every modifier, in this
-   file and in the page files, which is what lets a one-class modifier
-   replace the default. */
+   A modifier sets only `--tag-color`; fill and text both derive from it.
+   With none, a label is dim text on a dim tint (`.tag-res` by name).
+   This rule must stand before every modifier, here and in the page
+   files, so a one-class modifier replaces the default. */
 .tag,
 .score-badge,
 .log-badge,
@@ -60,9 +46,8 @@
     white-space: nowrap;
 }
 
-/* A state or a kind is in capitals, like the ones the templates write
-   that way (BATCH, FINISHED). A name keeps its case: a release group,
-   a custom format's condition, a list. */
+/* A state or a kind is in capitals. A name (a release group, a custom
+   format's condition) keeps its case. */
 .pill,
 .log-badge,
 .dc-status-pill,
@@ -78,15 +63,13 @@
     text-transform: uppercase;
 }
 
-/* The label by its own name, for a state on a page that has no hook
-   class of its own (Scheduled Tasks). */
+/* States for a page with no hook class of its own (Scheduled Tasks). */
 .pill-off  { --tag-color: var(--text-dim); }
 .pill-info { --tag-color: var(--blue); }
 .pill-warn { --tag-color: var(--yellow); }
 .pill-err  { --tag-color: var(--red); }
 
-/* The score is a label of one width for two and three digits, so a
-   column of them is a column. */
+/* One width for two and three digits, so a column of scores lines up. */
 .score-badge {
     min-width: 32px;
     text-align: center;
@@ -98,12 +81,9 @@
 
 .score-low { --tag-color: var(--red); }
 
-/* v1.3.0 — score breakdown expander. Used by both the manual Nyaa
-   search page and the per-series interactive search picker, so the
-   styles live here next to .score-badge rather than on any one page's
-   stylesheet. Clicking the score badge expands a panel with per-rule
-   deltas. Panel absolutely-positions under the badge so it doesn't
-   push table layout around. */
+/* Score breakdown: clicking the badge opens a panel of per-rule deltas,
+   positioned absolutely so it doesn't push the table around. Shared by
+   the Search page and the interactive search picker. */
 .score-details {
     position: relative;
     display: inline-block;
@@ -112,10 +92,8 @@
 .score-details > summary {
     cursor: pointer;
     list-style: none;
-    /* Override the browser default `display: list-item` on <summary>.
-       list-item's baseline behavior interacts awkwardly with the
-       containing td's vertical-align and pins the badge high.
-       Forcing inline-block gives a simple box model. */
+    /* The default `display: list-item` fights the td's vertical-align
+       and pins the badge high. */
     display: inline-block;
     vertical-align: middle;
 }
@@ -141,11 +119,9 @@
     border: 1px solid var(--border);
     border-radius: var(--radius);
     box-shadow: 0 4px 12px color-mix(in srgb, var(--shadow-color) 35%, transparent);
-    /* 5 keeps the panel above normal table rows but below the sticky
-       results-table thead th (z-index: 15 on the search page) — so
-       scrolling past an open breakdown slides the panel under the
-       header bar instead of painting over it. The fixed-positioning
-       escape path (inside modals) overrides this inline. */
+    /* Above table rows, below the Search page's sticky thead (15), so an
+       open panel scrolls under the header. Inside a modal the script
+       positions it fixed and overrides this inline. */
     z-index: 5;
     text-align: left;
     font-size: 12px;
@@ -159,9 +135,7 @@
     padding: 0;
     margin: 0;
 }
-/* One line per thing that counted: the points, then its name with the
-   value behind it at the far end of the same line. A value too long
-   for the line (the automatic search's notes on how a title matched)
+/* Points, then the name with its value at the far end. A long value
    wraps under the name. */
 .score-components li {
     display: grid;
@@ -200,14 +174,13 @@
 .tag-unnumbered { --tag-color: var(--yellow); }
 /* Another franchise entry fits the release better (services::identify). */
 .tag-looks-like { --tag-color: var(--orange); }
-/* #330: the series' group filter turns the release away on automatic paths. */
+/* The series' group filter turns the release away on automatic paths. */
 .tag-group-filter { --tag-color: var(--red); }
-/* Issue #219: AniList isAdult. Sits beside the status tag on the series page. */
+/* AniList isAdult. */
 .tag-adult { --tag-color: var(--red); }
 
-/* A search result the library already has a grab for (Grabbed,
-   Imported): the accent, as for anything that is the user's own. One
-   on the blocklist is red. */
+/* A result the library already has a grab for. The accent marks what is
+   the user's own. */
 .tag-yours { --tag-color: var(--accent); }
 .tag-blocklisted { --tag-color: var(--red); }
 
@@ -225,9 +198,8 @@
 
 .tag-score-red { --tag-color: var(--red); }
 
-/* #62 — the user's own AL/MAL score. The accent, as for anything that
-   is the user's own, so it reads apart from the community score's
-   bucket color beside it. */
+/* The user's own AL/MAL score, in the accent so it reads apart from the
+   community score beside it. */
 .tag-user-score {
     --tag-color: var(--accent);
     font-variant-numeric: tabular-nums;
@@ -236,11 +208,8 @@
     gap: 4px;
 }
 
-/* AL POINT_3 outline-face SVG sits inline with the "You:" prefix
-   and inherits the badge's accent color via `currentColor` on the
-   stroke. -1px translate centers the optical baseline against the
-   surrounding text — without it the circle bottom hangs slightly
-   below the text descender. */
+/* AL POINT_3 face icon. Without the nudge the circle hangs below the
+   text's descender. */
 .user-score-smiley {
     transform: translateY(-1px);
 }
@@ -257,14 +226,12 @@
 
 .log-badge-error { --tag-color: var(--red); }
 
-/* Source kinds in the Release Group Source Map, in the colors the rest
-   of the app uses for a source (BD the accent, WEB green, DVD orange,
-   HDTV blue; TV and unknown are the plain label). */
+/* Source kinds in the Release Group Source Map, in the app's source
+   colors. TV and unknown are the plain label. */
 .tag-src-bluray { --tag-color: var(--accent); }
 .tag-src-web    { --tag-color: var(--green); }
 .tag-src-dvd    { --tag-color: var(--orange); }
 .tag-src-hdtv   { --tag-color: var(--blue); }
 
-/* A row the user edited in the same table; a seed row is the plain
-   label. */
+/* A row the user edited in the same table. A seed row is the plain label. */
 .tag-origin-user { --tag-color: var(--accent); }

@@ -3,24 +3,15 @@ use sqlx::{Row, SqlitePool};
 use crate::services::auto_search::{MatchProvenance, history_summary};
 use crate::services::source::ClassificationResult;
 
-/// One entry in the cross-series "needs review" list. Carries just enough
-/// to render a row: series identity for the link, episode number, and the
-/// current (uncertain) classification for context. Produced by
-/// [`get_needs_review`].
+/// One row of the library-wide "needs review" list ([`get_needs_review`]).
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct NeedsReviewEntry {
     pub series_id: i64,
     pub series_anilist_id: i64,
-    /// Default-language title (English with romaji fallback). Kept for
-    /// callers that don't honor the user's title-language preference.
-    /// The Needs Review UI uses the three variants below to drive the
-    /// `.title-switcher` CSS pattern; this field stays as a no-JS
-    /// fallback.
+    /// English title, falling back to romaji: the fallback when a
+    /// language variant below is empty.
     pub series_title: String,
-    /// Title variants for the language-preference switcher. Empty
-    /// strings when the source row didn't carry that variant; the
-    /// template's `{% if !empty %}…{% else %}fallback{% endif %}`
-    /// chain mirrors what library-card titles do.
+    /// Title variants for the language preference; empty when absent.
     pub series_title_english: String,
     pub series_title_romaji: String,
     pub series_title_native: String,
@@ -31,31 +22,22 @@ pub struct NeedsReviewEntry {
     pub release_group: String,
     pub source: String,
     pub resolution: String,
-    /// Sonarr-parity BD variant flags. Surfaced on Needs Review so the
-    /// inline-override dropdown can pre-fill `bluray_remux` / `bluray_bdmv`
-    /// when the original verdict was the more specific variant — without
-    /// these the pre-fill collapsed to plain `bluray` and the user lost
-    /// the variant on every re-pick.
+    /// BD and web variant flags, so the override dropdown pre-fills the
+    /// specific variant (`bluray_remux`, `webrip`) rather than the plain
+    /// source.
     pub is_remux: bool,
     pub is_bdmv: bool,
-    /// Web sub-tier (`WEBDL` / `WEBRip`, or empty for Unknown). Same role
-    /// as `is_remux` / `is_bdmv`: lets the inline pre-fill resolve
-    /// `webrip` instead of plain `web` when that's what the classifier
-    /// actually produced.
+    /// `WEBDL` / `WEBRip`, or empty when unknown.
     pub web_kind: String,
     pub classification_confidence: f32,
-    /// Serialized `Vec<SourceEvidence>` captured at classification time.
-    /// Rendered inline by the Needs-Review UI so the user can see *why*
-    /// the row was flagged without running a fresh classify. Empty string
-    /// for legacy rows grabbed before the column existed.
+    /// Serialized `Vec<SourceEvidence>` from classification time, shown
+    /// as the reason for the flag. Empty for rows older than the column.
     pub classification_evidence: String,
 }
 
-/// Return every episode currently flagged `needs_review = true` across the
-/// entire library, joined with its series info. Used by the Phase 4
-/// "Needs review" list view. Excludes rows the user has already manually
-/// overridden (manual_override = 1 clears `needs_review` too, but we
-/// filter defensively in case an older row has both set).
+/// Every episode flagged `needs_review` across the library, with its
+/// series. Overridden rows are filtered too, defensively: an override
+/// clears the flag, but an old row could have both.
 pub async fn get_needs_review(db: &SqlitePool) -> Result<Vec<NeedsReviewEntry>, sqlx::Error> {
     sqlx::query_as::<_, NeedsReviewEntry>(
         "SELECT t.series_id, t.episode_number, t.quality_tag, t.release_title, t.release_group,
@@ -87,52 +69,30 @@ pub struct GrabHistoryEntry {
     pub quality_tag: String,
     pub release_title: String,
     pub release_group: String,
-    /// Post-processed on-disk file name for this episode. Seeded with
-    /// the Nyaa release title at grab time, then overwritten with the
-    /// Sonarr-style renamed file once post-processing imports the
-    /// episode (e.g. `Jujutsu Kaisen - S01E06 - Hidden Inventory.mkv`).
-    /// This is distinct from `release_title`, which carries the batch
-    /// torrent's title unchanged even for per-episode rows of a pack.
+    /// The library file name once imported; the release title until then.
+    /// `release_title` keeps a pack's title even on per-episode rows.
     pub file_name: String,
-    /// Size reported at grab time. For batch grabs this is the **whole
-    /// torrent** total (same value replicated across every episode row
-    /// of the batch — the episode detail modal reads it as "this came
-    /// from an X GiB batch"). For single-episode grabs it is refined to
-    /// the imported file's true size at post-process time. Zero only
-    /// for pre-migration rows or cases where the size was never known.
+    /// For a batch, the whole torrent's size on every episode row. For a
+    /// single episode, refined to the imported file's size. Zero when
+    /// never known.
     pub size_bytes: i64,
-    /// True when the originating grab was a batch/pack. Used by the UI
-    /// to decide whether `size_bytes` represents a whole-torrent total
-    /// or a single-file size.
+    /// Whether `size_bytes` is a pack total.
     pub is_batch: bool,
     pub grabbed_at: String,
     pub state: String,
-    /// Info hash (or usenet job id) of this row's torrent, found the
-    /// same way as `client_content_path`: the newest `grabbed_torrents`
-    /// row for the same series and release title. Empty when unknown.
-    /// The episode modal matches it against the download-progress
-    /// poll so the State column can say what the client is doing with
-    /// the torrent (seeding, paused).
+    /// Info hash (or usenet job id) of the newest `grabbed_torrents` row
+    /// with this series and release title; empty when unknown. Matched
+    /// against the progress poll to show what the client is doing.
     pub grab_hash: String,
-    /// Client-side path of the completed torrent
-    /// (`grabbed_torrents.client_content_path`). Empty until the
-    /// post-processing sweep observes the torrent as complete. Sourced
-    /// via a correlated subquery on this row's `release_title` +
-    /// `series_id` so each grab history row shows the client path of
-    /// *its* torrent, not the most recent one. Sonarr-parity dual-path
-    /// tracking: this is the "DownloadClientItem.OutputPath" side;
-    /// the `file_name` column above is the library path.
-    ///
-    /// Wire-level field name matches the DB column post-#63. The series
-    /// modal reads `current.client_content_path` to populate the
-    /// "output path" row when post-processing has stamped a result.
+    /// The client-side path of this row's own torrent (matched as for
+    /// `grab_hash`), empty until post-processing sees it complete.
+    /// `file_name` is the library side.
     #[serde(default)]
     #[sqlx(default)]
     pub client_content_path: String,
-    /// Misgrab guardrails: how the release title matched the series at
-    /// grab time. Empty strings and 0 for rows written before the
-    /// columns existed and for paths that carry no provenance (RSS,
-    /// autobrr, the picker).
+    /// How the release title matched the series at grab time. Empty and 0
+    /// for old rows and for paths without provenance (RSS, autobrr, the
+    /// picker).
     #[serde(default)]
     #[sqlx(default)]
     pub match_kind: String,
@@ -145,8 +105,7 @@ pub struct GrabHistoryEntry {
     #[serde(default)]
     #[sqlx(default)]
     pub match_ratio: f64,
-    /// Readable sentence built from the four columns; empty for legacy
-    /// rows. The episode modal shows it under the release title.
+    /// A sentence built from the four match columns; empty for old rows.
     #[serde(default)]
     #[sqlx(default)]
     pub grab_match_summary: String,
@@ -155,59 +114,39 @@ pub struct GrabHistoryEntry {
 #[derive(Debug, Clone, sqlx::FromRow)]
 #[allow(dead_code)]
 pub struct EpisodeQualityTag {
-    /// Convenience for callers that hold a `Vec<EpisodeQualityTag>` and
-    /// want to know which episode a row belongs to without rebuilding
-    /// a HashMap. `get_for_series` still returns a HashMap keyed by
-    /// this value for the in-memory lookup hot path.
     pub episode_number: i32,
     pub quality_tag: String,
     pub release_title: String,
     pub release_group: String,
     pub state: String,
-    /// Structured source label ("BluRay", "Web", "DVD", "HDTV", "TV",
-    /// "Unknown", or empty for rows grabbed before Phase 1b).
+    /// "BluRay", "Web", "DVD", "HDTV", "TV", "Unknown", or empty for old
+    /// rows.
     pub source: String,
-    /// Structured resolution label ("1080p", "720p", …, or empty).
+    /// "1080p", "720p", ..., or empty.
     pub resolution: String,
     pub is_remux: bool,
-    /// Sonarr-parity: true when the release is a raw BDMV / BD-Raw
-    /// disc-structure release (distinct from `is_remux`). Mutually
-    /// exclusive with `is_remux` at the label level.
+    /// A raw BDMV / BD-Raw disc release. Exclusive with `is_remux` in the
+    /// label.
     pub is_bdmv: bool,
-    /// Sonarr-parity: WEB-DL vs WEBRip sub-classification when the
-    /// filename was specific enough to tell. Empty string for legacy
-    /// bare-WEB rows or non-Web sources.
+    /// WEB-DL vs WEBRip when the name told; empty for bare WEB or non-web.
     pub web_kind: String,
     pub classification_confidence: f32,
     pub needs_review: bool,
-    /// True when the user has pinned this classification via the manual
-    /// override picker. Prevents `update_classification` from overwriting
-    /// on subsequent post-download re-classifies.
+    /// Pinned by the user; `update_classification` leaves it alone.
     pub manual_override: bool,
-    /// Serialized `Vec<SourceEvidence>` captured at classification time.
-    /// Empty string for legacy rows and for manually-overridden rows.
-    /// Consumers (the Needs-Review UI) `serde_json::from_str` to rehydrate.
+    /// Serialized `Vec<SourceEvidence>`. Empty for old and overridden rows.
     pub classification_evidence: String,
-    /// ISO 8601 timestamp of the most recent post-download (full-pipeline)
-    /// classification attempt. Set by `update_classification` and by the
-    /// post-classify `record_grab` paths (post-processing import + the
-    /// library scan), left NULL by grab-time `record_grab` writes.
-    /// Issue #53: the library sweep uses `is_some()` here on
-    /// empty/"unknown" source rows as the "already tried, leave alone"
-    /// guard, so a file the classifier can't decide on doesn't get
-    /// re-ffprobed every six hours forever.
+    /// When the full post-download classifier last ran on the file
+    /// (`update_classification`, `stamp_classification_attempted`); NULL
+    /// after a grab-time write. The library sweep skips an unknown-source
+    /// row that has it, so an undecidable file isn't re-probed every pass.
     pub classification_attempted_at: Option<String>,
 }
 
-/// Record a new grab for an episode — inserts into history and upserts the
-/// current tag.
+/// Record a grab: a history row, and an upsert of the episode's tag row.
 ///
-/// The legacy `quality_tag` column is populated from `classification.label()`
-/// so existing read paths continue to work; the new structured columns
-/// (source, resolution, is_remux, classification_confidence, needs_review)
-/// are written alongside it on `episode_quality_tags`. `manual_override` is
-/// intentionally preserved across re-grabs — a user-set override should
-/// stick even when a newer grab comes in.
+/// A row with `manual_override` keeps its tag columns; the history row is
+/// written regardless.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_grab(
     db: &SqlitePool,
@@ -233,10 +172,8 @@ pub async fn record_grab(
     .await
 }
 
-/// `record_grab` plus the match provenance the search pipeline stamped
-/// on the winning candidate (misgrab guardrails). The auto-search,
-/// upgrade, and interactive grab paths use this; everything else goes
-/// through `record_grab` and leaves the provenance columns empty.
+/// [`record_grab`] plus the match provenance the search stamped on the
+/// winning candidate. Without it the provenance columns stay empty.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_grab_with_match(
     db: &SqlitePool,
@@ -274,32 +211,14 @@ pub async fn record_grab_with_match(
     } else {
         0_i64
     };
-    // Serialize the full evidence trail so the Needs-Review UI can audit
-    // *why* the row was flagged without re-running classification. Empty
-    // string on serialize failure — the row is still valid, we just lose
-    // the trail on that particular write.
+    // A serialize failure only loses the evidence trail, not the row.
     let evidence_json = serde_json::to_string(&classification.evidence).unwrap_or_default();
 
-    // Seed `file_name` with the Nyaa release title. For non-batch grabs
-    // post-processing later overwrites it with the Sonarr-style renamed
-    // on-disk file. For batch grabs each per-episode row gets its own
-    // on-disk file name too, populated from the landed filename rather
-    // than the batch torrent's title. `size_bytes` is whatever Nyaa
-    // reported for the whole torrent — for a batch it stays as the
-    // pack total (every episode row of the batch has the same value);
-    // for a single-episode it gets refined to the per-file size at
-    // import time.
+    // `file_name` starts as the release title; the import replaces it.
     let is_batch_i: i64 = if is_batch { 1 } else { 0 };
 
-    // Wrap both writes in a single transaction so we never end up with a
-    // history row but no quality_tags row. Pre-transaction, an error
-    // between the two INSERTs would commit the history side and leave
-    // the tag side empty — the OP ep 1157 case in production. The
-    // tag-overflow rendering path (build_episodes' Pass 2) iterates
-    // `quality_tags`, so a missing tag silently de-renders the row's
-    // grabbed state and the user can't open grab history for the
-    // episode. Rolling back both on failure keeps the two tables in
-    // lockstep.
+    // One transaction: a history row with no tag row leaves the episode
+    // looking ungrabbed, with no way to open its history.
     let mut tx = db.begin().await?;
 
     let history_id: i64 = sqlx::query_scalar(
@@ -322,21 +241,14 @@ pub async fn record_grab_with_match(
     .fetch_one(&mut *tx)
     .await?;
 
-    // The `WHERE COALESCE(manual_override, 0) = 0` guard mirrors
-    // `update_classification`: if the user has pinned a classification on
-    // this episode, re-grabs must not silently overwrite it. Without the
-    // guard the row would end up internally inconsistent — manual_override
-    // still flipped on, but the columns it's supposed to protect replaced
-    // by the automatic classifier's verdict. An upgrade re-grab on a
-    // pinned row is a no-op on the tag row; the grab history row still
-    // records the event unconditionally above.
+    // The manual_override guard: a pinned row's tag is left as is.
     //
-    // There is one tag row an episode, and it has to say both what the
-    // file on disk is and what is downloading. So a grab that replaces
-    // a `completed` row keeps that row's columns in `displaced_tag`,
-    // and a grab that ends without importing puts them back
-    // (`restore_displaced_tags`). A second grab over a `grabbed` row
-    // leaves the kept columns as they are: they still describe the file.
+    // One tag row per episode has to say both what the file on disk is
+    // and what is downloading. A grab over a `completed` row keeps that
+    // row's columns in `displaced_tag`, and a grab that ends without
+    // importing puts them back (`restore_displaced_tags`). A second grab
+    // over a `grabbed` row leaves `displaced_tag` alone: it still
+    // describes the file.
     sqlx::query(
         "INSERT INTO episode_quality_tags (
              series_id, episode_number, quality_tag, release_title, release_group, state,
@@ -420,8 +332,7 @@ pub async fn get_for_series(
 }
 
 /// Every series' quality tags in one query, keyed by series id then
-/// episode, for the Wanted page's cutoff tab (one query for the
-/// library instead of one per series).
+/// episode.
 pub async fn get_for_all_series(
     db: &SqlitePool,
 ) -> Result<
@@ -453,17 +364,15 @@ pub async fn get_for_all_series(
     Ok(out)
 }
 
-/// The episodes of each series that are on their way, whatever the one
-/// tag row says: an episode is downloading when its tag row is
-/// `grabbed`, or when a grab under way holds it (the grab's own
-/// episodes, and those a pack's route names for a sibling series). One
-/// series, or with `None` every series.
+/// The episodes of each series that are on their way: the tag row is
+/// `grabbed`, or a pending grab holds it (its own episodes, and those a
+/// pack's route names for a sibling series). One series, or every series
+/// with `None`.
 ///
-/// What Ryokan searches for by itself goes by this, never by the tag row
-/// alone. An episode has one tag row and can have two downloads (RSS
-/// takes a `v2` beside its `v1`), and when the one the row named ended,
-/// the row no longer said the other was coming: the next search took a
-/// third release.
+/// Automatic searches go by this, never by the tag row alone. An episode
+/// can have two downloads (RSS takes a `v2` beside its `v1`); when the
+/// one the row names ends, the row no longer shows the other, and a
+/// search would take a third release.
 pub async fn downloading_by_series(
     db: &SqlitePool,
     series_id: Option<i64>,
@@ -511,13 +420,9 @@ pub async fn downloading_episodes(
         .unwrap_or_default()
 }
 
-/// Library-wide slice of active tag states for the index page's
-/// per-card completeness bars: every (series_id, episode_number,
-/// state) row whose state is 'completed' (counts toward downloaded,
-/// unioned with on-disk files) or 'grabbed' (flips the card into the
-/// downloading state). Failed tags are irrelevant to the bar — a
-/// failed grab leaves the episode missing — so they're filtered
-/// server-side to keep the row count proportional to the library.
+/// Every `completed` or `grabbed` tag in the library, for the library
+/// cards' progress bars. Failed tags leave an episode missing and are
+/// left out.
 pub async fn active_states_all_series(
     db: &SqlitePool,
 ) -> Result<Vec<(i64, i32, String)>, sqlx::Error> {
@@ -529,9 +434,8 @@ pub async fn active_states_all_series(
     .await
 }
 
-/// Get grab history for a specific episode, newest first. No LIMIT — the
-/// modal UI scrolls past the first 10 entries, and there are no known
-/// series with enough grabs for an unbounded SELECT to be a problem.
+/// An episode's grab history, newest first, unbounded (one episode's
+/// grabs stay few).
 pub async fn get_grab_history(
     db: &SqlitePool,
     series_id: i64,
@@ -588,15 +492,10 @@ pub async fn get_grab_history(
     Ok(rows)
 }
 
-/// Overwrite the structured classification columns on an existing tag row.
-/// Called after post-download classification (Layer 5 + Layer 6) produces a
-/// verdict that may differ from the pre-download one. Preserves
-/// `release_title`, `release_group`, `state`, and — crucially — any
-/// `manual_override` the user has set. Rows with `manual_override = 1` are
-/// left entirely alone: the user's explicit tag wins over the classifier.
-///
-/// Also refreshes the legacy `quality_tag` string from the new classification
-/// so any UI that still reads that column picks up the post-download update.
+/// Overwrite an existing tag row's classification columns (and
+/// `quality_tag`) with the post-download verdict, and stamp
+/// `classification_attempted_at`. Rows with `manual_override` are left
+/// alone: the user's tag wins.
 pub async fn update_classification(
     db: &SqlitePool,
     series_id: i64,
@@ -655,15 +554,9 @@ pub async fn update_classification(
     Ok(())
 }
 
-/// Stamp `classification_attempted_at = CURRENT_TIMESTAMP` on a row.
-/// Issue #53: called from the post-classify `record_grab` paths in
-/// `services/post_processing.rs` so the library scan can tell "the
-/// full-pipeline classifier saw this file" apart from "we've never
-/// tried with the file in hand."
-///
-/// Skipped on `manual_override = 1` rows for symmetry with the rest of
-/// the classification helpers — a user-pinned row's "attempt" timestamp
-/// would just be misleading.
+/// Stamp `classification_attempted_at` after a post-download classify,
+/// so the library sweep knows the file has been seen. Skipped on
+/// overridden rows.
 pub async fn stamp_classification_attempted(
     db: &SqlitePool,
     series_id: i64,
@@ -682,15 +575,13 @@ pub async fn stamp_classification_attempted(
     Ok(())
 }
 
-/// Apply a user's manual classification override for an episode. The row is
-/// upserted (inserted if it doesn't exist yet, e.g. for externally-imported
-/// files the classifier hasn't seen) with `manual_override = 1`, which
-/// prevents `update_classification` from overwriting it on re-classify.
-/// `needs_review` is cleared because the user has explicitly resolved it.
+/// Pin a user's classification for an episode: upsert the row (inserted
+/// for a file the classifier never saw) with `manual_override = 1` and
+/// `needs_review` cleared.
 ///
-/// If `source` is empty, the override is removed: the row is updated with
-/// `manual_override = 0` and kept otherwise intact, so the next
-/// post-download classify pass is free to overwrite it.
+/// An empty `source` removes the pin: the row goes back to the newest live
+/// grab's classification read from its title, or is deleted when there is
+/// none.
 #[allow(clippy::too_many_arguments)]
 pub async fn set_manual_override(
     db: &SqlitePool,
@@ -703,24 +594,10 @@ pub async fn set_manual_override(
     web_kind: &str,
 ) -> Result<(), sqlx::Error> {
     if source.is_empty() {
-        // Clear override. Semantics chosen 2026-04-15: read as
-        // unclassified/missing unless a pre-existing grab already
-        // classified this episode. If a live grab exists (grabbed or
-        // completed state), fall back to its classification; otherwise
-        // the row is deleted so the UI shows the episode as missing.
-        //
-        // Re-derivation uses `classify_release_sync` over the stored
-        // release title — the grab_history row doesn't carry the
-        // structured `(source, resolution, is_remux, …)` columns, so
-        // we re-parse from the release title. This is weaker than a
-        // full post-download classify (no group/ffprobe/dir layers)
-        // but the result is persisted once and does NOT self-heal:
-        // `scan_library_for_unclassified` skips rows with non-empty
-        // `source` (see `services/post_processing.rs` around the
-        // "Skip when ... a tag exists with a non-empty source" guard),
-        // so the 6h sweep leaves these rows alone. A stronger
-        // reclassification requires a new grab (which goes through
-        // `record_grab`'s full pipeline) or a manual re-override.
+        // History rows carry no structured columns, so the classification
+        // is re-read from the release title alone (no group, ffprobe or
+        // folder layers). It sticks unless it comes out unknown:
+        // `scan_library_for_unclassified` only retries unknown sources.
         let existing = sqlx::query(
             "SELECT release_title FROM episode_grab_history
              WHERE series_id = ? AND episode_number = ?
@@ -734,8 +611,6 @@ pub async fn set_manual_override(
 
         match existing {
             None => {
-                // No live grab — delete the tag row entirely so the
-                // episode reads as missing/unclassified.
                 sqlx::query(
                     "DELETE FROM episode_quality_tags
                      WHERE series_id = ? AND episode_number = ?",
@@ -788,10 +663,7 @@ pub async fn set_manual_override(
         return Ok(());
     }
 
-    // Build a `ClassificationResult` from the manual fields and reuse its
-    // `label()` — keeps the rendering rules in exactly one place so the
-    // BDMV/Remux/WebKind precedence can't drift between automatic and
-    // manual paths.
+    // Reuse `label()` so the manual and automatic labels can't drift.
     let parsed_source = crate::services::source::Source::from_str(source);
     let parsed_resolution = crate::services::source::Resolution::from_str(resolution);
     let parsed_web_kind = crate::services::source::WebKind::from_str(web_kind);
@@ -811,13 +683,8 @@ pub async fn set_manual_override(
     let is_bdmv_i = if is_bdmv { 1_i64 } else { 0_i64 };
     let web_kind_str = parsed_web_kind.as_str();
 
-    // Upsert: if the row doesn't exist yet (user tagging a file that the
-    // classifier never saw), insert a fresh row with empty release metadata.
-    // If it exists, flip to manual_override and overwrite the classification
-    // columns with the user's choice. We explicitly blank the stored
-    // evidence trail — the user's pin isn't backed by layer evidence, so
-    // keeping a stale trail from a previous automatic classify would be
-    // misleading.
+    // The evidence trail is blanked: a stale one from an earlier
+    // automatic classify would mislead.
     sqlx::query(
         "INSERT INTO episode_quality_tags (
              series_id, episode_number, quality_tag, release_title, release_group, state,
@@ -841,11 +708,7 @@ pub async fn set_manual_override(
     .bind(series_id)
     .bind(episode_number)
     .bind(&label)
-    // Bind the *parsed* enum's canonical .as_str() instead of the raw
-    // input — defense in depth alongside the handler validation, so a
-    // future caller that bypasses the handler can't write a non-
-    // canonical string to the DB and confuse downstream column-vs-enum
-    // comparisons.
+    // The parsed enums' canonical strings, never the raw input.
     .bind(parsed_source.as_str())
     .bind(parsed_resolution.as_str())
     .bind(is_remux_i)
@@ -865,23 +728,19 @@ const STILL_DOWNLOADING: &str = "EXISTS (SELECT 1 FROM grabbed_torrents g
                          WHERE r.grab_id = g.id
                            AND r.series_id = episode_quality_tags.series_id)))";
 
-/// Write down the file an import landed for an episode: which release
-/// it came from, and how it was classified.
+/// Record the file an import landed for an episode: its release and its
+/// classification.
 ///
-/// The episode has one tag row, and it can be another release's when
-/// the file lands:
+/// The episode's one tag row can belong to another release when the file
+/// lands:
 ///
-/// * a grab that is still downloading (a `v2` beside its `v1`, which
-///   RSS takes on purpose). The row stays that grab's, and the landed
-///   file goes under it as what it displaced, to come back if the grab
-///   ends without importing and to be replaced if it lands;
-/// * the file this one replaced, for a release picked in the file
-///   picker, which leaves that row alone when it grabs. It becomes the
-///   landed file's, its release and group included.
-///
-/// The import used to classify whatever row was there and keep its
-/// release title, so a file could be down as the release it had
-/// replaced, or as one that had not arrived.
+/// * a grab still downloading (a `v2` beside its `v1`, which RSS takes on
+///   purpose). The row stays that grab's, and the landed file goes under
+///   it as what it displaced: restored if the grab ends without
+///   importing, replaced if it lands.
+/// * the file this one replaced, for a release from the file picker
+///   (which leaves the row alone when it grabs). The row becomes the
+///   landed file's, release and group included.
 ///
 /// A pinned row keeps its classification and only leaves `grabbed`.
 pub async fn record_landed(
@@ -985,14 +844,12 @@ pub struct LandedFile<'a> {
 
 /// The history side of [`record_landed`]: the row this release's grab
 /// wrote for the episode becomes `completed` and names the library file.
-/// [`mark_grab_history_completed`] takes the episode's newest grab,
-/// whoever's it is, and with two of them downloading the one that had
-/// not landed was called imported.
+/// Matched by release, not newest grab: with two downloads of an episode,
+/// the newest may not be the one that landed.
 ///
-/// A grab that wrote no row for the episode (the file picker writes none
-/// for one with a file on disk) gets one here, or nothing would say
-/// which release the file came from. A row that is `completed` already
-/// is not written twice.
+/// A grab that wrote no row (the file picker writes none for an episode
+/// with a file on disk) gets one here, so the file's release is known. A
+/// `completed` row is not written twice.
 pub async fn complete_grab_history(
     db: &SqlitePool,
     series_id: i64,
@@ -1046,19 +903,12 @@ pub async fn complete_grab_history(
     Ok(())
 }
 
-/// Mark episode quality tags as "completed" for the given episodes of a series.
-/// Called by post-processing after a torrent is successfully imported.
+/// Mark the given episodes' `grabbed` tag rows `completed` after an
+/// import, in one UPDATE.
 ///
-/// Single UPDATE with `episode_number IN (?, ?, ...)` instead of one
-/// query per episode — a batch import of a 24-episode BD pack used to
-/// fire 24 round-trips here, all of which serialise behind SQLite's
-/// single-writer lock.
-///
-/// The row the grab displaced (`displaced_tag`) is dropped: the file it
-/// described is the one this import replaced.
-///
-/// A row of another release that is still downloading is left alone: it
-/// is that grab's until it ends ([`record_landed`]).
+/// `displaced_tag` is dropped: the file it described is the one this
+/// import replaced. A row of another release still downloading is left
+/// alone: it is that grab's until it ends ([`record_landed`]).
 pub async fn mark_completed(
     db: &SqlitePool,
     series_id: i64,
@@ -1067,10 +917,8 @@ pub async fn mark_completed(
     if episode_numbers.is_empty() {
         return Ok(());
     }
-    // Build the IN-list placeholders at runtime; episode numbers are
-    // i32s from trusted upstream parsing, no injection surface. sqlx
-    // doesn't expand slice bindings on SQLite, so we splice the
-    // placeholder count into the SQL and bind each value.
+    // sqlx doesn't expand slices on SQLite: splice in one placeholder per
+    // episode and bind each.
     let placeholders = std::iter::repeat_n("?", episode_numbers.len())
         .collect::<Vec<_>>()
         .join(",");
@@ -1091,25 +939,13 @@ pub async fn mark_completed(
     Ok(())
 }
 
-/// Flip the newest 'grabbed' `episode_grab_history` row for an episode to
-/// 'completed', stamping in the Sonarr-style post-processed on-disk file
-/// name and (for non-batch rows only) refining `size_bytes` to the
-/// imported file's true size. For a caller that has just written that
-/// row itself (the classify scan, Reclassify, Library Import); an import
-/// goes by its release ([`complete_grab_history`]).
+/// Mark the episode's newest `grabbed` history row `completed`, with the
+/// library file name and (non-batch rows only: a batch row keeps the pack
+/// total) the file's size.
 ///
-/// Only the latest grabbed row for that episode is touched — older rows
-/// from previous grabs stay as-is (they'll be 'grabbed' forever or were
-/// already marked 'failed'/'removed' by the upgrade/removal path).
-///
-/// `file_name` is the on-disk basename after post-processing's rename
-/// step (e.g. `Jujutsu Kaisen - S01E06 - Hidden Inventory.mkv`).
-/// `file_size_bytes` is the single imported file's size.
-///
-/// The `size_bytes` CASE guard enforces the invariant that batch rows
-/// continue to hold the whole-torrent total (not the per-episode file
-/// size), so the episode detail modal can surface "this episode came
-/// from an X GiB batch" without losing the pack total on import.
+/// Only for a caller that has just written that row itself (the classify
+/// scan, Reclassify, Library Import). An import goes by its release
+/// ([`complete_grab_history`]).
 pub async fn mark_grab_history_completed(
     db: &SqlitePool,
     series_id: i64,
@@ -1138,17 +974,9 @@ pub async fn mark_grab_history_completed(
     Ok(())
 }
 
-/// Clear the current quality tag for an episode (e.g. after file deletion).
-///
-/// Split behavior by `manual_override`:
-/// - Non-pinned rows: DELETE the row entirely. No pin to preserve.
-/// - Pinned rows: UPDATE `state = ''` but keep the classification
-///   columns (source, resolution, is_remux, is_bdmv, web_kind,
-///   manual_override). The pin protects the user's *classification*
-///   assertion; the file being gone is a separate fact that must
-///   reflect in `state` so the series page's `downloaded` flag
-///   (on_disk OR state == 'completed') stops rendering a checkmark
-///   for a file that no longer exists.
+/// Clear an episode's tag after its file is deleted. An unpinned row is
+/// deleted. A pinned row keeps its classification but gets `state = ''`,
+/// so the series page stops showing the gone file as downloaded.
 pub async fn clear_episode_tag(
     db: &SqlitePool,
     series_id: i64,
@@ -1175,17 +1003,9 @@ pub async fn clear_episode_tag(
     Ok(())
 }
 
-/// Flip the latest `completed` grab_history row for (series_id, ep) to
-/// `replaced` — the per-episode counterpart of
-/// `grabbed_torrents::mark_replaced`. Called by post-processing when an
-/// upgrade lands on an episode that already had an import, so the
-/// episode detail modal can distinguish "the old grab was superseded"
-/// from "the old grab was user-cancelled" (which stays `removed`).
-///
-/// Only touches the most recent `completed` row — older entries from
-/// prior grab cycles stay as-is (they've already gone through their
-/// own lifecycle). If no `completed` row exists (orphan upgrade case
-/// covered by post_processing's disk-as-truth path), this is a no-op.
+/// Mark the episode's newest `completed` history row `replaced` when an
+/// upgrade lands over it (a cancelled grab is `removed` instead). No-op
+/// when there is none.
 pub async fn mark_grab_history_replaced(
     db: &SqlitePool,
     series_id: i64,
@@ -1208,19 +1028,8 @@ pub async fn mark_grab_history_replaced(
     Ok(())
 }
 
-/// Flip the latest `completed` (or in-flight `grabbed`) grab_history
-/// row for (series_id, ep) to `removed` — the per-episode counterpart
-/// of `grabbed_torrents::mark_removed`. Called by `delete_episode_file`
-/// (user removed the file from disk via the modal) and by the bulk
-/// removal sweep further down. Mirrors `mark_grab_history_replaced`'s
-/// shape; the `state IN (...)` filter is the difference: replaced
-/// only fires from a successful upgrade-import (so the prior row is
-/// always `completed`), while removal can land on either an in-flight
-/// `grabbed` row OR an already-`completed` row depending on whether
-/// post-processing has moved the file yet.
-///
-/// Older entries from prior grab cycles stay as-is — they've already
-/// gone through their own lifecycle (`replaced`, `failed`, etc.).
+/// Mark the episode's newest `grabbed` or `completed` history row
+/// `removed` (a removal can come before or after the import).
 pub async fn mark_grab_history_removed(
     db: &SqlitePool,
     series_id: i64,
@@ -1249,19 +1058,15 @@ pub async fn mark_grab_history_removed(
 /// series whose files are all being deleted. A single grab going away
 /// is [`clear_grab_rows_for_removal`], which touches its own rows only.
 ///
-/// Rows with `manual_override = 1` are kept — blocklisting a release must
-/// not silently destroy a pinned tag. Unlike [`clear_episode_tag`] this
-/// does NOT clear `state` on pinned rows: the torrent going away doesn't
-/// imply the file left disk (post-processing may have already moved it).
-/// The grab_history state flip to 'removed' still runs unconditionally;
-/// that history is about the release, not the episode's ground truth.
+/// Pinned tag rows are kept, `state` included (unlike
+/// [`clear_episode_tag`]): the torrent going away doesn't mean the file
+/// left disk. The history rows become `removed` regardless.
 pub async fn clear_tags_for_removal(
     db: &SqlitePool,
     series_id: i64,
     episode_numbers: &[i32],
 ) -> Result<(), sqlx::Error> {
     for &ep in episode_numbers {
-        // Delete the current quality tag so the episode no longer shows as grabbed.
         sqlx::query(
             "DELETE FROM episode_quality_tags
              WHERE series_id = ? AND episode_number = ?
@@ -1272,13 +1077,7 @@ pub async fn clear_tags_for_removal(
         .execute(db)
         .await?;
 
-        // Mark any in-flight `grabbed` OR already-imported `completed`
-        // history entries for this episode as `removed`. Earlier this
-        // filter only matched `state = 'grabbed'`, so a user delete
-        // landing AFTER post-processing had advanced the row to
-        // `completed` left the history showing a stale "completed"
-        // forever — visible in the episode-detail Grab History modal
-        // even though the file was gone from disk.
+        // `completed` too: the files are going, so no import stands.
         sqlx::query(
             "UPDATE episode_grab_history SET state = 'removed'
              WHERE series_id = ? AND episode_number = ?
@@ -1292,16 +1091,14 @@ pub async fn clear_tags_for_removal(
     Ok(())
 }
 
-/// Put back the tag rows this release's grab displaced: for each of
-/// its `grabbed` rows that replaced a `completed` one, the columns kept
-/// in `displaced_tag` at grab time. Every way a grab ends without
-/// importing calls this first (failed, cancelled, removed in the
-/// client), so the episode's quality describes the file on disk again;
-/// a row with nothing kept is left for the caller to fail or delete.
-/// `episodes` narrows it to those episodes.
+/// Put back the tag rows this release's grab displaced (the columns kept
+/// in `displaced_tag`), so the episode describes the file on disk again.
+/// Every way a grab ends without importing calls this first; a row with
+/// nothing kept is left for the caller to fail or delete. `episodes`
+/// narrows it.
 ///
-/// A row pinned since the grab keeps the pinned classification and
-/// only gets its `completed` state back.
+/// A row pinned since the grab keeps its classification and only gets
+/// `completed` back.
 async fn restore_displaced_tags(
     db: &mut sqlx::SqliteConnection,
     series_id: i64,
@@ -1363,25 +1160,21 @@ fn episode_filter(episodes: Option<&[i32]>) -> String {
 }
 
 /// A grab went away without importing (cancelled, or removed in the
-/// download client): undo what it wrote for the series, and nothing
-/// else. Its `grabbed` tag rows go back to the file they displaced or,
-/// with no file under them, are deleted; its `grabbed` history rows
-/// become `removed`. `episodes` narrows it to those episodes.
+/// client): undo what it wrote for the series, and nothing else. Its
+/// `grabbed` tag rows go back to the file they displaced or are deleted;
+/// its `grabbed` history rows become `removed`. `episodes` narrows it.
 ///
-/// Rows are the grab's own when they carry its release title, the rule
-/// [`mark_grab_failed_for_release`] uses. [`clear_tags_for_removal`]
-/// went by episode number alone, so removing a pack also cleared the
-/// tag of an episode's earlier import, marked that file's history
-/// `removed`, and did the same to another download of the episode
-/// still under way.
+/// Rows are the grab's own when they carry its release title, as in
+/// [`mark_grab_failed_for_release`]. Don't go by episode number
+/// ([`clear_tags_for_removal`]): that also clears an earlier import's tag
+/// and another download of the episode still under way.
 ///
 /// A pinned row keeps its classification and loses only the `grabbed`
 /// state, which nothing would ever move on again.
 ///
-/// One transaction, as each of the failing writes below is: a tag row
-/// gone with its history row still `grabbed` is found by nothing
-/// afterwards, since everything that looks for a grab's leftovers
-/// starts from the tag.
+/// One transaction, like the failing writes below: a tag row gone with
+/// its history row still `grabbed` is never found again, since every
+/// search for a grab's leftovers starts from the tag.
 pub async fn clear_grab_rows_for_removal(
     db: &SqlitePool,
     series_id: i64,
@@ -1429,17 +1222,14 @@ pub enum GrabEnd {
     Removed,
 }
 
-/// The rows a grab wrote and never filled, once it is over, for every
-/// series it fed: its own, and each sibling series a pack routes files
-/// to (`grabbed_torrent_series`), whose pages showed those episodes as
-/// downloading too. Each `grabbed` row goes back to the file it
-/// displaced; what is left fails or is undone, as the grab ended.
+/// End the rows a finished grab wrote and never filled, for every series
+/// it fed: its own and each sibling a pack routes files to
+/// (`grabbed_torrent_series`). Each `grabbed` row goes back to the file it
+/// displaced; the rest fail or are undone, as the grab ended.
 ///
 /// Every way a grab ends without importing all it claimed comes here.
-/// The failing paths used to end the rows of the series the grab was
-/// recorded for and no other, so a pack that failed left its sibling
-/// series' episodes `grabbed` with nothing behind them, and every
-/// search skips an episode that reads as downloading.
+/// Ending only the grab's own series would leave siblings' episodes
+/// `grabbed` with nothing behind them, and every search skips those.
 pub async fn end_rows_of_grab(
     db: &SqlitePool,
     grab_id: i64,
@@ -1469,10 +1259,9 @@ pub async fn end_rows_of_grab(
     Ok(())
 }
 
-/// The file on disk for an episode is gone while a grab for it is
-/// still under way: the grab's `grabbed` row stays, and the row it
-/// displaced is forgotten, so a failure of the grab does not bring a
-/// deleted file's tag back.
+/// The episode's file is gone while a grab for it is under way: forget
+/// the displaced row so a failed grab doesn't bring a deleted file's tag
+/// back. The `grabbed` row stays.
 pub async fn forget_displaced_tag(
     db: &SqlitePool,
     series_id: i64,
@@ -1514,18 +1303,15 @@ pub async fn mark_file_history_removed(
     Ok(())
 }
 
-/// One history row as the library scan reads it: which release a file
-/// of the episode came from, and what the file was called once
-/// imported. `file_name` holds the release title until the import
-/// writes the library file's name over it, so only a row that reached
-/// `completed` names a file that was on disk.
+/// One history row as the library scan reads it. `file_name` holds the
+/// release title until the import, so only a `completed` row names a
+/// file that was on disk.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct FileRecord {
     pub episode_number: i32,
     pub release_title: String,
     pub file_name: String,
-    /// The imported file's own size for a single-file grab; the whole
-    /// download's for a batch.
+    /// The file's size, or the whole download's for a batch.
     pub size_bytes: i64,
     pub is_batch: bool,
     pub state: String,
@@ -1552,8 +1338,7 @@ pub async fn file_records_for_series(
     Ok(by_episode)
 }
 
-/// Whether an episode's tag row describes a file that landed
-/// (`completed`), rather than a grab under way or one that failed.
+/// Whether an episode's tag row is `completed` (a file that landed).
 pub async fn is_completed(db: &SqlitePool, series_id: i64, episode_number: i32) -> bool {
     sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM episode_quality_tags \
@@ -1580,14 +1365,13 @@ pub async fn history_row(
     .await
 }
 
-/// Mark a grab history entry as failed, and with it the episode's tag
-/// when that grab wrote it: the file's own tag comes back when the grab
-/// had displaced one, and a tag a later grab wrote is left alone.
+/// Mark a grab history entry failed, and the episode's tag with it when
+/// that grab wrote it: a displaced file tag comes back, and a tag a later
+/// grab wrote is left alone.
 pub async fn mark_grab_failed(
     db: &SqlitePool,
     history_id: i64,
 ) -> Result<(i64, i32, String), sqlx::Error> {
-    // Fetch series_id, episode_number, release_title before marking failed.
     let row = sqlx::query(
         "SELECT series_id, episode_number, release_title FROM episode_grab_history WHERE id = ?",
     )
@@ -1604,9 +1388,8 @@ pub async fn mark_grab_failed(
         .execute(&mut *tx)
         .await?;
 
-    // Only the tag this grab wrote. It used to be the episode's tag
-    // whatever it described, which failed the tag of a later grab and
-    // of a file already in the library.
+    // Only the tag this grab wrote (by release title), never a later
+    // grab's or a library file's.
     restore_displaced_tags(&mut tx, series_id, &release_title, Some(&[episode_number])).await?;
     sqlx::query(
         "UPDATE episode_quality_tags SET state = 'failed', updated_at = CURRENT_TIMESTAMP
@@ -1622,12 +1405,10 @@ pub async fn mark_grab_failed(
     Ok((series_id, episode_number, release_title))
 }
 
-/// The per-episode form of [`mark_grab_failed_for_release`] (issue
-/// #246): fail only the `grabbed` history and tag rows this release
-/// wrote for `episodes`. The import's same-episodes refusal uses it,
-/// because a batch can refuse one file while its other files land in
-/// the same pass, and the release-wide form would fail rows that
-/// `mark_completed` (which only promotes `grabbed`) is about to need.
+/// [`mark_grab_failed_for_release`] for `episodes` only. A batch can
+/// refuse one file while its others land in the same pass, and the
+/// release-wide form would fail rows `mark_completed` (which promotes
+/// only `grabbed`) is about to need.
 pub async fn mark_grab_failed_for_episodes(
     db: &SqlitePool,
     series_id: i64,
@@ -1694,20 +1475,18 @@ pub async fn grabbed_episodes_for_release(
     .await
 }
 
-/// Misgrab guardrails: fail every `grabbed` history row this release
-/// wrote for the series (the grab's own episodes plus any auto-expand
-/// backfill) and the matching quality tags, keyed by release title
-/// rather than history id because the sweep holds the grab row, not
-/// the history ids.
+/// Fail every `grabbed` history row this release wrote for the series
+/// (auto-expand backfill included) and its matching tags. Keyed by
+/// release title because callers hold the grab row, not history ids.
 pub async fn mark_grab_failed_for_release(
     db: &SqlitePool,
     series_id: i64,
     release_title: &str,
 ) -> Result<u64, sqlx::Error> {
-    // `BEGIN IMMEDIATE`: the read below comes before the writes, and a
-    // deferred transaction that has read is refused the write lock at
-    // once when another connection wrote meanwhile. The callers ignore
-    // the error, so the rows would stay `grabbed`.
+    // `BEGIN IMMEDIATE`: the read comes before the writes, and a deferred
+    // transaction that has read is refused the write lock at once if
+    // another connection wrote meanwhile. Callers ignore the error, so
+    // the rows would stay `grabbed`.
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let episodes: Vec<i32> = sqlx::query_scalar(
         "SELECT episode_number FROM episode_grab_history \
@@ -1725,11 +1504,10 @@ pub async fn mark_grab_failed_for_release(
     .bind(release_title)
     .execute(&mut *tx)
     .await?;
-    // Only the tag rows this release wrote: a later grab that took the
-    // episode over owns its row now, and failing it left that grab's
-    // imported file tagged `failed` (`mark_completed` promotes
-    // `grabbed` rows only). A row that had displaced a file's tag gets
-    // that tag back instead of `failed`.
+    // Only the tag rows this release wrote: failing a later grab's row
+    // would leave its imported file tagged `failed` (`mark_completed`
+    // promotes `grabbed` only). A row that displaced a file's tag gets
+    // that tag back instead.
     restore_displaced_tags(&mut tx, series_id, release_title, None).await?;
     for ep in episodes {
         sqlx::query(
@@ -1755,38 +1533,32 @@ pub struct GrabbedRowWithNoDownload {
     pub release_title: String,
     pub pinned: bool,
     /// A grab of the row's release was imported for the series. The row
-    /// is then dead only when the import left no file for the episode,
-    /// which the caller has to look at the folder for.
+    /// is then dead only if the import left no file for the episode,
+    /// which only the folder tells.
     pub behind_imported: bool,
     /// A grab of the row's release failed for the series.
     pub behind_failed: bool,
 }
 
-/// How long a `grabbed` row is left alone by
-/// [`grabbed_rows_with_no_download`] after it was last written. The
-/// classify scan, Reclassify and Library Import write a row as
-/// `grabbed` and complete it a statement later, and a grab's tag rows
-/// can be a moment ahead of its routes.
+/// How long [`grabbed_rows_with_no_download`] leaves a freshly written
+/// `grabbed` row alone. Some writers complete a `grabbed` row a statement
+/// later, and a grab's tag rows can be a moment ahead of its routes.
 pub const GRABBED_ROW_SETTLE_SECS: i64 = 600;
 
-/// Every `grabbed` tag row that no download stands behind: nothing is
-/// `pending` that could still fill it. One series, or with `None` the
-/// whole library, in one query.
+/// Every `grabbed` tag row with nothing `pending` that could still fill
+/// it. One series, or the whole library with `None`.
 ///
-/// A row is left alone, and not listed, while any grab under way
+/// A row is not listed while any pending grab
 ///
-/// * carries its release title, for whichever series (a pack's routes
-///   are written after its rows);
+/// * carries its release title, for any series (a pack's routes are
+///   written after its rows);
 /// * is for its series and names its episode, or names none (a grab
 ///   joined under another title, a row written ahead of the client's
 ///   answer, a pack read by its files);
 /// * routes files to its series.
 ///
-/// So a row whose import is under way is never listed: that import's
-/// grab is `pending` until it has written its rows. What is listed is
-/// what the one-time repairs below looked for, plus a row behind an
-/// imported grab, which they had to leave: only the folder says whether
-/// the import left a file for the episode.
+/// So a row whose import is under way is never listed: that grab stays
+/// `pending` until it has written its rows.
 pub async fn grabbed_rows_with_no_download(
     db: &SqlitePool,
     series_id: Option<i64>,
@@ -1833,29 +1605,25 @@ pub async fn grabbed_rows_with_no_download(
     .await
 }
 
-/// One-time repair of rows left wrong by grabs that ended before a
-/// grab's end put its episode's tag right (`schema_migrations` id
-/// `tags_of_ended_grabs_v1`, run from `migrations`). Three shapes:
+/// One-time repair (`schema_migrations` id `tags_of_ended_grabs_v1`) of
+/// rows left wrong by grabs that ended before grab endings fixed their
+/// tags. Three shapes:
 ///
 /// * A `grabbed` history row whose grab is over (no `pending` or
 ///   `imported` grab of that release for the series, and one that
-///   failed or was removed or replaced): cancelling or blocklisting a
-///   pack from one episode left its other episodes this way for good.
-///   It becomes `failed` or `removed`, as the grab did.
-/// * A `grabbed` tag row in the same position. With nothing behind it
-///   the Wanted page and every search skipped the episode as
-///   "downloading". It becomes `failed`, or is deleted when the grab
-///   was removed and no file is known for the episode.
-/// * A `failed` tag row on an episode that has a `completed` history
-///   row: a failed upgrade's quality on the file that is still on
-///   disk, which read as at the cutoff and was never upgraded again.
-///   The row is rebuilt from that history row, classified by the
-///   release title it holds, as the grab was. (With source and
-///   resolution left empty for the classify sweep, the label was
-///   written over as Unknown on the next start, for good where
-///   post-processing is off and there is no file to classify.) A
-///   pinned row keeps its classification and gets only its `completed`
-///   state back.
+///   failed, was removed or was replaced). It becomes `failed` or
+///   `removed`, as the grab did.
+/// * A `grabbed` tag row in the same position, which every search
+///   skipped as downloading. It becomes `failed`, or is deleted when the
+///   grab was removed and no file is known for the episode.
+/// * A `failed` tag row on an episode with a `completed` history row: a
+///   failed upgrade's quality on the file still on disk, which read as
+///   at the cutoff. The row is rebuilt from that history row and
+///   classified by its release title, as the grab was. Leaving source
+///   and resolution empty for the classify sweep is not enough: the
+///   sweep writes Unknown, for good where there is no file to classify.
+///   A pinned row keeps its classification and gets only `completed`
+///   back.
 pub async fn repair_tags_of_ended_grabs(db: &SqlitePool) -> Result<(), sqlx::Error> {
     use crate::models::group_source_map::{
         ensure_schema_migrations_table, mark_migration_applied, migration_already_applied,
@@ -1991,12 +1759,9 @@ pub async fn repair_tags_of_ended_grabs(db: &SqlitePool) -> Result<(), sqlx::Err
     tx.commit().await
 }
 
-/// One-time repair (`schema_migrations` id `grabbed_tags_with_no_grab_v1`,
-/// run from `migrations`) of `grabbed` tag rows with no grab behind them.
-/// The daily upgrade search and RSS wrote them for a pack that was
-/// already downloading for another series: nothing was recorded for this
-/// one, nothing cleared the rows, and every search skips a `grabbed`
-/// episode. They are cleared as a cancelled grab's are.
+/// One-time repair (`schema_migrations` id `grabbed_tags_with_no_grab_v1`)
+/// of `grabbed` tag rows with no grab behind them, which every search
+/// skips. They are cleared as a cancelled grab's are.
 ///
 /// A row is left alone while something may stand behind it: a grab of its
 /// release, under way or imported, for the series or routed to it; or any
@@ -2081,22 +1846,13 @@ mod tests {
         }
     }
 
-    /// Regression: `mark_grab_history_removed` must flip the latest
-    /// `completed` row to `removed`. Earlier the deletion path only
-    /// ran an UPDATE filtered by `state = 'grabbed'`, which left the
-    /// post-processed `completed` row stuck in `completed` state in
-    /// the Grab History modal forever after the user removed the file.
-    /// Reproduced against `data/ryokan.db`'s ep 12 of Mob Psycho III.
+    /// A `completed` row flips too, and only the newest one.
     #[tokio::test]
     async fn mark_grab_history_removed_flips_latest_completed_row() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let sid = seed_series(&db).await;
 
-        // Seed two history rows for episode 5: an older `completed`
-        // (from a re-grab cycle) plus the latest `completed`. The
-        // helper should only flip the latest, leaving the older
-        // historical entry untouched.
         sqlx::query(
             "INSERT INTO episode_grab_history
                 (series_id, episode_number, quality_tag, release_title, state, grabbed_at)
@@ -2139,15 +1895,8 @@ mod tests {
         assert_eq!(states[1].1, "removed", "latest row flips to removed");
     }
 
-    /// Regression: an in-flight grab must surface a non-empty `state`
-    /// through `get_for_series`. `record_grab` upserts the current tag as
-    /// `state = 'grabbed'`; the series-page handler clones that into the
-    /// episode's `quality_state` (the grab-tag branch in
-    /// `handlers/library/pages`), and `series.js`'s poll loop clears the
-    /// progress bar whenever `quality_state` comes back empty. If the
-    /// loader's SELECT ever dropped the `state` column or mis-keyed the
-    /// row by episode, an actively-downloading episode would flash to
-    /// "Missing" mid-download. See the PR #170 review + fix 863a0b8.
+    /// An in-flight grab reads back as `grabbed`: the series page's poll
+    /// shows an empty state as Missing mid-download.
     #[tokio::test]
     async fn grabbed_episode_has_nonempty_state_via_loader() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -2177,22 +1926,12 @@ mod tests {
         );
     }
 
-    /// Companion to `mark_grab_history_removed_flips_latest_completed_row`
-    /// — pins the same `state IN ('grabbed', 'completed')` filter
-    /// broadening on the bulk-removal path. Earlier the WHERE clause
-    /// was `state = 'grabbed'` only, so a `clear_tags_for_removal`
-    /// call landing AFTER post-processing had advanced a history row
-    /// to `completed` left the row stuck at `completed` in the
-    /// Grab History modal.
     #[tokio::test]
     async fn clear_tags_for_removal_flips_completed_history_to_removed() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let sid = seed_series(&db).await;
 
-        // Pre-seed an `episode_grab_history` row in `state = 'completed'`
-        // — the pre-fix WHERE clause would skip this; the broadened
-        // clause must flip it.
         sqlx::query(
             "INSERT INTO episode_grab_history
                 (series_id, episode_number, quality_tag, release_title, state, grabbed_at)
@@ -2226,9 +1965,7 @@ mod tests {
         );
     }
 
-    /// Bug A: clear_tags_for_removal previously deleted every row
-    /// regardless of manual_override. Blocklisting a release would
-    /// silently destroy a user's pinned classification.
+    /// Blocklisting a release must not destroy a pinned classification.
     #[tokio::test]
     async fn clear_tags_for_removal_preserves_manual_override() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -2250,9 +1987,7 @@ mod tests {
         assert_eq!(tag.resolution, "1080p");
     }
 
-    /// Bug A: clear_episode_tag previously deleted every row
-    /// regardless of manual_override. Deleting a file on disk would
-    /// silently destroy a pinned classification.
+    /// Deleting a file must not destroy a pinned classification.
     #[tokio::test]
     async fn clear_episode_tag_preserves_manual_override() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -2269,19 +2004,14 @@ mod tests {
         assert!(tags.contains_key(&1), "manual_override row was wiped");
     }
 
-    /// PR #35 review: pin an episode's classification, then delete the
-    /// file on disk. The pin must survive (classification columns
-    /// intact, manual_override stays 1) but `state` must clear so the
-    /// series-page `downloaded` flag (on_disk OR state == 'completed')
-    /// stops rendering a checkmark for a file that no longer exists.
+    /// A pinned row survives its file's deletion, but `state` clears so
+    /// the episode stops showing as downloaded.
     #[tokio::test]
     async fn clear_episode_tag_resets_state_on_pinned_row() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let sid = seed_series(&db).await;
 
-        // Grab + complete, then pin. record_grab writes state='grabbed'
-        // and the full classification; mark_completed flips to completed.
         let cls = synthetic_classification(Source::Web, Resolution::R1080p);
         record_grab(
             &db,
@@ -2302,13 +2032,10 @@ mod tests {
             .await
             .expect("pin override");
 
-        // Sanity: state should be 'completed' (set_manual_override
-        // upserts the row with state='completed' via its INSERT branch).
         let before = get_for_series(&db, sid).await.expect("get");
         assert!(before[&1].manual_override);
         assert_eq!(before[&1].state, "completed");
 
-        // User deletes the file on disk — the handler calls clear_episode_tag.
         clear_episode_tag(&db, sid, 1).await.expect("clear tag");
 
         let after = get_for_series(&db, sid).await.expect("get");
@@ -2322,8 +2049,7 @@ mod tests {
         );
     }
 
-    /// Bug B: clearing an override on an episode with no live grab
-    /// deletes the row entirely so the episode reads as missing.
+    /// Clearing a pin with no live grab deletes the row.
     #[tokio::test]
     async fn clear_manual_override_without_grab_deletes_row() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -2334,7 +2060,6 @@ mod tests {
             .await
             .expect("set manual override");
 
-        // No grab history — clearing must delete the row.
         set_manual_override(&db, sid, 1, "", "", false, false, "")
             .await
             .expect("clear manual override");
@@ -2346,16 +2071,14 @@ mod tests {
         );
     }
 
-    /// Bug B: clearing an override on an episode *with* a prior grab
-    /// reverts to the automatic classification rather than leaving
-    /// the pinned values in place with `manual_override = 0`.
+    /// Clearing a pin with a live grab reverts to that grab's
+    /// classification, not the pinned values.
     #[tokio::test]
     async fn clear_manual_override_with_grab_reverts_to_classification() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let sid = seed_series(&db).await;
 
-        // Record a WEB grab first so episode_grab_history has a live row.
         let web_cls = synthetic_classification(Source::Web, Resolution::R1080p);
         record_grab(
             &db,
@@ -2370,13 +2093,10 @@ mod tests {
         .await
         .expect("record grab");
 
-        // User pins it as BluRay.
         set_manual_override(&db, sid, 1, "BluRay", "1080p", false, false, "")
             .await
             .expect("set manual override");
 
-        // User clears the pin. Should fall back to a WEB-style
-        // classification derived from the release title, not stay as BluRay.
         set_manual_override(&db, sid, 1, "", "", false, false, "")
             .await
             .expect("clear manual override");
@@ -2390,10 +2110,7 @@ mod tests {
         );
     }
 
-    /// After bug B fix: a fresh record_grab after a set_manual_override
-    /// still respects the pin (the existing `WHERE manual_override = 0`
-    /// guard in record_grab). Defensive — the fix to Bug B's clearing
-    /// branch must not affect the pinned-vs-re-grab interaction.
+    /// A later grab leaves a pinned row's classification alone.
     #[tokio::test]
     async fn manual_override_still_wins_over_later_grab() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -2431,12 +2148,9 @@ mod tests {
         );
     }
 
-    /// Regression for the post-#63 field rename: the JSON field name
-    /// returned by `get_grab_history` must be `client_content_path`,
-    /// not the legacy `qbit_content_path`. The series modal's
-    /// `renderGrabHistory` reads `current.client_content_path` to
-    /// populate the "Output path" row, and a silent rename here
-    /// would hide the whole row with no UI signal.
+    /// The wire key is `client_content_path` (never the old
+    /// `qbit_content_path`): the episode modal reads it, and a rename
+    /// would hide the output path silently.
     #[test]
     fn grab_history_entry_serializes_client_content_path() {
         let entry = GrabHistoryEntry {
@@ -2459,8 +2173,6 @@ mod tests {
         };
         let v = serde_json::to_value(&entry).unwrap();
         assert_eq!(v["client_content_path"], "/downloads/Show - 01.mkv");
-        // The legacy field name must not re-appear as a shadow alias —
-        // there is only one wire key.
         assert!(v.get("qbit_content_path").is_none());
     }
 }
@@ -2481,10 +2193,8 @@ mod grab_history_state_tests {
         .unwrap()
     }
 
-    /// Regression: `episode_grab_history` has no `updated_at` column,
-    /// and the UPDATE used to set it, so the flip failed with "no such
-    /// column" and every caller's `let _ =` swallowed it. The upgrade
-    /// path's "replaced" chain never showed in the episode modal.
+    /// `episode_grab_history` has no `updated_at` column; setting it fails
+    /// the UPDATE, and callers ignore the error.
     #[tokio::test]
     async fn mark_grab_history_replaced_flips_the_completed_row() {
         let db = in_memory_pool().await;
@@ -2735,10 +2445,9 @@ mod grab_history_state_tests {
             .unwrap()
     }
 
-    /// The grab-time upsert replaces the episode's one tag row, so a
-    /// failed upgrade used to leave the file on disk tagged with the
-    /// quality of the release that never landed: at the cutoff, and
-    /// never upgraded again.
+    /// A failed upgrade must not leave the file tagged with the quality
+    /// of the release that never landed (at the cutoff, never upgraded
+    /// again).
     #[tokio::test]
     async fn a_failed_upgrade_gives_the_file_its_tag_back() {
         let db = in_memory_pool().await;
@@ -2771,8 +2480,6 @@ mod grab_history_state_tests {
         assert_eq!(tag_of(&db, sid, 4).await.unwrap().0, "failed");
     }
 
-    /// Failing one history row used to fail the episode's tag whichever
-    /// release it described.
     #[tokio::test]
     async fn failing_a_grab_leaves_a_later_grabs_tag_alone() {
         let db = in_memory_pool().await;
@@ -2871,10 +2578,9 @@ mod grab_history_state_tests {
         .unwrap()
     }
 
-    /// Databases written before a grab's end put its episode's tag
-    /// right hold the rows those ends left: a failed upgrade's quality
-    /// on the file still on disk, and `grabbed` rows of a pack that was
-    /// cancelled or blocklisted from one of its episodes.
+    /// Old databases hold a failed upgrade's quality on the file still
+    /// on disk, and `grabbed` rows of packs cancelled or blocklisted from
+    /// one of their episodes.
     #[tokio::test]
     async fn the_one_time_repair_puts_rows_of_ended_grabs_right() {
         let db = in_memory_pool().await;
@@ -2977,9 +2683,8 @@ mod grab_history_state_tests {
         assert_eq!(tag_of(&db, sid, 1).await.unwrap().0, "failed");
     }
 
-    /// Review bug 5: a pack downloading for one library series left its
-    /// other series' episodes `grabbed` with no grab behind them, and
-    /// every search skips such an episode.
+    /// A pack downloading for one series left another series' episodes
+    /// `grabbed` with no grab behind them.
     #[tokio::test]
     async fn the_one_time_repair_clears_grabbed_rows_with_no_grab() {
         let db = in_memory_pool().await;
@@ -3110,8 +2815,7 @@ mod grab_history_state_tests {
     }
 
     /// A pack grabbed for one series routes files to a second. However
-    /// it ends, the rows it wrote for both end with it: a failed pack
-    /// used to leave the second series' episodes `grabbed` for good.
+    /// it ends, the rows it wrote for both end with it.
     #[tokio::test]
     async fn a_grab_that_ends_ends_its_rows_for_every_series_it_fed() {
         let db = in_memory_pool().await;
@@ -3153,11 +2857,9 @@ mod grab_history_state_tests {
         }
     }
 
-    /// RSS takes a `v2` beside the `v1` that is still downloading. The
-    /// episode has one tag row, the `v2`'s. When only the `v2` goes, the
-    /// row goes with it, and the episode is still on its way: the `v1`
-    /// holds it. Read off the tag row alone it was missing, and the
-    /// next search took a third release.
+    /// RSS takes a `v2` beside a `v1` still downloading, and the one tag
+    /// row is the `v2`'s. When only the `v2` goes, the row goes with it,
+    /// but the `v1` still holds the episode.
     #[tokio::test]
     async fn an_episode_is_downloading_while_a_grab_under_way_holds_it() {
         let db = in_memory_pool().await;
@@ -3203,12 +2905,10 @@ mod grab_history_state_tests {
         assert_eq!(all[&sid], std::collections::HashSet::from([1]));
     }
 
-    /// The rows a grab wrote are undone in one step. Cut between the
-    /// tag row and the history row (here by a failing statement; a stop
-    /// of Ryokan does the same), the tag was gone and the history row
-    /// said `grabbed` for good: whatever looks for a grab's leftovers
-    /// starts from the tag. The one-time repair then recorded itself as
-    /// done with that row still there.
+    /// A grab's rows are undone in one transaction. Cut between the tag
+    /// row and the history row (here by a failing statement), the history
+    /// row would stay `grabbed` for good, since every search for a grab's
+    /// leftovers starts from the tag.
     #[tokio::test]
     async fn a_grabs_rows_are_undone_whole_or_not_at_all() {
         let db = in_memory_pool().await;
@@ -3246,9 +2946,8 @@ mod grab_history_state_tests {
         );
     }
 
-    /// With post-processing off a finished download completes its
-    /// episodes' rows by number. The row of a `v2` that is still
-    /// downloading is that grab's until it ends, and stays `grabbed`
+    /// With post-processing off, a finished download completes rows by
+    /// episode number. A `v2` still downloading keeps its `grabbed` row
     /// when the `v1` finishes.
     #[tokio::test]
     async fn completing_an_episode_leaves_the_row_of_a_release_still_downloading() {

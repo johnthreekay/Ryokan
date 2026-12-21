@@ -2,31 +2,25 @@
 //!
 //! - `X-Content-Type-Options: nosniff`: browsers use the declared
 //!   content type instead of guessing one.
-//! - `Referrer-Policy: same-origin`: links out (Nyaa, AniList, GitHub)
-//!   don't learn the instance's hostname or URLs like
-//!   `/library/import?session=...`. Never `no-referrer`: under that
-//!   policy browsers send `Origin: null` on POSTs, and the Origin-based
-//!   CSRF check in `handlers::auth` would reject every form. With
-//!   `same-origin` a same-origin POST keeps its real `Origin`.
-//! - `Content-Security-Policy: object-src 'none'; base-uri 'self'`:
-//!   no plugin embeds, no `<base>` rewriting of relative URLs. Scripts
-//!   and styles are deliberately unrestricted: the templates still
-//!   carry inline `<script>` blocks, `on...=` handlers and `hx-on`
-//!   attributes (htmx runs those through the `Function` constructor),
-//!   so a `script-src` policy needs those moved into JS files first.
-//! - `frame-ancestors` only when `RYOKAN_FRAME_ANCESTORS` is set.
-//!   Framing stays allowed by default because people embed *arr apps
-//!   in dashboards (Organizr, Homarr); the `SameSite=Lax` session
-//!   cookie already keeps a cross-site frame logged out.
-//! - `Cache-Control: no-store`: nothing is written to a browser's disk
-//!   cache or kept by a shared proxy. Secrets ride on ordinary
-//!   responses: the API-key reveal JSON, Settings tabs that render API
-//!   keys and client passwords into their forms, the calendar page's
-//!   keyed iCal URL, backup archives. A default catches the next one
-//!   too. Responses that are meant to be cached set their own value and
-//!   keep it: `/static` (`main.rs`), `/media/art`, the iCal feed
-//!   (`private`). Browsers generally skip the back/forward cache for
-//!   `no-store` pages, so Back re-requests the page.
+//! - `Referrer-Policy: same-origin`: links out don't learn the instance's
+//!   hostname or URLs. Never `no-referrer`: browsers then send
+//!   `Origin: null` on POSTs, and the Origin-based CSRF check in
+//!   `handlers::auth` would reject every form.
+//! - `Content-Security-Policy: object-src 'none'; base-uri 'self'`.
+//!   Scripts and styles are deliberately unrestricted: the templates
+//!   still carry inline `<script>` blocks, `on...=` handlers and `hx-on`
+//!   attributes (run through the `Function` constructor), which a
+//!   `script-src` policy would break.
+//! - `frame-ancestors` only when `RYOKAN_FRAME_ANCESTORS` is set. Framing
+//!   is allowed by default because people embed *arr apps in dashboards;
+//!   the `SameSite=Lax` session cookie keeps a cross-site frame logged
+//!   out.
+//! - `Cache-Control: no-store` by default, because secrets ride on
+//!   ordinary responses (the API-key reveal, Settings tabs showing the
+//!   keys Ryokan issues, the keyed iCal URL, backup archives). Responses
+//!   meant to be cached set their own: `/static`, `/media/art`, the iCal
+//!   feed. Browsers then skip the back/forward cache, so Back re-requests
+//!   the page.
 //!
 //! Each header is set only when the handler didn't set its own.
 
@@ -137,8 +131,8 @@ fn parse_frame_ancestors(raw: &str) -> FrameAncestors {
         }
     }
     let sources = match (none, sources.is_empty()) {
-        // `'none'` is only meaningful alone; next to other sources it
-        // contradicts them, so it is the entry that gets dropped.
+        // `'none'` next to other sources contradicts them, so it is the
+        // one dropped.
         (true, true) => "'none'".to_string(),
         (true, false) => {
             rejected.push("none".to_string());

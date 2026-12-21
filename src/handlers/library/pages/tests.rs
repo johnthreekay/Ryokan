@@ -48,13 +48,9 @@ fn empty_anime_detail(id: i64, title_english: &str, episodes: Option<i32>) -> an
     }
 }
 
-/// Issue #45: a BD release can partition a series into more files
-/// than AniList reports (Owarimonogatari S1 — AL says 12 eps, the
-/// [smol] BD has 13 files because it splits the 48-min aired ep 1
-/// back into two halves). Before the fix, `build_episodes` only
-/// looped 1..=ep_count, so file 13 was routed to disk by
-/// auto-expand but never rendered in the UI. The fix surfaces
-/// any on-disk file with ep > ep_count as its own row.
+/// A BD can split a series into more files than AniList counts
+/// (Owarimonogatari: AniList says 12, the [smol] BD has 13, the 48-minute
+/// episode 1 cut in two). A file past `ep_count` gets its own row.
 #[tokio::test]
 async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
     let db = sqlx::SqlitePool::connect("sqlite::memory:")
@@ -82,7 +78,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
     .await
     .expect("series upsert");
 
-    // Write 13 synthetic episode files — ep 13 exceeds AL's count.
+    // 13 files: episode 13 is past AniList's count.
     let media_root = unique_media_root("surface_beyond_count");
     let series_folder = media_root.join("Owarimonogatari");
     std::fs::create_dir_all(&series_folder).expect("create series dir");
@@ -91,7 +87,6 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
         std::fs::write(series_folder.join(&fname), b"x").expect("write ep file");
     }
 
-    // AL reports 12 eps (the on-air ep 1 was a 48-min merged episode).
     let detail = empty_anime_detail(21320, "Owarimonogatari", Some(12));
 
     let (episodes, on_disk_count, downloaded_count, _size, _monitored) = build_episodes(
@@ -104,7 +99,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
     )
     .await;
 
-    // Sorted desc by number, so ep 13 is first.
+    // Newest first, so episode 13 leads.
     assert_eq!(
         episodes.len(),
         13,
@@ -123,9 +118,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
     std::fs::remove_dir_all(&media_root).ok();
 }
 
-/// Regression guard: when every on-disk file falls within AL's
-/// ep_count, the surface-beyond-count pass must not duplicate rows
-/// the main loop already rendered.
+/// With every file inside the count, the overflow pass adds no duplicate.
 #[tokio::test]
 async fn build_episodes_does_not_duplicate_rows_when_disk_matches_count() {
     let db = sqlx::SqlitePool::connect("sqlite::memory:")
@@ -178,11 +171,8 @@ async fn build_episodes_does_not_duplicate_rows_when_disk_matches_count() {
     std::fs::remove_dir_all(&media_root).ok();
 }
 
-/// Issue #45 follow-up: during the download the overflow file isn't
-/// on disk yet, but auto-expand has already written a grab-tag row
-/// for it. `build_episodes` must surface that tag as a row (in
-/// 'grabbed' state) so the user sees the extra episode's download
-/// progress immediately — not just after post-processing runs.
+/// While the overflow file downloads, the grab tag auto-expand wrote shows
+/// as a `grabbed` row before post-processing runs.
 #[tokio::test]
 async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
     use crate::services::source::ClassificationResult;
@@ -212,9 +202,8 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
     .await
     .expect("series upsert");
 
-    // Write a grab tag for ep 13 (AL-overflow) — simulates what
-    // auto_expand::expand_from_files does when it backfills a tag
-    // for a parent file whose parsed ep exceeds AL's count.
+    // A grab tag for episode 13, as `auto_expand::expand_from_files`
+    // writes one for a file past AniList's count.
     crate::models::episode_tags::record_grab(
         &db,
         series_id,
@@ -228,8 +217,7 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
     .await
     .expect("record_grab for ep 13");
 
-    // Empty media root — torrent is still downloading, nothing
-    // has landed in the library folder yet.
+    // Empty media root: still downloading.
     let media_root = unique_media_root("surfaces_grab_tag_no_disk");
     let series_folder = media_root.join("Owarimonogatari");
     std::fs::create_dir_all(&series_folder).expect("create series dir");
@@ -265,18 +253,9 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
     std::fs::remove_dir_all(&media_root).ok();
 }
 
-// ── Pure-helper coverage ──────────────────────────────────────────
-//
-// The async/DB-bound `build_episodes` tests above pin the heaviest
-// user-visible flows. The helpers in this section are the small
-// pure functions the page renderers fan out to — they're the
-// load-bearing invariants every relation card / episode list /
-// size-display string passes through. None had unit tests before
-// this commit.
+// Pure helpers.
 
-/// Zero-init `RelatedEntry`. Tests mutate only the fields that
-/// matter to the case so the assertion focus is on what's being
-/// pinned, not on a wall of empty positional args.
+/// A zero-valued `RelatedEntry`; each test sets only the fields it pins.
 fn default_relation() -> anilist::RelatedEntry {
     anilist::RelatedEntry {
         id: 1,
@@ -295,8 +274,6 @@ fn default_relation() -> anilist::RelatedEntry {
     }
 }
 
-// ── format_relation_label ────────────────────────────────────────
-
 #[test]
 fn format_relation_label_known_types_get_friendly_names() {
     assert_eq!(format_relation_label("PREQUEL"), "Prequel");
@@ -307,15 +284,10 @@ fn format_relation_label_known_types_get_friendly_names() {
 
 #[test]
 fn format_relation_label_unknown_type_replaces_underscores() {
-    // AL adds new relation_type variants periodically (most
-    // recently `CONTAINS`). The fallback turns underscores into
-    // spaces so the new variant renders readably without a code
-    // change.
+    // A relation type AniList adds later reads with spaces for underscores.
     assert_eq!(format_relation_label("BRAND_NEW_TYPE"), "BRAND NEW TYPE");
     assert_eq!(format_relation_label(""), "");
 }
-
-// ── non_empty_or ──────────────────────────────────────────────────
 
 #[test]
 fn non_empty_or_uses_value_when_non_empty() {
@@ -324,33 +296,24 @@ fn non_empty_or_uses_value_when_non_empty() {
 
 #[test]
 fn non_empty_or_falls_back_on_whitespace() {
-    // Trim before the empty-check — `"   "` is a fallback case,
-    // not a value the user intended to display.
+    // Whitespace only counts as empty.
     assert_eq!(non_empty_or("", "fallback"), "fallback");
     assert_eq!(non_empty_or("   ", "fallback"), "fallback");
     assert_eq!(non_empty_or("\t\n", "fallback"), "fallback");
 }
 
-// ── preferred_title ──────────────────────────────────────────────
-
 #[test]
 fn preferred_title_prefers_english_then_romaji_then_native() {
-    // Order is fixed: english > romaji > native. A regression in
-    // the priority would break every "Show: <title>" label across
-    // the UI.
+    // English, then romaji, then native.
     assert_eq!(preferred_title("Eng", "Rom", "Nat"), "Eng");
     assert_eq!(preferred_title("", "Rom", "Nat"), "Rom");
     assert_eq!(preferred_title("", "", "Nat"), "Nat");
     assert_eq!(preferred_title("", "", ""), "");
 }
 
-// ── format_size ──────────────────────────────────────────────────
-
 #[test]
 fn format_size_zero_returns_empty_string() {
-    // The "size unknown / not yet measured" sentinel renders blank
-    // rather than `"0 MiB"` which would clutter every ungrabbed
-    // episode row.
+    // Unknown size renders blank, not "0 MiB".
     assert_eq!(format_size(0), "");
 }
 
@@ -383,13 +346,11 @@ fn format_size_uses_gib_at_or_above_1_gib() {
     assert_eq!(format_size(20 * 1024 * 1024 * 1024), "20.0 GiB");
 }
 
-// ── relation_identity_key ────────────────────────────────────────
-
 #[test]
 fn relation_identity_key_prefers_the_anilist_id() {
-    // #292: two AniList entries can share a MAL id (Steel Ball Run's
-    // 1st STAGE and 2nd - 3rd STAGE, MAL 61469). Keyed on MAL, each
-    // dropped the other as a link to itself.
+    // Two AniList entries can share a MAL id (Steel Ball Run's 1st STAGE
+    // and 2nd - 3rd STAGE, MAL 61469). Keyed on MAL, each dropped the other
+    // as a link to itself.
     assert_eq!(relation_identity_key(190327, Some(61469)), "al:190327");
     assert_ne!(
         relation_identity_key(190327, Some(61469)),
@@ -426,8 +387,6 @@ fn same_relation_entry_crosses_providers_but_not_split_siblings() {
     assert!(!same_relation_entry((-5, Some(5)), (-6, Some(6))));
 }
 
-// ── relation_richness ────────────────────────────────────────────
-
 #[test]
 fn relation_richness_zero_for_empty_relation() {
     assert_eq!(relation_richness(&default_relation()), 0);
@@ -435,8 +394,7 @@ fn relation_richness_zero_for_empty_relation() {
 
 #[test]
 fn relation_richness_scores_each_field() {
-    // The formula awards: cover=4, format=2, status=2, episodes=1,
-    // title=1. Pin each via a relation that has only that field.
+    // cover 4, format 2, status 2, episodes 1, title 1: one field each.
     let mut cover_only = default_relation();
     cover_only.cover_url = "url".to_string();
     assert_eq!(relation_richness(&cover_only), 4);
@@ -460,9 +418,7 @@ fn relation_richness_scores_each_field() {
 
 #[test]
 fn relation_richness_treats_tba_as_missing() {
-    // AL emits "TBA" for unscheduled metadata; the richness
-    // function discounts it as "no signal" rather than counting
-    // it as present.
+    // AniList's "TBA" counts as no value.
     let mut tba = default_relation();
     tba.title_english = "Eng".to_string();
     tba.format = "TBA".to_string();
@@ -473,19 +429,16 @@ fn relation_richness_treats_tba_as_missing() {
 
 #[test]
 fn relation_richness_zero_episodes_does_not_count() {
-    // `episodes: Some(0)` (e.g., an unscheduled cour) contributes
-    // nothing — the gate is `> 0`.
+    // `Some(0)` contributes nothing.
     let mut zero_eps = default_relation();
     zero_eps.title_english = "Eng".to_string();
     zero_eps.episodes = Some(0);
     assert_eq!(relation_richness(&zero_eps), 1);
 }
 
-// ── merge_relation_metadata ──────────────────────────────────────
-
 #[test]
 fn merge_relation_metadata_keeps_primary_when_complete() {
-    // Primary has every field — fallback's data is never read.
+    // A complete primary never reads the fallback.
     let mut primary = default_relation();
     primary.title_english = "Eng".to_string();
     primary.title_romaji = "Rom".to_string();
@@ -512,7 +465,7 @@ fn merge_relation_metadata_keeps_primary_when_complete() {
 
 #[test]
 fn merge_relation_metadata_fills_empty_fields_from_fallback() {
-    // Primary missing every field — every fallback value lands.
+    // An empty primary takes every fallback value.
     let primary = default_relation();
     let mut fallback = default_relation();
     fallback.title_english = "Eng".to_string();
@@ -539,9 +492,7 @@ fn merge_relation_metadata_fills_empty_fields_from_fallback() {
 
 #[test]
 fn merge_relation_metadata_treats_tba_as_replaceable() {
-    // TBA is a placeholder, not data. Both the format and status
-    // arms have a `|| field == "TBA"` clause so a fallback with
-    // real metadata wins over a TBA primary.
+    // "TBA" is a placeholder: a fallback with real format and status wins.
     let mut primary = default_relation();
     primary.title_english = "Eng".to_string();
     primary.format = "TBA".to_string();
@@ -558,8 +509,7 @@ fn merge_relation_metadata_treats_tba_as_replaceable() {
 
 #[test]
 fn merge_relation_metadata_replaces_zero_episodes_with_fallback() {
-    // `episodes == Some(0)` is treated as "unknown" for merge
-    // purposes — same as `None`. A fallback with real data wins.
+    // `Some(0)` episodes is unknown, like `None`.
     let mut primary = default_relation();
     primary.title_english = "Eng".to_string();
     primary.format = "TV".to_string();
@@ -572,13 +522,9 @@ fn merge_relation_metadata_replaces_zero_episodes_with_fallback() {
     assert_eq!(merged.episodes, Some(12));
 }
 
-// ── episode_needs_kitsu_backfill ─────────────────────────────────
-
 #[test]
 fn episode_needs_kitsu_backfill_short_series_never_backfills() {
-    // 1-episode series (movies / OVAs) never trigger the Kitsu
-    // round-trip, even if Jikan returned nothing — the backfill
-    // overhead isn't worth it for one missing title.
+    // A one-episode series never asks Kitsu.
     for ep_count in [0, 1] {
         assert!(!episode_needs_kitsu_backfill(ep_count, |_| false));
     }
@@ -586,10 +532,8 @@ fn episode_needs_kitsu_backfill_short_series_never_backfills() {
 
 #[test]
 fn episode_needs_kitsu_backfill_under_tolerance_skips() {
-    // 12-episode series, 5 missing — under the 10-ep tolerance.
-    // Skip the backfill: Jikan/MAL is allowed to lag a handful of
-    // recent episodes on a still-airing show without forcing the
-    // Kitsu HTTP round-trip.
+    // 5 of 12 missing, within the tolerance of 10: MAL may lag an airing
+    // show by a few episodes.
     let missing_eps: std::collections::HashSet<i32> = (1..=5).collect();
     assert!(!episode_needs_kitsu_backfill(12, |ep| {
         !missing_eps.contains(&ep)
@@ -598,8 +542,7 @@ fn episode_needs_kitsu_backfill_under_tolerance_skips() {
 
 #[test]
 fn episode_needs_kitsu_backfill_over_tolerance_triggers() {
-    // 24-episode series, 11 missing — over the 10-ep tolerance.
-    // Backfill fires.
+    // 11 of 24 missing: past the tolerance.
     let missing_eps: std::collections::HashSet<i32> = (1..=11).collect();
     assert!(episode_needs_kitsu_backfill(24, |ep| {
         !missing_eps.contains(&ep)
@@ -608,44 +551,31 @@ fn episode_needs_kitsu_backfill_over_tolerance_triggers() {
 
 #[test]
 fn episode_needs_kitsu_backfill_complete_jikan_skips() {
-    // All titles present — no backfill needed.
     assert!(!episode_needs_kitsu_backfill(24, |_| true));
 }
 
-// ── should_persist_detail_cache (handlers/library/reconcile) ─────
-//
-// Tested here rather than in reconcile.rs because the helper is
-// private — keeping the test next to other library-handler
-// helpers means the suite has one obvious home.
+// should_persist_detail_cache (reconcile.rs), through its test wrapper.
 
 #[test]
 fn should_persist_detail_cache_sentinel_anilist_id_always_persists() {
-    // Negative anilist_id is the Jikan-fallback sentinel
-    // (-mal_id). For these rows the AL detail can never match
-    // (the row has no AL identity yet); the cache write is the
-    // only way the metadata-cache → relations chain ever
-    // populates. Always persist.
+    // A MAL-fallback row (-mal_id) has no AniList identity to match, so
+    // always persist.
     let detail = empty_anime_detail(123, "Show", None);
     assert!(super::super::reconcile::should_persist_detail_cache_for_test(-999, &detail));
-    // Zero anilist_id (theoretically impossible after the
-    // negative-ID-sentinel sweep, but defensive) also persists.
     assert!(super::super::reconcile::should_persist_detail_cache_for_test(0, &detail));
 }
 
 #[test]
 fn should_persist_detail_cache_real_anilist_id_requires_match() {
     let detail = empty_anime_detail(42, "Show", None);
-    // Match → persist.
     assert!(super::super::reconcile::should_persist_detail_cache_for_test(42, &detail));
-    // Mismatch → don't persist (the detail is for a different AL entry).
     assert!(
         !super::super::reconcile::should_persist_detail_cache_for_test(
             42,
             &empty_anime_detail(99, "Show", None)
         )
     );
-    // Detail.id = 0 → don't persist (defensive, matches the
-    // `id > 0` guard the AL parse path enforces).
+    // A zero detail id never persists.
     assert!(
         !super::super::reconcile::should_persist_detail_cache_for_test(
             42,
@@ -653,8 +583,6 @@ fn should_persist_detail_cache_real_anilist_id_requires_match() {
         )
     );
 }
-
-// ── normalize_system_tab (handlers/system) ───────────────────────
 
 #[test]
 fn normalize_system_tab_known_tabs_pass_through() {
@@ -682,40 +610,21 @@ fn normalize_system_tab_retired_help_and_scoring_fall_back_to_the_default() {
 
 #[test]
 fn series_template_title_cell_is_always_clickable() {
-    // Pins that the title-cell fallback (every row without a title)
-    // renders as a clickable `ep-title-btn` button, never an
-    // unclickable `<span class="ep-missing-text">` standalone.
-    //
-    // History: the original tag-overflow fix (b959c0c) widened a guard
-    // to include `quality_state` and `downloaded`, but missed
-    // main-loop rows where empty-title placeholder rows in
-    // `series_episode_metadata` had promoted ep_count past the real
-    // aired count (the One Piece 1157-1160 case — Jikan / Kitsu
-    // hadn't seen the eps yet, the metadata-sync wrote
-    // `source="series"` placeholders, which inflated cached_eps.len()
-    // and pushed those rows into the main 1..=ep_count loop with no
-    // tag, no disk file, no title → branch 3 → unclickable).
-    //
-    // Collapsing branches 2 and 3 makes this whole class of bug
-    // impossible: every title-less row goes through the same
-    // button. The grab-history modal renders fine on empty data
-    // (the JS at series.js:145 covers the missing bits).
+    // Every title-less row renders inside the clickable `ep-title-btn`,
+    // never as a standalone `ep-missing-text` span (rows past the real
+    // aired count with placeholder metadata once landed there,
+    // unclickable).
     let template = include_str!("../../../../templates/series.html");
-    // Pin: the title-less span lives inside the title-cell button,
-    // whose clicks the row listener in series_episode_actions.js takes.
-    // The very next line after its open tag (after the comment that
-    // trims the whitespace between them) being our span proves the span
-    // is wrapped by a button.
+    // The span sits right inside the button's open tag (after the
+    // whitespace-trimming comment), whose clicks the row listener in
+    // series_episode_actions.js takes.
     let inside_button = "<button class=\"ep-title-btn ep-title-none\">\n                            {#- -#}\n                            <span class=\"ep-missing-text\">Episode {{ ep.number }}</span>";
     assert!(
         template.contains(inside_button),
         "series.html must keep the title-less row's `<span class=\"ep-missing-text\">Episode N</span>` immediately inside an `ep-title-btn` button so the row is clickable for grab history"
     );
-    // Pin: there's no second `<span class="ep-missing-text">Episode {{ ep.number }}</span>`
-    // outside the button — we expect exactly one occurrence in the
-    // whole template, and it's the one inside the button. A
-    // standalone duplicate would be the unclickable branch we
-    // removed.
+    // Exactly one such span in the template: a second would be the
+    // unclickable standalone branch.
     let occurrences = template
         .matches("<span class=\"ep-missing-text\">Episode {{ ep.number }}</span>")
         .count();
@@ -727,8 +636,6 @@ fn series_template_title_cell_is_always_clickable() {
 
 #[test]
 fn normalize_system_tab_unknown_or_missing_defaults_to_logs() {
-    // Logs is the safest landing — the user can always see what's
-    // going on from the logs tab.
     assert_eq!(
         crate::handlers::system::normalize_system_tab_for_test(None),
         "logs"
@@ -751,10 +658,8 @@ fn misgrabs_tab_is_recognized() {
     );
 }
 
-/// A season in progress whose provider has no episode list (every air
-/// date blank): the airing schedule says which episodes have aired, so
-/// the ones before the next slot are missing, not unaired. They all
-/// read as unaired when only the series status was asked.
+/// A season in progress with no dated episode list: the airing schedule
+/// says which episodes have aired, so those are missing, not unaired.
 #[tokio::test]
 async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() {
     let db = sqlx::SqlitePool::connect("sqlite::memory:")
@@ -848,10 +753,9 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
     std::fs::remove_dir_all(&media_root).ok();
 }
 
-/// A late-night episode airs on the UTC day before its date in Japan.
-/// The schedule has its exact time, so once that has passed the episode
-/// is missing, not unaired; and an evening episode dated today is still
-/// unaired until its slot comes.
+/// A late-night episode airs on the UTC day before its date in Japan. Past
+/// its slot's exact time it is missing; an evening episode dated today
+/// stays unaired until its slot.
 #[tokio::test]
 async fn an_airing_slot_decides_before_the_provider_date() {
     let db = sqlx::SqlitePool::connect("sqlite::memory:")
@@ -929,7 +833,7 @@ async fn an_airing_slot_decides_before_the_provider_date() {
     std::fs::remove_dir_all(&media_root).ok();
 }
 
-// ── The library grid ──
+// The library grid
 
 async fn library_page(state: &crate::AppState, sort: Option<&str>) -> String {
     index(
@@ -943,9 +847,8 @@ async fn library_page(state: &crate::AppState, sort: Option<&str>) -> String {
     .0
 }
 
-/// The card lost its tag row in the redesign, the user's own score
-/// with it, while the Sort menu kept "My score": the grid could be
-/// put in an order no card explained.
+/// The card shows the user's score while sorted by it, so the order is
+/// explained.
 #[tokio::test]
 async fn cards_show_the_user_s_score_only_while_sorted_by_it() {
     let db = crate::test_support::in_memory_pool().await;
@@ -988,8 +891,7 @@ async fn cards_show_the_user_s_score_only_while_sorted_by_it() {
     }
 }
 
-/// A grab ahead of the first air date has no "N of M aired" to give;
-/// the rewritten label said "0 of 0 aired episodes on disk".
+/// A grab ahead of the first air date has no "N of M aired" to give.
 #[tokio::test]
 async fn a_download_before_anything_has_aired_is_just_downloading() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1054,12 +956,10 @@ async fn seed_counted(
     id
 }
 
-/// What "missing" means on a card, and what the Filter menu's Missing
-/// episodes keeps. Two things were wrong: a series with a download in
-/// flight dropped out of the filter (it went by the bar's color, and
-/// purple outranks red), and a series whose missing episodes nobody had
-/// asked for (everything before the join point under `future`) was red
-/// and listed, while the Wanted page had nothing for it.
+/// What "missing" means on a card and in the Filter menu: a monitored aired
+/// episode not here. A series with a download in flight still counts (not
+/// by the bar's color), and one whose missing episodes nobody asked for
+/// isn't red, matching Wanted.
 #[tokio::test]
 async fn missing_goes_by_monitored_episodes_whatever_the_bar_shows() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1112,11 +1012,9 @@ async fn missing_goes_by_monitored_episodes_whatever_the_bar_shows() {
     );
 }
 
-/// A card counts against every episode of an ended series, dated in the
-/// cached episode list or not. MAL lists Suzumiya Haruhi no Yuuutsu
-/// (2009) as 14 episodes and AniList as 28, so 14 rows had dates: with
-/// all 28 here the card read "28 of 14", and with none here only 14
-/// counted as missing. A series still airing keeps going by its dates.
+/// A card counts every episode of an ended series, dated or not. MAL lists
+/// Suzumiya Haruhi no Yuuutsu (2009) as 14 episodes and AniList as 28, so
+/// only 14 had dates. A series still airing goes by its dates.
 #[tokio::test]
 async fn an_ended_series_card_counts_every_episode_dated_or_not() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1171,9 +1069,8 @@ async fn an_ended_series_card_counts_every_episode_dated_or_not() {
     );
 }
 
-/// f25: a file numbered past the series' count (a bundled `S01E13` OVA)
-/// counted as one of its twelve, so eleven episodes and the extra read
-/// as complete.
+/// A file numbered past the series' count (a bundled `S01E13` OVA) is not
+/// one of its twelve.
 #[tokio::test]
 async fn a_card_counts_the_series_own_episodes_only() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1203,10 +1100,10 @@ async fn a_card_counts_the_series_own_episodes_only() {
     assert!(page.contains("11 of 12 aired episodes"), "{page}");
 }
 
-/// A sequel kept under its own season, by the page and by its card: its
-/// `S02Exx` files are its episodes. One whose season nothing gives keeps
-/// reading as missing on the page, and its card does not say that
-/// anything wanted is: Wanted lists nothing for it.
+/// A sequel kept under its own season: its `S02Exx` files are its
+/// episodes, on the page and the card. One whose season nothing gives
+/// reads missing on the page, and its card says nothing wanted is missing,
+/// as Wanted does.
 #[tokio::test]
 async fn a_sequel_s_own_season_files_are_its_episodes_on_the_page_and_the_card() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1258,9 +1155,8 @@ async fn a_sequel_s_own_season_files_are_its_episodes_on_the_page_and_the_card()
     assert!(!page.contains("Missing episodes, monitored"), "{page}");
 }
 
-/// A finished series no provider has given an episode count for has
-/// nothing to count against. The bar said "Ended: all 0 episodes
-/// downloaded", in green, with nothing on disk.
+/// A finished series with no episode count has nothing to count against,
+/// not "Ended: all 0 episodes downloaded".
 #[tokio::test]
 async fn a_finished_series_with_no_episode_count_is_not_called_complete() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1272,7 +1168,7 @@ async fn a_finished_series_with_no_episode_count_is_not_called_complete() {
     assert!(!page.contains("card-progress-ended"), "{page}");
 }
 
-// ── One title, in the saved language ──
+// One title, in the saved language
 
 /// The text of every element opened by `open`, up to the next `close`,
 /// whitespace trimmed.
@@ -1285,9 +1181,8 @@ fn texts_after<'a>(page: &'a str, open: &str, close: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// A title is drawn once, in the saved `title_language`, on an episode
-/// row and a library card. They used to carry all three languages, one
-/// span each, and CSS hid two: 1,180 triplets on One Piece's page.
+/// A title is drawn once, in the saved `title_language`, on an episode row
+/// and a library card, not three spans with two hidden by CSS.
 #[tokio::test]
 async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1357,8 +1252,7 @@ async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
         assert_eq!(rows, vec!["Stored 2", want_ep], "{lang}: episode rows");
 
         let library = library_page(&state, None).await;
-        // The tooltip is the title the card shows, in that language
-        // too. It was the stored title whatever the setting said.
+        // The tooltip is the card's title, in that language too.
         let cards = texts_after(
             &library,
             &format!("<p class=\"series-title\" title=\"{want}\">"),
@@ -1373,9 +1267,8 @@ async fn episode_rows_and_cards_carry_one_title_in_the_saved_language() {
     }
 }
 
-/// An episode row draws its icons (bookmark, status, the three actions)
-/// as CSS masks, so it holds no `<svg>`: five inline icons a row were
-/// half the elements of One Piece's 1,180-row page.
+/// An episode row draws its icons as CSS masks, with no `<svg>`: inline
+/// icons were half the elements of One Piece's 1,180-row page.
 #[tokio::test]
 async fn episode_rows_hold_no_svg() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1417,13 +1310,10 @@ async fn episode_rows_hold_no_svg() {
     );
 }
 
-/// The episode rows carry no whitespace between their tags: the
-/// template's indentation, repeated over One Piece's 1,180 rows, was a
-/// third of the page and some 25,000 text nodes. The space that shows
-/// before a review label stays; the three action buttons are spaced by
-/// their margin (pages/series.css), with no space between them. A
-/// synopsis surely longer than its four lines draws its More button
-/// shown.
+/// The episode rows carry no whitespace between tags: the indentation over
+/// One Piece's 1,180 rows was a third of the page. The space before a review
+/// label stays; the action buttons are spaced by margin (pages/series.css).
+/// A synopsis surely longer than four lines draws its More button shown.
 #[tokio::test]
 async fn episode_rows_hold_no_whitespace_between_tags() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1523,20 +1413,15 @@ async fn episode_rows_hold_no_whitespace_between_tags() {
     );
 }
 
-/// An episode row carries no attribute a script or the browser can do
-/// without: the bookmark has no hx-* attributes (one listener in
-/// series_episode_actions.js posts its clicks; htmx set up each of One
-/// Piece's 1,180 bookmarks on its own), no button has an onclick (one
-/// listener takes the row's clicks), the status cell draws its icon
-/// with no span inside, no button has `type` (the table is in no form)
-/// or an `aria-label` that repeats its title, and the title button
-/// keeps no copy of the file's name, size or presence (the dialog
-/// reads the row's cells). The title is the button's own
-/// text, a cell with no tag says Missing or Unaired in its own text,
-/// and a row with no file has an empty File name cell. The two search
-/// buttons are named by their titles, which name the episode; the
-/// script keeps the auto search's as its label before a search
-/// rewrites the title (tests/browser/series-rows.spec.js).
+/// An episode row carries no attribute it can do without: no hx-* on the
+/// bookmark (one listener in series_episode_actions.js posts its clicks),
+/// no onclick (one listener takes the row's clicks), no span inside the
+/// status cell, no button `type` (the table is in no form), no
+/// `aria-label` repeating a title, and no copy of the file's name, size or
+/// presence on the title button (the dialog reads the row's cells). A cell
+/// with no tag says Missing or Unaired in its own text, and a row with no
+/// file has an empty File name cell. The search buttons are named by their
+/// titles (tests/browser/series-rows.spec.js).
 #[tokio::test]
 async fn episode_rows_carry_no_redundant_attributes_or_elements() {
     let db = crate::test_support::in_memory_pool().await;
@@ -1642,9 +1527,8 @@ fn disk_file(name: &str, first: i32, last: i32, season: Option<i32>) -> media::E
     }
 }
 
-/// The episode table's disk lookup is built once, and answers exactly
-/// what the per-episode scan did: the first own-season file in scan
-/// order that holds the episode.
+/// The episode table's disk lookup answers what a per-episode scan would:
+/// the first own-season file in scan order that holds the episode.
 #[test]
 fn disk_lookup_keeps_the_first_holder_in_scan_order() {
     let files = vec![
@@ -1695,8 +1579,8 @@ fn disk_lookup_keeps_the_first_holder_in_scan_order() {
     }
 }
 
-/// The card's link id and cover as the page resolved them one card at
-/// a time before the batched reads, kept here as the reference.
+/// A per-card reference for the link id and cover, to check the batched
+/// reads against.
 async fn relation_card_one_by_one(
     db: &SqlitePool,
     db_id: Option<i64>,
@@ -1752,10 +1636,9 @@ async fn relation_card_one_by_one(
     }
 }
 
-/// Relation cards come out of two batched reads the same as they did
-/// from a lookup per card: link ids (by AniList id, by a MAL-fallback
-/// row's MAL id, never by a split sibling's), covers in key order, and
-/// the order of the cards.
+/// Relation cards from the two batched reads match a lookup per card: link
+/// ids (by AniList id, by a MAL-fallback row's MAL id, never by a split
+/// sibling's), covers in key order, and card order.
 #[tokio::test]
 async fn relation_cards_from_batched_reads_match_the_per_card_lookups() {
     use crate::models::artwork_cache;
@@ -1949,11 +1832,10 @@ async fn view_outside_entry(state: &AppState, id: i64) -> String {
     .0
 }
 
-/// An entry outside the library gets its own cover and banner cached
-/// when its page is viewed, no longer by every metadata refresh whose
-/// relation tree holds it: the first view shows the source URLs, the
-/// next the cached copies, and a view inside the images' unasked time
-/// asks the host nothing.
+/// An entry outside the library caches its cover and banner when its page
+/// is viewed: the first view shows the source URLs, the next the cached
+/// copies, and a view within the images' unasked time asks the host
+/// nothing.
 #[tokio::test]
 async fn an_entry_outside_the_library_serves_cached_art_from_its_second_view() {
     use wiremock::matchers::method;
@@ -1996,10 +1878,9 @@ async fn an_entry_outside_the_library_serves_cached_art_from_its_second_view() {
     }
 }
 
-/// A cached image is not the end of it: AniList replaces a teaser cover
-/// or banner under a new URL, the metadata refresh writes that URL, and
-/// the next view of the page fetches it instead of serving the old copy
-/// until the age cleanup drops it.
+/// AniList replaces a teaser cover or banner under a new URL; once the
+/// refresh writes it, the next view fetches it instead of serving the old
+/// copy.
 #[tokio::test]
 async fn a_view_fetches_an_outside_entry_s_art_again_once_its_url_changed() {
     use crate::models::artwork_cache;
@@ -2060,9 +1941,7 @@ async fn a_view_fetches_an_outside_entry_s_art_again_once_its_url_changed() {
     )));
 }
 
-/// f24: the cards show the title in the chosen language, and Sort >
-/// Title ordered them by the English title whatever that was, so with
-/// romaji titles the grid read as shuffled.
+/// Sort > Title orders by the title the cards show, in the chosen language.
 #[tokio::test]
 async fn title_sort_orders_by_the_title_the_cards_show() {
     let db = crate::test_support::in_memory_pool().await;
@@ -2117,9 +1996,8 @@ async fn title_sort_orders_by_the_title_the_cards_show() {
     }
 }
 
-/// f24: a pinned tag is what the user says the file is. The row went
-/// on showing the quality read from the file's name, beside an override
-/// button that was red and a dialog that said otherwise.
+/// A pinned tag is the row's label even when the file's name says
+/// otherwise, matching the override button and dialog.
 #[tokio::test]
 async fn a_pinned_tag_is_the_label_of_a_file_whose_name_says_otherwise() {
     let db = crate::test_support::in_memory_pool().await;
@@ -2168,11 +2046,9 @@ async fn a_pinned_tag_is_the_label_of_a_file_whose_name_says_otherwise() {
     assert_eq!(quality(2), ("WEB-1080p".to_string(), true));
 }
 
-/// f24: a link to a series that was removed (another tab's grid, a
-/// bookmark) carries its old library id. Read as an AniList id it
-/// opened whatever anime has that number, or the library series whose
-/// AniList id it is. Every link the app writes carries a library id, or
-/// an AniList id with `?by=anilist`.
+/// A bare id with no library row is not found, never read as an AniList id
+/// (a removed series' link from another tab or a bookmark). Library ids
+/// and `?by=anilist` AniList ids still open.
 #[tokio::test]
 async fn a_bare_id_that_is_no_library_series_is_not_found() {
     let db = crate::test_support::in_memory_pool().await;

@@ -1,18 +1,9 @@
-// The Library, Calendar and Wanted pages' own requests against each
-// other, and against Back.
-//
-// Each page fetches its grid again from script: the library after a
-// bulk action, the Calendar when the browser's time zone is not the one
-// the days were cut at, Wanted after a grab. Sent through `htmx.ajax`
-// with no source they waited in `document.body`'s queue (one running,
-// one waiting, the rest dropped), which is the queue Back and Forward
-// go through: while one was out, Back changed the address and nothing
-// else, and a newer fetch waited for the older.
-//
-// The toolbar's links swap the same grid, and each had a queue of its
-// own. A pick that answered after the script's fetch was thrown away
-// with the grid it was meant for, and one that answered before it was
-// drawn over.
+// Library, Calendar and Wanted grid refetches against each other and
+// against Back. A script refetch (after a bulk action, a time zone change,
+// a grab) must not use `htmx.ajax` with no source: it would wait in
+// `document.body`'s queue (one running, one waiting, the rest dropped),
+// the same queue Back and Forward use. The toolbar links that swap the
+// same grid must share one queue with those refetches.
 
 import { test, expect, clickSidebarLink } from './harness.js';
 
@@ -29,9 +20,9 @@ function gate() {
   return { opened, open };
 }
 
-// Holds the first htmx request for `path` that swaps a part of the page
-// (a boosted link and Back ask for the whole page and pass), and lets
-// the later ones through. `sent` lists all of them, in order.
+// Holds the first partial-swap htmx request for `path` (boosted links and
+// Back ask for the whole page and pass) and lets later ones through.
+// `sent` lists all of them in order.
 async function holdFirst(page, path) {
   const held = gate();
   const sent = [];
@@ -53,8 +44,7 @@ async function holdFirst(page, path) {
   return { sent, open: held.open };
 }
 
-// Time for an answer that was let through to be drawn, if it is going
-// to be.
+// Time for a released answer to be drawn, if it is going to be.
 const settle = (page) => page.waitForTimeout(400);
 
 async function seedTwo(app) {
@@ -104,8 +94,8 @@ test('the_newest_library_redraw_is_the_one_shown', async ({ app, page }) => {
   await expect(page.locator('#library-grid .series-card')).toHaveCount(4);
 });
 
-// The pick's own request, held until `open`: it answers after the
-// script's fetch would have.
+// The pick's request, held until `open`, answers after the script's
+// fetch.
 async function holdPick(page, matches) {
   const held = gate();
   await page.route(matches, async (route) => {
@@ -132,13 +122,10 @@ test('a_sort_pick_is_not_lost_to_a_redraw_already_out', async ({ app, page }) =>
   await expect.poll(() => cardTitles(page)).toEqual(['Beta Show', 'Alpha Show']);
 });
 
-// The second pick is the slow one. The other way round (the first held,
-// the second let through) says nothing about the shared queue: the
-// second pick's answer replaces the region, and the first's late answer
-// is dropped with the region it was for, queue or no queue. Here the
-// first pick answers while the second is still out, and without the
-// links' `hx-sync="#library-page:replace"` it was drawn and the newest
-// pick thrown away with the region it had been sent for.
+// The second pick is the slow one: only this order tests the shared
+// queue. Without the links' `hx-sync="#library-page:replace"` the first
+// pick's answer is drawn and the newest pick is dropped with the region
+// it was sent for.
 test('the_newest_of_two_sort_picks_is_the_one_shown', async ({ app, page }) => {
   await seedTwo(app);
   await page.goto('/?sort=title_asc');
@@ -157,8 +144,6 @@ test('the_newest_of_two_sort_picks_is_the_one_shown', async ({ app, page }) => {
   await expect.poll(() => firstSent).toBe(true);
   await page.locator('#library-filter-trigger').click();
   await page.locator('#library-page .dropdown-item[href*="filter=unmonitored"]').click();
-  // Time for the first pick's answer to arrive and be drawn, if it is
-  // going to be.
   await page.waitForTimeout(700);
   second.open();
   await expect(page, 'the newest pick is the one shown').toHaveURL(/filter=unmonitored/, { timeout: 3000 });
@@ -166,8 +151,8 @@ test('the_newest_of_two_sort_picks_is_the_one_shown', async ({ app, page }) => {
 });
 
 test.describe('the calendar in another time zone than it was cut in', () => {
-  // A first visit has no `ryokan_tz` cookie: the days arrive cut in
-  // UTC, and the page asks for them again.
+  // No `ryokan_tz` cookie on a first visit: days arrive cut in UTC and
+  // the page asks again.
   test.use({ timezoneId: 'Asia/Tokyo' });
 
   test('back_works_while_the_days_are_cut_again', async ({ app, page }) => {
@@ -221,8 +206,8 @@ test('the_newest_press_on_the_calendars_buttons_is_the_one_shown', async ({ app,
   expect(await page.evaluate(() => history.length)).toBe(entries + 1);
 });
 
-// One wanted episode, its interactive search answered with one release
-// whose grab goes through: what makes the page fetch its list again.
+// One wanted episode whose interactive search grab goes through, which
+// makes the page refetch its list.
 async function grabFromWanted(page) {
   await page.locator('[data-wanted-isearch]').first().click();
   await page.locator('#wanted-isearch-body [data-wanted-grab]').click();
@@ -307,8 +292,8 @@ test('a_wanted_grab_closes_its_own_search_and_not_the_next_one', async ({ app, p
   await expect(page.locator('#wanted-isearch-modal')).toBeVisible();
 });
 
-// The search runs in the background and reports on its toast. What it
-// grabbed stayed on the list as missing until the page was loaded again.
+// The background search reports on its toast, and the list drops what
+// it grabbed without a reload.
 test('the_wanted_list_follows_a_search_that_ended', async ({ app, page }) => {
   const errors = collectErrors(page);
   const first = await seedWanted(app, page);

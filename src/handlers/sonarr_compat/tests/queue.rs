@@ -1,8 +1,7 @@
-//! `GET /api/v3/queue` (#325), through the shim's router and its key
-//! check. The join against the download client is covered next to it
-//! in `handlers::arr_queue`; these pin what Seerr's download-sync job
-//! reads: the envelope, the record, and which `seriesId` a download is
-//! reported under.
+//! `GET /api/v3/queue` through the shim's router and key check. The
+//! client join is tested in `handlers::arr_queue`; these pin what Seerr's
+//! download-sync job reads: the envelope, the record, and which
+//! `seriesId` a download is listed under.
 
 use std::sync::Arc;
 
@@ -70,8 +69,7 @@ async fn seed_grab(db: &SqlitePool, series_id: i64, hash: &str, name: &str, epis
 
 #[tokio::test]
 async fn an_empty_queue_is_still_the_paging_envelope() {
-    // Seerr reads `response.data.records`; a bare `[]` would be
-    // `undefined` there and fail the sync.
+    // Seerr reads `response.data.records`; a bare `[]` fails the sync.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let app = sonarr_router_with_series(build_test_app_state(db, None));
@@ -110,10 +108,10 @@ async fn a_download_is_one_record_in_sonarrs_shape() {
 
 #[tokio::test]
 async fn a_download_is_reported_under_every_row_of_its_tvdb_show() {
-    // Two cours are two library rows and one TVDB season. Seerr holds
-    // one server id for the show, whichever row it read last, so the
-    // second cour's download has to be listed under the first cour's
-    // id too, with the episode numbered as TVDB numbers it.
+    // Two cours are two library rows and one TVDB season. Seerr holds one
+    // id for the show (whichever row it read last), so the second cour's
+    // download is listed under the first cour's id too, numbered as TVDB
+    // numbers it.
     let _gate = anibridge::TEST_CACHE_LOCK.lock().await;
     anibridge::seed_tvdb_placements_for_tests(&[(200, 4242, 1, Some(12))]).await;
 
@@ -150,9 +148,8 @@ async fn a_download_is_reported_under_every_row_of_its_tvdb_show() {
 
 #[tokio::test]
 async fn an_entry_spanning_several_tvdb_seasons_reports_each_episode_in_its_own() {
-    // One AniList entry, four TVDB seasons (Gintama's shape): 1-49,
-    // 50-99, 100-150, 151-201. The row is listed under one season, but
-    // an episode is reported where TVDB has it.
+    // One AniList entry over four TVDB seasons (Gintama's shape: 1-49,
+    // 50-99, 100-150, 151-201). Each episode is reported in its season.
     let _gate = anibridge::TEST_CACHE_LOCK.lock().await;
     anibridge::seed_tvdb_placements_for_tests(&[
         (918, 79895, 1, Some(0)),

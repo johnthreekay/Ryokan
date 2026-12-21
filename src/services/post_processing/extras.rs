@@ -1,20 +1,10 @@
-//! Extra files that travel with a video: subtitles, imported next to
-//! the episode they belong to (Sonarr's "Import Extra Files").
+//! Subtitles imported next to the episode they belong to (Sonarr's
+//! "Import Extra Files").
 //!
-//! After a video lands, the download's own file list (the folder
-//! walk when the client gave none) is searched for files whose
-//! extension is in `config.extra_file_extensions`. A subtitle belongs
-//! to the video when its name starts with the video's name, when its
-//! own parsed episode span equals the video's, when its parent folder
-//! is named that way (Erai-raws' `Subs/<episode name>/<lang>.ass`), or,
-//! when nothing matched at all and the download holds a single video,
-//! always.
-//! It is written into the season folder as
-//! `<episode file stem>[.N][.<lang>][.<tags>].<ext>` with the same
-//! file operation as the video (hardlink, copy, or move), so the
-//! recycle bin's `<stem>.` companion sweep retires it with the video.
-//! The library scanner never reads these, and nothing is recorded in
-//! the database for them.
+//! A subtitle is written as `<episode file stem>[.N][.<lang>][.<tags>].<ext>`
+//! with the video's file operation, so the recycle bin's `<stem>.`
+//! companion sweep retires it with the video. The scanner never reads
+//! these and nothing is recorded in the database.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -178,7 +168,7 @@ pub fn walk_extras(dir: &Path, extensions: &[String]) -> Vec<PathBuf> {
 
 /// True when `name` (a file stem or a folder name) names the video:
 /// it is the video's stem or starts with it followed by a separator
-/// (`.en`, ` [CC]`), or parses to the same span. A bare prefix let
+/// (`.en`, ` [CC]`), or parses to the same span. A bare prefix would let
 /// `Show - 01` claim `Show - 010.en.ass`.
 fn names_video(name: &str, video_stem: &str, video_span: Option<media::EpisodeSpan>) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -377,7 +367,6 @@ mod tests {
 
     #[test]
     fn a_longer_episode_number_is_not_the_videos_subtitle() {
-        // `Show - 01` used to claim `Show - 010` by bare prefix.
         let root = Path::new("/downloads/pack");
         let video = root.join("Show - 01.mkv");
         let span = media::parse_episode_span("show - 01.mkv");

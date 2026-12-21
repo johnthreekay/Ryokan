@@ -1,11 +1,6 @@
-//! `do_file_op` coverage — the hardlink/copy/move orchestrator that
-//! actually touches user media files. Each test runs against
-//! `tempfile::TempDir` scratch space so no production data is
-//! involved and the teardown is automatic. Every case here stays
-//! within one filesystem (the tempdir) so the paths exercised are
-//! the same-fs happy paths; cross-fs `EXDEV` / cross-fs move-tmp
-//! paths require a second mounted FS and are skipped per the
-//! module docstring.
+//! `do_file_op`: hardlink, copy and move into the library. Cross-filesystem
+//! cases use `/dev/shm` ([`other_filesystem`]) and pass without running
+//! where it is the same device.
 
 use std::fs;
 use std::io::Write;
@@ -44,11 +39,7 @@ async fn hardlink_mode_lands_file_at_destination() {
 
 #[tokio::test]
 async fn hardlink_mode_produces_shared_inode() {
-    // A true hardlink means src and dst share the same inode number.
-    // If the function silently copied instead, the inodes would differ
-    // — which would mean every subsequent release-import doubles the
-    // user's disk usage compared to the documented "hardlink seeds"
-    // contract.
+    // A silent copy would double disk use for every import.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"payload");
     let dst = dir.path().join("dst.mkv");
@@ -86,10 +77,8 @@ async fn copy_mode_lands_file_at_destination() {
 
 #[tokio::test]
 async fn copy_mode_produces_distinct_inodes() {
-    // Opposite of the hardlink assertion: `copy` must produce a
-    // physically separate file so a later edit to the source
-    // (e.g., qBittorrent finalizing a partial download) doesn't
-    // perturb what the library saw at import time.
+    // A separate inode, so a later change to the source doesn't reach
+    // the library.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"payload");
     let dst = dir.path().join("dst.mkv");
@@ -124,10 +113,6 @@ async fn move_mode_lands_file_at_destination() {
 
 #[tokio::test]
 async fn move_mode_removes_source_after_same_fs_rename() {
-    // Same-fs `fs::rename` atomically relocates the file — the
-    // source path must no longer exist after the op. Cross-fs move
-    // (where rename fails with EXDEV and the fallback copies +
-    // removes separately) is documented but not simulated here.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"payload");
     let dst = dir.path().join("dst.mkv");
@@ -156,7 +141,6 @@ async fn move_mode_preserves_content_byte_for_byte() {
 async fn hardlink_mode_creates_missing_parent_directories() {
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"x");
-    // Destination nested under two unseen directories.
     let dst = dir.path().join("a/b/c/dst.mkv");
     assert!(
         !dst.parent().unwrap().exists(),
@@ -186,9 +170,8 @@ async fn move_mode_creates_missing_parent_directories() {
     assert!(!src.exists());
 }
 
-/// A file placed in the library makes the folders it is missing below
-/// the media root, and the root itself never: one that is not there is
-/// a share that is not mounted.
+/// A file placed in the library makes missing folders below the media
+/// root, never the root itself: a missing root is an unmounted share.
 #[tokio::test]
 async fn a_library_file_op_makes_folders_below_the_root_only() {
     let dir = TempDir::new().unwrap();
@@ -254,11 +237,8 @@ fn folders_are_made_below_a_root_and_nowhere_else() {
 
 #[tokio::test]
 async fn unknown_mode_string_falls_back_to_hardlink_default() {
-    // `do_file_op`'s `match mode` dispatches "move" / "copy" and
-    // everything else falls through to hardlink. Settings-save
-    // validation constrains the enum on the write side; on the read
-    // side, an unexpected string (migrating from older config, manual
-    // DB edit) should not panic or drop data — it should import.
+    // An unexpected mode string (a hand-edited database) imports as
+    // hardlink rather than failing.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"unknown-mode-payload");
     let dst = dir.path().join("dst.mkv");
@@ -266,7 +246,7 @@ async fn unknown_mode_string_falls_back_to_hardlink_default() {
         .await
         .unwrap();
     assert_eq!(fs::read(&dst).unwrap(), b"unknown-mode-payload");
-    // Source still exists — fallback is hardlink, not move.
+    // The source still exists: hardlink, not move.
     assert!(src.exists());
     assert_eq!(
         fs::metadata(&src).unwrap().ino(),
@@ -277,18 +257,16 @@ async fn unknown_mode_string_falls_back_to_hardlink_default() {
 
 // ─── Copies are staged ─────────────────────────────────────────────
 //
-// A copy written in place and killed midway left a truncated file
-// under the episode's final name. Every copy now goes to
-// `<dst>.ryokan-tmp` and is renamed into place.
+// Every copy goes to `<dst>.ryokan-tmp` and is renamed into place, so a
+// copy killed midway never leaves a truncated file under the final name.
 
 fn temp_of(dst: &std::path::Path) -> PathBuf {
     PathBuf::from(format!("{}.ryokan-tmp", dst.display()))
 }
 
-/// A folder on another filesystem than the test's tempdir, for the
-/// paths a hardlink or a rename cannot take. `/dev/shm` is a tmpfs of
-/// its own on Linux; `None` where it is missing or is the same device,
-/// and the test that asked passes without running.
+/// A folder on another filesystem than the test's tempdir (`/dev/shm`),
+/// for the paths a hardlink or a rename can't take. `None` where it is
+/// missing or the same device, and the caller passes without running.
 fn other_filesystem(than: &TempDir) -> Option<TempDir> {
     let other = tempfile::tempdir_in("/dev/shm").ok()?;
     let same = fs::metadata(other.path()).ok()?.dev() == fs::metadata(than.path()).ok()?.dev();
@@ -308,10 +286,9 @@ async fn a_copy_lands_whole_and_leaves_no_temp_file() {
 
 #[tokio::test]
 async fn a_copy_is_renamed_into_place_not_written_in_place() {
-    // The destination already exists and has a second hard link. A copy
-    // written in place would truncate the inode both names share; a
-    // staged copy replaces the name and leaves the other link alone.
-    // This is what shows the bytes went somewhere else first.
+    // The destination has a second hard link. A copy in place would
+    // truncate the shared inode; a staged copy replaces the name and
+    // leaves the other link alone.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "new.mkv", b"the new release");
     let dst = write_src(&dir, "dst.mkv", b"the old file");
@@ -327,8 +304,8 @@ async fn a_copy_is_renamed_into_place_not_written_in_place() {
 
 #[tokio::test]
 async fn the_leftover_of_a_killed_copy_is_written_over() {
-    // What a kill mid-copy leaves now: a partial `.ryokan-tmp`, and no
-    // file at the destination. The retry is an ordinary import.
+    // A kill mid-copy leaves a partial `.ryokan-tmp` and nothing at the
+    // destination. The retry is an ordinary import.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"the whole episode");
     let dst = dir.path().join("dst.mkv");
@@ -363,8 +340,8 @@ async fn a_hardlink_that_falls_back_to_copying_is_staged_too() {
     };
     let src = write_src(&elsewhere, "src.mkv", b"across filesystems");
     let dst = dir.path().join("dst.mkv");
-    // A killed earlier attempt's leftover, to show the fallback writes
-    // through the staging name.
+    // An earlier attempt's leftover: the fallback writes through the
+    // staging name.
     fs::write(temp_of(&dst), b"acro").unwrap();
 
     let link_error = do_file_op_reporting("hardlink", &src, &dst).await.unwrap();
@@ -408,14 +385,10 @@ async fn missing_source_returns_error_not_panic() {
 
 // ─── Re-import safety: src and dst already share an inode ──────────
 //
-// All three of these tests exercise the same scenario from a
-// different angle: the user re-runs an import where dst is already
-// a hardlink to src (the steady-state result of every prior
-// "hardlink" mode import). Without the same-inode guard, hardlink
-// mode falls through to `fs::copy` on EEXIST, and `fs::copy` on a
-// dst that points to the same inode as src truncates the shared
-// inode to zero — wiping both the user's media file and the seeding
-// source the torrent client still references.
+// A re-run import where dst is already a hardlink to src (the steady state
+// after a hardlink import). Without the same-inode guard, `fs::copy` onto
+// dst truncates the shared inode, emptying both the library file and the
+// seeding source.
 
 #[tokio::test]
 async fn hardlink_mode_is_noop_when_dst_already_hardlinked_to_src() {
@@ -423,13 +396,10 @@ async fn hardlink_mode_is_noop_when_dst_already_hardlinked_to_src() {
     let src = write_src(&dir, "src.mkv", b"important-payload");
     let dst = dir.path().join("dst.mkv");
 
-    // Pre-link to mirror the steady state after a prior import.
     fs::hard_link(&src, &dst).expect("seed hardlink");
     let pre_ino = fs::metadata(&src).unwrap().ino();
     assert_eq!(fs::metadata(&dst).unwrap().ino(), pre_ino);
 
-    // Re-run the import. The bug: without the guard, `fs::copy`'s
-    // O_TRUNC on the shared inode would empty both files.
     do_file_op("hardlink", &src, &dst)
         .await
         .expect("re-import must succeed");
@@ -453,9 +423,7 @@ async fn hardlink_mode_is_noop_when_dst_already_hardlinked_to_src() {
 
 #[tokio::test]
 async fn copy_mode_is_noop_when_paths_resolve_to_same_inode() {
-    // Misconfiguration variant: user's per-client download path and
-    // their media root resolve to the same file via hardlink. Copy
-    // mode would truncate the shared inode the same way.
+    // Copy mode would truncate the shared inode the same way.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"payload");
     let dst = dir.path().join("dst.mkv");
@@ -469,10 +437,8 @@ async fn copy_mode_is_noop_when_paths_resolve_to_same_inode() {
 
 #[tokio::test]
 async fn move_mode_is_noop_when_paths_resolve_to_same_inode() {
-    // Move mode's cross-fs fallback path is `copy → rename → remove(src)`.
-    // If src and dst share an inode, the `remove_file(src)` after the
-    // rename would delete the only surviving copy. The same-inode
-    // guard short-circuits to a no-op so neither path runs.
+    // Move mode's final `remove_file(src)` would delete the only copy.
+    // The same-inode guard makes the op a no-op.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"payload");
     let dst = dir.path().join("dst.mkv");
@@ -488,12 +454,8 @@ async fn move_mode_is_noop_when_paths_resolve_to_same_inode() {
 
 #[tokio::test]
 async fn hardlink_mode_replaces_unrelated_preexisting_dst() {
-    // Distinct from the same-inode case: dst exists but points at a
-    // different file (e.g. a stale leftover from a prior failed
-    // import). `fs::hard_link` returns EEXIST without overwriting,
-    // so the function must clean dst first to land a fresh hardlink
-    // rather than silently fall through to `fs::copy` and lose the
-    // shared-inode property.
+    // dst is a different file (a stale leftover). `hard_link` fails with
+    // EEXIST, so dst must be replaced by a fresh link, not a copy.
     let dir = TempDir::new().unwrap();
     let src = write_src(&dir, "src.mkv", b"new-payload");
     let dst = dir.path().join("dst.mkv");
@@ -528,9 +490,8 @@ fn download_with_symlinked_episode() -> (TempDir, PathBuf, PathBuf, PathBuf) {
 
 #[tokio::test]
 async fn a_symlinked_source_lands_as_the_file_it_names() {
-    // `hard_link` links a symlink's own inode and `rename` moves the
-    // link, so the library used to get `real/ep.mkv` as a relative
-    // link that resolves to nothing from the season folder.
+    // `hard_link` and `rename` act on the link itself, which would put a
+    // relative link that resolves to nothing into the season folder.
     for mode in ["hardlink", "copy", "move"] {
         let (_dir, real, link, dst) = download_with_symlinked_episode();
         do_file_op(mode, &link, &dst).await.expect(mode);
@@ -588,7 +549,7 @@ fn same_content_accepts_a_byte_identical_copy() {
 
 #[test]
 fn same_content_rejects_another_file_of_the_same_length() {
-    // The case the old length-only check let through.
+    // Same length, different bytes.
     let dir = TempDir::new().unwrap();
     let a = write_src(&dir, "a.mkv", b"ova");
     let b = write_src(&dir, "b.mkv", b"OVA");
@@ -654,8 +615,7 @@ async fn a_hardlink_on_one_filesystem_reports_no_fallback() {
 
 #[tokio::test]
 async fn a_hardlink_across_filesystems_reports_why_it_copied() {
-    // `/dev/shm` is its own tmpfs on Linux; skip where it is missing or
-    // shares the temp dir's filesystem.
+    // Skip where `/dev/shm` is missing or shares the temp dir's device.
     let Ok(other_fs) = TempDir::new_in("/dev/shm") else {
         return;
     };
@@ -674,10 +634,9 @@ async fn a_hardlink_across_filesystems_reports_why_it_copied() {
     assert!(mode_used("hardlink", Some(&link_error)).contains("different filesystems"));
 }
 
-/// An episode name cut to fit leaves room for the longest name an
-/// import makes from it: the temp copy of an upgrade's staged file
-/// (`.<name>.ryokan-new.ryokan-tmp`). A copied upgrade of one failed
-/// with "File name too long", and its release was blocklisted.
+/// An episode name cut to fit leaves room for the longest name an import
+/// makes from it, `.<name>.ryokan-new.ryokan-tmp`, or a copied upgrade
+/// fails with "File name too long".
 #[tokio::test]
 async fn a_copied_upgrade_of_a_shortened_name_fits() {
     use crate::services::naming;

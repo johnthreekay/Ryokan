@@ -10,9 +10,7 @@ use super::parser::{
 
 #[test]
 fn parse_error_recognizes_self_closing_error_body() {
-    // Per torznab spec: bad creds return HTTP 200 with an error
-    // body, NOT a 401. The parser must catch this before the
-    // search-response path sees it.
+    // Bad credentials come back as HTTP 200 with an error body.
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <error code="100" description="Invalid API Key"/>"#;
     let err = parse_error(xml).expect("error body must parse");
@@ -22,18 +20,13 @@ fn parse_error_recognizes_self_closing_error_body() {
 
 #[test]
 fn parse_error_handles_attribute_order_variations() {
-    // Some impls emit description before code. Pin both shapes.
     let xml_a = r#"<error code="200" description="Missing required parameter"/>"#;
     let err_a = parse_error(xml_a).expect("code-first must parse");
     assert_eq!(err_a.code, 200);
 
-    // Description-first ordering — caught by the `[^>]*` between
-    // the two attribute captures.
+    // The pattern needs code first, which is all real indexers send.
+    // If one sends description first, switch to two passes.
     let xml_b = r#"<error description="Missing required parameter" code="200"/>"#;
-    // The current regex pattern requires code BEFORE description,
-    // but real impls only emit code-first. If a future indexer
-    // breaks this, swap to a two-pass regex. Assert on the
-    // observed behavior so a parser tweak is visible.
     assert!(
         parse_error(xml_b).is_none(),
         "description-first not currently supported; flag if a real indexer breaks this"
@@ -103,8 +96,7 @@ fn search_response_extracts_basic_release_fields() {
 
 #[test]
 fn search_response_promotes_enclosure_url_over_link() {
-    // The enclosure URL is the canonical download path per spec;
-    // <link> is sometimes a comments-page URL. Prefer enclosure.
+    // <link> is sometimes a comments page.
     let xml = SEARCH_RESPONSE_BASIC;
     let result = parse_search_response(xml, 1, 25, "TestIndexer")
         .expect("parse")
@@ -117,8 +109,7 @@ fn search_response_promotes_enclosure_url_over_link() {
 
 #[test]
 fn search_response_falls_back_to_size_from_enclosure_when_no_size_attr() {
-    // Some indexers don't repeat size as a torznab:attr — the
-    // enclosure length is the only signal. Verify we pick it up.
+    // No `size` attr: the enclosure length is the only size.
     let xml = r#"<?xml version="1.0"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
 <channel><item>
@@ -135,8 +126,7 @@ fn search_response_falls_back_to_size_from_enclosure_when_no_size_attr() {
 
 #[test]
 fn search_response_derives_leechers_from_peers_when_missing() {
-    // peers = seeders + leechers per the spec. When the indexer
-    // emits peers but not leechers, derive.
+    // peers = seeders + leechers.
     let xml = r#"<?xml version="1.0"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
 <channel><item>
@@ -199,8 +189,6 @@ fn search_response_handles_cdata_wrapped_title() {
 
 #[test]
 fn search_response_returns_inner_err_for_torznab_error_body() {
-    // HTTP 200 + error body must surface as the inner Err so the
-    // caller can branch on the torznab error code.
     let err_xml = r#"<?xml version="1.0"?>
 <error code="100" description="Bad API Key"/>"#;
     let result =
@@ -224,12 +212,7 @@ fn search_response_empty_channel_returns_empty_releases_not_error() {
 
 #[test]
 fn search_response_carries_multiple_categories_when_release_is_double_tagged() {
-    // PR #107 review fix #2: regression for the AnimeTosho-via-
-    // Prowlarr 5999/5070 mis-tag (Prowlarr#1253). A release marked
-    // with both `5070` (Anime) and `5999` (Other) used to surface
-    // only the first because the single-value attr map dropped
-    // repeats. The fix routes through `extract_all_categories`
-    // which scans the raw block.
+    // A mis-tagged release carries both 5070 and 5999: keep both.
     let xml = r#"<?xml version="1.0"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
 <channel><item>
@@ -249,9 +232,6 @@ fn search_response_carries_multiple_categories_when_release_is_double_tagged() {
 
 #[test]
 fn search_response_collects_unrecognized_attrs_into_extra() {
-    // Anything beyond the well-known torznab:attr set lands in
-    // `extra` so the inspector can show indexer-specific metadata
-    // without polluting the typed fields.
     let xml = r#"<?xml version="1.0"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
 <channel><item>
@@ -272,8 +252,6 @@ fn search_response_collects_unrecognized_attrs_into_extra() {
 
 #[test]
 fn search_response_pubdate_parses_to_unix_timestamp() {
-    // RFC 2822 → Unix. Pin the conversion against a known
-    // reference date.
     let xml = r#"<?xml version="1.0"?>
 <rss version="2.0">
 <channel><item>
@@ -289,8 +267,7 @@ fn search_response_pubdate_parses_to_unix_timestamp() {
 
 #[test]
 fn search_response_pubdate_handles_positive_timezone_offset() {
-    // +0500 means "5 hours ahead of UTC"; the parser must
-    // subtract the offset to land at the UTC unix value.
+    // +0500 is ahead of UTC: the offset is subtracted.
     let xml = r#"<?xml version="1.0"?>
 <rss version="2.0">
 <channel><item>
@@ -309,10 +286,7 @@ fn search_response_pubdate_handles_positive_timezone_offset() {
 
 #[test]
 fn search_response_pubdate_handles_negative_timezone_offset() {
-    // PR #107 round-2 review fix #9: pin the only branch in the
-    // sign-flip math (`* if sign == '+' { -1 } else { 1 }`) that
-    // wasn't otherwise exercised. -0500 = "5 hours behind UTC", so
-    // 19:00 local on 1969-12-31 is 00:00 UTC on 1970-01-01 = epoch.
+    // 19:00 -0500 on 1969-12-31 is the epoch.
     let xml = r#"<?xml version="1.0"?>
 <rss version="2.0">
 <channel><item>
@@ -403,9 +377,7 @@ fn caps_response_parses_categories_with_subcategories() {
 
 #[test]
 fn caps_response_returns_err_on_torznab_error_body() {
-    // Caps endpoint also returns the standard torznab error body
-    // shape on auth failure — make sure the parser surfaces it
-    // instead of yielding empty caps.
+    // An error body is an error, not empty caps.
     let xml = r#"<?xml version="1.0"?>
 <error code="100" description="Bad API Key"/>"#;
     let result = parse_caps_response(xml);
@@ -418,8 +390,6 @@ fn caps_response_returns_err_on_torznab_error_body() {
 
 #[test]
 fn caps_response_handles_missing_limits_block_with_none_defaults() {
-    // Sparse caps response: indexer doesn't emit a <limits>
-    // element. Fall back to None per the field's contract.
     let xml = r#"<?xml version="1.0"?>
 <caps>
   <searching><search available="yes"/></searching>
@@ -434,9 +404,6 @@ fn caps_response_handles_missing_limits_block_with_none_defaults() {
 
 #[test]
 fn extract_all_categories_pulls_every_category_attr_value() {
-    // A release marked TV (5000) AND Anime (5070) must surface
-    // both ids, not just the first. Single-value path drops
-    // repeats; this helper recovers them.
     let block = r#"
         <torznab:attr name="category" value="5000"/>
         <torznab:attr name="category" value="5070"/>
@@ -454,8 +421,6 @@ fn extract_all_categories_returns_empty_when_no_category_attr() {
 
 #[test]
 fn parse_repeating_attr_rejects_unsafe_attr_names() {
-    // Defensive: only alphanum + `-_` allowed in name. Anything
-    // else returns empty rather than splicing into the regex.
     let block = r#"<torznab:attr name="seeders" value="10"/>"#;
     assert!(parse_repeating_attr(block, "seeders.*").is_empty());
     assert!(parse_repeating_attr(block, "seed)ers").is_empty());
@@ -463,8 +428,6 @@ fn parse_repeating_attr_rejects_unsafe_attr_names() {
 
 #[test]
 fn parse_repeating_attr_works_for_newznab_namespace() {
-    // Newznab uses `<newznab:attr>`. The regex pattern is built
-    // with `(?:torznab|newznab)` so both work.
     let block = r#"
         <newznab:attr name="files" value="42"/>
         <newznab:attr name="files" value="43"/>
@@ -526,10 +489,8 @@ fn attribute_names_never_match_inside_another_name() {
 
 #[test]
 fn an_unclosed_category_neither_swallows_nor_stalls_the_rest() {
-    // `<category ...>(.*?)</category>` kept an unclosed tag's search
-    // alive to the end of the input on every later match: quadratic,
-    // 12 seconds for 218 KB in a release build. Each tag's body now
-    // ends at the next open tag.
+    // Unclosed tags: a single `<category ...>(.*?)</category>`
+    // pattern goes quadratic on these.
     let caps = format!(
         "<caps><categories>{}<category id=\"5000\" name=\"TV\"><subcat id=\"5070\" name=\"Anime\"/></category></categories></caps>",
         "<category id=\"1\" name=\"open\"><category id=\"2\" name=\"c\"/>".repeat(4000)
@@ -569,9 +530,7 @@ fn item_without_infohash(fields: &str) -> String {
 
 #[test]
 fn a_magnets_hash_stands_in_for_a_missing_infohash_attribute() {
-    // The parser read only the optional `infohash` attribute, so a
-    // result whose hash is in its magnet alone was grabbed with an
-    // empty hash and then looked for in the client by title.
+    // No `infohash` attr: the hash comes from the magnet.
     const MAGNET: &str =
         "magnet:?xt=urn:btih:161538007EDCBD204D78F39DDB50182E5A81A040&amp;dn=Synthetic";
     for fields in [

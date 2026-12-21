@@ -1,20 +1,15 @@
-//! Phase 1.5 grab-bag handler-level tests (issue #129) — direct
-//! handler invocation, no browser. These verify the response shape
-//! contract:
+//! Handler-level response-shape tests, invoked directly with no browser:
 //!
-//! - **blocklist-remove**: HTMX → empty 200 (so `hx-swap=outerHTML`
-//!   strips the row); non-HTMX → 303 redirect with msg flash.
-//! - **jellyfin/test, jellyfin/refresh, download-clients/test**: all
-//!   return an HTML fragment with a `connection-test-msg` span,
-//!   colored green on success and red on failure. Always 200 — htmx
-//!   2.x's default error policy skips the swap on 4xx/5xx, so an
-//!   error rendered as 502 would silently leave the spinner up.
+//! - blocklist-remove: HTMX gets an empty 200 (so `hx-swap=outerHTML`
+//!   strips the row), non-HTMX a 303 with a flash message.
+//! - media server test and refresh: an HTML fragment with a
+//!   `connection-test-msg` span, red on failure.
+//! - download-client test: an empty body with the result in an
+//!   `HX-Trigger` event the page turns into a toast.
 //!
-//! Browser-driven coverage (button click → DOM swap landed) lives in
-//! `tests/browser/grab-bag.spec.js`.
-//!
-//! Same calling pattern as `tests/htmx_settings_delete.rs` — handlers
-//! invoked directly with `State` + `HxRequest` + `Form` extractors.
+//! All answer 200 even on failure: the htmx-config skips the swap on
+//! 4xx/5xx, so an error status would leave the spinner up. Browser
+//! coverage is `tests/browser/grab-bag.spec.js`.
 
 use axum::extract::{Form, State};
 use axum::http::StatusCode;
@@ -43,10 +38,8 @@ async fn read_body(resp: axum::response::Response) -> String {
     String::from_utf8(bytes.to_vec()).expect("body is utf-8")
 }
 
-/// Seed a `grabbed_torrents` row in `state='failed'` so it shows up
-/// on the blocklist tab. Returns the row id. `series_id` is NOT NULL
-/// in the production schema, so a series must exist first — pass a
-/// pre-seeded id from `seed_series`.
+/// Seeds a `state='failed'` row (a blocklist entry) and returns its id.
+/// `series_id` is NOT NULL, so pass an id from `seed_series`.
 async fn seed_blocklist_entry(db: &SqlitePool, series_id: i64, hash: &str, name: &str) -> i64 {
     sqlx::query(
         "INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) \
@@ -89,7 +82,6 @@ async fn blocklist_remove_returns_empty_200_for_htmx_request() {
         "HTMX blocklist-remove must return empty body so hx-swap=outerHTML strips the row; got: {body:?}"
     );
 
-    // DB-side sanity: row is actually gone.
     let remaining =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM grabbed_torrents WHERE id = ?")
             .bind(id)
@@ -131,10 +123,7 @@ async fn blocklist_remove_returns_redirect_for_non_htmx_request() {
 
 #[tokio::test]
 async fn jellyfin_test_returns_red_message_on_unreachable_url() {
-    // Use a deliberately bogus URL — `127.0.0.1:1` is reserved-low,
-    // nothing listens, the connect fails fast. Asserts the failure
-    // path renders an HTML fragment (not JSON), still 200, with the
-    // red color class hint that the partial uses.
+    // Nothing listens on port 1, so the connect fails fast.
     let state = build_test_app_state(in_memory_pool().await, None);
     let resp = jellyfin_test(
         State(state),
@@ -182,12 +171,8 @@ async fn jellyfin_refresh_returns_red_message_when_not_configured() {
 
 #[tokio::test]
 async fn download_clients_test_fires_failure_trigger_on_empty_url() {
-    // The Test-connection endpoint moved from rendering an inline
-    // HTML span (which grew the modal-footer button row to fit long
-    // error messages, jittering the layout) to firing an HX-Trigger
-    // event the page-level JS converts into a toast. The body is
-    // empty and the result rides on the `HX-Trigger` header as a
-    // JSON payload — `{"ryokan-dc-test-result": {"ok": ..., "message": "..."}}`.
+    // The result rides on `HX-Trigger` as
+    // `{"ryokan-dc-test-result": {"ok": ..., "message": "..."}}`.
     let state = build_test_app_state(in_memory_pool().await, None);
     let resp = settings_download_clients_test(
         State(state),

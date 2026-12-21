@@ -11,33 +11,22 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Strip basic HTML tags out of an AniList description for use inside a
-/// `<plot>` tag. AniList descriptions arrive with `<br>`, `<i>`, etc.; the
-/// rich-description sanitizer leaves them in but the NFO consumer (Jellyfin)
-/// renders the `<plot>` body verbatim, so the tags would show up in the UI.
+/// Strip HTML tags from an AniList description for a `<plot>`: media
+/// servers render the body verbatim, so `<br>` and `<i>` would show.
 ///
-/// Removed tags are replaced with a single space so structural tags like
-/// `<br>` between sentences keep acting as word separators. Adjacent runs of
-/// whitespace are then collapsed.
-///
-/// If the input ends mid-tag (an unmatched trailing `<`), the buffered chars
-/// that came after that `<` are flushed as literal text — they weren't really
-/// a tag, the `<` was just a stray bracket, and dropping the rest would
-/// silently eat content from malformed descriptions. The leading `<` itself
-/// is not re-emitted, matching the "strip markup, keep text" spirit of the
-/// function.
+/// Each tag becomes a space (so `<br>` still separates words), then runs
+/// of whitespace collapse. An unmatched trailing `<` is a stray bracket:
+/// the text after it is kept, the `<` itself is not.
 fn strip_html_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    // Buffer for characters that appeared after a `<` — discarded when a
-    // matching `>` closes the tag, or flushed as literal content when the
-    // input ends before `>` arrives (or a second `<` restarts tag-mode).
+    // Characters after a `<`: dropped when `>` closes the tag, flushed as
+    // text when the input ends or a second `<` starts a new tag.
     let mut tag_buf = String::new();
     let mut in_tag = false;
     for ch in s.chars() {
         match ch {
             '<' => {
-                // Nested/unmatched `<` — flush the prior false-start as
-                // literal before entering the new tag.
+                // The earlier `<` was a false start: flush it as text.
                 if in_tag && !tag_buf.is_empty() {
                     out.push_str(&tag_buf);
                     tag_buf.clear();
@@ -53,19 +42,15 @@ fn strip_html_tags(s: &str) -> String {
             _ => tag_buf.push(ch),
         }
     }
-    // Input ended with an unmatched `<foo` — treat the remainder as literal.
     if in_tag && !tag_buf.is_empty() {
         out.push_str(&tag_buf);
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Best display title for a series: English → Romaji → title. Used as
-/// the one-time default for `series.folder_name` generation and for
-/// anywhere else a stable title is needed regardless of the user's
-/// current preference. NFO writes should use
-/// [`title_for_preference`] instead so `<title>` in tvshow.nfo /
-/// season.nfo / episode.nfo matches the language setting.
+/// Best display title for a series: English, then romaji, then title. For
+/// a stable title regardless of the user's preference; NFO writes use
+/// [`title_for_preference`] so `<title>` matches the language setting.
 pub fn best_title(series: &Series) -> String {
     if !series.title_english.is_empty() {
         series.title_english.clone()
@@ -76,23 +61,16 @@ pub fn best_title(series: &Series) -> String {
     }
 }
 
-/// Display title chosen according to the user's `title_language`
-/// setting (`english` / `romaji` / `native`). Falls back through the
-/// other fields when the preferred one is empty so the NFO is never
-/// blank.
+/// Display title for the user's `title_language` (`english` / `romaji` /
+/// `native`), falling back through the other fields so it is never blank.
 ///
-/// **Fallback order** (load-bearing — don't "fix" to symmetric
-/// fallbacks later):
+/// The order is deliberate; don't make it symmetric:
 /// - `romaji` → english → native → title
 /// - `native` → english → romaji → title
 /// - `english` / unknown → romaji → native → title
 ///
-/// English is the first fallback for non-english preferences because
-/// most non-native viewers can read it when the preferred-language
-/// field is missing. Going `romaji → native → english` in that case
-/// would hand a katakana-heavy romaji title to a user who explicitly
-/// said "I want native" and has no native string available, which is
-/// worse than just giving them the English fallback.
+/// English is the first fallback for the other preferences because most
+/// viewers can read it when the preferred field is missing.
 pub fn title_for_preference(series: &Series, preference: &str) -> String {
     let e = series.title_english.as_str();
     let r = series.title_romaji.as_str();
@@ -182,12 +160,9 @@ pub struct SeriesArt {
     pub backdrop: bool,
 }
 
-/// Write a `tvshow.nfo` file to `path` using data already stored in the DB.
-///
-/// When `detail` is provided (the cached `AnimeDetail` from the metadata
-/// cache), the NFO is enriched with plot, year, premiered, rating, genres,
-/// and runtime. Without it the output is the minimal series-row-only form
-/// used as a fallback when the metadata cache is empty.
+/// Write a `tvshow.nfo` to `path`. With the cached `detail` it carries
+/// plot, year, premiered, rating, genres and runtime; without it, only
+/// what the series row holds.
 pub async fn write_series_nfo(
     path: &Path,
     series: &Series,
@@ -215,25 +190,20 @@ pub async fn write_series_nfo(
         status = status,
     );
 
-    // Plot: prefer AniList description (HTML-stripped). Falls through silently
-    // when the cache is unavailable.
     if let Some(d) = detail {
         let plot = strip_html_tags(&d.description);
         if !plot.trim().is_empty() {
             xml.push_str(&format!("  <plot>{}</plot>\n", xml_escape(plot.trim())));
         }
 
-        // <year> and <premiered>: Jellyfin uses these to sort and to display
-        // the year on cards. season_year is the only year field we have, so
-        // we synthesize a January 1 premiered date — Jellyfin tolerates the
-        // imprecision and uses just the year for display anyway.
+        // Only the year is known, so `<premiered>` is January 1. Media
+        // servers sort and display by the year.
         if let Some(year) = d.season_year {
             xml.push_str(&format!("  <year>{}</year>\n", year));
             xml.push_str(&format!("  <premiered>{}-01-01</premiered>\n", year));
         }
 
-        // <rating>: AniList averageScore is 0-100. Convert to /10 so it
-        // matches the convention Jellyfin expects from TVDB-sourced ratings.
+        // AniList's averageScore is 0-100; NFO ratings are out of 10.
         if let Some(score) = d.average_score {
             xml.push_str(&format!(
                 "  <rating>{:.1}</rating>\n",
@@ -241,16 +211,15 @@ pub async fn write_series_nfo(
             ));
         }
 
-        // <runtime>: detail.duration is per-episode minutes from AniList.
+        // Per-episode minutes.
         if let Some(duration) = d.duration
             && duration > 0
         {
             xml.push_str(&format!("  <runtime>{}</runtime>\n", duration));
         }
 
-        // Real genre tags. Always include "Animation" as a fallback so the
-        // category filter still groups it correctly even when AniList genres
-        // are sparse.
+        // Always include "Animation" so the category filter groups the show
+        // even when AniList's genres are sparse.
         let mut emitted_animation = false;
         for genre in &d.genres {
             let trimmed = genre.trim();
@@ -266,26 +235,15 @@ pub async fn write_series_nfo(
             xml.push_str("  <genre>Animation</genre>\n");
         }
     } else {
-        // Minimal fallback when the cache is missing.
         xml.push_str("  <genre>Animation</genre>\n");
     }
 
     xml.push_str(&unique_ids(series, true));
 
-    // <art> block points Jellyfin at the sibling image files we
-    // actually wrote (`poster.jpg`, `banner.jpg`). Jellyfin already
-    // auto-discovers these by filename at the series root, but the
-    // explicit reference belts-and-suspenders against scanner
-    // variations (third-party NFO plugins, non-default image
-    // discovery settings) where auto-discovery doesn't fire and the
-    // metadata manager falls back to a TVDB/TMDB scrape for the slot.
-    //
-    // Each tag is gated on the caller confirming the file actually
-    // landed — a hard-coded `<banner>banner.jpg</banner>` with no
-    // banner on disk would surface as a missing-file error on every
-    // Jellyfin scan and still not prevent the external fallback.
-    // Skip the whole `<art>` block when both are missing so the NFO
-    // doesn't carry an empty container.
+    // `<art>` names the image files beside the NFO, for scanner setups
+    // where auto-discovery by file name doesn't fire and the server would
+    // scrape TVDB / TMDB for the slot instead. Each tag only when its file
+    // landed: a missing file is an error on every scan.
     if art.poster || art.banner {
         xml.push_str("  <art>\n");
         if art.poster {
@@ -297,15 +255,11 @@ pub async fn write_series_nfo(
         xml.push_str("  </art>\n");
     }
 
-    // <fanart> is a sibling of <art> in the standard Kodi/Jellyfin
-    // tvshow.nfo schema, not a child. Jellyfin's NFO reader maps
-    // <fanart><thumb> into `ImageType::Backdrop` (2), which is the
-    // slot the series detail page reads for the hero image behind
-    // the header. AniList's `bannerImage` is semantically a backdrop
-    // (wide hero, 1900×400 typical), not a Kodi-style banner, so
-    // copying the same blob into `backdrop.jpg` and pointing the NFO
-    // there is what gets it actually displayed — the `banner.jpg`
-    // reference above only surfaces in the "Banner" library layout.
+    // `<fanart>` is a sibling of `<art>`, not a child, in the Kodi schema.
+    // Jellyfin maps `<fanart><thumb>` to its Backdrop slot, the hero image
+    // on the series page. AniList's `bannerImage` is a wide hero, so it is
+    // copied to `backdrop.jpg` too; `banner.jpg` only shows in the
+    // "Banner" library layout.
     if art.backdrop {
         xml.push_str("  <fanart>\n");
         xml.push_str("    <thumb>backdrop.jpg</thumb>\n");
@@ -440,14 +394,12 @@ fn mal_id(series: &Series) -> Option<i64> {
 
 /// The series' provider ids as `<uniqueid>` lines.
 ///
-/// A series held under its AniList id names that id as the default one,
-/// with the MAL id beside it when `mal_beside_anilist` (`tvshow.nfo`
-/// carries both, `season.nfo` the default alone). A MAL-sourced series
-/// (`anilist_id = -mal_id`) has no AniList id: its MAL id is the
-/// default, taken from the sentinel when the row holds none. The
-/// sentinel itself used to be written as the AniList id
-/// (`<uniqueid type="anilist" default="true">-31886</uniqueid>`), which
-/// a media server's AniList plugin reads as an entry to look up.
+/// An AniList series names that id as the default, with the MAL id beside
+/// it when `mal_beside_anilist` (`tvshow.nfo` carries both, `season.nfo`
+/// the default alone). A MAL-sourced series (`anilist_id = -mal_id`) has
+/// no AniList id: its MAL id is the default, taken from the sentinel when
+/// the row holds none. Never write the sentinel as an AniList id: a media
+/// server's AniList plugin would look it up.
 fn unique_ids(series: &Series, mal_beside_anilist: bool) -> String {
     let mal_id = mal_id(series);
     let mut xml = String::new();
@@ -469,22 +421,11 @@ fn unique_ids(series: &Series, mal_beside_anilist: bool) -> String {
     xml
 }
 
-/// Write a `Season NN/season.nfo` so Jellyfin treats the season as
-/// already-matched and doesn't fall back to TVDB/TMDB for the season
-/// description, poster, or banner.
-///
-/// Without this file Jellyfin's metadata-match cascade runs on every
-/// season folder — for an anime that's on TVDB as a different cour,
-/// the scraped season data can belong to a different show entirely
-/// (TVDB collapses cours differently than AniList). Writing season.nfo
-/// pins the season to the same AniList entry as the parent series.
-///
-/// Ryokan hardcodes `season = 1` per AniList entry (one cour = one
-/// entry), so there is exactly one season folder per series and it
-/// carries the same plot/premiered/rating as the parent `tvshow.nfo`.
-/// The season-level NFO just needs to exist in a shape Jellyfin
-/// accepts — the metadata is semantically redundant with tvshow.nfo,
-/// but omitting it re-opens the external-scrape path.
+/// Write a `Season NN/season.nfo` so the media server treats the season
+/// as matched. Without it the server scrapes TVDB / TMDB for each season
+/// folder, and TVDB splits cours differently from AniList, so the season
+/// data can belong to another show. The content repeats `tvshow.nfo`'s;
+/// the file only has to exist.
 pub async fn write_season_nfo(
     path: &Path,
     season_number: i32,
@@ -523,13 +464,8 @@ pub async fn write_season_nfo(
 
     xml.push_str(&unique_ids(series, false));
 
-    // Season-scoped art: `folder.jpg` next to this season.nfo is the
-    // per-season poster that Jellyfin's season-card UI reads. Without
-    // the explicit pointer, some Jellyfin scanner configurations fall
-    // back to the series-root poster for the season card, which
-    // defeats the purpose of writing a season folder image at all.
-    // Only emit the reference when the file actually landed (mirrors
-    // the gating in `write_series_nfo`'s <art> block).
+    // `folder.jpg` is the season card's poster. Without the pointer some
+    // scanner setups use the series poster instead. Only when it landed.
     if has_folder_poster {
         xml.push_str("  <art>\n");
         xml.push_str("    <poster>folder.jpg</poster>\n");
@@ -541,14 +477,10 @@ pub async fn write_season_nfo(
     tokio::fs::write(path, xml).await
 }
 
-/// Write an episode `.nfo` alongside the renamed video file.
-/// `path` should have a `.nfo` extension.
-/// Falls back gracefully when title or air date are unavailable.
+/// Write an episode `.nfo` beside the renamed video file.
 ///
-/// `runtime_minutes` is the per-episode runtime from the cached series
-/// detail, or `None` when unknown. Jellyfin shows "Unknown" duration on
-/// episode cards until it has scanned the file once, so emitting the
-/// AniList runtime up-front is a meaningful UX improvement.
+/// `runtime_minutes` is the cached detail's per-episode runtime, so the
+/// episode card has a duration before the server has scanned the file.
 pub async fn write_episode_nfo(
     path: &Path,
     showtitle: &str,
@@ -572,7 +504,7 @@ pub async fn write_episode_nfo(
     .await
 }
 
-/// One episode of a multi-episode NFO (issue #246).
+/// One episode of a multi-episode NFO.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpisodeNfoEntry {
     pub episode: i32,
@@ -610,9 +542,8 @@ pub async fn write_multi_episode_nfo(
             season = season,
             episode = entry.episode,
         ));
-        // Only a real date, written as the date: the cached value can
-        // be a provider's date-time, or Kitsu's `-` for an episode with
-        // no date, which went into the file as it was.
+        // Only a real date, written as a date: the cached value can be a
+        // provider's date-time, or Kitsu's `-` for no date.
         if let Some(date) = entry
             .aired
             .get(..10)
@@ -639,10 +570,9 @@ mod tests {
     fn strip_html_tags_removes_anilist_markup() {
         let input = "First sentence.<br><br>Second sentence with <i>emphasis</i> and a <a href=\"x\">link</a>";
         let out = strip_html_tags(input);
-        // Tags gone, structural tags act as word separators, runs of
-        // whitespace collapsed. (A trailing tag before punctuation can
-        // leave a stray space — see strip_html_tags doc comment — so this
-        // test deliberately ends without trailing punctuation.)
+        // Tags gone, structural tags act as word separators, whitespace
+        // collapsed. Ends without punctuation: a tag before punctuation
+        // leaves a stray space.
         assert_eq!(
             out,
             "First sentence. Second sentence with emphasis and a link"
@@ -651,13 +581,10 @@ mod tests {
 
     #[test]
     fn strip_html_tags_handles_unbalanced_input() {
-        // Malformed AniList descriptions shouldn't crash or eat characters
-        // outside the broken tag. When the input ends mid-tag, the buffered
-        // chars are flushed as literal text (without the leading `<`).
+        // Ending mid-tag flushes the rest as text, without the `<`.
         assert_eq!(strip_html_tags("hello <not closed"), "hello not closed");
         assert_eq!(strip_html_tags("plain text"), "plain text");
-        // Two consecutive unclosed `<` — the first one's contents are
-        // flushed when the second `<` arrives.
+        // Two unclosed `<`: the first one's contents flush at the second.
         assert_eq!(strip_html_tags("a <bc<d"), "a bc d");
     }
 
@@ -743,9 +670,7 @@ mod tests {
     }
 
     async fn render_series_nfo(detail: Option<&AnimeDetail>) -> String {
-        // Default to all-landed so the existing enrichment tests
-        // (which don't care about <art>/<fanart> presence) don't have
-        // to care about the flag plumbing.
+        // Every image landed.
         render_series_nfo_full(detail, "english", true, true, true).await
     }
 
@@ -811,7 +736,7 @@ mod tests {
     #[tokio::test]
     async fn series_nfo_without_detail_falls_back_to_minimal() {
         let xml = render_series_nfo(None).await;
-        // No enrichment fields — just title/originaltitle/status/genre/ids.
+        // No detail: just title, originaltitle, status, genre and ids.
         assert!(!xml.contains("<plot>"));
         assert!(!xml.contains("<year>"));
         assert!(!xml.contains("<rating>"));
@@ -826,8 +751,7 @@ mod tests {
         let mut detail = detail_with_everything();
         detail.genres = vec!["Animation".to_string(), "Adventure".to_string()];
         let xml = render_series_nfo(Some(&detail)).await;
-        // Animation should appear exactly once (from AniList) — the fallback
-        // must not double-emit it.
+        // Animation from AniList is not emitted twice.
         assert_eq!(xml.matches("<genre>Animation</genre>").count(), 1);
         assert!(xml.contains("<genre>Adventure</genre>"));
     }
@@ -850,7 +774,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_episode_nfo_emits_one_block_per_episode() {
-        // Issue #246: the Kodi multi-episode shape, one `<episodedetails>`
+        // The Kodi multi-episode shape, one `<episodedetails>`
         // per held episode, with the shared runtime repeated in each.
         let path = unique_temp_path("ep_multi.nfo");
         write_multi_episode_nfo(
@@ -889,9 +813,8 @@ mod tests {
 
     #[tokio::test]
     async fn episode_nfo_writes_an_air_date_only_when_it_is_one() {
-        // Kitsu's placeholder for an undated episode is `-`, and it
-        // went into the file as the air date. A provider's date-time
-        // is written as its date.
+        // Kitsu's `-` for an undated episode is not an air date. A
+        // provider's date-time is written as its date.
         let path = unique_temp_path("ep_aired.nfo");
         let entry = |episode: i32, aired: &str| EpisodeNfoEntry {
             episode,
@@ -964,8 +887,7 @@ mod tests {
 
     #[test]
     fn title_for_preference_empty_preferred_field_falls_back() {
-        // Romaji preference but only english is populated — should fall
-        // back to english rather than emit the empty string.
+        // Romaji preferred, only English populated.
         let mut s = series_stub();
         s.title_romaji.clear();
         s.title_native.clear();
@@ -1015,8 +937,7 @@ mod tests {
         // Root is <season>, not <tvshow>. Jellyfin keys on this.
         assert!(xml.contains("<season>"));
         assert!(xml.contains("</season>"));
-        // Season number is the load-bearing field — without it
-        // Jellyfin re-scrapes.
+        // Without the season number Jellyfin re-scrapes.
         assert!(xml.contains("<seasonnumber>1</seasonnumber>"));
         // AniList unique id so Jellyfin matches the season to the
         // series, not to an unrelated TVDB entry.
@@ -1065,11 +986,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_mal_sourced_series_names_its_mal_id_and_no_anilist_id() {
-        // A series held under MyAnimeList alone has `-mal_id` in its
-        // AniList id column. Both files used to carry that number as
-        // `<uniqueid type="anilist" default="true">-31886</uniqueid>`.
-        // The second row holds no MAL id of its own, so the id comes
-        // from the sentinel.
+        // A MAL-only series has `-mal_id` in its AniList id column, which
+        // must not be written as an AniList id. The second row holds no MAL
+        // id of its own, so the id comes from the sentinel.
         for mal_id in [Some(31886), None] {
             let series = Series {
                 anilist_id: -31886,
@@ -1293,9 +1212,7 @@ mod tests {
 
     #[tokio::test]
     async fn series_nfo_omits_banner_tag_when_banner_missing() {
-        // Regression: the PR-51 review flagged that a hard-coded
-        // <banner>banner.jpg</banner> would leave Jellyfin staring at
-        // a missing file on every scan. Gate must hold.
+        // No reference to a banner that didn't land.
         let xml = render_series_nfo_full(None, "english", true, false, false).await;
         assert!(xml.contains("<poster>poster.jpg</poster>"));
         assert!(!xml.contains("<banner>"));
@@ -1312,10 +1229,7 @@ mod tests {
 
     #[tokio::test]
     async fn series_nfo_emits_fanart_block_when_backdrop_landed() {
-        // <fanart><thumb>backdrop.jpg</thumb></fanart> is a sibling of
-        // <art>, not a child — that's what maps to Jellyfin's
-        // ImageType::Backdrop slot, which is what the series detail
-        // page actually renders behind the header.
+        // `<fanart>` maps to Jellyfin's Backdrop slot.
         let xml = render_series_nfo_full(None, "english", false, false, true).await;
         assert!(xml.contains("<fanart>"));
         assert!(xml.contains("<thumb>backdrop.jpg</thumb>"));
@@ -1350,7 +1264,7 @@ mod tests {
         assert!(!xml.contains("<poster>"));
     }
 
-    // ─── xml_escape + strip_html_tags (pure-helper gap coverage) ───────
+    // ── xml_escape + strip_html_tags ─────────────────────────────────────
 
     #[test]
     fn xml_escape_replaces_the_four_canonical_entities() {
@@ -1364,19 +1278,13 @@ mod tests {
 
     #[test]
     fn xml_escape_escapes_ampersand_before_tag_chars() {
-        // Canonical "escape & first" ordering — if `<` were escaped
-        // before `&`, the subsequent `&` pass would turn the emitted
-        // `&lt;` into `&amp;lt;`, double-escaping every tag char.
+        // `&` is escaped first, or `&lt;` would become `&amp;lt;`.
         assert_eq!(super::xml_escape("<a&b>"), "&lt;a&amp;b&gt;");
     }
 
     #[test]
     fn xml_escape_is_idempotent_on_already_escaped_text() {
-        // An already-escaped string re-escapes the `&amp;` prefix —
-        // that's expected behavior (xml_escape doesn't claim
-        // idempotence, it claims "output is valid XML"), so pin it so
-        // a future "optimize" that swaps to a one-shot scan catches
-        // the change.
+        // Not idempotent: an escaped string is escaped again.
         assert_eq!(super::xml_escape("&amp;"), "&amp;amp;");
     }
 
@@ -1389,12 +1297,9 @@ mod tests {
 
     #[test]
     fn xml_escape_preserves_apostrophe_intentionally() {
-        // Apostrophe (single quote) is not in the escape list.
-        // The encoder's output goes into element text and double-
-        // quoted attribute values — HTML/XML doesn't require
-        // escaping `'` in either context, and leaving it raw keeps
-        // NFO titles like "Don't Look" readable rather than rendering
-        // as "Don&apos;t Look" in Jellyfin's UI.
+        // `'` is left raw: the output goes into element text and
+        // double-quoted attributes, where it needs no escape, and an
+        // escaped one shows as "Don&apos;t Look".
         assert_eq!(super::xml_escape("Don't"), "Don't");
     }
 
@@ -1406,9 +1311,7 @@ mod tests {
 
     #[test]
     fn strip_html_tags_handles_unmatched_trailing_open_bracket_as_literal() {
-        // Input ends mid-tag — the buffered chars should flush as
-        // literal content rather than disappear silently. Matches
-        // the docstring invariant on `strip_html_tags`.
+        // Ending mid-tag keeps the text after the `<`.
         let input = "broken <open-tag-never-closed";
         let out = super::strip_html_tags(input);
         assert!(
@@ -1419,8 +1322,7 @@ mod tests {
 
     #[test]
     fn strip_html_tags_on_plain_text_is_identity_modulo_whitespace() {
-        // No tags — function collapses runs of whitespace into single
-        // spaces but keeps the words themselves intact.
+        // No tags: whitespace runs collapse, words stay.
         assert_eq!(super::strip_html_tags("hello   world"), "hello world");
     }
 }

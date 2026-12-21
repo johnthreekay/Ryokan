@@ -4,16 +4,13 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, RwLock};
 
-/// The zstd copy of the JSON: 1.7 MB against 9.4 MB, and it changes
-/// almost daily. `v3` is the schema `parse_bytes` reads (and saves the
-/// `latest` redirect).
+/// The zstd copy of the JSON (1.7 MB against 9.4 MB; it changes almost
+/// daily). `v3` is the schema `parse_bytes` reads.
 const MAPPINGS_URL_DEFAULT: &str =
     "https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.json.zst";
 
-/// Anibridge mappings download URL, with a `RYOKAN_ANIBRIDGE_MAPPINGS_URL`
-/// override the same shape as `RYOKAN_ANILIST_API_BASE` /
-/// `RYOKAN_NYAA_API_BASE`. Re-read on every call rather than cached so
-/// wiremock fixtures can flip it per-fixture without process restart.
+/// The download URL, overridable by `RYOKAN_ANIBRIDGE_MAPPINGS_URL`.
+/// Re-read on every call so tests can flip it per fixture.
 fn mappings_url() -> String {
     std::env::var("RYOKAN_ANIBRIDGE_MAPPINGS_URL")
         .ok()
@@ -21,33 +18,19 @@ fn mappings_url() -> String {
         .unwrap_or_else(|| MAPPINGS_URL_DEFAULT.to_string())
 }
 
-/// How long the on-disk mappings JSON is considered fresh. This is
-/// also re-used by `main.rs` as the `anibridge_refresh` background-
-/// task cadence (via `REFRESH_INTERVAL`), so startup cache-freshness
-/// and bg refresh both agree on "fresh vs stale" by definition.
-/// Previously the two sites both hardcoded `24 * 60 * 60` and were
-/// joined only by a comment — if either drifted you'd get the
-/// re-download-every-boot or stale-bytes-at-startup bug the comment
-/// was warning about. Now they share one constant in the type system.
+/// How long the disk copy counts as fresh, and the `anibridge_refresh`
+/// task's interval. One constant, so the two can't disagree.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const CACHE_TTL: Duration = REFRESH_INTERVAL;
 
-/// Returns the absolute path of the on-disk mappings cache. Lives
-/// under `<data dir>/cache/anibridge/mappings.json` by default
-/// (`services::paths`, #259), next to the artwork cache.
-/// `std::path::absolute` normalizes relative paths so the runtime CWD
-/// can't change which file the cache refers to between runs.
-///
-/// `RYOKAN_ANIBRIDGE_CACHE_DIR` overrides the parent directory. If the
-/// directory is unwritable (the pre-#259 Docker image resolved the
-/// CWD-relative default to a root-owned `/app/data/`), every restart
-/// re-downloads the ~9MB mappings blob because the disk cache write
-/// fails with `Permission denied (os error 13)` and falls through to a
-/// fresh fetch.
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Absolute path of the disk copy: `<data dir>/cache/anibridge/mappings.json`,
+/// or under `RYOKAN_ANIBRIDGE_CACHE_DIR`. Absolute so the working directory
+/// can't change which file it is. An unwritable directory means every
+/// restart downloads again.
 fn cache_file_path() -> PathBuf {
     let base = crate::services::paths::override_or_data_path(
         "RYOKAN_ANIBRIDGE_CACHE_DIR",
@@ -57,9 +40,7 @@ fn cache_file_path() -> PathBuf {
     std::path::absolute(&base).unwrap_or(base)
 }
 
-/// Read the cached mappings bytes from disk if the file is younger
-/// than `CACHE_TTL`. Returns `None` if the file is missing, unreadable,
-/// or stale — the caller then falls back to re-downloading.
+/// The disk copy, if younger than `CACHE_TTL`.
 fn read_fresh_disk_cache() -> Option<Vec<u8>> {
     let path = cache_file_path();
     let meta = std::fs::metadata(&path).ok()?;
@@ -71,11 +52,8 @@ fn read_fresh_disk_cache() -> Option<Vec<u8>> {
     std::fs::read(&path).ok()
 }
 
-/// Persist the downloaded mappings JSON bytes to disk. Writes to a
-/// sibling `.tmp` file first and renames into place so a crash mid-
-/// write can't leave a truncated cache file behind (the next startup
-/// would then parse garbage and fall through to a fresh download
-/// anyway, but half-files are still worth avoiding).
+/// Write the disk copy through a `.tmp` sibling and a rename, so a crash
+/// can't leave a truncated file.
 fn write_disk_cache(bytes: &[u8]) -> Result<(), String> {
     let path = cache_file_path();
     if let Some(parent) = path.parent() {
@@ -89,10 +67,8 @@ fn write_disk_cache(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Sidecar metadata for the on-disk mappings cache. Stores the upstream
-/// `ETag` / `Last-Modified` so the next refresh can issue a conditional
-/// GET (`If-None-Match` / `If-Modified-Since`) and skip the 8.5 MB
-/// download entirely on the ~50% of days the upstream hasn't changed.
+/// The upstream `ETag` / `Last-Modified` beside the disk copy, for a
+/// conditional GET that skips the download when nothing changed.
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
 struct DiskCacheMeta {
     #[serde(default)]
@@ -124,10 +100,7 @@ fn write_disk_cache_meta(meta: &DiskCacheMeta) -> Result<(), String> {
     Ok(())
 }
 
-/// Reset the on-disk mappings file's mtime to "now" so subsequent
-/// `read_fresh_disk_cache` calls treat it as fresh again. Called after
-/// a 304 response — the upstream confirms our copy is current, so the
-/// freshness window restarts even though we didn't rewrite the file.
+/// Restart the disk copy's freshness window after a 304.
 fn touch_disk_cache() -> Result<(), String> {
     let f = std::fs::File::open(cache_file_path())
         .map_err(|e| format!("open anibridge cache for touch failed: {}", e))?;
@@ -136,38 +109,30 @@ fn touch_disk_cache() -> Result<(), String> {
     Ok(())
 }
 
-/// Read the on-disk mappings without freshness checking. Used on the
-/// 304 path where the upstream has confirmed our cached copy is the
-/// current version regardless of mtime.
+/// The disk copy whatever its age.
 fn read_disk_cache_unconditional() -> Option<Vec<u8>> {
     std::fs::read(cache_file_path()).ok()
 }
 
-/// Cached mapping data: TMDB show ID → list of (anilist_id, mal_id) pairs.
-/// A single TMDB show may map to multiple AniList entries (e.g. multi-season).
-///
-/// Uses RwLock for concurrent reads + Mutex to serialize downloads (no TOCTOU race).
+/// The loaded mappings. Downloads are serialized by `DOWNLOAD_LOCK`.
 static CACHE: LazyLock<RwLock<Option<CacheState>>> = LazyLock::new(|| RwLock::new(None));
 
-/// Set by a process that loads the mappings ([`expect_mappings`]). In
-/// one, tables that are not in yet are on their way or could not be
-/// fetched, and what they would say is not known
+/// Set by a process that loads the mappings ([`expect_mappings`]). There,
+/// tables not in yet mean "unknown", not "unmapped"
 /// ([`tvdb_placements_if_loaded`]). A process that never loads them (a
 /// test, a one-shot command) has none to wait for.
 static EXPECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Say that this process loads the mappings. `main.rs` calls it before
-/// it starts the load and the background tasks, which tick at once
-/// beside it.
+/// Say that this process loads the mappings. Called before the load and
+/// the background tasks start.
 pub fn expect_mappings() {
     EXPECTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 static DOWNLOAD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-/// When the last download failed. With no usable copy at all, every
-/// shim request and external sync calls `ensure_loaded`, and each used
-/// to make its own attempt (36 requests, 36 TLS clients, 36 failures);
-/// now there is one a minute. One value, cleared by the next success.
+/// When the last download failed, cleared by the next success. With no
+/// usable copy every shim request calls `ensure_loaded`; this keeps that to
+/// one attempt a minute.
 static LAST_FAILED_DOWNLOAD: std::sync::Mutex<Option<std::time::Instant>> =
     std::sync::Mutex::new(None);
 const DOWNLOAD_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -183,10 +148,8 @@ fn note_download(succeeded: bool) {
     *LAST_FAILED_DOWNLOAD.lock().unwrap() = (!succeeded).then(std::time::Instant::now);
 }
 
-// Timeouts and a body cap: the download runs under DOWNLOAD_LOCK, and
-// every Sonarr / Radarr shim request and external sync on a cold
-// cache waits on that lock. With no timeout, one stalled connection
-// hung all of them indefinitely.
+// Timeouts matter: the download runs under DOWNLOAD_LOCK, which every
+// shim request and sync waits on while the cache is cold.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -210,36 +173,28 @@ pub struct AnimeIds {
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(PartialEq))]
 struct MappingCache {
-    /// (TMDB show ID, season) → Vec of anime IDs. Every show key in the
-    /// mappings names a season, and season 0 is the show's Specials.
+    /// (TMDB show ID, season) → entries. Season 0 is the show's Specials.
     tmdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
-    /// TMDB movie ID → the entries that movie is, lowest AniList id
-    /// first. TMDB numbers movies and shows separately (`tmdb_movie:128`
-    /// is Princess Mononoke, `tmdb_show:128` some series), so this is
-    /// its own table and the Radarr shim's only one.
+    /// TMDB movie ID → entries, lowest AniList id first. TMDB numbers
+    /// movies and shows separately (`tmdb_movie:128` is Princess Mononoke,
+    /// `tmdb_show:128` some series), so this is its own table and the
+    /// Radarr shim's only one.
     tmdb_movie_to_anime: HashMap<i64, Vec<AnimeIds>>,
     /// AniList ID → TMDB movie ID, the lowest when the mappings pair
     /// the entry with several.
     anilist_to_tmdb_movie: HashMap<i64, i64>,
     /// MAL ID → TMDB movie ID, the same for MAL-only rows.
     mal_to_tmdb_movie: HashMap<i64, i64>,
-    /// (TVDB show ID, season) → Vec of anime IDs. Season 0 is Specials,
-    /// as on TMDB.
+    /// (TVDB show ID, season) → entries. Season 0 is Specials.
     tvdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
-    /// AniList ID → TMDB show ID (reverse lookup).
     anilist_to_tmdb: HashMap<i64, i64>,
-    /// MAL ID → TMDB show ID (reverse lookup for MAL fallback).
     mal_to_tmdb: HashMap<i64, i64>,
-    /// MAL ID → AniList ID. Populated whenever a mappings entry pairs
-    /// both providers at the same index. Used by the watch-list sync
-    /// path (#62) to translate MAL list entries into AniList IDs
-    /// before writing to `series` — without this, every MAL-sourced
-    /// entry would land under the negated-MAL-id sentinel and become
-    /// invisible to SeaDex / AL-keyed scoring.
+    /// MAL ID → AniList ID, from entries that pair both. Lets the
+    /// watch-list sync file a MAL list entry under its AniList id rather
+    /// than the negative MAL sentinel.
     mal_to_anilist: HashMap<i64, i64>,
-    /// Episode-level TMDB season ↔ AniList spans (#122 manual import).
-    /// Composed at load time from the per-entry range maps the ID
-    /// tables above ignore.
+    /// Episode-level TMDB season ↔ AniList spans, composed at load time
+    /// from the entries' range maps.
     tmdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
     /// AniList ID → (TVDB show ID, TVDB season): what the Sonarr shim
     /// reports as a series' `tvdbId`. Seerr resolves every series the
@@ -251,11 +206,8 @@ struct MappingCache {
     /// episodes fall there when the mappings say (`services::identify`
     /// reads a release's `S06E04` through it).
     anilist_tvdb_placements: HashMap<i64, Vec<TvdbPlacement>>,
-    /// AniDB anime ID → every AniList entry the mappings pair it with,
-    /// ascending. AniDB and AniList split shows differently (One Piece is
-    /// one AniDB anime; a two-cour AniList show can be two AniDB ones),
-    /// so it is a set. Read by the release-identity corpus tests, whose
-    /// titles AnimeTosho labels by AniDB id.
+    /// AniDB anime ID → every AniList entry paired with it, ascending.
+    /// AniDB and AniList split shows differently, so it is a set.
     anidb_to_anilist: HashMap<i64, Vec<i64>>,
 }
 
@@ -308,10 +260,9 @@ impl EpisodeSpan {
 }
 
 /// [`ensure_loaded`] for a caller that must not go on without the
-/// mappings: `Err` is a ready 503 for the Sonarr / Radarr shims. With
-/// the tables missing every external id reads as "unmapped", and an
-/// add then fell through to a title search and added whatever AniList
-/// listed first, on what was only a failed download.
+/// mappings: `Err` is a ready 503 for the shims. Without the tables every
+/// external id reads as "unmapped", and an add would fall through to a
+/// title search and add whatever AniList lists first.
 pub async fn require_loaded() -> Result<(), (axum::http::StatusCode, String)> {
     if ensure_loaded().await {
         return Ok(());
@@ -323,30 +274,11 @@ pub async fn require_loaded() -> Result<(), (axum::http::StatusCode, String)> {
     ))
 }
 
-/// Ensure the mappings are loaded, downloading if necessary.
-/// Returns true if cache is available. The download mutex prevents
-/// concurrent callers from racing to download at the same time.
-///
-/// Precedence on a cold start:
-///   1. In-memory cache (another task already populated it)
-///   2. On-disk cache at `data/cache/anibridge/mappings.json`, if
-///      its mtime is within `CACHE_TTL`
-///   3. Fresh download from GitHub, which is then persisted to disk
-///      for the next startup
-///   4. The on-disk cache whatever its age, when the download failed
-///
-/// With nothing loaded after a failed download, callers get `false`
-/// without a new attempt for `DOWNLOAD_RETRY_AFTER`.
-///
-/// The disk path is what makes `cargo run` fast on subsequent
-/// launches — the GitHub download is ~8.5 MB and can take several
-/// seconds, and it's wasteful to pay that on every restart when the
-/// data almost never changes day-to-day. The conditional-GET path
-/// (ETag / Last-Modified) inside `download_parse_and_persist` further
-/// short-circuits to a 304 response on the days the upstream really
-/// is unchanged.
+/// Load the mappings if they aren't, and say whether they are. In order:
+/// memory, the disk copy if within `CACHE_TTL`, a download (saved to
+/// disk), the disk copy whatever its age. After a failed download,
+/// answers `false` without trying again for `DOWNLOAD_RETRY_AFTER`.
 pub async fn ensure_loaded() -> bool {
-    // Fast path: cache exists and is fresh.
     {
         let cache = CACHE.read().await;
         if cache.is_some() {
@@ -354,10 +286,9 @@ pub async fn ensure_loaded() -> bool {
         }
     }
 
-    // Slow path: serialize downloads so only one caller fetches.
     let _guard = DOWNLOAD_LOCK.lock().await;
 
-    // Re-check after acquiring the lock (another caller may have populated it).
+    // Another caller may have loaded it meanwhile.
     {
         let cache = CACHE.read().await;
         if cache.is_some() {
@@ -365,16 +296,10 @@ pub async fn ensure_loaded() -> bool {
         }
     }
 
-    // Nothing loaded and the last download failed under a minute ago:
-    // nothing on disk has changed since, so answer without the network.
     if download_failed_recently() {
         return false;
     }
 
-    // Try the on-disk cache before hitting the network. `spawn_blocking`
-    // is overkill for a single sync read, but we're in an async context
-    // and the file can be 20MB+ — doing it inline would briefly hold up
-    // other tasks sharing this runtime worker.
     let disk_bytes = tokio::task::spawn_blocking(read_fresh_disk_cache)
         .await
         .ok()
@@ -389,8 +314,6 @@ pub async fn ensure_loaded() -> bool {
                 return true;
             }
             Err(e) => {
-                // Corrupt cache file — fall through to a fresh download
-                // and overwrite it below rather than staying broken.
                 tracing::warn!("Anibridge disk cache unusable, re-downloading: {}", e);
                 disk_copy_unusable = true;
             }
@@ -404,8 +327,7 @@ pub async fn ensure_loaded() -> bool {
             *w = Some(CacheState { data: *data });
             return true;
         }
-        // Only answered when tables are loaded; the disk copy below is
-        // what a 304 means here.
+        // Returned only when tables are loaded, which they aren't here.
         Ok(Download::Unchanged) => {}
         Err(e) => {
             tracing::error!("Failed to load anibridge mappings: {}", e);
@@ -413,10 +335,8 @@ pub async fn ensure_loaded() -> bool {
         }
     }
 
-    // The download failed: yesterday's copy beats none. Without it the
-    // shims answer 503 and split offsets and TVDB placements are missing
-    // until GitHub answers. Its mtime stays old, so the next start still
-    // tries the download first.
+    // A stale copy beats none. Its mtime stays old, so the next start
+    // still tries the download first.
     if !disk_copy_unusable && let Some(data) = load_stale_disk_copy().await {
         let mut w = CACHE.write().await;
         *w = Some(CacheState { data });
@@ -425,8 +345,7 @@ pub async fn ensure_loaded() -> bool {
     false
 }
 
-/// Parse the mappings on a blocking thread: about 0.3 s of CPU on the
-/// real file, which would otherwise hold up a runtime worker.
+/// Parse on a blocking thread: about 0.3 s of CPU on the real file.
 async fn parse_off_runtime(bytes: Vec<u8>) -> Result<MappingCache, String> {
     tokio::task::spawn_blocking(move || parse_bytes(&bytes))
         .await
@@ -467,12 +386,8 @@ async fn load_stale_disk_copy() -> Option<MappingCache> {
     }
 }
 
-/// Force-reload the mappings cache, e.g. from an admin endpoint or
-/// from the `anibridge_refresh` background task. Always hits the
-/// network — the caller is explicitly asking for a fresh fetch, so
-/// disk TTL and the failure backoff are ignored. The fresh bytes do
-/// get written back to disk so subsequent restarts can pick them up
-/// from there. A 304 keeps the tables already loaded.
+/// Download the mappings again (conditionally), ignoring the disk TTL and
+/// the failure backoff. A 304 keeps the tables already loaded.
 pub async fn reload() -> bool {
     let _guard = DOWNLOAD_LOCK.lock().await;
     let tables_loaded = CACHE.read().await.is_some();
@@ -495,11 +410,9 @@ pub async fn reload() -> bool {
     }
 }
 
-/// Look up anime IDs by TMDB **movie** ID, lowest AniList id first.
-/// The Radarr shim's lookup: Seerr sends a movie's TMDB id, which is
-/// never looked up among the shows (`tmdb_to_anime`). It used to be,
-/// and a movie request either found nothing or added the series whose
-/// show id happened to equal it.
+/// Entries by TMDB movie ID, lowest AniList id first: the Radarr
+/// shim's lookup. Never looked up among the shows, whose ids are another
+/// numbering.
 pub async fn lookup_by_tmdb_movie(tmdb_id: i64) -> Vec<AnimeIds> {
     let cache = CACHE.read().await;
     cache
@@ -508,9 +421,7 @@ pub async fn lookup_by_tmdb_movie(tmdb_id: i64) -> Vec<AnimeIds> {
         .unwrap_or_default()
 }
 
-/// Look up anime IDs by TVDB show ID and optional season.
-/// If a season is given, returns only entries for that season.
-/// Otherwise returns all entries across all seasons.
+/// Entries by TVDB show ID, for one season or (`None`) all of them.
 pub async fn lookup_by_tvdb(tvdb_id: i64, season: Option<i32>) -> Vec<AnimeIds> {
     let cache = CACHE.read().await;
     let c = match cache.as_ref() {
@@ -520,12 +431,9 @@ pub async fn lookup_by_tvdb(tvdb_id: i64, season: Option<i32>) -> Vec<AnimeIds> 
     lookup_show(&c.data.tvdb_to_anime, tvdb_id, season)
 }
 
-/// Search a season-keyed show map. If a specific season is requested, return
-/// only that season's entries. Otherwise collect all seasons for the show.
-///
-/// A season the mappings lack has no entries. It used to fall back to
-/// season 0 as an "unscoped" catch-all, but season 0 is the show's
-/// Specials, so a request for an unmapped season added its OVAs.
+/// One season's entries, or every season's (deduplicated). A season the
+/// mappings lack has none: never fall back to season 0, which is the
+/// show's Specials.
 fn lookup_show(
     map: &HashMap<(i64, i32), Vec<AnimeIds>>,
     show_id: i64,
@@ -534,7 +442,6 @@ fn lookup_show(
     if let Some(s) = season {
         return map.get(&(show_id, s)).cloned().unwrap_or_default();
     }
-    // No season requested — collect all entries for this show across all seasons.
     let mut result = Vec::new();
     for ((id, _), entries) in map {
         if *id == show_id {
@@ -551,9 +458,7 @@ fn lookup_show(
     result
 }
 
-/// Look up all season→anime mappings for a TVDB show. Returns a sorted
-/// vec of (season_number, AnimeIds) pairs. Used by series_lookup to build
-/// a multi-season Sonarr response.
+/// Every `(season, entry)` of a TVDB show, by season.
 pub async fn lookup_tvdb_seasons(tvdb_id: i64) -> Vec<(i32, AnimeIds)> {
     let cache = CACHE.read().await;
     let c = match cache.as_ref() {
@@ -563,7 +468,7 @@ pub async fn lookup_tvdb_seasons(tvdb_id: i64) -> Vec<(i32, AnimeIds)> {
     lookup_show_seasons(&c.data.tvdb_to_anime, tvdb_id)
 }
 
-/// Same as lookup_tvdb_seasons but for TMDB.
+/// [`lookup_tvdb_seasons`] for a TMDB show.
 pub async fn lookup_tmdb_seasons(tmdb_id: i64) -> Vec<(i32, AnimeIds)> {
     let cache = CACHE.read().await;
     let c = match cache.as_ref() {
@@ -599,11 +504,9 @@ pub async fn tvdb_placements(anilist_id: i64) -> Vec<TvdbPlacement> {
 }
 
 /// [`tvdb_placements`] for a caller that must tell "not in the mappings"
-/// from "the mappings are not loaded": `None` in a process that loads
-/// them, from its start until they are in, and for as long as the
-/// download fails with no copy on disk. `services::own_season` reads a
-/// file's season by it, and an empty list for both made a sequel's
-/// `S02E05` the series' own, or another season's, for those seconds.
+/// from "not loaded yet": `None` in a process that loads them until they
+/// are in. `services::own_season` reads a file's season by it, where an
+/// empty list would misread a sequel's `S02E05`.
 pub async fn tvdb_placements_if_loaded(anilist_id: i64) -> Option<Vec<TvdbPlacement>> {
     let cache = CACHE.read().await;
     placements_if_loaded(
@@ -630,14 +533,11 @@ fn placements_if_loaded(
     }
 }
 
-/// The TVDB season the mappings place `anilist_id` `offset` episodes
-/// into (AniList episode 1 is that season's episode `offset + 1`):
-/// `Some(Some(season))` when there is one, `Some(None)` when not, `None`
-/// when the mappings are not loaded, so a caller can tell "no" from
-/// "can't say yet". Season 0 (Specials) never counts. The split-offset
-/// check in `anime_relations::cumulative_prior_episodes` uses it as the
-/// second source that has to agree (#303), and the season it names is
-/// the one whose tags count on from the earlier parts.
+/// The TVDB season the mappings place `anilist_id` `offset` episodes into
+/// (AniList episode 1 is that season's episode `offset + 1`). `Some(None)`
+/// when there is none, `None` when the mappings aren't loaded. Season 0
+/// never counts. The split-offset check in
+/// `anime_relations::cumulative_prior_episodes` needs it to agree.
 pub async fn season_at_offset(anilist_id: i64, offset: i32) -> Option<Option<i32>> {
     let cache = CACHE.read().await;
     let data = &cache.as_ref()?.data;
@@ -683,21 +583,16 @@ pub struct TmdbPlace {
 
 impl TmdbPlace {
     /// The entry's episode `ep` as TMDB's `(season, episode)`, season 0
-    /// being the show's specials. `None` when the mappings don't say, or
-    /// name two numbers for it in one season.
+    /// being the specials. `None` when the mappings don't say, or name two
+    /// numbers for it in one season.
     ///
-    /// The mappings name two places for many sequels, and one of them
-    /// is not TMDB's: a run among the specials beside the regular
-    /// season's (Frieren Season 2 is season 1 episodes 29 to 38, and
-    /// also "specials 1 to 10", which on TMDB are another entry's), or a
-    /// later season beside the earlier one TMDB counts on in (My
-    /// Dress-Up Darling Season 2 is season 1 episodes 13 to 24, and also
-    /// a season 2 TMDB does not have). Plex, which asks TMDB, had the
-    /// regular season in three shows of three and the earlier of two
-    /// regular seasons in three of three. So a regular season beats the
-    /// specials, and the earlier season a later one. Two numbers in one
-    /// season stay unplaced (Monogatari Series: Second Season, whose
-    /// recaps the mappings count both as episodes and as specials).
+    /// The mappings name two places for many sequels, one of them not
+    /// TMDB's: a run among the specials beside the regular season's
+    /// (Frieren Season 2), or a later season beside the earlier one TMDB
+    /// counts on in (My Dress-Up Darling Season 2). Checked against Plex,
+    /// which asks TMDB: a regular season beats the specials, and the
+    /// earlier season a later one. Two numbers in one season stay
+    /// unplaced (Monogatari Series: Second Season's recaps).
     pub fn episode(&self, ep: i32) -> Option<(i32, i32)> {
         let mut places: Vec<(i32, i32)> = self
             .runs
@@ -775,7 +670,6 @@ fn lookup_show_seasons(
     result
 }
 
-/// Look up TMDB show ID by AniList ID.
 pub async fn lookup_tmdb_by_anilist(anilist_id: i64) -> Option<i64> {
     let cache = CACHE.read().await;
     cache
@@ -803,10 +697,8 @@ pub async fn resolve_tvdb(anilist_id: i64, mal_id: impl Into<Option<i64>>) -> Op
 
 /// Whether the mappings' MAL-keyed answer can stand in for `anilist_id`:
 /// always for a MAL-only entry, and for an AniList entry unless the
-/// mappings tie the MAL id to another AniList entry. AniList splits
-/// some MAL entries in several (#292: Steel Ball Run's 1st STAGE and
-/// 2nd - 3rd STAGE are both MAL 61469), and then the MAL id's TVDB or
-/// TMDB mapping is the sibling's, not this entry's.
+/// mappings tie the MAL id to another AniList entry (a split MAL entry,
+/// whose mapping is the sibling's).
 fn mal_speaks_for(data: &MappingCache, anilist_id: i64, mal_id: i64) -> bool {
     anilist_id <= 0
         || data
@@ -815,11 +707,6 @@ fn mal_speaks_for(data: &MappingCache, anilist_id: i64, mal_id: i64) -> bool {
             .is_none_or(|mapped| *mapped == anilist_id)
 }
 
-/// Look up AniList ID by MAL ID. The watch-list sync (#62) calls
-/// this to resolve MAL-list entries into AL IDs before merging into
-/// `series`; on miss the caller falls back to the negated-MAL-id
-/// sentinel (`series.anilist_id = -mal_id`) so the entry still lands
-/// in the library but is flagged as needing reconciliation later.
 pub async fn lookup_anilist_by_mal(mal_id: i64) -> Option<i64> {
     let cache = CACHE.read().await;
     cache
@@ -828,12 +715,7 @@ pub async fn lookup_anilist_by_mal(mal_id: i64) -> Option<i64> {
         .copied()
 }
 
-/// Test-only: seed the in-memory cache with a controlled set of MAL→AL
-/// pairs. Called by external_sync's resolve_mal_anilist_ids tests so
-/// they exercise the cache-hit path without depending on the real
-/// 8.5 MB mappings blob (which may or may not be present on a given
-/// dev machine). All non-MAL→AL maps are left empty — the unit under
-/// test only reads `mal_to_anilist`.
+/// Test-only: replace the cache with MAL→AniList pairs and nothing else.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_mal_to_anilist_for_tests(pairs: &[(i64, i64)]) {
     let mut mal_to_anilist = HashMap::new();
@@ -857,11 +739,8 @@ pub async fn seed_mal_to_anilist_for_tests(pairs: &[(i64, i64)]) {
     *w = Some(CacheState { data });
 }
 
-/// Test-only: drop the in-memory cache so a subsequent
-/// `lookup_anilist_by_mal` call exercises the cache-miss path. Pairs
-/// with `seed_mal_to_anilist_for_tests` so a test can simulate both
-/// branches without process-restart isolation. Forgets a failed
-/// download too, so the next `ensure_loaded` tries again.
+/// Test-only: drop the cache, and forget a failed download so the next
+/// `ensure_loaded` tries again.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn clear_cache_for_tests() {
     let mut w = CACHE.write().await;
@@ -869,23 +748,10 @@ pub async fn clear_cache_for_tests() {
     note_download(true);
 }
 
-/// Test-only: seed the in-memory cache with arbitrary TVDB/TMDB →
-/// AniList/MAL mappings. Lets handler tests for `add_series` /
-/// `add_movie` exercise the resolved-mapping branch (the one that
-/// fetches AL detail and upserts the series row) without ever
-/// reaching the network or disk-cache path.
-///
-/// `tvdb` / `tmdb` entries are tuples of `(external_id, season,
-/// anilist_id, mal_id)`. Season `0` is the show's Specials, as in the
-/// real data. Pass `None` for `mal_id` when you only want the AL side
-/// mapped.
-///
-/// Distinct entry from `seed_mal_to_anilist_for_tests` because the
-/// `add_series` path doesn't go through the MAL→AL bridge — it asks
-/// the TVDB or TMDB index directly. Calling both helpers in the
-/// same test would clobber each other (each seeds a fresh
-/// `MappingCache`); pick whichever the code path under test actually
-/// reads.
+/// Test-only: replace the cache with TVDB / TMDB show mappings, each
+/// `(external_id, season, anilist_id, mal_id)` (season 0 is Specials). An
+/// entry naming both ids also pairs them. Each seeder starts a fresh
+/// cache, so they don't combine.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_external_mappings_for_tests(
     tvdb: &[(i64, i32, Option<i64>, Option<i64>)],
@@ -897,7 +763,6 @@ pub async fn seed_external_mappings_for_tests(
     let mut mal_to_tmdb: HashMap<i64, i64> = HashMap::new();
     let mut anilist_to_tvdb: HashMap<i64, (i64, i32)> = HashMap::new();
     let mut mal_to_tvdb: HashMap<i64, (i64, i32)> = HashMap::new();
-    // Like `build_cache`: an entry naming both ids pairs them.
     let mut mal_to_anilist: HashMap<i64, i64> = HashMap::new();
     for &(_, _, al, mal) in tvdb.iter().chain(tmdb) {
         if let (Some(al_id), Some(mid)) = (al, mal) {
@@ -951,11 +816,9 @@ pub async fn seed_external_mappings_for_tests(
     *w = Some(CacheState { data });
 }
 
-/// Test-only: add TMDB **movie** mappings, `(tmdb_movie_id, anilist_id,
-/// mal_id)`, to whatever is seeded (an empty cache when nothing is), so
-/// a Radarr-shim test can sit a movie beside a show of the same number
-/// from [`seed_external_mappings_for_tests`]. Call it after that one,
-/// which starts a fresh cache.
+/// Test-only: add TMDB movie mappings, `(tmdb_movie_id, anilist_id,
+/// mal_id)`, to whatever is seeded. Unlike the others it doesn't start a
+/// fresh cache, so call it after [`seed_external_mappings_for_tests`].
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_tmdb_movies_for_tests(movies: &[(i64, Option<i64>, Option<i64>)]) {
     let mut w = CACHE.write().await;
@@ -984,10 +847,9 @@ pub async fn seed_tmdb_movies_for_tests(movies: &[(i64, Option<i64>, Option<i64>
     }
 }
 
-/// Test seeding for the episode-span table (#122). Each tuple is
-/// `(tmdb_id, season, tmdb_start, tmdb_end, anilist_id, anilist_start)`;
-/// the ID tables are filled in alongside so `lookup_tmdb_by_anilist`
-/// and `lookup_tmdb_seasons` agree with the spans.
+/// Test-only: replace the cache with episode spans, each `(tmdb_id,
+/// season, tmdb_start, tmdb_end, anilist_id, anilist_start)`, plus the TMDB
+/// id tables that agree with them.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_tmdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64, i32)]) {
     let mut tmdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>> = HashMap::new();
@@ -1032,16 +894,14 @@ pub async fn seed_tmdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64
     *w = Some(CacheState { data });
 }
 
-/// Serializes tests that replace the process-wide mappings cache. Under
-/// nextest each test has its own process; plain `cargo test` runs a
-/// binary's tests on threads, where two seeders would read each other's
-/// mappings. Hold it from the seed to the last read.
+/// Serializes tests that replace the process-wide cache under plain
+/// `cargo test` (threads, not nextest's processes). Hold it from the seed
+/// to the last read.
 #[cfg(any(test, feature = "test-support"))]
 pub static TEST_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Test seeding for TVDB placements: `(anilist_id, tvdb_id, season,
-/// episode_offset)`. Every other table is left empty, so a test that
-/// reads anything else seeds that separately.
+/// Test-only: replace the cache with TVDB placements, each `(anilist_id,
+/// tvdb_id, season, episode_offset)`, and nothing else.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_tvdb_placements_for_tests(placements: &[(i64, i64, i32, Option<i32>)]) {
     let mut anilist_tvdb_placements: HashMap<i64, Vec<TvdbPlacement>> = HashMap::new();
@@ -1072,16 +932,9 @@ pub async fn seed_tvdb_placements_for_tests(placements: &[(i64, i64, i32, Option
     *w = Some(CacheState { data });
 }
 
-/// Resolve a TMDB ID from either an AniList ID or a MAL ID. Tries
-/// AniList first, falls back to MAL when given. Returns 0 when neither
-/// path produces a hit — callers (the Sonarr/Radarr compat handlers)
-/// emit `tmdbId: 0` in that case so Seerr can still receive a
-/// well-formed payload.
-///
-/// Centralised here because the same shape lived duplicated in both
-/// sonarr_compat and radarr_compat — keeping the lookup chain in one
-/// place means future changes (extra fallback IDs, retry semantics,
-/// negative-cache) only need editing once.
+/// The TMDB show id for an AniList id, else for the MAL id (see
+/// [`mal_speaks_for`]). 0 when unknown, which the shims report as
+/// `tmdbId: 0`.
 pub async fn resolve_tmdb_id(anilist_id: i64, mal_id: impl Into<Option<i64>>) -> i64 {
     let cache = CACHE.read().await;
     let Some(data) = cache.as_ref().map(|c| &c.data) else {
@@ -1098,10 +951,9 @@ pub async fn resolve_tmdb_id(anilist_id: i64, mal_id: impl Into<Option<i64>>) ->
         .unwrap_or(0)
 }
 
-/// The TMDB **movie** id the Radarr shim reports for a series, 0 when
-/// the mappings know none (a TV series, an unmapped film). Same lookup
-/// order and MAL rule as [`resolve_tmdb_id`], which answers with a show
-/// id: reported as a movie's, that named an unrelated film to Seerr.
+/// The TMDB movie id the Radarr shim reports, 0 when unknown. Same
+/// order and MAL rule as [`resolve_tmdb_id`], whose show id would name an
+/// unrelated film.
 pub async fn resolve_tmdb_movie_id(anilist_id: i64, mal_id: impl Into<Option<i64>>) -> i64 {
     let cache = CACHE.read().await;
     let Some(data) = cache.as_ref().map(|c| &c.data) else {
@@ -1118,23 +970,14 @@ pub async fn resolve_tmdb_movie_id(anilist_id: i64, mal_id: impl Into<Option<i64
         .unwrap_or(0)
 }
 
-/// Parse raw mappings JSON bytes into the in-memory lookup tables.
-/// Shared between the disk-cache path (`ensure_loaded`) and the
-/// network path (`download_parse_and_persist`) so there's only one
-/// place to fix if the JSON shape changes.
+/// Parse the mappings JSON into the lookup tables.
 ///
-/// Valid JSON is not enough. A body that is not the mappings (an
-/// array, `{}`, an error object from whatever answered in the file's
-/// place) builds tables with nothing in them, and that used to count
-/// as a good load: the empty tables replaced the cache in memory, the
-/// body was written over the cache on disk, the reload reported
-/// success, and every Sonarr / Radarr lookup read as "unmapped" until
-/// the next daily refresh. A file with no mapping in it is an error
-/// here, so the caller keeps what it had.
+/// Valid JSON is not enough: a body that is not the mappings (an array,
+/// `{}`, an error object) is an error, so the caller keeps what it had
+/// instead of replacing it with empty tables.
 ///
-/// The file is read entry by entry. As one `Value` (an `IndexMap` per
-/// object, with `preserve_order`) the 9.4 MB file took about 210 MB at
-/// its peak, for tables of about 13 MB, and the allocator kept most of it.
+/// Read entry by entry: as one `Value` the 9.4 MB file peaked at about
+/// 210 MB, for tables of about 13 MB.
 fn parse_bytes(bytes: &[u8]) -> Result<MappingCache, String> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let builder = serde::Deserializer::deserialize_map(&mut de, EntriesVisitor)
@@ -1182,10 +1025,9 @@ const MAPPINGS_BODY_CAP: usize = 64 << 20;
 /// A zstd frame's first four bytes (`0xFD2FB528`, little-endian).
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
-/// The JSON in a download: a zstd body decoded (`mappings.json.zst`),
-/// anything else as it came, so a URL override serving the plain JSON
-/// keeps working. Decoding stops with an error once the JSON passes
-/// `cap`; frames are read one after another, as `zstd -d` does.
+/// The JSON in a download: a zstd body decoded, anything else as it came
+/// (a URL override may serve plain JSON). Errors once the JSON passes
+/// `cap`. Frames are read one after another, as `zstd -d` does.
 fn decode_mappings_body(body: Vec<u8>, cap: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     if !body.starts_with(&ZSTD_MAGIC) {
@@ -1212,15 +1054,13 @@ fn decode_mappings_body(body: Vec<u8>, cap: usize) -> Result<Vec<u8>, String> {
     Ok(json)
 }
 
-/// `tables_loaded`: the caller has tables in memory, so a 304 needs no
-/// parse of the disk copy (the boot refresh used to parse the same file
-/// a second time, doubling the startup peak).
+/// Download the mappings (conditionally when a disk copy exists) and save
+/// them. `tables_loaded`: the caller has tables in memory, so a 304 needs
+/// no parse of the disk copy.
 async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, String> {
     tracing::info!("Refreshing anibridge mappings...");
 
-    // Only attach conditional headers when both the meta and the cached
-    // bytes are present on disk — sending If-None-Match without having
-    // the bytes to fall back to means a 304 is unrecoverable.
+    // Conditional only when the disk copy exists: a 304 needs it.
     let stored_meta = tokio::task::spawn_blocking(read_disk_cache_meta)
         .await
         .ok()
@@ -1253,11 +1093,6 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
 
     let status = resp.status();
 
-    // 304 Not Modified — upstream confirms our cached bytes are current.
-    // Read them off disk, bump the freshness mtime, and skip the 8.5 MB
-    // body. The Azure blob fronting this asset emits ETag + Last-Modified
-    // reliably; on the ~50% of days the upstream is unchanged this saves
-    // the entire transfer.
     if status == reqwest::StatusCode::NOT_MODIFIED {
         tracing::info!(
             "Anibridge mappings unchanged (HTTP 304); {}",
@@ -1267,12 +1102,8 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
                 "reusing disk cache"
             }
         );
-        // RFC 7232 §4.1 permits a 304 to carry refreshed validators (e.g.
-        // Azure may rotate an ETag without changing bytes). Capture them
-        // and persist alongside the existing body so the next conditional
-        // GET sends the current ETag — otherwise our stale `If-None-Match`
-        // eventually misses, and we pay a full 8.5 MB body transfer until
-        // the next 200 re-syncs the meta.
+        // A 304 may carry refreshed validators (RFC 7232 §4.1). Keep them,
+        // or a stale `If-None-Match` eventually misses.
         let refreshed_meta = DiskCacheMeta {
             etag: resp
                 .headers()
@@ -1285,8 +1116,6 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string),
         };
-        // Tables in memory came from this copy (or the download that
-        // wrote it): nothing to read.
         let bytes = if tables_loaded {
             None
         } else {
@@ -1326,8 +1155,6 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
         return Err(format!("Mappings download failed: HTTP {}", status));
     }
 
-    // Capture caching headers before consuming the body so we can
-    // persist them alongside the bytes for the next conditional GET.
     let new_meta = DiskCacheMeta {
         etag: resp
             .headers()
@@ -1341,8 +1168,7 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
             .map(str::to_string),
     };
 
-    // The mappings file is ~9 MB, ~1.7 MB as zstd. The cap holds for
-    // the download and for the JSON decoded out of it.
+    // The cap holds for the download and for the JSON decoded from it.
     let bytes = crate::services::http_body::read_capped(resp, MAPPINGS_BODY_CAP)
         .await
         .map_err(|e| format!("Failed to read mappings response: {e}"))?;
@@ -1358,26 +1184,14 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
     .map_err(|e| format!("Mappings parse join failed: {e}"))??;
     let cache = parsed?;
 
-    // Persist to disk so the next startup can skip the download.
-    // A write failure is logged but not fatal — we still have the
-    // parsed mappings in memory and can serve this session from
-    // them. The user will see a re-download on next restart but
-    // nothing else breaks.
-    //
-    // The meta sidecar MUST only be persisted after the bytes write
-    // succeeds. If we wrote fresh meta over a stale body, the next
-    // refresh would attach the new ETag, get a 304 from upstream,
-    // and serve the stale body indefinitely (until upstream rotated
-    // the validator). Coupling the writes here keeps the disk pair
-    // mutually consistent.
+    // A failed write only costs a download at the next start. The meta is
+    // written only after the body: new validators over an old body would
+    // get a 304 and keep the old body for good.
     let bytes_write_result = tokio::task::spawn_blocking(move || write_disk_cache(&bytes))
         .await
         .unwrap_or_else(|e| Err(format!("disk cache write join failed: {}", e)));
     match bytes_write_result {
         Ok(()) => {
-            // Persist sidecar meta only when we got at least one validator
-            // from upstream — without one, the next conditional GET would
-            // just be a regular GET anyway.
             if (new_meta.etag.is_some() || new_meta.last_modified.is_some())
                 && let Err(e) =
                     tokio::task::spawn_blocking(move || write_disk_cache_meta(&new_meta))
@@ -1389,27 +1203,20 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
         }
         Err(e) => {
             tracing::warn!("Failed to persist anibridge mappings to disk: {}", e);
-            // Don't write meta on a failed body write — that would
-            // leave {old bytes, new validators} on disk, which the
-            // next conditional GET would resolve to 304 and serve
-            // the stale bytes as if fresh.
         }
     }
 
     Ok(Download::Fresh(Box::new(cache)))
 }
 
-/// Parse the anibridge v3 mappings JSON into our lookup tables.
-///
-/// The v3 format uses any source as a top-level key:
+/// Builds the lookup tables from the v3 mappings, whose top-level keys
+/// can be any source:
 ///   "tmdb_show:45790:s1" → { "anilist:14719": {...}, "tvdb_show:262954:s1": {...} }
 ///   "anilist:14719"       → { "tmdb_show:45790:s1": {...}, "tvdb_show:262954:s1": {...} }
 ///
-/// We scan every entry and extract TMDB/TVDB show IDs paired with their
-/// corresponding AniList/MAL IDs, regardless of which side is the source key.
-///
-/// Entries are added one at a time as they are read (`EntriesVisitor`),
-/// in file order, so the first-seen rules below see what they always did.
+/// Every entry pairs its show ids with its AniList / MAL ids, whichever
+/// side is the key. Entries are added in file order, which the first-seen
+/// rules depend on.
 #[derive(Default)]
 struct CacheBuilder {
     tmdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
@@ -1472,7 +1279,6 @@ impl CacheBuilder {
             }
         }
 
-        // Collect all IDs mentioned across source key + target keys.
         let all_keys: Vec<&str> = std::iter::once(source_key)
             .chain(target_obj.keys().map(|k| k.as_str()))
             .collect();
@@ -1536,7 +1342,7 @@ impl CacheBuilder {
             }
         }
 
-        // Build AnimeIds entries — pair up AniList and MAL IDs where possible.
+        // Pair AniList and MAL ids by position.
         let max_len = anilist_ids.len().max(mal_ids.len());
         let anime_entries: Vec<AnimeIds> = (0..max_len)
             .map(|i| AnimeIds {
@@ -1545,11 +1351,8 @@ impl CacheBuilder {
             })
             .collect();
 
-        // MAL → AL reverse map. Populated alongside the TMDB/TVDB
-        // entries (rather than only inside the indexing loops below)
-        // because some mappings entries pair AL+MAL without naming a
-        // TMDB or TVDB show — those entries still need to feed the
-        // watch-list-sync resolver.
+        // Here, not in the show loops: some entries pair AniList and MAL
+        // without naming a show.
         for ids in &anime_entries {
             if let (Some(al), Some(m)) = (ids.anilist_id, ids.mal_id) {
                 mal_to_anilist.insert(m, al);
@@ -1586,7 +1389,6 @@ impl CacheBuilder {
             }
         }
 
-        // Index by each TMDB (show_id, season) found in this entry.
         for &(tmdb_id, season) in &tmdb_ids {
             let entry = tmdb_to_anime.entry((tmdb_id, season)).or_default();
             for ids in &anime_entries {
@@ -1603,7 +1405,6 @@ impl CacheBuilder {
             }
         }
 
-        // Index by each TVDB (show_id, season) found in this entry.
         for &(tvdb_id, season) in &tvdb_ids {
             let entry = tvdb_to_anime.entry((tvdb_id, season)).or_default();
             for ids in &anime_entries {
@@ -1769,12 +1570,12 @@ fn range_pairs(value: &serde_json::Value) -> Vec<(i32, i32, i32)> {
 }
 
 /// Episode spans one mappings entry contributes, as
-/// `(show_season, (show_id, span))` for the `show_prefix` (`tmdb_show`
-/// or `tvdb_show`; the span's `tmdb_*` fields then hold that show's
-/// numbers). The source key's numbering is the pivot: an `anidb:` (or
-/// `mal:`) entry maps pivot→anilist and pivot→show separately and the
-/// two compose over their overlap; an `anilist:` entry's pivot IS the
-/// AniList numbering; a show entry's pivot is that season's numbering.
+/// `(show_season, (show_id, span))` for `show_prefix` (`tmdb_show` or
+/// `tvdb_show`; the span's `tmdb_*` fields hold that show's numbers). The
+/// source key's numbering is the pivot: an `anidb:` or `mal:` entry maps
+/// pivot→anilist and pivot→show separately and the two compose over their
+/// overlap. An `anilist:` entry's pivot is AniList's numbering, a show
+/// entry's that season's.
 fn compose_episode_spans(
     source_key: &str,
     targets: &serde_json::Map<String, serde_json::Value>,
@@ -1833,9 +1634,8 @@ fn compose_episode_spans(
     out
 }
 
-/// Parse "tmdb_show:12345:s1" or "tvdb_show:262954:s6" → Some((12345, 1)) / Some((262954, 6))
-/// given the matching prefix ("tmdb_show" or "tvdb_show").
-/// Returns (show_id, season) where season is 0 if no `:sN` scope is present.
+/// `"tmdb_show:12345:s1"` → `(12345, 1)` for the matching prefix. Season 0
+/// when there is no `:sN`.
 fn parse_show_id(key: &str, prefix: &str) -> Option<(i64, i32)> {
     let rest = key.strip_prefix(prefix)?.strip_prefix(':')?;
     let mut parts = rest.split(':');
@@ -1848,7 +1648,7 @@ fn parse_show_id(key: &str, prefix: &str) -> Option<(i64, i32)> {
     Some((id, season))
 }
 
-/// Parse "anilist:12345" or "mal:12345" → Some(12345) if prefix matches.
+/// `"anilist:12345"` → `12345` for the matching provider.
 fn parse_provider_id(key: &str, provider: &str) -> Option<i64> {
     let rest = key.strip_prefix(provider)?.strip_prefix(':')?;
     let id_str = rest.split(':').next()?;
@@ -1859,9 +1659,6 @@ fn parse_provider_id(key: &str, provider: &str) -> Option<i64> {
 mod tests {
     use super::*;
 
-    /// "Not in the mappings" and "the mappings are not loaded" are two
-    /// answers for a process that loads them. One that never does has
-    /// none to wait for.
     #[test]
     fn placements_tell_not_loaded_from_not_listed() {
         let mut loaded = MappingCache::default();
@@ -1886,8 +1683,6 @@ mod tests {
     }
     use serde_json::json;
 
-    // ─── parse_provider_id ────────────────────────────────────────
-
     #[test]
     fn parse_provider_id_extracts_matching_prefix_id() {
         assert_eq!(parse_provider_id("anilist:12345", "anilist"), Some(12345));
@@ -1902,8 +1697,6 @@ mod tests {
 
     #[test]
     fn parse_provider_id_ignores_trailing_fields_after_id() {
-        // The mappings sometimes have suffixes like "anilist:12345:s1".
-        // The id-parser should take only the first numeric part.
         assert_eq!(
             parse_provider_id("anilist:12345:extra", "anilist"),
             Some(12345)
@@ -1915,11 +1708,8 @@ mod tests {
         assert_eq!(parse_provider_id("anilist:notanumber", "anilist"), None);
     }
 
-    // ─── parse_show_id ────────────────────────────────────────────
-
     #[test]
     fn parse_show_id_extracts_show_id_without_season() {
-        // No `s<N>` segment → default season 0 ("unscoped").
         assert_eq!(parse_show_id("tmdb_show:42", "tmdb_show"), Some((42, 0)));
     }
 
@@ -1939,13 +1729,8 @@ mod tests {
 
     #[test]
     fn parse_show_id_falls_back_to_zero_season_on_malformed_suffix() {
-        // "s-not-a-number" can't parse as i32 — falls back to 0
-        // rather than dropping the entry entirely (the show id is
-        // still useful as an unscoped lookup).
         assert_eq!(parse_show_id("tmdb_show:42:sX", "tmdb_show"), Some((42, 0)));
     }
-
-    // ─── lookup_show ──────────────────────────────────────────────
 
     fn seed_map() -> HashMap<(i64, i32), Vec<AnimeIds>> {
         let mut map: HashMap<(i64, i32), Vec<AnimeIds>> = HashMap::new();
@@ -1983,9 +1768,6 @@ mod tests {
 
     #[test]
     fn lookup_show_does_not_answer_a_missing_season_with_specials() {
-        // Season 0 is the show's Specials, not an unscoped catch-all:
-        // a request for a season the mappings lack used to fall back to
-        // it and add the show's OVAs as that season.
         let map = seed_map();
         assert!(lookup_show(&map, 100, Some(99)).is_empty());
         let specials = lookup_show(&map, 100, Some(0));
@@ -2019,9 +1801,7 @@ mod tests {
 
     #[test]
     fn lookup_show_without_season_dedupes_same_anilist_id_across_seasons() {
-        // If two seasons map to the same AniList id (e.g. a
-        // split-cour handled as two TMDB seasons but one AL entry),
-        // collect-all-seasons should produce one entry, not two.
+        // One AniList entry split over two TMDB seasons.
         let mut map: HashMap<(i64, i32), Vec<AnimeIds>> = HashMap::new();
         map.insert(
             (200, 1),
@@ -2048,8 +1828,6 @@ mod tests {
         assert!(lookup_show(&map, 9999, None).is_empty());
     }
 
-    // ─── lookup_show_seasons ─────────────────────────────────────
-
     #[test]
     fn lookup_show_seasons_returns_sorted_pairs() {
         let map = seed_map();
@@ -2058,15 +1836,8 @@ mod tests {
         assert_eq!(seasons, vec![0, 1, 2], "seasons must be sorted ascending");
     }
 
-    // ─── parse_bytes / build_cache round-trip ────────────────────
-
     #[test]
     fn parse_bytes_on_minimal_anibridge_entry_builds_lookup_tables() {
-        // Shape matches the real anime-lists JSON: outer object
-        // keyed by source provider+id, targets object keyed by
-        // other-provider+id. This fixture is a synthetic minimal
-        // entry that exercises build_cache's scan without relying
-        // on the 8.5 MB real mappings blob.
         let raw = json!({
             "anilist:12345": {
                 "mal:67890": {},
@@ -2076,11 +1847,8 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&raw).unwrap();
         let cache = parse_bytes(&bytes).expect("parse_bytes should succeed");
-        // AniList 12345 → TMDB 200 reverse lookup.
         assert_eq!(cache.anilist_to_tmdb.get(&12345), Some(&200));
-        // MAL 67890 → TMDB 200 reverse lookup.
         assert_eq!(cache.mal_to_tmdb.get(&67890), Some(&200));
-        // (TMDB 200, season 1) → AnimeIds with both ids.
         let entry = cache
             .tmdb_to_anime
             .get(&(200, 1))
@@ -2092,9 +1860,8 @@ mod tests {
 
     #[test]
     fn a_tmdb_movie_is_indexed_apart_from_the_show_of_the_same_number() {
-        // A8-2. The real records for Princess Mononoke (movie 128), plus
-        // an unrelated series whose TMDB *show* id is also 128. The
-        // Radarr shim looked the movie id up among the shows.
+        // The real records for Princess Mononoke (movie 128), plus an
+        // unrelated series whose TMDB show id is also 128.
         let raw = json!({
             "tmdb_movie:128": {
                 "anidb:7:R": {"1": "1"},
@@ -2129,10 +1896,8 @@ mod tests {
 
     #[test]
     fn a_show_seasons_record_pairs_no_movie_with_its_other_entries() {
-        // A show's Specials record lists every special beside every
-        // movie of the franchise (the real `tvdb_show:70865:s0` does).
-        // Only a movie's own record, or an entry's own, says which film
-        // an entry is.
+        // A show's Specials record lists every special beside every movie
+        // of the franchise (as the real `tvdb_show:70865:s0` does).
         let raw = json!({
             "tvdb_show:70865:s0": {
                 "anilist:155": {"1": "1"},
@@ -2158,10 +1923,9 @@ mod tests {
 
     #[test]
     fn a_movie_with_two_entries_lists_the_lowest_anilist_id_first() {
-        // `tmdb_movie:54270` (Revival of Evangelion) is AniList 31 and
-        // 32; AniList 32 also has its own film, 18491. The shim adds
-        // the first entry and reports an entry's lowest movie id, so
-        // both are fixed whatever order the records are read in.
+        // `tmdb_movie:54270` (Revival of Evangelion) is AniList 31 and 32,
+        // and 32 also has its own film, 18491. Both answers must not
+        // depend on record order.
         let raw = json!({
             "tmdb_movie:54270": {"anilist:32": {}, "anilist:31": {}},
             "anilist:32": {"tmdb_movie:54270": {}, "tmdb_movie:18491": {}}
@@ -2177,8 +1941,6 @@ mod tests {
 
     #[test]
     fn parse_bytes_refuses_json_that_is_not_the_mappings() {
-        // A8-6. These all parse as JSON and used to load as an empty
-        // cache, which then replaced a good one in memory and on disk.
         for body in [
             "[]",
             "[1,2,3]",
@@ -2254,11 +2016,7 @@ mod tests {
 
     #[test]
     fn parse_bytes_populates_mal_to_anilist_for_paired_entries() {
-        // The MAL→AL reverse map is what watch-list sync (#62)
-        // uses to resolve MAL list entries before merging into series.
-        // An entry that names both anilist:N and mal:M must populate
-        // mal_to_anilist[M] = N regardless of whether it also names a
-        // TMDB or TVDB show.
+        // Even with no show named.
         let raw = json!({
             "anilist:12345": {
                 "mal:67890": {}
@@ -2271,10 +2029,6 @@ mod tests {
 
     #[test]
     fn parse_bytes_skips_mal_to_anilist_when_pair_incomplete() {
-        // An AL-only or MAL-only entry must NOT seed mal_to_anilist
-        // (we'd be writing 0 or stale ids). The watch-list sync caller
-        // falls back to the negated-MAL-id sentinel on miss; missing
-        // entries are the right surface for that.
         let mal_only = json!({
             "mal:67890": {
                 "tmdb_show:200:s1": {}
@@ -2287,11 +2041,7 @@ mod tests {
 
     #[test]
     fn parse_bytes_skips_entries_without_anime_ids() {
-        // A TMDB-only entry with no anilist/mal companion must not
-        // land in the cache — otherwise the reverse lookups would
-        // inherit an empty anilist_id and confuse downstream code.
-        // (Beside a real entry: a file holding nothing else is not a
-        // mappings file at all.)
+        // Beside a real entry: a file holding nothing else is refused.
         let raw = json!({
             "tmdb_show:500:s1": {
                 "tvdb_show:600:s1": {}
@@ -2307,30 +2057,13 @@ mod tests {
         assert!(cache.tmdb_to_anime.contains_key(&(700, 1)));
     }
 
-    // ─── Tier 2 deferred — disk-cache helpers ───────────────────────
-    //
-    // The audit flagged 51 missed mutants in this file. Most are in
-    // `download_parse_and_persist`, `build_cache`, `resolve_tmdb_id`,
-    // and the `lookup_*` cache-state readers — all of which require
-    // either a wiremock fixture for the GitHub mappings download or a
-    // populated CACHE state global. Those need fixture infrastructure
-    // that doesn't exist yet (deferred).
-    //
-    // The disk-cache layer (cache_file_path, read_fresh_disk_cache,
-    // write_disk_cache, meta helpers, touch_disk_cache,
-    // read_disk_cache_unconditional) is testable today via tempdir +
-    // RYOKAN_ANIBRIDGE_CACHE_DIR. ~15 mutants worth of low-effort wins.
-    //
-    // nextest runs each #[test] in its own process by default, so env
-    // var sets here don't leak to other tests. `std::env::set_var` is
-    // marked unsafe (Rust 1.74+) because of cross-thread races; in
-    // single-threaded test bodies the call is still sound.
+    // Disk-cache helpers. These set env vars without `ENV_LOCK`, relying
+    // on nextest's one process per test.
 
     use std::time::SystemTime;
 
-    /// Set `RYOKAN_ANIBRIDGE_CACHE_DIR` to a fresh tempdir for the
-    /// remainder of the test. Returns the tempdir handle so the
-    /// caller keeps it alive (drops at end-of-fn → cleanup).
+    /// Point `RYOKAN_ANIBRIDGE_CACHE_DIR` at a fresh tempdir, kept alive by
+    /// the returned handle.
     fn anibridge_cache_tmpdir() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("tempdir");
         unsafe {
@@ -2341,10 +2074,6 @@ mod tests {
 
     #[test]
     fn refresh_interval_constant_is_exactly_24_hours() {
-        // Pin line 18's `24 * 60 * 60` constant. Mutating either `*`
-        // to `/` collapses it to 0 or 24 (instead of 86400), which
-        // would reduce the disk-cache TTL to either zero (re-download
-        // every refresh) or 24s (re-download per minute).
         assert_eq!(REFRESH_INTERVAL, std::time::Duration::from_secs(86400));
     }
 
@@ -2370,7 +2099,6 @@ mod tests {
     #[test]
     fn read_fresh_disk_cache_returns_none_when_file_missing() {
         let _tmp = anibridge_cache_tmpdir();
-        // No file written — fresh-read must return None.
         assert!(read_fresh_disk_cache().is_none());
     }
 
@@ -2381,7 +2109,6 @@ mod tests {
         write_disk_cache(payload).expect("write succeeds");
         let read = read_fresh_disk_cache().expect("fresh read returns Some");
         assert_eq!(read.as_slice(), payload, "round-trip exact bytes");
-        // The temp file from the atomic write should NOT be left behind.
         let parent = cache_file_path().parent().unwrap().to_path_buf();
         let stragglers: Vec<_> = std::fs::read_dir(&parent)
             .unwrap()
@@ -2396,8 +2123,6 @@ mod tests {
         let _tmp = anibridge_cache_tmpdir();
         let payload = b"stale";
         write_disk_cache(payload).expect("write");
-        // Push the cache file's mtime two days into the past (beyond
-        // the 24h CACHE_TTL).
         let path = cache_file_path();
         let two_days_ago = SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
         let f = std::fs::File::open(&path).expect("open");
@@ -2407,7 +2132,6 @@ mod tests {
             read_fresh_disk_cache().is_none(),
             "stale cache must read as None"
         );
-        // But unconditional read still returns the bytes.
         let bytes = read_disk_cache_unconditional().expect("unconditional");
         assert_eq!(bytes.as_slice(), payload);
     }
@@ -2438,19 +2162,16 @@ mod tests {
     fn touch_disk_cache_updates_mtime_to_recent() {
         let _tmp = anibridge_cache_tmpdir();
         write_disk_cache(b"x").expect("write");
-        // Push mtime backward, then touch.
         let path = cache_file_path();
         let old = SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
         std::fs::File::open(&path)
             .unwrap()
             .set_modified(old)
             .unwrap();
-        // Sanity: it's stale now.
         assert!(read_fresh_disk_cache().is_none());
 
         touch_disk_cache().expect("touch succeeds");
 
-        // After touching, the cache reads as fresh again.
         assert!(
             read_fresh_disk_cache().is_some(),
             "post-touch cache must be fresh"
@@ -2462,8 +2183,6 @@ mod tests {
         let _tmp = anibridge_cache_tmpdir();
         let payload = b"contents";
         write_disk_cache(payload).expect("write");
-        // Push mtime far into the past — read_fresh would return None,
-        // but unconditional must still return the bytes.
         let path = cache_file_path();
         let way_old = SystemTime::now() - std::time::Duration::from_secs(7 * 86400);
         std::fs::File::open(&path)
@@ -2475,23 +2194,9 @@ mod tests {
         assert_eq!(read.as_slice(), payload);
     }
 
-    // ─── Wiremock tests for download_parse_and_persist ──────────────
-    //
-    // The previous "deferred" comment block above is now closed: the
-    // RYOKAN_ANIBRIDGE_MAPPINGS_URL seam (added in the same wave as the
-    // RYOKAN_NYAA_API_BASE / RYOKAN_KITSU_API_BASE seams) lets us point
-    // the downloader at a wiremock'd GitHub mappings URL.
-
-    /// Set both env vars (mappings URL → wiremock, cache dir → tempdir),
-    /// holding the process-wide `ENV_LOCK` so peer tests in the same
-    /// binary (anibridge's own siblings + handlers/system's
-    /// `api_anibridge_reload_returns_502_…` test) can't race on the
-    /// same env vars under `cargo test`'s parallel scheduler.
-    /// Returns `(guard, tempdir)` — the guard releases on drop.
-    /// nextest gives each test its own process so the lock would be
-    /// no-op there, but `cargo llvm-cov`'s underlying `cargo test`
-    /// does interleave; the lock is the difference between green
-    /// and a flaky 2/41-failed coverage run.
+    /// Point the mappings URL at `server_url` and the cache dir at a
+    /// tempdir, holding `ENV_LOCK` (plain `cargo test`, as under
+    /// `cargo llvm-cov`, runs tests on threads that share the env).
     async fn anibridge_e2e_env(
         server_url: &str,
     ) -> (tokio::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
@@ -2509,8 +2214,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_that_is_not_the_mappings_keeps_the_cache_on_disk() {
-        // A8-6: `{}` (or any other JSON in the file's place) was parsed
-        // as an empty cache and written over the good one.
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2567,15 +2270,12 @@ mod tests {
         else {
             panic!("a 200 is fresh tables");
         };
-        // Cache content is parsed correctly.
         assert!(
             cache.tmdb_to_anime.contains_key(&(42, 1)),
             "TMDB show 42 season 1 must be indexed"
         );
-        // 200 path must persist bytes to disk.
         let on_disk = read_disk_cache_unconditional().expect("disk cache present");
         assert_eq!(on_disk, body_bytes);
-        // 200 path must persist meta (ETag + Last-Modified).
         let meta = read_disk_cache_meta().expect("disk meta present");
         assert_eq!(meta.etag.as_deref(), Some("\"v1\""));
         assert_eq!(
@@ -2590,8 +2290,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        // Wiremock returns 304 ONLY when the client sends matching
-        // If-None-Match. Stage that header expectation.
+        // 304 only for the matching If-None-Match.
         Mock::given(method("GET"))
             .and(path("/mappings.min.json"))
             .and(header("If-None-Match", "\"v1\""))
@@ -2605,9 +2304,7 @@ mod tests {
             .await;
         let (_guard, _tmp) = anibridge_e2e_env(&server.uri()).await;
 
-        // Pre-seed the disk cache and meta so the 304 path has bytes
-        // to fall back on. Push the cache mtime backward so we can
-        // observe the post-304 touch.
+        // An older mtime, so the touch shows.
         let cached_bytes = serde_json::to_vec(&serde_json::json!({
             "tmdb_show:99:s1": {"anilist:111": {}}
         }))
@@ -2631,19 +2328,15 @@ mod tests {
         else {
             panic!("a 304 with nothing loaded parses the disk copy");
         };
-        // The 304 path must parse the disk-cached bytes (not the body
-        // of the 304 response, which has none).
         assert!(
             cache.tmdb_to_anime.contains_key(&(99, 1)),
             "304 path must parse disk-cached mappings"
         );
-        // mtime must have been touched forward (post-304 freshness).
         let new_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(
             new_mtime > two_hours_ago,
             "304 path must update mtime after success"
         );
-        // Refreshed meta is persisted from the 304 response headers.
         let meta = read_disk_cache_meta().expect("meta present");
         assert_eq!(
             meta.last_modified.as_deref(),
@@ -2658,11 +2351,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        // Even without an If-None-Match header, return 304 to hit
-        // the missing-disk-cache branch. The function itself doesn't
-        // send conditional headers when there's no cached file —
-        // wiremock here returns 304 unconditionally to drive the
-        // error branch in production code.
+        // An unconditional 304, to reach the missing-copy branch.
         Mock::given(method("GET"))
             .and(path("/mappings.min.json"))
             .respond_with(ResponseTemplate::new(304))
@@ -2670,8 +2359,6 @@ mod tests {
             .await;
         let (_guard, _tmp) = anibridge_e2e_env(&server.uri()).await;
 
-        // No write_disk_cache call → no disk bytes available for the
-        // 304 path's fallback read.
         let err = download_parse_and_persist(false)
             .await
             .expect_err("must error without cached bytes");
@@ -2683,10 +2370,7 @@ mod tests {
 
     #[tokio::test]
     async fn download_parse_and_persist_200_with_only_etag_persists_meta() {
-        // Pin the line 677 `||` operator. Test sends ONLY ETag (no
-        // Last-Modified). With original `||`, meta gets persisted
-        // (one validator present is enough). With mutated `&&`, meta
-        // would NOT be persisted (both required).
+        // One validator is enough.
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2715,10 +2399,7 @@ mod tests {
 
     #[tokio::test]
     async fn download_parse_and_persist_304_with_only_last_modified_refreshes_meta() {
-        // Pin the line 617 `||` operator. 304 response carries ONLY
-        // Last-Modified (no ETag). Original `||` persists the
-        // refreshed Last-Modified; mutated `&&` would skip the write,
-        // leaving the disk meta at its pre-304 value.
+        // One validator is enough on a 304 too.
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2733,7 +2414,6 @@ mod tests {
             .await;
         let (_guard, _tmp) = anibridge_e2e_env(&server.uri()).await;
 
-        // Pre-seed cache + a meta with the OLD Last-Modified.
         let cached_bytes = serde_json::to_vec(&serde_json::json!({
             "tmdb_show:99:s1": {"anilist:111": {}}
         }))
@@ -2748,10 +2428,6 @@ mod tests {
         download_parse_and_persist(false)
             .await
             .expect("304 succeeds");
-        // Meta must reflect the REFRESHED Last-Modified from the 304
-        // response, not the pre-seeded one. ETag is unchanged from
-        // the response (None) — the function rewrites the entire
-        // meta blob with whatever the response provided.
         let meta = read_disk_cache_meta().expect("meta still present after 304");
         assert_eq!(
             meta.last_modified.as_deref(),
@@ -2833,7 +2509,6 @@ mod tests {
         let (_guard, _tmp) = anibridge_e2e_env(&server.uri()).await;
         let _cache = TEST_CACHE_LOCK.lock().await;
         clear_cache_for_tests().await;
-        // No copy on disk: every shim request used to make its own attempt.
         assert!(!ensure_loaded().await);
         assert!(!ensure_loaded().await);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -2895,8 +2570,6 @@ mod tests {
         );
         clear_cache_for_tests().await;
     }
-
-    // ─── mappings.json.zst ──────────────────────────────────────────
 
     fn zstd(json: &[u8]) -> Vec<u8> {
         ruzstd::encoding::compress_to_vec(json, ruzstd::encoding::CompressionLevel::Fastest)
@@ -3034,8 +2707,8 @@ mod episode_span_tests {
 
     #[test]
     fn anidb_keyed_entry_composes_offset_seasons() {
-        // The real shape of anidb:69 (a 91-episode AniList entry that
-        // TMDB splits into seasons): tmdb s2 e1-16 are AniList e62-77.
+        // The real shape of anidb:69, a 91-episode AniList entry TMDB
+        // splits into seasons.
         let data = json!({
             "anidb:69:R": {
                 "anilist:69": {"1-91": "1-91"},

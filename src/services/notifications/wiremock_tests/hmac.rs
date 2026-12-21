@@ -1,7 +1,5 @@
-//! HMAC signature path. Pins the `sha256=<hex>` shape (matches the
-//! GitHub webhook convention so receivers can use off-the-shelf
-//! verification code) and asserts the receiver-side
-//! `hmac::Mac::verify` over the raw body bytes succeeds.
+//! The `sha256=<hex>` signature (GitHub's shape) verifies over the
+//! body bytes the receiver got.
 
 use super::fixture::{make_provider_with_secret, sample_event};
 use crate::services::notifications::NotificationProvider;
@@ -26,9 +24,8 @@ async fn signature_header_emitted_when_secret_is_set() {
 
 #[tokio::test]
 async fn signature_verifies_against_raw_body_bytes_with_configured_secret() {
-    // The whole point of the bytes-not-string contract: receivers
-    // verify HMAC against the bytes they actually received. Any
-    // re-serialization (whitespace, key-order) breaks that. Pinned.
+    // Receivers verify against the bytes they received, so the body
+    // must be signed exactly as sent.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))
@@ -61,11 +58,8 @@ async fn signature_verifies_against_raw_body_bytes_with_configured_secret() {
 
 #[tokio::test]
 async fn empty_secret_string_treated_as_no_secret() {
-    // Settings UI may submit an empty string when the user clears
-    // the field. Pinned so a regression that emitted
-    // `sha256=<HMAC of empty key over body>` doesn't silently send
-    // a forgeable signature — receivers verifying HMAC with an
-    // empty key would accept it.
+    // A cleared field saves an empty secret. Signing with an empty key
+    // would send a forgeable signature.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))

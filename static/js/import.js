@@ -1,21 +1,14 @@
-// Manual import wizard (/library/import, issue #122).
+// Manual import wizard (/library/import).
 //
-// While a preview is scanning or an import is running, watch its
-// progress job through the shared sticky toast and reload the page
-// when the terminal event lands, so the user sees "Matching 12 of 50" /
-// "Importing S01E07" tick up and then the finished preview or report
-// without touching anything.
-// Every control on the review is a plain form with hx-* attributes and
-// htmx swaps the row. What the script adds there is further down: file
-// lists that stay open across those swaps, the match search behaving
-// like a menu, and the folder picker's path field.
-//
-// Registered through the page-lifecycle helper so a boosted nav away
-// from the page tears the watcher down and a nav back re-arms it.
+// While a preview scans or an import runs, follow its progress job in the
+// sticky toast and reload on the terminal event. The review's controls
+// are plain htmx forms; this adds file lists that stay open across row
+// swaps, menu behavior for the match search, and the folder picker's
+// path field. Document listeners are bound once behind `window` flags,
+// since this file re-runs on each boosted visit.
 
-// Both long-running states (scanning, importing) render a block with
-// `data-import-progress` (the job's progress id) and `data-session`
-// (the wizard URL to come back to).
+// Both running states render `data-import-progress` (the progress id) and
+// `data-session` (the wizard session to come back to).
 ryokanRegisterPageInit('import-progress', {
     check: function () { return !!document.querySelector('[data-import-progress]'); },
     mount: function () {
@@ -30,12 +23,10 @@ ryokanRegisterPageInit('import-progress', {
             category: 'library',
             onTerminal: function (ev) {
                 window.__importScanToast = null;
-                // A real terminal event: the session moved on;
-                // re-render. An empty descriptor means the job was
-                // already swept before we polled (very fast job, or a
-                // stale tab): reload once to pick up whatever state
-                // the session is in, but never loop on a session
-                // that stays put with no job behind it.
+                // An empty descriptor means the job was swept before the
+                // first poll (very fast job, or a stale tab): reload once
+                // to pick up the session's state, but never loop on a
+                // session that stays put with no job behind it.
                 var key = 'ryokan-import-reload-' + progressId;
                 var stage = ev && ev.stage;
                 var already = false;
@@ -56,16 +47,13 @@ ryokanRegisterPageInit('import-progress', {
 });
 
 // Focus the picker's search box when a card's <details> opens. `toggle`
-// doesn't bubble, so listen in the capture phase on the document; the
-// handler is idempotent across boost re-executions because
-// document-level listeners are replaced with the page's script.
+// doesn't bubble, so it is caught in the capture phase.
 if (!window.__importPickerFocusBound) {
     window.__importPickerFocusBound = true;
-    // Only for one the user has just opened (a click on its summary,
-    // which a key press on it also is). A row with no match is
-    // rendered open, and a browser fires `toggle` for a `details` that
-    // arrives open: the page jumped to the last such row and selected
-    // its text on load and after every bar action.
+    // Only for one the user just opened (a click on its summary, which a
+    // key press is too). A row with no match renders open, and browsers
+    // fire `toggle` for a <details> that arrives open: without this the
+    // page jumped to the last such row on every load and swap.
     window.__importPickerOpenedAt = 0;
     document.addEventListener('click', function (ev) {
         var t = ev.target;
@@ -80,11 +68,8 @@ if (!window.__importPickerFocusBound) {
     }, true);
 }
 
-// The folder picker (the start form's Browse button). The dialog and
-// its rows are htmx's; this is the one step with no request behind it:
-// "Use this folder" puts the folder shown into the form's field and
-// closes the dialog. One listener on `document`, registered once (this
-// file runs again with each visit), finding the field at click time.
+// The folder picker's "Use this folder": no request behind it, it puts
+// the shown folder into the start form's field and closes the dialog.
 if (!window.__ryokanImportBrowseBound) {
     window.__ryokanImportBrowseBound = true;
     document.addEventListener('click', function (ev) {
@@ -101,15 +86,12 @@ if (!window.__ryokanImportBrowseBound) {
 }
 
 // ── The review's rows ───────────────────────────────────────────────
-// Every control on a row is a form htmx posts, and the answer is the
-// row again (or, from the bar, the whole list). Two things live in
-// the browser and would be lost with the old markup, so they are put
-// back after each swap: which rows have their files open, and nothing
-// else. Both listeners sit on `document` and are registered once (this
-// file runs again with each visit).
+// Each row control posts and gets the row (or, from the bar, the whole
+// list) back, so which rows had their files open is put back after each
+// swap.
 
 // Rows whose file list is open, by row index, for the preview in the
-// address. A different preview starts empty.
+// address.
 function importOpenFiles() {
     var key = window.location.search;
     var store = window.__ryokanImportOpenFiles;
@@ -124,10 +106,8 @@ function importPopSelector() {
     return 'details.import-picker-pop[open], details.import-pick[open]';
 }
 
-// A row's pick list opens under its trigger. Where that would run
-// past the bar stuck to the bottom of the window (or past the window),
-// and there is room above, it opens upward. The bar's own always do,
-// from their markup.
+// A row's pick list opens upward when it would run past the sticky bar
+// (or the window) and there is room above. The bar's own always open up.
 function importPlaceMenu(pick) {
     var menu = pick.querySelector('.dropdown-menu');
     if (!menu || pick.closest('#import-confirm')) return;
@@ -140,10 +120,9 @@ function importPlaceMenu(pick) {
     if (box.bottom > floor - 4 && room > 60) menu.classList.add('dropdown-menu-up');
 }
 
-// The bar's box is drawn part-ticked from a mark the server writes
-// (`data-partial`). `indeterminate` is the same state as a screen
-// reader hears it, and only script can set it, so it is set from the
-// mark when the page arrives and after each swap brings a new bar.
+// The server marks a part-ticked box with `data-partial`. Only script can
+// set `indeterminate` (what a screen reader hears), so it is set on load
+// and after each swap.
 function importMarkPartial() {
     document.querySelectorAll('input[type="checkbox"][data-partial]').forEach(function (box) {
         box.indeterminate = true;
@@ -156,7 +135,7 @@ if (!window.__ryokanImportReviewBound) {
 
     document.addEventListener('htmx:after:swap', function () { importMarkPartial(); });
 
-    // `toggle` does not bubble, so it is caught on the way down.
+    // `toggle` doesn't bubble: capture phase.
     document.addEventListener('toggle', function (ev) {
         var panel = ev.target;
         if (!(panel instanceof Element)) return;
@@ -169,8 +148,7 @@ if (!window.__ryokanImportReviewBound) {
         }
     }, true);
 
-    // A swapped row comes back with its files closed: open the ones
-    // that were open.
+    // A swapped row comes back with its files closed: reopen them.
     document.addEventListener('htmx:after:swap', function () {
         var rows = importOpenFiles();
         if (!rows.size) return;
@@ -179,12 +157,10 @@ if (!window.__ryokanImportReviewBound) {
         });
     });
 
-    // The match search behind the magnifier, and the pick lists
-    // (Monitor on a row, Monitor and Files in the bar), close on a
-    // click outside them and on Escape, like a menu. Opening another
-    // one is a click outside this one (a key press on a <summary>
-    // arrives as a click too), which is what keeps it to one open at
-    // a time.
+    // The match search and the pick lists close on a click outside and
+    // on Escape, like a menu. Opening another one is a click outside this
+    // one (a key press on a <summary> arrives as a click), which keeps it
+    // to one open at a time.
     document.addEventListener('click', function (ev) {
         var target = ev.target instanceof Element ? ev.target : null;
         document.querySelectorAll(importPopSelector()).forEach(function (panel) {
@@ -198,15 +174,12 @@ if (!window.__ryokanImportReviewBound) {
         open.open = false;
         var toggle = open.querySelector('summary');
         if (toggle) toggle.focus();
-        // The key is spent here: it must not also close a dialog or
-        // leave a mode behind the panel.
+        // Spent here: it must not also close a dialog behind the panel.
         ev.preventDefault();
     });
 
-    // The folder picker's path field shows the folder the list is of.
-    // When a row was clicked (or Browse opened the dialog) the server's
-    // answer says which folder that is, and it is written into the
-    // field. When the field itself asked, by being typed in, it is left
+    // The folder picker's path field follows the server's answer when a
+    // row or Browse asked. When the field asked (by typing), it is left
     // alone: the list follows the text, not the other way round.
     document.addEventListener('htmx:after:swap', function (ev) {
         var field = document.getElementById('import-browse-path');

@@ -1,8 +1,6 @@
-//! The files left in the library for the media server to read a series
-//! by: `tvshow.nfo`, `season.nfo` and the episode NFOs, or Plex's
-//! `.plexmatch`, as the Media Server card's switch and Type decide
-//! (`MetadataFiles`). What an import writes, and what a refresh of a
-//! series already in the library may write over.
+//! The files the media server reads a series by (NFOs, or Plex's
+//! `.plexmatch`, per `MetadataFiles`): what an import writes, and what a
+//! refresh may write over.
 
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{cached_cover, grab_state};
@@ -68,9 +66,8 @@ async fn second_grab(fx: &ImportFixture, hash: &str, episode: i32) {
     install_pool(&fx.state, vec![(1, std::sync::Arc::new(client), true)]).await;
 }
 
-/// The switch off: the import lands the episode and its artwork as
-/// before, writes no NFO of any kind, and leaves the ones that are
-/// there as they are.
+/// The switch off: the import lands the episode and its artwork, writes
+/// no NFO, and leaves existing ones alone.
 #[tokio::test]
 async fn an_import_writes_no_nfo_with_the_switch_off() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -100,8 +97,8 @@ async fn an_import_writes_no_nfo_with_the_switch_off() {
     );
 }
 
-/// The switch on and the Type left at Jellyfin, which is every install
-/// from before the switch: the three kinds of NFO, as always.
+/// The switch on and the Type at Jellyfin (the default): all three kinds
+/// of NFO.
 #[tokio::test]
 async fn an_import_writes_the_nfos_by_default() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -121,9 +118,9 @@ async fn an_import_writes_the_nfos_by_default() {
     );
 }
 
-/// Plex reads no NFO: the import writes its `.plexmatch` and nothing
-/// else. Changing the Type afterwards changes what the next import
-/// writes and nothing that is there, and never fails an import.
+/// Plex reads no NFO: the import writes only its `.plexmatch`. Changing
+/// the Type changes what the next import writes, not what is there, and
+/// never fails an import.
 #[tokio::test]
 async fn an_import_for_plex_writes_the_match_file_in_place_of_the_nfos() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -145,8 +142,7 @@ async fn an_import_for_plex_writes_the_match_file_in_place_of_the_nfos() {
     let read = || std::fs::read_to_string(series_dir(&fx).join(plexmatch::FILE_NAME)).unwrap();
     assert_eq!(read(), first);
 
-    // To Jellyfin: the next import writes NFOs, and Plex's file stays
-    // as it was.
+    // To Jellyfin: the next import writes NFOs. Plex's file stays.
     set(&fx, "media_server_kind", "jellyfin").await;
     second_grab(&fx, "forjellyfin", 2).await;
     post_processing::run_once(&fx.state).await;
@@ -187,8 +183,7 @@ async fn an_import_for_plex_writes_the_match_file_in_place_of_the_nfos() {
 
 // ── A series already in the library, refreshed ───────────────────────
 
-/// A library series with its folder and one episode, imported the
-/// ordinary way, so the NFOs in it are Ryokan's own.
+/// A library series with one imported episode, so its NFOs are Ryokan's.
 async fn imported_series(hash: &str) -> ImportFixture {
     let fx = seed_import_fixture(hash, TITLE, &[1], false, &[FILE]).await;
     write_sources(&fx, &[FILE]);
@@ -203,8 +198,8 @@ fn inode(path: &std::path::Path) -> u64 {
     std::fs::metadata(path).unwrap().ino()
 }
 
-/// A refresh writes the two series NFOs again from what is known now,
-/// and touches neither when they would say the same.
+/// A refresh rewrites the two series NFOs, and touches neither when it
+/// would write the same.
 #[tokio::test]
 async fn a_refresh_rewrites_ryokans_nfos_only_when_they_changed() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -243,8 +238,7 @@ async fn a_refresh_rewrites_ryokans_nfos_only_when_they_changed() {
     assert_eq!(files_in(&fx), before);
 }
 
-/// Somebody's own `tvshow.nfo` (another tool's, or written by hand) is
-/// not Ryokan's to replace on a refresh.
+/// A `tvshow.nfo` Ryokan didn't write is not replaced by a refresh.
 #[tokio::test]
 async fn a_refresh_leaves_an_nfo_ryokan_did_not_write() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

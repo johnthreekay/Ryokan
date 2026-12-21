@@ -1,6 +1,4 @@
-/* Manual import wizard (/library/import, issue #122). Tables reuse the
-   shared .rss-table styling; this file covers the start form, the
-   scanning state, the summary strip, and the per-series cards. */
+/* Manual import wizard (/library/import). Tables reuse `.rss-table`. */
 
 .import-title {
     margin: 0 0 16px;
@@ -20,7 +18,6 @@
     margin-top: 18px;
 }
 
-/* The folder field with its Browse button beside it. */
 .import-path-row {
     display: flex;
     gap: 8px;
@@ -35,7 +32,7 @@
     flex-shrink: 0;
 }
 
-/* Folders scanned before: one button each, which scans it again. */
+/* Folders scanned before, one rescan button each. */
 .import-folders {
     max-width: 640px;
     margin: 0 0 22px;
@@ -132,15 +129,15 @@
 }
 
 /* ── Folder picker (the Browse button's dialog) ─────────────────────
-   Its body and footer arrive together from the server into one
-   element, which steps out of the layout so they sit in the dialog as
-   its own body and footer (the body scrolls, the footer stays). */
+   The server swaps body and footer into one element, which steps out
+   of the layout (`display: contents`) so they act as the dialog's
+   own body and footer. */
 .import-browse-content {
     display: contents;
 }
 
-/* The path at the top of the picker, which can be typed in. Outside
-   the part the server replaces, so typing is never interrupted. */
+/* The editable path. Outside the swapped part, so a swap never
+   interrupts typing. */
 .import-browse-pathbar {
     padding: 16px 24px 0;
 }
@@ -175,8 +172,7 @@
     list-style: none;
 }
 
-/* A folder: the dropdown rows' look (a bare row, a faint block under
-   the pointer or the keyboard focus). */
+/* A folder row, in the dropdown rows' look. */
 .import-browse-row {
     display: flex;
     align-items: center;
@@ -368,10 +364,9 @@
 
 /* ── Series rows ────────────────────────────────────────────────── */
 
-/* One series is a row: its checkbox, cover, match and (for a new
-   series) monitor choice on one line, and under it the line that
-   opens its files. It was a card with the whole file table open. The
-   colored edge still says what kind of row it is. */
+/* One series per row: checkbox, cover, match and (for a new series)
+   monitor choice, with its files line under it. The colored edge says
+   what kind of row it is. */
 .import-group {
     margin: 0 0 8px;
     padding: 10px 14px;
@@ -395,8 +390,7 @@
     gap: 12px;
 }
 
-/* The files that belong to no series: a row's box with its table
-   always shown. */
+/* Files that belong to no series: the table is always shown. */
 .import-group-loose .rss-table-wrap {
     margin-top: 8px;
 }
@@ -405,9 +399,8 @@
     flex-shrink: 0;
 }
 
-/* The row's box is the themed checkbox (forms.css lists it). A row
-   with no match cannot be ticked yet, and the bar's box has nothing to
-   tick when no row can be. */
+/* A row with no match can't be ticked yet, nor the bar's box when no
+   row can. */
 .import-row-check input[type="checkbox"]:disabled,
 .import-bar-select input[type="checkbox"]:disabled {
     opacity: 0.45;
@@ -492,9 +485,8 @@
     color: var(--accent);
 }
 
-/* The line that opens a series' files: how many there are and what
-   happens to them. A native <details>; import.js keeps one open across
-   the swaps its own controls cause. */
+/* A native <details> for a series' files. import.js keeps it open
+   across the swaps its own controls cause. */
 .import-files-panel {
     margin: 8px 0 0 30px;
 }
@@ -533,7 +525,6 @@
     --tag-color: var(--yellow);
 }
 
-/* Override pickers: alternatives row + re-search box. */
 
 .import-inline-form {
     display: inline-flex;
@@ -568,10 +559,8 @@
     border-color: var(--accent);
 }
 
-/* The match picker: a native <details>. On a matched row its summary
-   is the magnifier by the title and its body a panel that drops down
-   under it; on a row with no match it sits open in the row. The body
-   is a search box over one compact line per candidate. */
+/* The match picker, a native <details>. On a matched row it drops down
+   from the magnifier by the title. On an unmatched row it sits open. */
 .import-picker {
     margin: 10px 0 0 30px;
 }
@@ -654,7 +643,7 @@
     margin: 0;
 }
 
-/* A candidate: the whole line is the button that takes it. */
+/* A candidate: the whole line is its button. */
 .import-pick-row {
     display: flex;
     align-items: center;
@@ -775,10 +764,6 @@
     white-space: nowrap;
 }
 
-/* The file-table checkboxes join the shared custom checkbox rules in
-   forms.css (.checkbox-row and friends) so they paint the accent box
-   instead of the browser's native control. */
-
 .import-select-all {
     display: inline-flex;
     gap: 2px;
@@ -855,12 +840,10 @@
 /* ── Confirm bar + report ───────────────────────────────────────── */
 
 .import-confirm {
-    /* Wider than the rows, by more than its corner radius on each
-       side: a row passing under the bar is covered whole, so its edge
-       does not run into the bar's and nothing shows in the cut of the
-       rounded corners. The bar's own padding takes the same amount, so
-       its box and buttons still sit under the rows' (the page's 24px
-       gutter has the room). */
+    /* Wider than the rows by more than its corner radius, so a row
+       scrolling under it is covered whole, corners included. The
+       bar's padding takes the same amount back so its contents still
+       line up with the rows. */
     --import-bar-overhang: 8px;
     position: sticky;
     bottom: 0;
@@ -873,9 +856,8 @@
     box-shadow: 0 -6px 18px color-mix(in srgb, var(--shadow-color) 25%, transparent);
 }
 
-/* One line: the box that ticks every series, the two choices that
-   apply to them, and the Import button at the far end. It wraps on a
-   narrow page, the choices first. */
+/* One line: select-all, the two choices and Import at the far end.
+   On a narrow page the choices wrap first. */
 .import-bar {
     display: flex;
     flex-wrap: wrap;
@@ -908,9 +890,8 @@
     color: var(--text-dim);
 }
 
-/* The bar's pick lists stand beside its Import button, so they take
-   the button's height and the form field's text size (41px at 14px),
-   not the toolbar field's 32px the rows' use. */
+/* Match the Import button beside them (41px at 14px), not the rows'
+   32px toolbar fields. */
 .import-bar-field .dropdown-trigger {
     height: 41px;
     max-width: 220px;
@@ -928,8 +909,8 @@
     flex-shrink: 0;
 }
 
-/* Only there when there is something to say: nothing to import, or
-   why the last confirm was refused. */
+/* Shown only with something to say: nothing to import, or why the
+   last confirm was refused. */
 .import-bar-note {
     display: flex;
     flex-wrap: wrap;
@@ -980,8 +961,7 @@
 }
 
 @media (max-width: 640px) {
-    /* Not stuck to the bottom here, so nothing passes under it and it
-       is as wide as the rows. */
+    /* Not sticky here, so no overhang is needed. */
     .import-confirm {
         --import-bar-overhang: 0px;
         position: static;
@@ -995,19 +975,15 @@
     .import-row-monitor {
         flex: 1 1 100%;
     }
-    /* A label that holds a sentence ("In your library as ...") wraps
-       with it: on one line it ran off the card. */
+    /* Sentence labels wrap instead of running off the card. */
     .import-tag-merge,
     .import-tag-warn {
         white-space: normal;
         overflow-wrap: anywhere;
     }
-    /* The file table: a file is a block, its box at the left, its name
-       on the first line, what Ryokan read from it and what it will do
-       on the second, and where it goes on the third. As a seven-column
-       table it was 900px wide in a 300px panel, with everything but
-       the start of the name scrolled out of sight. The heading row
-       keeps its All and None buttons and nothing else. */
+    /* Each file becomes a block: box at the left, the name, then what
+       was read and what will happen, then the destination. The
+       heading row keeps only its All and None buttons. */
     .import-files {
         display: block;
         min-width: 0;
@@ -1093,9 +1069,8 @@
     .import-summary-actions {
         margin-left: 0;
     }
-    /* #314: two full-size buttons do not fit one phone row, and the
-       second ran off the card. They take the card's width and wrap,
-       each as wide as its row. */
+    /* Two full-size buttons don't fit one phone row: stack them, each
+       full width. */
     .import-report-actions {
         flex: 1 1 100%;
         flex-wrap: wrap;

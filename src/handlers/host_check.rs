@@ -1,29 +1,23 @@
-//! Opt-in DNS-rebinding defense, Transmission's `rpc-host-whitelist`.
+//! Opt-in DNS-rebinding defense, like Transmission's `rpc-host-whitelist`.
 //!
 //! A page on another site can point its own hostname at Ryokan's LAN
-//! address; the browser then treats Ryokan as that site, and the page's
-//! script can use any route that needs no cookie, `/setup` before the
-//! first account exists most of all. The `Origin` check can't see it:
-//! the origin really is the page's hostname. What gives it away is the
-//! `Host` header, which the browser fills with that hostname and script
-//! cannot change.
+//! address, and the browser then lets its script use any route that needs
+//! no cookie (`/setup` before the first account, most of all). The
+//! `Origin` check can't see it, since the origin really is that hostname.
+//! The `Host` header gives it away: the browser fills it and script can't
+//! change it.
 //!
-//! Off by default. With `RYOKAN_HOST_CHECK=1` (or any name in
-//! `RYOKAN_ALLOWED_HOSTS`) a browser-facing request must name Ryokan by
-//! an IP address, `localhost` / `*.localhost`, the machine's hostname,
-//! or a name in `RYOKAN_ALLOWED_HOSTS`; anything else gets 421. An IP
-//! address is always safe: rebinding needs a DNS name the attacker
-//! controls. With `RYOKAN_TRUSTED_PROXY` on, every `X-Forwarded-Host`
-//! entry must pass as well; script can set that header, so it can only
-//! add a refusal, never get one past the check.
+//! Off by default. When on, a browser-facing request must name Ryokan by
+//! an IP address (rebinding needs a DNS name), `localhost` /
+//! `*.localhost`, the machine's hostname, or a name in
+//! `RYOKAN_ALLOWED_HOSTS`. Anything else gets 421. With
+//! `RYOKAN_TRUSTED_PROXY` on, every `X-Forwarded-Host` entry must pass
+//! too. Script can set that header, so it can only add a refusal.
 //!
-//! The Sonarr / Radarr shims, the autobrr webhook and the iCal feed are
-//! not covered (`main.rs` layers this on the browser routes only): each
-//! request there carries an API key a rebinding page doesn't have, and
-//! other containers call them by service name. Transmission likewise
-//! skips its whitelist for authenticated requests. A request that shows
-//! a scoped key on a browser route that takes one
-//! (`scoped_auth::KEYED_ROUTES`) is let through here for the same
+//! The API-key routes (shims, autobrr webhook, iCal feed) are not covered
+//! (`main.rs` layers this on the browser routes only): a rebinding page
+//! lacks the key, and other containers call them by service name. A
+//! scoped key on a `scoped_auth::KEYED_ROUTES` route passes for the same
 //! reason.
 
 use std::sync::Arc;
@@ -260,7 +254,7 @@ mod tests {
 
     #[test]
     fn only_an_explicit_off_turns_it_off() {
-        // Both used to leave the check off without a word.
+        // Unrecognized values turn it on (fails closed).
         for value in ["enabled", "On", " 1 ", "y"] {
             assert!(
                 HostCheck::from_values(Some(value), None, None, false).is_some(),
@@ -360,9 +354,9 @@ mod tests {
         );
     }
 
-    /// Another container calls `http://ryokan:8978/...` with its key.
-    /// The name isn't on the list, and the request passes anyway, as
-    /// it does on the shims; the key check behind it does the refusing.
+    /// Another container calls `http://ryokan:8978/...` with its key: the
+    /// name isn't allowed but the request passes, and the key check behind
+    /// it does the refusing.
     #[tokio::test]
     async fn a_scoped_key_on_a_route_that_takes_one_is_past_the_check() {
         use axum::routing::post;

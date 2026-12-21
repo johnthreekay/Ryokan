@@ -1,18 +1,6 @@
-//! Series-row resolution and metadata reconciliation.
-//!
-//! Split out of `handlers::library::mod` — these helpers translate a
-//! request-time series id into (tracked row, provider id, AniList detail)
-//! and handle the MAL→AniList reconciliation pass that upgrades
-//! Jikan-sourced rows once the AniList ID becomes known.
-//!
-//! Exposes:
-//! - `resolve_tracked_series` — cheap DB-only lookup for polling endpoints
-//! - `resolve_series_context` — full path: cache + AniList + Jikan + Kitsu fallbacks
-//! - `reconcile_all_fallback_entries` — bulk upgrade pass
-//! - `populate_series_cover_urls` — shared cached-cover backfill for page lists
-//! - `maybe_hydrate_cumulative_offset` — grab-time PREQUEL chain hydration
-//! - `force_mal_fallback_enabled` / `force_kitsu_fallback_enabled` — config getters
-//! - `ReconcileReport` — the handler return type for the bulk reconcile endpoint
+//! Series-row resolution and metadata reconciliation: turns a request's
+//! series id into (tracked row, provider id, detail), and promotes
+//! MAL-fallback rows to AniList once AniList knows the entry.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -50,26 +38,21 @@ pub(super) async fn force_kitsu_fallback_enabled(db: &SqlitePool) -> bool {
         .unwrap_or(false)
 }
 
-/// #26 — Process-local set of series IDs that have had grab-time
-/// PREQUEL-chain hydration attempted this process lifetime. Stops
-/// `maybe_hydrate_cumulative_offset` from re-running on every
-/// auto-search when a previous hydration legitimately yielded a
-/// cumulative of 0 (or failed due to a transient AL rate-limit). A
-/// process restart or the periodic `metadata_refresh` sweep will
-/// re-try naturally.
+/// Series that have had grab-time PREQUEL hydration tried in this process,
+/// so `maybe_hydrate_cumulative_offset` doesn't rerun on every search when
+/// the answer was legitimately 0 or AniList throttled. A restart or the
+/// `metadata_refresh` sweep tries again.
 static HYDRATED_CUMULATIVE: LazyLock<Mutex<HashSet<i64>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// How long after a background refresh of a stale series started
-/// before a view may start another. One that worked leaves the cache
-/// fresh for 12 hours; one that failed (AniList down, say) is tried
-/// again this often, not on every view.
+/// How long after a stale-series refresh started before a view may start
+/// another. A success keeps the cache fresh for 12 hours, so this only
+/// paces retries of a failure.
 const STALE_REFRESH_RETRY: Duration = Duration::from_secs(10 * 60);
 
-/// The most series [`STALE_REFRESHES`] holds; past it the map is
-/// cleared whole. Entries are pruned once finished and older than
-/// [`STALE_REFRESH_RETRY`], so in practice it holds no more than the
-/// library.
+/// Past this many entries [`STALE_REFRESHES`] is cleared whole. Finished
+/// entries older than [`STALE_REFRESH_RETRY`] are pruned, so in practice it
+/// holds no more than the library.
 const STALE_REFRESH_CAP: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,13 +62,11 @@ struct StaleRefresh {
 }
 
 /// The background refreshes `resolve_series_context_raw` starts for a
-/// stale `series_metadata_cache` row, by series id. The series page,
-/// the episode endpoints, searches and grabs all resolve a series, and
-/// each used to spawn a refresh of its own: 30 views of a stale One
-/// Piece queued 30 refreshes in the AniList pacer (2.2 s a turn), an
-/// Add New search behind them took 69 s, and every queued task held
-/// its memory until its turn. Now one runs at a time per series.
-/// Bounded by [`STALE_REFRESH_CAP`] and the prune in `try_start`.
+/// stale `series_metadata_cache` row, by series id: one at a time per
+/// series. Every page, poll, search and grab resolves a series, and one
+/// refresh each piled up in the AniList pacer (2.2 s a turn), starving
+/// interactive requests. Bounded by [`STALE_REFRESH_CAP`] and the prune in
+/// `try_start`.
 struct StaleRefreshGate {
     entries: Mutex<HashMap<i64, StaleRefresh>>,
 }
@@ -172,29 +153,16 @@ fn spawn_stale_refresh(db: &SqlitePool, tracked: &series::Series, force_mal_fall
     });
 }
 
-/// #26 — Grab-time lazy hydration of `cumulative_prior_episodes`.
+/// Grab-time hydration of `cumulative_prior_episodes`.
 ///
-/// The Seerr fan-out path in `sonarr_compat::add_series` seeds new
-/// sibling Ryokan series without walking each one's PREQUEL chain,
-/// because fanning that out inline would stall the Seerr response
-/// behind N × the hydration cost. Instead we defer the walk until the
-/// first auto-search actually runs for a series — at which point we
-/// need the offset for absolute-numbered release routing anyway, and
-/// the cost is amortized against work the user is explicitly asking
-/// for.
+/// The Seerr fan-out in `sonarr_compat::add_series` adds sibling series
+/// without walking each PREQUEL chain (it would stall the response), so
+/// the walk waits for the first search, which needs the offset anyway.
 ///
-/// Gate: fires only when the stored cumulative is 0 AND the cached
-/// detail advertises a TV PREQUEL edge, or (#303) a PREQUEL that shares
-/// the series' MAL id. First-cour series with no such prequel (Attack
-/// on Titan S1, JJK S1 — whose only prequel is the movie JJK 0, which
-/// the TV filter excludes) skip the walk since cumulative=0 is already
-/// the correct answer.
-///
-/// Memoization: a process-local set ensures one hydration attempt per
-/// series per process. Persistent AL rate-limit or a legitimately
-/// zero-summing TV prequel chain (possible when an airing prequel
-/// hasn't had its episode count confirmed yet) don't hammer this path
-/// on every search.
+/// Runs only when the stored offset is 0 and the detail lists a TV
+/// PREQUEL, or a PREQUEL sharing the series' MAL id. A first cour with no
+/// such prequel (JJK S1, whose prequel is the movie JJK 0) has 0 already.
+/// Tried once per series per process (`HYDRATED_CUMULATIVE`).
 pub(super) async fn maybe_hydrate_cumulative_offset(
     db: &SqlitePool,
     tracked: Option<series::Series>,
@@ -204,10 +172,9 @@ pub(super) async fn maybe_hydrate_cumulative_offset(
     if t.cumulative_prior_episodes != 0 {
         return Some(t);
     }
-    // #206 — A curated anime-relations rule answers without the
-    // AniList walk, and it fires even when AniList lists no TV
-    // prequel (that gap is what the rules are for). The rule's source
-    // entry is cached so the search can read franchise aliases.
+    // A curated anime-relations rule answers without the AniList walk,
+    // even when AniList lists no TV prequel (the gap the rules fill). The
+    // rule's source entry is cached so the search can read its aliases.
     if let Some(rule) = anime_relations::offset_for_entry(db, t.anilist_id, t.mal_id).await {
         return match series::update_cumulative_prior_episodes(
             db,
@@ -235,11 +202,10 @@ pub(super) async fn maybe_hydrate_cumulative_offset(
             }
         };
     }
-    // #303 — A prequel AniList split out of the same MAL entry (Steel
-    // Ball Run 1st STAGE for 2nd - 3rd STAGE, both ONA) can set the
-    // offset too; the refresh's decision point checks it.
-    // A TV prequel that aired after the series (story order, not air
-    // order) adds nothing, as in the walk.
+    // A prequel AniList split out of the same MAL entry (Steel Ball Run
+    // 1st STAGE for 2nd - 3rd STAGE, both ONA) can set the offset too. A
+    // TV prequel that aired after the series (story order) adds nothing,
+    // as in the walk.
     let has_offset_prequel = detail.relations.iter().any(|r| {
         r.relation_type == "PREQUEL"
             && r.media_type == "ANIME"
@@ -291,12 +257,10 @@ pub(super) async fn maybe_hydrate_cumulative_offset(
     refreshed.or(Some(t))
 }
 
-/// The series a `/series/{id}` request names. Library links carry the
-/// internal id; a link to a series that may not be in the library
-/// (a relation card) carries its AniList id and says so with
-/// `?by=anilist`. Without that marker the id was tried as an internal
-/// id first, so a search for Cowboy Bebop (AniList 1) opened whatever
-/// series had internal id 1.
+/// The series a `/series/{id}` request names: an internal id, or with
+/// `by_anilist` (`?by=anilist`) an AniList id. Unmarked ids are tried as
+/// internal first, so AniList ids must carry the marker (Cowboy Bebop is
+/// AniList 1).
 async fn resolve_series_request(
     db: &SqlitePool,
     request_id: i64,
@@ -309,10 +273,9 @@ async fn resolve_series_request(
     if let Some(row) = series::get_by_id(db, request_id).await? {
         return Ok((Some(row.clone()), row.anilist_id));
     }
-    // An unmarked id that is no library id is read as an AniList id,
-    // for the calls an untracked series page makes without the marker.
-    // Not when the library once gave that number to a series: see
-    // `was_a_library_id`.
+    // An unmarked id that is no library id is read as an AniList id, for
+    // calls an untracked series page makes without the marker. Never for a
+    // removed series' id (`was_a_library_id`).
     if !was_a_library_id(db, request_id).await?
         && let Some(row) = series::get_by_anilist_id(db, request_id).await?
     {
@@ -335,14 +298,12 @@ pub(super) fn resolve_error_status(error: &str) -> axum::http::StatusCode {
     }
 }
 
-/// True when the library has given `id` to a series at some point: it
-/// is at or below the highest id `series` ever issued (SQLite keeps
-/// that for an AUTOINCREMENT table, removed rows included). Such an id
-/// with no row is a series that was removed, and a request carrying it
-/// comes from a page left open on that series. Read as an AniList id it
-/// found whichever series had that number: library ids are small and so
-/// are the AniList ids of the classics (One Piece is 21), so a grab or
-/// a delete from the stale page landed on another series.
+/// The library has issued `id` to a series at some point: it is at or below
+/// the `sqlite_sequence` high-water mark (AUTOINCREMENT keeps it past
+/// deletes). Such an id with no row is a removed series, sent by a page
+/// left open on it. Read as an AniList id it would hit another series
+/// (library ids and the classics' AniList ids are both small), and a grab
+/// or delete would land there.
 async fn was_a_library_id(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
     let highest: Option<i64> =
         sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'series'")
@@ -351,23 +312,10 @@ async fn was_a_library_id(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error>
     Ok(id > 0 && highest.is_some_and(|highest| id <= highest))
 }
 
-/// Lean version of [`resolve_series_context`] for polling endpoints that
-/// only need the tracked series row, never metadata.
-///
-/// `resolve_series_context` is the correct call for page loads — it
-/// resolves the series, pulls cached metadata, kicks off a background
-/// refresh if stale, and falls back through AniList / Jikan / Kitsu when
-/// the cache misses. All of that is wasted work for an endpoint like
-/// `episode_download_progress` or any other `/api/series/<id>/...` call
-/// that only consults `tracked.id`. On a series page with an open
-/// download, the progress poller fires every 5 seconds — three or four
-/// unnecessary DB round-trips per poll per open tab add up fast.
-///
-/// This path does exactly one or two `series::get_by_*` queries (by
-/// internal ID first, then by AniList ID as a fallback, unless the id
-/// is a removed series': `was_a_library_id`) and returns the row.
-/// Callers that don't find a tracked row can treat it as "not in
-/// library" without any further fallback.
+/// [`resolve_series_context`] for endpoints that need only the tracked row,
+/// such as the 5-second progress poll: one or two `series::get_by_*`
+/// queries (internal id, then AniList id unless `was_a_library_id`), no
+/// metadata, no fallback.
 pub(super) async fn resolve_tracked_series(
     db: &SqlitePool,
     request_id: i64,
@@ -391,10 +339,9 @@ async fn maybe_reconcile_mal_entry(
         return None;
     }
 
-    // Single round-trip with full detail for every AniList entry on the
-    // MAL id. More than one means AniList split the MAL entry (#292):
-    // nothing here says which part the user's files are, so the row
-    // stays a MAL series rather than become a guessed part.
+    // Every AniList entry on the MAL id, with full detail. More than one
+    // means AniList split the MAL entry: nothing says which part the
+    // user's files are, so the row stays a MAL series rather than guess.
     let mut found = anilist::find_anime_details_by_mal_id(mal_id).await.ok()?;
     if found.len() > 1 {
         if logger::first_in_window(
@@ -459,16 +406,10 @@ async fn maybe_reconcile_mal_entry(
         _ => return None,
     };
 
-    // The series row now has the positive AniList id, but the metadata
-    // cache (`series_metadata_cache`) still holds the old MAL-sourced
-    // detail with `id < 0`. The series-detail page reads the cache
-    // first and uses `detail.id < 0` to decide whether to render a
-    // MyAnimeList vs AniList external link, so without this overwrite
-    // the page keeps showing the MAL link until the cache TTL expires
-    // (METADATA_REFRESH_INTERVAL_HOURS) or a manual rebuild fires.
-    // Best-effort: a write failure here just leaves the stale cache to
-    // expire on its own — reconciliation already updated the source of
-    // truth (series.anilist_id), so the next refresh sweep will fix it.
+    // The row has the AniList id now, but `series_metadata_cache` still
+    // holds the MAL detail (`id < 0`), which the page reads to pick the
+    // MAL or AniList link. Overwrite it. Best-effort: the next refresh
+    // fixes a failure, since `series.anilist_id` is already right.
     if let Err(e) =
         metadata_cache::upsert(db, refreshed.id, detail.id, detail.id_mal, &detail).await
     {
@@ -537,10 +478,9 @@ async fn resolve_series_context_raw(
     let (resolved_row, mut provider_id) = resolve_series_request(db, request_id, by_anilist)
         .await
         .map_err(|e| e.to_string())?;
-    // A removed series' id names no anime. Going on, it would be read as
-    // the AniList entry with that number, and a page still open on the
-    // series searched for that entry and sent its releases to the
-    // download client.
+    // A removed series' id names no anime. Read as an AniList id, a page
+    // still open on the series would search that entry and send its
+    // releases to the download client.
     if resolved_row.is_none()
         && !by_anilist
         && was_a_library_id(db, request_id)
@@ -620,9 +560,8 @@ async fn resolve_series_context_raw(
                         Ok(detail) => detail,
                         Err(je) => {
                             if let Some(ref tracked) = db_series {
-                                // Try Kitsu's MAL-mapping filter first (1 exact-match
-                                // request) before falling back to the title-fuzz path
-                                // (1–4 fuzzy requests).
+                                // Kitsu's MAL mapping (one exact request) before
+                                // the title search (one to four fuzzy ones).
                                 if let Ok(Some(kitsu_detail)) =
                                     kitsu::get_anime_detail_by_mal_id(mid).await
                                 {
@@ -663,9 +602,8 @@ async fn resolve_series_context_raw(
                             .await;
                             return Ok((db_series, cached.provider_id, cached.detail, true));
                         }
-                        // Prefer Kitsu's MAL-mapping filter when a MAL id is
-                        // available — single exact-match request rather than the
-                        // 1–4 fuzzy queries the title path issues.
+                        // Kitsu's MAL mapping (one exact request) before the
+                        // title search (one to four fuzzy ones).
                         if let Some(mid) = tracked.mal_id
                             && let Ok(Some(kitsu_detail)) =
                                 kitsu::get_anime_detail_by_mal_id(mid).await
@@ -715,8 +653,8 @@ async fn resolve_series_context_raw(
     }
 
     if db_series.is_none() {
-        // AniList id first: a MAL id can name several AniList entries
-        // (#292), and only a MAL-fallback row of it is this series.
+        // AniList id first: a MAL id can name several AniList entries,
+        // and only a MAL-fallback row of it is this series.
         db_series = series::get_by_anilist_id(db, detail.id)
             .await
             .ok()
@@ -739,10 +677,8 @@ async fn resolve_series_context_raw(
     {
         let _ = metadata_cache::upsert(db, tracked.id, detail.id, detail.id_mal, &detail).await;
     }
-    // NOTE: we intentionally do NOT pre-warm the Jikan episode cache here.
-    // `build_episodes` calls `jikan::fetch_episode_titles_for_detail` itself
-    // with the same (db, detail) arguments; calling it here too would double
-    // the work on every page load (cache lookup + decode) for zero benefit.
+    // Don't pre-warm the Jikan episode cache here: `build_episodes` calls
+    // `jikan::fetch_episode_titles_for_detail` itself.
 
     Ok((db_series, provider_id, detail, false))
 }
@@ -789,13 +725,8 @@ pub(super) async fn reconcile_all_fallback_entries(db: &SqlitePool) -> Reconcile
     report
 }
 
-/// Fill each item's cover URL with the cached `/media/art/...` URL when
-/// one exists for `series-<id>-cover`. Wraps the build-cache-keys →
-/// batch-fetch → zip-write pattern shared by `index` and
-/// `needs_review_page` — both used to fire one
-/// `artwork::cached_or_source_url` per series, which on a 200-series
-/// library was 200 sequential SQLite queries before the topbar even
-/// rendered.
+/// Sets each item's cover URL to its cached `/media/art/...` URL, when
+/// `series-<id>-cover` has one, in one batch query.
 pub(crate) async fn populate_series_cover_urls<T, S, M>(
     db: &sqlx::SqlitePool,
     items: &mut [T],
@@ -829,10 +760,8 @@ mod series_id_kind_tests {
 
     #[tokio::test]
     async fn an_anilist_link_never_resolves_to_an_internal_id() {
-        // A library big enough that internal id 1 exists, and Cowboy
-        // Bebop (AniList 1) tracked as internal id 2. The relation card
-        // for Bebop links `/series/1?by=anilist`; without the marker
-        // the id was read as internal id 1, another show.
+        // Internal id 1 is another show and Cowboy Bebop (AniList 1) is
+        // internal id 2. The relation card links `/series/1?by=anilist`.
         let db = crate::test_support::in_memory_pool().await;
         let first = crate::test_support::seed_series(&db, 500, "Some Other Show").await;
         let bebop = crate::test_support::seed_series(&db, 1, "Cowboy Bebop").await;
@@ -853,10 +782,8 @@ mod series_id_kind_tests {
 mod removed_id_tests {
     use super::*;
 
-    /// A page left open on a series that was then removed keeps sending
-    /// its library id. Library ids are small numbers and so are the
-    /// AniList ids of the classics: read as an AniList id, the request
-    /// grabbed into, or deleted from, whichever series had that number.
+    /// A page left open on a removed series keeps sending its library id,
+    /// which must not resolve as the AniList id of another series.
     #[tokio::test]
     async fn a_removed_series_id_is_never_read_as_an_anilist_id() {
         let db = crate::test_support::in_memory_pool().await;
@@ -995,9 +922,9 @@ mod stale_refresh_tests {
         let t1 = t0 + Duration::from_secs(1);
         let _next = gate.try_start(-1, t1).unwrap();
         assert_eq!(gate.entries.lock().unwrap().len(), 1, "cleared at the cap");
-        // Series 0's refresh is still running, but its entry went with
-        // the clear: a view may start another, and the first one
-        // finishing does not mark the second finished.
+        // Series 0's entry went with the clear while its refresh runs: a
+        // view may start another, and the old claim's drop must not mark
+        // the new one finished.
         let _again = gate.try_start(0, t1).unwrap();
         drop(old);
         assert!(entry(&gate, 0).unwrap().in_flight);

@@ -1,23 +1,12 @@
-// The file picker on the Wanted page.
-//
-// The picker is one dialog shared by the Search page, the series page
-// and Wanted, and its toolbar menus (Select, Deselect, View) are the
-// app's ordinary button menus, opened by `base.js`. Wanted has menus of
-// its own, with its own script to close them, and that script used to
-// shut every open menu on the page: it runs after `base.js` on the
-// same click, so on this page the picker's menus were opened and shut
-// again at once and never showed. Tree view and "deselect the extras"
-// could not be reached from the one page whose picker starts with only
-// some files ticked.
-//
-// Only a browser shows it: each script is right by itself, and the
-// fault is in the order the two handle one click.
+// The shared file picker on the Wanted page. Its toolbar menus (Select,
+// Deselect, View) are opened by `base.js`; Wanted's own menu-closing
+// script runs after it on the same click and must not shut the picker's
+// menus. Each script is right alone; the fault would be in their order.
 
 import { test, expect, exec, assertHtmxLoaded, withMessage } from './harness.js';
 
-// The picker open with its toolbar on show, as it is once a release's
-// file list has arrived. No preview is made: the menus are markup and
-// two click handlers, and that is what is under test.
+// The picker with its toolbar shown, no preview made: the menus are markup
+// and two click handlers.
 async function openPickerToolbar(page) {
   await exec(
     page,

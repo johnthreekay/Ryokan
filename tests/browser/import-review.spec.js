@@ -1,26 +1,14 @@
-// Library Import's review: one row per series over a bar.
+// Library Import's review: one row per series over a bar. What each
+// choice does to the preview is tested in `handlers::system::manual_import`;
+// these cover the page script and htmx wiring.
 //
-// What a row or the bar does to the preview (skip, monitor, mode,
-// match) is covered where it is handled, in
-// `handlers::system::manual_import`'s tests. Only a browser shows the
-// part the page's script does, and that the forms are wired to htmx:
-// - a row's file list, once opened, stays open when the row or the
-//   whole list is swapped (the server does not know which were open);
-// - the bar's box ticks and unticks every row, shows a dash when only
-//   some are ticked, and its two selects apply as soon as they are
-//   changed;
-// - the match search opens in the row, one at a time, and closes on
-//   Escape and on a click outside, like a menu.
+// The `import_review` seed: Alpha (two candidates) and Beta would be new
+// series, Gamma has no match. The preview lives in memory, so a change is
+// read back by reloading the page.
 //
-// The preview is the `import_review` seed: Alpha (two candidates) and
-// Beta would be new series, Gamma has no match. It lives in the app's
-// memory, not its database, so a change is read back by loading the
-// page again: the server draws the review from the preview it holds.
-//
-// A swap is waited for through something only the server's answer
-// carries (an option's `selected` attribute, a row's class), never
-// through the thing being checked, so a check cannot pass on the row
-// from before the swap.
+// A swap is waited for through something only the server's answer carries
+// (a `selected` attribute, a row class), never the thing being checked, so
+// a check can't pass on the row from before the swap.
 
 import {
   test,
@@ -42,11 +30,9 @@ async function openReview(page, app) {
 const row = (page, idx) => page.locator(`#import-group-${idx}`);
 const files = (page, idx) => page.locator(`details[data-import-files="${idx}"]`);
 const selectedCount = (page) => page.locator('#import-confirm .import-bar-select .checkbox-row');
-// The bar's box in one of its three states. Part-ticked is a mark the
-// server writes, a dash the stylesheet draws from it (read here as the
-// pseudo-element's shape: wider than tall, where a tick is taller than
-// wide), and the `indeterminate` property the page's script sets from
-// it after each swap.
+// The bar's box state. Part-ticked is a server mark, a dash drawn from it
+// (a pseudo-element wider than tall; a tick is taller than wide), and the
+// `indeterminate` property the script sets after each swap.
 async function expectBox(page, state) {
   const box = page.locator('#import-select-all');
   await expect(box).toHaveJSProperty('checked', state === 'all');
@@ -61,9 +47,8 @@ async function expectBox(page, state) {
   expect(mark).toBe({ all: 'tick', partial: 'dash', none: 'none' }[state]);
 }
 
-// A pick list (Monitor on a row, Monitor and Files in the bar) is the
-// app's dropdown on a <details>. `data-value` is the choice the server
-// drew it with, and each row of its menu is the button that posts one.
+// A pick list is the app's <details> dropdown: `data-value` is the
+// server's choice, and each menu row is a button that posts one.
 const drawn = (page, id, value) => expect(page.locator(`#${id}`)).toHaveAttribute('data-value', value);
 async function pick(page, id, value) {
   const list = page.locator(`#${id}`);
@@ -136,8 +121,8 @@ test('the_bar_ticks_every_row_and_sets_their_defaults', async ({ page, app }) =>
   await expect(note).toContainText('Nothing to import.');
   await withMessage(expectBox(page, 'none'), 'no series ticked');
 
-  // And back. The list was drawn again whole, and the open files
-  // are open in it.
+  // The list was redrawn whole and the open files stay open (the
+  // server doesn't know which were open).
   await all.check();
   await expect(selectedCount(page)).toHaveText('2 of 2 selected');
   await expect(row(page, 1)).not.toHaveClass(/import-group-skipped/);
@@ -145,12 +130,10 @@ test('the_bar_ticks_every_row_and_sets_their_defaults', async ({ page, app }) =>
   await expect(files(page, 0)).not.toHaveAttribute('open');
   await expect(note).toHaveCount(0);
 
-  // One monitor choice for every ticked series, as soon as it is
-  // changed. A row that is not ticked keeps its own.
+  // Applies to every ticked series on change; unticked rows keep theirs.
   await page.locator('#import-pick-0').uncheck();
   await expect(row(page, 0)).toHaveClass(/import-group-skipped/);
-  // Some ticked and some not: the bar's box is a dash, and a click on
-  // it ticks them all.
+  // Part-ticked shows a dash, and a click ticks them all.
   await withMessage(expectBox(page, 'partial'), 'one of two ticked');
   await all.click();
   await expect(selectedCount(page)).toHaveText('2 of 2 selected');
@@ -185,8 +168,7 @@ test('the_match_search_opens_in_the_row_and_closes_like_a_menu', async ({ page, 
   const pop = (idx) => row(page, idx).locator('details.import-picker-pop');
   const toggle = (idx) => pop(idx).locator('summary');
 
-  // A row with no match has its search open in place, not behind the
-  // magnifier.
+  // A row with no match has its search open in place.
   await expect(pop(2)).toHaveCount(0);
   await expect(row(page, 2).locator('details.import-picker')).toHaveAttribute('open');
 
@@ -206,16 +188,14 @@ test('the_match_search_opens_in_the_row_and_closes_like_a_menu', async ({ page, 
   await page.locator('.page-toolbar h2').click();
   await expect(pop(0)).not.toHaveAttribute('open');
 
-  // One at a time. (The lower row's first: an open panel hangs over
-  // the row under it.)
+  // One at a time. The lower row first: an open panel covers the row
+  // under it.
   await toggle(1).click();
   await expect(pop(1)).toHaveAttribute('open');
   await toggle(0).click();
   await expect(pop(0)).toHaveAttribute('open');
   await expect(pop(1)).not.toHaveAttribute('open');
 
-  // The match in force is marked and cannot be pressed. Any other
-  // line is the button that takes it.
   const lines = pop(0).locator('.import-pick-row');
   await expect(lines).toHaveCount(2);
   await expect(lines.nth(0)).toBeDisabled();
@@ -228,8 +208,7 @@ test('the_match_search_opens_in_the_row_and_closes_like_a_menu', async ({ page, 
   await withMessage(assertHtmxHandledInPlace(page, url), 'the row swapped in place');
   await withMessage(assertDomContains(page, 'Beta'), 'the other rows are still there');
 
-  // "None of these" drops the match: the row waits for one, with its
-  // search open, and no longer counts.
+  // "None of these" drops the match: search open, row not counted.
   await toggle(1).click();
   await pop(1).getByRole('button', { name: 'None of these' }).click();
   await expect(row(page, 1)).toHaveClass(/import-group-nomatch/);
@@ -244,8 +223,7 @@ test('the_match_search_opens_in_the_row_and_closes_like_a_menu', async ({ page, 
 
 test('the_pick_lists_are_the_apps_own_dropdown', async ({ page, app }) => {
   await openReview(page, app);
-  // No <select> on the review: each choice here applies the moment
-  // its row is chosen, so the rows are the buttons that post it.
+  // No <select>: each menu row is a button that posts its choice.
   await expect(page.locator('.subpage select')).toHaveCount(0);
 
   // The bar's two stand beside its Import button and are as tall.
@@ -255,8 +233,7 @@ test('the_pick_lists_are_the_apps_own_dropdown', async ({ page, app }) => {
   expect(await height('#import-bar-monitor summary')).toBe(button);
   expect(await height('#import-bar-mode summary')).toBe(button);
 
-  // The bar sits at the bottom of the window, so its menus open
-  // upward: the whole menu is above its trigger.
+  // The bar is at the window's bottom, so its menus open upward.
   const monitor = page.locator('#import-bar-monitor');
   const mode = page.locator('#import-bar-mode');
   await monitor.locator('summary').click();
@@ -273,8 +250,8 @@ test('the_pick_lists_are_the_apps_own_dropdown', async ({ page, app }) => {
   await expect(menu.locator('.dropdown-item.active')).toHaveText('Future Episodes');
   await expect(menu.locator('.dropdown-item[value="sync"]')).toBeDisabled();
 
-  // It closes like a menu: Escape (the focus goes back to it), opening
-  // another one, a click anywhere else.
+  // Closes on Escape (focus returns), on opening another, on a click
+  // elsewhere.
   await page.keyboard.press('Escape');
   await expect(monitor).not.toHaveAttribute('open');
   await expect(monitor.locator('summary')).toBeFocused();

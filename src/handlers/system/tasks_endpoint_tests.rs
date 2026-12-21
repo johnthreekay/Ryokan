@@ -6,8 +6,7 @@ async fn endpoint_returns_registered_tasks_with_snapshot_state() {
     let db = in_memory_pool().await;
     let state = build_test_app_state(db, None);
 
-    // Register two tasks and mark them through different lifecycle
-    // states so the snapshot has something distinguishable to assert on.
+    // Two tasks in different states, so the snapshot can tell them apart.
     let rss_state = state.tasks.register("rss_sync").await;
     rss_state.mark_started(1_000);
     let cleanup_state = state.tasks.register("cleanup").await;
@@ -34,11 +33,8 @@ async fn endpoint_returns_registered_tasks_with_snapshot_state() {
 
 #[tokio::test]
 async fn endpoint_returns_empty_array_when_no_tasks_registered() {
-    // Fresh AppState shouldn't have any tasks yet — the
-    // `services::task_registry::TaskRegistry::new()` shipped on
-    // `AppState` is lazy; supervise() registers on first call.
-    // Tests + cargo run between starts both go through this state,
-    // so the empty-snapshot shape needs to be valid JSON.
+    // Tasks register on their first `supervise()` call, so a fresh
+    // state's empty snapshot must still be valid JSON.
     let db = in_memory_pool().await;
     let state = build_test_app_state(db, None);
     let resp = super::api_system_tasks(axum::extract::State(state)).await;

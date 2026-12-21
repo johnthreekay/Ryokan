@@ -21,31 +21,27 @@ use crate::services::logger;
 
 // ---------- Login rate limiting ----------
 //
-// In-process throttle: reject once a given key has accumulated 5 failed
-// logins in a sliding 60-second window. We track two keys per attempt —
-// one per username and one per client IP — so neither a per-account nor a
-// distributed-across-usernames-from-one-box brute force can slip through.
-// Keeping this in memory is fine for the self-hosted PVR deployment: a
-// process restart resets the state, but an attacker sustaining 5/min across
-// restarts is indistinguishable from an unlimited attacker in practice.
+// In memory: a key is throttled after 5 failures in a sliding 60-second
+// window. Each attempt counts against its username and its client IP (or
+// a known device), so neither a per-account nor a many-usernames-from-one-
+// box brute force slips through. A restart resets the counts, which buys
+// an attacker nothing worth having.
 
 pub(crate) const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 pub(crate) const LOGIN_MAX_FAILURES: usize = 5;
-/// Hard cap — past this many failures in the window, we stop running
-/// `verify_user` entirely and return an immediate throttled response.
-/// The soft cap (LOGIN_MAX_FAILURES) still equalizes wall time with a
-/// bcrypt call to avoid leaking whether the throttle has tripped; the
-/// hard cap is a DoS guard for the pathological case where a single key
-/// keeps hammering the endpoint — past the hard cap we'd rather leak a
-/// faint timing side channel than burn 50 ms of CPU per attempt forever.
+/// Past this many failures in the window, `verify_user` is skipped and the
+/// throttled answer is immediate. Between the soft cap and this one a
+/// bcrypt still runs, so timing doesn't show the throttle tripped. The
+/// hard cap is a DoS guard: a faint timing signal is cheaper than 50 ms of
+/// CPU per attempt forever.
 pub(crate) const LOGIN_HARD_CAP: usize = 20;
 
 /// Most API-key buckets (`key:`) the map holds.
 pub(crate) const MAX_API_KEY_BUCKETS: usize = 10_000;
 /// Most login buckets (`ip:`, `u:`, `d:`) the map holds.
 pub(crate) const MAX_LOGIN_BUCKETS: usize = 10_000;
-/// How many buckets a class at its cap evicts at once, so one pass over
-/// the class pays for this many new buckets.
+/// How many buckets a full class evicts at once, so one pass over the
+/// class pays for this many new buckets.
 const EVICTION_BATCH: usize = 512;
 /// The prefix that puts a bucket in the API-key class.
 const API_KEY_BUCKET_PREFIX: &str = "key:";
@@ -59,10 +55,8 @@ type BucketMap = HashMap<u64, Vec<Instant>>;
 /// The failure buckets, one map per class, each with its own cap. Wrong
 /// API keys cost no bcrypt and can come from any number of addresses, so
 /// a flood of them fills its own class and can never evict the `u:`
-/// bucket that guards an account. A bucket is filed under its key's
-/// hash with this process's random seed: eight bytes in the table and no
-/// allocation of its own (a `String` key held about 0.7 MB more after a
-/// 200,000-key flood).
+/// bucket that guards an account. Buckets are keyed by a seeded hash of
+/// the key, so a bucket costs eight bytes and no allocation.
 #[derive(Default)]
 struct FailureBuckets {
     seed: RandomState,
@@ -155,13 +149,10 @@ fn sweep_class(map: &mut BucketMap, cutoff: Instant) {
     });
 }
 
-/// Make room in a class at its cap: drop its expired buckets, and when
-/// none had expired, evict the [`EVICTION_BATCH`] whose newest failures
-/// are the oldest, passing over buckets that are throttling their client
-/// while any other is left (a hard-capped bucket stops taking failures,
-/// so it would otherwise look stale and go first). One pass over the
-/// class, which ranks the buckets it keeps in a heap of the batch's size,
-/// once per batch of new buckets while the class stays full.
+/// Make room in a full class: drop its expired buckets, and when none had
+/// expired, evict the [`EVICTION_BATCH`] with the oldest newest-failure.
+/// Buckets that are throttling go last: a hard-capped bucket stops taking
+/// failures, so it would otherwise look stale and go first.
 fn make_room(map: &mut BucketMap, cap: usize, cutoff: Instant) {
     let mut stalest = BinaryHeap::with_capacity(EVICTION_BATCH);
     map.retain(|id, times| {
@@ -187,12 +178,10 @@ fn make_room(map: &mut BucketMap, cap: usize, cutoff: Instant) {
     }
 }
 
-/// Outcome of a rate-limit check. Distinguishes the two throttle tiers
-/// so the login handler can choose between "equalize timing by running
-/// bcrypt anyway" (soft) and "abort before any CPU work" (hard).
+/// Outcome of a rate-limit check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginCheck {
-    /// Under the soft cap — run the full verify path.
+    /// Under the soft cap: run the full verify path.
     Allow,
     /// Over the soft cap but under the hard cap. The caller still runs
     /// `verify_user` to equalize wall time, then ignores the result.
@@ -201,10 +190,8 @@ pub(crate) enum LoginCheck {
     HardThrottled,
 }
 
-/// Classifies `key` against the rate-limit window. Always sweeps expired
-/// entries for `key` as a side effect, and drops the map entry entirely
-/// when its Vec empties out so rotated usernames / spoofed X-F-F values
-/// can't grow LOGIN_FAILURES unboundedly (one idle key per probe forever).
+/// Classifies `key` against the window, pruning its expired failures and
+/// dropping the bucket when it empties.
 #[cfg(test)]
 pub(crate) fn login_check(key: &str) -> LoginCheck {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
@@ -220,18 +207,14 @@ pub(crate) fn login_check(key: &str) -> LoginCheck {
 }
 
 /// Count an attempt against every bucket in `keys` as it starts, and
-/// classify each, in one critical section. The handler used to check
-/// first and record the failure only after the ~50 ms bcrypt verify, so
-/// a burst of parallel requests all passed the check before any failure
-/// landed and each got a real verdict: hundreds of guesses a minute
-/// instead of five. A success calls [`login_clear`], so the reservation
-/// only sticks for failures. Past the hard cap a bucket stops growing.
+/// classify each, in one critical section. Recording only after the
+/// ~50 ms bcrypt would let a parallel burst all pass the check. A success
+/// calls [`login_clear`], so only failures stick. Past the hard cap a
+/// bucket stops growing.
 ///
-/// Only an attempt that every bucket allows creates a bucket. A
-/// throttled attempt gets no verdict whatever its username, so it counts
-/// only against buckets that already exist: otherwise one client sending
-/// a fresh username per request would add a bucket per request until the
-/// hourly sweep.
+/// Only an attempt every bucket allows creates a bucket. A throttled one
+/// gets no verdict, so it counts only against existing buckets: otherwise
+/// a fresh username per request would add a bucket per request.
 pub(crate) fn login_attempt(keys: &[String]) -> Vec<LoginCheck> {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
     guard.attempt(keys, Instant::now())
@@ -248,11 +231,9 @@ fn classify_login_count(count: usize) -> LoginCheck {
     }
 }
 
-/// Walks every entry in LOGIN_FAILURES, prunes expired timestamps, and
-/// drops buckets that empty out. Call from the periodic cleanup task so
-/// idle keys (IPs/usernames that failed once an hour ago and never came
-/// back) don't linger forever — the per-request sweep in `login_check`
-/// only reaches buckets that are actively being touched.
+/// Prune expired failures from every bucket and drop the empty ones. Run
+/// by the hourly cleanup task: requests prune only the buckets they touch,
+/// so idle ones would otherwise linger.
 pub fn sweep_login_failures() {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
     guard.sweep(Instant::now() - LOGIN_WINDOW);
@@ -268,10 +249,9 @@ pub(crate) fn login_record_failure(key: &str) {
     entry.push(Instant::now());
 }
 
-/// The per-IP bucket for wrong API keys, beside the login buckets, one
-/// per key (`scope` names it: "Sonarr", "Radarr"). Seerr calls both
-/// shims from one address, so a shared bucket let a stale Radarr key
-/// lock out its correct Sonarr calls.
+/// The per-IP bucket for wrong API keys, one per shim (`scope`: "Sonarr",
+/// "Radarr"). Seerr calls both from one address, and a shared bucket
+/// would let a stale Radarr key lock out correct Sonarr calls.
 fn api_key_bucket(req: &Request<Body>, scope: &str) -> String {
     let peer = req
         .extensions()
@@ -286,11 +266,10 @@ fn api_key_bucket(req: &Request<Body>, scope: &str) -> String {
 }
 
 /// The address part of an `ip:` or `key:` bucket: the whole address, an
-/// IPv4-mapped IPv6 one as IPv4 and an IPv6 one in its canonical spelling.
-/// IPv6 is deliberately not grouped by /64, as in Sonarr (which keys its
-/// login lockout by the exact address): one Docker IPv6 network or one LAN
-/// is a single /64, so a widget polling with a stale API key, or five wrong
-/// passwords from one phone, throttled every other device on it.
+/// IPv4-mapped IPv6 one as IPv4, IPv6 in canonical spelling. Deliberately
+/// not grouped by /64 (Sonarr keys by exact address too): one LAN or
+/// Docker IPv6 network is a single /64, and one device's wrong keys or
+/// passwords would throttle every other device on it.
 fn ip_bucket(ip: &str) -> String {
     match ip.parse::<IpAddr>() {
         Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
@@ -302,9 +281,9 @@ fn ip_bucket(ip: &str) -> String {
 }
 
 /// Whether this client has sent too many wrong `scope` API keys lately
-/// (same window and soft cap as logins). The Sonarr / Radarr keys can be
-/// any string the user typed, and nothing limited how fast one could be
-/// guessed. Only failures count, so a working client is never slowed.
+/// (the login window and soft cap). The shim keys are whatever the user
+/// typed, so guessing must be slowed. Only failures count, so a working
+/// client is never slowed.
 pub(crate) fn api_key_throttled(req: &Request<Body>, scope: &str) -> bool {
     let key = api_key_bucket(req, scope);
     let mut guard = LOGIN_FAILURES.lock().unwrap();
@@ -325,24 +304,17 @@ pub(crate) fn api_key_failed(req: &Request<Body>, scope: &str) {
     guard.count_failure(&key, Instant::now());
 }
 
-/// Reset the counter for `key` after a successful login so a
-/// legitimate user who mistyped a few times isn't locked out by
-/// their own prior failures.
+/// Reset `key` after a successful login, so earlier typos don't count.
 pub(crate) fn login_clear(key: &str) {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
     guard.remove(key);
 }
 
 /// Whether to honor `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Host`
-/// from the request, or ignore them entirely and use the TCP peer address
-/// as the ground truth. Read once at startup from `RYOKAN_TRUSTED_PROXY`
-/// (values `1`, `true`, `yes`, `on` enable it, case-insensitive). Default
-/// off because Ryokan's default bind is `0.0.0.0:8978` — a direct-exposure
-/// deploy (no reverse proxy) is a common self-hosted shape, and in that
-/// shape *any* HTTP client can set these headers freely. Trusting them by
-/// default would let an attacker spoof a fresh IP per attempt and defeat
-/// the per-IP login throttle. Flip this on only when Ryokan is behind a
-/// proxy that overwrites the headers on ingress.
+/// (`RYOKAN_TRUSTED_PROXY`, read once). Off by default: the default bind
+/// is direct exposure, where any client sets these headers, and trusting
+/// them would let an attacker spoof a fresh IP per attempt past the login
+/// throttle. Turn it on only behind a proxy that overwrites them.
 pub(crate) static TRUST_PROXY_HEADERS: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("RYOKAN_TRUSTED_PROXY")
         .map(|v| {
@@ -352,17 +324,10 @@ pub(crate) static TRUST_PROXY_HEADERS: LazyLock<bool> = LazyLock::new(|| {
         .unwrap_or(false)
 });
 
-/// Client IP extraction. When `RYOKAN_TRUSTED_PROXY` is set, prefers the
-/// leftmost `X-Forwarded-For` entry (the address the reverse proxy saw
-/// from the outside world), falling back to `X-Real-IP`, then to the TCP
-/// peer; a header counts only when it holds an IP address
-/// ([`forwarded_ip`]). When the flag is unset, ignores both headers and
-/// uses the TCP peer directly so a direct-exposure deploy can't be
-/// bypassed by a spoofed header.
-///
-/// Thin wrapper around [`client_ip_from_request_with_trust`] that reads
-/// the `TRUST_PROXY_HEADERS` LazyLock. Split so tests can drive both
-/// trust values without racing the process-wide env-var snapshot.
+/// The client's IP. With proxy trust on: the leftmost `X-Forwarded-For`
+/// entry, then `X-Real-IP`, then the TCP peer, a header counting only when
+/// it holds an IP ([`forwarded_ip`]). With it off, always the TCP peer.
+/// Tests call [`client_ip_from_request_with_trust`] to set the trust.
 fn client_ip_from_request(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     client_ip_from_request_with_trust(headers, peer, *TRUST_PROXY_HEADERS)
 }
@@ -392,9 +357,8 @@ pub(crate) fn client_ip_from_request_with_trust(
 }
 
 /// A forwarded client address, when the value is one. Anything else (a
-/// name, `unknown`, whatever a client put in front of a proxy that
-/// appends to `X-Forwarded-For`) would be a bucket key of the client's
-/// choosing. An `address:port` entry, which some proxies write, keeps its
+/// name, `unknown`, text a client put before an appending proxy) would be
+/// a bucket key of the client's choosing. `address:port` keeps its
 /// address.
 fn forwarded_ip(value: &str) -> Option<IpAddr> {
     let value = value.trim();
@@ -404,27 +368,17 @@ fn forwarded_ip(value: &str) -> Option<IpAddr> {
         .or_else(|| value.parse::<SocketAddr>().ok().map(|addr| addr.ip()))
 }
 
-/// Strip control characters and cap length before embedding a piece of
-/// attacker-supplied text (e.g. `form.username`) in a log line. Keeps
-/// newlines / terminal escapes / multi-kilobyte probes from showing up
-/// in the auth_log table and the tracing stream.
-///
-/// Default cap is 64 chars — appropriate for usernames + identifier-
-/// shaped fields. Longer attacker-controlled strings (release titles,
-/// indexer names, autobrr filter labels) should call
-/// [`sanitize_for_log_capped`] with a larger cap so their tail isn't
-/// truncated; the *security* concern here is the control-char filter,
-/// not the length, and a release name without its CRC / extension is
-/// noticeably harder to grep for in System → Logs.
+/// Strip control characters and cap at 64 chars before putting
+/// client-supplied text (a username) in a log line, so newlines, terminal
+/// escapes and multi-KB probes stay out of the logs. Longer fields
+/// (release titles, indexer names) use [`sanitize_for_log_capped`] so
+/// their tail survives.
 pub(crate) fn sanitize_for_log(s: &str) -> String {
     sanitize_for_log_capped(s, 64)
 }
 
-/// Length-parameterized variant of [`sanitize_for_log`]. Same control-
-/// char filter and trim, configurable take-N. Use 256 for release
-/// titles / indexer names / filter labels; the larger budget still
-/// truncates a multi-KB probe but preserves a normal anime release
-/// title intact.
+/// [`sanitize_for_log`] with a chosen cap. 256 keeps a release title whole
+/// and still cuts a multi-KB probe.
 pub(crate) fn sanitize_for_log_capped(s: &str, max_len: usize) -> String {
     let trimmed = s.trim();
     trimmed
@@ -434,13 +388,10 @@ pub(crate) fn sanitize_for_log_capped(s: &str, max_len: usize) -> String {
         .collect()
 }
 
-/// Whether to force `Secure` onto the session cookie regardless of how the
-/// request arrived. Read once at startup from `RYOKAN_COOKIE_SECURE`
-/// (values `1`, `true`, `yes`, `on` enable it, case-insensitive). Default
-/// off so `cargo run` on localhost keeps working over HTTP. Most HTTPS
-/// deployments never need it: behind a trusted proxy the flag is inferred
-/// per request from `X-Forwarded-Proto` (see [`cookie_secure_for`]), so
-/// this is the escape hatch for a proxy that doesn't send that header.
+/// Force `Secure` onto the session cookie (`RYOKAN_COOKIE_SECURE`, read
+/// once). Off by default so HTTP localhost works. Behind a trusted proxy
+/// [`cookie_secure_for`] infers it from `X-Forwarded-Proto`; this is for a
+/// proxy that doesn't send that header.
 static COOKIE_SECURE: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("RYOKAN_COOKIE_SECURE")
         .map(|v| {
@@ -504,10 +455,8 @@ pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a
         .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
-/// The per-username throttle bucket. Hashed, so each username costs the
-/// map a fixed 66 bytes: the key used to be the whole submitted username
-/// (anything up to the 2 MB form limit), kept for up to an hour, which
-/// let unauthenticated requests grow the map by hundreds of MB.
+/// The per-username throttle bucket. Hashed, so a username of any length
+/// (up to the 2 MB form limit) costs the map a fixed 66 bytes.
 fn user_bucket_key(username: &str) -> String {
     use sha2::Digest;
     let normalized = username.trim().to_ascii_lowercase();
@@ -550,14 +499,11 @@ fn device_cookie(token: &str, headers: &HeaderMap) -> String {
     )
 }
 
-/// Whether the session cookie should carry `Secure` for this request.
-/// Mirrors Sonarr's cookie auth, which marks the cookie `Secure` only when
-/// the request itself came over HTTPS: Ryokan never terminates TLS, so
-/// "came over HTTPS" means a trusted reverse proxy said so via
-/// `X-Forwarded-Proto: https`. Without `RYOKAN_TRUSTED_PROXY` the header
-/// is ignored (any client could send it, and a `Secure` cookie handed out
-/// over plain HTTP is never sent back, which locks the user out).
-/// `RYOKAN_COOKIE_SECURE` forces it on for proxies that omit the header.
+/// Whether the session cookie carries `Secure` for this request: forced by
+/// `RYOKAN_COOKIE_SECURE`, else only when a trusted proxy says
+/// `X-Forwarded-Proto: https` (Sonarr's rule). Without proxy trust the
+/// header is ignored: any client can send it, and a `Secure` cookie handed
+/// out over plain HTTP is never sent back, which locks the user out.
 fn cookie_secure_for(headers: &HeaderMap) -> bool {
     cookie_secure_for_with(headers, *COOKIE_SECURE, *TRUST_PROXY_HEADERS)
 }
@@ -569,8 +515,7 @@ pub(crate) fn cookie_secure_for_with(headers: &HeaderMap, forced: bool, trust_pr
     if !trust_proxy {
         return false;
     }
-    // Chained proxies append: the leftmost entry is the scheme the
-    // client used, same convention as `X-Forwarded-For`.
+    // Chained proxies append: the leftmost entry is the client's scheme.
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -596,9 +541,8 @@ fn clear_session_cookie(headers: &HeaderMap) -> String {
 }
 
 pub(crate) fn clear_session_cookie_with_secure(secure: bool) -> String {
-    // Match the Secure attribute on the set path — some browsers refuse to
-    // clear a Secure cookie from a non-Secure response, but the reverse is
-    // harmless, so mirror whatever the set path emitted.
+    // Same `Secure` as the set path: some browsers refuse to clear a
+    // `Secure` cookie from a non-`Secure` response.
     let secure_attr = if secure { "; Secure" } else { "" };
     format!(
         "session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
@@ -608,9 +552,7 @@ pub(crate) fn clear_session_cookie_with_secure(secure: bool) -> String {
 
 // ---------- CSRF helpers ----------
 
-/// Extract the host portion (without scheme or port) from an Origin or
-/// Referer header value. Returns None if the value is not a well-formed
-/// absolute URL we can reason about.
+/// The lowercased host of an Origin or Referer value.
 #[cfg(test)]
 pub(crate) fn url_host(value: &str) -> Option<String> {
     url_authority(value).map(|(host, _)| host)
@@ -639,8 +581,7 @@ pub(crate) fn url_authority(value: &str) -> Option<Authority> {
 }
 
 /// `host[:port]` as a lowercased host (an IPv6 literal keeps its
-/// brackets) and the port, if any. Splitting at the first `:` used to
-/// turn every IPv6 literal into `[`.
+/// brackets) and the port, if any.
 pub(crate) fn split_authority(authority: &str) -> Option<Authority> {
     let authority = authority.trim();
     if authority.is_empty() {
@@ -682,7 +623,7 @@ fn hosts_from_headers(headers: &HeaderMap, trust: bool) -> Vec<Authority> {
             .and_then(|v| v.to_str().ok())
     {
         // Proxies disagree on whether this carries their own listen port,
-        // so a forwarded host is compared without one, as before.
+        // so a forwarded host is compared without one.
         hosts.extend(
             raw.split(',')
                 .filter_map(split_authority)
@@ -694,19 +635,15 @@ fn hosts_from_headers(headers: &HeaderMap, trust: bool) -> Vec<Authority> {
 
 /// Whether the browser's `origin` is one of the hosts this request was
 /// addressed to. When the Host header names a port, the origin's port
-/// has to match it: comparing hosts alone let any other app on the same
-/// machine (`http://192.168.1.10:8080`) submit forms to Ryokan on :8978,
-/// and `SameSite` ignores ports, so the session cookie went along. A
-/// Host header without a port (a reverse proxy that forwards `$host`)
-/// says nothing about the port, so only the host is compared there.
+/// must match it: `SameSite` ignores ports, so another app on the same
+/// machine (`:8080` posting to Ryokan on `:8978`) gets the cookie sent,
+/// and this is what tells them apart. A portless Host (a proxy forwarding
+/// `$host`) compares hosts only.
 ///
 /// 80 and 443 match each other. A browser never writes a default port
-/// into Host, so `example.com:80` comes from a proxy appending its own
-/// listen port (`$host:$server_port`), and behind a TLS edge that is
-/// :80 while the browser's `https://example.com` origin is 443: every
-/// POST was refused. Letting the two default ports stand for each other
-/// admits nothing a portless Host doesn't already, and any other port
-/// (the `:8080` sibling app) still has to match exactly.
+/// into Host, so `example.com:80` comes from a proxy appending its listen
+/// port behind a TLS edge whose origin is 443. That admits nothing a
+/// portless Host doesn't; any other port must match exactly.
 fn origin_matches(origin: &Authority, hosts: &[Authority]) -> bool {
     let is_default = |port: u16| port == 80 || port == 443;
     hosts.iter().any(|(host, port)| {
@@ -720,16 +657,11 @@ fn origin_matches(origin: &Authority, hosts: &[Authority]) -> bool {
     })
 }
 
-/// Verify that a state-changing request came from the same origin this
-/// server is serving. Uses the Origin header if present (modern browsers
-/// set this on all POST/PUT/PATCH/DELETE requests, including cross-site
-/// form submissions), falling back to Referer. This is the OWASP
-/// "Verifying Origin With Standard Headers" CSRF mitigation and is
-/// sufficient because an attacker page cannot forge either header from
-/// cross-origin JavaScript.
-///
-/// Returns `Ok(())` if the method is safe (GET/HEAD/OPTIONS) or the
-/// request is same-origin. Returns `Err` with a short reason otherwise.
+/// CSRF check (OWASP "Verifying Origin With Standard Headers"): a
+/// state-changing request must carry a same-origin `Origin`, or failing
+/// that a same-origin `Referer`. A cross-origin page cannot forge either.
+/// Safe methods (GET/HEAD/OPTIONS) pass, so nothing that changes state may
+/// be a GET. `Err` carries a short reason.
 fn verify_same_origin(req: &Request<Body>) -> Result<(), &'static str> {
     verify_same_origin_with_trust(req, *TRUST_PROXY_HEADERS)
 }
@@ -748,10 +680,8 @@ pub(crate) fn verify_same_origin_with_trust(
         return Err("missing Host header");
     }
 
-    // Prefer Origin (always set by browsers on unsafe methods).
     if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
-        // "null" is what browsers send for e.g. sandboxed iframes — never
-        // same-origin by definition.
+        // Sent by sandboxed iframes and the like: never same-origin.
         if origin == "null" {
             return Err("null origin");
         }
@@ -762,9 +692,7 @@ pub(crate) fn verify_same_origin_with_trust(
         };
     }
 
-    // Fall back to Referer when Origin is absent (older clients, some
-    // proxies). Reject if neither header is present — on POST from a real
-    // browser at least one of them will be set.
+    // Neither header is a reject: a real browser's POST sends one.
     if let Some(referer) = req
         .headers()
         .get(header::REFERER)
@@ -781,12 +709,10 @@ pub(crate) fn verify_same_origin_with_trust(
 }
 
 /// Whether a page may show the text in its flash query (`?msg=` /
-/// `?err=` on Settings, `?message=` / `?error=` on System). Ryokan's own
-/// redirects after a save are same-origin navigations; a link from
-/// anywhere else is not, and showing its text would put the sender's
-/// words in Ryokan's banner ("your session expired, sign in at ...").
-/// A browser without `Sec-Fetch-Site` falls back to the Referer, which
-/// `Referrer-Policy: same-origin` sends on Ryokan's own navigations.
+/// `?err=` on Settings, `?message=` / `?error=` on System). Only for a
+/// same-origin navigation: a link from elsewhere would put the sender's
+/// words in Ryokan's banner. Without `Sec-Fetch-Site`, the Referer
+/// decides (`Referrer-Policy: same-origin` sends it on Ryokan's own).
 pub(crate) fn flash_allowed(headers: &HeaderMap) -> bool {
     flash_allowed_with_trust(headers, *TRUST_PROXY_HEADERS)
 }
@@ -821,34 +747,22 @@ pub async fn require_auth(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    // A request that shows a scoped API key on a route that takes one
-    // (`scoped_auth::KEYED_ROUTES`) is the key's to answer: its scope
-    // decides, and a wrong key is a 401 even with a valid session
-    // beside it. Without this branch every keyed request to these
-    // routes got the redirect to `/login`, whatever the key's scopes.
+    // A scoped API key on a route that takes one (`KEYED_ROUTES`) is the
+    // key's to answer: a wrong key is a 401 even with a valid session.
     //
-    // No same-origin check on this path. That check is for the cookie,
-    // which a browser attaches unasked; a key is sent only by a caller
-    // that holds it, and a script (curl, another service) sends neither
-    // Origin nor Referer, so the check would refuse every one.
+    // No same-origin check here. That check is for the cookie, which a
+    // browser attaches unasked; a key is sent only by a caller holding
+    // it, and a script sends neither Origin nor Referer.
     if let Some(scope) = crate::handlers::scoped_auth::keyed_request_scope(&req) {
         return crate::handlers::scoped_auth::check_scope(state, req, next, scope).await;
     }
 
-    // If no users exist, redirect to setup. Once a user has been created
-    // the atomic flag on `AppState` pins to `true` for the rest of the
-    // process lifetime, so the common case is a lock-free load instead of
-    // a `SELECT COUNT(*) FROM users` round trip on every protected
-    // request. The slow path only runs pre-setup or right after a clean
-    // install, and promotes the flag as soon as the DB agrees.
+    // No users yet: redirect to setup. `users_exist` only ever flips to
+    // true, so after setup this is a lock-free load, not a COUNT(*).
     //
-    // On a DB error we fall through to the session check instead of
-    // redirecting to /setup — that mirrors the pre-cache behavior
-    // (`if let Ok(false) = has_users { redirect }`) and avoids evicting
-    // a real logged-in user to the setup form on a transient SQLite
-    // hiccup during the very first request after boot (before `main.rs`
-    // primes this flag). The session check below still rejects an
-    // unauthenticated user anyway, so nothing bypasses auth.
+    // A DB error falls through to the session check rather than sending a
+    // signed-in user to /setup over a transient SQLite error. The session
+    // check still refuses an unauthenticated request.
     if !state.users_exist.load(std::sync::atomic::Ordering::Relaxed) {
         match user::has_users(&state.db).await {
             Ok(true) => {
@@ -856,13 +770,8 @@ pub async fn require_auth(
                     .users_exist
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            // hx-boost rollout Phase C — auth middleware redirects must
-            // emit `HX-Redirect: ...` for boosted callers (boost arrives
-            // here on a session-expired page click), or htmx will
-            // inline-swap the `/setup`/`/login` page HTML into the
-            // prior page's body. `htmx_aware_redirect_from_req` reads
-            // the `HX-Request` header off the raw request; unauth
-            // browser nav still gets the standard 303.
+            // htmx-aware, or a boosted click would swap the setup page
+            // into the current page's body.
             Ok(false) => {
                 return crate::handlers::responses::htmx_aware_redirect_from_req(&req, "/setup");
             }
@@ -870,7 +779,6 @@ pub async fn require_auth(
         }
     }
 
-    // Check session cookie.
     let token = match get_session_token(&req) {
         Some(t) => t,
         None => return login_required(&req),
@@ -878,13 +786,8 @@ pub async fn require_auth(
 
     match session::validate_session(&state.db, &token).await {
         Ok(Some(_user_id)) => {
-            // Session is valid. Enforce same-origin on state-changing
-            // requests to block CSRF — a malicious page at evil.com cannot
-            // forge either Origin or Referer from cross-origin JS, so even
-            // though the browser will attach our session cookie on top-level
-            // form POSTs (SameSite=Lax permits this for GET-style
-            // navigations, but the rejection here catches the rest), a
-            // cross-origin POST is rejected.
+            // `SameSite=Lax` still sends the cookie on a cross-site
+            // top-level form POST; the origin check refuses it.
             if let Err(reason) = verify_same_origin(&req) {
                 return csrf_forbidden(reason);
             }
@@ -902,14 +805,11 @@ pub const SESSION_ENDED_HEADER: &str = "x-ryokan-session";
 /// session. A navigation goes to `/login`: a 303, or `HX-Redirect` for
 /// htmx, which would otherwise swap the login page into the old one.
 ///
-/// A script's own request gets a 401 instead. `fetch` follows a 303 on
-/// its own, receives the login page as a 200, and reports `ok`: every
-/// caller that then only checks `r.ok` took the session ending for
-/// success, so "Add to library" said Added, and a remove or a grab
-/// confirm went through the motions, with nothing done. Browsers mark
-/// such requests with a `Sec-Fetch-Mode` other than `navigate`. A
-/// request without the header (curl, a form post from an old browser)
-/// keeps the redirect.
+/// A script's own request (a `Sec-Fetch-Mode` other than `navigate`) gets
+/// a 401 instead: `fetch` follows a 303 by itself and reports the login
+/// page as an `ok` 200, so callers checking `r.ok` read an ended session
+/// as success. A request without the header (curl, old browsers) keeps
+/// the redirect.
 fn login_required(req: &Request<Body>) -> Response {
     let header_is = |name: &str, pred: fn(&str) -> bool| {
         req.headers()
@@ -930,14 +830,12 @@ fn login_required(req: &Request<Body>) -> Response {
     crate::handlers::responses::htmx_aware_redirect_from_req(req, "/login")
 }
 
-/// Refuse a cross-site navigation to a GET that does something: builds
-/// a backup, starts an OAuth attempt. `SameSite=Lax` sends the session
-/// cookie on a top-level GET, so a link on another site could set these
-/// off, and the CSRF check covers unsafe methods only. Only
+/// Refuse a cross-site navigation to a GET that does something (builds a
+/// backup, starts an OAuth attempt). `SameSite=Lax` sends the cookie on a
+/// top-level GET, and the CSRF check covers unsafe methods only. Only
 /// `Sec-Fetch-Site: same-origin`, `none` (typed, bookmarked) or no header
-/// at all (curl, a script) passes. `same-site` is refused too: it ignores
-/// the port, so every other service on the same host (and every sibling
-/// subdomain) counts as same-site.
+/// (curl) passes. `same-site` is refused: it ignores the port, so every
+/// other service on the host (and every sibling subdomain) is same-site.
 pub(crate) fn refuse_cross_site_get(headers: &HeaderMap) -> Option<Response> {
     match headers.get("sec-fetch-site").map(|v| v.to_str()) {
         None => None,
@@ -956,12 +854,9 @@ pub(crate) fn refuse_cross_site_get(headers: &HeaderMap) -> Option<Response> {
     }
 }
 
-/// CSRF middleware for the public `/login` and `/setup` POST paths. These
-/// routes have no session to attach a token to, so we fall back to the
-/// same Origin/Referer same-origin check used on authenticated routes.
-/// An attacker's page cannot set either header to our host from
-/// cross-origin JavaScript, so a drive-by POST to `/setup` from a
-/// malicious site is rejected before `setup_submit` ever sees the form.
+/// The same-origin check for the public routes' POSTs (`/login`,
+/// `/setup`), which have no session, so a drive-by POST to `/setup` is
+/// refused before `setup_submit` sees it.
 pub async fn csrf_public(req: Request<Body>, next: Next) -> Response {
     if let Err(reason) = verify_same_origin(&req) {
         return csrf_forbidden(reason);
@@ -976,12 +871,10 @@ pub(crate) const MIN_PASSWORD_CHARS: usize = 8;
 /// Longest: bcrypt ignores everything past byte 72.
 pub(crate) const MAX_PASSWORD_BYTES: usize = 72;
 /// Longest admin username `/setup` accepts, in characters. The name is
-/// stored, logged, and sent back with every System page; unbounded, a
-/// megabyte of it made every one of those a megabyte.
+/// stored, logged and shown on every System page.
 pub(crate) const MAX_USERNAME_CHARS: usize = 100;
 
 pub async fn setup_page(State(state): State<AppState>) -> impl IntoResponse {
-    // If users already exist, redirect to login.
     if let Ok(true) = user::has_users(&state.db).await {
         return Redirect::to("/login").into_response();
     }
@@ -995,12 +888,7 @@ pub async fn setup_submit(
     headers: HeaderMap,
     Form(form): Form<SetupForm>,
 ) -> impl IntoResponse {
-    // Fail closed on a transient has_users error: an Ok(true) -> redirect
-    // pattern (the prior code) treated Err(_) the same as Ok(false) and
-    // let the form proceed, so a SQLite hiccup during a second admin's
-    // setup attempt could create a second account. The UNIQUE(username)
-    // constraint catches identical usernames, but a different username
-    // through that window would have slipped past.
+    // Fail closed on an error: proceeding could create a second admin.
     match user::has_users(&state.db).await {
         Ok(false) => {} // proceed
         Ok(true) => return Redirect::to("/login").into_response(),
@@ -1037,9 +925,8 @@ pub async fn setup_submit(
         return Html(template.render().unwrap_or_default()).into_response();
     }
 
-    // bcrypt reads only the first 72 bytes, so anything after them was
-    // silently not part of the password; and nothing stopped a
-    // one-character admin password.
+    // bcrypt ignores everything past byte 72, so a longer password is
+    // refused rather than silently cut.
     if form.password.chars().count() < MIN_PASSWORD_CHARS {
         let template = SetupTemplate {
             error: Some(format!(
@@ -1057,10 +944,9 @@ pub async fn setup_submit(
         return Html(template.render().unwrap_or_default()).into_response();
     }
 
-    // The `has_users` gate above runs before the ~50ms bcrypt hash, so
-    // two submissions racing through it both pass it. `create_first_user`
-    // re-checks inside the insert statement and only one of them gets
-    // the row; the other lands on the login page like a late submit.
+    // Two submissions can both pass the `has_users` gate during the ~50ms
+    // bcrypt hash. `create_first_user` re-checks inside the insert, so
+    // only one gets the row; the other lands on the login page.
     match user::create_first_user(&state.db, form.username.trim(), &form.password).await {
         Ok(None) => {
             logger::warn(
@@ -1086,23 +972,12 @@ pub async fn setup_submit(
                 "",
             )
             .await;
-            // Seed a default `config` row so the per-tab subform
-            // handlers (settings_general_submit /
-            // settings_quality_submit / settings_integrations_submit)
-            // don't bail with their "No config row found — run /setup
-            // first." guard the very first time the user opens
-            // Settings. Pre-this-seed, /setup created the user but
-            // never wrote a config row; the user opened Settings →
-            // Connections, edited Jellyfin, hit Save, and got a
-            // mysterious self-contradicting error since they HAD
-            // just run /setup. Only when no row exists: `save_config`
-            // is an upsert, and setup runs again with the settings in
-            // place after `RYOKAN_RESET_AUTH` wiped the account, which
-            // must not reset them all to defaults. A failed read seeds
-            // nothing for the same reason. Failure is non-fatal: the
-            // legacy bulk save handler at POST /settings still works
-            // without a row, and a noisy log is better than blocking
-            // account creation on a config write.
+            // Seed a default `config` row: the per-tab Settings saves
+            // refuse to run without one. Only when no row exists (and not
+            // on a failed read): setup runs again after
+            // `RYOKAN_RESET_AUTH`, and `save_config` is an upsert that
+            // would reset every setting. Failure only logs; it must not
+            // block account creation.
             let seeded = match config::get_config(&state.db).await {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => config::save_config(&state.db, &config::Config::default())
@@ -1123,9 +998,7 @@ pub async fn setup_submit(
 
             let mut response = Response::builder()
                 .status(StatusCode::SEE_OTHER)
-                // The new account's first stop is the library step
-                // (`handlers::settings::setup_library`), which can be
-                // skipped.
+                // The library step (`handlers::settings::setup_library`).
                 .header(header::LOCATION, "/setup/library")
                 .header(header::SET_COOKIE, set_session_cookie(&token, &headers));
             if let Some(device) = new_device_cookie(&state.db, user_id, &headers).await {
@@ -1156,17 +1029,8 @@ pub async fn login_page(State(state): State<AppState>) -> impl IntoResponse {
     Html(template.render().unwrap_or_default()).into_response()
 }
 
-/// #39 — Account-recovery instructions rendered as a standalone
-/// auth-page template (no nav, no logout link). Reached from the
-/// "Forgot password?" link on `/login`, so it must be on the
-/// unauthenticated route group — a locked-out user can't pass
-/// `require_auth`, and that's the one page they need.
-///
-/// Rendering a dedicated template (rather than sharing `/help`)
-/// keeps the recovery shell clean: unauthenticated visitors don't
-/// see the authed navigation or a Logout link they can't use, and the
-/// rest of `/help`'s content (scoring tables, search tips, grab
-/// instructions) stays behind the auth wall where it belongs.
+/// Account-recovery instructions, linked from `/login`. A public route:
+/// a locked-out user can't pass `require_auth`.
 pub async fn forgot_password_page() -> Html<String> {
     let template = ForgotPasswordTemplate;
     Html(template.render().unwrap_or_default())
@@ -1178,13 +1042,11 @@ pub async fn login_submit(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    // Resolve the bucket keys up front so we always rate-limit, even when
-    // the incoming form has an empty username.
+    // Bucket keys first, so even an empty username is rate-limited.
     let ip = client_ip_from_request(&headers, Some(peer_addr));
     let ip_key = format!("ip:{}", ip_bucket(&ip));
-    // The name as setup stores it: trimmed. A phone's keyboard adds a
-    // space after a completed word, and the lookup below also ignores
-    // case (`user::verify_user`), as the throttle's bucket always has.
+    // Trimmed, as setup stores it: a phone keyboard adds a space after a
+    // word. `user::verify_user` also ignores case, as the bucket does.
     let username = form.username.trim();
     let user_key = user_bucket_key(username);
     let safe_username = sanitize_for_log(username);
@@ -1204,36 +1066,20 @@ pub async fn login_submit(
         None => vec![user_key, ip_key],
     };
 
-    // Pre-check: figure out which throttle tier we're in.
+    // Allow verifies normally. SoftThrottled still verifies, so the answer
+    // pays ~50ms of bcrypt: a fast return would tell a prober the
+    // username's bucket tripped (worth attacking from another IP).
+    // HardThrottled skips bcrypt and sleeps a jittered 30 to 80 ms
+    // instead. A faint timing signal is cheaper than 50 ms of CPU per
+    // attempt forever.
     //
-    // - Allow: run verify_user normally.
-    // - SoftThrottled: still run verify_user below so the response pays
-    //   ~50ms of bcrypt. Returning early here would leak to a probing
-    //   attacker whether they're throttled (fast return) vs. just wrong
-    //   (slow return), which is enough to confirm that per-user throttling
-    //   has tripped — i.e., that the username is worth pounding from
-    //   another IP. Equalizing the wall time closes that timing oracle.
-    // - HardThrottled: past the hard cap, skip bcrypt entirely. A single
-    //   key that's been failing for a minute straight is almost certainly
-    //   an attacker — we'd rather leak a faint timing side channel than
-    //   keep burning 50 ms of CPU per attempt forever. We still sleep a
-    //   randomized ~30–80 ms before responding so the fast-return is not
-    //   a crisp signal.
-    //
-    // Every attempt is counted as it starts (`login_attempt`); a success
-    // clears its buckets below.
+    // Every attempt is counted as it starts; a success clears its buckets.
     let tiers = login_attempt(&buckets);
     let hard_throttled = tiers.contains(&LoginCheck::HardThrottled);
     let rate_limited = tiers.iter().any(|tier| *tier != LoginCheck::Allow);
 
-    // Run verify_user only when we're under the hard cap. Under soft
-    // throttling we still pay bcrypt to preserve the equalized-timing
-    // property; past the hard cap we drop it to protect the server.
     let verify_result = if hard_throttled {
-        // Jittered sleep roughly the width of a bcrypt verify so the fast
-        // return doesn't crisply flag the hard-cap transition. Uses a
-        // cheap deterministic-but-per-request source (nanos of the
-        // current instant) to avoid a full PRNG dep just for this.
+        // Jitter from the clock's nanoseconds; no PRNG needed for this.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
@@ -1245,10 +1091,9 @@ pub async fn login_submit(
         user::verify_user(&state.db, username, &form.password).await
     };
 
-    // One log row per tripped bucket per minute: a throttled client can
-    // keep sending, and each line is a database row. Keyed on the
-    // buckets (fixed size) rather than the client, so a username under
-    // attack from many addresses is one line, not one per address.
+    // One log row per tripped bucket per minute: each line is a database
+    // row. Keyed on the buckets, not the client, so a username attacked
+    // from many addresses is one line.
     let tripped: Vec<&str> = buckets
         .iter()
         .zip(&tiers)
@@ -1287,8 +1132,6 @@ pub async fn login_submit(
 
     match verify_result {
         Ok(Some(u)) => {
-            // Successful login — clear the counters so an honest user who
-            // mistyped a few times isn't punished for their own typos.
             for key in &buckets {
                 login_clear(key);
             }
@@ -1308,12 +1151,10 @@ pub async fn login_submit(
                 .header(header::LOCATION, "/")
                 .header(header::SET_COOKIE, set_session_cookie(&token, &headers));
             match (&known_device, device_token) {
-                // The device's 400 days restart only on a login that
-                // worked, never on an attempt: in the table, and in the
-                // browser, which is sent the same token again. With
-                // the table alone the browser dropped its cookie 400
-                // days after the first login however often it signed
-                // in, and was a stranger to the throttle again.
+                // A login that worked restarts the device's 400 days, in
+                // the table and in the browser (sent the same token again),
+                // or the browser drops the cookie 400 days after its first
+                // login.
                 (Some(_), Some(token)) => {
                     login_device::touch(&state.db, token).await;
                     response = response.header(header::SET_COOKIE, device_cookie(token, &headers));
@@ -1363,17 +1204,15 @@ pub async fn logout(State(state): State<AppState>, req: Request<Body>) -> impl I
 
 // ---------- Test helpers ----------
 
-/// Seed a specific failure timestamp against `key`. Test-only —
-/// lets throttle tests pre-load old timestamps to exercise the
-/// window-expiration sweep without sleeping for real wall time.
+/// Seed a failure at `at` against `key`, to test window expiry without
+/// sleeping.
 #[cfg(test)]
 pub(crate) fn seed_login_failure_for_test(key: &str, at: Instant) {
     let mut guard = LOGIN_FAILURES.lock().unwrap();
     guard.bucket(key, Instant::now() - LOGIN_WINDOW).push(at);
 }
 
-/// Read the recorded failure count for `key` — test-only inspection
-/// helper. Returns 0 when the key has no bucket.
+/// Failures recorded for `key`, 0 with no bucket.
 #[cfg(test)]
 pub(crate) fn login_failure_count_for_test(key: &str) -> usize {
     let mut guard = LOGIN_FAILURES.lock().unwrap();

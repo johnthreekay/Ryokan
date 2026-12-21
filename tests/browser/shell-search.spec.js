@@ -1,11 +1,7 @@
-// The top bar's search box and its dropdown.
-//
-// Typing in the box has htmx fetch `/shell/search` into the dropdown
-// under it: series already in the library first, then a row that opens
-// Add New with the same text (Sonarr's header search). The handler's
-// own tests cover what the fragment holds; only a browser shows that
-// the box's `hx-get` fires on typing, that the fragment lands in the
-// dropdown without a navigation, and that base.js's keys work on it.
+// The top bar's search: typing fetches `/shell/search` into the dropdown
+// (library matches, then a row opening Add New with the text). Handler
+// tests cover the fragment; this covers the trigger, the in-place swap,
+// and base.js's keys.
 
 import { test, expect, assertHtmxLoaded, exec, withMessage } from './harness.js';
 
@@ -13,8 +9,7 @@ test('top_bar_search_lists_library_matches_and_offers_to_add', async ({ app, pag
   const frieren = await app.seed('series', { anilist_id: 154587, title: 'Frieren' });
   await app.seed('series', { anilist_id: 21, title: 'One Piece' });
 
-  // Desktop width: the box is in the top bar at every width, but this
-  // keeps the dropdown under the box, where a user at a desk sees it.
+  // Desktop width keeps the dropdown under the box.
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/');
   await withMessage(assertHtmxLoaded(page), 'htmx loaded');
@@ -29,8 +24,7 @@ test('top_bar_search_lists_library_matches_and_offers_to_add', async ({ app, pag
   await box.pressSequentially('frier');
   await expect(results.locator('.tsr-item').first()).toBeVisible({ timeout: 5000 });
 
-  // The one matching series, linked by its library id, and not the
-  // other one. Only the endpoint's fragment can produce these rows.
+  // The matching series only, linked by library id.
   await expect(results.locator('a[href^="/series/"]')).toHaveCount(1);
   await expect(results.locator(`a[href="/series/${frieren}"]`)).toHaveCount(1);
   // The last row hands the same text to the Add New page.
@@ -68,9 +62,8 @@ test('a_click_outside_closes_the_search_dropdown', async ({ app, page }) => {
   await box.pressSequentially('frier');
   await expect(results.locator('.tsr-item').first()).toBeVisible({ timeout: 5000 });
 
-  // A click inside the box leaves it open; one elsewhere closes it
-  // (a sidebar section label: clear of the dropdown, and it does
-  // nothing of its own).
+  // A click inside leaves it open; one elsewhere closes it (a sidebar
+  // section label, which does nothing of its own).
   await box.click();
   await expect(results.locator('.tsr-item').first()).toBeVisible();
   await page.locator('#app-sidebar .side-heading').first().click();

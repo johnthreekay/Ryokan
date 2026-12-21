@@ -1,20 +1,15 @@
-// Episode-detail modal: history, mark-failed, cancel-pending, and
-// the cross-file-shared `_currentEpNum` cursor used by the modal-
-// footer button-sync helpers in series.js. Per-row Delete File button
-// is wired declaratively via `hx-post` (URL set per-modal-open in
-// `showEpisodeDetail`); the `ryokan-episode-deleted` listener at the
-// bottom handles the row update + toast.
+// Episode-detail modal: facts, grab history, Mark failed, and Cancel.
+// Delete File is a declarative `hx-post` (URL set on each open by
+// `syncDeleteFileButton`); the `ryokan-episode-deleted` listener at the
+// bottom updates rows and toasts.
 
-// Shared cursor for the currently-open modal — also read by the
-// modal-footer sync helpers in series.js (`syncCancelPendingButton`,
-// `syncDeleteFileButton`) so a poll-tick that flips the row state
-// can update the buttons live without the modal re-opening.
+// The open modal's episode, also read by the footer sync helpers in
+// series.js so a poll tick can update the buttons live.
 var _currentEpNum = null;
 
 function showEpisodeDetail(epNum, btn) {
-    // The file's name, its size and whether it is there, read off the
-    // row's own cells (the File name column's tooltip, the Size column,
-    // the row's class), which `patchEpisodeRows` keeps current.
+    // File name, size and presence come from the row's own cells, which
+    // `patchEpisodeRows` keeps current.
     const row = btn.closest('tr');
     const fileCell = row && row.querySelector('td.ep-col-file');
     const sizeCell = row && row.querySelector('td.ep-col-size');
@@ -29,30 +24,13 @@ function showEpisodeDetail(epNum, btn) {
     _currentEpNum = epNum;
     titleEl.textContent = 'Episode ' + epNum;
 
-    // Reset both footer buttons before toggling visibility so a button
-    // that was mid-request when its modal was closed shows up clean in
-    // the next episode's modal.
+    // A button mid-request when its modal closed must open clean.
     resetFooterButton(deleteBtn);
     resetFooterButton(cancelBtn);
 
-    // Delete-file and Cancel-Pending button visibility are both synced
-    // after the modal is shown (below). The actual logic lives in
-    // `syncDeleteFileButton` / `syncCancelPendingButton` (series.js)
-    // so updateEpisodeRow / patchEpisodeRows can re-run them after
-    // they mutate the row class — without that, a download finishing
-    // mid-modal-open would leave the Delete File button hidden (it
-    // was set from the row's state when the modal opened), and a
-    // Mark-Failed → re-grab cycle would leave Cancel Pending hidden
-    // for the same reason.
-
-    // What is known about the episode's file, as a list of name and
-    // value like the series header's, and under it what was grabbed
-    // for it. A line is there only when it has something to say: an
-    // episode with no file used to read "Library path: Not in library
-    // root" and "Size: —". The history fills in the rest when it
-    // arrives (`renderGrabHistory`): where the download client keeps
-    // the files, which with hardlinks is worth seeing beside the
-    // library's path, and a pack's whole size.
+    // The file's facts (only lines that have something to say), then
+    // the grab history, which fills in the client's path and a pack's
+    // whole size when it arrives (`renderGrabHistory`).
     _currentFacts = {
         library: (onDisk && filename) ? episodeLibraryPath(filename) : '',
         client: '',
@@ -63,24 +41,16 @@ function showEpisodeDetail(epNum, btn) {
         '<div id="grab-history-body" class="ep-detail-history">Loading…</div>';
     renderEpisodeFacts();
     window.ryokanModal.open(modal);
-    // Now that the modal is open, sync the footer Delete File and
-    // Cancel-Pending button visibilities. Both helpers gate on
-    // `modal.style.display === 'flex'`, so calling them before the
-    // display flip would be a no-op. They're shared with the
-    // refresh path so a download finishing mid-modal-open updates
-    // both buttons live.
+    // After open: both helpers no-op until the modal shows.
     syncDeleteFileButton(epNum);
     syncCancelPendingButton(epNum);
-    // Ask the download client once now, so the grab history's State
-    // column shows "seeding" / "paused" on open even when the poller
-    // is idle; the poller keeps ticking while the modal stays open.
+    // Ask the client once now so the history's State column is live on
+    // open even when the poller is idle.
     _currentEntries = null;
     _currentRowState = episodeRowState(row);
     if (SD.dbId && typeof pollDownloadProgress === 'function') pollDownloadProgress();
 
-    // Load grab history. The answer is drawn only if the dialog still
-    // shows this episode of this series: a slow one used to land in the
-    // dialog opened after it.
+    // Drawn only if the dialog still shows this episode of this series.
     if (SD.dbId) {
         const page = seriesPage();
         const current = () => _currentEpNum === epNum && seriesPage() === page;
@@ -92,26 +62,23 @@ function showEpisodeDetail(epNum, btn) {
                 if (el && current()) el.textContent = 'The history could not be loaded.';
             });
     } else {
-        // A series that is not in the library has no history to fetch.
+        // Not in the library: no history to fetch.
         renderGrabHistory([], epNum);
     }
 }
 
-// Which of its states a row is drawn in (`ep-row-have`, `ep-row-queued`
-// and so on), as one word.
+// Which `EP_ROW_STATES` class a row has.
 function episodeRowState(row) {
     if (!row) return '';
     return EP_ROW_STATES.find(function (cls) { return row.classList.contains(cls); }) || '';
 }
 
-// The open dialog's episode row, as it was when its grab history was
-// last asked for.
+// The open dialog's row state when its history was last fetched.
 var _currentRowState = '';
 
-// The open dialog's grab history is fetched again when its row changed
-// state under it (the import landed, the download was removed): the
-// table is drawn once per fetch, and a row kept the Mark failed button
-// it was drawn with after its grab had ended.
+// Refetch the open dialog's history when its row changed state (import
+// landed, download removed): the table is drawn once per fetch, so a row
+// kept a stale Mark failed button.
 function syncGrabHistoryRows(epNum) {
     const modal = document.getElementById('ep-detail-modal');
     if (!modal || modal.style.display !== 'flex' || epNum == null || epNum !== _currentEpNum) return;
@@ -127,19 +94,14 @@ function syncGrabHistoryRows(epNum) {
     reloadGrabHistory(epNum);
 }
 
-// Grab-history entries of the open modal, kept so a poll tick can
-// re-render the State column with the client's live state without
-// refetching the history.
+// The open modal's history entries, so a poll tick can redraw the State
+// column without refetching.
 var _currentEntries = null;
 
-// The open dialog's facts: the library file's path, where the download
-// client keeps it, and the size (already HTML, since a pack's carries
-// a note). Drawn by `renderEpisodeFacts`, which leaves out what is
-// empty.
+// The open dialog's facts: library path, client path, and size (already
+// HTML, since a pack's carries a note). Empty ones are left out.
 var _currentFacts = { library: '', client: '', size: '' };
 
-// A library file's whole path: the media root, the series' folder, and
-// the file's own path inside it.
 function episodeLibraryPath(filename) {
     const data = document.getElementById('series-data').dataset;
     return [data.mediaRoot || '', data.folderName || '', filename].filter(Boolean).join('/');
@@ -155,9 +117,8 @@ function renderEpisodeFacts() {
         (facts.size ? '<dt>Size</dt><dd>' + facts.size + '</dd>' : '');
 }
 
-// A state as a label, the way the rest of the app draws one, with what
-// the download client adds under it. The words are the Search page's:
-// a grab is GRABBED until it is IMPORTED.
+// A state as a label, with the client's detail under it. Words as on the
+// Search page: GRABBED until IMPORTED.
 function grabStateHtml(st) {
     const words = { completed: 'imported' };
     const text = (words[st.text] || st.text).toUpperCase();
@@ -165,12 +126,11 @@ function grabStateHtml(st) {
         (st.detail ? '<div class="grab-state-detail">' + escHtml(st.detail) + '</div>' : '');
 }
 
-// The live client item for each history row, keyed by row id. A row
-// matches by torrent hash when both sides carry one, else the pending
-// item goes to the `grabbed` row and the imported item to the
-// `completed` row. Each client item is handed to one row only, the
-// newest (entries arrive newest first): the same torrent can have an
-// older row that is a record of the grab, not the torrent's present.
+// The live client item for each history row, by row id: by hash when both
+// sides carry one, else the pending item to the `grabbed` row and the
+// imported one to the `completed` row. Each item goes to the newest
+// matching row only (entries come newest first): an older row for the
+// same torrent is a record, not its present.
 function assignLiveItems(entries, epNum) {
     const byHash = dlPoll.lastByHash || {};
     const forEpisode = (dlPoll.lastItems || {})[epNum] || null;
@@ -192,9 +152,9 @@ function assignLiveItems(entries, epNum) {
     return out;
 }
 
-// The State cell: the client's word when it still holds the torrent
-// ("seeding", "paused"), else the grab's own state; a dim second line
-// carries progress, speed, or why it is paused.
+// The State cell: the client's word while it holds the torrent
+// ("seeding", "paused"), else the grab's own state, with progress, speed
+// or the pause reason on a dim second line.
 function grabStateCell(entry, item) {
     const dbClass = entry.state === 'failed' ? 'grab-state-failed'
         : entry.state === 'removed' ? 'grab-state-removed'
@@ -221,15 +181,14 @@ function grabStateCell(entry, item) {
     if (label.key === 'error') {
         return { cls: 'grab-state-failed', text: 'error', title: 'The download client reports an error for this torrent', detail: '' };
     }
-    // Still downloading: the grab's own state, with the client's numbers under it.
+    // Still downloading: the grab's state, the client's numbers under it.
     let detail = label.key === 'downloading' ? pct : label.text.toLowerCase() + ' at ' + pct;
     if (label.key === 'downloading' && item.speed > 0) detail += ', ' + formatSpeed(item.speed);
     return { cls: dbClass, text: entry.state, title: '', detail: detail };
 }
 
-// Re-render the open modal's State cells from the poller's latest
-// response. Returns true when the modal is open on an episode the
-// client still holds, so the poller keeps its 5s cadence for it.
+// Redraw the open modal's State cells from the last poll. True while the
+// client still holds this episode, so the poller keeps its 5 s cadence.
 function syncGrabHistoryState(epNum) {
     const modal = document.getElementById('ep-detail-modal');
     if (!modal || modal.style.display !== 'flex' || epNum == null || epNum !== _currentEpNum) return false;
@@ -253,25 +212,16 @@ function renderGrabHistory(entries, epNum) {
         el.textContent = _currentFacts.library ? 'No grab history for this file.' : 'Nothing has been grabbed for this episode.';
         return;
     }
-    // One row a grab, newest first: the release, what it was read as,
-    // its size, when, and where it stands. The file's name and the
-    // group each had a column too; the group is in the release's name
-    // and the file's is the library path over the table. Blocks on a
-    // phone (`table-stacks`, base.css). The table scrolls inside the
-    // dialog past ten or so rows.
+    // One row per grab, newest first. Stacks on a phone (`table-stacks`)
+    // and scrolls inside the dialog past ten or so rows.
     const live = assignLiveItems(entries, epNum);
     let html = '<div class="grab-history-scroll"><table class="grab-history-table table-stacks"><thead><tr><th>Release</th><th>Quality</th><th>Size</th><th>Grabbed</th><th>State</th><th></th></tr></thead><tbody>';
     for (const e of entries) {
-        // What the download client is doing with the torrent while it
-        // still has it (seeding, paused, how far along); the grab's own
-        // state otherwise.
         const st = grabStateCell(e, live.get(e.id) || null);
-        // Mark failed is for a grab still under way that has quietly
-        // died: it fails the grab in Ryokan and searches again, without
-        // touching the download client. Cancel, in the footer, is the
-        // one that removes the download.
+        // Mark failed is for a grab still under way that quietly died:
+        // fails it in Ryokan and searches again, leaving the client
+        // alone. Cancel, in the footer, removes the download.
         const canFail = e.state === 'grabbed';
-        // A pack's size is the whole pack's, and says so.
         const sizeText = formatBytes(e.size_bytes);
         const sizeCell = sizeText
             ? escHtml(sizeText) + (e.is_batch ? ' <span class="grab-history-note">pack</span>' : '')
@@ -289,22 +239,19 @@ function renderGrabHistory(entries, epNum) {
     el.innerHTML = html;
     if (window.ryokanRefreshTimestamps) window.ryokanRefreshTimestamps();
 
-    // The newest grab that still stands: a `completed` row before an
-    // older `grabbed` one behind a failed upgrade.
+    // The newest grab that still stands (a `completed` row ahead of an
+    // older `grabbed` one behind a failed upgrade).
     const current = entries.find(function(e) { return e.state === 'completed' || e.state === 'grabbed'; });
-    // When that grab was a pack, the size is the pack's.
     if (current && current.is_batch && current.size_bytes > 0) {
         _currentFacts.size = escHtml(formatBytes(current.size_bytes)) + ' <span class="grab-history-note">whole pack</span>';
     }
-    // Where the download client keeps it, once post-processing has
-    // seen the download finished.
+    // The client's path, once post-processing saw the download finish.
     if (current && current.client_content_path) {
         _currentFacts.client = current.client_content_path;
     }
     renderEpisodeFacts();
 }
 
-// The open dialog's grab history, fetched again and redrawn.
 function reloadGrabHistory(epNum) {
     if (!SD.dbId) return;
     const page = seriesPage();
@@ -315,7 +262,7 @@ function reloadGrabHistory(epNum) {
 }
 
 function markEpisodeFailed(historyId, epNum, btn) {
-    // A pack is given up on whole, which the question has to say.
+    // A pack is given up on whole, which the question must say.
     const entry = (_currentEntries || []).find(function(e) { return e.id === historyId; });
     const isPack = !!(entry && entry.is_batch);
     window.ryokanConfirm({
@@ -339,11 +286,10 @@ function markEpisodeFailed(historyId, epNum, btn) {
             body: JSON.stringify({ history_id: historyId, blocklist: addToBlocklist })
         })
         .then(async r => {
-            // A refusal is the server's own sentence, not JSON.
             const data = await readAnswer(r, 'Failed');
             const grabbed = Array.isArray(data.grabbed) ? data.grabbed.length : 0;
             btn.textContent = grabbed > 0 ? 'Re-grabbed' : 'No result';
-            // The rows are this series' only while its page is showing.
+            // The rows are this series' only while its page shows.
             const showing = seriesPage() === page;
             if (grabbed > 0) {
                 const first = data.grabbed[0];
@@ -359,8 +305,7 @@ function markEpisodeFailed(historyId, epNum, btn) {
                     body: first.release_title + (first.release_group ? ' (' + first.release_group + ')' : ''),
                 });
             } else {
-                // The grab is over either way: the row goes back to
-                // what the episode has.
+                // The grab is over either way: redraw the row.
                 if (showing) refreshEpisodeRows({ force: true });
                 window.ryokanToast({
                     kind: 'warn',
@@ -380,36 +325,20 @@ function markEpisodeFailed(historyId, epNum, btn) {
                 title: `Mark-failed error for episode ${epNum}`,
                 body: err && err.message ? err.message : 'Unknown error',
             });
-            // A grab that ended while the dialog was open loses its button.
+            // A grab that ended meanwhile loses its button.
             reloadGrabHistory(epNum);
         });
     });
 }
 
-// Per-episode delete is wired declaratively: the `#btn-delete-file`
-// in the modal footer carries `hx-post` (URL set per-modal-open in
-// `showEpisodeDetail`), `data-ryokan-confirm-*` (routed through the
-// htmx:confirm bridge in `base.js`), `hx-on::after:request` (closes
-// the modal on success), and `hx-swap="none"` (the empty 200 response
-// from the handler has no body to swap — the row update happens via
-// the `ryokan-episode-deleted` listener below). The handler emits an
-// `HX-Trigger: ryokan-episode-deleted` header on both success and
-// failure so a single listener handles toast + row state.
+// Delete File's answer: the handler sends `HX-Trigger:
+// ryokan-episode-deleted` on success and failure (the 200 has no body,
+// `hx-swap="none"`). Bound once, or each boosted visit adds a copy.
 //
-// One-shot guard: hx-boost re-evaluates this script on every nav-back
-// to a series page. Without the guard, each visit adds another copy of
-// the listener and a single delete fires N toasts on the Nth visit
-// ("Episode 10 deleted × 7" was the symptom). Same pattern repeated
-// at the other module-scope listeners across system.js / settings.js.
-//
-//
-// Heard on `document` too: htmx raises the answer's event on the button
-// that sent the request, and when that button has left the page with a
-// navigation, on `document` itself, which a listener on `<body>` never
-// hears. A delete answered after its page was left said nothing at
-// all, a failed one included. The toast follows the user; the rows are
-// touched only while the button is still on the page, since the next
-// series page has rows with the same numbers.
+// Also heard on `document`: once the button has left the page, htmx
+// raises the event on `document`, which a `<body>` listener never hears.
+// The toast always shows; rows are touched only while the button is on
+// the page, since the next series page has rows with the same numbers.
 if (!window.__ryokanSeriesListeners) {
     window.__ryokanSeriesListeners = true;
     const episodeDeleted = function (ev) {
@@ -425,8 +354,7 @@ if (!window.__ryokanSeriesListeners) {
             });
             return;
         }
-        // A multi-episode file lists every episode it held; each row
-        // gets the stamp.
+        // A multi-episode file lists every episode it held.
         const held = Array.isArray(detail.episode_numbers) && detail.episode_numbers.length
             ? detail.episode_numbers.map(function (n) { return parseInt(n, 10); }).filter(Boolean)
             : (epNum ? [epNum] : []);
@@ -437,9 +365,8 @@ if (!window.__ryokanSeriesListeners) {
         const label = held.length > 1
             ? `Episodes ${held[0]}-${held[held.length - 1]}`
             : (epNum ? `Episode ${epNum}` : '');
-        // Recycle bin (#123): when the file went to the bin the payload
-        // carries the entry id, and the toast gets an Undo that restores
-        // it in place. Longer duration so there's time to change your mind.
+        // When the file went to the recycle bin, the toast offers Undo
+        // (restore in place) and stays longer.
         const entryId = detail.recycle_entry_id;
         window.ryokanToast({
             kind: 'success',
@@ -484,13 +411,12 @@ if (!window.__ryokanSeriesListeners) {
     });
 }
 
-// Cancel the downloads under way for the open episode: each is removed
-// from its client with its data, its grab is marked removed and the rows
-// it wrote are undone, so an episode with a file goes back to that file.
-// Ryokan does not search again. A download can hold more than this
-// episode (a pack, maybe with files of another series) and goes whole,
-// so the server is asked first what the cancel would remove, and the
-// question names all of it.
+// Cancel the open episode's downloads: each is removed from its client
+// with its data, its grab marked removed and its rows undone (an episode
+// with a file goes back to that file). No new search. A download can
+// hold more than this episode (a pack, maybe other series' files) and
+// goes whole, so the server is asked first what would go, and the
+// question names it all.
 function cancelPendingBody(epNum, holds) {
     const tail = ' Ryokan does not search for another release.';
     if (!holds || !holds.whole_download_needed) {
@@ -504,9 +430,9 @@ function cancelPendingBody(epNum, holds) {
     return body + tail;
 }
 
-// What a cancel that was answered did. The grab is over in Ryokan even
-// when its client would not delete the download (`torrent_failures`),
-// and then the download is still there and only a person can remove it.
+// What an answered cancel did. With `torrent_failures` the grab is over
+// in Ryokan but the client kept the download, which only a person can
+// remove.
 function canceledToast(epNum, data, holds) {
     const failures = data.torrent_failures || [];
     if (failures.length) {
@@ -539,9 +465,8 @@ function canceledToast(epNum, data, holds) {
 async function cancelPendingEpisode() {
     const epNum = _currentEpNum;
     if (!epNum) return;
-    // The dialog as it is open now. The client can take a while over
-    // the delete, and by the answer the dialog may show another
-    // episode, or this one opened again with its buttons given back.
+    // The client can be slow to delete, and the dialog may show another
+    // episode (or a reopened one) by the answer.
     const opening = window.ryokanModal.opening('ep-detail-modal');
     const shown = () => window.ryokanModal.opening('ep-detail-modal') === opening;
     const url = `/api/series/${SD.id}/cancel-pending/${epNum}`;
@@ -567,9 +492,8 @@ async function cancelPendingEpisode() {
     fetch(url + (holds && holds.whole_download_needed ? '?whole_download=true' : ''), { method: 'POST' })
         .then(async r => {
             const data = await readAnswer(r, 'Cancel failed');
-            // The rows are this series' only while its page is showing,
-            // and the dialog is this cancel's only while it is the
-            // opening the cancel was pressed in.
+            // Rows only while this series' page shows; the dialog only
+            // while it is the opening the cancel came from.
             if (shown()) window.ryokanModal.close('ep-detail-modal');
             if (seriesPage() === page) {
                 if (!hasFile) updateEpisodeRow(epNum, 'deleted');

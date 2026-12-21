@@ -1,47 +1,21 @@
-//! Manual-search → grab library-linkage resolver.
+//! Links a Search-page grab to a library series, adding the series from
+//! AniList when none matches.
 //!
-//! When the user clicks "Grab" on the manual search page, the handler
-//! sends the URL to the download client. This module decides whether
-//! the grabbed release should also be linked to a series in the
-//! library — and if no library row exists yet, optionally auto-adds
-//! it via AniList.
+//! Resolution chain:
 //!
-//! ## Resolution chain
+//! 1. The RSS title matcher (`rss::match_library_title`), no API calls.
+//! 2. The release title's show name searched on AniList
+//!    (`anilist::search_anime`, which handles the MAL fallback and caching).
+//! 3. The top hit's id looked up in the library, which catches a release
+//!    worded differently from every stored title.
+//! 4. Auto-add: the full detail fetched and upserted, when
+//!    `config.manual_search_auto_add` is on and the parsed title shares a
+//!    substantive token with the hit (guards against an unrelated top hit
+//!    for a short or mangled query).
 //!
-//! 1. **Cheap fuzzy match** — the existing RSS-style title matcher
-//!    (`services::rss::match_library_title`). Catches the case where
-//!    the user already has the series and the release title parses
-//!    cleanly. No API calls.
-//!
-//! 2. **Title + AL search** — the fallback when (1) misses. The
-//!    release title's own name for the show (`release_title`'s
-//!    `series_title`) goes to `services::anilist::search_anime`. AL search has
-//!    its own AL→Jikan fallback + caching, so we don't need to handle
-//!    rate-limit / outage logic here.
-//!
-//! 3. **AL-ID lookup** — query `series::get_by_anilist_id` against
-//!    the top AL hit's id. If a row exists, link the grab to it. This
-//!    is the case-(b) reliability fix from the user's report:
-//!    title-fuzzy matching is too brittle for "user has the series
-//!    but the release title's wording differs from the canonical
-//!    title slot."
-//!
-//! 4. **Auto-add** — the case-(a) feature: when no library row
-//!    matches, fetch the full AL detail and `series::upsert` it.
-//!    Gated by `config.manual_search_auto_add` (default ON) and a
-//!    safety check that the parsed title shares a substantive token
-//!    with the AL hit's title (catches AL search returning a totally
-//!    unrelated #1 result for very short or mangled queries).
-//!
-//! ## Episode-number resolution
-//!
-//! Each branch of [`LibraryLinkOutcome`] also returns the episode
-//! numbers the grab covers, derived via
-//! [`grab_episode_list`] (series-relative, with a batch fallback to
-//! the series's known episode count), the helper every grab path uses.
-//! Callers use these to populate `episode_quality_tags` /
-//! `grabbed_torrents.episode_numbers` immediately so the series page
-//! shows progress before post-processing finishes.
+//! Every linked outcome carries the grab's episode list from
+//! [`grab_episode_list`], so callers can write the grabbed tags before
+//! post-processing runs.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -52,75 +26,49 @@ use crate::models::{config, series};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::{anilist, logger, metadata_sync, rss};
 
-/// Result of [`resolve_or_add_series_for_grab`]. Each variant
-/// carries enough context for the grab handler to (a) write the
-/// linkage rows and (b) render a meaningful toast on the search
-/// page.
+/// Result of [`resolve_or_add_series_for_grab`]: enough for the grab
+/// handler to write the linkage rows and pick the toast.
 #[derive(Debug, Clone)]
 pub enum LibraryLinkOutcome {
-    /// Existing series matched via the RSS-style fuzzy title matcher
-    /// (no API call). The cheapest path — `series` was found by
-    /// alias / family-key matching against the release title.
+    /// Matched by the RSS title matcher (no API call).
     LinkedExisting {
         series: series::Series,
         episode_numbers: Vec<i32>,
     },
-    /// Existing series matched via the parsed title → AL search → AL-ID
-    /// lookup. Fixes the case where the release title's wording
-    /// doesn't match any of the local series's title slots but the
-    /// AL hit pins it down via id. Distinct from `LinkedExisting`
-    /// for telemetry and for the "the matcher found it" toast.
+    /// Matched by the AniList search hit's id (or the one library row of
+    /// a MAL hit's id).
     LinkedByAnilist {
         series: series::Series,
         episode_numbers: Vec<i32>,
     },
-    /// No library row matched, AL search returned a confident hit,
-    /// and `manual_search_auto_add` was ON, so the series was added
-    /// to the library on the fly. The handler should then fire the
-    /// metadata-sync hydration sidecar (same shape as the regular
-    /// `add_series` add path).
+    /// No library row matched, so the AniList hit was added. The resolver
+    /// has already started the metadata hydration.
     AutoAdded {
         series: series::Series,
         episode_numbers: Vec<i32>,
     },
-    /// AL search returned a hit but the parsed title and the AL hit
-    /// don't share a substantive (≥3 char) alphanumeric token.
-    /// Refused to auto-add to avoid polluting the library with a
-    /// wrong match. Carries the rejected pair for logging / UI.
+    /// The hit shares no substantive token with the parsed title, or a MAL
+    /// hit's id names several library series. Nothing is linked or added.
     AmbiguousMatch {
         parsed_title: String,
         al_title: String,
     },
-    /// AL search found a viable candidate but the user has
-    /// `manual_search_auto_add` disabled. Carries the candidate so
-    /// the toast can suggest "found <Title> on AL — flip the toggle
-    /// to add automatically."
+    /// A viable hit, but `manual_search_auto_add` is off.
     AutoAddDisabled { al_id: i64, al_title: String },
-    /// AL search returned a viable candidate. Both the safety check
-    /// and the auto-add toggle passed, but the second-stage
-    /// `get_anime_detail` fetch failed (transient AL outage between
-    /// the two requests). The grab succeeded in the download
-    /// client; a follow-up sync pass will retry the link when AL
-    /// is reachable. Distinct from `NoMatch` because AL *did*
-    /// match: confusing the user into thinking their show isn't on
-    /// AL would push them toward "fix the metadata" workflows that
-    /// don't apply here.
+    /// The search matched but the detail fetch or the upsert failed. Kept
+    /// apart from `NoMatch` so the toast doesn't claim the show isn't on
+    /// AniList.
     DetailFetchFailed { al_id: i64, al_title: String },
-    /// No fuzzy match, and neither AniList nor MAL answered the search,
-    /// so whether they have the show is unknown. It used to read as
-    /// `NoMatch`, which gave no reason to try again.
+    /// Neither AniList nor MAL answered the search, so whether they have
+    /// the show is unknown.
     SearchFailed { parsed_title: String },
-    /// No fuzzy match, the title named no show or a useless one,
-    /// and AL search came up empty. The grab succeeds in the
-    /// download client but no library bookkeeping happens.
+    /// The title named no show, or the search came up empty.
     NoMatch { parsed_title: Option<String> },
 }
 
 impl LibraryLinkOutcome {
-    /// Stable string tag used as the JSON `link_status` field on the
-    /// grab response. The frontend keys toast wording off this; new
-    /// variants must add a new tag rather than reusing an existing
-    /// one (toast copy in `static/js/search.js` matches by tag).
+    /// The grab response's `link_status`. `static/js/search.js` picks the
+    /// toast by it, so a new variant needs a new tag.
     pub fn tag(&self) -> &'static str {
         match self {
             Self::LinkedExisting { .. } => "linked",
@@ -134,15 +82,9 @@ impl LibraryLinkOutcome {
         }
     }
 
-    // No `series_title()` helper. Callers that need a display title
-    // for the toast / log line must derive it from the user's
-    // current `config.title_language` via [`pick_title`] over the
-    // series's per-language slots (or use the AL-derived `al_title`
-    // for the no-link branches, which the resolver already picked
-    // with the current pref). The `series.title` column is frozen
-    // in whatever language was active at series-add time, so
-    // returning it as the canonical display would silently regress
-    // the toast for users who later change their title preference.
+    // Deliberately no `series_title()`: `series.title` keeps the language
+    // in force at add time, so a display title comes from `pick_title`
+    // with the current `config.title_language`.
 }
 
 /// What a release title says about which show it is
@@ -156,13 +98,9 @@ pub fn extract_anime_title(release_title: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 3-char tokens that are never show identity — release-form markers,
-/// codecs/containers, source labels, common English fillers, quality
-/// fields. Without this set, `share_substantive_token` accepted
-/// pairings like `[Group] Show OVA - 01` ↔ `OVA Anthology` because
-/// `ova` (4 chars) cleared the length filter and was the only shared
-/// token. Same shape for `amv`/`raw`/`bdmv`/`web`/`1080p` and the
-/// English fillers below.
+/// Tokens of 3+ characters that never identify a show (form markers,
+/// codecs, sources, resolutions, English fillers). Without them `Show OVA`
+/// and `OVA Anthology` would share a token.
 static SUBSTANTIVE_STOPWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         // Anime-form markers.
@@ -181,15 +119,9 @@ static SUBSTANTIVE_STOPWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(||
     ])
 });
 
-/// True when `parsed` and `candidate` share at least one substantive
-/// alphanumeric token (≥3 chars, lowercase, not in the stop-word set).
-/// Catches AL search returning a totally unrelated #1 result for very
-/// short or mangled parsed titles. The 3-char threshold drops
-/// articles ("the", "of", "a"); the stop-word set drops 3+-char tokens
-/// that would produce spurious matches between unrelated shows
-/// ("ova", "amv", "raw", "1080p", and common English fillers). Numeric
-/// tokens like "100" or "2nd" still count — they're show-identity
-/// signals when 3+ chars.
+/// True when `parsed` and `candidate` share an alphanumeric token of at
+/// least 3 characters that is not in [`SUBSTANTIVE_STOPWORDS`]
+/// (case-insensitive). Numeric tokens such as "100" count.
 pub fn share_substantive_token(parsed: &str, candidate: &str) -> bool {
     fn tokens(s: &str) -> Vec<String> {
         s.to_lowercase()
@@ -206,11 +138,8 @@ pub fn share_substantive_token(parsed: &str, candidate: &str) -> bool {
     parsed_tokens.iter().any(|t| candidate_tokens.contains(t))
 }
 
-/// True when `parsed` shares a substantive token with any of the AL
-/// entry's three title slots. Necessary because release groups vary
-/// in which language they prefix the title with — matching only
-/// against `title_romaji` would reject English-prefixed releases of
-/// shows that AL has under romaji canonical names.
+/// True when `parsed` shares a substantive token with any of the entry's
+/// three titles: groups name a show in different languages.
 fn al_entry_shares_token(parsed: &str, entry: &anilist::AnimeEntry) -> bool {
     [
         &entry.title_romaji,
@@ -221,24 +150,10 @@ fn al_entry_shares_token(parsed: &str, entry: &anilist::AnimeEntry) -> bool {
     .any(|slot| !slot.is_empty() && share_substantive_token(parsed, slot))
 }
 
-/// Pick the user-preferred title slot from a candidate's three
-/// title strings, falling back through the chain when the requested
-/// slot is empty (AL entries can omit any slot — most commonly
-/// `title_english` for unlicensed series). The fallback chain
-/// preserves user intent: a user who picked "english" but grabs an
-/// untranslated doujin still gets a usable display title (romaji →
-/// native), not an empty one.
-///
-/// `pref` matches `config.title_language` ("english" / "romaji" /
-/// "native"); any other value is treated as "english" — same
-/// coercion `handlers/settings/mod.rs::settings_submit` does on save.
-///
-/// `pub` so the grab handler can derive a fresh display title for
-/// the toast: `series.title` is the persisted column captured at
-/// series-add time and doesn't update when the user later changes
-/// `config.title_language`, so picking from the per-language slots
-/// at render time is the only way to keep the toast in sync with
-/// the current preference.
+/// The title in the language `pref` names (`config.title_language`), else
+/// the next non-empty one (AniList often has no English title for an
+/// unlicensed show). An unknown `pref` reads as "english", as the
+/// settings save coerces it.
 pub fn pick_title<'a>(
     pref: &str,
     title_english: &'a str,
@@ -253,10 +168,6 @@ pub fn pick_title<'a>(
     chain.into_iter().find(|s| !s.is_empty()).unwrap_or("")
 }
 
-/// Pick the user-preferred display title from an `AnimeEntry`. Used
-/// for toast / log rendering on the no-link branches of the resolver
-/// (Ambiguous / AutoAddDisabled) so the user sees the AL hit's title
-/// in their preferred language, not a hardcoded English fallback.
 fn entry_display_title<'a>(pref: &str, entry: &'a anilist::AnimeEntry) -> &'a str {
     pick_title(
         pref,
@@ -266,10 +177,6 @@ fn entry_display_title<'a>(pref: &str, entry: &'a anilist::AnimeEntry) -> &'a st
     )
 }
 
-/// Pick the user-preferred display title from an `AnimeDetail`. Used
-/// for the auto-add path's `series.title` (persisted column) so the
-/// library card / detail page show the user-preferred title rather
-/// than always English.
 fn detail_display_title<'a>(pref: &str, detail: &'a anilist::AnimeDetail) -> &'a str {
     pick_title(
         pref,
@@ -279,11 +186,7 @@ fn detail_display_title<'a>(pref: &str, detail: &'a anilist::AnimeDetail) -> &'a
     )
 }
 
-/// Read `config.title_language` once. Used by the resolver to pick
-/// the right slot from AL responses for both the persisted
-/// `series.title` (auto-add path) and the toast text (all paths).
-/// `pub` so the grab handler can read the same setting before
-/// rendering toast copy.
+/// `config.title_language`, "english" when unset or unreadable.
 pub async fn title_language(db: &sqlx::SqlitePool) -> String {
     config::get_config(db)
         .await
@@ -312,16 +215,10 @@ pub async fn resolve_or_add_series_for_grab(
         return LibraryLinkOutcome::NoMatch { parsed_title: None };
     };
 
-    // Read the user's preferred title language once — used both for
-    // the persisted `series.title` on the auto-add branch and for
-    // the surfaced AL-title text on the no-link branches (Ambiguous
-    // / AutoAddDisabled). Keeping a single read at the top so the
-    // toast and DB row always agree on which slot to render.
+    // One read, so the stored title and the toast agree.
     let title_pref = title_language(&state.db).await;
 
-    // 3. AL search. `search_anime` already covers AL→Jikan fallback +
-    //    caching internally, so a transient AL outage doesn't kill
-    //    this path.
+    // 3. AniList search (MAL fallback inside).
     let hits = match anilist::search_anime(&parsed_title).await {
         Ok(hits) => hits,
         Err(e) => {
@@ -341,7 +238,7 @@ pub async fn resolve_or_add_series_for_grab(
         };
     };
 
-    // 4. AL-ID lookup against existing library — the case-(b) fix.
+    // 4. The hit's id in the library.
     if let Ok(Some(existing)) = series::get_by_anilist_id(&state.db, top.id).await {
         let eps = grab_episode_list(
             title,
@@ -355,11 +252,9 @@ pub async fn resolve_or_add_series_for_grab(
         };
     }
 
-    // 4b. A MAL hit (the search fell back while AniList was down)
-    //     names a MAL entry, which can be several library series:
-    //     AniList splits some MAL entries in two (#292). One is the
-    //     series; with several the grab could belong to either, so
-    //     nothing is linked rather than the oldest guessed.
+    // 4b. A MAL hit (AniList down) can name several library series, since
+    //     AniList splits some MAL entries in two. Link only when there is
+    //     one; never guess between them.
     if top.id < 0 {
         let rows = series::get_all_by_mal_id(&state.db, -top.id)
             .await
@@ -388,9 +283,7 @@ pub async fn resolve_or_add_series_for_grab(
         }
     }
 
-    // 5. Auto-add safety check — refuse if parsed and AL hit don't
-    //    share a substantive token. Skips false-positive auto-adds
-    //    when AL search returns a spurious top result.
+    // 5. Refuse an auto-add when the hit shares no substantive token.
     if !al_entry_shares_token(&parsed_title, &top) {
         return LibraryLinkOutcome::AmbiguousMatch {
             parsed_title,
@@ -398,9 +291,7 @@ pub async fn resolve_or_add_series_for_grab(
         };
     }
 
-    // 6. Auto-add toggle. Read fresh; we don't pass a Config in
-    //    because the toggle is rare-write/rare-read and reading on
-    //    each grab is cheap (single config row, cached by SQLite).
+    // 6. The auto-add toggle.
     let auto_add = config::get_config(&state.db)
         .await
         .ok()
@@ -414,13 +305,7 @@ pub async fn resolve_or_add_series_for_grab(
         };
     }
 
-    // 7. Fetch full detail + upsert. Detail-fetch failure here is
-    //    distinct from "no AL match" — search did match, the second
-    //    stage just couldn't reach AL. Surfacing as
-    //    `DetailFetchFailed` (rather than `NoMatch`) keeps the toast
-    //    honest and avoids pushing users toward
-    //    "fix-the-metadata" workflows that don't apply when the
-    //    show *is* on AL but the resolver hit a transient outage.
+    // 7. Fetch the detail and upsert.
     let detail = match anilist::get_anime_detail(top.id).await {
         Ok(d) => d,
         Err(e) => {
@@ -466,10 +351,6 @@ pub async fn resolve_or_add_series_for_grab(
                 &e.to_string(),
             )
             .await;
-            // Same reasoning as the detail-fetch branch above —
-            // the AL match was correct; only persistence failed,
-            // so the toast should point at the resolver problem
-            // rather than imply AL didn't match.
             return LibraryLinkOutcome::DetailFetchFailed {
                 al_id: top.id,
                 al_title: entry_display_title(&title_pref, &top).to_string(),
@@ -486,11 +367,7 @@ pub async fn resolve_or_add_series_for_grab(
         }
     };
 
-    // Same metadata-hydration sidecar `add_series` fires post-upsert,
-    // so banner/description/relations/episode-cache fill in without
-    // the user needing to wait. Detached spawn — by the time the
-    // background task runs, the grab response has already been
-    // returned to the frontend.
+    // The same detached metadata hydration the Add New page starts.
     let db_clone = state.db.clone();
     let series_clone = series_row.clone();
     tokio::spawn(async move {
@@ -528,7 +405,6 @@ mod tests {
 
     #[test]
     fn extract_anime_title_handles_grouped_release() {
-        // Standard `[Group] Title - 01 [1080p].mkv` shape.
         let parsed = extract_anime_title("[SubsPlease] Mob Psycho 100 - 12 [1080p].mkv");
         assert_eq!(parsed.as_deref(), Some("Mob Psycho 100"));
     }
@@ -537,8 +413,7 @@ mod tests {
     fn extract_anime_title_handles_batch_with_range() {
         let parsed =
             extract_anime_title("[Vodes] Ousama Ranking S01 (BDRip 1080p HEVC FLAC) [Dual-Audio]");
-        // The season marker may ride along; the test only confirms a
-        // usable title comes out.
+        // The season marker may ride along; only a usable title is checked.
         let parsed = parsed.expect("a title from a clean BD batch");
         assert!(
             parsed.to_lowercase().contains("ousama") || parsed.to_lowercase().contains("ranking"),
@@ -580,29 +455,18 @@ mod tests {
 
     #[test]
     fn share_substantive_token_drops_short_tokens() {
-        // "OP" and "ED" are 2 chars — should not produce a spurious
-        // match between unrelated openings.
+        // 2-char tokens never count.
         assert!(!share_substantive_token("OP NCOP", "ED NCED"));
     }
 
     #[test]
     fn share_substantive_token_rejects_stopword_only_overlap() {
-        // The function gets parsed series titles, not raw
-        // filenames — so realistic inputs are short title strings, not
-        // full release lines.
-        //
-        // Anime-form-marker overlap. Pre-stopword, "ova" cleared the
-        // 3-char length filter and was the only shared token; stop-word
-        // filter rejects it.
         assert!(!share_substantive_token("Show OVA", "OVA Anthology"));
-        // English-filler overlap. Pre-stopword, "the" cleared the
-        // length filter and matched between completely unrelated shows.
         assert!(!share_substantive_token(
             "The Eminence in Shadow",
             "The Quintessential Quintuplets"
         ));
-        // Sanity: a real shared identity token still matches even when
-        // surrounded by stop-words.
+        // A real shared token still matches among stop-words.
         assert!(share_substantive_token(
             "The Mob Psycho 100 OVA",
             "Mob Psycho 100 III"
@@ -630,25 +494,17 @@ mod tests {
 
     #[test]
     fn pick_title_falls_back_through_chain_when_preferred_slot_empty() {
-        // English-pref user grabbing an unlicensed series with no
-        // English title falls back to romaji, not an empty string.
         assert_eq!(
             pick_title("english", "", "Romaji Title", "ロマジ"),
             "Romaji Title"
         );
-        // Romaji-pref user with a series AL only carries native for.
-        // Romaji empty → falls back through english (also empty in
-        // this test case) → native.
         assert_eq!(pick_title("romaji", "", "", "ネイティブ"), "ネイティブ");
-        // Unknown pref string coerces to english (settings handler
-        // does the same coercion on save).
+        // Unknown pref reads as english.
         assert_eq!(pick_title("klingon", "Eng", "Rom", "Nat"), "Eng");
     }
 
     #[test]
     fn pick_title_returns_empty_when_all_slots_empty() {
-        // No usable title at all — caller is responsible for
-        // checking `.is_empty()` before persisting / rendering.
         assert_eq!(pick_title("english", "", "", ""), "");
     }
 }

@@ -137,7 +137,7 @@ fn a_tracked_rival_takes_the_release() {
     let graph = jjk();
     let all = vec![meta(&first, &graph), meta(&third, &graph)];
     // Under its own name the third season takes the release outright:
-    // it names more than the first season, which used to win the tie.
+    // it names more than the first season.
     let found = best_series_match(&item(SEQUEL_RELEASE), &all).expect("its own name");
     assert_eq!(found.series.id, 2);
     assert_eq!(found.resolved_eps.iter().copied().collect::<Vec<_>>(), [6]);

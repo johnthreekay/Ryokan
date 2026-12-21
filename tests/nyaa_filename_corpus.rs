@@ -2,10 +2,8 @@
 //! filenames. Fixtures live in `tests/fixtures/nyaa-filenames/` (one JSON per
 //! torrent; see the README there for provenance and category buckets).
 //!
-//! Expectations are snapshots of current behavior, including known
-//! mis-parses of extras. A parser change that shifts any real-world outcome
-//! fails here so the shift is reviewed deliberately rather than discovered
-//! in someone's library.
+//! Expectations snapshot current behavior, known mis-parses of extras
+//! included, so any shift in a real-world outcome is reviewed on purpose.
 
 use serde::Deserialize;
 

@@ -1,18 +1,15 @@
 //! Fixture host for the browser tests in this folder.
 //!
-//! The tests are JavaScript (Playwright), so they cannot build an
-//! `AppState` or call a model function the way a Rust test does. This
-//! binary does that part for them. It serves a small control API on a
-//! loopback port; each `POST /apps` builds what one Rust browser test
-//! used to build in-process: a fresh in-memory database, a logged-in
-//! user, the `test_support` state, and the fixture router
-//! (`test_support::e2e_browser_app`) on its own port. The test then
-//! drives a browser against that port and reads the database back
-//! through `POST /apps/{id}/sql`.
+//! The Playwright tests can't build an `AppState` or call a model
+//! function, so this binary does it for them. It serves a control API on
+//! a loopback port; each `POST /apps` builds a fresh in-memory database,
+//! a logged-in user, the `test_support` state, and the fixture router
+//! (`test_support::e2e_browser_app`) on its own port. The test drives a
+//! browser against that port and reads the database back through
+//! `POST /apps/{id}/sql`.
 //!
-//! Test-only: the target needs the `browser-e2e` feature, so a release
-//! build, the Docker image, and CI's test run never compile it.
-//! `scripts/browser-e2e.sh` builds it and runs the suite.
+//! Builds only with the `browser-e2e` feature. `scripts/browser-e2e.sh`
+//! builds it and runs the suite.
 //!
 //! Protocol: the first line on stdout is `{"control":"http://127.0.0.1:<port>"}`.
 //! The host exits when its stdin closes, so it cannot outlive the test
@@ -201,10 +198,9 @@ async fn create_app(
     })))
 }
 
-/// The test user's password hash, as the first app's `create_user`
-/// computed it. Every test creates an app, and bcrypt at cost 10 is
-/// most of what creating one costs in an unoptimized build, so later
-/// apps insert the same row with the hash already made.
+/// The test user's password hash from the first app's `create_user`.
+/// bcrypt at cost 10 is most of an app's setup cost in a debug build, so
+/// later apps reuse it.
 static USER_HASH: OnceLock<String> = OnceLock::new();
 
 async fn seed_user(db: &SqlitePool) -> Result<i64, Failure> {
@@ -483,10 +479,9 @@ struct SqlRequest {
     params: Vec<Value>,
 }
 
-/// Run one statement against the app's database and return its rows.
-/// This is how a test reads a side effect back, and how it writes the
-/// odd row no seed covers. The SQL comes from the test files in this
-/// folder; nothing a browser or a user typed reaches it.
+/// Runs one statement against the app's database and returns its rows,
+/// for reading side effects back and writing rows no seed covers. The SQL
+/// comes only from the test files in this folder.
 async fn sql(
     State(host): State<Host>,
     Path(id): Path<u64>,

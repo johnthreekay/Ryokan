@@ -1,13 +1,8 @@
-//! In-memory store for manual-import preview sessions (#122).
-//!
-//! A preview is a multi-step conversation: scan, then the user
-//! corrects matches and unticks files, then (in the import step)
-//! confirms. The decisions have to live somewhere between requests,
-//! and nothing about them belongs in the database, so they sit in
+//! In-memory store for manual-import preview sessions: the scan and the
+//! user's match and file decisions between wizard steps, kept in
 //! `AppState.import_sessions` under an opaque id carried in the URL.
-//! Same shape as `interactive_search_cache`: `Arc<Mutex<HashMap>>`,
-//! stale entries evicted on the next access, small hard cap so a
-//! page-refresh loop can't pile up sessions.
+//! Idle entries are evicted on access, with a small cap so a refresh
+//! loop can't pile them up.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,29 +12,25 @@ use super::{ImportSession, SessionStatus};
 
 pub type ImportSessionStore = Arc<Mutex<HashMap<String, ImportSession>>>;
 
-/// Idle lifetime. A user comparing a big preview against their
-/// library can reasonably take a while; two hours is generous without
-/// keeping 50k-file sessions around all day.
+/// Idle lifetime: long enough to review a big preview, short enough not
+/// to keep 50k-file sessions all day.
 pub const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// Most sessions kept at once. Ryokan is single-user; a handful covers
-/// "I opened the wizard in two tabs".
+/// Most sessions kept at once (a few tabs of the wizard).
 pub const MAX_SESSIONS: usize = 8;
 
 pub fn new_store() -> ImportSessionStore {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// 32 hex chars from 16 random bytes. Same shape as the grab preview id.
+/// 32 hex chars from 16 random bytes.
 pub fn mint_id() -> String {
     let bytes: [u8; 16] = rand::random();
     hex::encode(bytes)
 }
 
-/// Session ids are minted here, never user-supplied, so a foreign
-/// string in the URL only ever misses the map. Still, reject anything
-/// that isn't 32 hex chars before it reaches a lookup or a progress
-/// handle.
+/// True for a 32-hex-char id. A foreign id would only miss the map, but
+/// is refused before it reaches a lookup or a progress handle.
 pub fn is_valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -107,9 +98,8 @@ pub fn update<R>(
     Some(f(s))
 }
 
-/// Every live session, newest-touched first. The start page lists
-/// them so a scan or import left running is reachable again without
-/// its URL.
+/// Every live session, newest-touched first, for the start page, so a
+/// scan or import left running can be reached without its URL.
 pub fn list(store: &ImportSessionStore) -> Vec<ImportSession> {
     let mut map = store.lock().unwrap();
     evict(&mut map);
@@ -118,9 +108,8 @@ pub fn list(store: &ImportSessionStore) -> Vec<ImportSession> {
     all
 }
 
-/// Evict idle sessions past [`SESSION_TTL`] (and past the cap) with no
-/// page asking: the 30 s `progress_sweep` tick calls it, so a finished
-/// import's walk results go once it has sat idle that long.
+/// Evict idle sessions past [`SESSION_TTL`] and past the cap, for the
+/// `progress_sweep` tick, so walk results don't wait for a page visit.
 pub fn sweep(store: &ImportSessionStore) {
     evict(&mut store.lock().unwrap());
 }

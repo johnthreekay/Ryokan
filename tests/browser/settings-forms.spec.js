@@ -1,17 +1,9 @@
-// How Settings behaves around a save, on the real `/settings` page.
-//
-// General, Connections and Quality & Releases are each one form saved
-// by the Save in the page toolbar. `static/js/settings.js` ("A section
-// that is one form") follows the form: it says when there is something
-// unsaved, asks before the page is left with it, dims a setting that
-// another switches off, and a save says so in a toast wherever the page
-// is scrolled to. Release Groups is a list, and a row is edited in a
-// dialog opened from the row.
-//
-// None of this has a handler behind it that a Rust test could call:
-// the checks here read what only the page's script can produce (the
-// mark, the question, the dimmed row, the filled dialog), then the
-// database for what a save wrote.
+// Settings around a save. General, Connections and Quality & Releases are
+// each one form saved by the toolbar's Save; `static/js/settings.js` ("A
+// section that is one form") marks unsaved changes, asks before leaving,
+// dims settings another switches off, and toasts the save. Release Groups
+// rows are edited in a dialog. All of it is page script, so only a browser
+// can check it.
 
 import {
   test,
@@ -31,7 +23,6 @@ async function getConfig(app) {
   return rows[0];
 }
 
-/** Type a value into a named field of the section's form. */
 async function setField(page, formId, name, value) {
   await exec(
     page,
@@ -50,12 +41,10 @@ async function setField(page, formId, name, value) {
   );
 }
 
-// What the toolbar's Save says. With something to save it is filled in,
-// in the accent color, and a screen reader is told "Unsaved
-// changes" by the status element beside it, which has no box (the
-// words used to be drawn there). With nothing to save it is the flat
-// button it always was. Each is true only when all of it holds, so a
-// wait on either rides out the button's change of color.
+// The Save's two states. Unsaved: filled in the accent color, with
+// "Unsaved changes" in a boxless status element for screen readers. Clean:
+// the flat button. Each predicate needs all of it, so a wait rides out the
+// color transition.
 const saveState = `(() => {
   const save = document.getElementById('settings-save');
   const mark = document.getElementById('settings-unsaved');
@@ -70,8 +59,8 @@ const saveState = `(() => {
   const filled = save.classList.contains('btn-flat') && save.classList.contains('btn-flat-primary');
   const flat = save.classList.contains('btn-flat') && !save.classList.contains('btn-flat-primary');
   if (filled && mark.textContent === 'Unsaved changes' && fill === accent) return 'unsaved';
-  // Flat is no fill, or the faint block under a pointer that is still
-  // on the button after pressing it: anything but the accent.
+  // Flat is anything but the accent (a hover fill may remain after a
+  // press).
   if (flat && mark.textContent === '' && fill !== accent) return 'clean';
   return 'between';
 })()`;
@@ -106,8 +95,7 @@ test('unsaved_mark_follows_the_form_and_a_save_says_so_in_a_toast', async ({ app
   await setField(page, 'settings-general-form', 'import_stall_hours', String(before));
   await waitForJsTruthy(page, cleanShown);
 
-  // Saved from the bottom of the page, where the form's own banner is
-  // out of sight: the toast is what says it.
+  // Saved from the bottom, where the form's banner is out of sight.
   await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 7));
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await pressSave(page);
@@ -118,10 +106,9 @@ test('unsaved_mark_follows_the_form_and_a_save_says_so_in_a_toast', async ({ app
   expect((await getConfig(app)).import_stall_hours).toBe(before + 7);
 });
 
-// An error toast stays until it is dismissed, but one made from a
-// refused save's banner goes once the next save's answer takes the
-// banner away. It stayed beside "Settings saved". Leaving the page
-// fixes nothing, so there it stays.
+// An error toast made from a refused save's banner goes when the next
+// save's answer removes the banner, instead of staying beside "Settings
+// saved". Leaving the page fixes nothing, so then it stays.
 test('a_refused_saves_error_goes_with_its_banner', async ({ app, page }) => {
   await app.seed('config_distinct');
   await page.goto('/settings?tab=general');
@@ -180,9 +167,8 @@ test('leaving_with_unsaved_changes_asks_first', async ({ app, page }) => {
   expect((await getConfig(app)).import_stall_hours).toBe(before);
 });
 
-// Back and Forward, and a search from the top bar, are ways out of the
-// page too. A boosted page unloads nothing, so the browser's own prompt
-// never came for them, and the changes were dropped without a word.
+// Back, Forward and a top-bar search leave the page too. A boosted page
+// unloads nothing, so the browser's own prompt never fires for them.
 test('back_and_a_top_bar_search_ask_first_too', async ({ app, page }) => {
   await app.seed('config_distinct');
   await page.goto('/settings?tab=quality');
@@ -222,9 +208,7 @@ test('back_and_a_top_bar_search_ask_first_too', async ({ app, page }) => {
   expect((await getConfig(app)).import_stall_hours).toBe(before);
 });
 
-// System → Debug is a section that is one form as well: its toolbar
-// Save fills in for an unsaved change, and leaving asks first. It had
-// the Save and nothing else.
+// System → Debug is a one-form section too.
 test('system_debug_marks_unsaved_changes_and_asks_before_leaving', async ({ app, page }) => {
   await app.seed('config_distinct');
   await page.goto('/system?tab=debug');
@@ -275,8 +259,8 @@ test('a_setting_another_switches_off_is_dimmed_not_disabled', async ({ app, page
   }
   expect(s.dimmed, 'dimmed while post-processing is off').toBe(true);
   expect(s.why).toContain('Enable post-processing');
-  // Dimmed, never disabled: a disabled field would not be posted, and
-  // the save would write its default over what is stored.
+  // Dimmed, never disabled: a disabled field isn't posted, so the save
+  // would write its default over what is stored.
   expect(s.disabled).toBe(false);
 });
 
@@ -313,8 +297,7 @@ test('release_group_row_is_edited_from_the_row', async ({ app, page }) => {
   await page.goto('/settings?tab=groups');
   await assertHtmxLoaded(page);
 
-  // The row's pencil opens the dialog with the row's values, the name
-  // locked (it is the row's key).
+  // The pencil opens the dialog filled, the name locked (it is the key).
   await page.locator('[data-group-name="RowEdit-Group"]').click();
   const dialog = page.locator('#group-edit-modal');
   await expect(dialog).toBeVisible();
@@ -357,9 +340,8 @@ test('release_group_row_is_edited_from_the_row', async ({ app, page }) => {
   expect(await name.evaluate((el) => el.readOnly)).toBe(false);
 });
 
-// The linked account's import options are fields of the Connections
-// form. They used to post themselves as they were ticked, with nothing
-// said, beside a sync interval that waited for Save.
+// The linked account's import options are Connections form fields, saved
+// by Save like the rest, not on tick.
 test('linked_account_import_options_save_with_the_form', async ({ app, page }) => {
   await app.seed('config_distinct');
   await app.seed('external_account');
@@ -398,11 +380,10 @@ test('linked_account_import_options_save_with_the_form', async ({ app, page }) =
   await waitForJsTruthy(page, cleanShown);
 });
 
-// A link can name one setting: `/settings?tab=<section>#<control id>`.
-// `base.js` puts that setting's row in view, clear of the pinned bars,
-// and tints it, on a page load and on a boosted navigation alike (the
-// browser's own fragment scroll does nothing for the second, and hides
-// the row under the bars for the first).
+// `/settings?tab=<section>#<control id>`: `base.js` scrolls that row into
+// view clear of the pinned bars and tints it, on a page load and a boosted
+// navigation alike. The browser's fragment scroll hides it under the bars
+// on a load and does nothing on a boost.
 async function expectJumpedTo(page, id) {
   await waitForJsTruthy(
     page,
@@ -442,8 +423,7 @@ test('a_link_to_one_setting_jumps_to_it', async ({ app, page }) => {
   expect(page.url()).toBe(`${app.baseURL}/settings?tab=general#rss_master_enabled`);
   await expectJumpedTo(page, 'rss_master_enabled');
 
-  // A save on a page whose address still names a setting does not go
-  // back to it: the page stays where the user has scrolled to.
+  // A save while the address still names a setting doesn't scroll back.
   await page.evaluate(() => window.scrollTo(0, 0));
   const before = (await getConfig(app)).import_stall_hours;
   await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 1));
@@ -454,9 +434,8 @@ test('a_link_to_one_setting_jumps_to_it', async ({ app, page }) => {
     'Settings saved',
     5000,
   );
-  // Past the deferred check that would have jumped. The RSS row is
-  // well over a thousand pixels down; a warning banner arriving over
-  // the form may move the page by its own height, no more.
+  // Wait past the deferred scroll. A warning banner arriving above may
+  // move the page by its own height, no more (the RSS row is >1000px down).
   await page.waitForTimeout(150);
   expect(
     await page.evaluate(() => window.scrollY),
@@ -464,13 +443,10 @@ test('a_link_to_one_setting_jumps_to_it', async ({ app, page }) => {
   ).toBeLessThan(400);
 });
 
-// On a phone the bar with the Save stays under the top bar while the
-// form scrolls, as it does on a desk: the Save is the reason for the
-// bar. `position: sticky` was on it all along and it scrolled away all
-// the same, because the phone rules gave `body` an `overflow-x: hidden`,
-// which makes `body` a scroll container, one that never scrolls since
-// the page does. So this scrolls the page and reads where the bar is,
-// which a computed `position` does not say.
+// On a phone the Save's bar stays under the top bar while the form
+// scrolls. `overflow-x: hidden` on `body` makes it a scroll container that
+// never scrolls and silently defeats `position: sticky`, so this scrolls
+// and measures instead of reading the computed `position`.
 test('settings_toolbar_stays_under_the_top_bar_on_a_phone', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 700 });
   await page.goto('/settings?tab=general');
@@ -503,7 +479,7 @@ test('settings_toolbar_stays_under_the_top_bar_on_a_phone', async ({ page }) => 
   const down = await bars();
   expect(down.toolbar.top, 'the bar is still right under the top bar').toBeCloseTo(down.topbar.bottom, 0);
   expect(down.saveInReach, 'Save can be pressed from down the form').toBe(true);
-  // What the `hidden` was there for still holds without it.
+  // No horizontal overflow without the `overflow-x: hidden`.
   expect(down.wider, 'the page is no wider than the screen').toBeLessThanOrEqual(0);
 
   // And a change made down here shows on the Save without scrolling up.
@@ -512,10 +488,8 @@ test('settings_toolbar_stays_under_the_top_bar_on_a_phone', async ({ page }) => 
   expect((await bars()).saveInReach).toBe(true);
 });
 
-// Save fills in where it stands. It first turned by swapping the flat
-// button's class for the primary one's, and the two are laid out
-// differently at a bar's end: it jumped 11px to the left at a desk, and
-// 19px on a phone, where it also grew 8px wider.
+// Save fills in without moving. Swapping the flat class for the primary
+// one moves it, because the two are laid out differently at a bar's end.
 for (const [where, size] of [
   ['at_a_desk', { width: 1280, height: 800 }],
   ['on_a_phone', { width: 375, height: 700 }],

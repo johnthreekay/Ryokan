@@ -1,52 +1,24 @@
-//! TTL sweep for stale `pending_grabs` rows (issue #83).
+//! Sweep for expired `pending_grabs` rows: previews whose browser died or
+//! lost the network before it could cancel (a closed picker cancels itself
+//! through `POST /api/grab/cancel`).
 //!
-//! The picker now cancels a preview itself whenever it is closed
-//! without Confirm, or its page goes away (`POST /api/grab/cancel`),
-//! so the rows this sweep still finds are the ones whose browser
-//! could not say so: it died, or lost the network. What follows is
-//! what happens to those.
-//!
-//! Implements plan decision #3's "auto-commit on walkaway" shape:
-//! when a modal's heartbeat lapses, the torrent is still a user-
-//! intended download (they hit Grab), so we resume it with every
-//! file marked wanted rather than leaving it paused forever. The
-//! full grab-row-write + sibling auto-expand chain is a follow-up
-//! scope — this sweep gets the files downloading, but library
-//! attribution (the `grabbed_torrents` row wiring) is a separate
-//! pass.
-//!
-//! Per-row flow:
-//!   1. Load the row via `list_expired`.
-//!   2. If `file_list_json` is populated, a download client is
-//!      configured, and `error_message` is empty, mark every file
-//!      wanted and resume the torrent.
-//!   3. Delete the `pending_grabs` row either way so the sweep
-//!      doesn't loop forever on a permanently-stuck entry.
-//!
-//! Auto-commit is best-effort: any RPC failure is logged as a warn
-//! and the row is still deleted. The alternative (leave the row
-//! until the client recovers) would stall the sweep and prevent
-//! the user from ever re-grabbing the same release since the
-//! in-flight dedup path would match the stuck row.
+//! The user did press Grab, so the walkaway commits: it applies the picker's
+//! last posted selection (every file when none was posted), resumes the
+//! torrent, and records the grab like Confirm would. Best effort: a failure is
+//! logged and the row is deleted anyway, since a row left behind would match
+//! the in-flight dedup on every re-grab of the release.
 
 use std::time::Duration;
 
 use crate::AppState;
 use crate::models::pending_grabs;
 
-/// Tick interval for the TTL sweep. The worst-case auto-commit
-/// latency is `HEARTBEAT_TTL_SECS + SWEEP_INTERVAL`, about three and a
-/// half minutes (see the TTL's own comment for why it is 150 s).
+/// Worst-case walkaway latency is `HEARTBEAT_TTL_SECS + SWEEP_INTERVAL`,
+/// about three and a half minutes.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Run one sweep pass. Separate from the interval loop so tests can
-/// drive a single tick with a seeded DB. Takes `&AppState` rather
-/// than just `&SqlitePool` so the auto-commit path can reach the
-/// active download client.
-///
-/// Returns the count of rows processed (both auto-committed and
-/// silently-dropped). Tests assert on this number; the production
-/// caller in `main.rs` ignores the return value.
+/// One sweep pass. Returns how many rows it processed (committed or
+/// dropped).
 pub async fn sweep_once(state: &AppState) -> Result<usize, String> {
     let expired = pending_grabs::list_expired(&state.db).await?;
     let count = expired.len();
@@ -65,15 +37,11 @@ pub async fn sweep_once(state: &AppState) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Best-effort auto-commit for one expired row. Read-only against
-/// the passed `AppState` — all mutation goes through `DownloadClient`
-/// trait methods. Failures are logged and swallowed so the caller
-/// can delete the pending row regardless.
+/// Best effort: failures are logged and swallowed so the caller deletes
+/// the row regardless.
 async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
-    // Don't unwind a previously-errored row. The handler already
-    // surfaced the failure to the modal (status: "error") and the
-    // torrent is either gone or in a broken state the user should
-    // decide about via the Downloads page.
+    // A row that errored was already reported to the picker; the user decides
+    // about that torrent on the Downloads page.
     if !row.error_message.is_empty() {
         tracing::debug!(
             target: "ryokan::services::grab_sweep",
@@ -84,10 +52,8 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         return;
     }
 
-    // Metadata never arrived → no file list to mark. Best we can
-    // do is leave the torrent in whatever state the client has it.
-    // Logged at `debug` because this is a normal outcome for a
-    // short-lived tab close on a dead magnet.
+    // No metadata, no file list: leave the torrent as it is. Normal for a tab
+    // closed on a dead magnet, hence debug.
     if row.file_list_json.is_empty() {
         tracing::debug!(
             target: "ryokan::services::grab_sweep",
@@ -98,17 +64,9 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         return;
     }
 
-    // Multi-client routing — the auto-commit-on-walkaway path is the
-    // 4th manual dispatch site (alongside the two grab handlers and
-    // the picker confirm/cancel pair) and must hit the same client
-    // the preview's `add_torrent_paused` landed on. Mirroring the
-    // cancel handler's lookup: stamped id → `client_by_id`, NULL →
-    // default. Pre-fix this path always grabbed the default, so a
-    // walkaway on a torrent paused on the seedbox would `set_file_wanted`
-    // + `resume` against local qBit, fail (the torrent isn't there),
-    // log a warn, and the user's torrent stayed paused on the seedbox
-    // forever — no retry because the pending row gets dropped after
-    // this function returns regardless of outcome.
+    // The client the preview added the torrent to (stamped id, else the
+    // default), as the cancel handler does. The row is dropped after this, so a
+    // call against the wrong client leaves the torrent paused for good.
     let client = match row.download_client_id {
         Some(id) => state.client_by_id(id).await,
         None => state.default_download_client().await,
@@ -124,13 +82,10 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         return;
     };
 
-    // The picker posted an empty selection: the user left with nothing
-    // ticked (the modal disables Confirm in that state). Committing
-    // every file would download what they had just unticked, so this
-    // is a cancel, by the picker's own cancel rule
-    // (`handlers::grab::take_back_preview`): the torrent is deleted
-    // only when this preview added it and no grab has been recorded
-    // for it since, and the caller drops the row.
+    // An empty posted selection (the picker disables Confirm then) is a
+    // cancel, by the picker's own rule (`handlers::grab::take_back_preview`):
+    // the torrent is deleted only if this preview added it and no grab has
+    // been recorded for it since.
     if pending_grabs::wanted_indices(row).is_some_and(|v| v.is_empty()) {
         if let Err(e) = crate::handlers::grab::take_back_preview(&state.db, &*client, row).await {
             tracing::warn!(
@@ -151,9 +106,6 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         return;
     }
 
-    // Parse the file list — we need the filenames for auto-expand
-    // and the length for the `0..len` index slice passed to
-    // `set_file_wanted`.
     let files: Vec<crate::handlers::grab::PreviewFile> =
         serde_json::from_str(&row.file_list_json).unwrap_or_default();
     let file_count = files.len();
@@ -167,13 +119,12 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         return;
     }
 
-    // Whose download the release is by now, before the client is asked
-    // (`grabbed_torrents::pending_series_for_hash`), as Confirm asks.
-    // Another series' download, or one no series can be named for
-    // (the Search page's preview), is not this preview's to write a
-    // selection into: the preview ends as a cancelled one does, which
-    // starts a torrent it added for the grab that holds it now. This
-    // series' own is only added to, and the commit joins it.
+    // Ask whose download the release is by now
+    // (`grabbed_torrents::pending_series_for_hash`), as Confirm does. Another
+    // series' download, or one no series can be named for (a Search-page
+    // preview), must not get this selection written into it: the preview ends
+    // as a cancel does. This series' own is only added to, and the commit joins
+    // it.
     let held_by =
         crate::models::grabbed_torrents::pending_series_for_hash(&state.db, &row.info_hash).await;
     if held_by.is_some_and(|holder| row.series_id != Some(holder)) {
@@ -196,11 +147,9 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
     }
     let joins = held_by.is_some();
 
-    // The picker's last posted selection, when there is one: the
-    // walkaway commits what the user had ticked, the way Confirm would
-    // have. Nothing posted (an older modal, metadata that arrived
-    // after the tab closed) means every file, as before; so does a
-    // selection with no index in range, which a modal never posts.
+    // The picker's last posted selection, as Confirm would commit it. None
+    // posted (metadata arrived after the tab closed), or none in range, means
+    // every file.
     let selection: Option<Vec<usize>> = pending_grabs::wanted_indices(row)
         .map(|v| {
             v.into_iter()
@@ -230,19 +179,10 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         }
     }
     if let Err(e) = client.set_file_wanted(&row.info_hash, &wanted, true).await {
-        // Skip the resume. Cross-client asymmetry: Deluge /
-        // Transmission / rtorrent add with files defaulting to
-        // wanted, so a failed `set_file_wanted(all=true)` leaves
-        // those clients in the right state and `resume()` starts
-        // the download. qBit's `add_torrent_paused` sets every
-        // file to priority 0, so a failed `set_file_wanted` here
-        // means resuming would flip the torrent to "running with
-        // nothing downloading" silently. The pending row is about
-        // to be deleted so there's no automated retry; resuming
-        // the qBit case would require manual intervention from
-        // the Downloads page to recover. Better to leave the
-        // torrent in whatever stopped / defaults state the client
-        // has it in and surface the failure via the warn log.
+        // No resume. qBit's paused add leaves every file at priority 0, so
+        // resuming after this failure would run a torrent that downloads nothing,
+        // and the row is about to go, so nothing would retry. (Deluge, Transmission
+        // and rTorrent default to wanted, but one path serves all.)
         tracing::warn!(
             target: "ryokan::services::grab_sweep",
             preview_id = %row.preview_id,
@@ -264,16 +204,12 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         return;
     }
 
-    // Library attribution, for the files the walkaway took: the list
-    // auto-expand is given is the preview's whole list, the files left
-    // out as empty names (`selected_file_names`), as on the confirm
-    // path. Failures inside `commit_grab_and_expand` are logged; the
-    // sweep still deletes the pending row so it doesn't loop.
+    // Library attribution for the files taken, as on the confirm path
+    // (`selected_file_names` keeps the list in the client's order).
     let release_title = crate::handlers::grab::extract_release_title(&row.release_metadata_json)
         .unwrap_or_else(|| row.info_hash.clone());
-    // Search-hit batch flag is the authoritative source; the
-    // file-count fallback only fires for pre-fix modal payloads
-    // (see `extract_release_is_batch`).
+    // The search hit's batch flag wins; file count is the fallback for
+    // payloads without one.
     let is_batch = crate::handlers::grab::extract_release_is_batch(&row.release_metadata_json)
         .unwrap_or(file_count > 1);
     let wanted_count = wanted.len();
@@ -313,11 +249,8 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// Recording mock `DownloadClient` for auto-commit happy-path tests.
-    /// Captures every `set_file_wanted` and `resume` call so the test
-    /// can assert the exact sequence fired against the right info_hash.
-    /// Only the two methods the sweep actually calls do real work; the
-    /// rest return stubbed values to satisfy the trait.
+    /// Records `set_file_wanted` and `resume` calls; the other methods are
+    /// stubs.
     #[derive(Default)]
     struct RecordingClient {
         set_wanted_calls: Mutex<Vec<(String, Vec<usize>, bool)>>,
@@ -442,13 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_continues_after_individual_row_failure() {
-        // Simulated failure mode: the delete path could fail if the
-        // DB is under contention. The sweep must continue processing
-        // the rest of the batch rather than aborting — otherwise one
-        // bad row starves every subsequent eviction. Since `delete`
-        // is idempotent + durable in practice, we can't easily force
-        // a failure here; instead we verify the "all succeed" case
-        // handles a mix of stale+fresh without surprises.
+        // A mix of stale and fresh rows: only the stale ones go.
         let db = in_memory_pool().await;
         for i in 0..3 {
             let id = format!("stale-{}", i);
@@ -469,11 +396,8 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_without_download_client_still_drops_row_no_panic() {
-        // Even when the auto-commit can't fire (no client
-        // configured), the row MUST still be dropped — otherwise
-        // the pending_grabs table grows unboundedly and the
-        // in-flight dedup path on re-grab matches stale rows
-        // forever.
+        // With no client the row is still dropped, or it would match the in-flight
+        // dedup forever.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,
@@ -488,9 +412,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // Populate file_list_json so we'd attempt auto-commit if
-        // the client were available; prove the no-client branch
-        // still cleans up the row.
+        // A file list is present, so only the missing client stops the commit.
         pending_grabs::set_file_list(&db, "stale", "[{\"name\":\"a.mkv\",\"size\":1}]")
             .await
             .unwrap();
@@ -507,13 +429,9 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_auto_commits_happy_path_marks_all_wanted_and_resumes() {
-        // Happy-path regression guard: a stale row with a file list
-        // and a configured client must trigger
-        // `set_file_wanted(all, wanted=true)` followed by
-        // `resume`, both keyed on the row's info_hash. A refactor
-        // that silently drops either call would leave the
-        // torrent stuck paused with defaults after the row is
-        // deleted — no retry path.
+        // A stale row with a file list and a client gets `set_file_wanted` then
+        // `resume`, both on its info hash: the row is deleted after, so a missing
+        // call leaves the torrent paused for good.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,
@@ -528,8 +446,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // 3-file list drives file_count=3 so the 0..3 index slice is
-        // non-empty and the set_file_wanted call actually fires.
         pending_grabs::set_file_list(
             &db,
             "stale",
@@ -565,9 +481,8 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_auto_commits_the_pickers_last_selection() {
-        // The modal posted its tick state before the walkaway: the
-        // sweep marks the rest unwanted and the selection wanted, the
-        // way Confirm would, instead of every file.
+        // The posted selection is committed, the rest marked unwanted, as
+        // Confirm would.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,
@@ -617,12 +532,10 @@ mod tests {
         );
     }
 
-    /// The release became a grab's download while the picker was open.
-    /// The walkaway commit asks whose it is before it asks the client,
-    /// as Confirm does. Another series' download is left exactly as it
-    /// is: the commit used to write the abandoned selection into it,
-    /// deselecting the other series' files. This series' own is only
-    /// added to, and the pick joins the grab.
+    /// The release became a grab's download while the picker was open. The
+    /// walkaway asks whose it is before asking the client, as Confirm does:
+    /// another series' download is left exactly as it is, and this series' own
+    /// is only added to, the pick joining the grab.
     #[tokio::test]
     async fn sweep_writes_no_selection_into_another_series_download() {
         for own in [false, true] {
@@ -696,10 +609,8 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_cancels_an_abandoned_grab_whose_last_selection_was_empty() {
-        // The modal posted `[]`: the user left with nothing ticked. The
-        // walkaway used to commit every file; now it cancels the way
-        // the Cancel button does, deleting the torrent this preview
-        // added and dropping the row.
+        // The picker posted `[]`: a cancel, which deletes the torrent this preview
+        // added and drops the row.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,
@@ -782,18 +693,9 @@ mod tests {
         assert!(pending_grabs::get(&db, "present").await.unwrap().is_none());
     }
 
-    /// Multi-client routing regression — the auto-commit-on-walkaway
-    /// path must dispatch to the client the preview added the torrent
-    /// to (per `pending_grabs.download_client_id`), NOT the pool's
-    /// default. Pre-PR-110-review-1 the sweep used
-    /// `default_download_client()` unconditionally; a walkaway on a
-    /// torrent pinned to a non-default client would leave the torrent
-    /// paused on the wrong client forever (no retry).
-    ///
-    /// Pool shape: id=1 default + id=2 second client. Pending row
-    /// stamped with `download_client_id=2`. Assert the
-    /// set_file_wanted+resume call pair lands on the id=2 client, not
-    /// id=1.
+    /// The walkaway must reach the client the preview added the torrent to
+    /// (`pending_grabs.download_client_id`), not the pool's default. Pool: id 1
+    /// the default, id 2 the stamped one.
     #[tokio::test]
     async fn sweep_dispatches_to_pinned_client_not_default() {
         let db = in_memory_pool().await;
@@ -819,12 +721,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Build a multi-client pool by hand. `build_test_app_state`
-        // can't do this (it plants the supplied client at id=1 with
-        // `default_id=Some(1)`), so the pool ends up with one entry
-        // and `client_by_id(2)` always misses — an existing bug
-        // would silently fall through to default and the test would
-        // pass even with the regression in place.
+        // Built by hand: `build_test_app_state` plants one client at id 1 as the
+        // default, so `client_by_id(2)` would miss and a fall-through to the
+        // default would go unnoticed.
         let default_client = Arc::new(RecordingClient::default());
         let pinned_client = Arc::new(RecordingClient::default());
         let mut clients: std::collections::HashMap<i64, Arc<dyn DownloadClient>> =
@@ -837,14 +736,11 @@ mod tests {
             default_usenet_id: None,
         };
         let state = build_test_app_state(db.clone(), None);
-        // Override the pool — `build_test_app_state` left it empty
-        // since we passed `None`. Direct mutation is fine in tests.
         *state.download_clients.write().await = Arc::new(pool);
 
         let count = sweep_once(&state).await.unwrap();
         assert_eq!(count, 1);
 
-        // The pinned client must have received the calls.
         let pinned_wanted = pinned_client.set_wanted_calls.lock().unwrap().clone();
         let pinned_resumed = pinned_client.resume_calls.lock().unwrap().clone();
         assert_eq!(
@@ -858,9 +754,7 @@ mod tests {
             "resume must hit the PINNED client (id=2), not the default"
         );
 
-        // The default client must NOT have received any calls — this
-        // is the assertion that catches the regression. Pre-fix this
-        // would fail because every call landed on the default.
+        // The default client must get nothing.
         let default_wanted = default_client.set_wanted_calls.lock().unwrap().clone();
         let default_resumed = default_client.resume_calls.lock().unwrap().clone();
         assert!(
@@ -875,14 +769,8 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_skips_resume_when_set_file_wanted_fails() {
-        // qBit-asymmetry guard: `add_torrent_paused` on qBit leaves
-        // every file at priority 0, so if `set_file_wanted(all,
-        // true)` fails the sweep must NOT call `resume` — otherwise
-        // we'd flip the torrent to "running with nothing
-        // downloading" with no automated recovery. Deluge/
-        // Transmission/rtorrent would be safe to resume in this
-        // failure mode, but the sweep is one code path so we take
-        // the conservative route that works for every client.
+        // A failed `set_file_wanted` means no `resume`: on qBit every file would
+        // still be at priority 0.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,
@@ -928,10 +816,7 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_evicts_errored_rows_without_attempting_autocommit() {
-        // A row with `error_message != ''` came in via a metadata-
-        // fetch failure. The auto-commit path must skip it — the
-        // torrent is either gone or in a broken state we shouldn't
-        // try to resume.
+        // A row with an `error_message` is never committed.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,

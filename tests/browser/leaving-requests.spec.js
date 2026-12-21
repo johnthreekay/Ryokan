@@ -1,17 +1,12 @@
-// A request the browser cut off because its page was being left, against
-// one that failed.
+// A request cut off because its page is being left must not be reported
+// as failed, while a real failure still is.
 //
-// A reload, a plain link, `location.assign` or an `HX-Redirect` ends
-// every request that is still out: Firefox the moment the navigation
-// starts, Chromium as the next page arrives. Both reject the `fetch`
-// like a dead connection, so htmx raised `htmx:error` and base.js said
-// "Request failed / The request did not complete." in a sticky toast,
-// which the next page restored. Nothing had failed.
-//
-// The other way round has to hold as well. A navigation can start and
-// not happen (here: an address answered 204, as a download would be),
-// and in Firefox the open requests are gone all the same. Those, and
-// anything that fails afterwards, are still reported.
+// A reload, plain link, `location.assign` or `HX-Redirect` ends every open
+// request (Firefox when the navigation starts, Chromium as the next page
+// arrives), rejecting the `fetch` like a dead connection, so htmx raises
+// `htmx:error`. A navigation can also start and not happen (a 204, as a
+// download answers), and Firefox drops the requests anyway: those, and
+// later failures, are reported.
 
 import http from 'node:http';
 import { test, expect } from './harness.js';
@@ -47,8 +42,7 @@ async function typeInSearch(page, search, text) {
   await expect.poll(() => search.sent()).toBeGreaterThan(before);
 }
 
-// The next page restores the toasts the last one had: none of them is
-// a failure.
+// None of the toasts the next page restores is a failure.
 async function expectNoFailureOn(page, landmark) {
   await expect(page.locator(landmark)).toBeVisible();
   await page.waitForTimeout(500);
@@ -88,9 +82,8 @@ test('a_reload_with_the_search_request_out_leaves_no_error_toast', async ({ app,
   search.open();
 });
 
-// The page the reload goes to is slow, longer than a request cut by the
-// navigation takes to be heard of: the old page is still there, and
-// still has nothing to report.
+// The reload's page is slower than the cut request's error: the old page
+// is still up and must stay quiet.
 test('a_reload_to_a_slow_page_leaves_no_error_toast', async ({ app, page }) => {
   await app.seed('series', { anilist_id: 9606, title: 'Zeta Show' });
   await page.goto('/');
@@ -112,10 +105,9 @@ test('a_reload_to_a_slow_page_leaves_no_error_toast', async ({ app, page }) => {
   search.open();
 });
 
-// The answer has begun to arrive (its headers) and its body has not:
-// the read of the body is cut like the request would have been, in
-// Firefox with an `AbortError` no caller asked for. Read from a stand-in
-// server here, since a routed answer comes whole.
+// Headers arrived, body not: the body read is cut too (Firefox throws an
+// `AbortError` no caller asked for). A stand-in server, since a routed
+// answer comes whole.
 test('a_reload_while_an_answer_is_still_arriving_leaves_no_error_toast', async ({ app, page }) => {
   const server = http.createServer((_request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
@@ -155,11 +147,8 @@ test('leaving_by_a_full_navigation_with_a_request_out_leaves_no_error_toast', as
   search.open();
 });
 
-// The app's own way into the same thing. A bulk delete that sent files
-// to the recycle bin shows a toast with "View recycle bin" and, in the
-// same tick, asks for the library's grid again. The toast's button is a
-// full navigation; pressed before the grid has answered, the redraw is
-// ended and the recycle bin opened under "Request failed".
+// The app's own case: a bulk delete's toast offers "View recycle bin" (a
+// full navigation) while the library grid redraw is still out.
 test('view_recycle_bin_pressed_while_the_grid_is_redrawn_leaves_no_error_toast', async ({ app, page }) => {
   const id = await app.seed('series', { anilist_id: 9604, title: 'Delta Show' });
   await app.seed('series', { anilist_id: 9605, title: 'Epsilon Show' });
@@ -193,12 +182,9 @@ test('view_recycle_bin_pressed_while_the_grid_is_redrawn_leaves_no_error_toast',
   await expectNoFailureOn(page, '#wanted-list');
 });
 
-// A navigation that started and did not happen. The address answers
-// 204, so the page stays (a link that turns out to be a download does
-// the same). Firefox has ended the open request by then; in Chromium
-// it is still out, and is dropped a moment later. Either way the page
-// is still here with a request that has no answer, and says so once it
-// is known to have stayed.
+// A navigation that started and didn't happen (a 204). Firefox has ended
+// the open request, Chromium drops it a moment later; either way the page
+// reports it once it knows it stayed.
 test('a_request_lost_to_a_navigation_that_did_not_happen_is_reported', async ({ app, page }) => {
   await app.seed('series', { anilist_id: 9607, title: 'Eta Show' });
   await page.clock.install();
@@ -219,9 +205,8 @@ test('a_request_lost_to_a_navigation_that_did_not_happen_is_reported', async ({ 
   await expect(page.locator('#library-grid')).toBeVisible();
 });
 
-// And a request that fails well after such a navigation is reported at
-// once, like any other: the page does not go on treating itself as
-// leaving.
+// A failure well after such a navigation is reported at once: the page
+// stops treating itself as leaving.
 test('a_request_that_fails_after_a_navigation_that_did_not_happen_is_reported_at_once', async ({ app, page }) => {
   await app.seed('series', { anilist_id: 9608, title: 'Theta Show' });
   await page.goto('/');
@@ -236,9 +221,7 @@ test('a_request_that_fails_after_a_navigation_that_did_not_happen_is_reported_at
   await expect(toasts(page)).toContainText('Request failed', { timeout: 3000 });
 });
 
-// A page script's own request, the same two ways: Run now on a task,
-// its request held. A reload in the middle says nothing; a request that
-// is dropped with the page still there is a failure.
+// A page script's own request (a task's Run now), both ways.
 test('a_task_run_cut_off_by_a_reload_is_not_a_failure_and_a_dropped_one_is', async ({ page }) => {
   const held = gate();
   let sent = 0;

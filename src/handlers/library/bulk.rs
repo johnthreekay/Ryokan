@@ -1,43 +1,15 @@
-//! Bulk library operations (issue #125).
+//! Bulk library operations (monitor, refresh, delete).
 //!
-//! Per-series actions Ryokan supports today are "click a thing per row,"
-//! which scales poorly past two series. This module ships the JSON-API
-//! surface for bulk changes, starting with bulk monitor; subsequent PRs
-//! layer bulk re-search, bulk delete, bulk finished-mode, and bulk
-//! upgrades on top of the same `BulkOutcome` shape.
-//!
-//! ## Per-series failure isolation
-//!
-//! Every endpoint returns a structured outcome:
+//! Monitor and delete answer a `BulkOutcome`:
 //!
 //! ```json
 //! { "succeeded": [1, 2, 5, 7], "failed": [{ "series_id": 9, "reason": "..." }] }
 //! ```
 //!
-//! A per-series failure (DB error on series 9, missing folder, download
-//! client unreachable) is captured and the loop continues. All-or-nothing
-//! semantics would be wrong here — a single broken-folder series shouldn't
-//! block 49 valid operations from succeeding. The frontend renders a
-//! partial-failure toast + click-for-detail modal so the user sees which
-//! IDs failed and why.
-//!
-//! ## Empty selection is a 200 no-op
-//!
-//! Defense-in-depth: a request with an empty `series_ids` array returns
-//! 200 with empty `succeeded` / `failed` arrays. The toolbar UI is
-//! supposed to be hidden when nothing's selected, but a race-during-
-//! deselect or a JS bug could still send `{ "series_ids": [] }`. Don't
-//! 400 — a benign no-op is the right shape, and validates only that the
-//! request body deserialized.
-//!
-//! ## Audit logging
-//!
-//! After the per-series loop completes, each endpoint writes one
-//! batch-summary `LogCategory::Library` entry: succeeded / failed counts
-//! plus the failed IDs inline. Per-series log lines would flood System
-//! → Logs at 200-item bulk re-search; the single summary is the
-//! auditable "did the bulk action I did yesterday touch series X?"
-//! answer without drowning the filter.
+//! A per-series failure is recorded and the loop goes on: one broken
+//! series must not block the rest. An empty selection is a 200 no-op, not
+//! a 400. Each endpoint writes one summary `Library` log line with the
+//! counts and failed ids, never a line per series.
 
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
@@ -47,9 +19,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, series};
 use crate::services::logger;
 
-/// Per-series outcome envelope returned from synchronous bulk endpoints.
-/// Async endpoints (bulk re-search) return a `ProgressRegistry` job ID
-/// instead and surface this same shape on the progress-completion event.
+/// Per-series outcome of a bulk monitor or delete.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct BulkOutcome {
     pub succeeded: Vec<i64>,
@@ -60,11 +30,9 @@ pub struct BulkOutcome {
 pub struct BulkFailure {
     pub series_id: i64,
     pub reason: String,
-    /// Bulk delete only: the series row is gone although the cleanup
-    /// was partial (folder kept, refused or not deletable, a download
-    /// the client would not drop). `reason` then says what was left
-    /// behind, and there is nothing to retry: the page removes the
-    /// card instead of keeping it selected as a failure.
+    /// Bulk delete only: the row is gone though the cleanup was partial.
+    /// `reason` says what was left behind; the page drops the card rather
+    /// than keep it selected for a retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
 }
@@ -72,21 +40,16 @@ pub struct BulkFailure {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct BulkMonitorRequest {
     pub series_ids: Vec<i64>,
-    /// Monitor mode value (`all` / `future` / `missing` / `existing` /
-    /// `future_seasons` / `none`) or the [`MONITOR_MODE_SYNC_SENTINEL`]
-    /// string `"sync"`. Picking the sentinel clears the per-series
-    /// manual-override flag and starts one watch-list pass for the
-    /// whole selection, which computes the modes; any other value pins
-    /// the mode and sets the manual-override flag.
+    /// A monitor mode, which pins it (manual override), or the
+    /// [`MONITOR_MODE_SYNC_SENTINEL`] `"sync"`, which clears the override
+    /// and starts one watch-list pass for the whole selection.
     ///
     /// [`MONITOR_MODE_SYNC_SENTINEL`]: super::crud::MONITOR_MODE_SYNC_SENTINEL
     pub mode: String,
 }
 
-/// `POST /api/library/bulk/monitor` — apply the same monitor-mode change
-/// to a list of series. Reuses `crud::apply_monitor_mode` per-series so
-/// the sentinel-clear and pin-mode branches stay in lockstep with the
-/// per-series handler.
+/// `POST /api/library/bulk/monitor`: one monitor-mode change for many
+/// series, through the per-series `crud::apply_monitor_mode`.
 #[utoipa::path(
     post,
     path = "/api/library/bulk/monitor",
@@ -122,13 +85,9 @@ pub async fn bulk_monitor(
     }
 
     let failed_ids: Vec<i64> = failed.iter().map(|f| f.series_id).collect();
-    // Log the canonical mode so the trail matches per-row's
-    // `set_monitoring` log line — that handler logs
-    // `MonitorMode::known(...).as_str()` (lowercase known value).
-    // Without this both `mode=ALL` and `mode=all` could land in the
-    // log depending on which path the user took, which makes the
-    // System → Logs filter brittle. The sentinel, and a mode that was
-    // refused as unknown, pass through verbatim.
+    // Log the canonical (lowercase) mode, as the per-series handler does,
+    // so the log filter matches both. The sentinel and an unknown mode
+    // pass through verbatim.
     let canonical_mode: &str = crate::models::monitoring::MonitorMode::known(&req.mode)
         .map_or(req.mode.as_str(), |mode| mode.as_str());
     logger::info(
@@ -146,10 +105,9 @@ pub async fn bulk_monitor(
     )
     .await;
 
-    // What follows from the choice, once for the whole selection and
-    // not waited for: the list's statuses for a sync choice, the
-    // sequel check for Future Seasons (`crud::apply_monitor_choice`
-    // does the same for one series).
+    // The choice's follow-up (the watch-list pass for sync, the sequel
+    // check for Future Seasons), once for the selection and not waited
+    // for, as `crud::apply_monitor_choice` does for one series.
     if !succeeded.is_empty() {
         if req.mode == super::crud::MONITOR_MODE_SYNC_SENTINEL {
             let sync_state = state.clone();
@@ -182,27 +140,20 @@ pub struct BulkRefreshQuery {
     pub progress_id: Option<String>,
 }
 
-/// One Refresh selected at a time: a second one while the first runs
-/// is answered 409, as a second wanted search is
-/// (`handlers::wanted::WANTED_SEARCH_LOCK`). The guard moves into the
-/// detached task, so it is held until the last series is done.
+/// One Refresh selected at a time (409 otherwise). The guard moves into
+/// the detached task, so it is held until the last series is done.
 pub static BULK_REFRESH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// `POST /api/library/bulk/refresh?progress_id=<id>`: Refresh and scan
-/// for a list of series, the library toolbar's "Refresh selected".
-/// Each series gets what the series page's Refresh and scan does
-/// (`crud::refresh_one_series`: metadata and air dates fetched again,
-/// the classify scan started), one after another, since the providers
-/// pace requests anyway.
+/// `POST /api/library/bulk/refresh?progress_id=<id>`: the library's
+/// Refresh selected. Each series gets `crud::refresh_one_series`, one
+/// after another (the providers pace requests anyway). An empty list is
+/// a 400.
 ///
-/// A background job. The answer is 202 at once, and the work runs in a
-/// detached task that reports on the progress id: a line per series,
-/// then one terminal line with how many were refreshed and, if any
-/// failed, the first reason. It used to run inside the request, which
-/// for a long selection is many minutes: a reverse proxy cut the
-/// request off, the page said the refresh had failed, and it carried
-/// on unseen. The same line goes to the log.
+/// Answers 202 at once and runs detached, reporting on the progress id: a
+/// line per series, then a terminal line with the count and the first
+/// failure. A long selection takes minutes, longer than a reverse proxy
+/// keeps a request open.
 #[utoipa::path(
     post,
     path = "/api/library/bulk/refresh",
@@ -262,9 +213,8 @@ pub async fn bulk_refresh(
         let total = series_ids.len();
         let loop_state = state.clone();
         let loop_handle = handle.clone();
-        // The loop runs in its own task so a panic inside one refresh
-        // still ends with a terminal event: a toast with no end would
-        // spin for good.
+        // Its own task, so a panic still ends with a terminal event (or
+        // the toast spins for good).
         let loop_task = tokio::spawn(async move {
             let state = loop_state;
             let mut refreshed = 0usize;
@@ -345,25 +295,17 @@ pub async fn bulk_refresh(
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct BulkDeleteRequest {
     pub series_ids: Vec<i64>,
-    /// When true, also walks `grabbed_torrents` for each series and
-    /// asks the resolved download client to drop the torrent + its
-    /// files, then recursively removes the on-disk folder under
-    /// `media_root/<folder_name>`. When false, only the database
-    /// rows for the series are removed (cascade + `rss_seen`
-    /// NULL-out via [`series::remove`]); files stay on disk and
-    /// active torrents stay in their download clients.
+    /// Also drop each series' downloads from their clients and delete
+    /// its folder (through the recycle bin when one is set). False
+    /// leaves files and downloads alone.
     pub delete_files: bool,
-    /// Take each series out of the library. Default true, which is
-    /// what this endpoint always did. False with `delete_files: true`
-    /// deletes a series' files and downloads and keeps the series: its
-    /// episodes go back to missing, and its grab history and blocklist
-    /// stay. False with `delete_files: false` asks for nothing and
-    /// does nothing.
+    /// Take each series out of the library (default true). False with
+    /// `delete_files` keeps the series: its episodes go back to missing,
+    /// and its grab history and blocklist stay.
     #[serde(default = "default_true")]
     pub remove_series: bool,
-    /// Keep each series off the AniList / MAL watch-list sync after
-    /// the removal (Sonarr's "add list exclusion"). Default false.
-    /// Only for a series that is removed.
+    /// Keep each removed series off the watch-list sync (Sonarr's "add
+    /// list exclusion").
     #[serde(default)]
     pub add_exclusion: bool,
 }
@@ -372,14 +314,8 @@ fn default_true() -> bool {
     true
 }
 
-/// `POST /api/library/bulk/delete` — remove a list of series from the
-/// library. Per-series cleanup runs in a loop; failures don't abort
-/// the batch.
-///
-/// With a recycle bin configured (#123), `delete_files: true` moves
-/// each series folder into its own recycle entry via
-/// `cleanup_series_files`; with no bin it is a permanent unlink and
-/// the confirmation modal says so.
+/// `POST /api/library/bulk/delete`: remove series from the library,
+/// delete their files, or both.
 #[utoipa::path(
     post,
     path = "/api/library/bulk/delete",
@@ -401,10 +337,6 @@ pub async fn bulk_delete(
         });
     }
 
-    // Resolve media_root once at the top — bulk delete pays a single
-    // config fetch instead of N when delete_files is true. Returns
-    // None when config isn't loaded (shouldn't happen post-setup; we
-    // guard rather than crash).
     let (media_root, recycle_bin_path): (Option<String>, String) = if req.delete_files {
         match config::get_config(&state.db).await.ok().flatten() {
             Some(c) => (Some(c.media_root), c.recycle_bin_path),
@@ -414,8 +346,8 @@ pub async fn bulk_delete(
         (None, String::new())
     };
 
-    // Each series once: the second pass over a repeated id found no
-    // row and reported it removed beside the first pass's failure.
+    // Each id once, or a repeat reports "removed" beside the first
+    // pass's failure.
     let mut seen = std::collections::HashSet::new();
     let series_ids: Vec<i64> = req
         .series_ids
@@ -454,9 +386,8 @@ pub async fn bulk_delete(
                 succeeded.push(*series_id)
             }
             Err(failure) => {
-                // The row is gone, so the exclusion the user ticked
-                // applies: without it the next watch-list sync added
-                // the series straight back.
+                // The row is gone, so the exclusion applies, or the next
+                // sync adds the series back.
                 if failure.removed
                     && let Some(snapshot) = exclusion
                 {
@@ -508,15 +439,11 @@ impl DeleteFailure {
     }
 }
 
-/// The worker for a series that stays ("Delete files" without "Remove
-/// from Ryokan"): its downloads are removed from their clients, its
-/// folder goes the way the recycle-bin setting says, its live grabs are
-/// marked removed and its episode tags cleared, so every episode reads
-/// as missing again. Monitoring is left as it is: a monitored episode
-/// is wanted again, as it is after a single episode's file is deleted.
-/// A cleanup that left something behind is a failure with its reason;
-/// the tags are cleared all the same, since the folder is what decides
-/// whether an episode is here.
+/// "Delete files" without "Remove from Ryokan": downloads and folder go,
+/// live grabs are marked removed and episode tags cleared, so every
+/// episode reads as missing. Monitoring is untouched, so a monitored
+/// episode is wanted again. A partial cleanup is a failure with its
+/// reason.
 async fn delete_one_series_files(
     state: &AppState,
     series_id: i64,
@@ -538,26 +465,21 @@ async fn delete_one_series_files(
     .await
     .map_err(DeleteFailure::kept)?;
 
-    // The tags go only when the folder did (recycled, removed, or
-    // already missing). A folder that was kept (another series shares
-    // it, the path guard refused it, the delete failed) still holds
-    // the files, and their tags are what says so.
+    // The tags go only when the folder did. A kept folder (shared, refused
+    // by the path guard, failed delete) still holds the files.
     if matches!(report.folder_status, "recycled" | "removed" | "missing") {
         let tagged: Vec<i32> = crate::models::episode_tags::get_for_series(&state.db, series_id)
             .await
             .map(|tags| tags.into_keys().collect())
             .map_err(|e| DeleteFailure::kept(format!("read episode tags: {e}")))?;
-        // The grab history is marked removed and the unpinned tags go.
         if let Err(e) =
             crate::models::episode_tags::clear_tags_for_removal(&state.db, series_id, &tagged).await
         {
             return Err(DeleteFailure::kept(format!("clear episode tags: {e}")));
         }
-        // That helper is for a download that went away, so it leaves a
-        // pinned row's state alone: the file may still be on disk. Here
-        // the file is gone, and a pinned episode left `completed` kept
-        // reading as on disk. `clear_episode_tag` is what deleting one
-        // episode's file uses, and it resets the pinned row too.
+        // That helper leaves pinned rows alone (it is for a download that
+        // went away, whose file may remain). Here the file is gone, so
+        // `clear_episode_tag` resets pinned rows too.
         for episode in tagged {
             if let Err(e) =
                 crate::models::episode_tags::clear_episode_tag(&state.db, series_id, episode).await
@@ -573,22 +495,13 @@ async fn delete_one_series_files(
     }
 }
 
-/// Per-series delete worker for [`bulk_delete`]. Returns a `Result`
-/// so the loop can collect failures into `BulkOutcome.failed`
-/// without aborting the batch.
+/// Per-series worker for [`bulk_delete`]. Files and downloads first
+/// ([`super::cleanup::cleanup_series_files`]), then the row: the cascade
+/// would drop the `grabbed_torrents` rows the cleanup reads, orphaning
+/// the downloads.
 ///
-/// Order of operations: torrent-client + folder cleanup via the
-/// shared [`super::cleanup::cleanup_series_files`] helper (which the
-/// per-row [`super::crud::remove_series`] handler also uses), then
-/// `series::remove` for the DB cascade. If the DB cascade ran first,
-/// the helper's `grabbed_torrents` lookup would return nothing (FK
-/// cascade dropped the rows) and active torrents would orphan.
-///
-/// Partial cleanup failures (folder refused / error, per-grab client
-/// errors) are surfaced as a `BulkFailure.reason` rather than counted
-/// as success — user needs to know when their `delete_files=true`
-/// request didn't actually remove the files. The row is removed all
-/// the same, and `DeleteFailure.removed` says so.
+/// A partial cleanup is a failure with its reason, not a success. The row
+/// is removed all the same (`DeleteFailure.removed`).
 async fn delete_one_series(
     state: &AppState,
     series_id: i64,
@@ -597,10 +510,7 @@ async fn delete_one_series(
     recycle_bin_path: &str,
 ) -> Result<(), DeleteFailure> {
     if delete_files {
-        // Look up the series row for `folder_name` (and to detect
-        // stale-tab IDs where the row no longer exists). Per-row's
-        // handler does the same lookup; bulk has to do it too
-        // because the helper takes `folder_name: &str`.
+        // For `folder_name`, and to catch a stale tab's id.
         let tracked = series::get_by_id(&state.db, series_id)
             .await
             .map_err(|e| DeleteFailure::kept(format!("lookup: {e}")))?;
@@ -621,15 +531,8 @@ async fn delete_one_series(
         .await
         .map_err(DeleteFailure::kept)?;
         if !report.is_clean() {
-            // Don't `?` — DB cascade still runs even on partial
-            // cleanup so the library entry disappears (matches
-            // per-row behavior; user asked for delete and we
-            // honor that). Surface the partial-failure detail so
-            // the user sees what didn't get cleaned. If `series::remove`
-            // *also* fails, concat both — the upstream
-            // traversal-refused / seed-rule signal is more interesting
-            // than the bare sqlx error and should land in the failure
-            // modal regardless.
+            // No `?`: the row goes even after a partial cleanup, as in
+            // the per-row handler. If the removal also fails, report both.
             let reason = report.partial_failure_reason();
             if let Err(e) = super::cleanup::remove_series_row(state, series_id, true).await {
                 return Err(DeleteFailure::kept(format!(
@@ -643,8 +546,6 @@ async fn delete_one_series(
         }
     }
 
-    // DB cascade. `series::remove` is the canonical path; it does
-    // the rss_seen NULL-out + every other FK-cascading delete.
     super::cleanup::remove_series_row(state, series_id, delete_files)
         .await
         .map_err(|e| DeleteFailure::kept(format!("db remove: {e}")))
@@ -656,8 +557,6 @@ mod tests {
     use crate::test_support::in_memory_pool;
     use sqlx::SqlitePool;
 
-    /// Insert a minimal series row sufficient for the monitor-mode
-    /// write paths to succeed. Returns the inserted id.
     async fn insert_series(pool: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
         let row: (i64,) = sqlx::query_as(
             "INSERT INTO series (anilist_id, title, monitor_mode, monitor_mode_manual_override)
@@ -672,7 +571,7 @@ mod tests {
         row.0
     }
 
-    /// Read back the (mode, override_flag) tuple for assertions.
+    /// (mode, override flag).
     async fn read_monitor_state(pool: &SqlitePool, series_id: i64) -> (String, bool) {
         let row: (String, bool) = sqlx::query_as(
             "SELECT monitor_mode, monitor_mode_manual_override FROM series WHERE id = ?",
@@ -712,14 +611,10 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_monitor_sync_sentinel_clears_override_without_touching_mode() {
-        // Sentinel posture: clear `monitor_mode_manual_override`,
-        // leave `monitor_mode` alone (next sync tick fixes it).
-        // Tested separately because this branch silently drives
-        // different behavior than an explicit mode change.
+        // The sentinel clears the override and leaves `monitor_mode` for
+        // the next sync to set.
         let pool = in_memory_pool().await;
         let id = insert_series(&pool, 1, "A").await;
-        // Pre-stamp it with an override so the sentinel has something
-        // to clear.
         sqlx::query(
             "UPDATE series SET monitor_mode = 'all', monitor_mode_manual_override = 1 WHERE id = ?",
         )
@@ -744,12 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_monitor_isolates_per_series_failures() {
-        // Mix a real id with a non-existent one. After PR #164's
-        // preflight existence check, the missing id lands in
-        // `failed` (not silently swallowed), so the real id still
-        // writes successfully and the loop-continues-on-error
-        // contract is pinned in BOTH directions: real id in
-        // succeeded, missing id in failed.
+        // A missing id lands in `failed` and the real one still writes.
         let pool = in_memory_pool().await;
         let a = insert_series(&pool, 1, "A").await;
         let req = BulkMonitorRequest {
@@ -766,7 +656,6 @@ mod tests {
             "expected stale-id failure reason, got: {}",
             outcome.failed[0].reason
         );
-        // Real id wrote successfully.
         let (mode, _) = read_monitor_state(&pool, a).await;
         assert_eq!(mode, "missing");
     }
@@ -786,11 +675,7 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_delete_removes_db_rows_when_delete_files_false() {
-        // Covers the "remove from library only" path: rows go from
-        // `series` (and cascade across the FK graph), files stay
-        // on disk. delete_files=false also skips the
-        // grabbed_torrents walk, so this test doesn't need a
-        // download client mock.
+        // Library only: no download client is asked.
         let pool = in_memory_pool().await;
         let a = insert_series(&pool, 1, "A").await;
         let b = insert_series(&pool, 2, "B").await;
@@ -831,10 +716,6 @@ mod tests {
         assert!(outcome.failed.is_empty());
     }
 
-    /// Persist a `Config` row with the given media_root for the
-    /// path-traversal test. The bulk handler reads `cfg.media_root`
-    /// once up front when `delete_files=true` and feeds it into
-    /// `cleanup_series_files` for the canonicalize+starts_with guard.
     async fn save_media_root(db: &SqlitePool, media_root: &str) {
         let cfg = crate::models::config::Config {
             media_root: media_root.to_string(),
@@ -845,9 +726,9 @@ mod tests {
             .expect("save config");
     }
 
-    /// "Delete files" without "Remove from Ryokan": the folder and the
-    /// downloads go, the series stays, its episodes read as missing
-    /// again, and its grab history is kept, the blocklist with it.
+    /// "Delete files" without "Remove from Ryokan": the series and its
+    /// grab history (the blocklist with it) stay, its episodes read as
+    /// missing.
     #[tokio::test]
     async fn bulk_delete_files_only_keeps_the_series_and_its_blocklist() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -863,8 +744,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        // No hash on either grab (as for usenet), so no download client
-        // has to be asked.
+        // No hash (as for usenet), so no client is asked.
         for state in ["imported", "failed"] {
             sqlx::query(
                 "INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) \
@@ -889,9 +769,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // A second episode whose quality is pinned. A download going
-        // away leaves such a row alone; a file going away must not, or
-        // the episode keeps reading as on disk.
+        // A pinned episode must be cleared too, or it reads as on disk.
         crate::models::episode_tags::record_grab(
             &pool,
             series_id,
@@ -919,8 +797,7 @@ mod tests {
             series_ids: vec![series_id],
             delete_files: true,
             remove_series: false,
-            // Asked for, and ignored: nothing is removed from the
-            // library, so there is nothing to keep off the sync.
+            // Ignored: nothing is removed from the library.
             add_exclusion: true,
         };
         let Json(outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
@@ -974,12 +851,9 @@ mod tests {
         assert_eq!(exclusions, 0);
     }
 
-    /// Refresh selected is a background job: the answer comes at once,
-    /// and the outcome is the terminal event on the progress id. A
-    /// series that is not there is a failure with a reason, never a
-    /// silent success; an empty list is refused; and a second one
-    /// while the first runs is turned away. (The fetch itself is
-    /// `metadata_sync`'s, covered by tests/metadata_sync_e2e.rs.)
+    /// The answer comes at once and the outcome is the terminal progress
+    /// event. A missing series is a failure with a reason, an empty list
+    /// is refused, and a second job while one runs is turned away.
     #[tokio::test]
     async fn bulk_refresh_runs_in_the_background_and_reports_on_its_progress_id() {
         use axum::extract::Query;
@@ -1052,14 +926,8 @@ mod tests {
         assert_eq!(series_rows, 1);
     }
 
-    /// CVE-shape: pin the `series_canon.starts_with(&media_root_canon)`
-    /// guard for the bulk-delete path. PR #164 review flagged that the
-    /// previous `bulk::delete_one_series` skipped canonicalization
-    /// entirely — a corrupted `folder_name = "../escape"` would have
-    /// `remove_dir_all`'d an arbitrary directory. The shared
-    /// `cleanup_series_files` helper restores the guard; this test
-    /// pins it for bulk so a future regression on either the helper
-    /// or the bulk caller surfaces immediately.
+    /// A corrupted `folder_name = "../escape"` must not delete a folder
+    /// outside the media root.
     #[tokio::test]
     async fn bulk_delete_refuses_traversal_when_resolved_path_escapes_media_root() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1072,10 +940,8 @@ mod tests {
 
         let pool = in_memory_pool().await;
         let series_id = insert_series(&pool, 1001, "Show").await;
-        // Override folder_name to the traversal payload — bypassing
-        // `set_folder`'s `sanitize_folder_name` validator that would
-        // normally reject this. Models a row predating the validator
-        // or one written by a manual SQL edit.
+        // Written by SQL, past `sanitize_folder_name` (an old row or a
+        // hand edit).
         sqlx::query("UPDATE series SET folder_name = ? WHERE id = ?")
             .bind("../escape")
             .bind(series_id)
@@ -1093,10 +959,7 @@ mod tests {
         };
         let Json(outcome) = bulk_delete(axum::extract::State(state), Json(req)).await;
 
-        // Series is still removed from the library DB (user asked to
-        // delete; we honor that), but the partial-cleanup signal
-        // surfaces as a BulkFailure so the user knows files weren't
-        // touched.
+        // The row goes, and the refused folder is reported as a failure.
         assert_eq!(outcome.succeeded.len(), 0);
         assert_eq!(outcome.failed.len(), 1);
         let failure = &outcome.failed[0];
@@ -1111,15 +974,10 @@ mod tests {
             "the row went, and the outcome says so: the card must not stay"
         );
 
-        // Critical: the escape target survived. If the traversal guard
-        // ever flips, this assertion catches it.
         assert!(sentinel.exists(), "escape target sentinel must survive");
         assert!(escape.exists(), "escape dir must survive");
         assert!(media_root.exists(), "media_root must survive");
 
-        // DB row is gone (delete still proceeds despite the partial
-        // cleanup; matches per-row's behavior of going through with
-        // the irreversible step).
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series WHERE id = ?")
             .bind(series_id)
             .fetch_one(&pool)
@@ -1128,9 +986,8 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 
-    /// Dogfood a2 #2. A series removed with its files left behind is
-    /// still removed: the exclusion the user ticked has to be written,
-    /// or the next watch-list sync adds the series back.
+    /// A series removed with its files left behind is still removed, so
+    /// the exclusion is written.
     #[tokio::test]
     async fn bulk_delete_records_the_exclusion_for_a_series_removed_with_leftovers() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1170,8 +1027,7 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_delete_handles_a_repeated_id_once() {
-        // The same id twice used to come back failed (the first pass,
-        // files left behind) and succeeded (the second, no row).
+        // Not "failed" from the first pass and "succeeded" from the second.
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let media_root = tmp.path().join("media");
         std::fs::create_dir(&media_root).unwrap();
@@ -1200,12 +1056,8 @@ mod tests {
         assert_eq!(outcome.failed.len(), 1);
     }
 
-    /// Issue #28 — pin the `respects_seed_rules` skip-client-delete
-    /// branch for the bulk path. Previously `bulk::delete_one_series`
-    /// unconditionally called `client.delete(hash, true)`, which would
-    /// silently violate PT ratio policy for every grab on a 50-series
-    /// bulk delete. The shared helper now honors the flag; this test
-    /// pins it.
+    /// A grab with `respects_seed_rules` is not deleted from its client
+    /// (a private tracker's ratio rules).
     #[tokio::test]
     async fn bulk_delete_honors_seed_rules() {
         use crate::services::download_client::{
@@ -1269,9 +1121,6 @@ mod tests {
 
         let pool = in_memory_pool().await;
         let series_id = insert_series(&pool, 2001, "Show").await;
-        // Two grabs: one with the seed-rule flag set, one without. The
-        // flagged hash must NOT reach client.delete; the unflagged
-        // hash must.
         let kept_hash = "kept-hash-aaa";
         let removed_hash = "removed-hash-bbb";
         crate::test_support::seed_grabbed_torrent(

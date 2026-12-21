@@ -1,17 +1,9 @@
-// Bulk source-key → wire-shape map. Mirrors OVERRIDE_SOURCE_MAP in
-// series.js. Kept duplicated rather than hoisted into base.js because
-// most pages have no need for the override vocabulary; the duplication
-// is short and grep-friendly.
+// Source key to wire shape, a copy of OVERRIDE_SOURCE_MAP in
+// series_config.js (most pages don't need it, so it isn't in base.js).
 //
-// `var` (not `const`) at module scope is deliberate across every per-
-// page JS file: htmx body-swap re-executes the inserted `<script>` tag
-// when the user navigates back to a page they previously visited, but
-// the original declarations still occupy the global scope. A `let` /
-// `const` redeclaration is a *parser-stage* SyntaxError — the whole
-// file is rejected, taking every event listener and
-// `ryokanRegisterPageInit` call with it. `var` redeclares silently so
-// the file evaluates fine on the second pass. The lifecycle helper
-// handles per-page mount / unmount of pollers + listeners.
+// Module scope uses `var`: htmx re-executes this script on a return
+// visit, and a `let`/`const` redeclaration is a parse-time SyntaxError
+// that rejects the whole file.
 var REVIEW_OVERRIDE_SOURCE_MAP = {
     bluray_bdmv: { source: 'BluRay', is_remux: false, is_bdmv: true,  web_kind: '' },
     bluray_remux:{ source: 'BluRay', is_remux: true,  is_bdmv: false, web_kind: '' },
@@ -24,19 +16,13 @@ var REVIEW_OVERRIDE_SOURCE_MAP = {
 };
 
 // ── Bulk actions ────────────────────────────────────────────────────
-// Row checkbox + header "select all" + a sticky action bar that applies
-// a chosen source/resolution to every selected row in one request via
-// /api/library/bulk-manual-override. Rows fade and self-remove on
-// success, matching the single-row flow.
+// Row checkboxes, a header "select all", and a sticky bar that applies a
+// source and resolution to every selected row in one request. Rows that
+// succeed fade out, as in the single-row flow.
 //
-// Mounted via `ryokanRegisterPageInit` so element-bound listeners
-// attach AFTER htmx commits the body swap. A bare IIFE here would
-// race ahead of the swap on hx-boost navs (dynamically-injected
-// `<script src=...>` tags ignore `defer` — they're async by spec
-// — and the script could finish loading before the swap settles
-// → review-bulk-bar / review-select-all not in DOM yet → early
-// return at the null check → bulk action bar silently never wires
-// up until the user F5s).
+// Mounted through `ryokanRegisterPageInit` so it binds after htmx commits
+// the swap: an injected `<script src>` is async and can finish before the
+// swap settles, leaving the bar not yet in the DOM.
 var bindReviewBulkActions = function () {
     const bar = document.getElementById('review-bulk-bar');
     const countEl = document.getElementById('review-bulk-count-n');
@@ -46,12 +32,9 @@ var bindReviewBulkActions = function () {
     const bulkSource = document.getElementById('review-bulk-source');
     const bulkResolution = document.getElementById('review-bulk-resolution');
     if (!bar || !selectAll || !applyBtn) return;
-    // Idempotency guard: ryokanRegisterPageInit's immediate-mount
-    // fires BEFORE htmx.onLoad if the registration arrives after
-    // htmx already finished its initial pass — so the same DOM
-    // could see two mount calls. Without this guard,
-    // selectAll/clearBtn/applyBtn would each get duplicate click
-    // listeners → one click fires the action twice.
+    // Guard: the lifecycle helper's immediate mount can run before
+    // htmx.onLoad mounts the same DOM again, which would double every
+    // click listener.
     if (bar.dataset.ryokanReviewBound === '1') return;
     bar.dataset.ryokanReviewBound = '1';
 
@@ -70,11 +53,8 @@ var bindReviewBulkActions = function () {
         selectAll.indeterminate = n > 0 && n < total;
     }
 
-    // Document-scope delegated listeners: attach ONCE per process
-    // (window-flag guard) so a user nav-loop in/out of the page
-    // doesn't stack handlers. They re-find the live `.review-bulk-bar`
-    // each fire (rather than capturing the mount-time closure refs)
-    // because boost-nav replaces the bar with a fresh node each visit.
+    // Document listeners, bound once per tab. They find the live bar on
+    // each event because every visit brings a fresh bar node.
     if (!window.__ryokanReviewDocListeners) {
         window.__ryokanReviewDocListeners = true;
         document.addEventListener('change', function (ev) {
@@ -96,9 +76,8 @@ var bindReviewBulkActions = function () {
             liveBar.dispatchEvent(new CustomEvent('ryokan-review-refresh'));
         });
     }
-    // Per-mount listener on the live bar so the doc-scope listeners
-    // can fire `refresh()` via a custom event without capturing the
-    // mount-time closure refs.
+    // The document listeners reach the current mount's `refresh()`
+    // through this event.
     bar.addEventListener('ryokan-review-refresh', function () { refresh(); });
 
     selectAll.addEventListener('change', function () {
@@ -145,7 +124,7 @@ var bindReviewBulkActions = function () {
             (data.failed || []).forEach(function (f) {
                 appliedIds.add(f.series_id + ':' + f.episode_number);
             });
-            // Fade out the rows that succeeded. Failed rows stay visible.
+            // Fade out the rows that succeeded; failed rows stay.
             rows.forEach(function (row) {
                 const key = row.dataset.seriesId + ':' + row.dataset.episode;
                 if (appliedIds.has(key)) return;
@@ -156,9 +135,8 @@ var bindReviewBulkActions = function () {
                     refresh();
                     const tbody = document.querySelector('.review-table tbody');
                     if (tbody && tbody.children.length === 0) {
-                        // Swap to the pre-rendered empty-state placeholder
-                        // instead of reloading — a reload would clobber the
-                        // success toast that fired moments ago.
+                        // Show the pre-rendered empty state: a reload
+                        // would wipe the toast.
                         const list = document.querySelector('.review-list');
                         const emptyState = document.getElementById('review-empty-state');
                         if (list) list.hidden = true;
@@ -198,8 +176,6 @@ if (typeof window.ryokanRegisterPageInit === 'function') {
         mount: bindReviewBulkActions,
     });
 } else {
-    // Defensive fallback — if page_lifecycle.js failed to load,
-    // run the bind directly so the page still works (just without
-    // the boost-nav guarantees).
+    // page_lifecycle.js failed to load.
     bindReviewBulkActions();
 }

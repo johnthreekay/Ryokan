@@ -1,18 +1,15 @@
-//! The media server connection (#315). Jellyfin is the first-class
-//! target; Emby and Plex are served by the same client, which knows
-//! three things per kind: how to authenticate, where the server info
-//! lives, and how to ask for a library scan. The module, the
-//! `JellyfinClient` type, `AppState.jellyfin` and the `jellyfin_*`
-//! config columns keep their names (as `jikan` did when its default
-//! moved to Tenrai); `config.media_server_kind` says which server the
-//! URL and key belong to.
+//! The media server connection: Jellyfin, Emby or Plex, by
+//! `config.media_server_kind`. One client knows three things per kind:
+//! how to authenticate, where the server info lives, and how to ask for
+//! a library scan. The module, `JellyfinClient`, `AppState.jellyfin` and
+//! the `jellyfin_*` columns keep their names for all three.
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-/// Which server `config.jellyfin_url` points at. Stored as
-/// `config.media_server_kind`; anything unrecognized is Jellyfin, the
-/// only kind before #315.
+/// Which server `config.jellyfin_url` points at, stored as
+/// `config.media_server_kind`. Anything unrecognized is Jellyfin (the
+/// column's old rows).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MediaServerKind {
     #[default]
@@ -61,15 +58,14 @@ impl MediaServerKind {
     }
 }
 
-/// The files Ryokan leaves in the library for the media server to read
-/// a series by. Ryokan files every AniList entry as a show of its own,
-/// from `S01E01`; the servers ask TMDB or TVDB, where a sequel is a
-/// later season of another show, and without these files they put its
-/// episodes over the first season's or match nothing.
+/// The files Ryokan leaves for the media server to identify a series
+/// by. Ryokan files every AniList entry as its own show from `S01E01`,
+/// while TMDB and TVDB make a sequel a later season of another show:
+/// without these files the server puts its episodes over the first
+/// season's, or matches nothing.
 ///
-/// Decided by the Media Server card's switch and Type
-/// (`config.write_nfo_files`, `config.media_server_kind`). Artwork is
-/// not part of it and is written either way.
+/// Decided by `config.write_nfo_files` and `config.media_server_kind`.
+/// Artwork is written either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataFiles {
     /// `tvshow.nfo`, `season.nfo` and an NFO beside each episode, which
@@ -200,14 +196,11 @@ impl JellyfinClient {
         &self.base_url
     }
 
-    /// The header that carries the key.
-    ///
-    /// Jellyfin: `Authorization: MediaBrowser Token="<key>"`, the scheme
-    /// every Jellyfin 10.x accepts. The legacy `X-Emby-Token` header this
-    /// used to send is off by default since 10.11
-    /// (`EnableLegacyAuthorization`) and answers 401, so every library
-    /// refresh after an import failed on current servers. Emby still
-    /// takes `X-Emby-Token`; Plex takes `X-Plex-Token`.
+    /// The header that carries the key. Jellyfin gets
+    /// `Authorization: MediaBrowser Token="<key>"`: its legacy
+    /// `X-Emby-Token` is off by default since 10.11
+    /// (`EnableLegacyAuthorization`) and answers 401. Emby takes
+    /// `X-Emby-Token`, Plex `X-Plex-Token`.
     fn auth_header(&self) -> (reqwest::header::HeaderName, String) {
         use reqwest::header::{AUTHORIZATION, HeaderName};
         match self.kind {
@@ -284,11 +277,9 @@ impl JellyfinClient {
             .map_err(|_| self.not_this_server())
     }
 
-    /// Asks for the server's own info, which needs the key on every
-    /// kind. Jellyfin's `/System/Info/Public`, which this used to call,
-    /// answers anyone, so a wrong key read as "Connected" while every
-    /// real request failed. Plex's `/identity` is open the same way; its
-    /// root is not.
+    /// Asks for the server's info on a route that needs the key. Don't
+    /// use Jellyfin's `/System/Info/Public` or Plex's `/identity`: they
+    /// answer anyone, so a wrong key would read as "Connected".
     pub async fn test_connection(&self) -> Result<SystemInfo, String> {
         match self.kind {
             MediaServerKind::Jellyfin => self.get("/System/Info").await,
@@ -338,9 +329,8 @@ fn rejected_key(kind: MediaServerKind, status: reqwest::StatusCode) -> Option<St
 
 fn truncate(s: &str) -> String {
     let trimmed = s.trim();
-    // Cut at a character, not a byte: byte 180 inside a multi-byte
-    // character (a Japanese path in a Jellyfin error) panicked
-    // post-processing's library refresh.
+    // Cut at a character, not a byte: a byte cut inside a multi-byte
+    // character panics.
     if let Some((cut, _)) = trimmed.char_indices().nth(180) {
         format!("{}...", &trimmed[..cut])
     } else if trimmed.is_empty() {
@@ -369,40 +359,27 @@ fn normalize_base_url(base_url: &str) -> String {
     }
 }
 
-/// True when `s` (lowercased, scheme-stripped) refers to an address
-/// that warrants plain HTTP instead of HTTPS by default — loopback
-/// names + the three RFC 1918 ranges + the IPv6 loopback.
+/// True when `s` (lowercased, no scheme) is a loopback name, an RFC
+/// 1918 address or the IPv6 loopback, which default to plain HTTP.
 ///
-/// The 172.16.0.0/12 range needs each second-octet enumerated rather
-/// than a `starts_with("172.2")` check: that prefix catches 172.20
-/// through 172.29 (which IS private) but ALSO 172.200 through 172.255
-/// (which is PUBLIC). The pre-fix path mis-classified those public
-/// IPs as local and emitted an `http://172.200.x.x:…` URL — the
-/// Jellyfin API key would then ride a plain-text request to a public
-/// host.
-///
-/// IPv6 loopback handling: only the bracketed form (`[::1]` or
-/// `[::1]:port`) and the bare `::1` exact match count. An earlier
-/// fix tried to also accept `::1:port` (bracketless host:port), but
-/// that prefix mis-matches valid non-loopback addresses like
-/// `::1:abcd:1234` (which expands to `0:0:0:0:0:1:abcd:1234`) —
-/// the same shape as the original 172.x bug. RFC 3986 requires
-/// brackets around an IPv6 host in a URL anyway, so any input that
-/// would lose the bracketless prefix path was already malformed.
+/// Anything looser sends the API key in plain text to a public host:
+/// - 172.16.0.0/12 checks the second octet, because a
+///   `starts_with("172.2")` also matches public 172.200-172.255.
+/// - IPv6 loopback is `[::1]`, `[::1]:port` or exactly `::1`. A
+///   bracketless `::1:port` prefix also matches `::1:abcd:1234`, which
+///   is not loopback (and a URL needs brackets anyway).
 pub(crate) fn is_local_address(lower: &str) -> bool {
     if lower.starts_with("localhost") || lower.starts_with("127.") {
         return true;
     }
-    // IPv6 loopback — bracketed form (`[::1]` / `[::1]:port`) or the
-    // bare `::1` exact literal. See doc comment for why the bracketless
-    // `::1:port` prefix was deliberately dropped.
+    // IPv6 loopback: never a bracketless `::1:` prefix (see above).
     if lower.starts_with("[::1]") || lower == "::1" {
         return true;
     }
     if lower.starts_with("10.") || lower.starts_with("192.168.") {
         return true;
     }
-    // 172.16.0.0/12 — second octet must be 16-31 inclusive.
+    // 172.16.0.0/12: second octet 16 to 31.
     if let Some(rest) = lower.strip_prefix("172.")
         && let Some((second_octet_str, _tail)) = rest.split_once('.').or(Some((rest, "")))
         && let Ok(second_octet) = second_octet_str.parse::<u8>()
@@ -478,15 +455,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_wrong_key_fails_the_test_with_a_clear_message() {
-        // The test used to call /System/Info/Public, which needs no key,
-        // so a made-up key reported "Connected".
+        // A made-up key must not read as "Connected".
         let server = jellyfin_12("k123").await;
         let client = JellyfinClient::new(MediaServerKind::Jellyfin, &server.uri(), "not-the-key");
         let err = client.test_connection().await.expect_err("rejected");
         assert!(err.contains("rejected the API key"), "{err}");
     }
 
-    // ── Emby and Plex (#315) ────────────────────────────────────────
+    // ── Emby and Plex ───────────────────────────────────────────────
 
     /// An Emby server: its routes under `/emby`, the key in
     /// `X-Emby-Token`, and no idea what `Authorization: MediaBrowser` is.
@@ -705,7 +681,7 @@ mod tests {
 
     #[test]
     fn an_unknown_kind_is_jellyfin() {
-        // Rows saved before #315 hold the column default.
+        // Older rows hold the column default.
         for (stored, kind) in [
             ("", MediaServerKind::Jellyfin),
             ("jellyfin", MediaServerKind::Jellyfin),
@@ -733,9 +709,6 @@ mod tests {
 
     #[test]
     fn truncate_handles_empty_input() {
-        // Empty trimmed input gets the "empty response" placeholder so
-        // log lines reading the truncated body have something useful to
-        // surface.
         assert_eq!(truncate(""), "empty response");
         assert_eq!(truncate("   \n\t"), "empty response");
     }
@@ -750,17 +723,16 @@ mod tests {
     fn truncate_caps_long_input_with_ellipsis() {
         let long = "X".repeat(500);
         let got = truncate(&long);
-        // Cap is 180 chars + "..." suffix.
         assert!(got.starts_with(&"X".repeat(180)), "got {got:?}");
         assert!(got.ends_with("..."));
         assert_eq!(got.len(), 183);
     }
 
-    // ── normalize_base_url: the load-bearing private-IP check ────────
+    // ── normalize_base_url: the private-IP check ────────────────────
 
     #[test]
     fn normalize_keeps_explicit_scheme_intact() {
-        // If the user types a scheme, honor it — never override.
+        // A typed scheme is never overridden.
         assert_eq!(
             normalize_base_url("http://my-public.example.com:8096"),
             "http://my-public.example.com:8096"
@@ -769,7 +741,6 @@ mod tests {
             normalize_base_url("https://my.example.com:8096"),
             "https://my.example.com:8096"
         );
-        // Trailing slash gets trimmed even with a scheme.
         assert_eq!(
             normalize_base_url("https://my.example.com/"),
             "https://my.example.com"
@@ -784,9 +755,7 @@ mod tests {
 
     #[test]
     fn normalize_local_addresses_get_http() {
-        // The four canonical local shapes — must default to plain HTTP
-        // since the user is almost certainly running Jellyfin on the
-        // same LAN with no certificate.
+        // A server on the LAN rarely has a certificate.
         for addr in [
             "localhost:8096",
             "127.0.0.1:8096",
@@ -803,9 +772,6 @@ mod tests {
 
     #[test]
     fn normalize_172_16_range_correctly_classified_as_private() {
-        // RFC 1918 specifies 172.16.0.0/12 — second octet 16..=31
-        // inclusive. Each boundary deserves a pin; the loop checks
-        // every value in the range.
         for second in 16..=31 {
             let addr = format!("172.{}.0.5:8096", second);
             assert!(
@@ -818,9 +784,7 @@ mod tests {
 
     #[test]
     fn normalize_172_outside_private_range_classified_as_public() {
-        // The pre-fix bug: `starts_with("172.2")` matched 172.200 through
-        // 172.255 even though those are public. A user with that as
-        // their Jellyfin host would get http://, leaking the API key.
+        // 172.200-172.255 are public: HTTP would leak the key.
         for second in [0, 15, 32, 100, 200, 255] {
             let addr = format!("172.{}.0.5:8096", second);
             assert!(
@@ -833,7 +797,7 @@ mod tests {
 
     #[test]
     fn normalize_public_addresses_default_to_https() {
-        // Conservative: anything we can't prove is local gets HTTPS.
+        // Anything not provably local gets HTTPS.
         for addr in [
             "jellyfin.example.com:8096",
             "8.8.8.8:8096",
@@ -850,9 +814,6 @@ mod tests {
 
     #[test]
     fn normalize_ipv6_loopback_classified_as_private() {
-        // `[::1]` literal form is what `url::Url` round-trips. Some
-        // users type bare `::1` in settings and the input still
-        // resolves to localhost.
         for addr in ["[::1]:8096", "[::1]"] {
             assert!(
                 normalize_base_url(addr).starts_with("http://"),
@@ -864,13 +825,7 @@ mod tests {
 
     #[test]
     fn normalize_ipv6_non_loopback_with_one_hextet_classified_as_public() {
-        // PR #101 review: the earlier fix accepted `::1:port` as a
-        // bracketless loopback shorthand, which over-matched valid
-        // non-loopback IPv6 addresses whose second hextet starts with
-        // `1`. `::1:abcd:1234` expands to `0:0:0:0:0:1:abcd:1234` —
-        // public, not loopback. Pin both that the bracketless input
-        // gets HTTPS now and that the bracketed loopback path still
-        // works.
+        // `::1:abcd:1234` is `0:0:0:0:0:1:abcd:1234`, not loopback.
         for addr in ["::1:abcd:1234", "::1:9000:9000:9000"] {
             assert!(
                 normalize_base_url(addr).starts_with("https://"),

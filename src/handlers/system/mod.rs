@@ -22,28 +22,14 @@ use crate::services::{
     airing_refresh, logger, metadata_sync, post_processing, rss as rss_service, upgrade,
 };
 
-/// Wrap a handler body in a detached `tokio::spawn` so the work runs
-/// to completion even when the client navigates away mid-flight.
+/// Run a handler body in a detached `tokio::spawn`, so a client that
+/// navigates away doesn't cancel it and leave its `scheduled_task_runs`
+/// row at `running`.
 ///
-/// Without this, dropping the request future cancels the body's
-/// `.await` chain in place and the `scheduled_task_runs` row stays at
-/// `last_status = 'running'` until the next process restart — a click-
-/// then-walk-away on Run-now / Sync now / etc. used to corrupt the
-/// scheduled-tasks audit trail. Tokio's `tokio::spawn` decouples the
-/// task lifetime from the JoinHandle lifetime: dropping the handle
-/// (when the request future is dropped) leaves the spawned task
-/// running on the runtime, so `mark_finished` always fires.
-///
-/// One-layer (vs. the three-layer pattern in
-/// `api_rebuild_cached_metadata`): a body panic surfaces as
-/// `Err(JoinError::Panicked)` and `mark_finished` is missed, leaving
-/// the row stuck at running until the next process restart's
-/// `scheduled_tasks::recover_stuck_running` boot pass cleans it up.
-/// Acceptable trade-off for the periodic-refresh / cleanup /
-/// library-classify / etc. family because none of those wrap
-/// user-input parsing or speculative I/O with a realistic panic
-/// site. Use the three-layer shape in `api_rebuild_cached_metadata`
-/// if a new handler does.
+/// One layer only: a panicking body misses `mark_finished`, and the row
+/// stays `running` until `scheduled_tasks::recover_stuck_running` at the
+/// next boot. A body with a realistic panic site should use the
+/// three-layer shape of `api_rebuild_cached_metadata`.
 async fn detached_task<F, T>(future: F) -> Result<T, (StatusCode, String)>
 where
     F: std::future::Future<Output = T> + Send + 'static,
@@ -52,14 +38,8 @@ where
     match tokio::spawn(future).await {
         Ok(t) => Ok(t),
         Err(e) => {
-            // Log loudly on the panic path so the operator has a
-            // breadcrumb in the process logs beyond the eventual
-            // `recover_stuck_running` line at next boot. Without
-            // this, a panic in a spawn body is silent until the
-            // next restart's recovery pass — the row stays at
-            // 'running' for the rest of the current process
-            // lifetime and System → Scheduled Tasks shows no
-            // failure.
+            // Otherwise a panic is silent until the next boot's
+            // recovery pass, and the row shows `running` until then.
             if e.is_panic() {
                 tracing::error!(
                     target: "ryokan::system",
@@ -95,22 +75,18 @@ struct SystemTemplate {
     /// take them (`2026-12-09T19:30`), empty for an open end.
     filter_from: String,
     filter_to: String,
-    /// Numbered Logs pages, `LOG_PAGE_SIZE` rows each, over the active
-    /// filter: the current page (clamped to the last one), how many
-    /// there are, the neighbors for the Newer / Older links, the
-    /// windowed links to render, and the filter as an encoded
-    /// query-string tail every link and the jump box carry.
+    /// Numbered Logs pages over the active filter: the current page
+    /// (clamped to the last), the count, the Newer / Older neighbors, the
+    /// page strip, and the filter as a query-string tail for every link.
     log_page: i64,
     log_pages: i64,
     log_prev_page: Option<i64>,
     log_next_page: Option<i64>,
     log_page_links: Vec<LogPageLink>,
     log_filter_qs: String,
-    /// Mirrors `log_before_id` for the RSS tab — the active cursor
-    /// the user navigated to (drives the "← Newest" link).
+    /// The RSS tab's current cursor (drives the "← Newest" link).
     rss_before_id: Option<i64>,
-    /// Mirrors `log_older_id` for the RSS tab — the next-page cursor
-    /// when there's more history beyond the current page.
+    /// The RSS tab's next-page cursor, when there is older history.
     rss_older_id: Option<i64>,
     categories: Vec<(&'static str, &'static str)>,
     rss_enabled: bool,
@@ -118,30 +94,21 @@ struct SystemTemplate {
     rss_last_run: Option<rss::RssRun>,
     rss_recent: Vec<rss::RssDecision>,
     scheduled_tasks: Vec<scheduled_tasks::ScheduledTaskStatus>,
-    /// Cross-library episodes currently flagged `needs_review`. Only
-    /// populated when `tab == "review"`; empty on every other tab so
-    /// the serial fan-out stays cheap.
+    /// Episodes flagged `needs_review`. Loaded only on the review tab.
     review_entries: Vec<episode_tags::NeedsReviewEntry>,
-    /// Misgrab guardrails: detected misgrabs awaiting Restore or Dismiss;
-    /// populated only when `tab == "misgrabs"`.
+    /// Misgrabs awaiting Restore or Dismiss. Loaded only on that tab.
     misgrab_entries: Vec<crate::models::grabbed_torrents::MisgrabEntry>,
     title_language: String,
-    /// Issue gh-121 — notification provider rows for the System →
-    /// Notifications tab. Empty until the user adds the first one.
-    /// Only populated when `tab == "notifications"`. Each row is
-    /// pre-projected so the template doesn't need to re-deserialize
-    /// `config_json`.
+    /// Notification providers, already projected out of `config_json`.
+    /// Loaded only on the notifications tab.
     notification_providers: Vec<notifications::ProviderView>,
-    /// Per-event matrix view for the inline edit form. When the page
-    /// renders without `?edit_id=`, this is the seed-default-on view
-    /// for a fresh create form. With `?edit_id=N`, this is the loaded
-    /// matrix for that provider.
+    /// The per-event toggles of a new provider's form, defaults on.
     notification_event_toggles: Vec<notifications::EventToggleView>,
-    /// Recycle bin (#123) refused a delete because the bin isn't writable
-    /// (`recycle::RECYCLE_UNWRITABLE`); renders the top-of-page banner.
-    /// Flag only, no probe: this page shouldn't wake a spun-down disk.
+    /// The recycle bin refused a delete because it isn't writable
+    /// (`recycle::RECYCLE_UNWRITABLE`). A flag, not a probe: this page
+    /// shouldn't wake a spun-down disk.
     recycle_unwritable: bool,
-    /// System → Backup (#126). Only populated when `tab == "backup"`.
+    /// Loaded only on the backup tab.
     backup: Option<backup::BackupTabView>,
 }
 
@@ -158,10 +125,8 @@ pub struct SystemQuery {
     to: Option<String>,
     message: Option<String>,
     error: Option<String>,
-    /// Cursor for "Older →" pagination on the RSS tab. When set,
-    /// the query fetches entries with `id < before_id`. Omitted on
-    /// the first page so the user always lands on the newest
-    /// entries.
+    /// RSS tab "Older →" cursor: entries with `id < before_id`. Absent on
+    /// the first page.
     before_id: Option<i64>,
     /// 1-based page of the Logs tab (numbered pages over the active
     /// filter). Missing or below 1 is the first page; past the last
@@ -272,18 +237,12 @@ pub fn section_name(tab: &str) -> &'static str {
     }
 }
 
-/// Apply the `+1-fetch` cursor pagination contract: the model fetched
-/// `page_size + 1` rows, this helper truncates the extra one and
-/// returns its now-last entry's id as the cursor for the next page.
-/// `None` means "no older page" — either the dataset was smaller
-/// than `page_size + 1`, or the model returned exactly `page_size`
-/// (no extra row, no next page).
+/// Cursor pagination over a `page_size + 1` fetch: drop the extra row and
+/// return the last kept entry's id as the next cursor, `None` when there
+/// is no older page.
 ///
-/// The strict `> page_size` (not `>=`) is the load-bearing
-/// invariant: a `>=` here would return a non-empty cursor on the
-/// last page, the user would click "Older" and see an empty page.
-/// Pinned by `truncate_to_page_returns_none_at_exact_page_size`
-/// and `truncate_to_page_returns_some_when_extra_row_present`.
+/// The check is strict `> page_size`: `>=` would offer an "Older" link on
+/// the last page that leads to an empty one.
 fn truncate_to_page<T, F: Fn(&T) -> i64>(
     mut entries: Vec<T>,
     page_size: usize,
@@ -305,9 +264,8 @@ pub async fn system_page(
     Query(mut params): Query<SystemQuery>,
 ) -> Response {
     let tab = normalize_system_tab(params.tab.clone());
-    // An address that names a section System does not have
-    // (`?tab=general`, or a retired one from an old bookmark) goes on
-    // to the address of the section it would show, as on Settings.
+    // An unknown or retired `?tab=` redirects to the section it would
+    // show, as on Settings.
     if params.tab.as_deref().is_some_and(|asked| asked != tab) {
         return crate::handlers::responses::htmx_aware_redirect(
             is_htmx,
@@ -328,11 +286,9 @@ pub async fn system_page(
         .as_deref()
         .and_then(|t| log::time_bound(t, false));
     let log_to = params.to.as_deref().and_then(|t| log::time_bound(t, true));
-    // A bound is `YYYY-MM-DD HH:MM:SS`; the page links carry it whole,
-    // with a `T`. Cut to the minute (for the two fields the page once
-    // had), a range given to the second was read back by `time_bound`
-    // as the end of that minute on every later page, so page 2 covered
-    // up to 59 seconds more than page 1.
+    // A bound is `YYYY-MM-DD HH:MM:SS` and the page links carry it whole
+    // (with a `T`). Don't cut it to the minute: `time_bound` reads a
+    // minute as its end, so later pages would cover up to 59 s more.
     let for_field = |bound: &Option<String>| {
         bound
             .as_deref()
@@ -342,10 +298,7 @@ pub async fn system_page(
     let filter_from = for_field(&log_from);
     let filter_to = for_field(&log_to);
 
-    // Fan out every independent lookup in parallel. The previous code ran
-    // these six queries sequentially — the wall time was the sum of all
-    // RTTs. With `tokio::join!` each future races on its own pool
-    // connection and the handler waits on the slowest one only.
+    // Independent lookups run in parallel under `tokio::join!`.
     let log_page_requested = params.page.unwrap_or(1).max(1);
     let log_query = log::LogQuery {
         level: Some(filter_level.clone()),
@@ -378,9 +331,8 @@ pub async fn system_page(
     let rss_before_id = params.before_id;
     let rss_recent_fut = async {
         if tab == "rss" {
-            // Same +1 trick the logs query uses: fetch one extra row
-            // so we can tell whether "Older →" should render without
-            // a separate COUNT query. Truncated below.
+            // One extra row tells whether "Older →" renders
+            // (`truncate_to_page` below).
             rss::recent_decisions_paginated(&state.db, 201, rss_before_id)
                 .await
                 .unwrap_or_default()
@@ -427,12 +379,9 @@ pub async fn system_page(
             Vec::new()
         }
     };
-    // Issue gh-121 — Notifications tab. Only loads when the user is
-    // viewing this tab so the join below stays cheap on every other
-    // tab. Edit-target resolution moved to the modal-fetch endpoint
-    // (`GET /system/notifications/{id}/edit-form`) when the card+modal
-    // frontend landed, so this future just loads the provider list +
-    // the default-on matrix seed for the create-form path.
+    // Notifications tab only: the provider list and the default toggles of
+    // a new provider's form. Editing loads through
+    // `GET /system/notifications/{id}/edit-form`.
     let notification_payload_fut = async {
         if tab == "notifications" {
             let providers = notifications::load_provider_views(&state.db).await;
@@ -511,11 +460,6 @@ pub async fn system_page(
         .as_ref()
         .map(|c| c.title_language.clone())
         .unwrap_or_else(|| "english".to_string());
-    // Pagination cursor handling: the query asked for `limit + 1` so
-    // we can detect whether an "Older" page exists without a separate
-    // COUNT. If we got the extra row, drop it and stash the oldest
-    // visible row's id as the `before_id` for the next page; if we
-    // got fewer than the limit, this is the last page.
     // Numbered pages over the filtered count. A page past the end (a
     // stale link after entries were pruned) lands on the last page,
     // which means one more query for that rare case.
@@ -760,11 +704,7 @@ pub async fn api_logs_poll(
         .as_deref()
         .and_then(|t| log::time_bound(t, false));
     let to = params.to.as_deref().and_then(|t| log::time_bound(t, true));
-    // Level + category are pushed into SQL via entries_after so the
-    // 3s poll only materializes matching rows. The old path pulled
-    // 100 rows per tick and filtered in memory — fine functionally
-    // but wasteful when a narrow filter (e.g. level=error) matched
-    // nothing in a quiet window.
+    // Filters are applied in SQL, so the 3 s poll reads only matching rows.
     let entries = log::entries_after(
         &state.db,
         after_id,
@@ -788,11 +728,9 @@ struct LogRowsPartial {
 }
 
 /// `GET /system/logs/rows`: the entries newer than `after` that match
-/// the page's filters, as table rows, newest first. Empty when there
-/// are none. `/api/logs/poll` is the same query as JSON.
-///
-/// The Logs tab's live poll used to take that JSON and build each row
-/// in script, a second copy of the row beside the template's.
+/// the page's filters, as table rows, newest first. `/api/logs/poll` is
+/// the same query as JSON. Rendered server-side so the row markup lives
+/// only in the template.
 pub async fn logs_rows(
     State(state): State<AppState>,
     Query(params): Query<LogPollQuery>,
@@ -814,41 +752,20 @@ pub async fn logs_rows(
 pub async fn api_rebuild_cached_metadata(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    // Detach the sweep from the request handler's lifetime. Previously
-    // this was a direct `.await` on the sweep future — so when the
-    // client navigated away mid-rebuild, Axum dropped the handler
-    // future and cancellation propagated into the loop, stopping the
-    // rebuild partway through with no trace other than a browser-side
-    // `NetworkError when attempting to fetch resource.` bubbling back
-    // into the logs via the client's error toast.
+    // Detached, so a client that navigates away doesn't cancel the
+    // rebuild partway. Three layers of `tokio::spawn`. The outer one owns
+    // `mark_finished` and the response, and is kept trivial so the
+    // `scheduled_task_runs` row always leaves `running`, even if the
+    // middle layer panics. The middle one owns `mark_started` and runs the
+    // inner task. The inner one is the sweep, and its panic is folded
+    // into the middle's result.
     //
-    // Three layers of `tokio::spawn`:
-    //   - **Outer** task owns `mark_finished` + translates the middle
-    //     task's outcome into the HTTP response. Its body is
-    //     maximally simple — one spawn, one await returning Result,
-    //     one match, one DB update — so the `scheduled_task_runs`
-    //     row is guaranteed to exit `last_status = 'running'` even
-    //     if the middle layer panics in a code path we didn't
-    //     anticipate (bad future arm in a match, a panic inside
-    //     `mark_started`, etc.).
-    //   - **Middle** task owns `mark_started` and the inner rebuild
-    //     orchestration. Any panic here surfaces as `Err(JoinError)`
-    //     on the outer's `.await` and gets translated to a terminal
-    //     `"error"` status by the outer.
-    //   - **Inner** task runs the actual sweep; its JoinError (on
-    //     panic) is caught by the middle task and folded into its
-    //     own result so the outer sees a single combined outcome.
+    // The task key is `metadata_rebuild`, not `metadata_refresh`, so the
+    // rebuild and the scheduled refresh keep separate audit rows.
     //
-    // Distinct task key (`metadata_rebuild`, not the shared
-    // `metadata_refresh`) so the manual full-rebuild doesn't overwrite
-    // the scheduled 12h `refresh_all_series_metadata` status row
-    // when the two overlap — they're semantically different
-    // operations and the audit trail for each should stand alone.
-    // Probe the sweep lock before writing a `running` row, so a click
-    // during the 12h refresh (or a double-fired button, #235) answers
-    // "already running" instead of a second sweep over the same rows.
-    // The sweep takes the lock itself; this only keeps the audit row
-    // and the toast honest.
+    // The lock is probed before the `running` row is written, so a click
+    // during a sweep answers "already running". The sweep takes the lock
+    // itself. This only keeps the audit row and the toast honest.
     if metadata_sync::METADATA_SWEEP_LOCK.try_lock().is_err() {
         return Ok(Json(serde_json::json!({
             "ok": false,
@@ -894,8 +811,7 @@ pub async fn api_rebuild_cached_metadata(
             // probe above and the spawn: nothing was rebuilt.
             Ok(Ok(Err(busy))) => ("warn", busy.clone(), Some(Err(busy))),
             Ok(Err(join_err)) => {
-                // Inner panicked. The middle task caught it and
-                // bubbled it up cleanly.
+                // Inner panicked.
                 let kind = if join_err.is_panic() {
                     "panicked"
                 } else {
@@ -904,10 +820,7 @@ pub async fn api_rebuild_cached_metadata(
                 ("error", format!("rebuild sweep {kind}: {join_err}"), None)
             }
             Err(join_err) => {
-                // Middle itself panicked — e.g. `mark_started`
-                // internals, or something between the nested
-                // spawns. Still mark the run finished so the
-                // status row exits `running`.
+                // Middle panicked. Still mark the run finished.
                 let kind = if join_err.is_panic() {
                     "panicked"
                 } else {
@@ -932,11 +845,8 @@ pub async fn api_rebuild_cached_metadata(
     })?;
 
     let Some(outcome) = payload else {
-        // Inner panicked — we already wrote an "error" row into
-        // scheduled_task_runs so operators can see what happened.
-        // Surface a 500 to the client (on the happy path where they
-        // stayed on the page) so they don't think it silently
-        // succeeded.
+        // A panic: the "error" row is written. Answer 500 so a client
+        // still on the page doesn't read it as success.
         return Err((
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "Rebuild task panicked; see scheduled tasks for details.".to_string(),
@@ -1046,10 +956,7 @@ pub async fn api_logs_clear(
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
-/// Query for the log-export endpoint. `range` selects a quick preset
-/// or `all` for everything. Date-range support could land later via
-/// explicit `since` / `until` ISO timestamps; the preset form covers
-/// the common cases (recent debugging, weekly snapshot for support).
+/// Query for the log-export endpoint.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct LogExportQuery {
     /// `today` / `7d` / `30d` / `all`. Anything else coerces to `all`
@@ -1083,16 +990,12 @@ pub async fn api_logs_export(
     use axum::http::{HeaderMap, HeaderValue, header};
     use axum::response::IntoResponse;
 
-    // Map the range preset to a SQL date filter. SQLite's
-    // `datetime('now', '-N days')` keeps the cutoff comparison cheap
-    // and lets the index on `timestamp` do its job.
+    // `datetime('now', '-N days')` lets the `timestamp` index do the work.
     let (since_clause, since_label): (&str, &str) = match q.range.as_str() {
         "today" => ("timestamp >= datetime('now', 'start of day')", "today"),
         "7d" => ("timestamp >= datetime('now', '-7 days')", "7d"),
         "30d" => ("timestamp >= datetime('now', '-30 days')", "30d"),
-        // Anything else (including empty / malformed) falls through
-        // to the unbounded "all" — better to return more data than
-        // none on a typo.
+        // Unknown or empty: everything, rather than nothing on a typo.
         _ => ("1=1", "all"),
     };
 
@@ -1106,13 +1009,9 @@ pub async fn api_logs_export(
             .await
             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Tab-separated with a header row. Embedded tabs / newlines / CRs
-    // in the message or detail body are escaped to spaces so each entry
-    // stays on a single line — matters for grep / awk consumption. CR
-    // is in the escape set defensively: tracing output realistically
-    // never contains one, but a panic message or external-service
-    // error round-tripped through `logger::*` could, and a bare \r
-    // makes some line-oriented tools treat it as a record separator.
+    // Tab-separated with a header row. Tabs, newlines and CRs in a message
+    // or detail become spaces so each entry stays on one line for grep and
+    // awk (a bare \r reads as a record separator to some tools).
     let mut body = String::with_capacity(rows.len() * 128);
     body.push_str("timestamp\tlevel\tcategory\tmessage\tdetail\n");
     for (ts, level, category, message, detail) in &rows {
@@ -1121,10 +1020,8 @@ pub async fn api_logs_export(
         body.push_str(&format!("{ts}\t{level}\t{category}\t{m}\t{d}\n"));
     }
 
-    // Dated filename so a user downloading multiple snapshots doesn't
-    // overwrite earlier ones. Use the UTC date — local-time
-    // formatting would be misleading since the timestamps inside the
-    // file are SQLite-default UTC.
+    // Dated so snapshots don't overwrite each other. UTC, like the
+    // timestamps inside.
     let date = crate::services::datetime::format_date(crate::services::datetime::today());
     let filename = format!("ryokan-logs-{date}-{since_label}.tsv");
 
@@ -1140,16 +1037,9 @@ pub async fn api_logs_export(
     Ok((headers, body).into_response())
 }
 
-/// Payload for the client-side log ingestion endpoint. Every in-app toast
-/// (fired via `window.ryokanToast` in `base.html`) hits this endpoint so
-/// the notification persists in the Logs tab after the transient toast
-/// fades. Toasts are user-facing so mapping is straightforward:
-///   kind `info`/`success` → LogLevel::Info
-///   kind `warn`           → LogLevel::Warn
-///   kind `error`          → LogLevel::Error
-/// The `category` string is looked up against `LogCategory::from_str`
-/// and falls back to `System` when the caller doesn't specify or passes
-/// a value outside the known set.
+/// A toast from `window.ryokanToast`, kept in the Logs tab after it fades.
+/// `kind` `warn` and `error` map to those levels, anything else to Info.
+/// An unknown or missing `category` is `System`.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct ClientLogForm {
     pub kind: String,
@@ -1158,12 +1048,9 @@ pub struct ClientLogForm {
     pub body: Option<String>,
 }
 
-// Field-length and rate-limit caps for `/api/logs/client`. The endpoint
-// is behind cookie auth + same-origin CSRF, so the threat model is a
-// buggy/runaway client (or a curious user with devtools open) flooding
-// the logs table — not a malicious unauthenticated attacker. The single
-// global window is sufficient for a self-hosted single-user PVR; it
-// would need to be per-session for a multi-tenant deployment.
+// Caps for `/api/logs/client`. It sits behind cookie auth and CSRF, so
+// these guard against a runaway client flooding the logs table. One
+// global window is enough for a single-user app.
 const CLIENT_LOG_TITLE_MAX: usize = 512;
 const CLIENT_LOG_BODY_MAX: usize = 4096;
 const CLIENT_LOG_RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -1182,11 +1069,9 @@ fn check_client_log_rate() -> bool {
     )
 }
 
-/// Pure sliding-window rate-limit check, factored out of
-/// `check_client_log_rate` so the policy is testable without poking
-/// the process-wide `CLIENT_LOG_HITS` static. Drops timestamps older
-/// than `window` from the front of `hits`, then admits the event if
-/// the remaining count is under `max`. On admission, records `now`.
+/// Sliding-window check behind `check_client_log_rate`, apart from the
+/// static so it can be tested. Admits (and records `now`) when fewer than
+/// `max` hits remain inside `window`.
 fn admit_log_event(
     hits: &mut VecDeque<Instant>,
     now: Instant,
@@ -1267,9 +1152,8 @@ pub async fn api_rss_sync(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     detached_task(async move {
-        // Asked before the row is touched, as the upgrade search's Run
-        // now does: a Sync now during the scheduled sync marked the task
-        // started and then wrote `error` over the running sync's row.
+        // Checked before the row is touched, or a Sync now during the
+        // scheduled sync writes `error` over the running sync's row.
         if rss_service::is_running() {
             return Err((
                 axum::http::StatusCode::CONFLICT,
@@ -1353,8 +1237,7 @@ pub async fn api_force_metadata_refresh(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     detached_task(async move {
-        // Same probe as the rebuild: a refresh during a rebuild (or the
-        // 12h tick) answers "already running" instead of queuing.
+        // As in the rebuild: answer "already running" instead of queuing.
         if metadata_sync::METADATA_SWEEP_LOCK.try_lock().is_err() {
             return Ok::<_, (StatusCode, String)>(Json(serde_json::json!({
                 "ok": false,
@@ -1412,10 +1295,8 @@ pub async fn api_force_airing_refresh(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     detached_task(async move {
-        // try_lock so a manual trigger during the 12h scheduled
-        // tick returns "already running" rather than queuing —
-        // mirrors the rss_sync / external_sync / upgrade_search
-        // shapes.
+        // try_lock: a click during the scheduled tick answers "already
+        // running" rather than queuing.
         let Ok(_guard) = airing_refresh::AIRING_REFRESH_LOCK.try_lock() else {
             return Ok::<_, (StatusCode, String)>(Json(serde_json::json!({
                 "ok": false,
@@ -1506,12 +1387,8 @@ pub async fn api_force_external_sync(
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     use crate::services::external_sync;
 
-    // Bail early when no account is linked — the user otherwise gets
-    // a confusing "no-op success" toast since `tick_once_or_busy`
-    // returns Ok(empty summary) on the no-account branch. Pre-spawn:
-    // `has_linked_account` is one fast indexed query, no point burning
-    // a `tokio::spawn` round-trip just to bounce on the no-account
-    // path.
+    // With no linked account `tick_once_or_busy` returns an empty Ok,
+    // which would toast a misleading success.
     let has_linked = external_sync::has_linked_account(&state.db).await;
     if !has_linked {
         return Err((
@@ -1524,17 +1401,9 @@ pub async fn api_force_external_sync(
         ));
     }
 
-    // Detach the actual sync from the request future. `tick_once_or_busy`
-    // can take 30s+ on a large list with the per-entry merge step, so a
-    // user who clicks Run-now and tabs away should still see the row
-    // exit `running` once the sync completes.
-    //
-    // mark_started is deferred until we know we actually have a tick to run
-    // (i.e. tick_once_or_busy didn't immediately bounce on the in-flight
-    // lock). Otherwise a Run-now click during a supervised tick would
-    // momentarily clobber `last_started_at` on the row before the busy
-    // error path's mark_finished overwrote it again, which would surface
-    // as a stale-then-correct flash on the next page load.
+    // Detached: a sync of a large list can take 30 s or more. The row is
+    // stamped only once a tick has run, so a click refused as busy doesn't
+    // overwrite the running tick's `last_started_at`.
     detached_task(async move {
         match external_sync::tick_once_or_busy(&state).await {
             Ok(summary) => {
@@ -1583,11 +1452,9 @@ pub async fn api_force_post_processing(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     detached_task(async move {
-        // Asked before the row is touched, as the metadata refresh
-        // does. `run_once` returns at once when a pass holds the lock
-        // (a pack's import, an ffprobe at its limit), and this used to
-        // stamp the row `ok` and answer "run completed" with nothing
-        // run.
+        // Checked before the row is touched: `run_once` returns at once
+        // when a pass holds the lock, which would read as "run completed"
+        // with nothing run.
         if post_processing::POST_PROC_LOCK.try_lock().is_err() {
             return Ok::<_, (StatusCode, String)>(Json(serde_json::json!({
                 "ok": false,
@@ -1630,12 +1497,8 @@ pub async fn api_force_library_classify(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     detached_task(async move {
-        // try_lock the process-wide LIBRARY_CLASSIFY_LOCK so a
-        // Run-now click during the supervised 6h tick (which also
-        // holds the lock) returns a friendly busy message instead
-        // of interleaving and flipping the scheduled-tasks row's
-        // status between the two writers. Same shape as
-        // `tick_once_or_busy` for external_sync.
+        // try_lock: a click during the scheduled tick answers busy
+        // instead of two writers flipping the task row's status.
         let _guard = match post_processing::LIBRARY_CLASSIFY_LOCK.try_lock() {
             Ok(g) => g,
             Err(_) => {
@@ -1697,9 +1560,8 @@ pub async fn api_force_upgrade_search(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     detached_task(async move {
-        // Asked before the row is touched: a Run now during the daily
-        // search used to mark the task started, be refused the lock,
-        // and write `error` over the row of the search still going.
+        // Checked before the row is touched, or a click during the
+        // scheduled search writes `error` over the running search's row.
         if upgrade::is_running() {
             return Ok(Json(serde_json::json!({
                 "ok": false,
@@ -1739,13 +1601,8 @@ pub async fn api_force_upgrade_search(
     .await?
 }
 
-/// Wrapper for the `/api/system/tasks` response so OpenAPI / Swagger
-/// can describe the actual `{ "tasks": [...] }` shape rather than an
-/// opaque `serde_json::Value`. Pre-this-shape the path's `body =`
-/// declaration was `serde_json::Value`, which Swagger UI rendered as
-/// "any JSON" — clients reading the spec couldn't see the entry
-/// fields. Reviewer caught this; mirror Sonarr's habit of typed
-/// response wrappers.
+/// The `/api/system/tasks` response, typed so the OpenAPI spec shows its
+/// fields.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct SystemTasksResponse {
     pub tasks: Vec<crate::services::task_registry::TaskSnapshot>,

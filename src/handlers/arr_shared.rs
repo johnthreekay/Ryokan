@@ -1,16 +1,6 @@
-//! DTOs shared between the Sonarr and Radarr compat shims.
-//!
-//! The two shims duplicated these six structs before Phase 4. They're
-//! hoisted here so the wire-level JSON schema stays in one place —
-//! if Seerr's validator suddenly starts requiring a new field on
-//! `SystemStatus`, we add it once and both shims inherit the fix.
-//!
-//! What's NOT in here: RootFolder (Sonarr has `total_space` but Radarr
-//! has `accessible: bool` instead — genuinely different shapes), the
-//! main `SonarrSeries` / `RadarrMovie` payloads (large, structurally
-//! very different), and the Add / Update request bodies (Sonarr has
-//! `seasons`, Radarr has `minimumAvailability` — different fields
-//! per resource).
+//! DTOs shared between the Sonarr and Radarr compat shims, so a wire
+//! change lands in both. Root folders, the series / movie payloads and
+//! the add bodies differ per shim and live with each.
 
 use serde::{Deserialize, Serialize};
 
@@ -61,20 +51,14 @@ pub struct SystemStatus {
 }
 
 impl SystemStatus {
-    /// Fake-Sonarr / fake-Radarr status payload. Material fields:
-    /// `app_name` (Seerr's indicator-pill text), `os_name` (Seerr's
-    /// path-separator inference for `root_folder_path` validation),
-    /// `start_time` (the connected app's uptime as Seerr's UI
-    /// displays it — pass `state.start_time` so it reflects actual
-    /// process boot rather than a hardcoded long-stale timestamp).
+    /// Sonarr-shaped status payload. The fields Seerr reads: `app_name`
+    /// (its status pill), `os_name` (path separator for root-folder
+    /// checks) and `start_time` (uptime; pass `state.start_time`).
     pub fn default_with_name(app_name: &str, start_time: time::UtcDateTime) -> Self {
         Self {
-            // Sonarr v4 is the current line; the Radarr override below
-            // bumps to a v6 string. Seerr uses `app_name` for its UI
-            // pill and `os_name` for path-separator inference, but
-            // doesn't version-gate its v3 API client off this string.
-            // Bump these alongside upstream Sonarr / Radarr stable
-            // releases so the indicator in Seerr reads as up-to-date.
+            // A current Sonarr v4 release (the Radarr shim overrides it
+            // with a v6 one). Seerr doesn't gate on it; bump it with
+            // upstream releases so Seerr shows a current version.
             version: "4.0.17.2952".to_string(),
             build_time: "2024-01-01T00:00:00Z".to_string(),
             is_debug: false,
@@ -123,8 +107,7 @@ pub struct TagBody {
     pub label: Option<String>,
 }
 
-/// Shared `?term=` query shape for `/series/lookup` (Sonarr) and
-/// `/movie/lookup` (Radarr). Same field, same Seerr call pattern.
+/// `?term=` for `/series/lookup` (Sonarr) and `/movie/lookup` (Radarr).
 #[derive(Deserialize)]
 pub struct LookupQuery {
     pub term: String,

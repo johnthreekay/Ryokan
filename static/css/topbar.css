@@ -1,9 +1,6 @@
-/* topbar.css: the app shell. A fixed top bar, a left sidebar that is
-   docked above 900px and a drawer at and below it, and the inset the
-   page content needs to sit beside the docked sidebar. The markup is
-   in templates/base.html; the drawer's open / close handler is in
-   static/js/base.js. The widths come from `--topbar-h`,
-   `--sidebar-w` and `--shell-inset` in base.css's `:root`. */
+/* The app shell: a fixed top bar, a sidebar docked above 900px and a
+   drawer at and below it. Sizes come from `--topbar-h`, `--sidebar-w`
+   and `--shell-inset` in base.css. */
 
 body {
     padding-left: var(--shell-inset);
@@ -20,17 +17,14 @@ body {
     gap: 16px;
     height: var(--topbar-h);
     padding: 0 24px 0 0;
-    /* The shell's own fill, the one the sidebar and the page toolbar
-       have, so the three read as one frame around the page. Solid like
-       theirs: it was 92% of it over a blur, and the page showed
-       through the top bar alone. */
+    /* The sidebar's and page toolbar's fill, so the three read as one
+       frame. Solid: a translucent bar let the page show through. */
     background: var(--bg-card);
     border-bottom: 1px solid var(--border);
 }
 
-/* The brand: the mark (`.brand-mark`, base.css) and the name in
- * Murecho 600, tracked 0.05em. Centered on each other, because the
- * mark is taller than the letters. */
+/* The mark and the name, centered on each other: the mark is taller
+ * than the letters. */
 .nav-brand {
     display: inline-flex;
     align-items: center;
@@ -49,16 +43,14 @@ body {
     line-height: 1;
 }
 
-/* In the top bar the brand takes the sidebar's width, so the search
-   box starts where the page content does. */
+/* The sidebar's width, so the search box starts where the content does. */
 .topbar .nav-brand {
     flex-shrink: 0;
     width: var(--sidebar-w);
     padding-left: 24px;
 }
 
-/* The toolbar field recipe (32px at 13px), centered in the space
-   between the brand and the account actions. */
+/* The toolbar field recipe (32px at 13px). */
 .topbar-search {
     flex: 1 1 200px;
     min-width: 0;
@@ -73,23 +65,18 @@ body {
     font-size: 13px;
 }
 
-/* On a phone the box is 16px like every other field there (base.css).
-   iOS zooms the whole page when a field under 16px takes the focus,
-   and the rule above, more specific than the phone one, kept this box
-   at 13px. */
+/* 16px on a phone: iOS zooms the page when a field under 16px takes
+   focus, and the rule above outranks base.css's phone rule. */
 @media (max-width: 640px) {
     .topbar-search .settings-input {
         font-size: 16px;
     }
 }
 
-/* The dropdown under the search box (partials/shell/search_results.html,
-   swapped in by htmx as the user types). An empty body means nothing
-   to show, so the box itself disappears with `:empty`. Its z-index
-   only orders it inside `.topbar`, which is a stacking context of its
-   own: the drawer and its scrim still paint over it, which is fine
-   because opening the drawer takes a click outside the box, and that
-   closes the dropdown. */
+/* The search dropdown, hidden by `:empty` when htmx swaps in nothing.
+   Its z-index only orders it inside `.topbar`'s stacking context, so
+   the drawer paints over it. Fine: opening the drawer is a click
+   outside, which closes the dropdown. */
 .topbar-search {
     position: relative;
 }
@@ -185,40 +172,26 @@ body {
     flex-shrink: 0;
 }
 
-/* Logout is an icon button (the `.btn-icon` recipe in forms.css gives
-   it its size, its flat look and the block under the pointer). It
-   submits the hidden POST form through its `form` attribute, and it
-   is in the top bar at every width: the drawer has no Logout of its
-   own. */
+/* Logout stays in the top bar at every width: the drawer has none. */
 .nav-logout {
     flex-shrink: 0;
     margin-right: var(--topbar-icon-pull);
 }
 
-/* The icon at either end of the top bar stands at the page's margin,
-   where the page toolbar's title and tools and the content's cards
-   start and end (24px; 16px on a phone). The button around the icon is
-   wider than it (32px, or the tap size), so it is pulled out past the
-   margin by half the difference, as a page toolbar's outermost flat
-   button is: what lines up is the thing that is drawn. The drawer
-   layout's bar had a padding of its own instead (12px) with the
-   buttons inside it, so the icons were 25px in under a finger and 19px
-   under a mouse whatever the page's margin was: in line with the page
-   on a tablet, and 9px inside it on a phone, where the title, the
-   tools and the cards all move out to 16px. */
+/* The icon at either end stands at the page's margin (24px, 16px on a
+   phone), lined up with the toolbar and the cards. The button is wider
+   than its icon (32px, or the tap size), so it is pulled out by half
+   the difference: what lines up is what is drawn. */
 .topbar {
     --topbar-icon: 18px;
     --topbar-icon-pull: calc((var(--topbar-icon) - max(32px, var(--tap, 0px))) / 2);
 }
 
-/* A page's own toolbar: a bar across the area beside the sidebar,
-   directly under the top bar, holding the page's title, its primary
-   action and its tools (the library page uses it; Sonarr puts a page's
-   tools in the same place). It is the first thing inside `.content`,
-   whose top padding leaves 32px under the top bar: the negative top
-   margin closes that gap, and the width and left margin are the
-   `.detail-banner` breakout, so it bleeds across the area beside the
-   sidebar. Sticky, so the tools stay reachable down a long grid. */
+/* A page's own toolbar (title, primary action, tools), directly under
+   the top bar. The negative top margin closes `.content`'s top padding,
+   and the width and left margin are the `.detail-banner` breakout, so
+   it spans the area beside the sidebar. Sticky, so the tools stay
+   reachable down a long grid. */
 .page-toolbar {
     position: sticky;
     top: var(--topbar-h);
@@ -231,9 +204,8 @@ body {
     width: var(--bleed-w);
     margin: -32px 0 24px calc(50% - var(--bleed-w) / 2);
     padding: 8px 24px;
-    /* With the tap size a button in the bar is 44px, and the bar is
-       still `--page-toolbar-h`: the padding gives way. Everything that
-       sticks under the bar is placed by that height. */
+    /* With 44px tap buttons the padding gives way, so the bar stays
+       `--page-toolbar-h`: whatever sticks under it is placed by that. */
     padding-block: min(8px, calc((var(--page-toolbar-h) - 1px - var(--tap, 0px)) / 2));
     background: var(--bg-card);
     border-bottom: 1px solid var(--border);
@@ -249,13 +221,10 @@ body {
     white-space: nowrap;
 }
 
-/* A page that is not the library grid, the series page or a tabbed
-   section (Library's sub-pages, Search, Calendar, Wanted, Activity) is
-   the page toolbar with the page's name in it, then `.subpage`. Its
-   content starts at the toolbar's left edge, which is the library
-   grid's, not in a centered column, so moving between pages does not
-   shift the content sideways. `.subpage-narrow` keeps a form or a
-   table to the reading width the centered column had. */
+/* A plain page (not the library grid, the series page or a tabbed
+   section): its content starts at the toolbar's left edge, like the
+   library grid's, so moving between pages does not shift it sideways.
+   `.subpage-narrow` keeps a form or table to a reading width. */
 .content:has(> .subpage) {
     max-width: none;
 }
@@ -264,29 +233,23 @@ body {
     max-width: 1052px;
 }
 
-/* A toolbar button carries an icon beside its label. The buttons are
-   the flat variant (`.btn-flat` in forms.css): words and icons at
-   rest, a faint block under the one being pointed at. */
+/* Toolbar buttons are `.btn-flat` with an icon beside the label. */
 .page-toolbar .btn {
     display: inline-flex;
     align-items: center;
     gap: 6px;
 }
 
-/* A menu button while its menu is narrowing or changing the page
-   (the library's Filter with a filter on). The `:hover` selector is
-   there to outrank the flat variant's hover color, which forms.css
-   sets later in the cascade at the same weight. */
+/* A menu button whose menu is in effect (Filter with a filter on). The
+   `:hover` selector outranks the flat hover color, which forms.css sets
+   later at the same weight. */
 .page-toolbar [data-menu-trigger].active,
 .page-toolbar [data-menu-trigger].active:hover {
     color: var(--accent);
 }
 
-/* The group held against the right edge: what changes the view or the
-   thing itself (the library's Sort and Filter, the series page's
-   Episode monitoring, Edit and Delete). What acts on the page's
-   content stays at the left. The gap between the two groups is the
-   only divider. */
+/* Right edge: what changes the view or the thing itself (Sort, Filter,
+   Edit, Delete). What acts on the content stays left. */
 .page-toolbar-end {
     display: flex;
     align-items: center;
@@ -294,11 +257,8 @@ body {
     margin-left: auto;
 }
 
-/* A flat button's icon sits 11px inside an edge nobody can see, so
-   the first and last ones looked indented from the page's content.
-   Pull the outermost ones out by that much: the icons line up with
-   the content edge, and the hover block reaches into the bar's
-   padding. */
+/* A flat button's icon sits 11px inside its invisible edge. Pull the
+   outermost ones out so their icons line up with the content edge. */
 .page-toolbar > .btn-flat:first-of-type {
     margin-left: -11px;
 }
@@ -307,19 +267,17 @@ body {
     margin-right: -11px;
 }
 
-/* On a phone the toolbar wraps to several rows, which is too much to
-   pin over the content, so it scrolls away with the page. */
+/* On a phone the toolbar wraps to several rows, too much to pin, so it
+   scrolls away. */
 @media (max-width: 640px) {
     .page-toolbar {
         position: static;
         padding-inline: 16px;
     }
-    /* The phone size of `.btn-sm` adds side padding to fill out a
-       chip. A flat button has no chip, and with that padding the
-       library's four no longer fit one row; the 44px floor keeps an
-       icon-only one a full touch target (`.btn.btn-flat` to outrank
-       the series page's own 40px floor). The file picker's bar is the
-       same kind of bar, and its three controls fit one row this way. */
+    /* Drop `.btn-sm`'s phone side padding (a flat button has no chip to
+       fill) so the library's four buttons fit one row. The 44px floor
+       keeps an icon-only one a touch target; `.btn.btn-flat` outranks
+       the series page's 40px floor. */
     .page-toolbar .btn.btn-flat,
     .grab-picker-toolbar .btn.btn-flat {
         min-width: 44px;
@@ -329,9 +287,8 @@ body {
     }
 }
 
-/* The menu button only exists for the drawer. Scoped under `.topbar`
-   so it outranks the icon-button recipe's `display` in forms.css,
-   which loads after this file. */
+/* Only for the drawer. Scoped under `.topbar` to outrank forms.css's
+   `.btn-icon` `display`, which loads later. */
 .topbar .shell-menu-btn {
     display: none;
     flex-shrink: 0;
@@ -354,18 +311,16 @@ body {
     border-right: 1px solid var(--border);
 }
 
-/* Docked, the sidebar ends where the toasts' area begins (modals.css;
-   base.js sets `--toast-area` on it to the stack's height, 0 with no toast
-   up). Its entries scroll over that area if they do not fit over it,
-   and are never under a toast. */
+/* Docked, the sidebar ends above the toast stack (base.js sets
+   `--toast-area` to its height, 0 with none up), so no entry is ever
+   under a toast. */
 @media (min-width: 901px) {
     .sidebar {
         bottom: var(--toast-area, 0px);
     }
 }
 
-/* The drawer's own brand row; the docked sidebar has the top bar for
-   it. */
+/* The drawer's own brand row. */
 .sidebar .side-drawer-head {
     display: none;
 }
@@ -381,10 +336,8 @@ body {
     border-top: 1px solid var(--border);
 }
 
-/* Section labels (ANIME, ACTIVITY): small caps-set text at the
-   sidebar's left edge. The entries under them sit one step in, and an
-   entry's own sub-pages another step, so the three levels read as a
-   tree. */
+/* Section labels (ANIME, ACTIVITY). Entries sit one step in and
+   sub-pages another, so the three levels read as a tree. */
 .side-heading {
     padding: 0 12px 4px;
     font-size: 11px;
@@ -416,12 +369,10 @@ body {
     transition: color 0.15s;
 }
 
-/* The block behind an entry (hover, selected, the focus ring) is this
-   element, not the link's own background. The row keeps its height,
-   which is the spacing of the list and the size of what can be
-   clicked or tapped, while the block is 10px shorter: filling the
-   whole row made the selection look heavily padded. `isolation` on
-   the link keeps the block under its label and over the sidebar. */
+/* The hover / selected / focus block is this element, 10px shorter
+   than the row, so the row keeps its full click target without the
+   selection looking padded. `isolation` on the link keeps the block
+   under the label and over the sidebar. */
 .side-link::before {
     content: "";
     position: absolute;
@@ -439,10 +390,7 @@ body {
     background: var(--bg-elevated);
 }
 
-/* The open page, and its parent entry while one of its sub-pages is
-   open (Library on Add New, Settings or System on one of their
-   sections): both are marked, so the section a sub-page belongs to
-   reads as selected too. */
+/* The open page, and its parent entry while a sub-page is open. */
 .side-link.active,
 .side-link.active-parent {
     color: var(--accent);
@@ -462,11 +410,9 @@ body {
     outline-offset: -2px;
 }
 
-/* A sub-page's entry. Its block (the hover and selected fill) is
-   indented as well as its label, starting where the parent's label
-   starts, so a selected sub-page and its selected parent read as two
-   levels and not as two equal rows. The label stays 40px in: 20px of
-   margin, 20px of padding. */
+/* A sub-page's block starts where the parent's label starts, so a
+   selected sub-page and its selected parent read as two levels. The
+   label is 40px in: 20px margin, 20px padding. */
 .side-sub {
     min-height: max(32px, var(--tap, 0px));
     margin-left: 20px;
@@ -474,10 +420,8 @@ body {
     font-size: 13px;
 }
 
-/* Sub-pages sit closer together than the main entries, so a section's
-   pages read as one group under it. The row is shorter, and its block
-   takes nearly all of it (28px). The phone drawer keeps the taller
-   row for a finger (the rule in the 900px block below). */
+/* Sub-pages sit closer together so a section reads as one group. The
+   phone drawer keeps the taller row for a finger (900px block below). */
 .side-sub::before {
     inset: 2px 0;
 }
@@ -497,10 +441,9 @@ body {
     display: none;
 }
 
-/* At and below 900px the sidebar is a drawer. It is `visibility:
-   hidden` while closed so its links stay out of the tab order, and
-   it sits one layer above the top bar and the scrim, which share the
-   modals' layer. */
+/* At and below 900px the sidebar is a drawer, `visibility: hidden`
+   while closed so its links leave the tab order. It sits one layer
+   above the top bar and the scrim, which share the modals' layer. */
 @media (max-width: 900px) {
     :root {
         --shell-inset: 0px;
@@ -518,8 +461,7 @@ body {
         display: inline-flex;
         margin-left: var(--topbar-icon-pull);
     }
-    /* The box is narrow here, so the dropdown takes the width of the
-       page instead of the box's. */
+    /* The box is narrow here, so the dropdown takes the page's width. */
     .topbar-search-results {
         position: fixed;
         top: calc(var(--topbar-h) + 4px);
@@ -548,9 +490,8 @@ body {
         min-height: 36px;
         padding: 0 2px 0 12px;
     }
-    /* The head is an even height and the mark an odd one, which would
-       center the mark on a half pixel. One pixel above it makes the
-       pair even. */
+    /* An odd-height mark in an even-height head would center on a half
+       pixel. */
     .side-drawer-head .brand-mark {
         margin-top: 1px;
     }
@@ -569,8 +510,7 @@ body {
     }
 }
 
-/* The page's margin on a phone (`.content` and `.page-toolbar` there),
-   after the drawer layout's rule so it wins. */
+/* The page's margin on a phone. After the drawer rule so it wins. */
 @media (max-width: 640px) {
     .topbar {
         padding: 0 16px;

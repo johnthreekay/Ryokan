@@ -6,18 +6,18 @@
 //! the same franchise fit it better? The target is presumed; a rival has
 //! to prove it, on the first of four tiers that holds:
 //!
-//! - **S (structure)**: the target fails a claim the title makes (season,
+//! - S (structure): the target fails a claim the title makes (season,
 //!   part, episode, year, format), the rival fits every claim, and the
 //!   rival's names hold every franchise word the target's do.
 //!   `Fruits Basket (2019) - 25` for the 2001 series.
-//! - **A (names more)**: the rival's names hold the title's franchise
+//! - A (names more): the rival's names hold the title's franchise
 //!   words the target's hold, and more, and either name the rival fully
 //!   or explain two more words. `Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen
 //!   - 06` for the first season.
-//! - **B (names fully)**: the same franchise words, the title says the
+//! - B (names fully): the same franchise words, the title says the
 //!   whole of a rival name but not of any target name, and the rival fits
 //!   every claim. `JoJo no Kimyou na Bouken - 01-03` for Steel Ball Run.
-//! - **C (marker convention)**: the same words, equally complete, but
+//! - C (marker convention): the same words, equally complete, but
 //!   every name of the target carries a season or part marker the title
 //!   doesn't state and the rival's don't, and the rival fits every claim.
 //!   `Spy x Family - 05` for Part 2.
@@ -214,15 +214,12 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
         });
     }
 
-    // The same, for a rival that says no more of the title's words than
-    // the target because the difference is one `NameForm` drops, a lone
-    // letter: the title's name is exactly the rival's and runs on from
-    // the target's (`Toaru Kagaku no Railgun T - S01E05` for Railgun,
-    // from a group that tags every entry `S01`). The tag fits the target
-    // and fails the rival, or the rival's data can't say; either way the
-    // name has said which entry it is. A tag of a later season is a
-    // real one and stands: `Nisekoi - False Love - S02` is the second
-    // season's, though the name is the first's.
+    // The same when the difference is a word `NameForm` drops (a lone
+    // letter): the title's name is exactly the rival's and runs on from
+    // the target's (`Toaru Kagaku no Railgun T - S01E05`, from a group
+    // that tags every entry `S01`). The name decides even when the tag
+    // fits the target. A later season's tag still stands: `Nisekoi -
+    // False Love - S02` is the second season's.
     if let Some(r) = rivals
         .iter()
         .chain(unfit.iter().filter(|r| r.fits.misnumbered_only()))
@@ -332,11 +329,11 @@ pub struct Tie {
 /// not `Bocchi the Rock! Re:Re:`.
 ///
 /// For a caller whose match rests on less than the title naming the
-/// target: RSS reads a title that names no episode as a one-episode
-/// entry's, and the franchise's name with a number as a sequel's. There
-/// a title another entry can claim as well is not the target's, whether
-/// or not that entry is in the library. `None` when the title says none
-/// of the target's words: missing data never makes a tie.
+/// target (RSS reading a title with no episode as a one-episode entry's,
+/// or the franchise's name with a number as a sequel's): a title another
+/// entry claims as well is not the target's, in the library or not.
+/// `None` when the title says none of the target's words: missing data
+/// never makes a tie.
 pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
     let view = TitleView::of(parsed);
     let target = franchise.target();

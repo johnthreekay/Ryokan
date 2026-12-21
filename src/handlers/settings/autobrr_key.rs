@@ -1,15 +1,6 @@
-//! Issue #28 — autobrr API key rotation.
-//!
-//! `POST /settings/autobrr/regenerate-key` mints a fresh
-//! 32-byte URL-safe random key, writes it onto the singleton
-//! config row, and redirects back to the indexers tab (where
-//! the autobrr fieldset lives — co-located with the torznab /
-//! newznab indexer rows since both are release sources).
-//! Distinct from the regular settings save flow so an
-//! accidental tab POST can't silently rotate or wipe the key —
-//! the user has to click the dedicated button (with confirm
-//! prompt) to mint a new key, which invalidates any existing
-//! autobrr deployments using the old one.
+//! autobrr API key rotation (`POST /settings/autobrr/regenerate-key`).
+//! Separate from the settings saves so an accidental tab POST can't rotate
+//! or wipe the key, which breaks every autobrr instance using the old one.
 
 use axum::{extract::State, response::Response};
 use axum_htmx::HxRequest;
@@ -22,11 +13,8 @@ use crate::models::config;
 use crate::models::log::LogCategory;
 use crate::services::logger;
 
-/// Mint a fresh 32-byte random key, base64url-encoded (43 chars,
-/// no padding). Same shape as the OAuth state nonce + PKCE
-/// verifier helpers — URL-safe so it survives the user pasting
-/// into autobrr's `X-Api-Key` header field, no padding to keep
-/// it on one line.
+/// A fresh 32-byte random key, base64url without padding (43 chars), so
+/// it pastes cleanly into a header or a URL.
 fn generate_key() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
@@ -47,19 +35,13 @@ pub async fn settings_autobrr_regenerate_key(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
 ) -> Response {
-    // Read-modify-write of the whole config row: under the same lock as
-    // every other settings save, or a concurrent save of another tab
-    // writes back its stale copy over this change.
+    // Read-modify-write of the whole row: under the settings lock, or a
+    // concurrent save of another tab writes its stale copy over this.
     let _guard = super::CONFIG_WRITE_LOCK.lock().await;
-    // Read the existing config to preserve every other field —
-    // this handler must rotate ONLY the autobrr_api_key.
     let mut cfg = match config::get_config(&state.db).await {
         Ok(Some(c)) => c,
         _ => {
-            // No config row yet (fresh install). Build a default
-            // and save with the new key. The Connections tab
-            // would normally have the user's other choices but
-            // this branch only runs pre-first-save.
+            // No config row yet (fresh install).
             config::Config::default()
         }
     };
@@ -108,8 +90,6 @@ mod tests {
 
     #[test]
     fn successive_keys_are_distinct() {
-        // Smoke check on the RNG — a fixed value here would mean
-        // the key is predictable, breaking the auth model.
         let a = generate_key();
         let b = generate_key();
         assert_ne!(a, b);

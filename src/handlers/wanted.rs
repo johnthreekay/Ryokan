@@ -1,7 +1,7 @@
 //! The Wanted page: Sonarr's Wanted → Missing / Quality Cutoff Unmet across
 //! the whole library, with "search selected" / "search all".
 //!
-//! **Missing** is every monitored episode of a monitored series that
+//! Missing is every monitored episode of a monitored series that
 //! has aired (the same aired bound the library cards use), is not on
 //! disk or recorded as completed, and is not downloading. **Cutoff
 //! unmet** is every file on disk below the quality cutoff for a series
@@ -13,9 +13,7 @@
 //! episodes the tab's row lists for it (`SearchScope::WantedMissing` /
 //! `WantedCutoff`), one series at a time in a detached task under
 //! `WANTED_SEARCH_LOCK`, reporting through the sticky progress toast.
-//! Sonarr groups the same way: a season search when several episodes of
-//! one season are missing, an episode search otherwise; here the
-//! per-series auto-search makes that choice.
+//! The auto-search picks season or episode searches, as Sonarr does.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -45,10 +43,8 @@ use crate::services::{
 /// natural ceiling and the lookups run one per id.
 const MAX_SEARCH_IDS: usize = 5_000;
 
-/// Episode chips rendered per Wanted row before the rest collapses into
-/// a "+N more" chip. Two rows of chips at desktop width; a series that
-/// wants a hundred episodes is a batch case and the count beside the
-/// buttons already says how many.
+/// Episode chips per Wanted row before the rest collapse into "+N more"
+/// (two rows at desktop width).
 pub const SLOT_CHIPS_SHOWN: usize = 24;
 
 /// One search at a time: a second "search all" while one runs is
@@ -82,20 +78,14 @@ impl WantedRow {
     }
 }
 
-/// Missing rows from the library-wide inputs. Pure, so the rule is
-/// testable without a database: a series is included when its monitor
-/// mode is not `none`; an episode when it is monitored, has aired
-/// (`aired` count, where a count of 0 is none; with no count the series'
-/// episode total, and none for a series that has not started:
-/// `local_metadata::aired_bound`), is not on disk (the series' own files, and one
-/// whose season is unclear: `services::own_season`, as the searches this
-/// list feeds read it), is not a completed tag row, and is
-/// not a `grabbed` tag row (downloading). Titles follow
-/// `title_language` like every other page.
+/// Missing rows from the library-wide inputs. A series counts when its
+/// monitor mode is not `none`. An episode counts when it is monitored,
+/// has aired (`local_metadata::aired_bound`), is not on disk (the
+/// series' own files plus those of unclear season, `services::own_season`,
+/// as the searches read them), and has no completed or `grabbed` tag row.
 ///
-/// `aired` is a count of aired episode rows, read as the highest aired
-/// number: the two agree for the contiguous 1..N numbering AniList
-/// hands out, which is what the library cards assume too.
+/// `aired` is a count of aired episodes, read as the highest aired
+/// number: the two agree for AniList's contiguous 1..N numbering.
 pub fn build_missing_rows(
     library: &[series::Series],
     disk: &HashMap<i64, SeriesFiles>,
@@ -118,8 +108,8 @@ pub fn build_missing_rows(
         if s.monitor_mode == "none" {
             continue;
         }
-        // No monitor rows at all means monitoring never computed for
-        // the series (no episode count yet); nothing to want.
+        // No monitor rows: monitoring never computed (no episode count
+        // yet), so nothing is wanted.
         let Some(monitored_eps) = monitored.get(&s.id) else {
             continue;
         };
@@ -166,14 +156,11 @@ pub fn build_missing_rows(
     rows
 }
 
-/// Cutoff-unmet rows: the upgrade sweep's targets, per series that
+/// Cutoff-unmet rows: the upgrade sweep's targets for each series that
 /// allows upgrades, with the file's current quality on each slot. An
-/// episode that has an upgrade downloading (its tag row is `grabbed`,
-/// or a grab under way holds it: `downloading`,
-/// `episode_tags::downloading_by_series`) leaves the list, as a missing
-/// episode does. Pure: the tag rows come in (`tags_by_series`), so the
-/// page loads them once for the library and the search menu once for
-/// its series.
+/// episode with an upgrade downloading (a `grabbed` tag row, or held by
+/// a grab under way: `downloading`) leaves the list. Pure: the tag rows
+/// are passed in.
 fn build_cutoff_rows(
     cfg: &config::Config,
     library: &[series::Series],
@@ -300,10 +287,9 @@ async fn read_folders(
     own_season::read_batch(&state.db, scans, |id| totals.get(&id).copied().unwrap_or(0)).await
 }
 
-/// The rows for one tab over the given series (the whole library for
-/// the page, one series for the search menu): scan their folders, then
-/// apply the tab's rule. The Missing tab applies the database's filters
-/// first and scans only the series that can still want an episode.
+/// The rows for one tab over the given series: scan their folders, then
+/// apply the tab's rule. The Missing tab filters by the database first
+/// and scans only the series that can still want an episode.
 async fn rows_for(
     state: &AppState,
     cfg: &config::Config,
@@ -315,9 +301,9 @@ async fn rows_for(
         .filter(|s| !s.folder_name.is_empty())
         .map(|s| (s.id, s.folder_name.clone()))
         .collect();
-    // What is on its way, by the grabs under way as well as the tag
-    // rows: an episode one of them holds is neither missing nor due an
-    // upgrade, whatever its one tag row says.
+    // What is on its way, by the grabs under way as well as the tag rows:
+    // an episode one of them holds is neither missing nor due an upgrade,
+    // whatever its tag row says.
     let downloading = episode_tags::downloading_by_series(&state.db, None)
         .await
         .unwrap_or_default();
@@ -463,12 +449,10 @@ fn wanted_range_label(episodes: &[i32]) -> String {
 }
 
 /// `GET /wanted/search-menu?series_id=&tab=`: the interactive search
-/// modal's "Search for" dropdown for one series, rendered here rather
-/// than built from `<option>`s so it wears Ryokan's own control recipe
-/// and scrolls inside itself on a phone. Batch releases first, then the
-/// whole wanted set as one episode-set search, then each episode. The
-/// default pick is the set (the one episode when only one is wanted),
-/// so batches show up only when asked for.
+/// modal's "Search for" dropdown for one series (Ryokan's own control,
+/// not a `<select>`, so it scrolls inside itself on a phone). Batch
+/// releases, then the whole wanted set, then each episode. The default
+/// is the set (or the one episode), so batches show only when asked for.
 pub async fn search_menu(
     State(state): State<AppState>,
     Query(q): Query<SearchMenuQuery>,
@@ -620,9 +604,9 @@ pub async fn search(
         )
             .into_response();
     }
-    // The lock first, so a refused request registers no progress job;
-    // then the job, before any lookup, so the toast's stream finds it
-    // (the page opens the stream as it sends the request).
+    // The lock first, so a refused request registers no progress job.
+    // Then the job, before any lookup, so the toast's stream (opened as
+    // the request is sent) finds it.
     let Ok(guard) = WANTED_SEARCH_LOCK.try_lock() else {
         return (
             StatusCode::CONFLICT,
@@ -644,9 +628,9 @@ pub async fn search(
         if !seen.insert(id) {
             continue;
         }
-        // The library id: `auto_search_series` reads an id as an
-        // internal one first, so the AniList id passed here searched
-        // (and grabbed for) whichever series had that internal id.
+        // Pass the library id: `auto_search_series` reads an id as an
+        // internal one first, so an AniList id would search whichever
+        // series has that internal id.
         if let Ok(Some(row)) = series::get_by_id(&state.db, id).await {
             targets.push((row.id, row.title));
         }
@@ -680,12 +664,12 @@ pub async fn search(
             let mut grabbed = 0usize;
             let mut errors = 0usize;
             let mut searched = 0usize;
-            // The clients a grab can go to, asked before the first
-            // series, and those not yet found down again when a series
-            // fails because a client could not be reached. With none
-            // reachable every later series would spend its searches
-            // and fail the same way. A client found down is not asked
-            // again: a refused qBittorrent login counts toward its ban.
+            // The clients a grab can go to are checked before the first
+            // series, and again (those not yet found down) when a series
+            // fails on an unreachable client: with none reachable every
+            // later series would spend its searches for nothing. A client
+            // found down is not asked again, since a refused qBittorrent
+            // login counts toward its ban.
             let cfg = config::get_config(&state.db)
                 .await
                 .ok()
@@ -733,14 +717,10 @@ pub async fn search(
                     )
                     .await;
                 }
-                // What the tab lists for the series now, and nothing
-                // else: the row is computed again here, since a
-                // download may have started or an episode landed since
-                // the page was drawn. The series search has a rule of
-                // its own (monitored and not on disk, plus upgrades),
-                // and run as it was it searched episodes the row left
-                // out: one already downloading, the unaired ones, and
-                // the other tab's.
+                // Exactly what the tab lists for the series now, computed
+                // again since the page was drawn. The series search's own
+                // rule would also take episodes the row leaves out
+                // (downloading, unaired, the other tab's).
                 let Ok(Some(row)) = series::get_by_id(&state.db, series_id).await else {
                     continue;
                 };
@@ -915,10 +895,8 @@ mod tests {
         own_season::OwnSeason::first().read(files, 12)
     }
 
-    /// An ended series has aired all of its episodes, whichever of
-    /// them the cached list has dates for (`local_metadata::aired_bound`).
-    /// With 14 of 28 dated, episodes 15 to 28 were never listed here
-    /// while the series page called them missing.
+    /// An ended series has aired all of its episodes, whichever of them
+    /// the cached list has dates for (14 of 28 dated here).
     #[test]
     fn an_ended_series_wants_its_undated_episodes_too() {
         let library = vec![
@@ -1118,9 +1096,8 @@ mod tests {
         assert!(cutoff.contains("Nothing is below the cutoff"), "{cutoff}");
     }
 
-    /// An episode that has aired since the last RSS sync or page view has
-    /// no monitor row, and with RSS off it stayed off this page until
-    /// somebody opened the series.
+    /// An episode aired since the last RSS sync or page view has no
+    /// monitor row yet. The page creates it, so it is listed with RSS off.
     #[tokio::test]
     async fn a_newly_aired_episode_is_listed_before_anything_gave_it_a_row() {
         use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
@@ -1330,8 +1307,8 @@ mod tests {
         assert_eq!(nothing.err().map(|e| e.0), Some(StatusCode::NOT_FOUND));
     }
 
-    /// A merged `Season 02/... S02E05` beside `S01E05` listed the episode
-    /// twice on the cutoff tab.
+    /// A merged `Season 02/... S02E05` beside `S01E05` lists the episode
+    /// once on the cutoff tab.
     #[test]
     fn the_cutoff_tab_lists_the_series_own_files() {
         let low = |season| media::EpisodeFile {
@@ -1385,10 +1362,9 @@ mod tests {
         assert_eq!(rows(&HashMap::from([(1, HashSet::from([5]))])), 0);
     }
 
-    /// Episode 2 has no tag row and no file, and a download of it is
-    /// under way (the row was the `v2`'s, which was removed in its
-    /// client; the `v1` is still downloading). It is not missing: listed
-    /// here, Search all took a third release of it.
+    /// Episode 2 has no tag row and no file, but a download of it is under
+    /// way (the `v2` was removed in its client, the `v1` still downloads).
+    /// It is not missing, or Search all would grab a third release.
     #[tokio::test]
     async fn an_episode_a_download_still_holds_is_not_listed_as_missing() {
         use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};

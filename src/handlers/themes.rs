@@ -1,15 +1,13 @@
-//! `GET /themes/{file}`: a theme of the person's own, out of the data
-//! folder's `themes/` (`services::theme`). The themes that ship are
-//! static files under `/static/css/themes/`.
+//! `GET /themes/{file}`: a custom theme from the data folder's `themes/`
+//! (`services::theme`). Shipped themes are static files under
+//! `/static/css/themes/`.
 //!
-//! In the public routes, with no session: the sign-in page is drawn in
-//! the theme too. What it serves is a stylesheet the owner put on the
-//! disk, and nothing else in that folder: the name has to be a theme
-//! id plus `.css`, and the path is built from the id.
+//! Public (no session), since the sign-in page is themed too. It serves
+//! only a theme's stylesheet: the name must be a theme id plus `.css`, and
+//! the path is built from the id.
 //!
-//! `Cache-Control: no-cache`, so the file is asked for again with every
-//! page and an edit shows on the next reload, which is what makes a
-//! theme something to tinker with. It is a few kilobytes.
+//! `Cache-Control: no-cache`, so an edit to the file shows on the next
+//! reload.
 
 use axum::{
     extract::Path,

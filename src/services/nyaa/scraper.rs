@@ -1,17 +1,10 @@
-//! Nyaa HTML scraping + title classification.
-//!
-//! Everything that turns a page of HTML into typed `SearchResult`s:
-//! DOM selectors, regex patterns for season/batch markers, the
-//! `parse_results` + `parse_view_page` entry points, plus the batch-
-//! detection + title-classification helpers that run on each row.
-//! `parse_rss_listing` reads the RSS form of a results page into the
-//! same `SearchResult`s.
+//! Nyaa pages into scored `SearchResult`s: `parse_listing` (HTML results
+//! page), `parse_rss_listing` (its RSS form) and `parse_view_page` (one
+//! `/view/<id>` page).
 
 use std::sync::LazyLock;
 
-// `::scraper` disambiguates the crate from the containing module of the
-// same name. Without the leading ::, `scraper::Html` resolves to
-// `self::scraper` (this file) instead of the external crate.
+// `::scraper` is the crate; plain `scraper::` would be this module.
 use ::scraper::{Html, Selector};
 
 use super::{NYAA_TRACKER_SET, PAGE_SIZE, SearchOptions, SearchResult, extract_hash, nyaa_base};
@@ -27,20 +20,14 @@ static SEL_NEXT: LazyLock<Selector> = LazyLock::new(|| {
 static SEL_PAGE_INFO: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(".pagination-page-info").expect("SEL_PAGE_INFO parses"));
 
-/// Pre-compiled selectors for the single-torrent view page
-/// (`/view/<id>`). Used by [`fetch_view_result`] for the SeaDex-bypass
-/// path that ingests curated torrents directly from their view URLs
-/// instead of going through the text search.
+/// Selectors for the single-torrent view page (`/view/<id>`).
 static SEL_VIEW_TITLE: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div.panel h3.panel-title").expect("SEL_VIEW_TITLE parses"));
 static SEL_VIEW_ROW: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div.panel-body div.row").expect("SEL_VIEW_ROW parses"));
-// Target Nyaa's actual Bootstrap grid columns (`col-md-1`, `col-md-5`, etc.)
-// rather than every `<div>` in the row. The broader `div` selector also
-// descended into nested `<div>`s like embedded MediaInfo blocks, which
-// made the label/value pair-up (`while i + 1 < cols.len()` in
-// `parse_view_page`) drift and silently zero out seeder/leecher counts
-// on view pages that had any extra inner markup.
+// Only Nyaa's grid columns (`col-md-1`, `col-md-5`), not every `<div>`:
+// nested divs such as a MediaInfo block shift the label/value pairing
+// in `parse_view_page` and zero the seeder and leecher counts.
 static SEL_VIEW_COL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div[class*='col-md-']").expect("SEL_VIEW_COL parses"));
 static SEL_VIEW_MAGNET: LazyLock<Selector> = LazyLock::new(|| {
@@ -142,10 +129,7 @@ fn parse_listing_on(base: &str, html: &str, opts: &SearchOptions) -> Listing {
         let size = tds[3].text().collect::<String>().trim().to_string();
         let size_bytes = parse_size(&size);
 
-        // Upload date (td index 4) — Nyaa renders "YYYY-MM-DD HH:MM"
-        // in UTC. Some cells also carry a `data-timestamp` attribute
-        // with the Unix epoch; we prefer the text since it's already
-        // display-ready.
+        // Upload date (td index 4), "YYYY-MM-DD HH:MM" UTC as shown.
         let upload_date = tds[4].text().collect::<String>().trim().to_string();
 
         // Seeders, leechers, downloads (td indices 5, 6, 7).
@@ -178,7 +162,7 @@ fn parse_listing_on(base: &str, html: &str, opts: &SearchOptions) -> Listing {
     // Detect if there's a next page.
     let has_next = {
         let pagination_exists = document.select(&SEL_NEXT).next().is_some();
-        // Fallback: if we got 75 results (full page), assume there might be more.
+        // A full page of 75 may have more after it.
         pagination_exists || results.len() >= 75
     };
 
@@ -207,10 +191,7 @@ struct ListedRow {
 
 /// A listed release as a scored [`SearchResult`].
 fn listed_result(row: ListedRow, opts: &SearchOptions) -> SearchResult {
-    // Filename-layer classification (release-title fields + source-token scan).
-    // Drops the old ad-hoc bracket/regex extract and mirrors what the
-    // grab-side pipeline's Layer 1 produces, so the label the user
-    // sees in interactive search equals the value persisted on grab.
+    // The grab's filename layer, so search shows the label a grab stores.
     let classified = classify_search_result(&row.title);
     let info_hash = extract_hash(&row.magnet);
 
@@ -401,10 +382,7 @@ fn decode_xml_text(text: &str) -> String {
     out
 }
 
-/// Classification-derived fields for a single Nyaa row. Bundles the
-/// values that used to come from three separate ad-hoc extractors with
-/// the richer label the template now renders directly, so `parse_results`
-/// only touches one helper per row.
+/// The classified fields of one row.
 struct ClassifiedFields {
     group: String,
     resolution: String,
@@ -416,14 +394,10 @@ struct ClassifiedFields {
     is_batch: bool,
 }
 
-/// Run the filename classifier over a release title and reshape the
-/// output for [`SearchResult`]. Mirrors the backend's
-/// [`crate::services::source::ClassificationResult::label`] so the UI
-/// label in interactive search matches the value a grab would persist.
-///
-/// The group-map (Layer 3) lookup is not done here — it's async and the
-/// parser is sync. Interactive paths that want Layer 3 enrichment call
-/// [`enrich_results_with_group_map`] after parsing.
+/// The filename classifier's reading of a title, labeled as
+/// [`crate::services::source::ClassificationResult::label`] labels a grab.
+/// The group map (async) is applied afterwards by
+/// [`enrich_results_with_group_map`].
 fn classify_search_result(title: &str) -> ClassifiedFields {
     use crate::services::source::{ClassificationResult, DecisionRule, Source};
     use crate::services::source_filename::{classify_filename, classify_filename_parsed};
@@ -437,11 +411,8 @@ fn classify_search_result(title: &str) -> ClassifiedFields {
         classify_filename_parsed(title, &parsed)
     };
 
-    // Reduce the filename-layer evidence down to a winning source the
-    // same way the multi-layer aggregator would if this were the only
-    // layer's output. We don't need confidence/needs_review — we only
-    // want a source token for the label — so take the highest-confidence
-    // piece of evidence and use its source directly.
+    // Only a source for the label is needed: take the most confident
+    // piece of evidence.
     let mut winning_source = Source::Unknown;
     let mut best_conf = 0.0_f32;
     for e in &fc.evidence {
@@ -468,8 +439,7 @@ fn classify_search_result(title: &str) -> ClassifiedFields {
         other => other.to_string(),
     };
 
-    // Group and bare-digit resolution ("1080", which existing templates
-    // render as `{{ r.resolution }}p`) as every source reads them.
+    // Bare-digit resolution ("1080"): templates append the `p`.
     let fields = release_title::release_fields_of(parsed);
 
     ClassifiedFields {
@@ -487,25 +457,17 @@ fn classify_search_result(title: &str) -> ClassifiedFields {
     }
 }
 
-/// Strip exclusion-operator hyphens from a Nyaa search query. Nyaa
-/// runs Sphinx full-text search, where a token starting with `-` is
-/// interpreted as **NOT this token** — and Sphinx applies that even
-/// inside double-quoted phrases (verified live 2026-04-20). AniList's
-/// English titles routinely wrap subtitles in decorative hyphens —
-/// `Solo Leveling Season 2 -Arise from the Shadow-`, `Re:Zero
-/// -Starting Life in Another World-`, etc. — and shipping those raw
-/// silently drops every release whose title contains the subtitled
-/// word. The Solo Leveling S2 query that ought to surface the EMBER
-/// batch (`q=Solo+Leveling+Season+2+-Arise+from+the+Shadow-+batch`)
-/// returned zero hits because Sphinx excluded every result containing
-/// "Arise".
+/// Strip hyphens that start a token. Nyaa's Sphinx search reads a
+/// leading `-` as NOT, even inside double quotes, and AniList's English
+/// titles wrap subtitles in hyphens (`Solo Leveling Season 2 -Arise from
+/// the Shadow-`): sent raw, every release containing "Arise" is
+/// excluded. Hyphens inside or at the end of a token stay.
 pub(super) fn sanitize_query_for_nyaa(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
     let mut at_token_start = true;
     for ch in query.chars() {
         if at_token_start && ch == '-' {
-            // Drop. Stay in token-start state so a run of `--`
-            // collapses to nothing.
+            // A run of `--` collapses to nothing.
             continue;
         }
         out.push(ch);
@@ -535,14 +497,9 @@ fn parse_int(s: &str) -> i32 {
     s.trim().parse().unwrap_or(0)
 }
 
-/// Fetch a single Nyaa view page by URL and return a populated
-/// [`SearchResult`]. Used by the SeaDex bypass path in auto-search:
-/// SeaDex tells us the curated torrent's info hash and view URL for a
-/// given AniList ID, but the torrent's title may not contain any of
-/// the query tokens (smol's Kizumonogatari pack is titled
-/// `[smol] Monogatari (Season 9) ...` so searches for "Kizumonogatari
-/// II: Nekketsu-hen" never surface it). Going direct to the view page
-/// sidesteps the whole text-match problem.
+/// One `/view/<id>` page as a [`SearchResult`]. For SeaDex picks, whose
+/// titles may match no query (smol's Kizumonogatari pack is
+/// `[smol] Monogatari (Season 9) ...`).
 pub(super) fn parse_view_page(
     html: &str,
     view_url: &str,
@@ -550,8 +507,7 @@ pub(super) fn parse_view_page(
 ) -> Option<SearchResult> {
     let document = Html::parse_document(html);
 
-    // Title is the first `<h3 class="panel-title">` under the first
-    // `.panel` — the second instance is the "File list" header.
+    // The first `.panel`'s title; the second is the "File list" header.
     let title = document
         .select(&SEL_VIEW_TITLE)
         .next()?
@@ -577,7 +533,7 @@ pub(super) fn parse_view_page(
             .map(|el| el.text().collect::<String>().trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        // We want pairs: each "Label:" should be followed by its value.
+        // Each "Label:" is followed by its value.
         let mut i = 0;
         while i + 1 < cols.len() {
             let label = cols[i].trim_end_matches(':').trim().to_ascii_lowercase();
@@ -595,8 +551,7 @@ pub(super) fn parse_view_page(
 
     let size_bytes = parse_size(&size);
 
-    // Magnet: first `a.card-footer-item` with a `magnet:` href. Info
-    // hash comes from the same magnet via `extract_hash`.
+    // The first `a.card-footer-item` with a `magnet:` href.
     let magnet = document
         .select(&SEL_VIEW_MAGNET)
         .next()
@@ -605,9 +560,7 @@ pub(super) fn parse_view_page(
         .to_string();
     let info_hash = extract_hash(&magnet);
 
-    // Torrent file URL: sibling `.card-footer-item` ending in .torrent.
-    // Paths on nyaa.si are relative, so prefix the configured base URL
-    // when needed.
+    // The `.torrent` link, relative on nyaa.si.
     let torrent = document
         .select(&SEL_VIEW_TORRENT)
         .next()
@@ -643,15 +596,13 @@ pub(super) fn parse_view_page(
         is_remux: classified.is_remux,
         is_bdmv: classified.is_bdmv,
         is_batch,
-        // We don't get the row-class `success` tag from a view page, so
-        // the trusted flag stays false. Not a problem for the SeaDex
-        // path because the SeaDex boost dominates any trusted bonus.
+        // A view page has no trusted marker. The SeaDex boost outweighs
+        // the trusted bonus anyway.
         is_trusted: false,
         score: 0,
         info_hash,
         score_breakdown: Vec::new(),
-        // The view page doesn't render the listing-table date column.
-        // Callers on this path (SeaDex-bypass) get an empty string.
+        // A view page has no listing date column.
         upload_date: String::new(),
         indexer_id: None,
         indexer_name: String::new(),
@@ -1066,15 +1017,12 @@ mod tests {
 
     // ── sanitize_query_for_nyaa ──────────────────────────────────────────
     //
-    // Boundary: a hyphen is stripped only when it sits at the start of a
-    // token (start of string, immediately after whitespace, or
-    // immediately after a `"`). Hyphens *inside* a token stay — they're
-    // part of the word. Trailing hyphens (`Shadow-`) are also part of
-    // the token and stay.
+    // A hyphen goes only at a token's start (string start, after
+    // whitespace, after `"`).
 
     #[test]
     fn sanitize_strips_decorative_subtitle_hyphens() {
-        // The bug case: AniList's English title for Solo Leveling S2.
+        // AniList's English title for Solo Leveling S2.
         let q = "Solo Leveling Season 2 -Arise from the Shadow- batch";
         assert_eq!(
             sanitize_query_for_nyaa(q),
@@ -1084,8 +1032,6 @@ mod tests {
 
     #[test]
     fn sanitize_handles_re_zero_subtitle_form() {
-        // Same shape, different series — make sure the fix isn't an
-        // ad-hoc Solo Leveling patch.
         let q = "Re:Zero -Starting Life in Another World-";
         assert_eq!(
             sanitize_query_for_nyaa(q),
@@ -1095,9 +1041,6 @@ mod tests {
 
     #[test]
     fn sanitize_preserves_internal_hyphens_in_release_groups() {
-        // Erai-raws, X-Files, Web-DL, One-Punch — all tokens with an
-        // internal hyphen should round-trip untouched. Sphinx only treats
-        // a *leading* `-` as the NOT operator.
         let q = "Erai-raws Yu-Gi-Oh One-Punch Man Web-DL";
         assert_eq!(
             sanitize_query_for_nyaa(q),
@@ -1107,55 +1050,39 @@ mod tests {
 
     #[test]
     fn sanitize_preserves_trailing_hyphens() {
-        // Trailing `-` is part of the token — Sphinx doesn't treat it as
-        // an operator. Decorative trailing dashes from titles like
-        // `Shadow-` stay intact.
         let q = "Foo Shadow- batch";
         assert_eq!(sanitize_query_for_nyaa(q), "Foo Shadow- batch");
     }
 
     #[test]
     fn sanitize_collapses_runs_of_leading_hyphens() {
-        // Defensive: `--foo` (Sphinx exclude double-NOT) collapses
-        // entirely so we don't trip on Unicode dash variants getting
-        // duplicated.
         let q = "Show --foo bar";
         assert_eq!(sanitize_query_for_nyaa(q), "Show foo bar");
     }
 
     #[test]
     fn sanitize_drops_token_start_hyphen_inside_quotes() {
-        // The aliased exact-match form `"Solo Leveling -Arise..."` —
-        // Sphinx still treats the `-` as exclusion even inside a
-        // double-quoted phrase (verified live), so we strip it the
-        // same way as outside quotes. Opening quote stays attached
-        // because it isn't a `-`.
+        // Sphinx reads `-` as NOT inside quotes too.
         let q = "\"Solo Leveling -Arise-\"";
         assert_eq!(sanitize_query_for_nyaa(q), "\"Solo Leveling Arise-\"");
     }
 
     #[test]
     fn sanitize_drops_query_starting_with_hyphen() {
-        // Edge case: a leading `-` at the very start of the query.
         let q = "-foo bar";
         assert_eq!(sanitize_query_for_nyaa(q), "foo bar");
     }
 
     #[test]
     fn sanitize_leaves_episode_dash_separator_searchable() {
-        // The `Show - 12` shape that `build_queries_from_aliases`
-        // emits for per-episode queries collapses the standalone `-`
-        // to whitespace — Nyaa tokenizes on whitespace so the search
-        // semantics are unchanged.
+        // A lone `-` goes; Nyaa splits on whitespace, so the search is
+        // the same.
         let q = "Show - 12";
         assert_eq!(sanitize_query_for_nyaa(q), "Show  12");
     }
 
-    /// Minimal fixture mirroring the real Nyaa view page structure we
-    /// saw for the smol Kizumonogatari megapack (`/view/1713886`). This
-    /// keeps `parse_view_page` tied to the actual DOM shape rather than
-    /// the assumptions the parser makes in isolation. If Nyaa ever
-    /// renumbers the column layout, this test fails loudly.
+    /// The real view page's structure, from the smol Kizumonogatari pack
+    /// (`/view/1713886`).
     const SMOL_VIEW_FIXTURE: &str = r#"
 <html><body>
 <div class="panel panel-default">
@@ -1253,8 +1180,7 @@ mod tests {
 
     #[test]
     fn extract_hash_accepts_uppercase_prefix() {
-        // Real-world magnets occasionally use `urn:BTIH:`; prior impl
-        // returned "" for this and broke downstream lookups.
+        // Some magnets use `urn:BTIH:`.
         let magnet = "magnet:?xt=urn:BTIH:ABCDEF0123456789ABCDEF0123456789ABCDEF01";
         assert_eq!(
             extract_hash(magnet),
@@ -1262,9 +1188,7 @@ mod tests {
         );
     }
 
-    /// Test-only base32 encoder used for round-trip verification of
-    /// `extract_hash`'s canonicalization. RFC 4648 alphabet, no padding
-    /// (20 bytes → 32 chars exactly, no padding needed).
+    /// RFC 4648 base32 without padding (20 bytes are exactly 32 chars).
     fn base32_encode_for_test(bytes: &[u8]) -> String {
         const ALPHA: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
         let mut out = String::new();
@@ -1286,10 +1210,7 @@ mod tests {
 
     #[test]
     fn extract_hash_canonicalizes_base32_to_hex() {
-        // Base32-encoded magnets must produce the same dedup key as
-        // their hex-encoded siblings. Non-qBit clients (Deluge,
-        // Transmission) normalize to hex internally — storing base32
-        // would break dedupe silently. #63.
+        // A base32 magnet gets the same dedup key as its hex form.
         let hex_hash = "abcdef0123456789abcdef0123456789abcdef01";
         let bytes = hex::decode(hex_hash).expect("known-good hex");
         let base32 = base32_encode_for_test(&bytes);
@@ -1300,8 +1221,7 @@ mod tests {
 
     #[test]
     fn extract_hash_base32_accepts_lowercase() {
-        // RFC 4648 base32 is case-insensitive; some magnet generators
-        // emit lowercase. Decoder must accept both shapes.
+        // Base32 is case-insensitive; some generators write lowercase.
         let hex_hash = "abcdef0123456789abcdef0123456789abcdef01";
         let bytes = hex::decode(hex_hash).expect("known-good hex");
         let base32_lower = base32_encode_for_test(&bytes).to_ascii_lowercase();
@@ -1311,9 +1231,6 @@ mod tests {
 
     #[test]
     fn extract_hash_base32_hex_round_trip_agree() {
-        // The hex and base32 forms of the same info-hash must produce
-        // identical `extract_hash` output — this is the invariant that
-        // makes dedupe work across magnet encodings.
         let hex_hash = "0f8ee3286d768fb53ae593f10155a5077e38e893";
         let bytes = hex::decode(hex_hash).expect("known-good hex");
         let base32 = base32_encode_for_test(&bytes);
@@ -1351,24 +1268,20 @@ mod tests {
         assert_eq!(extract_hash(""), "");
     }
 
-    // ── #24 — filename-layer classification on SearchResult ──────────────
+    // ── filename-layer classification on SearchResult ───────────────────
 
     #[test]
     fn classify_search_result_subsplease_1080p_webdl_from_filename_tokens() {
-        // SubsPlease's own filename is silent on source — just "1080p",
-        // no WEB/WEBDL token. Layer 1 (filename) should still surface
-        // 1080p + empty source; the group-map enricher fills in Web.
+        // SubsPlease's name says no source; the group map fills it in later.
         let c = classify_search_result("[SubsPlease] Frieren - 01 (1080p) [A1B2C3D4].mkv");
         assert_eq!(c.group, "SubsPlease");
         assert_eq!(c.resolution, "1080");
-        // Without Layer 3 (group map), source is unknown here.
         assert!(c.source.is_empty() || c.source == "Web");
     }
 
     #[test]
     fn classify_search_result_bdmv_label_matches_grab_path() {
-        // BDMV releases must produce `BD-1080p RAW` — the same label the
-        // grab-side ClassificationResult::label() emits, so UI and DB agree.
+        // The label `ClassificationResult::label()` gives the grab.
         let c =
             classify_search_result("[smol] Monogatari S1 (BDMV 1080p x264 FLAC) [f00ba211].mkv");
         assert_eq!(c.resolution, "1080");
@@ -1390,17 +1303,15 @@ mod tests {
         let c = classify_search_result("Show Name - 01 (1080p) [WEB-DL].mkv");
         assert_eq!(c.resolution, "1080");
         assert_eq!(c.source, "Web");
-        // web_kind still tracks WebDl internally so CF value-3 specs
-        // match releases with explicit WEB-DL tokens. The user-facing
-        // label collapses WebDl and bare-WEB into "WEB" (issue #48).
+        // `web_kind` keeps WEB-DL for Custom Format specs; the label is
+        // plain "WEB".
         assert_eq!(c.web_kind, "WEB-DL");
         assert_eq!(c.quality_label, "WEB-1080p");
     }
 
     #[test]
     fn classify_search_result_empty_label_when_nothing_parses() {
-        // No source, no resolution → empty label so the UI shows a dash
-        // instead of a stray "Unknown" string.
+        // Empty, not "Unknown", so the UI shows a dash.
         let c = classify_search_result("garbage title with no tokens");
         assert!(c.resolution.is_empty());
         assert!(c.source.is_empty());
@@ -1414,9 +1325,7 @@ mod tests {
 
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&pool).await.unwrap();
-        // Seeded map already ships SubsPlease=Web; rely on that rather
-        // than re-inserting here so the test also exercises the
-        // real seed data round-trip.
+        // Uses the shipped seed's SubsPlease = Web.
         assert_eq!(
             group_source_map::get(&pool, "SubsPlease")
                 .await
@@ -1456,18 +1365,13 @@ mod tests {
         enrich_results_with_group_map(&pool, &mut results).await;
 
         assert_eq!(results[0].source, "Web");
-        // Issue #48: the SubsPlease WebDl seed was dropped — the
-        // distinction between "WEBDL" and "WEB" labels was more
-        // confusing than useful and nothing in the file list said
-        // the release was a stream remux vs a re-encode. The group
-        // map still pins Source::Web; the label unifies to WEB.
+        // The group map gives Web with no sub-kind: label "WEB".
         assert_eq!(results[0].quality_label, "WEB-1080p");
     }
 
     #[tokio::test]
     async fn enrich_with_group_map_does_not_overwrite_filename_source() {
-        // Filename said BluRay explicitly; even if the group map would
-        // claim Web, the filename's specificity wins.
+        // The name's BluRay wins over the group map's Web.
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&pool).await.unwrap();
 

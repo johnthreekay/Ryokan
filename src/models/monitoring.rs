@@ -72,10 +72,8 @@ impl MonitorMode {
 /// (`external_sync::normalize::monitor_mode_for`).
 pub const SYNC_CHOICE: &str = "sync";
 
-/// One row of a monitor picker. The three pickers (the series page's
-/// Episode monitoring menu, the library's bulk dialog and the Add New
-/// dialog) all render `picker_choices`, so they offer the same modes
-/// in the same order with the same words.
+/// One row of a monitor picker. Every picker renders `picker_choices`, so
+/// they all offer the same modes in the same order with the same words.
 #[derive(Debug, Clone)]
 pub struct MonitorChoice {
     /// A `MonitorMode` slug, or `SYNC_CHOICE`.
@@ -185,9 +183,7 @@ pub async fn get_series_states(
         .collect())
 }
 
-/// How many monitor rows a series has, and how many of them are
-/// monitored: `get_series_states`' length and monitored count, without
-/// reading the rows.
+/// (rows, monitored rows) for a series, without reading the rows.
 pub async fn state_counts(db: &SqlitePool, series_id: i64) -> Result<(i64, i64), sqlx::Error> {
     sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(monitored != 0), 0) FROM episode_monitor_state WHERE series_id = ?",
@@ -459,7 +455,7 @@ mod picker_tests {
         ] {
             assert_eq!(MonitorMode::from_str(mode.as_str()), mode);
         }
-        // Unknown text is Future, as it was before the picker list.
+        // Unknown text is Future.
         assert_eq!(MonitorMode::from_str("nonsense"), MonitorMode::Future);
         // The sync choice is not a mode.
         assert_eq!(MonitorMode::from_str(SYNC_CHOICE), MonitorMode::Future);

@@ -1,10 +1,4 @@
-//! Artwork fan-out: one blob, many filesystem destinations.
-//!
-//! `copy_artwork` is the entry point; it reads a content-addressed blob
-//! once under spawn_blocking and then fs::writes (or hardlinks) the
-//! bytes to every destination. `copy_series_and_season_poster` and
-//! `copy_series_banner_and_backdrop` are thin wrappers for the Jellyfin
-//! library layout.
+//! Artwork fan-out: one cached blob, many destinations in the library.
 
 use std::path::Path;
 
@@ -23,20 +17,10 @@ pub(super) async fn copy_artwork(
         return Vec::new();
     }
 
-    // Step 1: cache miss + non-empty source URL → self-heal by
-    // re-fetching. Two SELECTs on the unhappy path, one on the happy
-    // path (the re-check after the fetch is necessary because the
-    // fetch may have partially succeeded — e.g. blob written but ref
-    // upsert failed).
-    //
-    // `metadata_sync::refresh_series_metadata_inner` is the only
-    // upstream caller of `cache_image`, and every error there is
-    // swallowed via `let _ = ...`. A transient fetch failure (AL CDN
-    // hiccup, a cancelled rebuild sweep, a Jikan-fallback with an
-    // empty banner field, …) would otherwise leave the blob missing
-    // indefinitely — baking the re-fetch in here makes the self-heal
-    // an invariant that any future caller supplying a source URL
-    // inherits automatically.
+    // A cache miss with a source URL fetches the image now: the refresh
+    // swallows fetch errors, so a transient failure would otherwise leave
+    // the blob missing for good. Read the cache again after the fetch,
+    // which may have written the blob but not the ref.
     let mut cached = artwork_cache::get(db, cache_key).await.ok().flatten();
     if cached.is_none()
         && let Some(url) = source_url.filter(|u| !u.trim().is_empty())
@@ -75,14 +59,9 @@ pub(super) async fn copy_artwork(
         return vec![false; dests.len()];
     };
 
-    // Step 2: read the blob bytes once, fan out to each dest. Under
-    // one `spawn_blocking` so an NFS-backed media root doesn't
-    // serialize file-open round-trips from separate tokio tasks.
-    //
-    // Outcome is either `SourceReadFailed` (one error, affects every
-    // dest) or `PerDest` (dest-specific errors). Keeping these
-    // distinct lets the caller log the source-read failure exactly
-    // once instead of N times with misleading `dst=` paths.
+    // Read the blob once and write every dest in one `spawn_blocking`.
+    // A source-read failure is kept apart so it is logged once, not once
+    // per dest.
     enum CopyOutcome {
         SourceReadFailed(std::io::Error),
         PerDest(Vec<Result<(), std::io::Error>>),
@@ -101,20 +80,10 @@ pub(super) async fn copy_artwork(
             Ok(b) => b,
             Err(e) => return CopyOutcome::SourceReadFailed(e),
         };
-        // First dest gets the real write; subsequent dests are
-        // hardlinked to it when possible so a multi-dest fan-out
-        // spends one blob's worth of bytes on disk regardless of
-        // `dests.len()`. Motivating case: series-root `banner.jpg`
-        // + `backdrop.jpg` (same blob, same directory) would
-        // otherwise cost ~500 MB of pure duplication in a
-        // 1000-series library, plus the same amount on every
-        // rsync/backup/snapshot.
-        //
-        // Fallback to `fs::write` if the hardlink fails — cross-fs
-        // (backdrop dir vs. series-root dir on different mounts),
-        // unusual FS (FAT32, some SMB mounts), or the first write
-        // errored and the source doesn't exist to link against. The
-        // fallback is behaviorally identical to the pre-dedupe code.
+        // The first dest gets the bytes; the rest are hardlinked to it so
+        // the blob takes its space once (banner + backdrop share one).
+        // A failed link (cross-filesystem, FAT32 or SMB, or a failed first
+        // write) falls back to writing the bytes.
         let per_dest: Vec<std::io::Result<()>> = owned_dests
             .iter()
             .enumerate()
@@ -123,14 +92,9 @@ pub(super) async fn copy_artwork(
                     std::fs::create_dir_all(parent)?;
                 }
                 if i == 0 {
-                    // Anchor: actual bytes on disk. Subsequent
-                    // hardlinks reference this inode.
                     std::fs::write(dst, &bytes)
                 } else {
-                    // Hardlink wants a nonexistent dst; clean any
-                    // stale file first. `remove_file` error is
-                    // ignored because "already absent" is the
-                    // happy case.
+                    // `hard_link` refuses an existing dst. Absent is fine.
                     let _ = std::fs::remove_file(dst);
                     let anchor = &owned_dests[0];
                     std::fs::hard_link(anchor, dst)
@@ -192,25 +156,16 @@ pub(super) async fn copy_artwork(
     }
 }
 
-/// Named result of a poster fan-out to the two slots Jellyfin reads:
-/// the series-root `poster.jpg` (series-level card) and the season
-/// folder's `folder.jpg` (season-card poster). Structural naming so
-/// the caller can't accidentally swap the two booleans via a slice
-/// reorder.
+/// Which of the two poster files landed: the series-root `poster.jpg`
+/// (series card) and the season folder's `folder.jpg` (season card).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PosterOutcome {
-    /// True if the series-root `poster.jpg` landed on disk.
     pub series_root: bool,
-    /// True if the `Season NN/folder.jpg` landed on disk.
     pub season_folder: bool,
 }
 
-/// Copy the cached series poster blob to both the series-root
-/// `poster.jpg` and the season folder's `folder.jpg` — the two files
-/// Jellyfin reads for the series card + season card posters. The
-/// blob is self-healed from `source_url` if the cache is empty and
-/// read into memory once, fanned out to both dests under a single
-/// `spawn_blocking` (see [`copy_artwork`]).
+/// Copy the cached series cover to `poster.jpg` and the season folder's
+/// `folder.jpg`, fetching it from `source_url` on a cache miss.
 pub(super) async fn copy_series_and_season_poster(
     db: &sqlx::SqlitePool,
     series_id: i64,
@@ -228,49 +183,25 @@ pub(super) async fn copy_series_and_season_poster(
         &[series_poster_dest, season_folder_dest],
     )
     .await;
-    // `copy_artwork`'s Vec<bool> contract is index-aligned to the
-    // `dests` slice — mapping those indices onto the named fields
-    // here (rather than at the caller) keeps the positional
-    // dependency contained to this 3-line function, where a swap
-    // would be immediately obvious to any reader.
+    // Results are index-aligned with `dests`.
     PosterOutcome {
         series_root: results.first().copied().unwrap_or(false),
         season_folder: results.get(1).copied().unwrap_or(false),
     }
 }
 
-/// Named result of a banner fan-out to the two Jellyfin image slots
-/// we fill from the AniList `bannerImage`. Structural naming so the
-/// caller can't accidentally swap the two booleans via slice reorder.
+/// Which of the two files filled from the AniList `bannerImage` landed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BannerOutcome {
-    /// True if `{series_folder}/banner.jpg` landed — Jellyfin
-    /// `ImageType::Banner` (3). Only surfaces in "Banner" library
-    /// layouts; mostly legacy in the current Jellyfin web UI.
+    /// `banner.jpg`: Jellyfin's Banner slot, shown only in Banner layouts.
     pub series_banner: bool,
-    /// True if `{series_folder}/backdrop.jpg` landed — Jellyfin
-    /// `ImageType::Backdrop` (2). This is the slot the series detail
-    /// page reads for the hero image behind the header, and what the
-    /// home screen uses as the featured background. AniList's
-    /// `bannerImage` is semantically a backdrop (wide hero, 1900×400
-    /// typical), not a thin Kodi-style banner, so we copy the same
-    /// blob into both slots and let Jellyfin pick per UI context.
+    /// `backdrop.jpg`: the hero image behind the series page header.
     pub series_backdrop: bool,
 }
 
-/// Copy the cached AniList banner blob to the two series-level image
-/// slots Jellyfin cares about: `banner.jpg` (legacy banner slot) and
-/// `backdrop.jpg` (modern hero/fanart slot). One `cache_image` fetch
-/// on a miss, one `fs::read` of the cached blob, two `fs::write`s
-/// under a single `spawn_blocking`.
-///
-/// Background: Jellyfin 10.x's default UI barely renders `ImageType::
-/// Banner` — the prominent wide image on the series detail page is
-/// the Backdrop. Copying the AL banner only to `banner.jpg` left
-/// Jellyfin showing nothing (or scraping TVDB/TMDB) for the backdrop
-/// slot. Writing both files keeps the data path unambiguous: same
-/// source blob, two on-disk filenames so auto-discovery finds the
-/// right one per slot.
+/// Copy the cached AniList banner to `banner.jpg` and `backdrop.jpg`.
+/// AniList's `bannerImage` is a wide hero image, which Jellyfin shows from
+/// the Backdrop slot; its Banner slot is barely rendered.
 pub(super) async fn copy_series_banner_and_backdrop(
     db: &sqlx::SqlitePool,
     series_id: i64,
@@ -288,48 +219,18 @@ pub(super) async fn copy_series_banner_and_backdrop(
         &[banner_dest, backdrop_dest],
     )
     .await;
-    // Same positional-contract containment pattern as
-    // `copy_series_and_season_poster` — keep the slice-index
-    // mapping local to this 3-line helper.
+    // Results are index-aligned with `dests`.
     BannerOutcome {
         series_banner: results.first().copied().unwrap_or(false),
         series_backdrop: results.get(1).copied().unwrap_or(false),
     }
 }
 
-/// #30 — Decide what offset to subtract from a parsed filename episode
-/// number when the file isn't covered by a Phase 2 auto-expand route
-/// row. Used by the legacy single-series path so absolute-numbered
-/// releases of sequel cours (`[SubsPlease] Jujutsu Kaisen - 56` for
-/// JJK S3 E9 with prior-cour total 47) land on the correct relative
-/// episode.
-///
-/// Rule: if the series has a non-zero `cumulative_prior_episodes` AND
-/// the parsed number exceeds that cumulative, treat the filename as
-/// absolute-numbered and subtract. Otherwise return 0 (relative
-/// numbering, file renames to its parsed number as-is).
-///
-/// Example with JJK S3 (cumulative = 47, own episodes = 12):
-///   - raw = 56 (SubsPlease absolute) → 56 > 47 → offset = 47 → ep = 9. ✓
-///   - raw = 9 (Erai-raws relative) → 9 ≤ 47 → offset = 0 → ep = 9. ✓
-///   - raw = 25 (stray S2 E1 file that got mis-grabbed) → 25 ≤ 47 →
-///     offset = 0, file lands as E25 of S3 (which doesn't exist,
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // ── copy_artwork fan-out ──────────────────────────────────────────────
-    //
-    // The multi-dest fan-out in `copy_artwork` is the headline of the
-    // PR-51 review's dedupe item — one `std::fs::read` under a single
-    // `spawn_blocking`, N `fs::write`s to each dest. A regression that
-    // collapses back to per-dest spawns (or reads the blob once per
-    // dest) would be invisible to the existing NFO-level tests, so we
-    // pin the contract directly here.
-
-    /// Create just the two artwork tables we need, without dragging in
-    /// the full `models::migrate` schema. FKs aren't enforced on
-    /// in-memory SQLite unless `PRAGMA foreign_keys = ON` is set, so
+    /// The artwork tables and `logs` alone. Foreign keys are off here, so
     /// the missing `series` parent row is harmless.
     async fn setup_artwork_only_db() -> sqlx::SqlitePool {
         let db = sqlx::SqlitePool::connect("sqlite::memory:")
@@ -365,9 +266,7 @@ mod tests {
         .execute(&db)
         .await
         .expect("create image_refs");
-        // The `logs` table is used by `logger::warn` on the failure
-        // paths; create a minimal shape so those calls don't spuriously
-        // fail the test when exercising the error branches.
+        // For `logger::warn` on the failure paths.
         sqlx::query(
             r#"CREATE TABLE logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -503,32 +402,12 @@ mod tests {
             "dst_b bytes must match source (nested dir must be created)",
         );
 
-        // Cleanup — best effort.
         remove_test_blob(&dir);
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Dedupe invariant: the fan-out must hardlink subsequent dests
-    /// to the first rather than writing the blob bytes twice. A
-    /// regression that silently restores per-dest writes would burn
-    /// on-disk bytes for every import (most visibly on banner +
-    /// backdrop, which always share the same blob in the same dir).
-    ///
-    /// Unix-only because this assertion leans on
-    /// `std::os::unix::fs::MetadataExt::{ino, nlink}` — the cheapest
-    /// way to prove hardlink-ness without shelling out to `stat`.
-    /// **For Windows support:** the production code path
-    /// ([`copy_artwork`]'s `std::fs::hard_link` call) already works
-    /// cross-platform (Linux/macOS `link(2)`, Windows
-    /// `CreateHardLinkW`) — only this test's assertion is gated.
-    /// To cover Windows, add a mirror test gated on `#[cfg(windows)]`
-    /// using `std::os::windows::fs::MetadataExt::number_of_links()`
-    /// (expect ≥ 2 on the anchor), or check file-index identity via
-    /// `BY_HANDLE_FILE_INFORMATION` through the `windows` crate for
-    /// a direct inode-equivalent comparison. The cross-platform
-    /// `copy_artwork_overwrites_preexisting_dest_files` test below
-    /// already runs on every target and pins *behavior* (both dests
-    /// end up with the new payload) independent of mechanism.
+    /// Later dests are hardlinks of the first, not second copies. Unix
+    /// only for the inode check; the code path itself is cross-platform.
     #[cfg(unix)]
     #[tokio::test]
     async fn copy_artwork_hardlinks_subsequent_dests_to_the_first() {
@@ -548,9 +427,7 @@ mod tests {
         )
         .await;
 
-        // Both dests live in the same directory (same fs guaranteed
-        // on tmpfs/ext4) so hardlink must succeed without falling
-        // back to `fs::write`.
+        // Same directory, so the link cannot fall back to a write.
         let banner_dst = dir.join("banner.jpg");
         let backdrop_dst = dir.join("backdrop.jpg");
 
@@ -573,7 +450,6 @@ mod tests {
             backdrop_meta.ino(),
             "backdrop.jpg must be hardlinked to banner.jpg, not a separate copy",
         );
-        // Hardlinks share nlink count ≥ 2 (the anchor + at least one link).
         assert!(
             banner_meta.nlink() >= 2,
             "banner.jpg nlink must reflect the hardlinked backdrop; got {}",
@@ -584,11 +460,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Hardlinking is best-effort: if the dst already exists (e.g.
-    /// a previous run landed it), the fan-out must clean it up
-    /// first. A regression that left the stale dst in place would
-    /// silently keep an old blob on one of the Jellyfin image
-    /// slots after an artwork refresh.
+    /// An existing dest is replaced, so a refresh never keeps old art.
     #[tokio::test]
     async fn copy_artwork_overwrites_preexisting_dest_files() {
         let db = setup_artwork_only_db().await;
@@ -607,7 +479,6 @@ mod tests {
 
         let banner_dst = dir.join("banner.jpg");
         let backdrop_dst = dir.join("backdrop.jpg");
-        // Pre-seed both dests with stale bytes.
         std::fs::write(&banner_dst, b"stale banner").expect("seed banner");
         std::fs::write(&backdrop_dst, b"stale backdrop").expect("seed backdrop");
 
@@ -631,8 +502,7 @@ mod tests {
 
     #[tokio::test]
     async fn copy_artwork_returns_all_false_when_cache_entry_missing_and_no_source() {
-        // Neither a cache row nor a source URL — function must degrade
-        // gracefully to `[false; N]` rather than erroring upward.
+        // Neither a cache row nor a source URL.
         let db = setup_artwork_only_db().await;
         let dir = unique_test_dir("copy_nocache");
         let dst_a = dir.join("poster.jpg");
@@ -651,17 +521,10 @@ mod tests {
 
     #[tokio::test]
     async fn copy_artwork_source_read_failure_fans_false_to_all_dests() {
-        // Cache row exists but the blob file on disk has been removed
-        // (e.g. manual cleanup of the blob cache dir). The source-read
-        // failure path must return `[false; N]` and log once at the
-        // call site rather than N times — exercised here by calling
-        // the function and confirming all dests report false and
-        // nothing lands on disk.
+        // A cache row whose blob file is gone.
         let db = setup_artwork_only_db().await;
         let dir = unique_test_dir("copy_srcgone");
         let blob_path = test_blob_path(&dir);
-        // Register the ref as if the blob were real, then remove the
-        // file so `fs::read` fails.
         std::fs::write(&blob_path, b"stub").expect("write stub");
         register_blob(&db, "series-42-cover", &blob_path, "deadbeef", 4).await;
         std::fs::remove_file(&blob_path).expect("unlink blob");

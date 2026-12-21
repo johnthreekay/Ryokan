@@ -1,24 +1,8 @@
-// Interactive search: per-episode + per-series-batch flows. Both
-// share the same `#isearch-modal` element so the user only sees one
-// modal style; the difference is which endpoint feeds the table and
-// where the Grab button posts. Also owns the score-breakdown
-// expander positioning logic (the `.score-details` panel needs
-// `position: fixed` lifting when its parent has `overflow:hidden`).
-//
-// Issue #166 — the table render and the score-breakdown expander
-// moved server-side to `templates/partials/series/interactive_search_table.html`.
-// JS now opens the modal + kicks off the swap via `htmx.ajax`; the
-// per-row Grab buttons carry the full SearchResult JSON in
-// `data-result` so the click handlers can read it without keeping a
-// `_isearchResults` / `_ibatchResults` JS array in lockstep with the
-// rendered DOM. `parseQualityFromTitle` (~30 lines), `renderPeers`,
-// and `renderScoreDetails` (~30 lines) are gone — Askama auto-escape
-// replaces the manual `escHtml` calls those helpers depended on.
-
-// The score-breakdown expander handling (close on outside click /
-// Escape, fixed positioning inside an overflow-clipping modal) lives
-// in base.js: the same <details class="score-details"> renders on the
-// search page and in the Wanted page's interactive-search modal.
+// Interactive search, per episode and per-series batch. Both use
+// `#isearch-modal`; the server renders the table
+// (templates/partials/series/interactive_search_table.html) and each
+// row's Grab button carries its result JSON in `data-result`. The score
+// breakdown expander is base.js's.
 
 function searchBatchReleases(btn) {
     setBusyButton(btn, true, 'Searching…');
@@ -65,34 +49,29 @@ function openInteractiveSearch(epNum, btn) {
     const modal = document.getElementById('isearch-modal');
     const titleEl = document.getElementById('isearch-title');
     const body = document.getElementById('isearch-body');
-    // ASCII separator: house style bans em dashes in user-facing text.
     titleEl.textContent = `Interactive Search: Episode ${epNum}`;
     body.innerHTML = '<div class="isearch-loading"><span class="isearch-loading-spinner" aria-hidden="true"></span><span>Searching indexers for episode ' + epNum + '</span></div>';
     window.ryokanModal.open(modal);
 
-    // HTMX-driven swap (issue #166). `htmx.ajax` sends `HX-Request: true`,
-    // so the handler returns the rendered partial; HTMX swaps it into
-    // `#isearch-body`. Per-row Grab buttons carry their full result JSON
-    // in `data-result` for `grabInteractiveResult` to read on click.
+    // `htmx.ajax` sends `HX-Request`, so the handler returns the
+    // rendered partial.
     loadInteractiveSearch(body, `/api/series/${SD.id}/interactive-search/${epNum}`);
 }
 
-// The dialog's body is the request's source, and a new search replaces
-// one still out (`hx-sync`), as `ryokanModal.load` does. With no source
-// htmx queued these on `document.body`, one running and one waiting,
-// and dropped the rest: a third search was never sent and its dialog
-// showed the second's releases, whose Grab buttons grabbed for that
-// other episode. Back and Forward go through the same queue, so neither
-// did anything until the search answered.
+// The dialog's body is the request's source, so a new search replaces one
+// still out (`hx-sync`), as `ryokanModal.load` does. With no source htmx
+// queued these on `document.body` (one running, one waiting, the rest
+// dropped): a third search was never sent and its dialog showed the
+// second's releases, Grab buttons included. Back and Forward wait in the
+// same queue.
 function loadInteractiveSearch(body, url) {
     body.setAttribute('hx-sync', 'this:replace');
     window.htmx.ajax('GET', url, { source: body, target: body, swap: 'innerHTML' });
 }
 
-// What the dialog says when its search failed, in the empty state's
-// markup. `htmx.ajax` settles the same way for an error answer and for
-// no answer at all, so a `.catch` on it never ran and the spinner stayed
-// for good.
+// The dialog's failure message, in the empty state's markup. `htmx.ajax`
+// settles the same for an error answer and for none, so its `.catch`
+// never runs; the listeners below call this.
 function showInteractiveSearchFailure(message, reason) {
     const body = document.getElementById('isearch-body');
     if (!body) return;
@@ -101,14 +80,12 @@ function showInteractiveSearchFailure(message, reason) {
     body.querySelector('.isearch-empty-hint').textContent = reason || '';
 }
 
-// Bound once per document: hx-boost runs this script again on every
-// visit to a series page. Both failures are raised on the request's
-// source, the dialog's body (templates/AGENTS.md). Closing the dialog
-// drops its search, so a late answer cannot fill the next one.
+// Bound once per document. Both failures are raised on the request's
+// source, the dialog's body. Closing the dialog aborts its search, so a
+// late answer can't fill the next one.
 if (!window.__ryokanIsearchListeners) {
     window.__ryokanIsearchListeners = true;
-    // `preventDefault()` tells base.js's report of failed requests that
-    // this one is said here, in the dialog.
+    // `preventDefault()` tells base.js this failure is reported here.
     document.addEventListener('htmx:response:error', function (ev) {
         if (!ev.target || ev.target.id !== 'isearch-body') return;
         ev.preventDefault();
@@ -128,9 +105,8 @@ if (!window.__ryokanIsearchListeners) {
 }
 
 function grabInteractiveResult(epNum, btn) {
-    // A pack whose title names no episodes is a batch grab from here
-    // too: as this episode's, the import took the one file and left the
-    // rest of the download.
+    // A pack whose title names no episodes is a batch grab: as this
+    // episode's, the import would take one file and leave the rest.
     if (btn.dataset.unnumbered === '1') {
         grabInteractiveBatchResult(btn);
         return;
@@ -141,11 +117,8 @@ function grabInteractiveResult(epNum, btn) {
     const url = result.magnet || result.torrent || '';
     const page = seriesPage();
 
-    // Issue #83 — batch releases open the file-picker modal so the
-    // user can narrow to the episodes they actually want. Single-file
-    // releases always take the direct /api/series/.../grab path
-    // (nothing to pick). `grab_preview_mode = 'never'` opts out
-    // globally and keeps 1.3.0-style one-click behavior.
+    // Batches open the file picker unless `grab_preview_mode` is
+    // `never`; single files grab directly (nothing to pick).
     const previewMode = window.GRAB_PREVIEW_MODE || 'batches_only';
     if (result.is_batch
         && previewMode !== 'never'
@@ -165,9 +138,8 @@ function grabInteractiveResult(epNum, btn) {
                 updateEpisodeRow(epNum, 'grabbed', result.group);
                 ensureDlPollRunning();
                 refreshEpisodeRows({ force: true });
-                // The picker's answer can come after it was closed:
-                // the search dialog is closed only while it still
-                // shows the search this release was picked from.
+                // The picker can answer after a new search replaced the
+                // rows: close only if this button is still shown.
                 if (btn.isConnected) window.ryokanModal.close('isearch-modal');
             },
         });
@@ -191,12 +163,8 @@ function grabInteractiveResult(epNum, btn) {
         })
     })
     .then(async r => {
-        // The server returns errors as `(StatusCode, String)`, which axum
-        // serializes as plain-text bodies — NOT JSON. Reading r.json()
-        // first returns `{}`, dropping the actual server error and leaving
-        // the user with an unhelpful "Grab failed" toast (the JS-side
-        // fallback). Read text first, parse JSON only on success
-        // responses where the handler returns a JSON envelope.
+        // Errors are plain text, not JSON: read the text first so the
+        // server's message reaches the toast.
         const text = await r.text();
         if (!r.ok) {
             throw new Error(text && text.trim().length > 0 ? text : 'Grab failed');
@@ -211,16 +179,13 @@ function grabInteractiveResult(epNum, btn) {
             title: `Episode ${epNum} queued`,
             body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
-        // The rows and the dialog are this series' only while its page
-        // is showing.
+        // Rows and dialog are this series' only while its page shows.
         if (seriesPage() !== page) return;
-        // Update the episode row to show grabbed state
         updateEpisodeRow(epNum, 'grabbed', result.group);
         ensureDlPollRunning();
         refreshEpisodeRows({ force: true });
-        // Close the modal after a short delay, unless it shows another
-        // search by now: a new one replaces the rows, this button with
-        // them.
+        // Close after a moment, unless a new search has replaced the
+        // rows (and this button).
         setTimeout(() => {
             if (seriesPage() === page && btn.isConnected) window.ryokanModal.close('isearch-modal');
         }, 600);
@@ -240,10 +205,7 @@ function grabInteractiveResult(epNum, btn) {
 
 
 // ── Interactive batch search ───────────────────────────────────────
-// Parallel flow to openInteractiveSearch but for batch releases.
-// Shares the isearch-modal element so the UI only has one modal to
-// style. The results render is nearly identical but routes its Grab
-// action to /grab-batch instead of the per-episode /grab endpoint.
+// Same dialog; Grab posts to /grab-batch.
 
 function openInteractiveBatchSearch(btn) {
     const modal = document.getElementById('isearch-modal');
@@ -263,11 +225,10 @@ function grabInteractiveBatchResult(btn) {
     const url = result.magnet || result.torrent || '';
     const page = seriesPage();
 
-    // Issue #83 — every result in the interactive batch search is a
-    // batch by definition, so the file-picker modal opens unless the
-    // user has opted out globally via `grab_preview_mode = 'never'`.
-    // A pack whose title names no episodes opens it regardless: its
-    // files are the only evidence of what it holds.
+    // Every result here is a batch, so the picker opens unless
+    // `grab_preview_mode` is `never`. A pack whose title names no
+    // episodes opens it regardless: its files are the only evidence of
+    // what it holds.
     const previewMode = window.GRAB_PREVIEW_MODE || 'batches_only';
     const unnumbered = btn.dataset.unnumbered === '1';
     if ((previewMode !== 'never' || unnumbered)
@@ -310,10 +271,7 @@ function grabInteractiveBatchResult(btn) {
         })
     })
     .then(async r => {
-        // Same error-surfacing pattern as the single-episode grab —
-        // axum's `(StatusCode, String)` errors come back as plain text,
-        // not JSON, so reading r.json() first drops the actual server
-        // message.
+        // Plain-text errors, as in the single-episode grab.
         const text = await r.text();
         if (!r.ok) {
             throw new Error(text && text.trim().length > 0 ? text : 'Grab failed');

@@ -5,18 +5,10 @@ use crate::services::download_client::test_helpers;
 use crate::test_support;
 use std::sync::Arc;
 
-// ─── CI-gated library-CRUD coverage ────────────────────
+// ─── Library CRUD handlers, called directly with no download client ───
 //
-// These tests exercise the handler functions directly (not via
-// the axum router) so they don't need a download client wired
-// in. The complex client-backed paths (d1 / d2 / d3 above) stay
-// env-gated; what lives below is the straight DB-mutation shape
-// that drives the Library UI: set_folder, set_monitoring,
-// set_allow_upgrades, set_episode_monitoring, set_search_overrides,
-// set_manual_override. Handler calls take `State<AppState>` and
-// `Json<Form>` and return `Result<Json<Value>, (StatusCode, _)>`
-// — we construct Forms directly by field (crud.rs is a child
-// module of `library`, so private form fields are visible).
+// The forms are built by field: this is a child module of `library`, so
+// their private fields are visible. The live qBit test is further down.
 mod crud_ci {
     use super::super::*;
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
@@ -24,8 +16,6 @@ mod crud_ci {
     use axum::http::StatusCode;
     use axum::response::Json as AxumJson;
 
-    // Wrap the Result → extract the JSON body on success,
-    // panicking on Err so tests surface the status / message.
     async fn ok_json<T>(res: Result<AxumJson<T>, (StatusCode, String)>) -> T {
         match res {
             Ok(AxumJson(body)) => body,
@@ -33,9 +23,7 @@ mod crud_ci {
         }
     }
 
-    // For handlers that return `Response` (HTMX-aware ones that
-    // branch on `HxRequest`), parse the body bytes as JSON. Used
-    // by the non-HTMX path tests where the handler returns JSON.
+    // The JSON body of a non-HTMX `Response`.
     async fn response_json(resp: axum::response::Response) -> serde_json::Value {
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -65,11 +53,8 @@ mod crud_ci {
 
     #[tokio::test]
     async fn set_folder_rejects_name_containing_path_separator() {
-        // Caller passes `show/../etc`; sanitize strips the slash
-        // and the sanitized output differs from the input — the
-        // handler rejects with 400 per the policy of "we don't
-        // silently rewrite folder names, we refuse the grey-area
-        // input so the user picks an unambiguous one."
+        // A name sanitizing would change is refused (400), never
+        // silently rewritten.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 11, "Show").await;
         let state = build_test_app_state(db, None);
@@ -152,8 +137,7 @@ mod crud_ci {
         let _ = ok_json(set_folder(State(state.clone()), AxumJson(form)).await).await;
     }
 
-    /// Plex's `.plexmatch` lists the files of the folder the series is
-    /// in: pointed at another folder, the series gets one there.
+    /// A new folder gets the series' `.plexmatch`.
     #[tokio::test]
     async fn set_folder_writes_the_plex_file_of_the_new_folder() {
         use crate::services::{anibridge, plexmatch};
@@ -188,10 +172,8 @@ mod crud_ci {
         anibridge::clear_cache_for_tests().await;
     }
 
-    /// Another folder is not another mode. Picking one used to apply
-    /// the series' mode again: an episode turned off by hand came back,
-    /// and Future Episodes dropped the episode it had been waiting for
-    /// once that had aired.
+    /// A folder change does not re-apply the mode: a hand-set episode
+    /// stays, and Future Episodes keeps an episode that has since aired.
     #[tokio::test]
     async fn set_folder_keeps_the_monitor_rows_of_a_mode_that_is_not_the_folder_s() {
         use crate::models::monitoring::MonitorMode;
@@ -247,10 +229,9 @@ mod crud_ci {
         assert_eq!(monitored(&db, weekly).await, (5..=12).collect::<Vec<_>>());
     }
 
-    /// The episodes that are in one folder and not in the other are the
-    /// ones a new folder decides again, as the mode reads it: Existing
-    /// Episodes takes the ones that are there now, Missing Episodes
-    /// leaves them. Every other row stands, the ones set by hand too.
+    /// Only episodes on disk in one folder and not the other are decided
+    /// again: Existing Episodes takes the ones there now, Missing Episodes
+    /// leaves them. Every other row stands, hand-set ones too.
     #[tokio::test]
     async fn set_folder_decides_again_only_the_episodes_the_folders_differ_in() {
         use crate::models::monitoring::MonitorMode;
@@ -328,14 +309,9 @@ mod crud_ci {
 
     #[tokio::test]
     async fn set_monitoring_htmx_sends_the_monitored_set_instead_of_a_refresh() {
-        // The dropdown's HTMX request used to get `HX-Refresh: true`, a
-        // leftover of the pre-HTMX `location.reload()`. It now gets the
-        // same `ryokan-monitoring-changed` event the per-episode pill
-        // sends, carrying every monitored episode so the page can set
-        // each pill, the count, the bookmark button, and the dropdown
-        // in place. The list is what the recompute wrote, so a mode of
-        // `all` on a three-episode series lists 1..=3 and `none` lists
-        // nothing.
+        // HTMX gets `ryokan-monitoring-changed` with every monitored
+        // episode, not a reload: `all` on three episodes lists 1..=3,
+        // `none` lists nothing.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 22, "Three Episodes").await;
         sqlx::query("UPDATE series SET episodes = 3 WHERE id = ?")
@@ -399,10 +375,7 @@ mod crud_ci {
 
     #[tokio::test]
     async fn set_monitoring_accepts_none_mode_without_triggering_autosearch() {
-        // `None` short-circuits the auto-grab branch regardless
-        // of auto_grab flag. Pin the property — a refactor that
-        // starts firing auto-search even on None would eat tokens
-        // on transient monitoring flips.
+        // `none` never searches, whatever `auto_grab` says.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 21, "Unmonitored").await;
         let state = build_test_app_state(db, None);
@@ -419,8 +392,7 @@ mod crud_ci {
         assert_eq!(body["monitored_count"], 0);
     }
 
-    /// A misspelled mode was saved as Future Episodes, with the pin, and
-    /// answered as a success.
+    /// An unknown mode is refused, not saved as Future Episodes.
     #[tokio::test]
     async fn set_monitoring_refuses_an_unknown_mode_and_writes_nothing() {
         let db = in_memory_pool().await;
@@ -460,9 +432,8 @@ mod crud_ci {
 
     #[tokio::test]
     async fn set_monitoring_sets_manual_override_on_explicit_mode() {
-        // Any explicit-mode pick from the dropdown pins
-        // monitor_mode_manual_override = 1 so the next sync tick
-        // doesn't silently overwrite the user's choice.
+        // An explicit mode is pinned so the next sync doesn't overwrite
+        // it.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 40, "Show").await;
         let state = build_test_app_state(db.clone(), None);
@@ -487,12 +458,8 @@ mod crud_ci {
 
     #[test]
     fn monitor_mode_sync_sentinel_is_what_the_pickers_post() {
-        // The pickers render their rows from
-        // `models::monitoring::picker_choices` and post a row's value;
-        // the handler's branch keys off MONITOR_MODE_SYNC_SENTINEL.
-        // Both come from one constant now. Pin its value, which old
-        // tabs and API callers send, and that the picker list carries
-        // it and every template that posts a mode takes its rows from
+        // Old tabs and API callers send "sync". The picker list carries
+        // it, and every template that posts a mode takes its rows from
         // that list.
         assert_eq!(super::super::MONITOR_MODE_SYNC_SENTINEL, "sync");
         assert!(
@@ -518,11 +485,8 @@ mod crud_ci {
 
     #[tokio::test]
     async fn set_monitoring_sync_sentinel_clears_manual_override() {
-        // The "sync" sentinel from the dropdown's "Sync from
-        // AL/MAL" option clears the override flag without touching
-        // monitor_mode — next sync tick computes the right mode
-        // from the user's current AL/MAL status. Pre-condition the
-        // series with the override on so we can assert the clear.
+        // "sync" clears the override and leaves `monitor_mode` for the
+        // next sync to set.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 50, "Show").await;
         sqlx::query(
@@ -549,10 +513,6 @@ mod crud_ci {
             !row.monitor_mode_manual_override,
             "the sync sentinel must clear the override flag"
         );
-        // monitor_mode itself stays at "all" — the next sync tick
-        // is responsible for replacing it with the AL-derived
-        // value. Don't assert on the recomputed mode here since
-        // the test setup didn't change it.
         assert_eq!(row.monitor_mode, "all");
     }
 
@@ -560,10 +520,9 @@ mod crud_ci {
 
     #[tokio::test]
     async fn the_sync_choice_on_a_new_series_starts_unmonitored_and_unpinned() {
-        // Add New with "Sync from AL/MAL": until the list has
-        // answered, the series is in the mode of one that is not on
-        // the list, and not the airing-status default nobody chose.
-        // The row is left unpinned so the sync may write its mode.
+        // Add New with "Sync from AL/MAL": `none` until the list answers,
+        // not the airing-status default, and unpinned so the sync can
+        // write its mode.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 60, "Fresh").await;
         sqlx::query("UPDATE series SET episodes = 12, status = 'FINISHED' WHERE id = ?")
@@ -586,8 +545,7 @@ mod crud_ci {
 
     #[tokio::test]
     async fn the_sync_choice_on_a_tracked_series_keeps_its_mode() {
-        // The same choice from the series menu or the bulk dialog:
-        // the mode in force stays until the list says otherwise.
+        // On an existing series the mode stays until the list answers.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 61, "Tracked").await;
         sqlx::query(
@@ -675,11 +633,8 @@ mod crud_ci {
 
     #[tokio::test]
     async fn refresh_series_answers_404_for_a_series_that_is_not_there() {
-        // The toolbar button posts the page's library id. A page left
-        // open after the series was removed elsewhere must get a clear
-        // answer, and must not reach the metadata providers: with no
-        // row there is nothing to ask them about. (The fetch itself is
-        // `metadata_sync`'s, covered by tests/metadata_sync_e2e.rs.)
+        // A page left open after the series was removed gets a clear
+        // answer and asks no provider.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let err = refresh_series(State(state), Form(RefreshSeriesForm { series_id: 4242 }))
@@ -693,12 +648,9 @@ mod crud_ci {
 
     #[tokio::test]
     async fn set_episode_monitoring_htmx_reports_the_series_totals() {
-        // The episode bookmark swaps only itself, so the handler tells the
-        // page the series' new count and whether every episode is still
-        // monitored through `HX-Trigger`, and the note beside the
-        // Monitoring dropdown plus the Monitor-all button follow
-        // without a reload. Read back, not recomputed: a recompute
-        // would re-apply the mode and undo the toggle.
+        // The bookmark swaps only itself; the new count and whether
+        // every episode is monitored go in `HX-Trigger`. Read back, not
+        // recomputed, which would undo the toggle.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 601, "Toggle Totals").await;
         crate::models::monitoring::replace_series_states(
@@ -770,13 +722,9 @@ mod crud_ci {
         }
     }
 
-    /// HTMX migration (issue #129) — when the request carries
-    /// `HX-Request: true`, the handler returns the rendered button
-    /// HTML instead of the JSON envelope. The button's class reflects
-    /// the NEW state, and the page's click listener sends the opposite
-    /// of it, so the next click toggles in the opposite direction. The
-    /// button carries no hx-* attributes: htmx set up each of One
-    /// Piece's 1,180 bookmarks on its own.
+    /// HTMX gets the button's HTML, its class showing the new state.
+    /// The button has no hx-* attributes, so htmx doesn't set up each of a
+    /// long series' 1,000+ bookmarks; the page's click listener posts.
     #[tokio::test]
     async fn set_episode_monitoring_returns_button_html_for_htmx_request() {
         let db = in_memory_pool().await;
@@ -795,7 +743,6 @@ mod crud_ci {
             .await
             .expect("read body");
         let html = std::str::from_utf8(&body).expect("utf8");
-        // Class reflects the NEW state.
         assert!(
             html.contains("ep-mon-yes"),
             "monitored=true response must render the yes-state class; got: {html}"
@@ -819,7 +766,6 @@ mod crud_ci {
         let series_id = seed_series(&db, 40, "Show").await;
         let state = build_test_app_state(db.clone(), None);
 
-        // Flip off.
         let resp = set_allow_upgrades(
             State(state.clone()),
             axum_htmx::HxRequest(false),
@@ -839,7 +785,6 @@ mod crud_ci {
             .unwrap();
         assert_eq!(stored, 0, "allow=false must persist as 0");
 
-        // Flip back on.
         let resp = set_allow_upgrades(
             State(state),
             axum_htmx::HxRequest(false),
@@ -854,7 +799,7 @@ mod crud_ci {
         assert_eq!(body["allow_upgrades"], true);
     }
 
-    // ─── set_allow_pt_upgrades (#28) ─────────────────────
+    // ─── set_allow_pt_upgrades ───────────────────────────
 
     #[tokio::test]
     async fn set_allow_pt_upgrades_persists_flag_and_defaults_off() {
@@ -862,10 +807,7 @@ mod crud_ci {
         let series_id = seed_series(&db, 41, "Show").await;
         let state = build_test_app_state(db.clone(), None);
 
-        // Default state — series.allow_pt_upgrades should be 0
-        // even though we haven't called the toggle yet. Pin the
-        // default-off invariant so a future migration that
-        // changes the column default to 1 has to be deliberate.
+        // Off by default.
         let stored: i64 = sqlx::query_scalar("SELECT allow_pt_upgrades FROM series WHERE id = ?")
             .bind(series_id)
             .fetch_one(&db)
@@ -873,7 +815,6 @@ mod crud_ci {
             .unwrap();
         assert_eq!(stored, 0, "PT upgrade opt-in must default OFF");
 
-        // Flip on.
         let resp = set_allow_pt_upgrades(
             State(state.clone()),
             axum_htmx::HxRequest(false),
@@ -893,7 +834,6 @@ mod crud_ci {
             .unwrap();
         assert_eq!(stored, 1);
 
-        // Flip off.
         let resp = set_allow_pt_upgrades(
             State(state),
             axum_htmx::HxRequest(false),
@@ -916,15 +856,11 @@ mod crud_ci {
 
     #[tokio::test]
     async fn set_allow_pt_upgrades_independent_of_allow_upgrades() {
-        // The two flags are orthogonal — flipping one shouldn't
-        // affect the other. Pin the invariant since both columns
-        // live on the same row and a stray UPDATE on the wrong
-        // column would silently ride out under simpler tests.
+        // Each toggle writes its own column only.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 42, "Show").await;
         let state = build_test_app_state(db.clone(), None);
 
-        // allow_upgrades on, allow_pt_upgrades on.
         set_allow_upgrades(
             State(state.clone()),
             axum_htmx::HxRequest(false),
@@ -945,8 +881,6 @@ mod crud_ci {
         )
         .await
         .expect("set_allow_pt_upgrades returns Ok");
-        // Now flip allow_upgrades off; allow_pt_upgrades must
-        // stay on.
         set_allow_upgrades(
             State(state),
             axum_htmx::HxRequest(false),
@@ -993,7 +927,6 @@ mod crud_ci {
         // Response trims whitespace for display.
         assert_eq!(body["custom_query_tokens"], "1080p BD");
         assert_eq!(body["restrict_to_uploader"], "TrustedUser");
-        // DB row should carry the stored values.
         let (tokens, uploader): (String, String) = sqlx::query_as(
             "SELECT custom_query_tokens, restrict_to_uploader FROM series WHERE id = ?",
         )
@@ -1005,10 +938,9 @@ mod crud_ci {
         assert_eq!(uploader, "TrustedUser");
     }
 
-    /// The Edit dialog's two upgrade boxes are saved with its form. An
-    /// unticked box posts nothing, so the `upgrades` marker is what says
-    /// they were there: with it a missing box is "off", and without it
-    /// (a caller that does not know the boxes) both flags are left alone.
+    /// An unticked box posts nothing, so the `upgrades` marker says the
+    /// boxes were in the form: with it a missing box is off, without it
+    /// both flags are left alone.
     #[tokio::test]
     async fn set_search_overrides_saves_the_upgrade_boxes_with_the_form() {
         let db = in_memory_pool().await;
@@ -1044,17 +976,15 @@ mod crud_ci {
         };
         let (before, before_pt) = flags().await;
 
-        // Both ticked.
         save(true, true, true).await;
         assert_eq!(flags().await, (1, 1));
 
-        // One unticked: its field is absent, and that is "off".
         save(true, true, false).await;
         assert_eq!(flags().await, (1, 0));
         save(true, false, false).await;
         assert_eq!(flags().await, (0, 0));
 
-        // No marker: the boxes were not in the form, whatever else was.
+        // No marker: left alone.
         save(true, !(before == 1), !(before_pt == 1)).await;
         let set = flags().await;
         save(false, false, false).await;
@@ -1063,9 +993,8 @@ mod crud_ci {
         assert_eq!(flags().await, set, "even one that names the boxes");
     }
 
-    /// #330: "Only grab from groups" saves trimmed with repeats dropped,
-    /// reaches the row the search and RSS read, survives a post that
-    /// leaves the field out, and clears on blank.
+    /// "Only grab from groups" saves trimmed with repeats dropped,
+    /// survives a post without the field, and clears on blank.
     #[tokio::test]
     async fn set_search_overrides_saves_the_group_filter() {
         let db = in_memory_pool().await;
@@ -1099,8 +1028,7 @@ mod crud_ci {
         assert_eq!(response_json(resp).await["only_groups"], "Judas, MTBB");
         assert_eq!(stored().await, "Judas, MTBB");
 
-        // A post without the field (a tab from before the field existed,
-        // a script setting tokens only) leaves the list alone.
+        // A post without the field (an old tab, a script) leaves it.
         let resp = set_search_overrides(
             State(state.clone()),
             axum_htmx::HxRequest(false),
@@ -1121,9 +1049,8 @@ mod crud_ci {
         assert_eq!(stored().await, "", "blank clears back to the global filter");
     }
 
-    /// #303: the Episode numbering select saves with the other overrides,
-    /// an unknown value saves as automatic, and a form without the field
-    /// leaves the stored choice alone.
+    /// Episode numbering saves with the other overrides, an unknown value
+    /// saves as automatic, and a form without the field leaves it alone.
     #[tokio::test]
     async fn set_search_overrides_saves_the_episode_numbering() {
         let db = in_memory_pool().await;
@@ -1222,7 +1149,6 @@ mod crud_ci {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 51, "Show").await;
         let state = build_test_app_state(db.clone(), None);
-        // Set a value.
         let _ = set_search_overrides(
             State(state.clone()),
             axum_htmx::HxRequest(false),
@@ -1241,8 +1167,7 @@ mod crud_ci {
         )
         .await
         .expect("seed call returns Ok");
-        // Clear with empty strings — per the form docstring, empty
-        // resets to global defaults.
+        // Empty strings clear back to the global defaults.
         let resp = set_search_overrides(
             State(state),
             axum_htmx::HxRequest(false),
@@ -1266,12 +1191,7 @@ mod crud_ci {
         assert_eq!(body["restrict_to_uploader"], "");
     }
 
-    /// Issue #166: HxRequest=true returns the rendered save-status
-    /// pill, not JSON. The pill contains the "Saved" text so the
-    /// inline-swap target replaces in place. Mutation-tested by
-    /// hand: temporarily inverting the `ok` branch in the partial
-    /// flips the assertion below to fail with a clear "expected
-    /// 'Saved'" diagnostic.
+    /// HTMX gets the "Saved" status pill, not JSON.
     #[tokio::test]
     async fn set_search_overrides_htmx_returns_status_pill_partial() {
         let db = in_memory_pool().await;
@@ -1334,9 +1254,8 @@ mod crud_ci {
         .expect("read tag row")
     }
 
-    /// f24: Override tag, then Apply, on a Missing episode wrote a
-    /// `completed` row, so an episode with no file read as downloaded
-    /// on the series page, the library card and Wanted.
+    /// An override on a missing episode (no row, no file) is a 409, not a
+    /// `completed` row that reads as downloaded.
     #[tokio::test]
     async fn set_manual_override_refuses_an_episode_with_nothing_to_tag() {
         let db = in_memory_pool().await;
@@ -1358,8 +1277,8 @@ mod crud_ci {
         );
     }
 
-    /// A file the classifier never saw has no row yet and is still
-    /// tagged: the file is what the override describes.
+    /// A file the classifier never saw has no row and can still be
+    /// tagged.
     #[tokio::test]
     async fn set_manual_override_tags_a_file_that_has_no_row() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1435,8 +1354,7 @@ mod crud_ci {
         assert_eq!(pinned, 1);
     }
 
-    /// The Needs Review page's bulk Apply goes through the same rule,
-    /// one item at a time.
+    /// The bulk Apply follows the same rule, item by item.
     #[tokio::test]
     async fn bulk_manual_override_refuses_only_the_item_with_nothing_to_tag() {
         let db = in_memory_pool().await;
@@ -1543,10 +1461,8 @@ mod crud_ci {
 
     #[tokio::test]
     async fn set_manual_override_empty_source_clears_and_skips_validation() {
-        // Empty `source` is the "clear override" path — it
-        // should NOT run through Source::from_str validation.
-        // The resolution can be anything, the web_kind can be
-        // anything; it all resets.
+        // An empty `source` clears the pin and skips validation of the
+        // other fields.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 63, "Show").await;
         let state = build_test_app_state(db, None);
@@ -1571,10 +1487,8 @@ mod crud_ci {
 
     #[tokio::test]
     async fn remove_series_with_delete_files_false_drops_row_without_client() {
-        // `delete_files = false` is the API path the Sonarr shim
-        // takes: drop the DB tracking row only, leave torrents +
-        // media alone. That path doesn't need a download client
-        // wired up; a `None` client shouldn't interfere.
+        // `delete_files = false` touches only the row, so no client is
+        // needed.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 70, "Show").await;
         let state = build_test_app_state(db.clone(), None);
@@ -1595,9 +1509,7 @@ mod crud_ci {
 
     #[tokio::test]
     async fn remove_series_on_missing_id_is_idempotent() {
-        // Deleting a non-existent series is a no-op — the handler
-        // short-circuits the "lookup returns None" branch and the
-        // DB delete is harmless.
+        // A missing series is a no-op.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let form = super::super::RemoveSeriesForm {
@@ -1695,10 +1607,10 @@ mod library_contains_route {
         assert_eq!(miss.anilist_id, None);
     }
 
-    /// With both ids the answer is the one an add would act on
+    /// With both ids the answer is the row an add would act on
     /// (`series::upsert`): the AniList id decides, and the MAL id finds
-    /// only the same series held under MyAnimeList alone. Another
-    /// AniList entry of that MAL id is a different series (#292).
+    /// only a MAL-only row. Another AniList entry of that MAL id is a
+    /// different series.
     #[tokio::test]
     async fn both_ids_answer_what_an_add_would_find() {
         let db = in_memory_pool().await;
@@ -1883,8 +1795,8 @@ mod add_body {
         assert_eq!(core.anilist_id, -52991);
     }
 
-    /// Some of the details is neither body. It used to fail on the
-    /// missing field; taken as sent it would store blanks.
+    /// Some of the details is neither body: refused, not stored with
+    /// blanks.
     #[test]
     fn some_of_the_details_is_refused() {
         for missing in [
@@ -1930,19 +1842,11 @@ mod add_body {
     }
 }
 
-// ─── remove_series path-safety + cleanup integrity ────────────
+// ─── remove_series path safety and cleanup ────────────────────
 //
-// Mutation-testing audit (mutants.out.pre-pull) flagged the
-// folder-cleanup branch in `remove_series` as the densest
-// concentration of undetected mutants in the file (36/42 = 86%
-// missed). Every guard in the if-let cascade at lines 366-407 of
-// crud/mod.rs survived a hostile mutation, including the
-// path-traversal `starts_with(&media_root_canon)` match guard at
-// line 373 — a CVE-shape bug if it ever flipped. These tests pin
-// the surface end-to-end: traversal refused, happy-path removes,
-// missing-folder reports correctly, both empty-string guards
-// short-circuit cleanup, and the success counter matches actual
-// `delete()` calls. See `mutants.out/PLAN.md` Item 1.
+// Each guard of the folder cleanup (`cleanup::cleanup_series_files`)
+// pinned end to end: traversal refused, the happy path, a missing
+// folder, both empty-string guards, and the delete counter.
 mod remove_series_safety {
     use super::super::*;
     use crate::models::config::{Config, save_config};
@@ -1956,9 +1860,6 @@ mod remove_series_safety {
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
-    /// Persist a Config row whose `media_root` points at the given
-    /// path. Other fields take their `Default` values; the handler
-    /// only reads `cfg.media_root` from the row.
     async fn save_media_root(db: &sqlx::SqlitePool, media_root: &str) {
         let cfg = Config {
             media_root: media_root.to_string(),
@@ -1967,11 +1868,7 @@ mod remove_series_safety {
         save_config(db, &cfg).await.expect("save config");
     }
 
-    /// `seed_series` always sets `folder_name = title`. For the
-    /// empty-string guard tests we need the column actually empty
-    /// after seeding, so this helper UPDATEs it. Seeding directly
-    /// with title="" would also collide with the
-    /// `release_title.trim().is_empty()` guards elsewhere.
+    /// `seed_series` sets `folder_name = title`; this overrides it.
     async fn override_folder_name(db: &sqlx::SqlitePool, series_id: i64, folder_name: &str) {
         sqlx::query("UPDATE series SET folder_name = ? WHERE id = ?")
             .bind(folder_name)
@@ -1981,27 +1878,20 @@ mod remove_series_safety {
             .expect("override folder_name");
     }
 
-    /// Pull `body["folder"]` out of the handler's success JSON.
     fn folder_status(body: &serde_json::Value) -> &str {
         body["folder"].as_str().expect("folder field")
     }
 
     #[tokio::test]
     async fn refuses_traversal_when_resolved_path_escapes_media_root() {
-        // CVE-shape: pin the `series_canon.starts_with(&media_root_canon)`
-        // match guard at crud/mod.rs:373. Mutating that guard to `true`
-        // would make any canonicalized path pass the under-root check,
-        // letting a series with `folder_name = "../escape"` recurse
-        // `remove_dir_all` into a directory the operator never
-        // intended to delete.
+        // `folder_name = "../escape"` must not delete outside the media
+        // root.
         let tmp = TempDir::new().expect("tempdir");
         let media_root = tmp.path().join("media");
         let escape = tmp.path().join("escape");
         std::fs::create_dir(&media_root).unwrap();
         std::fs::create_dir(&escape).unwrap();
-        // Sentinel file inside the escape target — must survive the
-        // call. canonicalize() requires the path to exist, so the
-        // target dir must be present.
+        // Must survive. The target must exist for canonicalize().
         let sentinel = escape.join("sentinel.txt");
         std::fs::write(&sentinel, b"do not delete").unwrap();
 
@@ -2036,9 +1926,8 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn a_removal_that_leaves_the_folder_behind_is_a_warning_in_the_log() {
-        // Dogfood a2 #2. The row goes even when the folder could not be
-        // deleted, and the only trace was an info line reading like any
-        // other removal.
+        // The row goes even when the folder could not be deleted, and
+        // the removal says so.
         let tmp = TempDir::new().expect("tempdir");
         let media_root = tmp.path().join("media");
         std::fs::create_dir(&media_root).unwrap();
@@ -2084,9 +1973,8 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn a_dot_folder_name_never_takes_the_library_with_it() {
-        // A title of dots and spaces used to sanitize to "." (the media
-        // root itself), and removing that series with files recycled or
-        // deleted every series' folder.
+        // A folder name of dots and spaces must not resolve to the media
+        // root itself, which would take every series' folder.
         let tmp = TempDir::new().expect("tempdir");
         let media_root = tmp.path().to_path_buf();
         let other = media_root.join("Other Show");
@@ -2142,9 +2030,8 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn a_folder_another_series_shares_is_kept() {
-        // Two rows written before each new series got its own folder
-        // can both name `Show`: recycling it with one took the other's
-        // episodes.
+        // Two old rows can both name `Show`: removing one must keep the
+        // folder.
         let tmp = TempDir::new().expect("tempdir");
         let media_root = tmp.path().to_path_buf();
         let shared = media_root.join("Show");
@@ -2179,11 +2066,7 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn removes_folder_when_under_media_root() {
-        // Happy path. Pins line 373's positive arm + line 374's
-        // remove_dir_all. Without this assertion, a mutation flipping
-        // the match guard to `false` would silently pass — the test
-        // suite already had a "delete returns Ok" test, but no test
-        // asserted the directory was actually gone afterwards.
+        // The folder is really gone afterwards.
         let tmp = TempDir::new().expect("tempdir");
         let media_root = tmp.path().to_path_buf();
         let series_dir = media_root.join("Show");
@@ -2211,16 +2094,12 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn reports_missing_when_under_root_path_does_not_exist() {
-        // Pins the `Err if err.kind() == NotFound` arm at line 393.
-        // A mutation flipping the kind comparison would route the
-        // missing-folder case to "error" instead of "missing",
-        // confusing the user-facing UI message.
+        // A folder that isn't there is "missing", not "error".
         let tmp = TempDir::new().expect("tempdir");
         let media_root = tmp.path().to_path_buf();
 
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 1003, "GhostShow").await;
-        // GhostShow folder is NOT created on disk.
         save_media_root(&db, media_root.to_str().unwrap()).await;
         let state = build_test_app_state(db.clone(), None);
 
@@ -2237,11 +2116,8 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn skips_folder_cleanup_when_folder_name_is_empty() {
-        // Pins line 367's `!tracked.folder_name.trim().is_empty()`
-        // guard. Mutating to drop the `!` would enter the cleanup
-        // block with folder_name="", which joins as `media_root/""`
-        // = media_root itself — `remove_dir_all` would wipe the
-        // operator's media library.
+        // An empty folder name joins to the media root itself, which
+        // must never be deleted.
         let tmp = TempDir::new().expect("tempdir");
         let media_root = tmp.path().to_path_buf();
         let sentinel = media_root.join("DO_NOT_DELETE.txt");
@@ -2272,12 +2148,8 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn skips_folder_cleanup_when_media_root_is_empty() {
-        // Pins line 368's `!cfg.media_root.trim().is_empty()` guard.
-        // Mutating to drop the `!` would enter the cleanup block
-        // with media_root="" — `Path::new("").join("Show")` is a
-        // relative "Show", canonicalized against CWD. Wherever CWD
-        // points (the cargo workspace during tests), an unintended
-        // deletion would land.
+        // An empty media root would resolve the folder against the
+        // working directory.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 1005, "Show").await;
         save_media_root(&db, "").await;
@@ -2298,10 +2170,7 @@ mod remove_series_safety {
         );
     }
 
-    /// Records every `delete()` call so 1b can assert the success
-    /// counter equals the number of distinct hashes the handler
-    /// asked to remove. Other trait methods return defaults — the
-    /// handler doesn't call them on the remove path.
+    /// Records every `delete()` call.
     #[derive(Default)]
     struct RecordingClient {
         deletes: Mutex<Vec<String>>,
@@ -2357,17 +2226,10 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn torrents_removed_counter_matches_actual_delete_calls() {
-        // Pins the `+= 1` increments at lines 332 and 340. A mutation
-        // flipping `+=` to `-=` or `*=` would produce a count that
-        // diverges from the actual number of `delete()` calls observed
-        // by the recording client. The existing remove_series tests
-        // assert `result.is_ok()` but never inspect torrents_removed.
+        // `torrents_removed` matches the `delete()` calls made.
         let db = in_memory_pool().await;
         let series_id = crate::test_support::seed_series(&db, 1006, "Show").await;
-        // Three grabs, three distinct hashes. None hit the
-        // respects_seed_rules early-return (no seed_rule rows exist
-        // in the fresh in-memory DB), so every hash takes the
-        // dispatch branch at line 339-342.
+        // Three hashes, none under seed rules.
         for (hash, name, ep) in [
             ("hash-aaa", "show-01.torrent", 1),
             ("hash-bbb", "show-02.torrent", 2),
@@ -2376,9 +2238,6 @@ mod remove_series_safety {
             crate::test_support::seed_grabbed_torrent(&db, series_id, hash, name, &[ep]).await;
         }
 
-        // Hold the concrete type so we can inspect `deletes` after the
-        // call; clone-coerce to `Arc<dyn DownloadClient>` for the pool
-        // entry. Same shape as grab_sweep's recording-client pattern.
         let recorder = Arc::new(RecordingClient::default());
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = build_test_app_state(db.clone(), Some(client));
@@ -2397,8 +2256,6 @@ mod remove_series_safety {
             Some(3),
             "counter must match the three grabs"
         );
-        // Cross-check against the recording client — counter and
-        // observable delete() calls should agree.
         assert_eq!(
             recorder.deletes.lock().unwrap().len(),
             3,
@@ -2408,9 +2265,8 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn a_hash_another_series_uses_is_left_in_the_client() {
-        // Series A's grab of a batch was cancelled and the batch was
-        // re-grabbed under series B. Deleting A with files used to
-        // delete the hash with its data, destroying B's download.
+        // A's batch grab was cancelled and re-grabbed under B. Removing
+        // A with files must leave B's download alone.
         let db = in_memory_pool().await;
         let a = crate::test_support::seed_series(&db, 1101, "Show A").await;
         let b = crate::test_support::seed_series(&db, 1102, "Show B").await;
@@ -2439,14 +2295,8 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn handles_zero_grabbed_torrents_without_dispatching() {
-        // Pins line 313's `if !hashes.is_empty()` guard. With no grabs,
-        // mutating `delete !` would still leave the for-loop a no-op
-        // (iterating an empty Vec) — so this is potentially an
-        // equivalent mutant. We pin the observable shape anyway: empty
-        // grabs must yield torrents_removed=0 with no errors and folder
-        // cleanup still runs (folder_status="missing" since no dir was
-        // created). If the targeted mutant doesn't flip after this
-        // test, accept it as equivalent and move on.
+        // No grabs: nothing removed, no errors, and the folder step still
+        // runs ("missing", since no folder was made).
         let tmp = TempDir::new().expect("tempdir");
         let media_root = tmp.path().to_path_buf();
 
@@ -2469,28 +2319,13 @@ mod remove_series_safety {
             Some(0),
             "no grabs means no per-torrent errors"
         );
-        // folder cleanup still ran (the dispatch loop guard doesn't
-        // gate folder cleanup), so folder_status reflects the
-        // missing-folder branch.
         assert_eq!(folder_status(&resp), "missing");
     }
 }
 
-/// D1 live integration test: removing a series from the library
-/// must also delete every grabbed torrent for that series from
-/// the active download client.
-///
-/// Flow under test:
-/// 1. Seed the DB with one series + two grabbed_torrents rows
-///    pointing at it.
-/// 2. Upload the two synthetic torrents to qBit so the hashes
-///    are real + addressable.
-/// 3. Call `remove_series(id, delete_files=true)`.
-/// 4. Assert every hash is gone from qBit's scoped list and
-///    the `grabbed_torrents` rows cascaded away with the series.
-///
-/// Env-gated (`RYOKAN_QBIT_E2E=1`) so the default `cargo test` run
-/// never touches the download client.
+/// Live qBit: removing a series with files deletes each of its grabbed
+/// torrents from the client and cascades its rows. Runs only with
+/// `RYOKAN_QBIT_E2E=1`.
 #[tokio::test]
 #[ignore = "requires live qBit + transmission-create"]
 async fn d1_remove_series_cleans_up_torrents_and_rows() {
@@ -2508,9 +2343,8 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
     let base_url = "http://localhost:8080";
     let category = "ryokan-e2e-d1";
 
-    // Two separate categories so upload_torrent_file_qbit's
-    // first-returned-hash convention picks up each distinct
-    // torrent rather than colliding in the same category.
+    // One category per torrent: the upload helper returns the first hash
+    // in its category.
     let cat_a = format!("{category}-a");
     let cat_b = format!("{category}-b");
     let hash_a =
@@ -2518,18 +2352,12 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
     let hash_b =
         test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, &cat_b, &torrent_b).await;
 
-    // Scaffolding: pool + migrations + AppState with a real
-    // qBit client on the same category used for seeding, so
-    // `remove_series`'s internal scoped-list lookup and delete
-    // path hit the same torrents.
     let pool = test_support::in_memory_pool().await;
     let qbit: Arc<dyn DownloadClient> =
         Arc::new(QbitClient::new(base_url, "admin", &pass, category));
     let state = test_support::build_test_app_state(pool.clone(), Some(qbit.clone()));
 
-    // Seed: one series, two grabbed rows. `folder_name` stays
-    // empty so the handler's "delete media folder" step no-ops
-    // (we're testing torrent cleanup, not filesystem removal).
+    // No media root, so the folder step does nothing.
     let series_id = test_support::seed_series(&pool, 12345, "D1 Test Series").await;
     let _gid_a =
         test_support::seed_grabbed_torrent(&pool, series_id, &hash_a, "d1-test-a.torrent", &[1])
@@ -2548,7 +2376,6 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
         "precondition: 1 series seeded"
     );
 
-    // Exercise: call the handler directly.
     let form: RemoveSeriesForm = serde_json::from_value(serde_json::json!({
         "id": series_id,
         "delete_files": true,
@@ -2564,7 +2391,6 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
             .map(|(s, b)| (s.as_u16(), b.0.to_string()))
     );
 
-    // Assert: grab rows cascaded, series row gone.
     assert_eq!(
         test_support::count_grabs_for_series(&pool, series_id).await,
         0,
@@ -2576,10 +2402,7 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
         "D1: series row must be gone"
     );
 
-    // Assert: torrents deleted from qBit. We check via a
-    // scoped-list-agnostic lookup (separate QbitClients, one per
-    // upload category) so category filtering doesn't mask a
-    // "still exists but uncategorized" state.
+    // Looked up with one client per upload category.
     for (scope_cat, hash) in [(cat_a.as_str(), &hash_a), (cat_b.as_str(), &hash_b)] {
         let scoped_client = QbitClient::new(base_url, "admin", &pass, scope_cat);
         let list = scoped_client
@@ -2594,10 +2417,8 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
     eprintln!("D1 integration verified");
 }
 
-/// A monitor choice the add cannot apply is refused before the series
-/// is written: a misspelled mode used to be read as Future Episodes and
-/// pinned, and Sync with no account linked left a new series at `none`
-/// with nothing said.
+/// A monitor choice the add cannot apply (an unknown mode, or Sync with
+/// no account linked) is refused before the series is written.
 #[tokio::test]
 async fn add_refuses_a_monitor_choice_it_cannot_apply_and_writes_nothing() {
     let db = test_support::in_memory_pool().await;
@@ -2693,7 +2514,7 @@ mod library_list_route {
         let folder = root.join("Finished Show");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Finished Show - S01E01.mkv"), b"x").unwrap();
-        // Held under MyAnimeList alone: its stored id is Ryokan's own.
+        // MAL-only: the stored id is Ryokan's negative sentinel.
         let mal_only = seed_series(&db, -77, "MAL Show").await;
         set(&db, mal_only, "mal_id = 77, monitor_mode = 'none'").await;
 

@@ -1,8 +1,5 @@
-//! Sonarr-shape response + request DTOs.
-//!
-//! The shared DTOs (QualityProfile, Tag, SystemStatus, DownloadClientEntry,
-//! TagBody, LookupQuery) live in crate::handlers::arr_shared; this file
-//! only has the Sonarr-specific ones.
+//! Sonarr request and response DTOs. Those shared with the Radarr shim
+//! are in `crate::handlers::arr_shared`.
 
 use std::collections::HashMap;
 
@@ -129,7 +126,7 @@ pub struct AddSeriesBody {
     pub root_folder_path: Option<String>,
     pub series_type: Option<String>,
     pub add_options: Option<AddOptions>,
-    // Extra fields Seerr may send — we preserve them on passthrough.
+    // Extra fields Seerr may send, kept on passthrough.
     pub title_slug: Option<String>,
 }
 
@@ -156,7 +153,7 @@ pub struct UpdateSeriesBody {
     pub monitored: Option<bool>,
     pub seasons: Option<Vec<SeasonInput>>,
     pub tags: Option<Vec<i32>>,
-    // Accept and ignore all other fields Seerr passes through.
+    // Accept and ignore anything else Seerr sends.
     #[serde(flatten)]
     _extra: HashMap<String, serde_json::Value>,
 }

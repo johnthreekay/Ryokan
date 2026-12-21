@@ -1,38 +1,32 @@
 // /calendar: the airing schedule as a week or a month.
 //
-// The server draws all of it (`handlers::calendar::page`). The
-// toolbar's buttons are links to the page's own addresses that swap
-// `#calendar-grid`, and the handler sends the toolbar's two changing
-// groups with it, so nothing here follows a click. What is left for
-// the browser:
+// The server draws all of it (`handlers::calendar::page`), and the
+// toolbar's links swap `#calendar-grid` plus the toolbar's changing
+// groups. What is left for the browser:
 //
-//   1. Where a day begins. The server cuts the days at the offset
-//      from UTC in the `ryokan_tz` cookie, which this script keeps;
-//      when the grid was cut at another offset (a first visit, a
-//      clock change) it asks for the grid once more.
-//   2. The time of day on each entry, in the browser's own format.
-//   3. The series box, which hides the entries of every other series.
-//   4. The iCal dialog: the feed's address, written from the dialog's
-//      options and the picked key (read from /api/api-keys/{id}/reveal,
-//      cookie-auth gated, as on Settings).
+//   1. Where a day begins: the server cuts days at the UTC offset in the
+//      `ryokan_tz` cookie, which this script sets, and a grid cut at
+//      another offset (first visit, clock change) is asked for again.
+//   2. Each entry's time of day, in the browser's format.
+//   3. The series filter box.
+//   4. The iCal dialog's feed address, built from its options and the
+//      picked key's plaintext (/api/api-keys/{id}/reveal).
 //
-// Everything is bound to the page's own elements, and the grid is
-// watched for the swap with an observer on the grid itself, so nothing
-// is left on `document` once the page is gone. `var` at module scope
-// per the hx-boost re-execution rule (templates/AGENTS.md).
+// Everything binds to the page's own elements (the grid swap is watched
+// by an observer on the grid), so nothing stays on `document` once the
+// page is gone.
 
 (function () {
     var grid = document.getElementById('calendar-grid');
     if (!grid) return;
 
     // ── Where a day begins ──────────────────────────────────────
-    // Minutes east of UTC, the sign the cookie's reader expects
-    // (getTimezoneOffset counts the other way).
+    // Minutes east of UTC (getTimezoneOffset counts the other way).
     var tzMinutes = -new Date().getTimezoneOffset();
     document.cookie = 'ryokan_tz=' + tzMinutes + '; path=/; max-age=31536000; samesite=lax';
 
-    // Asked once per load of the page: with cookies refused the
-    // server would answer in UTC every time.
+    // Asked once per load: with cookies refused the server would answer
+    // in UTC every time.
     var askedAgain = false;
 
     function cutElsewhere() {
@@ -40,12 +34,12 @@
         if (!days || askedAgain || !window.htmx) return false;
         if (parseInt(days.dataset.tz, 10) === tzMinutes) return false;
         askedAgain = true;
-        // The grid is the request's source, so `HX-Target` names it,
-        // which the handler looks at, and the request is in the queue
-        // the toolbar's links use (`hx-sync` in nav.html and
-        // views.html): a press on one replaces it. In a queue of its
-        // own it answered after the press and put the old days back,
-        // and in `document.body`'s, where it was, Back waited for it.
+        // The grid as the source makes `HX-Target` name it (the handler
+        // reads it), and `this:replace` puts the request in the queue
+        // the toolbar's links use (`hx-sync` in nav.html and views.html),
+        // so a press replaces it. In its own queue it answered after the
+        // press and put the old days back; in `document.body`'s, Back
+        // waited for it.
         grid.setAttribute('hx-sync', 'this:replace');
         window.htmx.ajax('GET', window.location.pathname + window.location.search, {
             source: grid,
@@ -75,10 +69,9 @@
     }
 
     // ── The series box ──────────────────────────────────────────
-    // Matches any of a series' titles (the server puts them all in
-    // `data-series-name`, lower case). A day left with no entry is
-    // marked, which the list layout reads to leave the day out; in
-    // the grid a day keeps its place.
+    // Matches any of a series' titles (`data-series-name`, lower case).
+    // A day left empty is marked so the list layout can drop it. In the
+    // grid it keeps its place.
     var box = document.getElementById('calendar-series-search');
 
     function applyFilter() {
@@ -108,12 +101,9 @@
     new MutationObserver(settle).observe(grid, { childList: true });
 
     // ── The View menu ───────────────────────────────────────────
-    // A pick from the menu takes the menu away with it: the handler
-    // sends the toolbar's group again, closed, and the row that had
-    // the focus is gone. The focus goes to the menu's new button, so
-    // the keyboard is not left on nothing. Watched where the group is
-    // replaced (its parent stays), since the grid's own swap can land
-    // before the group's.
+    // Picking a view replaces the toolbar group, and the focused row with
+    // it: move focus to the new menu button. Watched on the group's parent
+    // (it stays), since the grid's swap can land before the group's.
     var toolEnd = document.querySelector('.calendar-toolbar .page-toolbar-end');
     var pickedView = false;
     if (toolEnd) {
@@ -130,10 +120,8 @@
     }
 
     // ── The iCal dialog ─────────────────────────────────────────
-    // The feed's address is written here, from the dialog's three
-    // ticks and the picked key, the way Sonarr's dialog writes its
-    // own. A key's plaintext is asked for once and kept while the
-    // page is open, so a tick redraws the address at once.
+    // A key's plaintext is fetched once and kept while the page is open,
+    // so a tick redraws the address at once.
 
     var icalBtn = document.getElementById('calendar-ical-btn');
     var modal = document.getElementById('calendar-subscribe-modal');
@@ -149,13 +137,12 @@
     function feedPath(key) {
         var parts = [];
         // The feed holds every series unless told otherwise (Sonarr's
-        // holds the monitored ones), so the unticked box is said in
-        // the address and a ticked one needs nothing.
+        // holds the monitored ones), so only the unticked box is sent.
         if (!(unmonitoredBox && unmonitoredBox.checked)) parts.push('monitored=true');
         if (premieresBox && premieresBox.checked) parts.push('seriesPremieresOnly=true');
         if (allDayBox && allDayBox.checked) {
-            // With the day's own offset: the server knows no zone, and
-            // an all-day event has to land on the viewer's day.
+            // The server knows no zone, and an all-day event has to land
+            // on the viewer's day.
             parts.push('allDayEvents=true');
             parts.push('tz=' + tzMinutes);
         }

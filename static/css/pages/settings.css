@@ -1,4 +1,4 @@
-/* pages/settings.css — auto-split from style.css. */
+/* The Settings pages. */
 
 .settings-tab-panel {
     display: none;
@@ -8,18 +8,9 @@
     display: block;
 }
 
-/* Settings and System pages. Their section lists render in the app
-   sidebar (base.html's `nav_settings_sub` / `nav_system_sub` blocks),
-   so the page itself is one column inside `.content`. The wrapper
-   class names are kept from the in-page sidebar layout this
-   replaced; only the two rules below still do anything. */
-/* The toolbar's Save while the form holds an unsaved change:
-   settings.js gives it the flat button's filled state
-   (`btn-flat-primary`, forms.css), and that is what says so. One ring
-   going out from it when it turns, to catch the eye that is on a field
-   further down, and then it holds still. Nothing here may change the
-   button's box: it turned with a margin of its own at first, and
-   jumped 11px to the left as it did. */
+/* Save with unsaved changes: settings_form.js adds `btn-flat-primary`.
+   One ring pulses out when it turns, then it holds still. Nothing here
+   may change the button's box, or the button jumps. */
 .settings-toolbar .settings-save.btn-flat-primary {
     animation: settings-save-call 900ms ease-out 1;
 }
@@ -35,17 +26,16 @@
     }
 }
 
-/* A setting that has no effect while another is off (settings.js,
+/* A setting with no effect while another is off (settings_form.js,
    `RYOKAN_SETTING_NEEDS`). Dimmed, not disabled: it can still be set
-   up beforehand, and a disabled field would not be posted. */
+   beforehand, and a disabled field would not be posted. */
 .settings-form .form-group.is-off,
 .settings-form .setting-row.is-off {
     opacity: 0.45;
 }
 
-/* Settings' page toolbar is a name and at most a Save: one row, so it
-   stays pinned on a phone too, where a toolbar otherwise scrolls away
-   (topbar.css). The Save is the reason for the bar. */
+/* Settings' toolbar is one row (a name and Save), so it stays pinned
+   on a phone, where toolbars otherwise scroll away (topbar.css). */
 @media (max-width: 640px) {
     .page-toolbar.settings-toolbar {
         position: sticky;
@@ -69,9 +59,7 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--text);
-    /* Drop uppercase + wide tracking so subheadings sit visually
-       above the per-field labels (which keep the small + uppercase
-       + dim treatment) instead of reading as just another label. */
+    /* No uppercase, so a subheading doesn't read as a field label. */
     text-transform: none;
     letter-spacing: 0;
 }
@@ -80,9 +68,8 @@
     margin-top: 0;
 }
 
-/* Lives inside an `.rss-table-wrap` like every other table: a
-   `<table>` cannot clip its own corners, so the rounded border belongs
-   to the wrapper and the table only sets its type and row rhythm. */
+/* A `<table>` can't clip its own corners, so the rounded border is on
+   the wrapper. */
 .group-table-wrap {
     margin-bottom: 16px;
 }
@@ -121,11 +108,8 @@
     border-bottom: none;
 }
 
-/* On a phone a row is a block: the group and the row's buttons on one
-   line, what is known about it under them. As a table it was wider
-   than the screen, and the buttons were the part scrolled out of
-   sight. The list is on the page itself there, not in a panel that
-   scrolls inside it. */
+/* On a phone a row is a block: the group and its buttons on one line,
+   the details under them. */
 @media (max-width: 640px) {
     .group-table-wrap {
         max-height: none;
@@ -149,7 +133,7 @@
     .group-source-table tbody tr:last-child {
         border-bottom: none;
     }
-    /* The line break after the name and the buttons. */
+    /* Line break after the name and buttons. */
     .group-source-table tr::before {
         content: "";
         order: 2;
@@ -195,14 +179,13 @@
     display: inline;
 }
 
-/* The row's Edit and Delete sit side by side. */
 .group-source-table td:last-child > * {
     vertical-align: middle;
 }
 
-/* A group's name while its row is edited: shown, not changeable (it is
-   the row's key). The other read-only fields in Settings are values to
-   copy and keep the field's own look. */
+/* The group name is the row's key: shown as text, not a field. Other
+   read-only fields in Settings are values to copy and keep the field
+   look. */
 #group-edit-form input[readonly] {
     color: var(--text-dim);
     background: transparent;
@@ -537,8 +520,7 @@
 
 .cf-origin-dot-manual { background: var(--text-dim); }
 
-/* The TRaSH Guides text a format came with keeps its line breaks.
-   The box is the dialog note's (forms.css). */
+/* A format's TRaSH Guides text keeps its line breaks. */
 .cf-trash-description {
     white-space: pre-wrap;
 }
@@ -585,19 +567,7 @@
 
 .cf-score-zero { color: var(--text-dim); }
 
-/* ─── External Accounts — #62 ────────────────────────────────
-   The fieldset itself is the standard connections-tab fieldset (no
-   bespoke surface). Just two small primitives below to support
-   the linked-state content:
-     • .ext-alert — inline alert blocks for the auth-fail / mapping-
-       fail banners. Sized to fit between fieldset's intro paragraph
-       and form-groups; same vertical rhythm as a form-hint paragraph.
-     • .ext-prefs-row — wrap-flex container for the import-list
-       checkbox-rows so they fit 2-3 per line on a wide viewport
-       instead of stacking five-deep.
-   Identity (provider/username) is shown via the standard
-   .log-badge primitive in the legend, matching the qBittorrent /
-   Jellyfin / Deluge / etc. health-badge pattern. */
+/* ─── External Accounts ──────────────────────────────────────── */
 
 .ext-alert {
     padding: 10px 12px;
@@ -631,13 +601,8 @@
     font-variant-numeric: tabular-nums;
 }
 
-/* Wrap-flex for the 5 import-list checkbox-rows, sized to content
-   with a fixed column gap. A grid with `1fr` tracks would stretch
-   each cell to the same width and leave varying empty space after
-   the shorter labels ("Paused" leaves more trailing whitespace
-   than "Plan to Watch"), so the spacing between (label end) and
-   (next checkbox start) reads as uneven. Content-sized items with
-   a uniform gap keep that visible spacing constant. */
+/* Watch-list checkboxes, content-sized with a fixed gap. Equal `1fr`
+   tracks would leave uneven space after the shorter labels. */
 .ext-prefs-row {
     display: flex;
     flex-wrap: wrap;
@@ -647,20 +612,11 @@
 
 .ext-prefs-row .checkbox-row {
     margin: 0;
-    /* Match the form-input padding so row height feels consistent
-       with the surrounding inputs without forcing the eye to retune. */
     padding: 4px 0;
 }
 
-/* Read-only display field inside a form-group. Visually feels like
-   an input row (same padding / box) but styled as static text so
-   the user doesn't expect to edit it. */
-
-/* Indexer picker grid (Settings → Indexers) — clickable cards
-   that pre-fill the Add form with a curated tracker template.
-   Same shape as .cf-card-grid but lighter — cards are plain
-   anchors here (one tap per card) instead of multi-control
-   tiles. */
+/* Indexer picker (Settings → Indexers): plain link cards that
+   pre-fill the Add form from a tracker template. */
 .indexer-catalog-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
@@ -691,9 +647,7 @@
     transform: translateY(1px);
 }
 
-/* Generic fall-through cards sit visually behind the curated set
-   so the user notices the named trackers first. Border lighter
-   instead of the named-card hover shape. */
+/* Generic cards recede so the named trackers are seen first. */
 .indexer-catalog-card-generic {
     background: var(--bg);
     border-style: dashed;
@@ -732,8 +686,8 @@
     line-height: 1.45;
 }
 
-/* Categories the indexer reports, folded under the field as chips. A
-   chip toggles its id in the input and reads as on while it is there. */
+/* The indexer's reported categories as chips under the field. A chip
+   toggles its id in the input and shows on while it is there. */
 .cat-report {
     margin-top: 8px;
 }
@@ -790,11 +744,7 @@
     font-size: 11px;
 }
 
-/* ── Settings → Download Clients tab ─────────────────────────────
-   Card-based picker. Each card is a clickable button that swaps to
-   an inline edit form; the trailing "+ Add download client" tile
-   opens a modal so the form has full-width focus instead of pushing
-   the picker grid downward. */
+/* ── Settings → Download Clients tab ───────────────────────────── */
 .dc-page {
     margin-top: 4px;
 }
@@ -818,10 +768,8 @@
 
 .dc-card:hover { border-color: var(--accent); background: var(--bg); }
 
-/* Whole-card click target. The body is a real <button> so
-   keyboard users get focus + Enter/Space activation for free.
-   Stripped of the default button chrome so it reads as a plain
-   card surface. */
+/* The body is a real <button> (keyboard focus and activation),
+   stripped of button chrome. */
 .dc-card-body {
     appearance: none;
     background: transparent;
@@ -846,19 +794,14 @@
     justify-content: space-between;
     align-items: flex-start;
     gap: 10px;
-    /* Reserve space on the right for the corner × delete button so
-       a long client name + status pill don't collide with the
-       action area. The × is positioned absolutely (top:10px
-       right:10px), 20×20px on desktop; padding-right protects
-       30px of bleed. Mobile bumps the button to a 44×44 touch
-       target (`forms.css` mobile @media), so the mobile reservation
-       below grows to ~60px to clear it. */
+    /* Room for the absolute-positioned corner delete button. It is 44px
+       on a phone (forms.css), hence the wider reservation below. */
     padding-right: 30px;
 }
 
 @media (max-width: 640px) {
     .dc-card-header {
-        /* 44px button + 10px right offset + ~6px breathing room. */
+        /* 44px button, 10px offset, 6px spare. */
         padding-right: 60px;
     }
 }
@@ -879,18 +822,15 @@
     line-height: 1.3;
 }
 
-/* Default-flag pill alongside the name. Small green tag — a config
-   flag that belongs with the identity, not the connection state. */
+/* The Default pill sits with the name, not the connection state. */
 .dc-default-pill {
     --tag-color: var(--green);
     flex-shrink: 0;
 }
 
-/* Status pill — probed live via /api/download-clients/{id}/status.
-   Loading state has a dim text + spinning hourglass, success state
-   shows "qBittorrent 5.1.4" in green, failure state shows
-   "Unreachable" in red with the error in `title`. Disabled rows
-   skip the probe and render a static gray pill. */
+/* Live status pill: dim while probing, green with the version, red
+   "Unreachable" with the error as its title. Disabled clients get a
+   static gray pill. */
 .dc-status-pill {
     flex-shrink: 0;
     white-space: nowrap;
@@ -947,10 +887,7 @@
     font-size: inherit;
 }
 
-/* Corner delete — same primitive the CF cards use. Always visible
-   per UX request — the small × is unobtrusive enough at rest, and
-   discoverability beats the slight visual quiet a hover-reveal
-   would buy. */
+/* Corner delete, always visible rather than on hover. */
 .dc-card-actions {
     position: absolute;
     top: 10px;
@@ -958,11 +895,8 @@
 }
 
 /* The built-in Nyaa card has no delete button, so its pills take the
-   corner: the status pill sits where the × is on the other cards and
-   the BUILT-IN pill beside it, in the slot a status pill normally
-   has. The header's × reservation is dropped and the group is pulled
-   right by the difference between the body padding (16px) and the
-   ×'s 10px offset, so the right edges line up across the grid. */
+   corner. Pulled right by the body padding (16px) less the delete
+   button's 10px offset, so right edges line up across the grid. */
 .dc-card-builtin .dc-card-header {
     padding-right: 0;
 }
@@ -975,14 +909,12 @@
     margin-right: -6px;
 }
 
-/* Nyaa switched off: the built-in pill goes red so the card reads as
-   off at a glance, not only from the dim status pill. */
+/* Nyaa off: the built-in pill goes red. */
 .dc-default-pill-off {
     --tag-color: var(--red);
 }
 
-/* Empty-state spans the grid so it doesn't sit awkwardly in a
-   single track when the user has no clients yet. */
+/* The empty state spans the grid. */
 .dc-empty {
     grid-column: 1 / -1;
     padding: 18px 20px;
@@ -992,7 +924,7 @@
     text-align: center;
 }
 
-/* Add tile — same dashed-border affordance as .cf-card-add. */
+/* Add tile, dashed like `.cf-card-add`. */
 .dc-card-add {
     font: inherit;
 }
@@ -1015,10 +947,8 @@
     font-weight: 500;
 }
 
-/* Modal-footer reuse — the modal CSS file doesn't define
-   .modal-footer; the CF editor inlines the styles. Defining it
-   here so the download-client modal (and any future modal) gets
-   a consistent footer layout without inline-style noise. */
+/* Overrides modals.css's `.modal-footer` gap and padding (this file
+   loads later). */
 .modal-footer {
     display: flex;
     align-items: center;
@@ -1027,14 +957,10 @@
     border-top: 1px solid var(--border);
 }
 
-/* The modal-body container divs (#dc-modal-body, #indexer-modal-body)
-   sit between `.modal` (a column flex container with max-height: 90vh)
-   and the form. Without flex routing through them the form collapses
-   to its content height and the bottom of a tall form (the indexer
-   Add form has 11 fields in 7 rows) gets clipped by the modal's
-   overflow:hidden bound. Making them column-flex containers that
-   grow to fill the parent lets the inner `.modal-body` carry the
-   overflow-y:auto scroll affordance the form needs. */
+/* These containers sit between `.modal` (a flex column capped at 90vh)
+   and the form. As flex columns they pass the bounded height down, so
+   the inner `.modal-body` scrolls instead of a tall form being clipped
+   by the modal's `overflow: hidden`. */
 #dc-modal-body,
 #indexer-modal-body {
     flex: 1;
@@ -1045,16 +971,15 @@
 
 .dc-modal-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .dc-modal-form .modal-body { padding: 20px 24px; }
-/* A small dialog's fields (Release Groups' Add group), a caption over
-   each. The provider dialogs are rows (`dialog-rows`, forms.css). */
+/* A small dialog's fields, captioned. Provider dialogs use
+   `dialog-rows` (forms.css). */
 .dc-modal-form .modal-body:not(.dialog-rows) .form-group { margin-bottom: 14px; }
 .dc-modal-form .modal-body:not(.dialog-rows) .form-row   { display: flex; gap: 16px; }
 .dc-modal-form .modal-body:not(.dialog-rows) .form-row .form-group { flex: 1; min-width: 0; }
 
-/* ── Multi-RSS status pills ───────────────────────────────────────
-   Surfaces per-indexer + per-direct-feed RSS poll state on the
-   Indexers tab (Off / Idle / ✓ N items / ✗ Error). The label recipe
-   (badges.css); these are its colors. */
+/* ── RSS status pills ─────────────────────────────────────────────
+   Per-indexer and per-feed RSS state on the Indexers tab. Colors for
+   the label recipe in badges.css. */
 .rss-pill-off {
     --tag-color: var(--text-dim);
 }
@@ -1071,12 +996,8 @@
     --tag-color: var(--red);
 }
 
-/* ─── API Keys (issue #114) ──────────────────────────────────────
-   Card-grid layout matching the Download Clients + Notification
-   Provider cards. Each card shows a name + status pill, the scope
-   chips it grants, last-used / created meta, an enable/disable
-   switch, and a corner × delete. The "+ Create API key" tile at
-   the end opens the create modal. */
+/* ─── API Keys ──────────────────────────────────────────────────
+   Cards in the same family as Download Clients and Notifications. */
 .api-keys-list {
     margin-top: 4px;
 }
@@ -1100,8 +1021,6 @@
 }
 
 .api-key-card-disabled {
-    /* Subtle desaturation hint; the explicit "Disabled" pill in the
-       header carries the load-bearing cue. */
     opacity: 0.7;
 }
 
@@ -1110,10 +1029,7 @@
     justify-content: space-between;
     align-items: flex-start;
     gap: 10px;
-    /* Reserve space for the corner × so a long key name + status
-       pill don't collide with the action area. The mobile @media
-       at the bottom of this block grows it for the 44×44 touch
-       target enlargement. */
+    /* Room for the corner delete button (wider on a phone, below). */
     padding-right: 30px;
 }
 
@@ -1134,7 +1050,7 @@
     font-size: 14px;
     font-weight: 600;
     color: var(--text-bright);
-    /* Long names truncate rather than wrap into the corner × area. */
+    /* Long names truncate rather than wrap under the delete button. */
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1145,9 +1061,7 @@
     flex-shrink: 0;
 }
 
-/* Match the notif/dc/indexer status pill palette so the page reads
-   as one family of cards. the palette green on
-   a 0.18-alpha tint, with the dim variant for disabled. */
+/* The same status pill colors as the other card pages. */
 .api-key-status-pill-on {
     --tag-color: var(--green);
 }
@@ -1203,11 +1117,8 @@
     border-top: 1px solid var(--border);
 }
 
-/* Per-card Show/Copy reveal row. Hidden plaintext (••••• mask) by
-   default; clicking Show fetches /api/api-keys/{id}/reveal and
-   replaces the mask with the decrypted plaintext. Copy uses the
-   reveal endpoint too — no need to Show first if the user just
-   wants the value on the clipboard. */
+/* Show/Copy row: the key is masked until Show fetches it from
+   `/api/api-keys/{id}/reveal`. Copy fetches it too. */
 .api-key-reveal-row {
     display: flex;
     gap: 6px;
@@ -1249,9 +1160,8 @@
     right: 10px;
 }
 
-/* Toggle switch (replaces the bare checkbox + text). Visual
-   sliding switch via :checked transitions on the track + thumb.
-   Hidden checkbox keeps native form/keyboard semantics. */
+/* Toggle switch over a hidden checkbox, which keeps native form and
+   keyboard behavior. */
 .api-key-switch {
     display: inline-flex;
     align-items: center;
@@ -1261,8 +1171,7 @@
 }
 
 .api-key-switch input {
-    /* Visually hidden but still in the tab order and focusable so
-       keyboard users can toggle the switch with Space. */
+    /* Visually hidden but focusable, so Space still toggles it. */
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1317,11 +1226,9 @@
     font-weight: 500;
 }
 
-/* "+ Create API key" tile — same shape as `notif-card-add` /
-   `dc-card-add` so the page reads as one family of card grids. */
+/* The Create tile, shaped like `dc-card-add`. */
 .api-key-card-add {
-    /* Override <button> defaults so the tile renders as the
-       block-level card it visually is. */
+    /* Reset <button> defaults. */
     font: inherit;
 }
 
@@ -1344,32 +1251,22 @@
 
 /* ─── Create-key modal contents ────────────────────────────────── */
 
-/* Both step containers (form / reveal) need to flex into the
-   parent .modal's flex column AND own their own scroll area, so a
-   long form (or a future reveal screen) doesn't push the
-   modal-footer off the bottom edge of the 90vh-capped modal.
-   `min-height: 0` is the load-bearing flex incantation that lets
-   the child shrink below its intrinsic content size; without it
-   `overflow-y: auto` does nothing because the child is sized to
-   fit content. */
+/* Each step flexes into the modal's column and scrolls on its own, so
+   a long form doesn't push the footer out of the 90vh modal.
+   `min-height: 0` is required: without it the child sizes to its
+   content and `overflow-y: auto` does nothing. */
 #api-keys-create-form-step,
 #api-keys-create-result-step {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    /* The sticky footer below uses var(--bg-card) as its
-       background; the step container inherits that from .modal
-       so the footer's sticky-overlap onto scrolling content
-       reads opaque. */
     display: flex;
     flex-direction: column;
 }
 
-/* One step shows at a time, and which one is read off the page: the
-   result step is empty until the server answers a create with the new
-   key (`.api-keys-reveal`), and from then on it shows and the form
-   does not. No script flips anything; settings.js only empties the
-   result step when the dialog opens again. */
+/* One step at a time, chosen by CSS alone: once the server puts the
+   new key (`.api-keys-reveal`) in the result step, it shows and the
+   form hides. settings.js only empties the result step on reopen. */
 #api-keys-create-result-step:not(:has(> .api-keys-reveal)),
 #api-keys-create-modal:has(#api-keys-create-result-step > .api-keys-reveal) #api-keys-create-form-step {
     display: none;
@@ -1382,17 +1279,13 @@
     min-height: 0;
 }
 
-/* Sticky footer pattern: action buttons stay pinned at the bottom
-   of the scrollable area so they're always reachable. The
-   inline-styled `.modal-footer` in the template gets background +
-   sticky positioning here so we don't have to inline more attrs. */
+/* The footer stays pinned at the bottom of the scroll area. */
 #api-keys-create-form-step .modal-footer,
 #api-keys-create-result-step .modal-footer {
     position: sticky;
     bottom: 0;
     background: var(--bg-card);
-    /* Push to the bottom of the form/reveal flex container if the
-       content is shorter than the available height. */
+    /* At the bottom even when the content is short. */
     margin-top: auto;
 }
 
@@ -1420,11 +1313,6 @@
 }
 
 .api-keys-form-hint {
-    /* Top margin separates the hint from whatever sits above (Name
-       input, or the Scopes label). Bottom margin separates from
-       what follows (form-row's last child, or the scope tiles).
-       Without the top margin the hint reads as flush-glued to the
-       input and the form-row looks cramped. */
     margin: 8px 0 10px;
     color: var(--text-dim);
     font-size: 12px;
@@ -1448,11 +1336,8 @@
     border-color: var(--accent);
 }
 
-/* Validation error block above the modal footer. Lives outside the
-   form-row stack so it doesn't pick up form-row's 16px 24px
-   padding; explicit margins here mirror the form-row's 24px side
-   gutter so the message lines up with everything else in the
-   modal. */
+/* Validation error above the footer. Outside the form rows, so its
+   margins repeat their 24px side gutter. */
 .api-keys-form-error {
     display: flex;
     align-items: center;
@@ -1472,9 +1357,7 @@
     flex-shrink: 0;
 }
 
-/* Scope tiles: clickable rows that wrap a hidden checkbox. The
-   :checked state highlights the tile so the visual matches the
-   form value. Larger click target than a bare checkbox row. */
+/* Scope tiles: clickable rows around a hidden checkbox. */
 .api-keys-scope-tiles {
     display: flex;
     flex-direction: column;
@@ -1497,10 +1380,8 @@
     background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
-/* When admin is checked, the other scope tiles render disabled
-   (admin is universal-grant; holding it implies holding every
-   other scope). Pointer-events:none stops the click-to-toggle
-   from re-checking them. */
+/* With admin checked (which grants every scope), the other tiles are
+   shown disabled and take no clicks. */
 .api-keys-scope-tile.api-keys-scope-tile-shadowed {
     opacity: 0.4;
     pointer-events: none;
@@ -1511,8 +1392,7 @@
 }
 
 .api-keys-scope-tile input {
-    /* Visually hide but keep focusable — same shape as the
-       toggle-switch's hidden checkbox. */
+    /* Visually hidden but focusable. */
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1601,10 +1481,7 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    /* Allow horizontal scrolling within the field rather than
-       wrapping the 64-char hex string. Selecting the field's
-       contents on focus gives the user a one-shot copy fallback
-       even if the JS Copy button fails. */
+    /* Scroll the long key sideways rather than wrap it. */
     overflow-x: auto;
     white-space: nowrap;
 }
@@ -1630,11 +1507,8 @@
     color: var(--green);
 }
 
-/* ── File naming (issue #124) ───────────────────────────────────────
-   Sizes here were in rem, which is 16px whatever the page's own text
-   size is, so they fell between the app's steps: the sample and the
-   token table at 13.6px, the Tokens line at 14.4px. They are the mono
-   field's 13px now, and the spacing is in px like everywhere else. */
+/* ── File naming ──────────────────────────────────────────────────
+   Sizes in px, not rem (16px, off the app's type scale). */
 .naming-input-row {
     display: flex;
     gap: 8px;
@@ -1670,9 +1544,8 @@
     word-break: break-all;
     min-height: 1.2em;
 }
-/* File naming in the setting list (forms.css): a template is longer
-   than the control column, so this card's rows are stacked: the name,
-   the field at the card's width, its sample, the hint. */
+/* A template is longer than the setting list's control column, so
+   these rows stack: name, full-width field, sample, hint. */
 .setting-list #naming-settings .form-group {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 6px;
@@ -1707,8 +1580,7 @@
     white-space: nowrap;
 }
 
-/* The rename box in the import collision table: the compact field
-   recipe, since it sits in a table row. */
+/* The rename box in the import collision table: the compact field. */
 .rss-table.cf-table td input[type="text"] {
     width: 100%;
     padding: 6px 10px;
@@ -1725,13 +1597,11 @@
     border-color: var(--accent);
 }
 
-/* First-run library step (/setup/library): one column of settings
-   cards, read top to bottom, in the setting list's rows as Settings
-   is (`setting-list`, forms.css), at the reading width. */
+/* First-run library step (/setup/library): settings cards in one
+   column at the reading width. */
 .setup-library > .cf-section-desc { margin-bottom: 20px; }
 
-/* Settings → General → About: each kind of bundled thing (fonts, data,
-   libraries) on a line of its own in the Licenses row. */
+/* About's Licenses row: one line per kind (fonts, data, libraries). */
 .license-line {
     display: block;
 }

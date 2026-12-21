@@ -6,15 +6,9 @@
 //! date folders, SQLite timestamps, the iCal stamp. Each shape has a
 //! test below pinning the exact string.
 //!
-//! `time` replaced `chrono` (RUSTSEC-2026-0543, unmaintained). It was
-//! already in the build through reqwest's cookie store, so the swap
-//! added no crate.
-//!
-//! Two kinds of function: the ones that format a clock value Ryokan
-//! made itself return a `String`, since a date always has the parts
-//! its description names. The ones that take stored seconds return an
-//! `Option`, since a stored number can be out of range (a restored
-//! database, an uploaded backup manifest).
+//! Functions that format a clock value return a `String`. Those that take
+//! stored seconds return an `Option`, since a stored number can be out of
+//! range (a restored database, an uploaded backup manifest).
 
 use time::format_description::StaticFormatDescription;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
@@ -26,17 +20,13 @@ use time::{Date, UtcDateTime};
 const DATE: StaticFormatDescription = format_description!("[year]-[month]-[day]");
 
 /// Reading side of [`DATE`]. A one-digit month or day is accepted
-/// (`2026-8-5`), as chrono's `%m` / `%d` did. The year is four digits
-/// (a sign may come first) and the text ends where the date does.
-/// chrono also took a shorter year and whitespace before each number,
-/// which nothing Ryokan reads has.
+/// (`2026-8-5`). The year is four digits (a sign may come first) and the
+/// text ends where the date does.
 const DATE_LENIENT: StaticFormatDescription =
     format_description!("[year]-[month padding:none]-[day padding:none]");
 
 /// `2026-08-05 09:03:07`, SQLite's `CURRENT_TIMESTAMP` form. Read
-/// exactly: every field padded, one space in the middle. chrono also
-/// took unpadded fields and any run of whitespace, which SQLite never
-/// writes.
+/// exactly: every field padded, one space in the middle.
 const SQLITE: StaticFormatDescription =
     format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
 
@@ -192,19 +182,10 @@ pub fn ical_utc(secs: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    //! The expected strings are what chrono's `strftime` patterns
-    //! produced for the same instant, so a difference here is a change
-    //! in something Ryokan writes to disk, to a feed, or to another
-    //! app. The instant has a one-digit day, hour, minute and second
-    //! on purpose: that is where padding shows.
-    //!
-    //! When chrono was replaced, every description here was run beside
-    //! its chrono pattern over 1970 to 2100 (about 21,000 instants, each
-    //! weekday, hour, minute and second) with no difference. What did
-    //! change is RFC 3339: chrono wrote the fraction of a second in
-    //! three, six or nine digits where `time` drops trailing zeros
-    //! (`.5` for `.500`), and chrono's `to_rfc3339` ended in `+00:00`
-    //! where this ends in `Z`.
+    //! A changed string here is a change in something Ryokan writes to
+    //! disk, to a feed or to another app. The expected strings are
+    //! strftime's for the same patterns (noted beside each). The instant
+    //! has a one-digit day, hour, minute and second, where padding shows.
     use super::*;
     use time::macros::{date, utc_datetime};
 
@@ -212,7 +193,7 @@ mod tests {
 
     #[test]
     fn date_keeps_the_recycle_folder_shape() {
-        // chrono `%Y-%m-%d`.
+        // `%Y-%m-%d`.
         assert_eq!(format_date(date!(2026 - 08 - 05)), "2026-08-05");
         assert_eq!(format_date(date!(2026 - 12 - 31)), "2026-12-31");
         assert_eq!(parse_date("2026-08-05"), Some(date!(2026 - 08 - 05)));
@@ -221,7 +202,7 @@ mod tests {
 
     #[test]
     fn date_reads_what_chrono_read() {
-        // chrono's `%m` and `%d` took one digit or two.
+        // One digit or two, as strftime's `%m` and `%d` read.
         assert_eq!(parse_date("2026-8-5"), Some(date!(2026 - 08 - 05)));
         assert_eq!(parse_date("2026-08-5"), Some(date!(2026 - 08 - 05)));
         for bad in [
@@ -242,7 +223,7 @@ mod tests {
 
     #[test]
     fn sqlite_timestamp_round_trips() {
-        // chrono `%Y-%m-%d %H:%M:%S`, the form `CURRENT_TIMESTAMP` writes.
+        // `%Y-%m-%d %H:%M:%S`, the form `CURRENT_TIMESTAMP` writes.
         assert_eq!(format_sqlite(AT), "2026-08-05 09:03:07");
         assert_eq!(parse_sqlite("2026-08-05 09:03:07"), Some(AT));
         assert_eq!(parse_sqlite(&format_sqlite(AT)), Some(AT));

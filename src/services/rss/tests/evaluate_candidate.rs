@@ -1,7 +1,5 @@
-//! Unit coverage for the `evaluate_candidate` decision tree. The
-//! function is synchronous and takes a pre-computed
-//! `ClassificationResult`, so these tests drive it directly with
-//! in-memory fixtures — no DB or network.
+//! The `evaluate_candidate` decision tree, driven with in-memory
+//! fixtures.
 
 use super::super::*;
 use crate::models::episode_tags::EpisodeQualityTag;
@@ -147,11 +145,9 @@ fn web_tag(ep: i32) -> (i32, EpisodeQualityTag) {
 
 #[test]
 fn batch_with_partial_coverage_is_rejected() {
-    // Pack covers eps 1..=3. Ep 1 on disk as WEB-1080p (upgradeable
-    // to BluRay-1080p incoming). Ep 2 on disk as BluRay-1080p (at
-    // cutoff — not upgradeable). Ep 3 missing. Covered=3,
-    // actionable=2 (missing + upgrade), so the mixed-coverage
-    // rejection fires.
+    // Pack of 1-3: ep 1 WEB-1080p on disk (upgradeable), ep 2 BluRay
+    // at cutoff (not), ep 3 missing. One non-upgradeable episode refuses
+    // the pack.
     let policy = bluray_policy();
     let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
     let found = series("RELEASING");
@@ -190,9 +186,8 @@ fn batch_with_partial_coverage_is_rejected() {
 
 #[test]
 fn upgrades_off_for_the_series_takes_only_missing_episodes() {
-    // The series' Upgrades switch turns RSS upgrades off, as it does
-    // for the daily sweep: a BluRay for a WEB file on disk is refused,
-    // while a missing episode is still grabbed.
+    // The series' Upgrades switch off: a BluRay for a WEB file on disk
+    // is refused, a missing episode still grabbed.
     let policy = bluray_policy();
     let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
     let found = series("RELEASING");
@@ -230,10 +225,8 @@ fn upgrades_off_for_the_series_takes_only_missing_episodes() {
 
 #[test]
 fn a_private_trackers_item_replaces_nothing_unless_the_series_allows_it() {
-    // The series' "Upgrades from private trackers" box, which only the
-    // daily upgrade search used to read: RSS replaced a file with a
-    // private tracker's release whatever it said. A missing episode is
-    // not an upgrade and is still taken.
+    // The series' "Upgrades from private trackers" box off: a missing
+    // episode is not an upgrade and is still taken.
     let policy = bluray_policy();
     let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
     let found = series("RELEASING");
@@ -273,8 +266,7 @@ fn a_private_trackers_item_replaces_nothing_unless_the_series_allows_it() {
 
 #[test]
 fn batch_with_full_coverage_is_accepted() {
-    // Same shape as above but all covered episodes actionable
-    // (1 upgradeable from WEB, 2 and 3 missing).
+    // Every covered episode actionable: 1 upgradeable, 2 and 3 missing.
     let policy = bluray_policy();
     let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
     let found = series("RELEASING");
@@ -303,10 +295,8 @@ fn batch_with_full_coverage_is_accepted() {
 
 #[test]
 fn finished_batch_no_range_with_disk_content_is_rejected() {
-    // Series is finished, item is a batch with no parsed range
-    // (parsed_eps empty). Existing episodes on disk. Should
-    // reject because we can't verify overwrite safety without a
-    // range to check per-episode.
+    // A finished series' pack with no range, episodes on disk: no
+    // per-episode check is possible, so refused.
     let policy = bluray_policy();
     let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
     let found = series("FINISHED");
@@ -338,8 +328,7 @@ fn finished_batch_no_range_with_disk_content_is_rejected() {
 
 #[test]
 fn finished_batch_no_range_with_empty_disk_is_accepted() {
-    // Same as above but empty disk — this is the intentional
-    // BD-batch convenience path for fresh adds. Should accept.
+    // The same with nothing on disk: taken (a fresh add's BD batch).
     let policy = bluray_policy();
     let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
     let found = series("FINISHED");
@@ -367,10 +356,7 @@ fn finished_batch_no_range_with_empty_disk_is_accepted() {
 
 #[test]
 fn airing_batch_no_range_is_rejected() {
-    // Airing series + batch without parsed range = not enough
-    // signal to grab safely. The is_finished_status branch
-    // doesn't fire so this hits the "batch doesn't include
-    // monitored episodes" reject.
+    // An airing series' pack with no range is refused.
     let policy = bluray_policy();
     let incoming = classification(Source::Web, Resolution::R1080p, false, false);
     let found = series("RELEASING");
@@ -395,9 +381,8 @@ fn airing_batch_no_range_is_rejected() {
 #[test]
 fn finished_batch_with_a_known_range_and_nothing_monitored_is_rejected() {
     // `[BHTest] Death Note (01-37) [BD 1080p]` for a finished series set
-    // to None: the range is known (`covered_eps`), and no episode of it
-    // is monitored (`parsed_eps`, the monitored part, is empty). That is
-    // not the "range unknown" case, which this used to fall into.
+    // to None: the range is known (`covered_eps`) and none of it is
+    // monitored. Not the "range unknown" case.
     let policy = bluray_policy();
     let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
     let found = series("FINISHED");
@@ -510,9 +495,8 @@ fn v2_from_the_same_group_replaces_the_file_past_the_cutoff() {
 
 #[test]
 fn a_stored_group_from_an_older_reader_is_read_again_from_the_title() {
-    // A row written before `release_fields` kept another reader's group
-    // (here none); the group is read from the stored title, as the
-    // incoming one is, so the same group's v2 still counts.
+    // The row's group column is empty; the group is read from the
+    // stored title, so the same group's v2 still counts.
     let policy = source::UpgradePolicy {
         cutoff: source::cutoff_classification(Source::Web, Resolution::R1080p, false, false),
         ..bluray_policy()

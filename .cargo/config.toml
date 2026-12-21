@@ -1,18 +1,7 @@
-# Cargo workspace config. Applies to every cargo invocation run from
-# this repo (overrides ~/.cargo/config.toml in the standard cargo
-# precedence order).
+# No linker override: mold measured no faster than the default rust-lld,
+# so it isn't worth the extra prerequisite.
 
-# No linker override. Ryokan used to link with clang + mold on Linux;
-# measured on Rust 1.100 (2026-11) against the default linker
-# (rust-lld on x86_64 Linux since 1.90), rebuilding every test binary
-# after a lib edit took 14.0s with mold and 14.3s without, inside the
-# run-to-run noise, so the two extra prerequisites went.
-
-# Cargo aliases. `cargo t` becomes the canonical "run the test suite"
-# command and routes through nextest with the test-support feature
-# (which `cargo test` requires anyway because all tests/ targets list
-# it under required-features). It needs cargo-nextest installed; an
-# alias has no fallback, so without it run
-# `cargo test --features test-support`.
+# `cargo t` runs the suite through nextest. Without cargo-nextest
+# installed, run `cargo test --features test-support` instead.
 [alias]
 t = ["nextest", "run", "--features", "test-support"]

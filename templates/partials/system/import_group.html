@@ -1,22 +1,17 @@
-{# One series on the import review (#122). Rendered inside the list
-   (partials/system/import_review.html) and returned whole by the
-   group-action handler for an outerHTML swap. Every control is a real
-   form so the page works without script; the hx-* attributes swap just
-   this row.
+{# One series on the import review, returned whole by the group-action handler
+   for an outerHTML swap. Every control is a real form so the page works without
+   script.
 
-   A row, not a card with its file table open (which made a 300-show
-   library 300 tables): the checkbox that says whether the series is
-   imported, the cover, the match and where it came from, and for a
-   new series its monitor choice. The files are behind the line under
-   it, which says how many there are and what happens to them
-   (`details.import-files-panel`; import.js keeps a list open across
-   the swaps its own controls cause). A series with no match has its
-   search open in place and a checkbox that cannot be ticked. #}
+   A compact row, not a card with its file table open (a table per series is too
+   heavy for a big library): the include box, the cover, the match and its
+   source, and the monitor choice for a new series. The files are behind the
+   line under it (`details.import-files-panel`; import.js keeps it open across
+   its own swaps). With no match, the search is open in place and the box can't
+   be ticked. #}
 <section class="import-group import-group-{{ g.kind }}" id="import-group-{{ g.idx }}">
     <div class="import-row">
-        {# Import this series or leave it out. The same two actions the
-           Skip / Include button posted; the button is still there for
-           a browser without script. #}
+        {# Include this series or leave it out; the button is for a browser
+           without script. #}
         <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-row-check">
             <input type="hidden" name="action" value="{% if g.skipped %}unskip{% else %}skip{% endif %}">
             <input type="checkbox" id="import-pick-{{ g.idx }}"{% if g.selectable && !g.skipped %} checked{% endif %}{% if !g.selectable %} disabled title="Find a match for this series first"{% endif %} onchange="this.form.requestSubmit()" aria-label="Import {{ g.parsed_title }}">
@@ -40,13 +35,11 @@
                 </h3>
                 <span class="import-kind-badge import-kind-{{ g.kind }}">{{ g.kind_label }}</span>
                 {% if g.pick.is_some() && !g.skipped %}
-                {# Change the match, in place: the magnifier opens a small
-                   panel under the title with a search box and the
-                   candidates (Sonarr's idea; the covers are ours, since
-                   seasons of one show are easy to mix up). Native
-                   <details>, so it opens without script; import.js closes
-                   it on a click outside or Escape and puts the cursor in
-                   the box. #}
+                {# Change the match in place: the magnifier opens a panel with a
+                   search box and the candidates (with covers, since seasons of
+                   one show are easy to mix up). Native <details> so it opens
+                   without script; import.js closes it on a click outside or
+                   Escape and focuses the box. #}
                 <details class="import-picker import-picker-pop">
                     <summary class="btn-icon import-picker-toggle" title="Change match">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
@@ -73,18 +66,14 @@
             </div>
         </div>
 
-        {# What a series the import creates is monitored as. A series
-           already in the library keeps its own monitoring, so it has
-           no pick list. The bar's Monitor sets this on every ticked
-           row at once.
-           The pick list is the app's dropdown (forms.css) on a native
-           <details>, not a <select>: each row of the menu is the
-           submit button that posts its value, so choosing one applies
-           it, with or without script (a select would need a change
-           handler, and an Apply button without script). import.js
-           closes it on a click outside or Escape and opens it upward
-           when there is no room below.
-           `data-value` is the choice in force. #}
+        {# The monitor choice for a series the import creates (one already in
+           the library keeps its own). The bar's Monitor sets it on every ticked
+           row.
+
+           The app's dropdown on a native <details>, not a <select>: each menu
+           row is a submit button, so a choice applies with or without script.
+           import.js closes it on a click outside or Escape and opens it upward
+           when there is no room below. `data-value` is the choice in force. #}
         {% if g.kind == "new" %}
         <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-row-monitor">
             <input type="hidden" name="action" value="set_monitor">
@@ -105,8 +94,8 @@
     {% endif %}
 
     {% if g.pick.is_none() && !g.skipped %}
-    {# No match: the search is open in the row, not behind the
-       magnifier, since finding one is what the row is waiting for. #}
+    {# No match: the search is open in the row, since finding one is what the
+       row is waiting for. #}
     <details class="import-picker" open>
         <summary class="btn btn-secondary btn-sm import-picker-toggle">Find a match</summary>
         {% include "partials/system/import_picker_body.html" %}

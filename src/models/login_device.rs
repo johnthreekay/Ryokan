@@ -1,18 +1,15 @@
-//! Browsers that have logged in before, for the login throttle
-//! (OWASP's "device cookies"). Failed logins are throttled per username
-//! and per IP, so anyone could keep failing as `admin` and lock the real
-//! admin out, from every IP at once behind a reverse proxy that isn't
-//! trusted for `X-Forwarded-For`. A login that carries a known device
-//! cookie is throttled on that device's own bucket instead, so someone
-//! else's failures never block a browser that has logged in before.
+//! Browsers that have logged in before, for the login throttle (OWASP's
+//! "device cookies"). Failed logins are throttled per username and per IP,
+//! so anyone failing as `admin` could lock the real admin out (from every
+//! IP at once behind an untrusted reverse proxy). A login carrying a known
+//! device cookie is throttled on that device's own bucket instead.
 //!
-//! The cookie holds a random token; the table holds its SHA-256, so a
-//! database dump can't be replayed as a device.
+//! The cookie holds a random token and the table its SHA-256, so a database
+//! dump can't be replayed as a device.
 
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
-/// Name of the device cookie.
 pub const COOKIE: &str = "ryokan_device";
 
 /// How long a device stays known without logging in again: 400 days,
@@ -37,11 +34,9 @@ pub async fn create(db: &SqlitePool, user_id: i64) -> Result<String, sqlx::Error
 }
 
 /// True when `token` belongs to a device that logged in within
-/// [`MAX_AGE_DAYS`]. A read only: it runs before the throttle on every
-/// login that carries the cookie, throttled or not, so writing here
-/// cost a write per request. [`touch`] marks the device used once a
-/// login succeeds. A lookup error reads as unknown, so the login falls
-/// back to the ordinary per-username and per-IP buckets.
+/// [`MAX_AGE_DAYS`]. Read-only because it runs on every login attempt
+/// carrying the cookie; [`touch`] marks the device used after a success.
+/// A lookup error reads as unknown (the ordinary buckets apply).
 pub async fn is_known(db: &SqlitePool, token: &str) -> bool {
     if !well_formed(token) {
         return false;
@@ -75,8 +70,7 @@ pub async fn touch(db: &SqlitePool, token: &str) {
     }
 }
 
-/// The shape [`create`] mints: 64 hex characters. Anything else is not
-/// worth a query.
+/// The shape [`create`] mints: 64 hex characters.
 fn well_formed(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }

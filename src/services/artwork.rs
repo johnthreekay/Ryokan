@@ -7,11 +7,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
-/// Shared reqwest client for artwork downloads. cache_image runs once
-/// per cover/banner/relation-card import — many in a row when the
-/// metadata sweep refreshes a series — and previously rebuilt the TLS
-/// pool every call. Timeouts (10s connect, 30s overall) bound a hung
-/// CDN connection so it can't pin a pool slot waiting for TCP keepalive.
+/// Timeouts bound a hung CDN connection so it can't hold a pool slot.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -34,16 +30,14 @@ fn sanitize_key(key: &str) -> String {
         .collect()
 }
 
-/// Largest artwork Ryokan downloads. Covers and banners are well under
-/// 2 MB; the URL comes from a metadata provider, so the cap is what stops
-/// a hostile one from making Ryokan buffer an unbounded body.
+/// Largest artwork downloaded. Covers are well under 2 MB; the URL comes
+/// from a provider, and the cap stops a hostile one forcing an unbounded body.
 const ARTWORK_BODY_CAP: usize = 20 << 20;
 
-/// The image type `bytes` actually holds, read from its magic number, or
-/// `None` when it is none of the formats artwork is shown in. Artwork is
-/// stored and served under this type, never the upstream `Content-Type`:
-/// a provider URL answering `text/html` was otherwise cached and served
-/// back from Ryokan's own origin as a page.
+/// The image type `bytes` holds by its magic number, `None` for anything
+/// else. Artwork is stored and served under this type, never the upstream
+/// `Content-Type`, so a URL answering `text/html` can't be served back from
+/// Ryokan's origin as a page.
 pub fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
@@ -83,32 +77,22 @@ fn blob_filename(blob_hash: &str, content_type: &str, source_url: &str) -> Strin
 }
 
 /// Artwork blob cache root: `RYOKAN_MEDIA_CACHE_DIR`, else
-/// `<data dir>/cache/artwork` (`services::paths`, #259).
+/// `<data dir>/cache/artwork`. Always absolute.
 pub fn media_cache_dir() -> PathBuf {
     let base =
         crate::services::paths::override_or_data_path("RYOKAN_MEDIA_CACHE_DIR", "cache/artwork");
-    // Always store absolute paths. Older builds wrote the relative
-    // default ("data/cache/artwork/blobs/<hash>.jpg") straight into
-    // image_blobs.local_path; those rows then break whenever the
-    // process CWD changes (e.g. a Docker image that later adds
-    // WORKDIR or sets RYOKAN_MEDIA_CACHE_DIR). Canonicalizing here
-    // means every new write records an absolute path regardless of
-    // how the env is configured.
+    // Absolute, so a stored `local_path` survives a change of working dir.
     std::path::absolute(&base).unwrap_or(base)
 }
 
-/// Where the blob `local_path` names actually lives: the cache's
-/// `blobs/` directory plus the stored file name, never the stored
-/// directory. `local_path` comes from the database, and a restored
-/// database could name any file (`/dev/zero`, the data dir's
-/// `.ryokan-key`) to be served at `/media/art`, copied into the library
-/// as a poster, or unlinked by the orphan cleanup.
+/// Where the blob `stored` names lives: the cache's `blobs/` plus the stored
+/// file name, never the stored directory. A restored database could name any
+/// file (`/dev/zero`, `.ryokan-key`) to be served at `/media/art`, copied into
+/// the library, or unlinked by the orphan cleanup.
 ///
-/// Also covers rows that still name an old place: `local_path` is
-/// absolute, so a moved data directory (#259: `/data` to `/config`) or a
-/// restore onto another layout leaves it pointing there. Blob file names
-/// are content-addressed, so the file of that name under the current
-/// root is the same image.
+/// It also follows a moved data dir or a restore onto another layout: names
+/// are content-addressed, so the same name under the current root is the
+/// same image.
 pub fn blob_path_in_cache(stored: &str) -> Option<PathBuf> {
     Some(
         media_cache_dir()
@@ -121,10 +105,9 @@ pub fn local_url(cache_key: &str, last_write: i64) -> String {
     format!("/media/art/{}?v={}", cache_key, last_write)
 }
 
-/// The anime an artwork cache key names: the AniList id when there is
-/// one, the MAL id for a MAL-sourced entry. MAL first gave two AniList
-/// entries that share a MAL id (#292: Steel Ball Run's stages, MAL
-/// 61469) one cover.
+/// The anime an artwork cache key names: the AniList id when there is one,
+/// the MAL id only for a MAL-sourced entry. AniList entries can share a MAL
+/// id (Steel Ball Run's stages) and must not share a cover.
 pub fn canonical_identity_key(provider_id: i64, mal_id: Option<i64>) -> String {
     if provider_id > 0 {
         format!("al-{}", provider_id)
@@ -170,28 +153,24 @@ pub async fn first_cached_url(db: &SqlitePool, cache_keys: &[String], source_url
     source_url.to_string()
 }
 
-/// A reference written, or confirmed by its host, is not asked about
-/// again for at least this long. A refresh run again soon after (by
-/// hand, or after a restart) and repeat views of an entry's page then
-/// ask nothing, while half the sweep's 12 hours still lets every sweep
-/// ask once.
+/// A reference written or confirmed is not asked about again for at least
+/// this long, so a quick re-refresh or repeat page view asks nothing. Half
+/// the sweep's 12 hours, so every sweep still asks once.
 const CHECKED_RECENTLY_SECS: i64 = 6 * 60 * 60;
 
-/// The longest a host's own word on freshness is taken for. AniList's
-/// image host calls an image fresh for a month and Kitsu's for a year;
-/// a week is the longest an image replaced behind an unchanged URL goes
-/// unnoticed (the owner's choice). "Rebuild metadata cache" asks again
-/// at once (`artwork_cache::ask_again_for_series`).
+/// The longest a host's own freshness time is taken for (AniList's says a
+/// month, Kitsu's a year): an image replaced behind an unchanged URL goes
+/// unnoticed a week at most, the owner's choice. "Rebuild metadata cache"
+/// asks again at once (`artwork_cache::ask_again_for_series`).
 const FRESH_MAX_SECS: i64 = 7 * 24 * 60 * 60;
 
-// `artwork_cache::cleanup_orphans` takes a provider's artwork that was
-// not written or confirmed for `PROVIDER_REF_MAX_AGE_DAYS` as unused,
-// and a reference inside its unasked time is neither written nor
-// confirmed. The two windows have to stay well apart.
+// The orphan cleanup drops provider art neither written nor confirmed for
+// `PROVIDER_REF_MAX_AGE_DAYS`, and a reference inside its unasked time is
+// neither. The two windows must stay well apart.
 const _: () = assert!(FRESH_MAX_SECS * 2 < artwork_cache::PROVIDER_REF_MAX_AGE_DAYS * 86_400);
 
-/// The longest `ETag` or `Last-Modified` kept. A real one is a few
-/// dozen characters; anything longer is not worth sending back.
+/// The longest `ETag` or `Last-Modified` kept. A real one is a few dozen
+/// characters.
 const VALIDATOR_MAX_LEN: usize = 512;
 
 /// A response's validator header as it can be stored and sent back.
@@ -205,8 +184,8 @@ fn validator(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Str
         .to_string()
 }
 
-/// A number of seconds out of a header value. Digits only; one too
-/// large to hold counts as the largest.
+/// Seconds from a header value. Digits only; an overflow counts as the
+/// largest.
 fn header_seconds(value: &str) -> Option<u64> {
     let value = value.trim().trim_matches('"');
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -215,12 +194,10 @@ fn header_seconds(value: &str) -> Option<u64> {
     Some(value.parse().unwrap_or(u64::MAX))
 }
 
-/// How long a response says its image stays fresh, in seconds, at most
-/// `FRESH_MAX_SECS`: its `Cache-Control: max-age` less the `Age` a CDN
-/// had already held it for (AniList's images arrive up to four weeks
-/// old). Zero when the header is missing, says `no-cache` or `no-store`,
-/// or gives a `max-age` that is not a number. `s-maxage` is addressed
-/// to shared caches and is not read.
+/// Seconds a response says its image stays fresh, at most `FRESH_MAX_SECS`:
+/// `max-age` less the `Age` a CDN already held it (AniList's arrive up to four
+/// weeks old). Zero for no header, `no-cache`, `no-store` or an unreadable
+/// `max-age`. `s-maxage` is for shared caches and not read.
 fn fresh_secs(cache_control: Option<&str>, age: Option<&str>) -> i64 {
     let mut max_age = None;
     for directive in cache_control.unwrap_or_default().split(',') {
@@ -246,13 +223,11 @@ fn fresh_secs(cache_control: Option<&str>, age: Option<&str>) -> i64 {
         .min(FRESH_MAX_SECS as u64) as i64
 }
 
-/// How long from now the host of an image it just sent or confirmed is
-/// not asked again: the time it called the image fresh for, and never
-/// less than `CHECKED_RECENTLY_SECS`.
+/// How long the host is not asked again after this response: its freshness
+/// time, at least `CHECKED_RECENTLY_SECS`.
 fn unasked_secs(resp: &reqwest::Response) -> i64 {
-    // Every `Cache-Control` line counts: a `no-cache` can arrive on a
-    // line of its own (nginx's `expires` beside an `add_header`). One
-    // that cannot be read could be that line.
+    // Every `Cache-Control` line counts: nginx can send `no-cache` on a line
+    // of its own. An unreadable line could be that one.
     let mut cache_control = Vec::new();
     for line in resp.headers().get_all(reqwest::header::CACHE_CONTROL) {
         match line.to_str() {
@@ -267,19 +242,14 @@ fn unasked_secs(resp: &reqwest::Response) -> i64 {
     fresh_secs(Some(&cache_control.join(",")), age).max(CHECKED_RECENTLY_SECS)
 }
 
-/// Caches the image at `source_url` under `cache_key` and returns the
-/// URL it is served at.
+/// Caches the image at `source_url` under `cache_key` and returns the URL it
+/// is served at.
 ///
-/// The metadata sweep calls this for every cover and banner on every
-/// refresh, and it used to download each one again every time. Now a
-/// reference to the same URL whose image is still on disk is asked
-/// about, not downloaded. No request at all goes out while the host's
-/// last answer still calls the image fresh (`unasked_secs`: six hours
-/// at least, a week at most). After that the request is a conditional
-/// one with the `ETag` / `Last-Modified` the image came with, which a
-/// host answers with an empty 304 (AniList's sends `Last-Modified`). A
-/// host that sends neither is fetched in full, as before, and so is
-/// anything whose URL changed or whose file is gone.
+/// A reference to the same URL whose file is on disk is not downloaded
+/// again. No request goes out while the host's last answer still calls it
+/// fresh (`unasked_secs`); after that the request is conditional on the
+/// stored `ETag` / `Last-Modified`. A host that sends neither, a changed URL
+/// or a missing file is fetched in full.
 pub async fn cache_image(
     db: &SqlitePool,
     cache_key: &str,
@@ -297,8 +267,8 @@ pub async fn cache_image(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Only a reference to this same URL, whose image is where reads
-    // look for it, can stand in for a download.
+    // Only a reference to this URL whose file is where reads look can stand
+    // in for a download.
     let mut held = None;
     if let Some(k) = known.as_ref().filter(|k| k.source_url == source_url) {
         let on_disk = artwork_cache::get_blob_path(db, &k.blob_hash)
@@ -338,10 +308,8 @@ pub async fn cache_image(
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED
         && let Some(k) = held
     {
-        // Unchanged: nothing to read or write but the time it was
-        // confirmed, which the provider age rule goes by
-        // (`artwork_cache::cleanup_orphans`), and how long the host
-        // need not be asked again.
+        // Unchanged: record only the confirmation (the orphan cleanup's age
+        // rule reads it) and the new unasked time.
         artwork_cache::touch_ref(db, &safe_key, unasked_secs(&resp))
             .await
             .map_err(|e| e.to_string())?;
@@ -369,19 +337,10 @@ pub async fn cache_image(
     let dir = media_cache_dir().join("blobs");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create artwork dir failed: {}", e))?;
 
-    // Check whether we already have a row for this hash, and if so whether
-    // the on-disk file is still where the DB says it is. `has_blob` used to
-    // only return a bool; that meant a row with a stale relative path (or
-    // a blob file that had been deleted out from under us) would short-
-    // circuit the write forever, because the ref row would get refreshed
-    // while the broken blob row sat untouched. Self-heal: if the stored
-    // path is missing, rewrite the file to the current (absolute) path
-    // and upsert_blob so image_blobs is updated in place.
-    //
-    // "Missing" is judged where reads look (`blob_path_in_cache`), not at
-    // the stored path: after the cache dir moved, the old file still sat
-    // at the stored path, so the blob was never written under the new
-    // root and every `/media/art` request for it 404ed.
+    // A blob row whose file is missing is healed: write the file under the
+    // current root and update the row. "Missing" is judged where reads look
+    // (`blob_path_in_cache`), not at the stored path, which after a moved
+    // cache dir can still hold the old file while reads 404.
     let existing_path = artwork_cache::get_blob_path(db, &blob_hash)
         .await
         .map_err(|e| e.to_string())?;
@@ -408,11 +367,9 @@ pub async fn cache_image(
         .map_err(|e| e.to_string())?;
     }
 
-    // `/media/art` is served immutable under `?v=<last_write>`, so a new
-    // stamp makes every browser download the image again. Keep it when
-    // the reference already names this blob and its file was there; the
-    // fetch itself still runs, since a provider can replace the image
-    // behind an unchanged URL.
+    // `/media/art` is immutable under `?v=<last_write>`, so a new stamp makes
+    // every browser download again. Keep it when the reference already names
+    // this blob and its file was there.
     let kept = known
         .as_ref()
         .filter(|k| file_is_live && k.blob_hash == blob_hash)
@@ -440,12 +397,10 @@ pub async fn cache_image(
     )
     .await
     {
-        // The callers drop this function's error, which is nearly
-        // always a provider's image host not answering. A reference
-        // the database refuses is a different thing: the image is on
-        // disk by now, nothing points at it, and the next refresh
-        // downloads it again. That went unseen for provider artwork
-        // (a foreign key), so it is said, once an hour.
+        // Callers drop this function's errors (nearly always an image host
+        // not answering). A refused reference is different: the image is on
+        // disk, nothing points at it, and every refresh downloads it again.
+        // Logged, once an hour.
         if crate::services::logger::first_in_window(
             "artwork-reference-not-saved",
             std::time::Duration::from_secs(3600),
@@ -507,17 +462,13 @@ pub async fn cache_relation_artwork(
     .await;
 }
 
-/// A provider entry's own cover and banner, found by key alone: the
-/// series page of an entry outside the library reads them, and so does
-/// every relation card that names the entry. They have no parent
-/// (`artwork_cache::SERIES_PARENT_KINDS`) and are dropped by age.
+/// A provider entry's own cover and banner, found by key alone: the series
+/// page of an entry outside the library reads them, as does every relation
+/// card naming the entry. They have no parent and are dropped by age.
 ///
-/// There is deliberately no per-relation copy under the provider
-/// (`provider-<id>-relation-<id>-cover`): the sweep used to download
-/// one for every relation of every entry in a tree, and nothing has
-/// ever read that key. The tree walk no longer caches these either (21
-/// MB for one large franchise); the entry's page does, when it is
-/// viewed ([`cache_provider_images_on_view`]).
+/// Deliberately cached only when the entry's page is viewed
+/// ([`cache_provider_images_on_view`]), never by the relation walk (21 MB
+/// for one large franchise), and with no per-relation copy.
 async fn cache_provider_images(
     db: &SqlitePool,
     provider_id: i64,
@@ -587,12 +538,10 @@ impl Drop for InFlightClaim<'_> {
     }
 }
 
-/// Caches an entry's own cover and banner in the background, on every
-/// view of the series page of an entry outside the library. The first
-/// view shows the source URLs and the next the cached copies; a later
-/// one lets [`cache_image`] fetch a changed URL, or confirm an unchanged
-/// one once its unasked time is over. Starts nothing (returns `false`)
-/// while a task for the same entry runs or [`ON_VIEW_MAX`] do.
+/// Caches an entry's own cover and banner in the background, on each view of
+/// the series page of an entry outside the library (the first view shows the
+/// source URLs). Starts nothing and returns `false` while a task for the same
+/// entry runs or [`ON_VIEW_MAX`] do.
 pub fn cache_provider_images_on_view(
     db: &SqlitePool,
     provider_id: i64,
@@ -633,9 +582,7 @@ pub async fn cached_or_source_url(db: &SqlitePool, cache_key: &str, source_url: 
 
 pub async fn load_bytes(db: &SqlitePool, cache_key: &str) -> Option<(Vec<u8>, String)> {
     let entry = artwork_cache::get(db, cache_key).await.ok().flatten()?;
-    // Use tokio::fs::read so the artwork serving path doesn't block a
-    // runtime worker — Seerr does a lot of artwork lookups during
-    // discovery scans and the sync read would stack up behind itself.
+    // Async read: Seerr's discovery scans make many artwork requests.
     let bytes = tokio::fs::read(blob_path_in_cache(&entry.local_path)?)
         .await
         .ok()?;
@@ -645,8 +592,6 @@ pub async fn load_bytes(db: &SqlitePool, cache_key: &str) -> Option<(Vec<u8>, St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ─── blob_path_in_cache ───────────────────────────────────────
 
     #[test]
     fn blob_path_in_cache_keeps_only_the_stored_file_name() {
@@ -667,8 +612,6 @@ mod tests {
         assert_eq!(blob_path_in_cache("/"), None);
     }
 
-    // ─── sanitize_key ─────────────────────────────────────────────
-
     #[test]
     fn sanitize_key_preserves_alphanumeric_and_dash_and_underscore() {
         assert_eq!(sanitize_key("abc-123_XYZ"), "abc-123_XYZ");
@@ -676,9 +619,7 @@ mod tests {
 
     #[test]
     fn sanitize_key_replaces_slashes_and_spaces_with_dash() {
-        // Cache keys flow into URL paths and filesystem filenames —
-        // anything that isn't [A-Za-z0-9_-] gets dashed to avoid a
-        // caller from injecting path segments or breaking the URL.
+        // Keys become URL paths and file names.
         assert_eq!(
             sanitize_key("provider/id with space"),
             "provider-id-with-space"
@@ -687,8 +628,6 @@ mod tests {
 
     #[test]
     fn sanitize_key_replaces_dots_and_colons() {
-        // `.` and `:` are path-traversal hazards and URL-parse
-        // hazards respectively — both get dashed.
         assert_eq!(sanitize_key("foo.bar:baz"), "foo-bar-baz");
     }
 
@@ -696,8 +635,6 @@ mod tests {
     fn sanitize_key_empty_input_returns_empty() {
         assert_eq!(sanitize_key(""), "");
     }
-
-    // ─── extension_for ────────────────────────────────────────────
 
     #[test]
     fn extension_for_png_content_type_returns_png() {
@@ -714,23 +651,17 @@ mod tests {
 
     #[test]
     fn extension_for_falls_back_to_jpg_on_unknown_content_type() {
-        // Default is jpg — JPEG is the most common provider format
-        // and covers the unknown-content-type case without forcing a
-        // rediscovery on every new shape.
         assert_eq!(extension_for("application/octet-stream", ""), "jpg");
     }
 
     #[test]
     fn extension_for_falls_back_to_url_suffix_when_content_type_silent() {
-        // AniList sometimes returns `image/jpeg` for PNGs and vice
-        // versa. URL suffix is the tiebreaker.
+        // A host can mislabel a PNG as `image/jpeg`; the URL suffix decides.
         assert_eq!(
             extension_for("image/jpeg", "http://cdn.example.com/art.png"),
             "png"
         );
     }
-
-    // ─── blob_filename ────────────────────────────────────────────
 
     #[test]
     fn blob_filename_combines_hash_and_extension() {
@@ -748,25 +679,18 @@ mod tests {
         );
     }
 
-    // ─── local_url ────────────────────────────────────────────────
-
     #[test]
     fn local_url_embeds_cache_key_and_cachebust_param() {
-        // The `?v=<epoch>` query param forces browser revalidation
-        // when the artwork's last_write changes — without it every
-        // Jellyfin client caches a stale cover forever.
+        // `?v=` changes with `last_write`, since the response is immutable.
         assert_eq!(
             local_url("provider-al-12345-cover", 1_700_000_000),
             "/media/art/provider-al-12345-cover?v=1700000000"
         );
     }
 
-    // ─── canonical_identity_key ───────────────────────────────────
-
     #[test]
     fn canonical_identity_key_prefers_the_anilist_id() {
-        // #292: AniList entries that share a MAL id are different
-        // anime with different covers.
+        // AniList entries sharing a MAL id are different anime.
         assert_eq!(canonical_identity_key(190327, Some(61469)), "al-190327");
         assert_ne!(
             canonical_identity_key(190327, Some(61469)),
@@ -783,23 +707,16 @@ mod tests {
 
     #[test]
     fn canonical_identity_key_ignores_non_positive_mal_id() {
-        // A negative or zero mal_id is the Jikan-fallback sentinel
-        // shape (`-mal_id` stored in `series.anilist_id` for
-        // series added via the MAL fallback). Filter those out so
-        // we don't generate a `mal-0` cache key.
+        // No `mal-0` key.
         assert_eq!(canonical_identity_key(123, Some(0)), "al-123");
         assert_eq!(canonical_identity_key(123, Some(-1)), "al-123");
     }
 
     #[test]
     fn canonical_identity_key_uses_prov_prefix_for_negative_provider_id() {
-        // Negative provider_id is the sentinel for MAL-fallback series
-        // without an AniList mapping. Emit `prov-<negid>` so the key
-        // is still disambiguated but doesn't claim to be an AL id.
+        // A `-mal_id` sentinel with no MAL id must not claim to be an AL id.
         assert_eq!(canonical_identity_key(-12345, None), "prov--12345");
     }
-
-    // ─── provider_cover_key / provider_banner_key ─────────────────
 
     #[test]
     fn provider_cover_key_combines_identity_key_with_cover_suffix() {
@@ -816,17 +733,12 @@ mod tests {
 
     #[test]
     fn provider_cover_and_banner_keys_share_identity_prefix() {
-        // If the identity prefix diverges between cover and banner,
-        // a series-rename + re-scan would double-write one of the
-        // two. Pin the invariant that they share the prefix.
         let cover = provider_cover_key(42, None);
         let banner = provider_banner_key(42, None);
         let cover_prefix = cover.trim_end_matches("-cover");
         let banner_prefix = banner.trim_end_matches("-banner");
         assert_eq!(cover_prefix, banner_prefix);
     }
-
-    // ─── series_relation_cover_key ────────────────────────────────
 
     #[test]
     fn series_relation_cover_key_includes_parent_series_and_related_identity() {
@@ -894,11 +806,9 @@ mod tests {
         bytes
     }
 
-    /// Caches `bytes` under `key` from a mock server and returns the
-    /// served URL. The image's address is named after its bytes, as a
-    /// provider's is (a new cover is a new file name), because wiremock
-    /// hands the same server, and so the same origin, to one call after
-    /// another.
+    /// Caches `bytes` under `key` from a mock server and returns the served
+    /// URL. The address is named after the bytes, as a provider's is, because
+    /// wiremock can hand consecutive calls the same origin.
     async fn cache_bytes(db: &SqlitePool, key: &str, bytes: &[u8]) -> String {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -921,9 +831,8 @@ mod tests {
         .expect("cached")
     }
 
-    /// Sets every reference's stamp to 1000, so a new stamp shows even
-    /// within the same second, and clears the time before which its
-    /// host is not asked, so the next caching asks again.
+    /// Sets every stamp to 1000 (so a new one shows within the same second)
+    /// and clears the unasked time.
     async fn backdate_stamps(db: &SqlitePool) {
         sqlx::query("UPDATE image_refs SET last_write = 1000, ask_after = 0")
             .execute(db)
@@ -981,11 +890,9 @@ mod tests {
         (server, url)
     }
 
-    /// One image address on a mock host that answers a plain request
-    /// with `bytes` and the given validator header, and a conditional
-    /// request (one carrying `conditional_header`) with `to_conditional`.
-    /// Returns the server, to verify how often each was asked, and the
-    /// image's URL.
+    /// A mock image host: a plain request gets `bytes` and `validator`, one
+    /// carrying `conditional_header` gets `to_conditional`. Returns the server
+    /// and the image URL.
     async fn image_host(
         bytes: &[u8],
         validator: Option<(&'static str, &'static str)>,
@@ -1028,9 +935,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_image_is_asked_about_and_not_downloaded_again() {
-        // Every refresh downloaded every cover and banner again. A host
-        // that sent `Last-Modified` (AniList's does) is now asked "since
-        // then?", and its empty 304 keeps the image, its stamp and its URL.
+        // A host that sent `Last-Modified` is asked conditionally, and its
+        // 304 keeps the image, its stamp and its URL.
         use wiremock::matchers::{header_exists, method};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let db = crate::test_support::in_memory_pool().await;
@@ -1074,8 +980,8 @@ mod tests {
         // And once more straight away: no request at all.
         assert_eq!(cache_at(&db, key, &url).await, local_url(key, 1000));
         server.verify().await;
-        // The date went back exactly as it came (the mock's own header
-        // matcher splits a value at its comma, so it is read here).
+        // The date went back exactly as it came (wiremock's header matcher
+        // splits at the comma, so it is read here).
         let sent: Vec<String> = server
             .received_requests()
             .await
@@ -1123,8 +1029,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_image_replaced_behind_the_same_address_is_downloaded_and_gets_a_new_url() {
-        // The conditional request is how a replaced image is noticed:
-        // the host answers it with the new bytes.
         let db = crate::test_support::in_memory_pool().await;
         let first = unique_jpeg("replaced-first");
         let second = unique_jpeg("replaced-second");
@@ -1209,8 +1113,7 @@ mod tests {
         let db = crate::test_support::in_memory_pool().await;
         let bytes = unique_jpeg("held");
         let key = "test-held-cover";
-        // Three plain downloads, never a conditional request: there is
-        // nothing on disk, or nothing for that address, to keep.
+        // Three plain downloads, never a conditional one.
         let (server, url) = image_host(
             &bytes,
             Some(("last-modified", A_DATE)),
@@ -1280,17 +1183,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_image_its_host_calls_fresh_is_not_asked_about_until_that_time_is_up() {
-        // The conditional requests of a refresh went out one at a time,
-        // about seven seconds for a series with 181 images. A host that
-        // says how long its image stays fresh is taken at its word.
         let db = crate::test_support::in_memory_pool().await;
         let bytes = unique_jpeg("fresh");
         let key = "test-fresh-cover";
         let (server, url) = fresh_image_host(&bytes, "max-age=172800", 1).await;
 
         let first = cache_at(&db, key, &url).await;
-        // A day on, long past the six hours every reference gets: the
-        // host is still not asked.
+        // A day on, past the six-hour floor: still not asked.
         let_time_pass(&db, DAY).await;
         assert_eq!(cache_at(&db, key, &url).await, first);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -1308,9 +1207,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_no_cache_on_a_header_line_of_its_own_counts() {
-        // nginx sends two `Cache-Control` lines when `expires 30d` and
-        // `add_header Cache-Control no-cache` are both set. Read alone,
-        // the first would hold the host off for a week.
+        // nginx's `expires 30d` plus `add_header Cache-Control no-cache`.
+        // Read alone, the first line would hold the host off for a week.
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let db = crate::test_support::in_memory_pool().await;
@@ -1358,9 +1256,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_time_further_ahead_than_is_ever_stored_is_not_trusted() {
-        // The clock was set back after the reference was written. Its
-        // time would otherwise hold the host off for as long as the
-        // clock was wrong by.
+        // The clock was set back after the reference was written.
         let db = crate::test_support::in_memory_pool().await;
         let bytes = unique_jpeg("clock");
         let key = "test-clock-cover";
@@ -1383,11 +1279,8 @@ mod tests {
 
     #[tokio::test]
     async fn provider_artwork_is_kept_for_an_entry_that_is_no_library_series() {
-        // `image_refs.parent_id` is a foreign key to `series(id)`. The
-        // provider's id went into it, so the reference was refused
-        // unless a library series happened to have that number, after
-        // the image had been downloaded and its blob written: every
-        // refresh fetched the cover again and left it with no reference.
+        // `image_refs.parent_id` is a foreign key to `series(id)`, so a
+        // provider reference must carry no parent or it is refused.
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let db = crate::test_support::in_memory_pool().await;
@@ -1527,8 +1420,7 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // The image this test serves, unique so its content-addressed
-        // blob name is too.
+        // Unique, so its content-addressed blob name is too.
         let nonce = format!(
             "{}-{}",
             std::process::id(),

@@ -1,102 +1,34 @@
-//! SABnzbd implementation of [`DownloadClient`] (#28).
+//! SABnzbd implementation of [`DownloadClient`]. Speaks the SAB API
+//! (<https://sabnzbd.org/wiki/configuration/4.0/api>) with `?apikey=` on
+//! every request; there is no session.
 //!
-//! Speaks the SAB API
-//! (<https://sabnzbd.org/wiki/configuration/4.0/api>). Authenticates by
-//! `?apikey=…` on every request — SAB has no session/cookie shape, so
-//! there's no equivalent to qBit's `/auth/login` re-auth path.
+//! Usenet has no precomputed id: SAB returns an opaque `nzo_id`
+//! (`SABnzbd_nzo_...`) from `mode=addurl`, and every later call keys off
+//! it. So this impl overrides [`DownloadClient::add_torrent_returning_id`];
+//! callers store the id on `grabbed_torrents.hash` and pass it back as
+//! `info_hash`, used verbatim (Sonarr's `Download(...) -> string`).
 //!
-//! ### Why SAB needs the trait's returning-id variant
-//!
-//! BT clients (qBit, Deluge, Transmission, rTorrent) all key torrents
-//! by v1 infohash — Ryokan computes that from the magnet URL up-front
-//! and the trait's `info_hash` parameter is canonical at every wire
-//! call. Usenet has no such precomputed id: SAB hands back an
-//! `nzo_id` (e.g. `"SABnzbd_nzo_abc123def"`) when the NZB is added,
-//! and every subsequent op (queue/history list, pause, resume, delete,
-//! file list) keys off that opaque string. There's no formula to
-//! derive `nzo_id` from the NZB URL.
-//!
-//! This impl therefore overrides [`DownloadClient::add_torrent_returning_id`]
-//! to capture the `nzo_id` from the `mode=addurl` response and return
-//! it to the caller. Callers (RSS sync, autobrr, manual grab, picker)
-//! persist the returned id on `grabbed_torrents.hash`. Subsequent ops
-//! receive the `nzo_id` as the trait's `info_hash` parameter and use
-//! it verbatim.
-//!
-//! Sonarr's pattern, lifted directly: `Download(...) -> string`
-//! returns whichever opaque id the wire format uses; the trait's
-//! 40-char-hex contract was specific to BT and only applies inside
-//! the four BT impls' add paths.
-//!
-//! ### Per-client wire quirks (live-probed against SAB 4.x)
-//!
-//! - **Endpoint shape:** every call is `GET <base>/api?apikey=…&mode=…&output=json`.
-//!   The user's configured base IS the base — the impl just appends
-//!   `/api`. The `/sabnzbd` URL_BASE prefix isn't default; it's
-//!   per-install (set via SAB's `URL_BASE` config). The
-//!   linuxserver/sabnzbd Docker image, the Ubuntu .deb, and most
-//!   bare installs serve the API at `/api` directly. Installs that
-//!   kept SAB's `URL_BASE = /sabnzbd` should configure the base
-//!   URL as `http://host:8080/sabnzbd`, and the impl appends `/api`
-//!   to land at `/sabnzbd/api`. Live-probed 2026-04-27 against the
-//!   linuxserver/sabnzbd image — pre-fix v1 of this impl assumed
-//!   the prefix was default and 404'd.
-//! - **Add response surface:** `mode=addurl` returns
-//!   `{"status":true,"nzo_ids":["SABnzbd_nzo_..."]}` on success.
-//!   Empty `nzo_ids` array can mean "duplicate" (SAB's pre-queue dup
-//!   detection caught it) — distinguishable only by scanning queue +
-//!   history for the URL/filename. v1 of this impl reports
-//!   [`AddOutcome::AlreadyPresent`] when `nzo_ids` is empty AND a
-//!   `mode=queue` scan finds a slot whose `url` matches; otherwise it
-//!   surfaces the empty array as an error so a real failure
-//!   (malformed URL, indexer auth issue) doesn't slip past as a
-//!   silent success.
-//! - **No per-file selection:** SAB downloads NZBs as opaque blobs;
-//!   per-file selection (Ryokan's `set_file_wanted`) only becomes
-//!   meaningful post-extraction, which SAB handles in its post-
-//!   processing pipeline outside Ryokan's reach. The impl therefore
-//!   no-ops `set_file_wanted` and returns `SelectiveOutcome::FullDownload`
-//!   from `add_torrent_with_file_filter`. The interactive-picker UI
-//!   code paths still open against SAB grabs but the user's selection
-//!   is silently discarded — better than crashing the modal. A
-//!   follow-up could intercept SAB's post-processing extraction step
-//!   and apply a file filter there.
-//! - **v1 picker-path limitation:** the picker (preview→confirm)
-//!   plus `auto_search`'s batch-with-selective branch and
-//!   `library/search/grab.rs` selective batches all internally call
-//!   `add_torrent_with_file_filter`, which doesn't surface the
-//!   captured `nzo_id`. SAB grabs that flow through these paths get
-//!   their pre-add (BT-style) `info_hash` persisted on
-//!   `grabbed_torrents.hash`, which won't match the real `nzo_id` at
-//!   post-processing time — the grab will be marked stale-removed
-//!   after 60s. v1 expects the dominant SAB grab paths to be RSS,
-//!   autobrr push, manual `/api/grab`, and the upgrade sweep — all
-//!   four of which use `add_torrent_returning_id` and persist the
-//!   real `nzo_id`. Selective batch grabs through newznab are
-//!   uncommon (NZBs are typically single-episode) but a user who
-//!   tries one will see the imported file appear via post-
-//!   processing's directory scan (eventually) rather than the
-//!   `grabbed_torrents` row's hash-match — so library attribution
-//!   may end up missing. Tracked as a follow-up.
-//! - **Add paused:** SAB's `mode=addurl&priority=-1` adds the NZB at
-//!   priority "Paused" (not the same as "Stopped" — the queue still
-//!   processes it but doesn't actively download). Closest analog to
-//!   the BT add-paused contract; suitable for the picker's
-//!   metadata-wait + selection flow because file lists arrive
-//!   instantly (NZB describes the file set up-front, no metadata
-//!   handshake needed).
-//! - **Categories vs labels:** SAB uses `cat=<name>` as both the
-//!   scoping mechanism and the post-processing target directory
-//!   selector. The impl threads `config.label` (from the
-//!   `download_clients` row) as `cat=…` on every add and filters
-//!   `list_scoped` by `category` on each returned slot. Mirrors the
-//!   qBit category convention.
-//! - **Storage path:** SAB returns `storage` on completed history
-//!   slots — the absolute path to the unpacked output directory.
-//!   Queue slots have no storage value yet (download still running),
-//!   so `content_path` reads as empty until the slot moves to
-//!   history. Post-processing's stale-mark grace window already
-//!   handles "no content_path yet" by waiting on the next pass.
+//! Wire quirks (SAB 4.x):
+//! - Every call is `GET <base>/api?apikey=...&mode=...&output=json`. The
+//!   configured base is used as typed: `/sabnzbd` (`URL_BASE`) is a
+//!   per-install setting, not the default on the linuxserver image or the
+//!   Ubuntu package, so the user includes it in the base when set.
+//! - `addurl` answers `{"status":true,"nzo_ids":[...]}`. An empty `nzo_ids`
+//!   can be SAB's duplicate detection: `AlreadyPresent` when a queue slot's
+//!   `url` matches, otherwise an error so a real failure isn't silent.
+//! - No per-file selection: an NZB is opaque until SAB extracts it.
+//!   `set_file_wanted` is a no-op and `add_torrent_with_file_filter`
+//!   returns `FullDownload`.
+//! - Known gap: paths through `add_torrent_with_file_filter` (the picker,
+//!   selective batches) don't get the `nzo_id` back, so their row holds a
+//!   BT-style hash that never matches and is marked removed after 60s. RSS,
+//!   autobrr, manual grabs and the upgrade sweep store the real id.
+//! - `priority=-1` adds at SAB's "Paused" priority. Fine for the picker:
+//!   an NZB lists its files up front.
+//! - `cat=<label>` is both the scope filter and SAB's output folder
+//!   selector, like the qBit category.
+//! - `storage` (the unpacked output path) exists only on history slots,
+//!   so `content_path` is empty while queued.
 
 use async_trait::async_trait;
 use reqwest::Client;
@@ -110,18 +42,12 @@ use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
 
-/// Default HTTP timeout for SAB calls. SAB's local-LAN responses are
-/// sub-100ms in practice; the timeout exists to keep a hung daemon
-/// from stalling Ryokan's grab path indefinitely. Matches the budget
-/// the BT impls give their wire clients.
+/// Keeps a hung daemon from stalling the grab path.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Same shape as the BT impls' helpers — prepend `http://` for
-/// scheme-less local addresses, `https://` for everything else.
-/// Without this, a user typing `localhost:8085` (matching the qBit /
-/// Deluge / Transmission UX) would land in reqwest as scheme=
-/// `localhost`, path=`8085` and the HTTP request builder would
-/// reject the eventual `/api` URL with a cryptic builder error.
+/// Add a scheme to a bare `host:port`: `http://` for local addresses,
+/// `https://` otherwise. reqwest would read `localhost:8085` as scheme
+/// `localhost`.
 fn normalize_base_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -159,31 +85,20 @@ fn normalize_base_url(base_url: &str) -> String {
 }
 
 pub struct SabClient {
-    /// Base URL — `http://host:port` or `http://host:port/sabnzbd`.
-    /// The URL builder normalizes both shapes; trailing slash
-    /// tolerated.
+    /// `http://host:port`, or with the install's `URL_BASE` appended.
     base_url: String,
     api_key: String,
-    /// Category name used for scoping (`list_scoped` filters; `addurl`
-    /// stamps). Mirrors `config.label` on the `download_clients` row.
+    /// The row's label: stamped on every add, filtered on in `list_scoped`.
     category: String,
     http: Client,
-    /// One-shot guard for the add-path category check. Set after the
-    /// first `ensure_category_cached_once` attempt of this client's
-    /// lifetime, regardless of outcome — on permanent failure
-    /// (read-only `nzb_key`, etc.) retrying every grab would just
-    /// spam the log, and on transient failure a process restart
-    /// re-attempts. Test-connection (`test()`) bypasses this and
-    /// always probes; the user clicked Test specifically.
+    /// Set after the first add-path category check, whatever its outcome:
+    /// retrying a permanent failure (a read-only key) on every grab only
+    /// spams the log. `test()` always checks.
     category_ensured: std::sync::atomic::AtomicBool,
 }
 
 impl SabClient {
-    /// Construct from the raw `download_clients` row fields.
-    /// `username` is unused (SAB has no concept of per-user accounts at
-    /// the API layer; auth is API-key only) but the constructor takes
-    /// it for shape-parity with the BT impls' `(url, user, pass, label)`
-    /// signature.
+    /// `username` is unused (API key only); kept for the BT impls' shape.
     pub fn new(base_url: &str, _username: &str, api_key: &str, category: &str) -> Self {
         let http = Client::builder()
             .user_agent("Ryokan/0.1")
@@ -199,26 +114,14 @@ impl SabClient {
         }
     }
 
-    /// Build the `/api` URL. The user provides the full base
-    /// (`http://host:8080` for installs with no URL_BASE prefix —
-    /// linuxserver/sabnzbd Docker, the Ubuntu .deb, most bare
-    /// installs; or `http://host:8080/sabnzbd` for installs that
-    /// kept SAB's default URL_BASE) and the impl just appends
-    /// `/api`.
-    ///
-    /// Live-probed 2026-04-27: the `/sabnzbd` prefix is NOT default
-    /// on the linuxserver image; it's a per-install knob the user
-    /// sets via SAB's `URL_BASE` config option. Pre-fix v1 of this
-    /// impl defaulted the *other* direction (appending `/sabnzbd/api`
-    /// when the base didn't have the prefix), which 404'd against
-    /// every install that didn't change `URL_BASE`. The user's
-    /// configured base IS the base — we don't second-guess.
+    /// The base as configured plus `/api`. Don't add `/sabnzbd`: it is a
+    /// per-install `URL_BASE`, absent on most installs, and guessing it
+    /// 404s.
     fn endpoint(&self) -> String {
         format!("{}/api", self.base_url)
     }
 
-    /// Single-pair query helper. SAB takes mode + per-mode args via
-    /// query string. We always append `output=json` and `apikey=…`.
+    /// `params` plus `apikey` and `output=json`.
     fn make_query<'a>(&'a self, params: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
         let mut q: Vec<(&str, &str)> = Vec::with_capacity(params.len() + 2);
         q.push(("apikey", self.api_key.as_str()));
@@ -227,37 +130,26 @@ impl SabClient {
         q
     }
 
-    /// Map SAB's status string to Ryokan's normalized `DownloadItemState`.
     /// Queue states: `Queued`, `Grabbing`, `Downloading`, `Paused`,
-    /// `Verifying`, `Repairing`, `Extracting`, `Moving`, `Running`,
-    /// `Completed`, `Failed`. History adds `Completed` and `Failed`.
+    /// `Verifying`, `Repairing`, `Extracting`, `Moving`, `Running`. History
+    /// adds `Completed` and `Failed`.
     fn map_state(status: &str, is_history: bool) -> DownloadItemState {
         match status {
             "Downloading" | "Grabbing" | "Running" => DownloadItemState::Downloading,
             "Queued" => DownloadItemState::DownloadingQueued,
             "Paused" => DownloadItemState::Paused,
-            // SAB's verify/repair/extract/move steps are part of its
-            // post-processing pipeline. Treat them as "checking" so
-            // Ryokan's import path doesn't trip on a half-extracted
-            // file. They all transition to Completed on success.
+            // SAB's own post-processing: not ready to import yet.
             "Verifying" | "Repairing" | "Extracting" | "Moving" => {
                 DownloadItemState::CheckingDownload
             }
             "Completed" => DownloadItemState::PausedComplete,
             "Failed" => DownloadItemState::Errored,
             _ => {
-                // History rows in unknown post-proc states usually
-                // mean "completed-with-some-issue". Treat them as
-                // complete: the import takes what is there, and when
-                // nothing importable is, the #205 stall timer fails
-                // the grab after `import_stall_hours`. Neither Errored
-                // (which blocklists the release and grabs a
-                // replacement; only SAB's own "Failed" earns that) nor
-                // CheckingDownload, which never completes and so never
-                // starts the stall clock: the grab would sit pending
-                // forever with the series page saying "Importing".
-                // Queue rows in unknown states default to Downloading
-                // (best-effort assumption that motion is happening).
+                // An unknown history state is usually "completed with an
+                // issue": treat it as complete, so the import takes what is
+                // there and the stall timer fails the grab otherwise. Not
+                // Errored (blocklists; only SAB's "Failed" earns it), and
+                // not CheckingDownload, which never starts the stall clock.
                 if is_history {
                     DownloadItemState::PausedComplete
                 } else {
@@ -271,17 +163,8 @@ impl SabClient {
 #[async_trait]
 impl DownloadClient for SabClient {
     async fn test(&self) -> Result<String, String> {
-        // Two-step probe: `mode=version` is a PUBLIC SAB endpoint and
-        // returns 200 even with a missing/wrong API key, so it can't
-        // surface auth issues. `mode=queue` requires the API key, so
-        // following the version probe with a queue probe catches a
-        // bad/missing key at Test-connection time instead of at
-        // first-grab time. Without this, users would see a green
-        // "Connected: 4.5.5" pill, then their first NZB grab would
-        // fail with `SAB add returned HTTP 403 Forbidden` — the
-        // exact symptom the SAB-on-NZBGeek-paired-with-Prowlarr
-        // setup hits when the password / api_key field on the
-        // download_clients row is empty or wrong.
+        // `mode=version` needs no API key, so a queue probe follows to
+        // catch a bad key at Test time rather than at the first grab.
         let resp = self
             .http
             .get(self.endpoint())
@@ -298,9 +181,7 @@ impl DownloadClient for SabClient {
             .map_err(|e| format!("SAB version parse failed: {}", e.without_url()))?;
         let version = body.version;
 
-        // Auth probe — fail with a clear message when the API key is
-        // missing/invalid. Only the status code matters; queue body
-        // shape isn't parsed.
+        // Only the status matters here.
         let auth_resp = self
             .http
             .get(self.endpoint())
@@ -309,9 +190,8 @@ impl DownloadClient for SabClient {
             .await
             .map_err(|e| format!("SAB queue probe failed: {}", e.without_url()))?;
         if auth_resp.status().as_u16() == 401 || auth_resp.status().as_u16() == 403 {
-            // SAB returns plain text on 403 ("API Key Required" /
-            // "API Key Incorrect"); surface it so the user knows
-            // exactly which field to fix on the download-clients row.
+            // SAB's 403 body is plain text ("API Key Required" /
+            // "API Key Incorrect").
             let detail = auth_resp.text().await.unwrap_or_default();
             let trimmed = detail.trim();
             return Err(if trimmed.is_empty() {
@@ -330,39 +210,21 @@ impl DownloadClient for SabClient {
             ));
         }
 
-        // Auto-create the configured category if it's missing in
-        // SAB. Non-fatal: a get_cats parse failure or a set_config
-        // permission error surfaces as a parenthesized warning on
-        // the Test-connection toast rather than failing the test
-        // (the connection itself works; categories are a secondary
-        // concern). The created flag is true only on a successful
-        // create — a no-op when the category already exists is
-        // silent. Empty configured category short-circuits to a
-        // no-op silently too, since the user opted out of filtering.
+        // Create the category if missing. A failure is a warning on the
+        // toast, not a failed test.
         let cat_msg = match self.ensure_category().await {
             Ok(true) => format!(" (created category '{}' in SAB)", self.category),
             Ok(false) => String::new(),
             Err(e) => format!(" (warning: {e})"),
         };
 
-        // Return the bare version string (plus optional category
-        // note). The status pill on the Settings → Download Clients
-        // tab prepends the client kind label itself, so a "SABnzbd "
-        // prefix here would render as "SABnzbd SABnzbd 4.5.5"; the
-        // toast on the Test-connection button concatenates
-        // "Connected: <version>" and reads more naturally without
-        // the kind doubling either.
+        // The bare version: the Settings pill adds the client name itself.
         Ok(format!("{version}{cat_msg}"))
     }
 
     async fn add_torrent(&self, url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
         super::check_release_url(url)?;
-        // BT-shape callers that don't read the returned id still need
-        // a working add path. Drop the captured id; the caller's
-        // `info_hash` was a synthetic one or empty — neither is
-        // useful as the canonical id. This shape exists only for
-        // legacy call sites; new code should use
-        // `add_torrent_returning_id`.
+        // Drops the nzo_id. New code uses `add_torrent_returning_id`.
         let (outcome, _id) = self.add_torrent_returning_id(url, _info_hash).await?;
         Ok(outcome)
     }
@@ -373,16 +235,9 @@ impl DownloadClient for SabClient {
         _info_hash: &str,
     ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
-        // First-grab safety net: ensure the configured category
-        // exists in SAB before issuing addurl. Without this, a user
-        // who saved their SAB row in Settings without clicking Test
-        // and then fired their first grab would have the addurl's
-        // `cat=anime` parameter silently fall back to SAB's default
-        // bucket — Ryokan's `list_scoped` would then filter the job
-        // out and "my SAB downloads aren't getting picked up" reports
-        // would persist in spite of the Test-time auto-create.
-        // Cached one-shot per process so the cost is paid by the
-        // first add only.
+        // For a row saved without Test: an unknown `cat` falls back to
+        // SAB's default category, and `list_scoped` never sees the job.
+        // Checked once per client.
         let just_created_category = self.ensure_category_cached_once().await;
 
         let resp = self
@@ -397,15 +252,8 @@ impl DownloadClient for SabClient {
             .await
             .map_err(|e| format!("SAB request failed: {}", e.without_url()))?;
         if !resp.status().is_success() {
-            // 401/403 specifically — capture SAB's plain-text body so
-            // the user sees `API Key Required` / `API Key Incorrect`
-            // instead of the bare HTTP status. Other status codes
-            // surface the status alone since SAB's body for those
-            // (5xx, 502 Bad Gateway from a fronting proxy, etc.)
-            // isn't usefully diagnostic. The Test-connection probe
-            // now catches API-key issues at config time, but this
-            // path stays robust for users who upgraded a working
-            // setup and somehow lost their key.
+            // Only a 401/403 body says something useful ("API Key
+            // Incorrect"); others are proxy or server pages.
             let status = resp.status();
             let detail = if matches!(status.as_u16(), 401 | 403) {
                 resp.text().await.unwrap_or_default()
@@ -418,14 +266,9 @@ impl DownloadClient for SabClient {
             }
             return Err(format!("SAB add returned HTTP {status}: {trimmed}"));
         }
-        // SAB sometimes returns 200 with an HTML page (not JSON) when
-        // the API key is missing — varies by version + URL_BASE
-        // config, and the user-pasted-NZB-Key-instead-of-API-Key
-        // case is the most common footgun. Read the body as bytes
-        // once so we can fall back to a substring check on the
-        // well-known "API Key" warning if JSON parsing fails.
-        // Without this the user got an opaque parse error instead of
-        // an actionable hint.
+        // With a missing key (often the NZB Key pasted for the API Key)
+        // some SAB versions answer 200 with an HTML page, not JSON: look
+        // for "API Key" in it to say so.
         let body_bytes = resp
             .bytes()
             .await
@@ -453,36 +296,17 @@ impl DownloadClient for SabClient {
             return Err(format!("SAB rejected addurl: {raw_error}"));
         }
         if let Some(id) = body.nzo_ids.into_iter().next() {
-            // Defensive re-tag when we just created the category in
-            // this same call. SAB's `set_config` writes the category
-            // to its config; whether that change is visible to the
-            // very next addurl call is not guaranteed by SAB's docs.
-            // If our addurl fired before SAB's config reload
-            // propagated, the slot landed in the default bucket
-            // despite cat=…, and Ryokan's `list_scoped` filter would
-            // drop it on the very next poll. `change_cat` fixes the
-            // already-queued slot up so the category is correct.
-            // Failure is logged but doesn't fail the add — the
-            // worst case is the user sees the same vanish-from-view
-            // symptom for this one grab and next-process-restart
-            // self-heals because `ensure_category_cached_once`
-            // already flagged us as ensured.
+            // SAB doesn't promise a just-created category is visible to
+            // the next addurl, so re-tag the slot (see
+            // `maybe_change_cat_after_add`).
             self.maybe_change_cat_after_add(just_created_category, &id)
                 .await;
             return Ok((AddOutcome::Added, id));
         }
-        // Empty nzo_ids on a status:true response is SAB's pre-queue
-        // dedup signal. Scan queue+history to confirm the URL is
-        // already in the system; surface that as AlreadyPresent so
-        // the upstream grab path's idempotency check works the same
-        // as it does for BT clients. If we can't find a match, treat
-        // it as a real failure rather than papering over.
-        //
-        // No defensive change_cat on the AlreadyPresent path: the
-        // slot pre-existed this addurl call, so it's either already
-        // tagged correctly (added by Ryokan in a prior session) or
-        // was added by another tool (in which case re-tagging would
-        // overstep and clobber that tool's metadata).
+        // Empty nzo_ids with status:true is SAB's duplicate detection.
+        // AlreadyPresent only when the URL is found, else an error.
+        // No re-tag here: the slot predates this add and may be another
+        // tool's.
         let already = self.find_id_for_url(url).await;
         match already {
             Some(id) => Ok((AddOutcome::AlreadyPresent, id)),
@@ -503,14 +327,7 @@ impl DownloadClient for SabClient {
         _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
         super::check_release_url(url)?;
-        // SAB has no per-file API for in-flight downloads — file
-        // selection is done at extraction time post-download via
-        // SAB's own scripting hooks, outside Ryokan's reach. Dispatch
-        // a normal add and report `FullDownload` so the picker
-        // surface treats it as a non-narrow grab. The interactive-
-        // picker modal still works (it shows the file list from the
-        // returned add response if available, otherwise polls), but
-        // the user's selection is silently discarded.
+        // No per-file selection in SAB: add it all.
         let _ = self.add_torrent(url, info_hash).await?;
         Ok(SelectiveOutcome::FullDownload)
     }
@@ -522,25 +339,10 @@ impl DownloadClient for SabClient {
         let history_total = history.slots.len();
         let mut out: Vec<DownloadItem> = Vec::with_capacity(queue_total + history_total);
 
-        // Category-match policy:
-        //   - Empty `self.category` → no filter; pass everything
-        //     through. The user didn't pin a category in Ryokan's
-        //     SAB row, so the trade-off "see all SAB activity vs
-        //     never see anything" picks visibility.
-        //   - Non-empty `self.category` → match SAB's slot category
-        //     case-insensitively, AND also accept slots whose
-        //     reported category is empty (SAB sometimes drops the
-        //     category on jobs added with a cat= parameter that
-        //     doesn't correspond to a configured category in SAB's
-        //     UI; the addurl call still succeeds but the resulting
-        //     slot reports `cat=""`). Without this, jobs Ryokan
-        //     just queued via `add_torrent` would silently fail
-        //     the filter and the reconcile loop would mark them
-        //     removed at the 30s grace window. The trade-off is
-        //     accepting cross-tool noise (jobs added by another
-        //     SAB caller with no category) — acceptable for a
-        //     single-user homelab; revisit if Ryokan grows multi-
-        //     user.
+        // No category configured: everything. Otherwise a case-insensitive
+        // match, plus slots with no category: SAB can drop a `cat=` it
+        // doesn't know, and filtering those out would mark Ryokan's own
+        // fresh jobs removed. Another tool's uncategorized jobs show up too.
         let configured = self.category.trim();
         let want_lower = configured.to_ascii_lowercase();
         let category_matches = |slot_cat: &str| -> bool {
@@ -551,10 +353,7 @@ impl DownloadClient for SabClient {
             s.is_empty() || s.eq_ignore_ascii_case(&want_lower)
         };
 
-        // Track categories of slots we drop so the diagnostic trace
-        // below can show the user the actual mismatch. Allocations
-        // here are cheap (one String per dropped slot, only when
-        // there's a mismatch) and zero on the happy path.
+        // For the debug line below when every slot is dropped.
         let mut dropped_cats: Vec<String> = Vec::new();
 
         for slot in queue.slots {
@@ -562,11 +361,8 @@ impl DownloadClient for SabClient {
                 out.push(DownloadItem {
                     hash: slot.nzo_id,
                     name: slot.filename,
-                    // SAB reports size as a free-form string ("1.2 GB"). The
-                    // bytes field isn't in the public schema for queue
-                    // slots, so we leave it 0 here — the post-processing
-                    // path doesn't read size off DownloadItem; the
-                    // imported file's stat is the source of truth.
+                    // Queue slots give size only as text ("1.2 GB"), and
+                    // nothing reads it off a queue item.
                     size: 0,
                     progress: parse_percentage(&slot.percentage),
                     dlspeed: parse_speed_bytes(&slot.kbpersec),
@@ -587,36 +383,9 @@ impl DownloadClient for SabClient {
                 dropped_cats.push(slot.category);
                 continue;
             }
-            // Title-matching ancestor walk, ported from Sonarr's
-            // SAB client (`Sabnzbd.cs::GetHistory`). SAB's `storage`
-            // field can be:
-            //   1. The per-job folder path (`/complete/<title>/`) —
-            //      the typical case.
-            //   2. A file path inside the job folder
-            //      (`/complete/<title>/file.mkv`) — single-file
-            //      extracts on some SAB versions.
-            //   3. The parent complete dir alone (`/complete/`) —
-            //      pathological-but-real edge case observed in the
-            //      wild; happens when SAB couldn't determine where
-            //      the job extracted to (no rar / weird archive
-            //      shape) and fell back to recording the parent.
-            //
-            // Walk the parent chain of `storage` looking for an
-            // ancestor whose filename equals `name` (the job title).
-            // That ancestor IS the per-job folder. If we find one,
-            // use it as the canonical content_path so import-time
-            // walks and delete-time cleanups operate on a precise
-            // per-job scope. Without this narrowing, a job's
-            // `import_torrent` walks the WHOLE complete dir and
-            // sweeps in files belonging to OTHER grabs — which then
-            // get stamped onto this grab's `imported_source_paths`
-            // and incorrectly removed when this grab is deleted.
-            //
-            // Fallback when no ancestor matches: try
-            // `<storage>/<title>/` as a candidate (covers case 3
-            // above where Storage is the parent). If neither
-            // resolution works the original `storage` is kept so
-            // downstream code at least has something to attempt.
+            // `storage` can be the job folder, a file inside it, or the
+            // parent complete dir. Narrow it to the job folder, or the
+            // import walks and the delete removes other grabs' files.
             let canonical_job_path = canonical_job_path(&slot.storage, &slot.name);
 
             out.push(DownloadItem {
@@ -635,16 +404,8 @@ impl DownloadClient for SabClient {
             });
         }
 
-        // Diagnostic trace, fires only when SAB returned slots but
-        // every one of them got dropped by the category filter — i.e.
-        // a user-reported "Ryokan can't see my SAB jobs" case. Avoids
-        // spamming logs every 5s on the happy path (the queue-tab
-        // poll calls list_scoped on every refresh). The seen-cats
-        // dump is the actionable bit: a user comparing
-        // `configured_category="anime"` against
-        // `seen_categories={"default", "tv"}` can fix the mismatch
-        // without having to ssh into the box and inspect SAB's API
-        // by hand.
+        // Only when every slot was dropped: the seen categories against
+        // the configured one show the mismatch.
         let total = queue_total + history_total;
         if total > 0 && out.is_empty() {
             let unique: std::collections::BTreeSet<&str> =
@@ -662,10 +423,8 @@ impl DownloadClient for SabClient {
     }
 
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
-        // SAB exposes per-NZB file lists via `mode=get_files&value=<nzo_id>`.
-        // The response shape is `{"files":[{"filename":"…","mb":n,"mbleft":n,…}]}`.
-        // Returns empty until SAB has parsed the NZB header; matches
-        // the trait contract for "metadata not yet ready."
+        // `{"files":[{"filename","mb","mbleft",...}]}`, empty until SAB has
+        // parsed the NZB (the trait's "not ready").
         let resp = self
             .http
             .get(self.endpoint())
@@ -692,10 +451,6 @@ impl DownloadClient for SabClient {
                     name: f.filename,
                     size: (total_mb * 1024.0 * 1024.0) as i64,
                     progress,
-                    // SAB doesn't surface a per-file wanted flag (no
-                    // selection API). Always-true matches the
-                    // FullDownload outcome `add_torrent_with_file_filter`
-                    // returns.
                     wanted: true,
                 }
             })
@@ -711,35 +466,10 @@ impl DownloadClient for SabClient {
     }
 
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String> {
-        // SAB delete is split between queue and history. The two
-        // endpoints disagree about how they signal "nzo_id not
-        // present" — and the disagreement runs the opposite way to
-        // what an earlier version of this impl assumed (live-probed
-        // against SAB 5.0.1 source 2026-05-03):
-        //
-        //   * `mode=queue&name=delete` → `status: bool(removed)`
-        //     where `removed` is the list of nzo_ids actually pulled
-        //     from the queue. Unknown nzo_id → empty list →
-        //     `status: false`. **Honest signal.**
-        //   * `mode=history&name=delete` → `report()` regardless of
-        //     whether the nzo_id was found in the history DB. Even
-        //     a totally bogus nzo_id returns `status: true`.
-        //     **Phantom success.**
-        //
-        // The earlier impl tried history FIRST under the inverted
-        // assumption that queue was the phantom-success endpoint.
-        // For in-flight cancels (nzo_id in queue, not history) that
-        // history-first path always phantom-succeeded, returned Ok
-        // before queue was touched, and the SAB job kept
-        // downloading while Ryokan happily marked the grab as
-        // removed. Reported 2026-05-03 as "Cancel Pending isn't
-        // removing in-flight SAB jobs."
-        //
-        // Correct order: try queue first (honest signal) → if it
-        // says false, fall through to history with `del_files=1`
-        // to clean up the imported output dir. `del_files=1` is
-        // also passed on the queue call so a partial download's
-        // bytes are removed alongside the queue entry.
+        // Queue first. `mode=queue&name=delete` answers `status: false`
+        // for an id it doesn't hold; `mode=history&name=delete` answers
+        // `true` for any id at all (SAB 5.0.1). Asking history first
+        // returned Ok for an in-flight job and left it downloading.
         let one = "1";
         let zero = "0";
         let del_value = if delete_files { one } else { zero };
@@ -755,11 +485,7 @@ impl DownloadClient for SabClient {
             return Ok(());
         }
 
-        // Queue didn't have it — try history. Phantom-success here
-        // is fine for our purposes: the user asked for the item to
-        // be gone, history's `del_files=1` cleans up the unpacked
-        // output dir, and a phantom-true on a truly bogus nzo_id is
-        // a no-op (nothing to delete).
+        // History's `true` for an unknown id is harmless here.
         q = vec![
             ("mode", "history"),
             ("name", "delete"),
@@ -783,49 +509,28 @@ impl DownloadClient for SabClient {
         _files: &[usize],
         _wanted: bool,
     ) -> Result<(), String> {
-        // No-op for SAB. Per-file selection isn't part of the public
-        // API. See module-level docs.
         Ok(())
     }
 
     fn sonarr_impl_name(&self) -> &'static str {
-        // PR 112 review #1 — Sonarr's canonical name for the SABnzbd
-        // download client is `"Sabnzbd"` (PascalCase), matching the
-        // BT impls' `"QBittorrent"` / `"Deluge"` / `"Transmission"` /
-        // `"RTorrent"`. Lowercase here leaks into the Sonarr/Radarr
-        // shim's `/api/v3/downloadclient` `implementation` +
-        // `config_contract` payloads, the Settings → API health
-        // badge ("sabnzbd 4.5.5"), and `grabbed_torrents.client_kind`
-        // — all of which Sonarr would emit in PascalCase.
+        // Sonarr's own spelling, which the shims report.
         "Sabnzbd"
     }
 
     fn protocol(&self) -> &'static str {
-        // PR 112 review #2 — SAB is the only usenet impl; BT
-        // impls inherit the `"torrent"` default from the trait.
-        // Drives the Sonarr/Radarr shim's `/api/v3/downloadclient`
-        // protocol field so a SAB-as-default install reports
-        // `"usenet"` correctly.
         "usenet"
     }
 }
 
 impl SabClient {
-    /// Variant of `add_torrent_paused` that returns the captured
-    /// nzo_id. Internal — not part of the trait. Used by the picker's
-    /// preview path indirectly via `add_torrent_returning_id`. SAB's
-    /// "paused at add" maps to `priority=-1`.
+    /// `add_torrent_paused` keeping the nzo_id. Paused is `priority=-1`.
     async fn add_torrent_paused_returning_id(
         &self,
         url: &str,
         _info_hash: &str,
     ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
-        // Same first-grab category safety net as the unpaused add
-        // path. The picker flow goes through here too; without this
-        // the picker's first interactive grab against a fresh SAB
-        // would land in the default bucket and disappear from
-        // Ryokan's queue tab.
+        // As in `add_torrent_returning_id`.
         let just_created_category = self.ensure_category_cached_once().await;
 
         let resp = self
@@ -843,14 +548,9 @@ impl SabClient {
         if !resp.status().is_success() {
             return Err(format!("SAB add returned HTTP {}", resp.status()));
         }
-        // SAB sometimes returns 200 with an HTML page (not JSON) when
-        // the API key is missing — varies by version + URL_BASE
-        // config, and the user-pasted-NZB-Key-instead-of-API-Key
-        // case is the most common footgun. Read the body as bytes
-        // once so we can fall back to a substring check on the
-        // well-known "API Key" warning if JSON parsing fails.
-        // Without this the user got an opaque parse error instead of
-        // an actionable hint.
+        // With a missing key (often the NZB Key pasted for the API Key)
+        // some SAB versions answer 200 with an HTML page, not JSON: look
+        // for "API Key" in it to say so.
         let body_bytes = resp
             .bytes()
             .await
@@ -878,7 +578,7 @@ impl SabClient {
             return Err(format!("SAB rejected addurl: {raw_error}"));
         }
         if let Some(id) = body.nzo_ids.into_iter().next() {
-            // Same defensive change_cat as the non-paused path.
+            // Same re-tag as the unpaused add.
             self.maybe_change_cat_after_add(just_created_category, &id)
                 .await;
             Ok((AddOutcome::Added, id))
@@ -927,12 +627,8 @@ impl SabClient {
         Ok(body.history)
     }
 
-    /// SAB's pre-queue dup detection returns an empty `nzo_ids` array
-    /// on `mode=addurl` for an already-known URL. Find which slot it
-    /// matches by scanning queue + history. URL match is best-effort —
-    /// SAB doesn't always echo the original NZB URL on queue slots
-    /// (it sometimes replaces with a normalized form), so the match
-    /// degrades gracefully: empty result → caller surfaces an error.
+    /// The queue or history slot added from `url`, after an add answered
+    /// with no nzo_id. Best effort: SAB doesn't always keep the URL as sent.
     async fn find_id_for_url(&self, url: &str) -> Option<String> {
         let url_norm = url.trim().to_ascii_lowercase();
         if let Ok(queue) = self.fetch_queue().await {
@@ -952,13 +648,9 @@ impl SabClient {
         None
     }
 
-    /// One leg of the two-leg delete (history first, then queue
-    /// fallback). Mirrors the auth-aware error path that `add_torrent`
-    /// uses: a 401/403 response captures SAB's plain-text body so the
-    /// user sees `API Key Incorrect` instead of the unhelpful
-    /// `SAB delete failed: no error provided` that comes out when
-    /// `resp.json().unwrap_or_default()` parses a non-JSON error page
-    /// into an empty `StatusResponse`.
+    /// One leg of the delete (queue, then history). A 401/403 keeps SAB's
+    /// plain-text body (`API Key Incorrect`); parsed as JSON it would read
+    /// as "no error provided".
     async fn send_delete_probe(&self, params: &[(&str, &str)]) -> Result<StatusResponse, String> {
         let resp = self
             .http
@@ -1005,14 +697,9 @@ impl SabClient {
         }
     }
 
-    /// Probe SAB's configured category list. SAB returns
-    /// `{"categories":["*","books","movies",...]}` — the leading `"*"`
-    /// is the catch-all default bucket and is included in the list.
-    /// Empty list means SAB returned a malformed body (or auth was
-    /// stripped at a proxy); surfaced as an error rather than silently
-    /// reporting "no categories" so callers can distinguish it from a
-    /// genuine "user has no custom categories" reply (which still
-    /// includes `"*"`).
+    /// `{"categories":["*","books",...]}`. A real list always holds `"*"`
+    /// (the default), so an empty one is an error (a malformed body, or a
+    /// proxy stripping the key).
     async fn get_cats(&self) -> Result<Vec<String>, String> {
         let resp = self
             .http
@@ -1037,29 +724,13 @@ impl SabClient {
         Ok(body.categories)
     }
 
-    /// Ensure the configured category exists in SAB, creating it via
-    /// `mode=set_config` when missing. Returns `Ok(true)` when a new
-    /// category was created, `Ok(false)` when it already existed (or
-    /// when `self.category` is empty — the user opted out of
-    /// per-Ryokan filtering at the row level), `Err(...)` on any API
-    /// error.
+    /// Create the configured category in SAB when missing: `Ok(true)` when
+    /// created, `Ok(false)` when present or none is configured. SAB files a
+    /// job with an unknown category under its default, where `list_scoped`
+    /// never sees it.
     ///
-    /// Why this exists: without it, a user who configures Ryokan with
-    /// category `"anime"` but whose SAB has no such category gets
-    /// jobs landing in SAB's default bucket with whatever category
-    /// SAB-side rules dictate (often `"default"` or the indexer's
-    /// pre-bound name). Ryokan's `list_scoped` then filters them out
-    /// and the user sees "my SAB grabs disappear" — exactly the
-    /// 2026-05-02 report. Auto-create makes the two ends agree by
-    /// default; the explicit Test-connection path surfaces what
-    /// happened in the toast so it isn't a silent mutation.
-    ///
-    /// Creates with `dir=<category>` so the new category gets its own
-    /// subfolder under SAB's complete dir; everything else (priority,
-    /// post-processing pipeline, scripts) inherits SAB's defaults.
-    /// Users who want a non-default folder can edit the category in
-    /// SAB's UI after creation — Ryokan won't overwrite it on
-    /// subsequent Test clicks because `get_cats` will then find it.
+    /// Creates with `dir=<category>`; the rest takes SAB's defaults, and an
+    /// existing category is never touched.
     async fn ensure_category(&self) -> Result<bool, String> {
         let configured = self.category.trim();
         if configured.is_empty() {
@@ -1070,20 +741,9 @@ impl SabClient {
             return Ok(false);
         }
 
-        // Category missing — create it. SAB's `set_config` requires
-        // the **full** API key (not the read-only `nzb_api_key`).
-        // 401/403 here surfaces with a hint so the user knows to
-        // swap keys instead of chasing a phantom permission bug.
-        //
-        // Pass both `keyword` and `name` for cross-version safety.
-        // SAB 5.x's API doc (live-probed 2026-05-02 against 5.0.1)
-        // uses `name=…` for the category identifier; older 4.x
-        // installs used `keyword=…`. SAB ignores unknown params,
-        // so passing both works on any current version. `dir`
-        // gets the same value so the new category gets its own
-        // subfolder under SAB's complete dir; everything else
-        // (priority, post-processing pipeline, scripts) inherits
-        // SAB's defaults.
+        // `set_config` needs the full API key, not the NZB key: a 401/403
+        // says so. The name goes as both `keyword` (4.x) and `name` (5.x);
+        // SAB ignores the one it doesn't know.
         let resp = self
             .http
             .get(self.endpoint())
@@ -1117,35 +777,20 @@ impl SabClient {
                 status, configured
             ));
         }
-        // Some SAB versions return `{"status":true}`, others echo back
-        // the new category config object directly. The HTTP success
-        // status was already verified above; don't gate on body shape.
+        // The body varies by version (`{"status":true}` or the new
+        // category); the HTTP status is the answer.
         Ok(true)
     }
 
-    /// One-shot wrapper around [`ensure_category`] for the add path.
-    /// First call per `SabClient` lifetime probes SAB; subsequent
-    /// calls early-return. Returns `true` ONLY when this call
-    /// actually created the category — callers use that signal to
-    /// fire a defensive `change_cat` on the just-added job (see the
-    /// add-path comments for the SAB config-reload race motivation).
-    ///
-    /// Failure here is silent (logged, not propagated): the
-    /// connection works for adding, categories are a secondary
-    /// concern, and a permanent failure (read-only `nzb_key`)
-    /// shouldn't break every grab. The Test-connection toast is
-    /// the explicit user-facing surface for these errors.
+    /// [`ensure_category`] once per client, for the add path. `true` only
+    /// when this call created the category. A failure is logged, never
+    /// fails the grab; Test shows it.
     async fn ensure_category_cached_once(&self) -> bool {
         use std::sync::atomic::Ordering;
         if self.category_ensured.load(Ordering::Relaxed) {
             return false;
         }
         let result = self.ensure_category().await;
-        // Set the flag regardless of outcome — on permanent failure
-        // (read-only key) retrying every grab would just spam the
-        // log; on transient failure (network blip mid-grab) a
-        // restart re-attempts. The user-facing fallback is to click
-        // Test in Settings, which bypasses this cache.
         self.category_ensured.store(true, Ordering::Relaxed);
         match result {
             Ok(true) => {
@@ -1169,14 +814,10 @@ impl SabClient {
         }
     }
 
-    /// Helper for the add path: fire `change_cat` against the
-    /// just-added job iff `ensure_category_cached_once` reported
-    /// that we created the category in this call. No-op otherwise
-    /// (already-present category, empty configured category, or
-    /// ensure_category errored — log already emitted at the source).
-    /// Failures here are also logged but never propagate; the add
-    /// itself succeeded and a vanish-from-view symptom for one grab
-    /// is preferable to crashing the grab path.
+    /// Re-tag the just-added job when this add created its category. SAB
+    /// doesn't promise a fresh `set_config` is visible to the next
+    /// `addurl`, so the job may have landed in the default category. A
+    /// failure is logged; the add has succeeded.
     async fn maybe_change_cat_after_add(&self, just_created: bool, nzo_id: &str) {
         if !just_created || nzo_id.is_empty() {
             return;
@@ -1192,22 +833,7 @@ impl SabClient {
         }
     }
 
-    /// Re-tag an existing queue job with the configured category.
-    /// Used by the add path right after `addurl` when we just
-    /// created the category in this same call: SAB's set_config
-    /// writes to its config file, and there's no documented
-    /// guarantee the change is visible to the very next addurl
-    /// call. Defensive `change_cat` ensures the just-added slot
-    /// actually carries the category — without it, a fresh
-    /// install's first grab might land in SAB's default bucket
-    /// despite passing `cat=anime` on the addurl, repeating the
-    /// exact failure mode we set out to fix.
-    ///
-    /// `mode=change_cat&value=<nzo_id>&value2=<cat>` is the
-    /// queue-only endpoint per SAB's 5.0 API docs (live-probed
-    /// 2026-05-02). History items can't be re-tagged through the
-    /// API; for the add-path use case the just-added job is in
-    /// queue, so this is the right tool.
+    /// `mode=change_cat`, which works on queue jobs only (SAB 5.0 docs).
     async fn change_cat(&self, nzo_id: &str, cat: &str) -> Result<(), String> {
         let resp = self
             .http
@@ -1338,31 +964,17 @@ struct GetFilesEntry {
 
 // ── Wire-format helpers ─────────────────────────────────────────────
 
-/// Resolve SAB's `storage` field to the canonical per-job folder.
-/// SAB's reported storage takes one of three shapes:
+/// SAB's `storage` narrowed to the job's own folder. It comes as:
 ///
-///   1. **The per-job folder itself** (`/complete/<title>/`). This
-///      is the typical case. Detected by the basename equalling
-///      the job title; we return it as-is.
-///   2. **A file path inside the job folder**
-///      (`/complete/<title>/file.mkv`). Single-file extracts on some
-///      SAB versions. We use [`title_matching_ancestor`] to walk up
-///      and find the title-named parent dir.
-///   3. **The parent complete dir alone** (`/complete/`). Edge case
-///      observed in the wild — happens when SAB couldn't determine
-///      where extraction landed. We construct `<storage>/<title>/`
-///      as a candidate. This won't be filesystem-checked here (we
-///      operate on SAB-internal paths in Docker setups, where
-///      `is_dir()` against Ryokan's filesystem would lie); the
-///      downstream import walk handles the "path doesn't exist"
-///      case naturally.
+/// 1. The job folder (`/complete/<title>`): kept.
+/// 2. A file inside it (`/complete/<title>/file.mkv`, single-file extracts
+///    on some versions): the title-named ancestor.
+/// 3. The complete dir alone (`/complete`, when SAB lost track of the
+///    extraction): `<storage>/<title>`, not checked on disk since these
+///    are SAB's paths, which may not be Ryokan's.
 ///
-/// The narrowing is critical: without it, `import_torrent`'s
-/// `walk_video_files` would walk SAB's WHOLE complete dir and sweep
-/// in files belonging to OTHER grabs, then stamp them onto this
-/// grab's `imported_source_paths`. Deleting one episode would then
-/// remove sibling episodes' source files too — see the user-reported
-/// 1154/1156 bug.
+/// Without this the import walks the whole complete dir, claims other
+/// grabs' files, and deleting one episode removes its neighbors' sources.
 fn canonical_job_path(storage: &str, title: &str) -> String {
     if storage.is_empty() {
         return String::new();
@@ -1370,7 +982,7 @@ fn canonical_job_path(storage: &str, title: &str) -> String {
     if title.is_empty() {
         return storage.to_string();
     }
-    // Case 1: storage already IS the per-job dir.
+    // Case 1.
     if let Some(name) = std::path::Path::new(storage)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1378,34 +990,20 @@ fn canonical_job_path(storage: &str, title: &str) -> String {
     {
         return storage.to_string();
     }
-    // Case 2: storage points inside the per-job dir somewhere.
+    // Case 2.
     if let Some(found) = title_matching_ancestor(storage, title) {
         return found;
     }
-    // Case 3: storage is the parent root (no per-job context).
-    // Construct the candidate; if SAB really created a per-job
-    // subdir named after the title, this resolves to it.
+    // Case 3.
     std::path::PathBuf::from(storage)
         .join(title)
         .display()
         .to_string()
 }
 
-/// Walk parents of `path` looking for an ancestor whose filename
-/// equals `title`. Returns the **outermost** matching ancestor as a
-/// string, or `None` if no ancestor matches.
-///
-/// Ported from Sonarr's `Sabnzbd.cs::GetHistory` (the inner `while`
-/// loop ascending parents and matching against `sabHistoryItem.Title`).
-/// Used by [`canonical_job_path`] to handle the case where SAB's
-/// `storage` field points at a file inside the job folder rather
-/// than the folder itself.
-///
-/// The "outermost match wins" semantic mirrors Sonarr's behavior:
-/// the loop overwrites OutputPath each match and keeps walking up,
-/// so for a path like `/complete/<title>/<title>/file.mkv` the
-/// higher-up `<title>/` directory wins. Real-world archives rarely
-/// nest this way, but the chosen behavior is defensive.
+/// The outermost ancestor of `path` named `title`, as Sonarr's
+/// `Sabnzbd.cs::GetHistory` finds it: for `/complete/<title>/<title>/f.mkv`
+/// the upper folder wins.
 fn title_matching_ancestor(path: &str, title: &str) -> Option<String> {
     if title.is_empty() || path.is_empty() {
         return None;
@@ -1423,8 +1021,7 @@ fn title_matching_ancestor(path: &str, title: &str) -> Option<String> {
     found.map(|p| p.display().to_string())
 }
 
-/// SAB returns percentages as strings ("47" → 0.47). Bare-int
-/// formatting on most installs; clamp to 0..=1.0.
+/// SAB's percentage string ("47") as 0.47, clamped to 0..=1.
 fn parse_percentage(s: &str) -> f64 {
     s.trim()
         .parse::<f64>()
@@ -1432,8 +1029,7 @@ fn parse_percentage(s: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// SAB's `kbpersec` on queue slots is a string like `"1234.5"` (KiB/s).
-/// Map to bytes/sec for the trait's `dlspeed: i64` field.
+/// `kbpersec` (a KiB/s string like `"1234.5"`) as bytes per second.
 fn parse_speed_bytes(s: &str) -> i64 {
     s.trim()
         .parse::<f64>()
@@ -1441,9 +1037,7 @@ fn parse_speed_bytes(s: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// SAB's `timeleft` is `"H:MM:SS"` or `"0:00:00"`. Total seconds for
-/// the trait's `eta: i64`. Unknown shapes (e.g. SAB's "unknown" string
-/// when no estimate is available) collapse to 0.
+/// `timeleft` (`"H:MM:SS"`) in seconds; anything else is 0.
 fn parse_eta_seconds(s: &str) -> i64 {
     let parts: Vec<&str> = s.trim().split(':').collect();
     match parts.len() {
@@ -1463,16 +1057,12 @@ mod tests {
 
     #[test]
     fn endpoint_appends_api_to_bare_base() {
-        // No-prefix install (linuxserver/sabnzbd, Ubuntu .deb, most
-        // bare installs). Live-probed 2026-04-27.
         let c = SabClient::new("http://host:8080", "", "k", "anime");
         assert_eq!(c.endpoint(), "http://host:8080/api");
     }
 
     #[test]
     fn endpoint_appends_api_when_base_has_url_base_prefix() {
-        // Install with SAB's `URL_BASE = /sabnzbd` config. User
-        // provides the full prefix; impl just appends `/api`.
         let c = SabClient::new("http://host:8080/sabnzbd", "", "k", "anime");
         assert_eq!(c.endpoint(), "http://host:8080/sabnzbd/api");
     }
@@ -1483,13 +1073,6 @@ mod tests {
         assert_eq!(c.endpoint(), "http://host:8080/api");
     }
 
-    /// SAB's history `storage` field for a single-file extract often
-    /// points at the file inside the job folder. The title-matching
-    /// ancestor walk recovers the per-job folder so the import walk
-    /// scopes correctly. Without this, when SAB reports the parent
-    /// `complete/` dir or a file path, downstream code walked too
-    /// broadly and stamped/imported files from OTHER grabs in the
-    /// same complete dir.
     #[test]
     fn title_matching_ancestor_finds_job_dir_when_storage_is_a_file_path() {
         let storage = "/downloads/complete/MyJob.S01E01/file.mkv";
@@ -1498,26 +1081,15 @@ mod tests {
         assert_eq!(got, Some("/downloads/complete/MyJob.S01E01".to_string()));
     }
 
-    /// When SAB's `storage` IS the per-job folder already, the walk
-    /// finds that folder one level up from the supplied path's
-    /// children — but since we walk *parents* of the input, the input
-    /// itself isn't checked. Returns None; caller falls back to using
-    /// `storage` directly.
+    /// Only parents are checked; `canonical_job_path` handles the path
+    /// itself.
     #[test]
     fn title_matching_ancestor_returns_none_when_storage_is_already_job_dir() {
         let storage = "/downloads/complete/MyJob";
         let title = "MyJob";
-        // The walk inspects PARENTS of storage; the path itself is the
-        // job dir but isn't tested. Caller's fallback chain handles
-        // this case via direct use of `storage`.
         assert_eq!(title_matching_ancestor(storage, title), None);
     }
 
-    /// Pathological case: SAB reports `storage` as the parent
-    /// complete dir with no per-job subdir. Walk finds no match
-    /// (no ancestor named after Title). Caller falls through to the
-    /// `<storage>/<title>/` candidate or to `storage` as-is — both
-    /// safer than walking the parent dir.
     #[test]
     fn title_matching_ancestor_returns_none_for_parent_only_storage() {
         let storage = "/downloads/complete";
@@ -1525,9 +1097,6 @@ mod tests {
         assert_eq!(title_matching_ancestor(storage, title), None);
     }
 
-    /// Multi-match: the OUTERMOST title-named ancestor wins (matches
-    /// Sonarr's behavior — the loop assignment overwrites and keeps
-    /// ascending). Defensive against unusual archive shapes.
     #[test]
     fn title_matching_ancestor_picks_outermost_match() {
         let storage = "/downloads/MyJob/inner/MyJob/file.mkv";
@@ -1538,15 +1107,12 @@ mod tests {
         );
     }
 
-    /// Empty title or empty path: no walk, returns None.
     #[test]
     fn title_matching_ancestor_handles_empty_inputs() {
         assert_eq!(title_matching_ancestor("", "MyJob"), None);
         assert_eq!(title_matching_ancestor("/a/b", ""), None);
     }
 
-    /// Per-job dir already as storage — return as-is. The basename
-    /// equals the title so we know it IS the job folder.
     #[test]
     fn canonical_job_path_uses_storage_when_basename_matches_title() {
         assert_eq!(
@@ -1555,7 +1121,6 @@ mod tests {
         );
     }
 
-    /// File path inside the job folder — walk finds the job dir.
     #[test]
     fn canonical_job_path_recovers_job_dir_from_file_path() {
         assert_eq!(
@@ -1564,10 +1129,7 @@ mod tests {
         );
     }
 
-    /// Parent-only storage — construct a candidate by joining title.
-    /// Pinned by the user-reported 1154/1156 bug: when SAB returns
-    /// the bare complete dir, downstream walks must scope to a
-    /// per-job candidate or sibling grabs' files get swept up too.
+    /// Walking the bare complete dir would sweep in other grabs' files.
     #[test]
     fn canonical_job_path_constructs_candidate_for_parent_only_storage() {
         assert_eq!(
@@ -1576,7 +1138,6 @@ mod tests {
         );
     }
 
-    /// Empty inputs degrade gracefully — no panic, sensible defaults.
     #[test]
     fn canonical_job_path_handles_empty_inputs() {
         assert_eq!(canonical_job_path("", "MyJob"), "");
@@ -1596,8 +1157,6 @@ mod tests {
 
     #[test]
     fn parse_percentage_clamps_above_100() {
-        // SAB occasionally reports >100 mid-extract; clamp so the
-        // progress bar doesn't overflow.
         assert_eq!(parse_percentage("150"), 1.0);
     }
 
@@ -1613,7 +1172,6 @@ mod tests {
         assert_eq!(parse_eta_seconds("0:00:00"), 0);
         assert_eq!(parse_eta_seconds("0:01:30"), 90);
         assert_eq!(parse_eta_seconds("2:30:00"), 9000);
-        // Unknown / non-clock shapes collapse to 0.
         assert_eq!(parse_eta_seconds("unknown"), 0);
         assert_eq!(parse_eta_seconds(""), 0);
     }
@@ -1648,25 +1206,13 @@ mod tests {
 
     #[test]
     fn sonarr_impl_name_is_sabnzbd() {
-        // PR 112 review #1 — Sonarr's canonical name for the
-        // SABnzbd download client is `"Sabnzbd"` (PascalCase),
-        // matching the BT impls' PascalCase pattern. Pin so a
-        // regression doesn't revert to lowercase and silently
-        // change the Settings badge / shim payload / grab
-        // `client_kind` rendering.
         let c = SabClient::new("http://localhost:8080", "", "key", "");
         assert_eq!(c.sonarr_impl_name(), "Sabnzbd");
     }
 
     #[test]
     fn map_state_unknown_history_status_waits_instead_of_failing() {
-        // History rows in odd post-proc states used to read as
-        // Errored; now that Errored blocklists the release and grabs a
-        // replacement, only SAB's own "Failed" earns it. An unknown
-        // history state counts as complete so the import runs and,
-        // when nothing importable is there, the stall timer gives up
-        // on it; a state that is neither complete nor errored would
-        // never start that clock.
+        // Errored blocklists; only SAB's own "Failed" earns it.
         assert_eq!(
             SabClient::map_state("Something New", true),
             DownloadItemState::PausedComplete
@@ -1678,11 +1224,8 @@ mod tests {
         );
     }
 
-    /// Live smoke test against a real SAB. Skipped unless
-    /// `RYOKAN_SAB_E2E=1` and the corresponding env vars are set.
-    /// Mirrors the same gate the BT impls use for their e2e tests
-    /// — CI never runs this; it's for hand-validation when touching
-    /// the SAB impl.
+    /// Live smoke against a real SAB; needs `RYOKAN_SAB_E2E=1` and
+    /// `RYOKAN_SAB_API_KEY`.
     #[tokio::test]
     #[ignore]
     async fn live_smoke() {

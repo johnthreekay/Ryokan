@@ -1,7 +1,5 @@
-{#- The Logs table's rows, newest first. The tab includes this for
-    the page it shows, and its live poll (`GET /system/logs/rows`,
-    `pollLogs` in system.js) is answered with the same file for the
-    rows that have arrived since, so a row has one definition. -#}
+{#- The Logs table's rows, newest first. The tab and its live poll (`pollLogs`,
+    system.js) both render this file, so a row has one definition. -#}
 {% for entry in logs %}
 <tr class="log-row log-level-{{ entry.level }}" data-id="{{ entry.id }}">
     <td class="log-col-time" title="{{ entry.timestamp }}">{{ entry.timestamp }}</td>
@@ -13,8 +11,8 @@
         <span class="log-detail" title="{{ entry.detail }}">{{ entry.detail }}</span>
         {% endif %}
     </td>
-    {# Copies the entry as one line of text, with its detail on a
-       second (`copyLogEntry`, system.js), to paste into a bug report. #}
+    {# Copies the entry and its detail as text, for a bug report
+       (`copyLogEntry`, system.js). #}
     <td class="log-col-copy">
         <button type="button" class="icon-btn" onclick="copyLogEntry(this)" title="Copy entry" aria-label="Copy entry">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>

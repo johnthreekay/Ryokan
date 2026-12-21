@@ -1,10 +1,5 @@
-//! `client_ip_from_request_with_trust` coverage — the header-vs-peer
-//! logic that decides whether `X-Forwarded-For` / `X-Real-IP` are
-//! honored. The production wrapper reads `RYOKAN_TRUSTED_PROXY` once
-//! at startup; the `_with_trust` variant takes the flag explicitly
-//! so both code paths are reachable from a single test binary
-//! (otherwise we'd need subprocess tests to exercise both values of
-//! the LazyLock).
+//! `client_ip_from_request_with_trust`: `X-Forwarded-For` / `X-Real-IP`
+//! count only under proxy trust, and only when they hold an address.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -101,9 +96,7 @@ fn trust_on_falls_back_to_peer_when_both_headers_missing() {
 
 #[test]
 fn trust_on_skips_empty_xff_entry_uses_x_real_ip() {
-    // A proxy emitting "X-Forwarded-For: " with just whitespace
-    // should not set the IP to empty string; we expect the trimmed
-    // empty string to be ignored and XRI picked up.
+    // A blank XFF is ignored and XRI is used.
     let h = headers(&[("x-forwarded-for", "   "), ("x-real-ip", "203.0.113.7")]);
     assert_eq!(
         client_ip_from_request_with_trust(&h, peer("10.0.0.5"), true),
@@ -113,8 +106,7 @@ fn trust_on_skips_empty_xff_entry_uses_x_real_ip() {
 
 #[test]
 fn trust_on_trims_whitespace_around_leftmost_xff_entry() {
-    // RFC 7239 doesn't mandate whitespace, but real-world proxies
-    // often pad with a single space after the comma. Trim it.
+    // Proxies often pad with a space after the comma.
     let h = headers(&[("x-forwarded-for", "  203.0.113.1  , 10.0.0.2")]);
     assert_eq!(
         client_ip_from_request_with_trust(&h, peer("10.0.0.5"), true),
@@ -134,7 +126,7 @@ fn trust_on_empty_x_real_ip_falls_through_to_peer() {
 // ─── Only addresses count ─────────────────────────────────────────
 //
 // Behind a proxy that appends to X-Forwarded-For, the leftmost entry is
-// whatever the client sent, and each distinct string was a new bucket.
+// whatever the client sent; a non-address would be a bucket of its choosing.
 
 #[test]
 fn trust_on_non_ip_x_forwarded_for_falls_back_to_peer() {

@@ -5,40 +5,31 @@ services:
     ports:
       - "8978:8978"
     volumes:
-      # Database, artwork cache, and saved config. Leave as-is unless you
-      # want to pin Ryokan's state to a specific host path.
+      # Ryokan's database, settings and caches.
       #
       # If /data is already your shared downloads/media mount (the usual
-      # hardlink-friendly *arr layout), keep Ryokan's state elsewhere:
-      # mount it at e.g. /config instead and set RYOKAN_DATA_DIR=/config
-      # in the environment block below. Only that folder is chowned.
+      # hardlink-friendly *arr layout), mount this at /config instead and
+      # set RYOKAN_DATA_DIR=/config below. Only that folder is chowned.
       - ryokan-data:/data
 
-      # --- Optional: post-processing (move/rename completed downloads) ---
+      # --- Optional: importing finished downloads into your library ---
       #
-      # Ryokan's post-processor reads completed torrents from qBittorrent
-      # and imports them into your anime library. For that to work, both
-      # paths below must be visible inside *this* container at the same
-      # paths you configure in Settings.
+      # Both folders must be mounted in this container. Left side is the
+      # host path, right side is what Ryokan sees and what Settings takes.
       #
-      # 1. Downloads. Left side = host path where qBit writes completed
-      #    torrents. Right side = what Ryokan sees. In Settings →
-      #    qBittorrent, set "Download path (as Ryokan sees it)" to match
-      #    the right side (e.g. /downloads).
+      # 1. Downloads, where your download client saves finished files.
+      #    If the client sees them at another path, put the right side in
+      #    the client's "Download path" (Settings → Connections).
       # - /srv/downloads:/downloads
       #
-      # 2. Media library. Left side = host path to your anime library.
-      #    Right side = what Ryokan sees. In Settings → Media, set
-      #    "Media root" to match the right side (e.g. /media/anime).
+      # 2. Your anime library. Set "Media root path" (Settings → General)
+      #    to the right side.
       # - /srv/media/anime:/media/anime
 
     environment:
-      # UID/GID that Ryokan runs as inside the container. Set these to
-      # match the owner of your /downloads and /media host directories
-      # so post-processed files land with the right permissions. Run
-      # `id -u` / `id -g` on your host to find these values. Defaults
-      # to 1000:1000, which matches the first user on most Linux
-      # distributions.
+      # The user and group Ryokan runs as. Match the owner of your
+      # downloads and media folders (`id -u` / `id -g` on the host).
+      # 1000 is the first user on most Linux systems.
       - PUID=1000
       - PGID=1000
       # To never start as root, add `user: "1000:1000"` beside `image:`.
@@ -49,53 +40,42 @@ services:
       # backups). Must match the volume mount above. Defaults to /data.
       # - RYOKAN_DATA_DIR=/config
 
-      # Log filter. Use `ryokan=debug` for verbose output while
-      # troubleshooting, `ryokan=info` for normal operation.
+      # Console log level. `ryokan=debug` while troubleshooting.
       - RUST_LOG=ryokan=info
 
-      # Write-side floor for the DB-backed `logs` table (System → Logs).
-      # Distinct from RUST_LOG, which only filters the console stream.
-      # Defaults to `info`; set to `warn` if the logs table is growing
-      # faster than you want, or `debug` while diagnosing a regression.
+      # Lowest level saved to System → Logs (RUST_LOG covers only the
+      # console). `warn` keeps fewer rows, `debug` while diagnosing.
       # - RYOKAN_DB_LOG_LEVEL=info
 
-      # Permissions kept off the folders and sidecar files Ryokan creates
-      # in the library. 002 leaves them writable by the group, for a
-      # library another app writes to as a different user. Defaults to
-      # 022 (writable by Ryokan's user only).
+      # Permissions for what Ryokan creates in the library. 002 makes it
+      # writable by the group, for a library another app also writes to.
+      # Default 022 (only Ryokan's user can write).
       # - UMASK=002
 
-      # Container timezone. Ryokan itself doesn't read it: the calendar
-      # follows the browser's timezone, and other times in the interface
-      # and the log are in UTC. A custom script (System → Notifications)
-      # does see it.
+      # Ryokan doesn't read it (the calendar uses the browser's timezone,
+      # other times are UTC), but custom scripts see it.
       # - TZ=America/Los_Angeles
 
       # --- Optional: reverse proxy + HTTPS ---
       #
-      # Uncomment these two when Ryokan sits behind a reverse proxy that
-      # terminates TLS (Caddy, nginx, Traefik, Cloudflare Tunnel, etc.).
+      # For a reverse proxy that terminates TLS (Caddy, nginx, Traefik,
+      # Cloudflare Tunnel).
       #
-      # 1. Trust the proxy's forwarded-client headers. Off by default
-      #    because direct exposure on 0.0.0.0:8978 would let any client
-      #    set X-Forwarded-For / X-Real-IP themselves and bypass the
-      #    per-IP login throttle. Only turn on when your proxy strips
-      #    and rewrites these headers on ingress.
+      # 1. Trust the proxy's X-Forwarded-For / X-Real-IP. Only when the
+      #    proxy rewrites them: otherwise any client can set them and get
+      #    past the per-IP login throttle.
       # - RYOKAN_TRUSTED_PROXY=1
       #
-      # 2. Force the session cookie's Secure flag. Usually unnecessary:
-      #    with RYOKAN_TRUSTED_PROXY=1 the flag follows the proxy's
-      #    X-Forwarded-Proto. Only for an HTTPS proxy that doesn't
-      #    send that header. Never on plain HTTP (login would loop).
+      # 2. Force the cookie's Secure flag. Rarely needed: with
+      #    RYOKAN_TRUSTED_PROXY=1 it follows X-Forwarded-Proto. Never on
+      #    plain HTTP (you could not stay logged in).
       # - RYOKAN_COOKIE_SECURE=1
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8978/login"]
       interval: 30s
       timeout: 5s
-      # Cold first-boot runs DB migrations + bcrypt warmup + client-pool
-      # init before the listener binds; 30s is the headroom that matches
-      # the CI smoke-test poll budget. Mirrors the Dockerfile HEALTHCHECK.
+      # Room for first-boot work before Ryokan listens.
       start_period: 30s
       retries: 3
 

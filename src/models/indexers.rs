@@ -1,28 +1,11 @@
-//! Torznab/newznab indexer registry (issue #28).
-//!
-//! Configured indexers live in the `indexers` table; the search
-//! pipeline reads them at fan-out time and dispatches concurrent
-//! queries via the [`crate::services::indexers::Indexer`] trait.
-//! Nyaa stays out-of-band per plan decision #1 — it never gets a
-//! row here.
-//!
-//! Initial scope was schema + CRUD only; the `TorznabIndexer` trait
-//! impl that consumes these rows, the caps-probe path that populates
-//! `caps_json` / `caps_refreshed_at`, and the wiring of `seed_ratio` /
-//! `seed_time_minutes` / `min_seeders` into the `DownloadClient`
-//! trait's per-torrent seed rules all landed in follow-up changes.
-//! Some columns are still written by the Settings form ahead of the
-//! code that reads them.
+//! Torznab/newznab indexer rows, searched through
+//! [`crate::services::indexers::Indexer`]. Nyaa never gets a row here.
 
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
 
-/// Indexer protocol kind. The wire format for torznab and newznab
-/// is identical; the value distinguishes them only for category-
-/// mapping (BitTorrent vs NZB) and download-client routing under
-/// the torrent-vs-usenet split. Kept as `String` at the
-/// boundary because `kind` is read directly into the row struct;
-/// callers that need to branch on it can `.as_str()` and match.
+/// Indexer protocol kind. Torznab and newznab share a wire format; the
+/// kind only picks categories and torrent vs usenet client routing.
 pub const KIND_TORZNAB: &str = "torznab";
 pub const KIND_NEWZNAB: &str = "newznab";
 
@@ -33,57 +16,39 @@ pub struct Indexer {
     pub kind: String,
     pub url: String,
     pub api_key: String,
-    /// Sonarr convention: lower = preferred. Range 1-50, default 25.
-    /// Drives auto-search dedup attribution + interactive search row
-    /// tiebreaks + fan-out concurrency order.
+    /// Lower is preferred (Sonarr's convention). Range 1-50, default 25.
     pub priority: i32,
     pub enabled: bool,
     pub is_private_tracker: bool,
     pub seed_ratio: Option<f64>,
     pub seed_time_minutes: Option<i64>,
     pub min_seeders: i32,
-    /// Per-indexer override of the default search timeout. `None`
-    /// means use the process default (30s, overridable via
-    /// `RYOKAN_INDEXER_DEFAULT_TIMEOUT_SECS`).
+    /// Search timeout override. `None` uses
+    /// `RYOKAN_INDEXER_DEFAULT_TIMEOUT_SECS`, else 30 s.
     pub request_timeout_secs: Option<i64>,
-    /// Multi-client routing pin — id of the row in
-    /// `download_clients` this indexer routes to. `None` means
-    /// "fall through to the default client" at grab time.
+    /// Download client this indexer's grabs go to. `None` uses the
+    /// protocol's default client.
     pub download_client_id: Option<i64>,
-    /// Multi-RSS — when true, this indexer participates in the
-    /// 60s RSS sync fan-out via its torznab/newznab `?t=tvsearch`
-    /// endpoint (Option B). Default false so the existing search-
-    /// only fan-out is unaffected; users opt in per-row in
-    /// Settings → Indexers. Distinct from `enabled`, which gates
-    /// the search-time fan-out — an indexer can be search-only
-    /// (the historical default) or RSS-enabled too.
+    /// Also poll this indexer in the RSS sync. Separate from `enabled`,
+    /// which gates search; RSS needs both.
     pub rss_enabled: bool,
-    /// multi-rss commit E — observability fields populated by the
-    /// sync fan-out on every poll attempt. The Settings UI renders
-    /// these inline as the "Poll RSS" column status chip.
     /// Comma-separated torznab category ids to ask this indexer for on
     /// every search and poll; blank means automatic.
     pub categories: String,
+    /// Last RSS poll's stamp, error (empty on success) and item count
+    /// (0 on failure), written by [`record_rss_poll_metrics`].
     pub rss_last_polled_at: Option<i64>,
-    /// Most recent RSS poll error, if any. Empty when the last
-    /// poll succeeded — UI uses non-empty as the "✗ pill" signal.
     pub rss_last_poll_error: String,
-    /// Item count from the last successful RSS poll. Reset to 0
-    /// on failure so the chip doesn't lie about a stale count
-    /// alongside a fresh error.
     pub rss_last_item_count: i32,
-    /// Cached caps response body. Empty until the first probe
-    /// succeeds. Read with a 7-day TTL — stale caps trigger a
-    /// transparent re-fetch on next read.
+    /// Cached caps response body. Empty until the first probe succeeds,
+    /// and only an empty one is probed.
     pub caps_json: String,
     pub caps_refreshed_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-/// Input for [`insert`] / [`update`] — caller supplies all the
-/// user-editable fields; ID + timestamps + caps cache are managed
-/// by this module.
+/// The user-editable fields for [`insert`] and [`update`].
 #[derive(Debug, Clone)]
 pub struct IndexerForm<'a> {
     pub name: &'a str,
@@ -97,12 +62,7 @@ pub struct IndexerForm<'a> {
     pub seed_time_minutes: Option<i64>,
     pub min_seeders: i32,
     pub request_timeout_secs: Option<i64>,
-    /// Multi-client routing pin. `None` = use the default
-    /// download client at grab time.
     pub download_client_id: Option<i64>,
-    /// Multi-RSS — opt this indexer into the per-tick RSS
-    /// fan-out via its `?t=tvsearch` (torznab) or `?t=search` /
-    /// `?t=tvsearch` (newznab) endpoint. Default false.
     pub rss_enabled: bool,
     pub categories: &'a str,
 }
@@ -113,13 +73,8 @@ const SELECT_COLUMNS: &str = "id, name, kind, url, api_key, priority, enabled, \
     rss_last_item_count, caps_json, caps_refreshed_at, created_at, updated_at";
 
 fn row_to_indexer(row: &sqlx::sqlite::SqliteRow) -> Indexer {
-    // Nullable columns explicitly typed as `Option<T>` so sqlx
-    // doesn't fall back to T::default() (0.0 for f64, 0 for i64)
-    // when the column is NULL — `try_get::<f64, _>` on a NULL row
-    // returns Err, which `.ok()` would convert to None, but the
-    // type-inferred `try_get` infers T from the field type and
-    // produces Some(0.0)/Some(0) for NULLs. The explicit
-    // `Option<T>` form is the unambiguous one.
+    // Nullable columns are read as `Option<T>` explicitly so a NULL is
+    // `None`, not a default value.
     Indexer {
         id: row.try_get("id").unwrap_or(0),
         name: row.try_get("name").unwrap_or_default(),
@@ -156,8 +111,7 @@ fn row_to_indexer(row: &sqlx::sqlite::SqliteRow) -> Indexer {
     }
 }
 
-/// All indexer rows ordered by `priority` ascending, tiebreaking by
-/// `id`. Mirrors the order auto-search uses for fan-out concurrency.
+/// All rows, by `priority` then `id`.
 pub async fn list_all(db: &SqlitePool) -> Result<Vec<Indexer>, sqlx::Error> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SELECT_COLUMNS} FROM indexers ORDER BY priority ASC, id ASC"
@@ -167,10 +121,7 @@ pub async fn list_all(db: &SqlitePool) -> Result<Vec<Indexer>, sqlx::Error> {
     Ok(rows.iter().map(row_to_indexer).collect())
 }
 
-/// Enabled indexers only — what the search pipeline iterates over.
-/// Disabled rows stay in the DB so the user's config isn't lost when
-/// they pause a flaky indexer; this filter just skips them at search
-/// time.
+/// Enabled rows, in [`list_all`]'s order.
 pub async fn list_enabled(db: &SqlitePool) -> Result<Vec<Indexer>, sqlx::Error> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SELECT_COLUMNS} FROM indexers WHERE enabled = 1 ORDER BY priority ASC, id ASC"
@@ -181,11 +132,8 @@ pub async fn list_enabled(db: &SqlitePool) -> Result<Vec<Indexer>, sqlx::Error> 
 }
 
 pub async fn list_rss_enabled(db: &SqlitePool) -> Result<Vec<Indexer>, sqlx::Error> {
-    // Multi-RSS — indexers opted into the RSS sync fan-out.
-    // Both `enabled` and `rss_enabled` must be true: a user can
-    // pause an indexer entirely (enabled=0) without losing the
-    // RSS opt-in, and a user can keep an indexer search-only
-    // (rss_enabled=0) without disabling search.
+    // Both flags: pausing an indexer keeps its RSS opt-in, and a
+    // search-only indexer stays out of RSS.
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SELECT_COLUMNS} FROM indexers \
          WHERE enabled = 1 AND rss_enabled = 1 \
@@ -262,28 +210,9 @@ pub async fn update(db: &SqlitePool, id: i64, form: IndexerForm<'_>) -> Result<(
     Ok(())
 }
 
-/// PR #107 round-3 review fix #3: delete the indexer row and
-/// NULL out FK columns in dependent tables atomically.
-///
-/// SQLite can't add a real `FOREIGN KEY ... ON DELETE SET NULL`
-/// constraint via `ALTER TABLE` after the parent column has shipped,
-/// so the SET NULL behavior the migration comment promises has to
-/// be enforced at the application layer. Doing it inside a
-/// transaction keeps the three statements as one logical operation:
-/// either every dependent row is NULL'd and the indexer is gone,
-/// or nothing changed.
-///
-/// The `_ = ?.execute(...)` shape swallowed individual statement
-/// errors before; now the `?` operator on each statement aborts
-/// the transaction and surfaces the error to the caller, which
-/// the handler logs.
-/// multi-rss commit E — record observability metrics from a sync-
-/// tick poll attempt. Called by the fan-out (commit F) after every
-/// `fetch_indexer_rss` call — success or failure. `error` is
-/// empty on success, populated on failure. `item_count` is reset
-/// to 0 on failure so the chip doesn't lie about a stale count
-/// alongside a fresh error. Mirrors the per-feed
-/// `direct_rss_feeds::record_poll_metrics` shape.
+/// Record an RSS poll's outcome. `error` is empty on success; on failure
+/// the caller passes an `item_count` of 0 so no stale count shows beside
+/// the error.
 pub async fn record_rss_poll_metrics(
     db: &SqlitePool,
     id: i64,
@@ -304,6 +233,9 @@ pub async fn record_rss_poll_metrics(
     Ok(())
 }
 
+/// Delete the row and NULL the `indexer_id` columns pointing at it, in one
+/// transaction. SQLite can't add `ON DELETE SET NULL` to an existing
+/// column with `ALTER TABLE`, so it is done here.
 pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     sqlx::query("UPDATE grabbed_torrents SET indexer_id = NULL WHERE indexer_id = ?")
@@ -322,9 +254,7 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Update the cached caps response and bump `caps_refreshed_at` to
-/// the current Unix timestamp. Called by the caps probe after a
-/// successful `t=caps` fetch.
+/// Store a caps response and stamp `caps_refreshed_at`.
 pub async fn update_caps(db: &SqlitePool, id: i64, caps_json: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE indexers SET caps_json = ?, caps_refreshed_at = strftime('%s','now'), \
@@ -415,9 +345,6 @@ mod tests {
 
     #[tokio::test]
     async fn list_all_orders_by_priority_ascending() {
-        // Sonarr convention: lower priority = preferred. The fan-out
-        // path iterates this order, so a regression that flipped it
-        // would silently move a less-preferred indexer to the front.
         let db = fresh_db().await;
         let mut high_prio = sample_form();
         high_prio.name = "High Priority";
@@ -454,10 +381,6 @@ mod tests {
 
     #[tokio::test]
     async fn record_rss_poll_metrics_writes_success_then_resets_count_on_failure() {
-        // Mirrors the per-feed `record_poll_metrics` test in
-        // direct_rss_feeds — same contract: success path stamps
-        // the polled timestamp + clears the error; failure path
-        // resets item_count to 0 so the chip doesn't lie.
         let db = fresh_db().await;
         let id = insert(&db, sample_form()).await.unwrap();
 
@@ -477,13 +400,6 @@ mod tests {
 
     #[tokio::test]
     async fn list_rss_enabled_requires_both_enabled_and_rss_enabled() {
-        // Multi-RSS: the RSS fan-out filter is conjunctive —
-        // an indexer must have BOTH enabled=1 AND rss_enabled=1 to
-        // contribute to the per-tick fan-out. A user who paused an
-        // indexer entirely (enabled=0) shouldn't see its feed
-        // continue running just because rss_enabled=1, and a
-        // search-only indexer (rss_enabled=0) shouldn't get pulled
-        // in just because enabled=1.
         let db = fresh_db().await;
         let mut both = sample_form();
         both.name = "Both";
@@ -542,16 +458,9 @@ mod tests {
 
     #[tokio::test]
     async fn delete_nulls_out_grabbed_torrents_indexer_id() {
-        // PR #107 round-3 review fix #4: regression for the
-        // SET-NULL transaction. Insert an indexer + a grab row
-        // pointing at it, delete the indexer, assert the grab row's
-        // indexer_id is NULL (not orphaned, not deleted).
         let db = fresh_db().await;
         let indexer_id = insert(&db, sample_form()).await.unwrap();
 
-        // First we need a series row for grabbed_torrents to FK to.
-        // Use the test_support seed helper if available; otherwise
-        // a minimal raw insert.
         let series_id: i64 = sqlx::query_scalar(
             "INSERT INTO series (anilist_id, title, title_romaji, folder_name) \
              VALUES (1, 't', 't', 'f') RETURNING id",
@@ -572,10 +481,8 @@ mod tests {
 
         delete(&db, indexer_id).await.expect("delete must succeed");
 
-        // Indexer row gone.
         assert!(get_by_id(&db, indexer_id).await.unwrap().is_none());
 
-        // Grab row stays, but its indexer_id is NULL.
         let leftover_indexer_id: Option<i64> =
             sqlx::query_scalar("SELECT indexer_id FROM grabbed_torrents WHERE hash = 'h'")
                 .fetch_one(&db)
@@ -589,12 +496,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_preserves_optional_fields_when_form_round_trips() {
-        // PR #107 round-3 review fix #4: regression for the
-        // template-field-missing bug from round 2. If a future
-        // template tweak drops one of the optional inputs, an
-        // edit-without-changes would NULL the column. The model-
-        // layer round-trip catches it: pass the same form values
-        // through update() twice and assert nothing drifts.
+        // Saving with no edits must not NULL the optional columns.
         let db = fresh_db().await;
         let mut full = sample_form();
         full.seed_ratio = Some(2.5);
@@ -602,8 +504,6 @@ mod tests {
         full.request_timeout_secs = Some(60);
         let id = insert(&db, full).await.unwrap();
 
-        // Re-issue an update with the same shape — simulates the
-        // user clicking Save with no edits.
         let mut same = sample_form();
         same.seed_ratio = Some(2.5);
         same.seed_time_minutes = Some(120);
@@ -620,7 +520,6 @@ mod tests {
     async fn update_caps_persists_json_and_timestamp() {
         let db = fresh_db().await;
         let id = insert(&db, sample_form()).await.unwrap();
-        // Fresh insert has no caps cached yet.
         let pre = get_by_id(&db, id).await.unwrap().unwrap();
         assert_eq!(pre.caps_json, "");
         assert!(pre.caps_refreshed_at.is_none());

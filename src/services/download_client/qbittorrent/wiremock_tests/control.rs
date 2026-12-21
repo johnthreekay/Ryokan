@@ -1,14 +1,6 @@
-//! `pause` / `resume` / `delete`. Two load-bearing qBit quirks
-//! tested here:
-//!
-//!   * The 5.x rename of `/torrents/pause` → `/torrents/stop` and
-//!     `/torrents/resume` → `/torrents/start`. Ryokan's impl tries
-//!     the new name first and falls back to the old one on
-//!     non-success — the tests assert both paths behave correctly.
-//!   * The `deleteFiles` flag passes through to the form body so
-//!     the caller can decide whether to keep data on disk (seed-
-//!     preserving "blocklist this torrent" flows need deleteFiles
-//!     = false).
+//! `pause` / `resume` / `delete`. qBit 5.x renamed pause / resume to
+//! stop / start; the impl tries the new name first and falls back to
+//! the old one.
 
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -21,8 +13,7 @@ use crate::services::download_client::DownloadClient;
 #[tokio::test]
 async fn pause_tries_new_name_first_and_succeeds_on_200() {
     let (server, client) = new_fixture().await;
-    // `/torrents/stop` is the new name — 200 means "we're on 5.x,
-    // the rename took effect, don't touch the legacy endpoint."
+    // A 5.x answer: the old endpoint is never called.
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/stop"))
         .respond_with(ResponseTemplate::new(200))
@@ -43,9 +34,7 @@ async fn pause_tries_new_name_first_and_succeeds_on_200() {
 
 #[tokio::test]
 async fn pause_falls_back_to_legacy_name_when_new_returns_non_success() {
-    // 4.x behavior: `/torrents/stop` doesn't exist; qBit returns a
-    // non-success status (typically 404). Impl falls back to the
-    // legacy `/torrents/pause`.
+    // 4.x has no `/torrents/stop` and answers an error.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/stop"))
@@ -148,10 +137,6 @@ async fn delete_with_delete_files_true_sends_true_in_form() {
 
 #[tokio::test]
 async fn delete_with_delete_files_false_preserves_data_flag() {
-    // Blocklist flow sets deleteFiles=false so the user's on-disk
-    // files stick around. Pinning the form value ensures a refactor
-    // that defaults to "true" for simplicity would break the
-    // blocklist contract.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/delete"))
@@ -183,9 +168,8 @@ async fn delete_surfaces_non_2xx_as_error() {
 
 #[tokio::test]
 async fn hashes_qbit_reads_as_many_torrents_are_refused_before_any_request() {
-    // `hashes=all` is every torrent in qBittorrent and `a|b` is a list;
-    // a stored `all` once turned one grab's delete into deleting them
-    // all. Nothing but a real hash reaches the client.
+    // `hashes=all` is every torrent in qBittorrent and `a|b` is a list,
+    // so nothing but a real hash may reach the client.
     let (server, client) = new_fixture().await;
     let before = server.received_requests().await.unwrap_or_default().len();
     let rules = crate::services::download_client::SeedRules {
@@ -210,7 +194,7 @@ async fn hashes_qbit_reads_as_many_torrents_are_refused_before_any_request() {
             "file prio {hash}"
         );
     }
-    // A hashless grab's cleanup stays the old no-op.
+    // A hashless grab's cleanup is a no-op.
     client
         .delete("", true)
         .await

@@ -1,16 +1,6 @@
-//! What an import refuses, and what it leaves alone (bug hunt
-//! 2026-12-17). Each test drives `run_once` over a real temp
-//! filesystem with only the download client mocked, like
-//! `batch_import_live.rs`:
-//!
-//!   * a misgrab is never imported, whoever stamped the verdict and
-//!     whenever;
-//!   * an empty file list is walked for a usenet client only;
-//!   * a batch import leaves the grab's episode list as it was, and an
-//!     upgrade removes an old download only when it replaced all of it;
-//!   * a special that failed to import keeps the download;
-//!   * an automatic grab does not replace a file it is no upgrade over;
-//!   * a decision is never made on a stale client listing or row.
+//! What an import refuses, and what it leaves alone. Each test drives
+//! `run_once` over a real temp filesystem with only the download client
+//! mocked.
 
 use crate::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use crate::models::grabbed_torrents;
@@ -29,11 +19,9 @@ use super::run_once::{
     ImportFixture, install_pool, seed_import_fixture, state_and_reason, write_sources,
 };
 
-/// A client whose answers a test scripts: the items it lists (changed
-/// between calls through `set_items`), a file list per hash, and what
-/// happens while it answers, so a test can let "something else" write
-/// to the database between the pass reading its grabs and acting on
-/// one, as the misgrab sweep or a second request does in production.
+/// A scripted client: the items it lists (`set_items`), a file list per
+/// hash, and hooks that run while it answers, so a test can write to the
+/// database between the pass reading its grabs and acting on one.
 pub(super) struct ScriptedClient {
     items: Mutex<Vec<DownloadItem>>,
     files: HashMap<String, Vec<DownloadFile>>,
@@ -245,10 +233,8 @@ async fn verification(fx: &ImportFixture) -> Option<String> {
 
 // ── A misgrab is never imported ──────────────────────────────────────
 
-/// The misgrab sweep ticks at the same moment as post-processing. It
-/// stamped a grab `misgrab` after the pass had read its pending list
-/// (which leaves misgrabs out), and the pass went on and imported it:
-/// the import judged only a grab nobody had judged.
+/// The misgrab sweep stamps a grab `misgrab` after the pass has read its
+/// pending list. The import reads the verdict again and refuses it.
 #[tokio::test]
 async fn a_grab_stamped_misgrab_after_the_pass_began_is_not_imported() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -270,9 +256,8 @@ async fn a_grab_stamped_misgrab_after_the_pass_began_is_not_imported() {
     assert_eq!(landed(&fx), Vec::<String>::new(), "a misgrab was imported");
 }
 
-/// A finished pack nobody had judged yet. The import's own auto-expand
-/// retry judged it a misgrab, wrote no route, and the import then
-/// filed the other show's episodes under this one.
+/// A finished pack nobody had judged yet, judged a misgrab by the
+/// import's own auto-expand retry: nothing is filed.
 #[tokio::test]
 async fn a_pack_judged_a_misgrab_during_its_own_import_is_not_imported() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -301,8 +286,8 @@ async fn a_pack_judged_a_misgrab_during_its_own_import_is_not_imported() {
 
 // ── A batch import and the grab's episode list ───────────────────────
 
-/// An imported grab of the fixture's series that an earlier pass left
-/// behind: `episodes` is what its row claims, whatever it really held.
+/// An earlier imported grab of the fixture's series. `episodes` is what
+/// its row claims, whatever it really held.
 pub(super) async fn seed_imported_grab(
     fx: &ImportFixture,
     hash: &str,
@@ -341,9 +326,9 @@ pub(super) fn write_library_episode(fx: &ImportFixture, episode: i32) -> std::pa
     path
 }
 
-/// What each `.mkv` in the season folder holds, in name order.
-/// `write_sources` writes "video content"; `write_library_episode`
-/// writes something else.
+/// What each `.mkv` in the season folder holds, in name order
+/// (`write_sources` writes "video content", `write_library_episode`
+/// something else).
 pub(super) fn library_bodies(fx: &ImportFixture) -> Vec<String> {
     let season_dir = fx.media_root.path().join("Show Title").join("Season 01");
     landed(fx)
@@ -376,10 +361,9 @@ pub(super) async fn run_recording_deletes(
     client.deleted()
 }
 
-/// The import-time auto-expand retry handed the series' whole episode
-/// range in as what the grab covers, and the range was written back to
-/// the grab's row: a pack of episodes 3 to 6 came out of its import
-/// claiming all twelve.
+/// The auto-expand retry is handed the grab's own episode list, not the
+/// series' range: a pack of episodes 3 to 6 still claims 3 to 6 after
+/// its import.
 #[tokio::test]
 async fn a_batch_import_leaves_the_grabs_episode_list_as_it_was() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -418,8 +402,8 @@ async fn a_batch_import_leaves_the_grabs_episode_list_as_it_was() {
     );
 }
 
-/// A pack that waits (its files are not where Ryokan can see them yet)
-/// ran the whole auto-expand retry again on every tick.
+/// A pack that waits (its files not visible yet) runs the auto-expand
+/// retry at most once an hour, not every tick.
 #[tokio::test]
 async fn a_pack_that_waits_does_not_run_auto_expand() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -454,12 +438,10 @@ async fn count_logs(fx: &ImportFixture, like: &str) -> i64 {
         .unwrap()
 }
 
-/// A pack whose every file is left where it is (a later season's tags,
-/// grabbed for a series that can only be a first season) waits from the
-/// end of the import, past the retry. No sibling was found, so no route
-/// said the retry had run, and it ran again on every pass for as long
-/// as the grab waited: a provider request, a rewrite of the grab's
-/// list and two log rows a minute.
+/// A pack whose every file is left where it is (a later season's tags for
+/// a series that can only be a first season) waits from the end of the
+/// import. With no sibling found, no route records the retry, and it must
+/// still not run on every pass.
 #[tokio::test]
 async fn a_pack_left_whole_does_not_run_auto_expand_on_every_pass() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -501,9 +483,8 @@ async fn a_pack_left_whole_does_not_run_auto_expand_on_every_pass() {
     );
 }
 
-/// Two more ways into the same wait, each of which wrote a row for
-/// every file on every pass: a series folder that cannot be made, and
-/// a pack of nothing but extras.
+/// Two more ways into the same wait: a series folder that cannot be
+/// made, and a pack of nothing but extras.
 #[tokio::test]
 async fn a_pack_that_waits_names_each_file_once() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -536,9 +517,9 @@ async fn a_pack_that_waits_names_each_file_once() {
 
 // ── What an upgrade removes from the client ──────────────────────────
 
-/// A database from before the fix holds packs whose rows claim every
-/// episode of their series. Upgrading episode 1, which such a pack
-/// never held, removed the pack from the client with its data.
+/// Older packs' rows claim every episode of their series. Upgrading
+/// episode 1, which such a pack never held, must not remove the pack from
+/// the client.
 #[tokio::test]
 async fn an_upgrade_keeps_a_pack_whose_other_episodes_it_did_not_replace() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -604,10 +585,8 @@ async fn an_upgrade_removes_the_download_it_replaced_whole() {
     assert_eq!(grab_state(&fx, old).await, "replaced");
 }
 
-/// The old download had left its client and Ryokan had written that
-/// down. The upgrade still asked the client to delete its hash, with
-/// its data: whatever sat there under that hash by then (the same
-/// torrent, added again by hand under another category) went.
+/// An old download recorded as gone from its client is never deleted by
+/// hash again: whatever sits there under that hash now is someone else's.
 #[tokio::test]
 async fn an_upgrade_does_not_ask_for_a_download_that_had_left_the_client() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -644,9 +623,9 @@ async fn an_upgrade_does_not_ask_for_a_download_that_had_left_the_client() {
     );
 }
 
-/// A pack whose import was partial still holds a file that is nowhere
-/// else. A later pack covering both of its episodes replaced the one
-/// that had landed, and the old download went with its unimported file.
+/// A partially imported pack holds a file that is nowhere else. A later
+/// pack replacing the episode that landed must not remove the old
+/// download.
 #[tokio::test]
 async fn an_upgrade_never_removes_a_partly_imported_download() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -684,9 +663,9 @@ async fn an_upgrade_never_removes_a_partly_imported_download() {
 
 // ── The folder walk is for a usenet job ──────────────────────────────
 
-/// A client that lists the fixture's download and has no file list
-/// for it: SABnzbd once a job is in its history, or qBittorrent for a
-/// torrent it no longer holds (its 404 reads as no files).
+/// A client that lists the fixture's download with no file list for it:
+/// SABnzbd once a job is in its history, or qBittorrent for a torrent it
+/// no longer holds (its 404 reads as no files).
 async fn run_with_no_file_list(fx: &ImportFixture, hash: &str, protocol: &'static str) {
     let mut client = ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]);
     client.protocol = protocol;
@@ -694,12 +673,9 @@ async fn run_with_no_file_list(fx: &ImportFixture, hash: &str, protocol: &'stati
     post_processing::run_once(&fx.state).await;
 }
 
-/// The torrent was removed between the pass listing the client and
-/// asking for its files (the misgrab sweep, the user, the seed
-/// cleanup). The empty file list was read as "a SABnzbd job, walk the
-/// folder", and a single-file torrent's folder is the client's whole
-/// download folder: every other download's videos were lined up for
-/// import into this grab's series.
+/// A torrent removed between the listing and the file-list request gives
+/// an empty list. A torrent client's folder is not walked: a single-file
+/// torrent's save path is the folder every download shares.
 #[tokio::test]
 async fn a_torrent_with_no_file_list_never_walks_the_download_folder() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -717,8 +693,8 @@ async fn a_torrent_with_no_file_list_never_walks_the_download_folder() {
     );
 }
 
-/// The walk it was written for still runs: a finished SABnzbd job has
-/// no file list, and its save path is the job's own folder.
+/// A finished SABnzbd job has no file list, and its save path is the
+/// job's own folder, so it is walked.
 #[tokio::test]
 async fn a_usenet_job_with_no_file_list_is_imported_from_its_folder() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -731,12 +707,9 @@ async fn a_usenet_job_with_no_file_list_is_imported_from_its_folder() {
     assert_eq!(landed(&fx).len(), 1);
 }
 
-/// A SABnzbd job whose folder is the complete folder every job shares:
-/// the walk lists other jobs' videos too. They are strangers to the
-/// grab and were skipped, but when they read as a run past this series'
-/// last episode they were first counted as files the grab left behind,
-/// which made its import partial: the job was never removed from
-/// SABnzbd.
+/// A SABnzbd job saved in the complete folder every job shares: other
+/// jobs' videos are strangers, not files left behind, so the import is
+/// whole and the job is removed.
 #[tokio::test]
 async fn other_jobs_files_in_a_shared_usenet_folder_are_not_left_behind_by_the_grab() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -788,12 +761,9 @@ async fn other_jobs_files_in_a_shared_usenet_folder_are_not_left_behind_by_the_g
     );
 }
 
-/// With post-processing off nothing is imported, but a finished
-/// download's source files are still written on its row so a later
-/// delete can clear a SABnzbd job's folder. For a torrent with no
-/// content path that walk started at the shared download folder and
-/// wrote every other download's videos on the row as this grab's own,
-/// for a later episode delete to unlink.
+/// With post-processing off a finished download's source files are still
+/// stamped on its row, for a later delete. A torrent's shared download
+/// folder is not walked for them: a delete would unlink other downloads.
 #[tokio::test]
 async fn a_torrent_never_has_the_download_folder_stamped_as_its_sources() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -835,11 +805,9 @@ async fn a_usenet_job_still_has_its_folder_stamped_with_post_processing_off() {
 
 // ── A special that failed to import ──────────────────────────────────
 
-/// A pack of an episode and an OVA in move mode. The episode landed,
-/// the OVA could not be written (here the Specials folder's name is
-/// taken by a file), and the import was still counted as whole: the
-/// client was told to delete the torrent with its files, the OVA's
-/// only copy among them.
+/// A pack of an episode and an OVA in move mode, where the OVA can't be
+/// written (a file holds the Specials folder's name). The import is
+/// partial, so the torrent with the OVA's only copy stays.
 #[tokio::test]
 async fn a_failed_special_keeps_the_download_in_the_client() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -883,7 +851,6 @@ async fn a_failed_special_keeps_the_download_in_the_client() {
     );
     let import_mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
     assert_eq!(import_mode.as_deref(), Some("partial"));
-    // It said "0 episode(s) failed".
     let (said, detail): (String, String) = sqlx::query_as(
         "SELECT message, detail FROM logs WHERE level = 'error' AND message LIKE 'Partial import%'",
     )
@@ -949,10 +916,9 @@ pub(super) async fn tag_of_episode_1(fx: &ImportFixture) -> (String, String, Str
     .unwrap()
 }
 
-/// Nothing compared qualities at import: whatever finished last took
-/// the episode. A 480p release an automatic path had grabbed (autobrr
-/// judges nothing, and a second grab can be in flight when a better
-/// one lands) replaced a BluRay file and had its torrent deleted.
+/// An automatic 480p grab is no upgrade over a BluRay file, so it is
+/// refused (autobrr judges nothing, and a second grab can be in flight
+/// when a better one lands).
 #[tokio::test]
 async fn an_automatic_grab_does_not_replace_a_better_file() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -992,9 +958,8 @@ async fn an_automatic_grab_does_not_replace_a_better_file() {
     assert_eq!(warned, 1);
 }
 
-/// The refused grab had taken the episode's tag row over when it was
-/// grabbed. Failing it gives the file its row back, and the import used
-/// to delete that row and guess a new one from the file name.
+/// The refused grab took the episode's tag row over at grab time.
+/// Failing it gives the file its row back.
 #[tokio::test]
 async fn a_refused_grab_leaves_the_tag_it_gave_back_alone() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1030,8 +995,7 @@ async fn a_refused_grab_leaves_the_tag_it_gave_back_alone() {
     assert!((confidence - 0.123).abs() < 1e-6, "{confidence}");
 }
 
-/// A release a person picked from a list is their decision, lower
-/// quality or not: it lands as it always did.
+/// A release a person picked lands, lower quality or not.
 #[tokio::test]
 async fn a_release_picked_by_hand_replaces_a_better_file() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1090,9 +1054,9 @@ async fn an_automatic_grab_does_not_replace_a_pinned_episode() {
     assert_eq!(reason, post_processing::NOT_AN_UPGRADE_REASON);
 }
 
-/// The ordinary automatic upgrade still lands. Its own grab-time write
-/// has replaced the episode's tag row by then, so the file on disk is
-/// judged from the release it came from, read off the grab history.
+/// An automatic upgrade lands. Its grab-time write has replaced the tag
+/// row, so the file on disk is judged by its release from the grab
+/// history.
 #[tokio::test]
 async fn an_automatic_upgrade_still_replaces_the_file() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1112,8 +1076,8 @@ async fn an_automatic_upgrade_still_replaces_the_file() {
         .unwrap();
     let old = seed_imported_grab(&fx, "oldweb", old_title, &[1], "hardlink").await;
     write_library_episode(&fx, 1);
-    // The earlier import's rows, then the new grab's, which takes the
-    // tag row over as every grab path does.
+    // The earlier import's rows, then the new grab's, which takes the tag
+    // row over.
     let web = crate::services::source::classify_release_sync(old_title, None);
     crate::models::episode_tags::record_grab(
         &fx.db,
@@ -1149,8 +1113,8 @@ async fn an_automatic_upgrade_still_replaces_the_file() {
     assert_eq!(grab_state(&fx, old).await, "replaced");
 }
 
-/// Part of an automatic pack is no upgrade: those files are left out,
-/// the rest lands, and the download is kept as any partial import is.
+/// The files of an automatic pack that are no upgrade are left out, the
+/// rest lands, and the download is kept.
 #[tokio::test]
 async fn an_automatic_pack_lands_only_the_episodes_it_improves() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1205,12 +1169,10 @@ async fn an_automatic_pack_lands_only_the_episodes_it_improves() {
     assert_eq!(deleted, Vec::<String>::new());
 }
 
-/// The import tells the two kinds of grab apart by a mark the grab
-/// path leaves. Every path where Ryokan picks the release has to leave
-/// it, and no path where a person picks one may. The mark is written
-/// with the row (`GrabAhead::automatic`), never stamped once the client
-/// has answered: a row whose process died in between came back as a
-/// release a person picked.
+/// Every path where Ryokan picks the release marks its grab automatic,
+/// and no path where a person picks one may. The mark is written with the
+/// row (`GrabAhead::automatic`), never after the client answers, or a
+/// process that died in between leaves a person's pick.
 #[test]
 fn every_automatic_grab_path_marks_its_grab() {
     let read = |rel: &str| {
@@ -1251,11 +1213,9 @@ fn every_automatic_grab_path_marks_its_grab() {
     }
 }
 
-/// An automatic grab's row says so from the moment it is written. RSS
-/// sent a release for a missing episode and Ryokan stopped before the
-/// client's answer; the row the reconcile then imported read as a
-/// release a person picked, and replaced a file that had arrived and
-/// been pinned in the meantime.
+/// An automatic grab's row says so from the moment it is written, so a
+/// row the reconcile imports after a stop before the client answered
+/// still can't replace a pinned file.
 #[tokio::test]
 async fn an_automatic_grab_cut_off_before_the_clients_answer_keeps_a_pin() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1338,12 +1298,9 @@ pub(super) async fn backdate_grab(fx: &ImportFixture, id: i64, seconds: i64) {
         .unwrap();
 }
 
-/// The pass lists each client once and then imports one grab after
-/// another. A grab whose torrent had not reached the client's list yet
-/// (its row is written before the client is asked) was looked up in
-/// that list minutes later, after a slow import ahead of it, found
-/// missing, found "older than a minute" by the clock, and marked
-/// removed while it downloaded.
+/// The pass lists each client once, then imports grab by grab. A grab not
+/// yet in that list is judged "over a minute old" by when the list was
+/// taken, not by the clock after a slow import ahead of it.
 #[tokio::test]
 async fn a_grab_younger_than_the_listing_allows_is_not_marked_removed_late() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1369,9 +1326,8 @@ async fn a_grab_younger_than_the_listing_allows_is_not_marked_removed_late() {
     );
 }
 
-/// The other half of deciding from an old list: the user cancelled a
-/// download while an earlier import of the pass ran. The list still
-/// called it complete, so it was imported anyway.
+/// A download cancelled while an earlier import of the pass ran is not
+/// imported, though the list called it complete.
 #[tokio::test]
 async fn a_grab_cancelled_during_the_pass_is_not_imported() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1389,8 +1345,8 @@ async fn a_grab_cancelled_during_the_pass_is_not_imported() {
     .with_files("passfirst", &first)
     .with_files("passsecond", &second);
     client.db = Some(fx.db.clone());
-    // While the first import asks for its files, the second grab is
-    // cancelled, as the series page's Cancel download does it.
+    // Cancelled, as Cancel download does, while the first import asks
+    // for its files.
     client.on_get_files = Some(format!(
         "UPDATE grabbed_torrents SET state = 'removed' WHERE id = {cancelled}"
     ));
@@ -1403,12 +1359,9 @@ async fn a_grab_cancelled_during_the_pass_is_not_imported() {
     assert_eq!(landed(&fx).len(), 1, "only the first grab's file landed");
 }
 
-/// The same cancel, of the very grab whose file list the import is
-/// waiting for. The pass had read the row as pending a moment earlier
-/// and went on: the cancelled release replaced the file on disk, and
-/// the row stayed `removed`. The import asks again once the client has
-/// answered, under the gate a cancel takes for its write
-/// (`grabbed_torrents::begin_filing`).
+/// The same cancel, of the grab whose file list the import is waiting
+/// for. The import reads the row again once the client has answered,
+/// under the gate a cancel takes (`grabbed_torrents::begin_filing`).
 #[tokio::test]
 async fn a_grab_cancelled_while_its_own_file_list_is_read_is_not_imported() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1437,9 +1390,8 @@ async fn a_grab_cancelled_while_its_own_file_list_is_read_is_not_imported() {
     assert_eq!(grab_state(&fx, fx.grab_id).await, "removed");
 }
 
-/// With post-processing off a finished download is only marked done.
-/// One cancelled after the pass had read its grabs was written back to
-/// `imported`, and its episode shown as downloaded.
+/// With post-processing off a finished download is only marked done,
+/// and one cancelled after the pass read its grabs stays cancelled.
 #[tokio::test]
 async fn a_grab_cancelled_during_the_pass_is_not_marked_done_with_post_processing_off() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1464,13 +1416,9 @@ async fn a_grab_cancelled_during_the_pass_is_not_marked_done_with_post_processin
     assert_eq!(fx.tag_states().await, vec![(1, "grabbed".to_string())]);
 }
 
-/// The other order: the import has begun placing the grab's files, so
-/// a person can no longer end it. Held here after the new file is in
-/// place and before the grab's row says so (at the old download's
-/// removal): the cancel is told the grab is being imported and changes
-/// nothing, and the import ends with the grab `imported`. Marked
-/// removed in that moment, the row stayed `removed` over a file that
-/// had replaced the old one.
+/// The other order: once the import is placing files, a person can't end
+/// the grab. Held after the new file is in place and before the row says
+/// so: the cancel is told the grab is being imported and changes nothing.
 #[tokio::test]
 async fn a_grab_being_filed_cannot_be_ended() {
     use grabbed_torrents::{Ended, Ending};
@@ -1526,11 +1474,9 @@ async fn a_grab_being_filed_cannot_be_ended() {
 
 // ── A client that is disabled for a while ────────────────────────────
 
-/// Unticking Enabled on a client (to work on that box, or by mistake)
-/// cleared the client stamp of every grab still downloading in it. The
-/// stamp is the one thing that says which client to ask, so once the
-/// client was enabled again the grab was looked for in the default
-/// client, not found, and marked removed while it went on downloading.
+/// Disabling a client keeps its grabs' client stamp, the one thing that
+/// says which client to ask. Once enabled again the grab is found there,
+/// not looked for in the default client and marked removed.
 #[tokio::test]
 async fn a_disabled_clients_grab_keeps_its_stamp_and_waits() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1600,12 +1546,9 @@ async fn a_disabled_clients_grab_keeps_its_stamp_and_waits() {
 
 // ── The Download path setting ────────────────────────────────────────
 
-/// The client saves this torrent in a subfolder of its download folder
-/// (a qBittorrent category with its own save path), and the client's
-/// row has a Download path because Ryokan sees that folder elsewhere.
-/// The torrent's whole save path was swapped for the Download path, so
-/// the file was looked for one level too high, never found, and the
-/// grab failed as a stalled import a day later.
+/// The torrent is saved in a subfolder of the client's download folder (a
+/// category with its own save path), and the row has a Download path. The
+/// subfolder is kept under the mapped path.
 #[tokio::test]
 async fn a_download_path_keeps_the_torrents_own_subfolder() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1637,11 +1580,8 @@ async fn a_download_path_keeps_the_torrents_own_subfolder() {
     );
 }
 
-/// "Blank when both use the same path", the form says. A blank row was
-/// not that: it fell back to a path field from before clients had rows
-/// of their own, which Settings keeps in a hidden input, so no client
-/// could be given "no mapping" and a second client took the first
-/// one's.
+/// A blank Download path means no mapping, never the legacy
+/// `config.<client>_download_path`.
 #[tokio::test]
 async fn a_blank_download_path_is_no_mapping() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1667,9 +1607,8 @@ async fn a_blank_download_path_is_no_mapping() {
 
 // ── A series removed while its download is being imported ────────────
 
-/// A cover in the artwork cache for the fixture's series, which an
-/// import copies into the series' folder. Returns the cached file, for
-/// the test to remove.
+/// A cached cover for the fixture's series, which an import copies into
+/// the series' folder. Returns the cached file.
 pub(super) async fn cached_cover(fx: &ImportFixture, name: &str) -> std::path::PathBuf {
     use crate::models::artwork_cache;
     let blobs = crate::services::artwork::media_cache_dir().join("blobs");
@@ -1699,12 +1638,10 @@ pub(super) async fn cached_cover(fx: &ImportFixture, name: &str) -> std::path::P
     path
 }
 
-/// A series' files were deleted in the middle of an import into it (a
-/// click in another tab, a watch-list sync): the folder went, and the
-/// import, working from the folder it had found, made it again for its
-/// sidecars. An empty show was left in the media root. Held here at the
-/// point where the old download is taken out of the client, after the
-/// file landed and before the sidecars.
+/// A series' files can't be deleted in the middle of an import into it,
+/// or the import would make the folder again for its sidecars. Held where
+/// the old download leaves the client, after the file landed and before
+/// the sidecars.
 #[tokio::test]
 async fn a_series_files_are_not_deleted_from_under_its_import() {
     use crate::handlers::library::RemoveSeriesForm;

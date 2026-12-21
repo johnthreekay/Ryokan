@@ -1,12 +1,7 @@
-{# The Calendar toolbar's view tools: the View menu and Monitored only.
-   The menu is the library's Sort menu in shape (`[data-menu]`, base.js):
-   Week and Month as links, and the row of the view in force leads to
-   its other layout and says the one it is in (`Grid` or `List`), so
-   picking it again turns the grid into a list and back. Monitored only
-   is a flat button that says its state with `aria-pressed` (the accent
-   color while on). Sent again with the grid, like the left group: the
-   rows' addresses and marks are the new page's, and the menu comes
-   back closed. #}
+{# The Calendar toolbar's View menu and Monitored only. The menu has the library
+   Sort menu's shape (`[data-menu]`, base.js); the row of the view in force
+   switches between grid and list. Resent with the grid like the left group, so
+   its links are the new page's and the menu comes back closed. #}
 <div class="calendar-views" id="calendar-views"{% if oob %} hx-swap-oob="true"{% endif %}
      hx-target:inherited="#calendar-grid" hx-swap:inherited="innerHTML" hx-push-url:inherited="true"
      hx-sync:inherited="#calendar-grid:replace">

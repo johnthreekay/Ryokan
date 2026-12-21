@@ -1,10 +1,6 @@
-//! Recycle bin page + JSON endpoints (#123).
-//!
-//! `GET /library/recycle` lists every entry grouped by date bucket with
-//! Restore / Delete-now actions and an Empty button; the three `POST
-//! /api/library/recycle/...` endpoints back those buttons. All filesystem
-//! work lives in `services::recycle`; this module only shapes it for the
-//! template and maps outcomes to HTTP.
+//! Recycle bin page and its JSON endpoints. `GET /library/recycle` lists
+//! entries by date bucket with Restore, Delete now and Empty; the
+//! filesystem work is `services::recycle`'s.
 
 use askama::Template;
 use axum::{
@@ -27,8 +23,8 @@ struct RecycleTemplate {
     title_language: String,
     /// `recycle_bin_path` is non-empty.
     enabled: bool,
-    /// The bin is configured but not writable right now, so deletes are
-    /// being refused (live probe, see `services::recycle::check_unwritable`).
+    /// The bin is configured but not writable now, so deletes are refused
+    /// (`services::recycle::check_unwritable`).
     unwritable: bool,
     bin_path: String,
     groups: Vec<DateGroup>,
@@ -95,11 +91,10 @@ fn purge_in(date: &str, age_days: i64, today: Date) -> String {
     let Some(bucket) = crate::services::datetime::parse_date(date) else {
         return String::new();
     };
-    // `purge_old` drops a bucket once `today - bucket > age_days`, i.e.
-    // on the first cleanup tick of `bucket + age_days + 1`. Counted in
-    // days rather than by adding to the date, so an age no calendar
-    // holds (a restored database can carry any number) is only a large
-    // count.
+    // `purge_old` drops a bucket once `today - bucket > age_days`, so on
+    // the first cleanup tick of `bucket + age_days + 1`. Counted in days,
+    // not by date arithmetic, so a huge age from a restored database is
+    // only a large count.
     let left = age_days
         .saturating_add(1)
         .saturating_sub((today - bucket).whole_days());
@@ -190,8 +185,7 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
             }),
         }
     }
-    // Newest bucket first; entries inside a bucket are already newest
-    // first from `list_entries`.
+    // Newest bucket first; `list_entries` already orders each bucket.
     groups.sort_by(|a, b| b.date.cmp(&a.date));
 
     let template = RecycleTemplate {
@@ -248,13 +242,11 @@ async fn bin_path(state: &AppState) -> Result<(String, String), Box<Response>> {
     Ok((bin, media_root))
 }
 
-/// After an episode file is back on disk, undo the delete's DB side:
-/// the quality tag was cleared and the grab history flipped to
-/// `removed`, so the row would keep reading "removed" with the file
-/// sitting right there. Re-running the reclassify core re-tags the file
-/// and records a fresh `completed` history row; a pinned (manual
-/// override) row just gets its state back. Best-effort: the restore
-/// itself already succeeded, so failures here only log.
+/// Undoes the delete's database side for a restored episode file: the tag
+/// was cleared and the history marked `removed`. The reclassify core
+/// re-tags the file (every episode it holds) and records a `completed`
+/// history row; a pinned row just gets its state back. Best-effort: the
+/// restore already succeeded, so failures only log.
 async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &std::path::Path) {
     let name = final_path
         .file_name()
@@ -264,8 +256,6 @@ async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &s
         return;
     };
     let episode_number = span.first;
-    // The reclassify core finds the file by any episode it holds and
-    // re-tags every one of them (issue #246).
     match crate::handlers::library::crud::reclassify_on_disk_episode(
         state,
         series_id,
@@ -275,9 +265,8 @@ async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &s
     {
         Ok(_) => {}
         Err((axum::http::StatusCode::CONFLICT, _)) => {
-            // Pinned via manual override: the tag row survived the delete
-            // with a blank state. Restore the state without touching the
-            // pin.
+            // Pinned: the tag row survived the delete with a blank state.
+            // Restore the state, keep the pin.
             let held: Vec<i32> = span.episodes().collect();
             let _ = crate::models::episode_tags::mark_completed(&state.db, series_id, &held).await;
         }
@@ -296,13 +285,10 @@ async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &s
     }
 }
 
-/// The name of a file in the series folder that holds an episode of the
-/// entry being restored, if there is one. The restore itself only
-/// checks that nothing sits at the old name, so an episode deleted and
-/// then filled again under another name (a re-grab after the episode
-/// title changed, a file an upgrade put there) ended up with two files,
-/// and the re-tag took whichever the scan found first. `None` when the
-/// series is gone, the name reads as no episode, or nothing holds it.
+/// A file in the series folder that holds an episode of the entry being
+/// restored. The restore only checks the old name is free, so an episode
+/// re-filled under another name would end up with two files. `None` when
+/// the series is gone, the name reads as no episode, or nothing holds it.
 async fn file_holding_its_episode(
     state: &AppState,
     media_root: &str,
@@ -317,8 +303,8 @@ async fn file_holding_its_episode(
     let name = original.file_name()?.to_str()?;
     let span = media::parse_episode_span(&name.to_lowercase())?;
     // Both read by the series' season: `S02E05` and `S01E05` are one
-    // episode of a sequel kept under season 2, and two in a first
-    // season's folder with the second one merged in.
+    // episode of a sequel kept under season 2, but two in a first season's
+    // folder with the second merged in.
     use crate::services::own_season::{OwnSeason, Owner};
     let season = OwnSeason::load(&state.db, row.id).await;
     let episode = |span: &media::EpisodeSpan| match season.owner_of(span) {
@@ -336,8 +322,7 @@ async fn file_holding_its_episode(
         .map(|f| f.filename)
 }
 
-/// Best-effort Jellyfin rescan so a restored folder or file shows up
-/// without waiting for the next library refresh.
+/// Best-effort media server rescan so a restore shows up right away.
 async fn nudge_jellyfin(state: &AppState) {
     let jelly = state.jellyfin.read().await.clone();
     if let Some(j) = jelly {
@@ -364,8 +349,7 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
         Ok(b) => b,
         Err(r) => return *r,
     };
-    // Read the manifest before the move so the re-tag step knows which
-    // series the file belongs to once it's back.
+    // Read the manifest before the move, for the re-tag's series.
     let (series_id, restored_folder_of) = match recycle::find_entry(&bin, &entry_id).await {
         Ok(Some(entry)) if entry.manifest.kind == RecycleKind::Episode => {
             if let Some(holder) = file_holding_its_episode(&state, &media_root, &entry).await {
@@ -378,18 +362,17 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
             }
             (entry.manifest.series_id, None)
         }
-        // A series folder: its series, when that is still in the
-        // library ("Delete files" keeps the series), is scanned below.
+        // A series folder: its series, if still in the library ("Delete
+        // files" keeps it), is scanned below.
         Ok(Some(entry)) => (None, entry.manifest.series_id),
         Ok(None) => (None, None),
         Err(e) => return json_err(status_for(&e), &e),
     };
-    // Placement in the library is the importers' job, under their locks,
-    // and each checks a destination is free before writing it. A restore
-    // racing an import of the same episode could replace the file the
-    // import just placed (a cross-device restore copies for a minute),
-    // or have hardlink mode unlink the restored file. Same `try_lock`
-    // pair as the temp sweep; busy means try again shortly.
+    // Placement in the library belongs to the importers, under their
+    // locks. A restore racing an import of the same episode could replace
+    // the file just placed (a cross-device restore copies for a minute),
+    // or have hardlink mode unlink the restored file. Same `try_lock` pair
+    // as the temp sweep; busy means try again shortly.
     let (Ok(_post_proc), Ok(_manual_import)) = (
         crate::services::post_processing::POST_PROC_LOCK.try_lock(),
         crate::services::manual_import::import::IMPORT_LOCK.try_lock(),
@@ -404,11 +387,10 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
             if let Some(series_id) = series_id {
                 retag_restored_episode(&state, series_id, &final_path).await;
             }
-            // A whole folder back under a series that is still there:
-            // its tags were cleared with the files, so the episodes
-            // read as on disk with no quality until the six-hourly
-            // sweep. The scan waits for the import lock this restore
-            // holds, so it is started and not waited for.
+            // A whole folder back under a series still in the library: its
+            // tags went with the files, so scan it rather than wait for the
+            // six-hourly sweep. The scan needs the import lock this restore
+            // holds, so it is started, not awaited.
             if let Some(series_id) = restored_folder_of
                 && matches!(
                     crate::models::series::get_by_id(&state.db, series_id).await,
@@ -431,8 +413,8 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
                 &format!("entry={} to={}", entry_id, final_path.display()),
             )
             .await;
-            // Plex's file lists the folder's episode files, and is in
-            // place before the server is asked to look.
+            // The .plexmatch lists the folder's files, so write it before
+            // the server is asked to look.
             if let Some(series_id) = series_id.or(restored_folder_of) {
                 crate::services::plexmatch::sync_series(&state.db, series_id).await;
             }
@@ -557,11 +539,10 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// End-to-end through the handlers: configure a bin, recycle a real
-    /// file, render the page, restore via the endpoint, then purge an
-    /// unknown id. Guards the Askama render path (`unwrap_or_default`
-    /// would otherwise turn a runtime template failure into a silent
-    /// blank page).
+    /// End to end through the handlers: recycle a real file, render the
+    /// page, restore via the endpoint, purge an unknown id. Guards the
+    /// Askama render, which `unwrap_or_default` would turn into a blank
+    /// page.
     #[tokio::test]
     async fn restore_waits_for_a_running_import() {
         // An import placing files holds POST_PROC_LOCK; a restore in the
@@ -591,9 +572,7 @@ mod tests {
     #[tokio::test]
     async fn a_restored_series_folder_is_tagged_again() {
         // "Delete files" for a series that stays clears its tags and
-        // recycles the folder. Restoring the folder put the files back
-        // and left every episode with no quality until the next
-        // six-hourly sweep: only an episode entry was re-tagged.
+        // recycles the folder. Restoring the folder must re-tag it.
         let db = in_memory_pool().await;
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("recycle");
@@ -659,9 +638,7 @@ mod tests {
     #[tokio::test]
     async fn an_episode_is_not_restored_beside_another_file_for_it() {
         // Episode 7 was deleted, and a new file for it arrived under
-        // another name. The only check was "nothing at the old name",
-        // so the restore left two files for the episode and re-tagged
-        // it from whichever the scan found first.
+        // another name. Restoring must not leave two files for it.
         let db = in_memory_pool().await;
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("recycle");

@@ -71,7 +71,7 @@ pub mod upgrade;
 pub mod custom_formats;
 pub mod seadex;
 
-// Classification pipeline (Phase 1a foundations).
+// Source classification pipeline.
 pub mod source;
 pub mod source_description;
 pub mod source_dir;

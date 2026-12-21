@@ -1,17 +1,7 @@
-//! `pause` / `resume` / `delete` against a mocked SAB. Verifies the
-//! wire-format query params for each op and the queue-then-history
-//! lookup order that `delete` uses.
-//!
-//! **Order is queue-first because SAB's history endpoint phantom-
-//! succeeds.** Live-probed against SAB 5.0.1 source: queue's
-//! `_api_queue_delete` returns `status: bool(removed)` (false on
-//! unknown nzo_id), but history's `_api_history_delete` calls
-//! `report()` regardless of whether the nzo_id was found in the
-//! history DB — bogus nzo_id returns `status: true`. A history-first
-//! impl thus phantom-succeeds on every in-flight cancel (queue items
-//! aren't in history) and Ryokan marks the grab removed while SAB
-//! keeps downloading. Queue-first uses queue's honest signal as the
-//! primary path; history is the fallback for the post-import case.
+//! `pause` / `resume` / `delete`. Delete asks the queue first: in SAB 5.0.1
+//! `_api_queue_delete` answers `false` for an unknown id, while
+//! `_api_history_delete` answers `true` for any id, so history first would
+//! "succeed" on an in-flight job and leave it downloading.
 
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
@@ -55,17 +45,8 @@ async fn resume_sends_queue_resume_with_nzo_id() {
 
 #[tokio::test]
 async fn delete_tries_queue_first_for_in_flight_cancel() {
-    // In-flight cancel: nzo_id is in queue. Queue's honest
-    // `status:true` is the canonical signal; history must NOT be
-    // touched, since history's phantom-success would have already
-    // claimed the delete in the previous (history-first) impl while
-    // the actual queue item kept downloading.
-    //
-    // The `.expect(0)` on history is the load-bearing assertion —
-    // `delete` returning Ok is necessary but not sufficient (a
-    // history-first impl would also return Ok off the phantom).
-    // Pinning that history was never called is what catches a
-    // regression.
+    // History must not be asked: its `true` means nothing. Ok alone
+    // proves nothing; the `.expect(0)` on history is the check.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -91,19 +72,13 @@ async fn delete_tries_queue_first_for_in_flight_cancel() {
         .delete("SABnzbd_nzo_pending", true)
         .await
         .expect("delete must succeed via queue when the nzo_id is in flight");
-    // Wiremock validates `.expect(0)` on drop.
     server.verify().await;
 }
 
 #[tokio::test]
 async fn delete_falls_through_to_history_when_queue_does_not_have_the_nzo_id() {
-    // Post-import cancel: nzo_id has aged out of queue and lives
-    // only in history. Queue returns honest `status:false`, history
-    // returns `status:true` (real or phantom — for our purposes both
-    // mean "user's view is clean"). The `del_files=1` matcher pins
-    // that the history call carries the cleanup flag so the
-    // unpacked output dir is removed; without it a "delete and
-    // remove files" click would leave artifacts on disk.
+    // Imported: only history holds it, and the call carries
+    // `del_files=1` so the unpacked output goes too.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -133,19 +108,8 @@ async fn delete_falls_through_to_history_when_queue_does_not_have_the_nzo_id() {
 
 #[tokio::test]
 async fn delete_does_not_short_circuit_on_history_phantom_success() {
-    // Pin the actual bug fix (2026-05-03): SAB's
-    // `mode=history&name=delete` returns `status:true` regardless of
-    // whether the nzo_id is in the history DB. The earlier
-    // history-first impl saw that phantom success on every in-flight
-    // cancel (the nzo_id was in queue, not history) and Ryokan
-    // marked the grab removed while SAB kept downloading.
-    //
-    // This test mocks BOTH endpoints as `status:true` — the
-    // ambiguous live SAB shape — and asserts the impl took the
-    // queue path (using `.expect(0)` on the history mock). Without
-    // the queue-first ordering, history's phantom-true would
-    // satisfy the impl even when the queue item was real and
-    // active.
+    // Both answer `status:true`, as live SAB does; only the queue may be
+    // asked.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -205,12 +169,7 @@ async fn delete_surfaces_error_when_both_queue_and_history_fail() {
 
 #[tokio::test]
 async fn delete_with_delete_files_true_passes_del_files_one_to_sab() {
-    // SAB's `del_files=1` query param tells the daemon to remove the
-    // imported files from disk on history delete. `=0` (the default)
-    // leaves files in place. Pin the wire shape so a refactor that
-    // drops `del_files` accidentally doesn't silently leave stale
-    // import artifacts on disk after the user explicitly said "delete
-    // and remove."
+    // `del_files=1` removes the files; `0`, SAB's default, keeps them.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -278,9 +237,6 @@ async fn resume_surfaces_error_when_sab_returns_status_false() {
 
 #[tokio::test]
 async fn pause_propagates_http_error_when_server_500s() {
-    // Distinct from "status:false in 200 body" — the daemon could
-    // be unreachable. Bubble the HTTP error rather than swallowing
-    // into a phantom-success.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))

@@ -1,20 +1,13 @@
-//! `list_scoped` — `d.multicall2` with an empty-target (rtorrent
-//! convention for "all hashes all views") and the custom1-as-label
-//! filter wrapping it.
+//! `list_scoped`: `d.multicall2` over `main`, filtered on custom1.
 
 use super::fixture::{array_response, install_xmlrpc, new_fixture};
 use crate::services::download_client::DownloadClient;
 
 #[tokio::test]
 async fn list_scoped_parses_multicall2_array_of_rows() {
-    // `d.multicall2` returns an array where each row is an array
-    // of values — one value per column in the caller-supplied
-    // schema. The impl fetches a fixed column set (hash, name,
-    // size, progress, state, etc.) and maps each row to a
-    // DownloadItem.
     let (server, client) = new_fixture().await;
-    // Construct a row matching list_scoped's fetched 13-column
-    // schema, in exact order (impl-side enforced via cols[N] index):
+    // list_scoped's columns in order (a missing 14th, d.ignore_commands,
+    // reads as unset):
     //   0: d.hash=        <string>
     //   1: d.name=        <string>
     //   2: d.size_bytes=  <i8>
@@ -47,17 +40,13 @@ async fn list_scoped_parses_multicall2_array_of_rows() {
     install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
     let items = client.list_scoped().await.expect("list_scoped");
     assert_eq!(items.len(), 1);
-    // The hash is uppercase on the wire; the trait-level hash
-    // should be lowercased (per the DownloadClient contract).
+    // Uppercase on the wire, lowercase at the trait.
     assert_eq!(items[0].hash, "aabbccddeeff00112233445566778899aabbccdd");
     assert_eq!(items[0].name, "Test.Release");
 }
 
 #[tokio::test]
 async fn list_scoped_filters_on_custom1_equal_to_label() {
-    // The d.multicall2 body includes a `d.custom1=` read so the
-    // impl can filter rows where the returned custom1 equals
-    // "ryokan-test". Rows with a different custom1 are excluded.
     let (server, client) = new_fixture().await;
     let ours_row = "<array><data>\
             <value><string>AABBCCDDEEFF00112233445566778899AABBCCDD</string></value>\
@@ -135,12 +124,9 @@ fn flag_row(hash: &str, complete: i32, is_active: i32, is_open: i32, ignore: i32
 
 #[tokio::test]
 async fn list_scoped_marks_a_closed_complete_item_as_done_seeding() {
-    // Issue #228: the default ratio-group action (`d.try_close= ;
-    // d.ignore_commands.set=1`) leaves a complete item closed with its
-    // ignore flag set; that combination is the only "finished seeding"
-    // signal rTorrent offers. A stop by hand keeps the item open, a
-    // restart reloads a stopped item closed without the flag, and an
-    // active item is still seeding.
+    // Only closed + ignore flag (the ratio-group action) is done. A
+    // manual stop stays open, a restart reloads closed without the flag,
+    // an active item is still seeding.
     let (server, client) = new_fixture().await;
     let closed = flag_row("AAAA000000000000000000000000000000000001", 1, 0, 0, 1);
     let stopped_open = flag_row("AAAA000000000000000000000000000000000002", 1, 0, 1, 0);
@@ -182,8 +168,7 @@ async fn list_scoped_marks_a_closed_complete_item_as_done_seeding() {
 
 #[tokio::test]
 async fn list_scoped_reads_an_empty_client() {
-    // A fresh rtorrent 0.16 answers with `<data/>`; the Downloads page
-    // used to say the client couldn't be reached.
+    // A fresh rtorrent 0.16 answers with `<data/>`.
     let (server, client) = new_fixture().await;
     install_xmlrpc(
         &server,

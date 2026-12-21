@@ -1,7 +1,4 @@
-//! Trait-boundary hash-case contract. rtorrent addresses torrents
-//! by UPPERCASE hex hash on the wire, but the `DownloadClient`
-//! trait contract says callers always pass lowercase. This file
-//! pins the case-munging contract from every angle we can reach.
+//! Callers pass lowercase hashes; rtorrent wants uppercase on the wire.
 
 use super::fixture::{array_response, install_xmlrpc, int_response, new_fixture};
 use crate::services::download_client::DownloadClient;
@@ -22,8 +19,7 @@ async fn pause_accepts_lowercase_hash_and_sends_uppercase_on_wire() {
         .expect(1)
         .mount(&server)
         .await;
-    // Below mock asserts LOWERCASE hash is NOT on the wire —
-    // if the impl forgets to case-munge, expect(0) trips.
+    // The lowercase hash must never reach the wire.
     Mock::given(method("POST"))
         .and(path("/RPC2"))
         .and(body_string_contains("<methodName>d.pause</methodName>"))
@@ -37,15 +33,10 @@ async fn pause_accepts_lowercase_hash_and_sends_uppercase_on_wire() {
 
 #[tokio::test]
 async fn hash_exists_compares_case_insensitively() {
-    // The d.multicall2 row returns an UPPERCASE hash. The impl's
-    // hash_exists helper compares `eq_ignore_ascii_case`, so a
-    // lowercase input matches an uppercase row. A future refactor
-    // that forgot the case-insensitive compare would report
-    // "hash absent" for every add and keep re-adding duplicates.
+    // A case-sensitive compare would miss every duplicate.
     let (server, client) = new_fixture().await;
     let row = format!("<array><data><value><string>{HASH_UC}</string></value></data></array>");
     install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
-    // Label reapplication on already-present — harmless if it fires.
     install_xmlrpc(&server, "d.custom1.set", int_response(0)).await;
     let outcome = client
         .add_torrent("magnet:?xt=urn:btih:aabb", HASH_LC)

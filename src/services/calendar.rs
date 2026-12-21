@@ -1,44 +1,12 @@
-//! Calendar reader (issues #115 / #116).
+//! Calendar reader shared by the iCal feed and the `/calendar` page.
 //!
-//! Single source of truth for "what episodes are airing soon"
-//! shared by the iCal feed (`/api/calendar.ics`) and the in-app
-//! calendar page (`/calendar`). Both consumers call
-//! [`fetch_upcoming`] with their preferred window.
+//! Reads airings that `services::airing_refresh` stamped into
+//! `episode_airings` (Sonarr's `Episode.AirDateUtc` shape: stamp once,
+//! serve from the DB), so no request waits on AniList. The query is one
+//! indexed range scan, so nothing is cached in memory.
 //!
-//! ## Architecture (post-refactor)
-//!
-//! Reads stamped airings from `episode_airings` joined against
-//! `series` — no AL round-trip on the request path. The
-//! `services::airing_refresh` 12h supervised task is what stamps
-//! the table, and the library add path stamps a single series
-//! inline so a freshly-added series shows up without waiting for
-//! the next tick.
-//!
-//! Mirrors Sonarr's `Episode.AirDateUtc` shape: stamp once, serve
-//! from the DB forever (until the next refresh tick). Saves the
-//! per-request AL cost — load-bearing because AL's degraded
-//! airingSchedules budget is 30/min.
-//!
-//! No more in-process cache: the SQL query is a single indexed
-//! range scan against `idx_episode_airings_at`, cheap enough that
-//! the previous 15-min memoization was strictly redundant.
-//!
-//! ## Negative-AL-id blind spot
-//!
-//! Series added via the Jikan/MAL fallback path with no AL mapping
-//! get `series.anilist_id = -mal_id`. The refresh task's
-//! `anilist_id > 0` filter means these series never get stamped
-//! airings, so they're invisible to the calendar. This matches
-//! every other AL-keyed surface (SeaDex, refresh, etc.) and is
-//! documented in the Settings → Calendar panel.
-//!
-//! ## Auth
-//!
-//! This module is auth-agnostic — it just returns
-//! `Vec<UpcomingEpisode>`. The iCal handler gates on the
-//! `calendar` scoped key (`require_calendar_scope`); the in-app
-//! page gates on the cookie `require_auth` middleware. Both call
-//! this same function.
+//! MAL-fallback series (`anilist_id = -mal_id`) are never stamped and
+//! never appear, like every other AniList-keyed surface.
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,10 +16,9 @@ use sqlx::SqlitePool;
 use crate::models::config::Config;
 use crate::services::{media, own_season};
 
-/// What an episode on the calendar is: Sonarr's calendar key, in its
-/// words and its order of precedence. A file settles it, then a
-/// download in flight, then whether anyone asked for the episode; only
-/// an episode that is wanted and not here is judged by the clock.
+/// Sonarr's calendar key, in its order of precedence: a file, then a
+/// download in flight, then whether the episode is wanted; only a wanted
+/// episode not here is judged by the clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EpisodeState {
     /// On disk, or downloaded and not imported yet.
@@ -132,15 +99,10 @@ impl EpisodeState {
     }
 }
 
-/// Whether an episode with no row in `episode_monitor_state` is one
-/// the series' mode asks for. The rows cover the episodes Ryokan knows
-/// of (`monitoring::known_episodes`) and are added as episodes come to
-/// be known, so an episode the schedule has just listed may have none
-/// yet, and under Missing Episodes an episode has none until it has
-/// aired. All and Future take episodes as they come; Missing takes one
-/// once it has aired; Existing only what has a file, which is a state
-/// of its own. The same answers `monitoring::monitored_by_mode` writes
-/// into the row when it is made.
+/// Whether an episode with no `episode_monitor_state` row yet (just
+/// listed by the schedule, or unaired under Missing) is one the series'
+/// mode asks for. Same answers `monitoring::monitored_by_mode` writes
+/// when the row is made.
 fn monitored_without_row(monitor_mode: &str, aired: bool) -> bool {
     match monitor_mode {
         "all" | "future" => true,
@@ -149,72 +111,49 @@ fn monitored_without_row(monitor_mode: &str, aired: bool) -> bool {
     }
 }
 
-/// Per-episode shape served to both consumers. Title is already
-/// resolved via `Config.title_language` so neither the iCal text
-/// emitter nor the page renderer needs to re-pick from
-/// romaji/english/native.
 #[derive(Debug, Clone)]
 pub struct UpcomingEpisode {
-    /// Ryokan-internal `series.id`. Used to back-link to
-    /// `/series/{id}` in iCal events + the calendar page cards.
+    /// Library `series.id`.
     pub series_id: i64,
-    /// AL media id. Always positive — only positive-AL-id series
-    /// get stamped airings.
+    /// Always positive.
     pub anilist_id: i32,
-    /// Already resolved per `Config.title_language` with the usual
-    /// romaji → english → native fallback so callers don't have to
-    /// pick.
+    /// Resolved per `Config.title_language` (see [`pick_title`]).
     pub series_title: String,
     pub episode: i32,
     /// The episode's own title in the same language, empty when no
     /// provider has given one (or only a placeholder, `Episode 5`).
     pub episode_title: String,
-    /// Unix epoch seconds (UTC). Both consumers render this in the
-    /// user's local timezone client-side.
+    /// Unix seconds.
     pub airing_at: i64,
-    /// Per-episode runtime in minutes. Defaults to 24 — the value
-    /// most TV anime series use.
+    /// Minutes. Defaults to 24.
     pub duration_minutes: i32,
-    /// True when this series' own episodes are monitored: any mode but
-    /// `none` and `future_seasons`, which monitors the sequels and
-    /// none of the entry's episodes. This is what Monitored only keeps
-    /// (on the page and in the feed), and it is the series', not the
-    /// episode's: under the default mode an episode that has its file
-    /// is no longer "monitored" by its own row, and a filter by that
-    /// row would hide every downloaded episode.
+    /// The series' own episodes are monitored (any mode but `none` and
+    /// `future_seasons`). What Monitored only keeps. Deliberately the
+    /// series', not the episode's row: under the default mode a
+    /// downloaded episode's row is unmonitored, and filtering on it would
+    /// hide every downloaded episode.
     pub monitored: bool,
     /// What the episode is right now. See [`EpisodeState`].
     pub state: EpisodeState,
     /// `series.format` as AniList gives it (`TV`, `MOVIE`, `OVA`, ...).
     pub format: String,
-    /// `series.cover_url` (AL CDN poster). Used by the in-app
-    /// `/calendar` page to render a thumbnail next to each episode
-    /// card; the iCal feed ignores it.
     pub cover_url: String,
-    /// Lowercased concatenation of every title variant (romaji +
-    /// english + native + db-stored). Used by the calendar page's
-    /// client-side series-name filter so a user typing "attack on
-    /// titan" can match the series even when their `title_language`
-    /// is set to romaji or native and the visible `series_title`
-    /// is the Japanese form.
+    /// Every title variant, lowercased, for the page's name filter, so
+    /// an English query matches a series shown in romaji or native.
     pub search_haystack: String,
 }
 
-/// Default forward window for the iCal feed. Until the
-/// configurable `?days=N` query param wires through, callers pass
-/// `DEFAULT_FORWARD_DAYS * 86400` directly.
+/// Forward window in days when the request names none.
 pub const DEFAULT_FORWARD_DAYS: i64 = 30;
 
 /// Episodes airing in `from..to` (Unix seconds), in airing order, each
 /// with its state as of `now`. `monitored_only` keeps the series whose
 /// own episodes are monitored.
 ///
-/// One query reads the airings with what the database knows of each
-/// episode (its tag row, its monitor row, its title), and one folder
-/// scan, for the series in the window only, says which have a file:
-/// the library card's rule, files on disk joined with completed tags,
-/// so a file put there by hand counts and so does a download that
-/// finished with importing switched off.
+/// Whether an episode has a file is the library card's rule: files on
+/// disk (scanned only for series in the window) joined with completed
+/// tags, so a hand-placed file counts and so does a finished download
+/// with importing off.
 pub async fn fetch_upcoming(
     db: &SqlitePool,
     config: &Config,
@@ -342,8 +281,7 @@ pub async fn fetch_upcoming(
             search_haystack,
         });
     }
-    // SQL `ORDER BY airing_at ASC` already sorts; redundant Rust
-    // sort kept off the hot path.
+    // Already sorted by the query's `ORDER BY airing_at`.
     Ok(out)
 }
 
@@ -354,10 +292,9 @@ fn is_placeholder_title(title: &str, episode: i32) -> bool {
     title.is_empty() || title.eq_ignore_ascii_case(&format!("Episode {episode}"))
 }
 
-/// The airings in a window with what the database knows of each
-/// episode. The three joined tables are keyed by series and episode,
-/// so an airing is one row whatever they hold. `$series` narrows the
-/// series (Monitored only).
+/// The airings in a window with each episode's tag, monitor row and
+/// title. The joined tables are keyed by series and episode, so an
+/// airing is one row. `$series` narrows the series (Monitored only).
 macro_rules! calendar_query {
     ($series:literal) => {
         concat!(
@@ -389,11 +326,8 @@ const BASE_QUERY_ALL: &str = calendar_query!("");
 const BASE_QUERY_MONITORED: &str =
     calendar_query!("AND s.monitor_mode NOT IN ('none', 'future_seasons')");
 
-/// Pick a title respecting `Config.title_language`, falling back
-/// through the other language fields and finally the
-/// database-stored title. Mirrors the per-series-page title
-/// resolution shape so what the user sees in their library matches
-/// what they see in their calendar.
+/// The `Config.title_language` title, falling back through the other
+/// languages and then the stored title, as the series page does.
 fn pick_title(lang: &str, romaji: &str, english: &str, native: &str, db_title: &str) -> String {
     let preferred = match lang {
         "english" => english,
@@ -498,7 +432,7 @@ mod tests {
                     airing_at: 1_000,
                     duration_minutes: 24,
                 },
-                // Out of window — should be excluded.
+                // Out of window.
                 EpisodeAiring {
                     series_id,
                     episode: 1,
@@ -515,7 +449,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.len(), 2);
-        // Sorted ascending by airing_at.
         assert_eq!(out[0].episode, 3);
         assert_eq!(out[1].episode, 5);
     }
@@ -562,10 +495,7 @@ mod tests {
     #[tokio::test]
     async fn negative_anilist_id_series_are_invisible() {
         let pool = pool().await;
-        // Insert a Jikan-fallback series with a negative AL id and
-        // smuggle a stamped airing in (the refresh task wouldn't
-        // normally do this, but the read-side filter should still
-        // reject the row).
+        // The refresh never stamps one; the read side must still filter.
         sqlx::query("INSERT INTO series (anilist_id, title, monitor_mode) VALUES (?, ?, 'all')")
             .bind(-12345_i64)
             .bind("MAL-only")

@@ -1,16 +1,12 @@
 //! Match provenance: how a search candidate's title matched the series.
 //!
 //! Every candidate that passes the title gate is stamped with the alias
-//! it matched, whether the match was verbatim or fuzzy, and which
-//! search phase produced it. Scoring uses it to prefer a verbatim
-//! candidate over an otherwise-equal fuzzy one, the "Grabbed:" log line
-//! and the grab history carry it so a misgrab is diagnosable after the
-//! fact, and the interactive search breakdown shows it as "Title Match
-//! Confidence". The string forms below are the contract shared by JSON,
-//! the log, and the `episode_grab_history` columns; the round-trip test
-//! at the bottom keeps them from drifting. `identity` carries what
-//! `services::identify` said about the release against the series'
-//! franchise (JSON and log only).
+//! it matched, verbatim or fuzzy, and the search phase that found it.
+//! Scoring prefers a verbatim match, and the grab log line and grab
+//! history carry it so a misgrab can be diagnosed later. The string forms
+//! below are shared by JSON, the log and the `episode_grab_history`
+//! columns; the round-trip test keeps them in step. `identity` (JSON and
+//! log only) is what `services::identify` said about the release.
 
 use serde::{Deserialize, Serialize};
 
@@ -46,10 +42,8 @@ impl MatchKind {
     }
 }
 
-/// Which query phase surfaced the candidate. The extended and
-/// franchise passes run looser aliases (synonyms, colon-split
-/// sub-phrases, franchise roots with no sibling guard), which is why
-/// scoring treats them as lower confidence.
+/// Which query phase surfaced the candidate. Scoring trusts the extended
+/// and franchise passes less: their aliases are looser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchPhase {

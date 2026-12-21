@@ -1,7 +1,5 @@
-//! What the differential against the old parsers settled as fixes, one
-//! named test per reason (the triage notes, kept when `legacy.rs` and the
-//! differential went in phase 13). Each asserts a few of the titles the
-//! old readers got wrong; the corpus snapshot pins the rest.
+//! Readings the previous parsers got wrong, one named test per reason,
+//! each with a few titles. The corpus snapshot pins the rest.
 
 use super::parse;
 
@@ -31,14 +29,14 @@ fn bd_not_batch() {
     );
 }
 
-/// The old reader took the codec number (H.264 / x.265).
+/// A codec number (H.264 / x.265) is not an episode.
 #[test]
 fn codec_number() {
     assert!(episodes(r###"[T3KASHi] Tomb Raider King S01 MULTi 1080p CR WEBRiP AAC 2.0 x.265 (Dogulwang, VF, VOSTFR)"###).is_empty());
     assert!(episodes(r###"[T3KASHi] The Drops of God S01 MULTi 1080p CR WEBRiP AAC 2.0 x.265 (Kami no Shizuku, VF, VOSTFR)"###).is_empty());
 }
 
-/// The old reader missed the episode (CJK bracket, #N, 第N話, EPnn, N of M, a bracketed or bare range).
+/// Episode shapes: CJK bracket, #N, 第N話, EPnn, N of M, a bracketed or bare range.
 #[test]
 fn episode_missed() {
     assert_eq!(
@@ -55,7 +53,7 @@ fn episode_missed() {
     );
 }
 
-/// The old extractor missed this group (a trailing scene group, a 【】 group, a round-bracket group, or a last-bracket group).
+/// Group shapes: a trailing scene group, a 【】 group, a round-bracket group, a last-bracket group.
 #[test]
 fn group_missed() {
     assert_eq!(
@@ -78,7 +76,7 @@ fn group_missed() {
     );
 }
 
-/// The old extractor took a year, resolution, language, platform or season bracket as the group.
+/// A year, resolution, language, platform or season bracket is not the group.
 #[test]
 fn group_not_a_group() {
     assert_eq!(
@@ -101,7 +99,7 @@ fn group_not_a_group() {
     );
 }
 
-/// The old extractor took a title, metadata or year bracket instead of the group.
+/// A title, metadata or year bracket is not the group.
 #[test]
 fn group_wrong_bracket() {
     assert_eq!(
@@ -130,7 +128,7 @@ fn multi_season_no_hint() {
     assert_eq!(parse(r###"[LuRenDian] Fabulous Beasts (You Shou Yan) S01-S06 (EP01-72) 1080p WEB-DL HEVC AAC [subs in 7 languages]"###).season_hint(), None);
 }
 
-/// The title names a pack (an episode range, a season with no episode, or a pack keyword) the old detector missed.
+/// The title names a pack: an episode range, a season with no episode, or a pack keyword.
 #[test]
 fn pack_missed() {
     assert!(parse(r###"[Sosuke] Kaleido Star S1 [1080p] [Esp LA]"###).is_batch());
@@ -159,7 +157,7 @@ fn range_expanded() {
     );
 }
 
-/// The old extractor knew only 480p / 720p / 1080p / 2160p; WxH, 540p, 576, 900p and 4K read now.
+/// Resolutions beyond the common four: WxH, 540p, 576, 900p and 4K.
 #[test]
 fn resolution_forms() {
     assert_eq!(
@@ -172,7 +170,7 @@ fn resolution_forms() {
     );
 }
 
-/// The old reader missed this season marker (第N季, a bracketed Season NN, ТВ-N, Stagione, Temporada, Season One).
+/// Season markers: 第N季, a bracketed Season NN, ТВ-N, Stagione, Temporada, Season One.
 #[test]
 fn season_marker_missed() {
     assert_eq!(
@@ -196,7 +194,7 @@ fn sequel_number_not_episode() {
     assert!(episodes(r###"[H-Enc] 关于邻家的天使大人不知不觉把我惯成了废人这档子事 第二季 / Otonari no Tenshi-sama ni Itsunomanika Dame Ningen ni Sareteita Ken 2 (BDRip 1080p HEVC FLAC) | The Angel Next Door Spoils Me Rotten 2"###).is_empty());
 }
 
-/// The old reader took the title's sequel number over the bracketed episode.
+/// The bracketed episode wins over the title's sequel number.
 #[test]
 fn sequel_over_bracket() {
     assert_eq!(
@@ -213,7 +211,7 @@ fn sequel_over_bracket() {
     );
 }
 
-/// The title names one episode; the old detector read a title, season or year number as a range.
+/// The title names one episode: a title, season or year number is not a range.
 #[test]
 fn single_episode() {
     assert!(
@@ -230,7 +228,7 @@ fn single_episode() {
     );
 }
 
-/// The old reader added a title, season or part number (`Part 2 - 03`, `Season 2 - 04`, `Ranma 1-2`).
+/// A title, season or part number is not added to the episode (`Part 2 - 03`, `Season 2 - 04`, `Ranma 1-2`).
 #[test]
 fn title_number_added() {
     assert_eq!(
@@ -267,8 +265,7 @@ fn year_not_episode() {
 }
 
 /// A thousands separator keeps the number in the show's name (`Saving
-/// 80,000 Gold`, cut at `Saving` before, so the search gate's extra-words
-/// check had nothing to compare).
+/// 80,000 Gold`), which the search gate's extra-words check compares.
 #[test]
 fn thousands_in_title() {
     assert_eq!(
@@ -290,9 +287,8 @@ fn thousands_in_title() {
     );
 }
 
-/// Two range shapes from the 29k-title corpus that AnimeTosho's file
-/// lists showed were packs: a tag range that writes the season again, and
-/// `to` after an episode marker.
+/// Two range shapes AnimeTosho's file lists showed are packs: a tag range
+/// that writes the season again, and `to` after an episode marker.
 #[test]
 fn tag_and_to_ranges() {
     let t = parse("Ninjala S01E138-S01E198 (WEBDL 1080p x264 AAC) [S1PH3R] + EP110");
@@ -333,8 +329,7 @@ fn unnumbered_packs() {
         "Dark Gathering"
     ));
     // Any other bare number is something the title names: `Mob Psycho
-    // 100 3 [BD]` is the third season's pack (seen live in the batch list
-    // of the first season).
+    // 100 3 [BD]` is the third season's pack.
     assert!(!pack("[Ñ] Mob Psycho 100 3 [BD 1080p]", "Mob Psycho 100"));
     assert!(!pack("[Group] Chihayafuru 2 [BD]", "Chihayafuru"));
     assert!(pack("[Group] Chihayafuru 2 [BD]", "Chihayafuru 2"));
@@ -348,8 +343,8 @@ fn unnumbered_packs() {
 }
 
 /// A title written only in brackets: a number that ends the show's name
-/// is the name's when the episode has a bracket of its own. `[Mob Psycho
-/// 100][07]` read as the show "Mob Psycho".
+/// is the name's when the episode has a bracket of its own (`[Mob Psycho
+/// 100][07]`).
 #[test]
 fn a_bracketed_name_keeps_the_number_it_ends_in() {
     let series = |title: &str| parse(title).series_title.unwrap_or_default();
@@ -376,8 +371,8 @@ fn a_bracketed_name_keeps_the_number_it_ends_in() {
 }
 
 /// A bracket that opens with a number and goes on in Chinese or Japanese
-/// is a marked episode (`[12 完]`) only after the show's name. The 86
-/// disc set opens with its name, and read as episode 86.
+/// is a marked episode (`[12 完]`) only after the show's name, not when it
+/// opens the title (the 86 disc set).
 #[test]
 fn a_bracketed_name_that_opens_with_its_number_is_no_episode() {
     let set = "[BDMV][2021][86 不存在的战区][86 -Eighty Six-][86―エイティシックス―][1080P][Vol.1-8 Fin][H264][外挂结构简中字幕][JP]";
@@ -387,7 +382,7 @@ fn a_bracketed_name_that_opens_with_its_number_is_no_episode() {
     assert_eq!(parsed.series_title.as_deref(), Some("86 Eighty Six"));
     // A weekly of the same show is the episode its own bracket gives.
     assert_eq!(episodes("[Group][86 不存在的战区][07][1080p]"), [7]);
-    // After a name the marked number is the episode, as before.
+    // After a name the marked number is the episode.
     assert_eq!(episodes("[Group][葬送的芙莉莲][12 完][1080p]"), [12]);
     assert_eq!(episodes("[Group] Sousou no Frieren [12 完][1080p]"), [12]);
 }

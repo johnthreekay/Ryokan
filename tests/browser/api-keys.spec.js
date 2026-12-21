@@ -1,15 +1,9 @@
-// Settings → API Keys, on the real `/settings` page.
-//
-// The list of keys is the server's. Creating a key, switching one off
-// and deleting one are htmx posts to `/settings/api-keys/*`, and each
-// answer is the cards rendered again from the table
-// (`partials/settings/api_keys_cards.html`). Before, the page's script
-// rebuilt each card from JSON, a second copy of that template's
-// markup. The handler tests cover what each answer holds; only a
-// browser shows that the answers land where they should: the new key
-// in the dialog, its card in the list behind the dialog in the same
-// response, a validation error beside the form with what was typed
-// still there, and none of it with a page load.
+// Settings → API Keys. Create, disable and delete are htmx posts to
+// `/settings/api-keys/*`, each answered with the cards re-rendered from
+// the table (`partials/settings/api_keys_cards.html`). This checks the
+// answers land in place: the new key in the dialog, its card behind it
+// from the same response, a validation error beside the kept form, and no
+// page load.
 
 import {
   test,
@@ -38,8 +32,7 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
   await expect(dialog).toBeVisible();
   await expect(page.locator('#api-keys-create-name')).toBeFocused();
 
-  // No scope picked: the server's message shows beside the form, the
-  // form stays with the name still in it, and no key is made.
+  // No scope: the error shows beside the form, the name is kept, no key.
   await page.locator('#api-keys-create-name').fill('Phone calendar');
   await page.locator('#api-keys-create-submit').click();
   await expect(error).toBeVisible();
@@ -48,9 +41,8 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
   await expect(page.locator('#api-keys-create-name')).toHaveValue('Phone calendar');
   await expect(cards).toHaveCount(0);
 
-  // With a scope: the dialog turns to the new key, the error goes, and
-  // the list behind the dialog already has the card, from the same
-  // response.
+  // With a scope: the dialog shows the key and the list behind it has the
+  // card, from the same response.
   await page.locator('.api-keys-scope-tile', { hasText: 'calendar' }).first().click();
   await page.locator('#api-keys-create-submit').click();
   const key = page.locator('#api-keys-plaintext');
@@ -67,12 +59,11 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
 
   await page.locator('#api-keys-saved-btn').click();
   await expect(dialog).toBeHidden();
-  // The tile that opened the dialog was replaced with the list; the
-  // focus goes to the one that took its place, not to the page top.
+  // The opener tile was replaced, so focus goes to its replacement, not
+  // the page top.
   await expect(page.locator('#api-keys-create-btn')).toBeFocused();
 
-  // Copy with no clipboard to write to shows the key in the row, to
-  // copy by hand, and the row's other button then offers to hide it.
+  // With no clipboard, Copy shows the key in the row for copying by hand.
   await exec(
     page,
     "Clipboard.prototype.writeText = function () { return Promise.reject(new Error('denied')); };",
@@ -89,9 +80,7 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
   await expect(cards.first().locator('[data-api-key-reveal-input]')).toHaveValue(created);
   await expect(cards.first().locator('.api-key-show-btn')).toHaveText('Hide');
 
-  // A second key, straight into the table: the one that must come
-  // through the changes below untouched. It shows up with the next
-  // answer, since every answer is the cards rendered from the table.
+  // A bystander key, inserted directly; it appears with the next answer.
   await app.sql(
     "INSERT INTO api_keys (name, key, scopes) VALUES ('Survivor', 'survivor-key', '[\"calendar\"]')",
   );
@@ -100,9 +89,8 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
   const enabledInDb = async (name) =>
     (await app.sql('SELECT enabled FROM api_keys WHERE name = ?', name)).map((r) => r.enabled);
 
-  // A post that never reaches the server puts the switch back and
-  // says so. (htmx raises `htmx:error` for this, not the
-  // `htmx:response:error` an error answer gets.)
+  // A post that never reaches the server reverts the switch and says so
+  // (`htmx:error`, not `htmx:response:error`).
   await page.route('**/settings/api-keys/*/toggle', (route) => route.abort());
   await phone.locator('.api-key-switch-track').click();
   await expect(page.locator('.ryokan-toast', { hasText: 'API key not changed' })).toBeVisible();
@@ -111,10 +99,8 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
   await page.unroute('**/settings/api-keys/*/toggle');
   expect(await enabledInDb('Phone calendar'), 'nothing was written').toEqual([1]);
 
-  // The switch posts as it is flipped, and the card that comes back is
-  // the disabled one. Read back from the table too: the answer is
-  // rendered from it, but a handler that wrote nothing and a script
-  // that only flipped the box would look the same on screen.
+  // The switch posts on flip. Read the table too: a handler that wrote
+  // nothing would look the same on screen.
   await phone.locator('.api-key-switch-track').click();
   await expect(phone).toHaveClass(/api-key-card-disabled/);
   await expect(phone.locator('.api-key-status-pill')).toHaveText('Disabled');
@@ -133,8 +119,6 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
   await page.locator('#ryokan-confirm-no').click();
   await expect(phone).toHaveCount(1);
 
-  // Delete removes that key, in the table as on the page, and leaves
-  // the other one and the create tile.
   await phone.locator('.api-key-delete-btn').click();
   await waitForConfirmModal(page, 2000);
   await page.locator('#ryokan-confirm-yes').click();
@@ -150,8 +134,7 @@ test('an_api_key_is_created_switched_off_and_deleted_in_place', async ({ app, pa
     'every step swapped markup in; none loaded a page',
   ).toBe(true);
 
-  // Opening the dialog again starts from an empty form, not from the
-  // key that was just shown.
+  // Reopened, the dialog starts empty, not on the last key shown.
   await page.locator('#api-keys-create-btn').click();
   await expect(page.locator('#api-keys-create-form-step')).toBeVisible();
   await expect(page.locator('#api-keys-create-name')).toHaveValue('');

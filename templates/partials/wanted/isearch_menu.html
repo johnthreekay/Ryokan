@@ -1,10 +1,8 @@
-{# The interactive search modal's "Search for" dropdown, rendered by
-   GET /wanted/search-menu for one series: Batch releases first, then
-   the whole wanted set as one episode-set search (no batches), then
-   each wanted episode. wanted.js opens and closes the menu, moves the
-   pick, and loads the search the picked item names; the trigger shows
-   the current pick. Rendered here rather than as <option>s so it wears
-   the control recipe and scrolls inside itself on a phone. #}
+{# The interactive search modal's "Search for" menu for one series (`GET
+   /wanted/search-menu`): Batch releases first, then the whole wanted set as one
+   episode-set search, then each wanted episode. wanted.js opens it, moves the
+   pick and loads the search. Not <option>s, so it wears the control recipe and
+   scrolls inside itself on a phone. #}
 <div class="dropdown wanted-isearch-dropdown" data-dropdown>
     <button type="button" class="dropdown-trigger" data-dropdown-trigger aria-haspopup="listbox" aria-expanded="false">
         <span class="dropdown-label" data-dropdown-label>{{ default_label }}</span>

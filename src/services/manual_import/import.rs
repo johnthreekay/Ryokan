@@ -1,20 +1,15 @@
-//! The mutation step of the manual-import wizard (#122, part B).
+//! The step of the manual-import wizard that changes the library.
 //!
-//! Runs over a `Ready` [`ImportSession`] and, per non-skipped matched
-//! series: creates or reuses the `series` row (by AniList / MAL id,
-//! through `series::upsert` like the Add Series path), lands every
-//! selected file under `<media_root>/<folder>/Season 01/` through
-//! `post_processing::do_file_op` in the session's mode, retires the
-//! old file through the recycle bin when the preview said "Replace",
-//! then hands the folder to `post_processing::scan_series_for_unclassified`
-//! for the same classify + tag + history writes an external drop-in
-//! gets, and finishes with `write_series_sidecars` (artwork, NFOs).
+//! For a `Ready` [`ImportSession`], per matched series: create or reuse
+//! the `series` row (`series::upsert`, as Add New does), place every
+//! selected file in its season folder through `post_processing::do_file_op`
+//! in the session's mode, retire a replaced file through the recycle bin,
+//! then run `post_processing::scan_series_for_unclassified` for the classify,
+//! tag and history writes, and `write_series_sidecars`.
 //!
-//! Progress streams through the session's import progress id; the
-//! cancel flag on the session is checked between files (never inside
-//! a copy, which would leave a partial file at the destination). One
-//! import runs at a time ([`IMPORT_LOCK`]): two concurrent jobs could
-//! race on folder names and on the post-processing lock.
+//! The cancel flag is checked between files, never inside a copy (which
+//! would leave a partial file). One import runs at a time ([`IMPORT_LOCK`]):
+//! two would race on folder names and the post-processing lock.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -37,22 +32,20 @@ use crate::services::{
     library_link, logger, media, metadata_sync, nfo, plexmatch, post_processing, progress,
 };
 
-/// One import at a time. `try_lock`, same shape as the RSS / upgrade
-/// locks: a second confirm while one runs gets "already running".
+/// One import at a time (`try_lock`: a second confirm gets "already
+/// running").
 pub static IMPORT_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// The scan job already used the session id as its progress id, and
-/// its terminal event may still be buffered when the user confirms.
-/// A distinct id keeps the import's toast from consuming it.
+/// The scan used the session id as its progress id, and its last event may
+/// still be buffered at confirm time, so the import uses a distinct id.
 pub fn import_progress_id(session_id: &str) -> String {
     format!("{session_id}-import")
 }
 
-/// Knobs the tests flip. `hydrate_metadata` gates the AniList detail
-/// fetch + airing stamp for newly created series; off, the series
-/// row is built from the search result alone and NFOs get the
-/// minimal series-row shape.
+/// Knobs the tests flip. `hydrate_metadata` gates the provider calls for
+/// new series (detail, airings, monitor follow-ups); off, the row comes
+/// from the search result alone.
 #[derive(Clone, Copy, Debug)]
 pub struct ImportOptions {
     pub hydrate_metadata: bool,
@@ -102,9 +95,8 @@ impl ImportReport {
     }
 }
 
-/// Flip the session to `Importing`, take the import lock, and run the
-/// job in the background under its own progress id. The caller
-/// redirects to the wizard page, which watches that id.
+/// Flip the session to `Importing`, take the import lock, and run the job
+/// in the background under its own progress id.
 pub async fn start_import(
     state: &AppState,
     session_id: &str,
@@ -167,14 +159,12 @@ pub async fn start_import(
     Ok(())
 }
 
-/// Files already under the series folder whose episodes overlap
-/// `episode..episode + count` (a multi-episode file, issue #246, is
-/// found by any of its episodes), each with the span it holds. Uses the
-/// library scanner rather than a `SxxExx` stem match so an externally
-/// named file (`Show - 07.mkv`) is found too.
+/// Files under the series folder whose episodes overlap
+/// `episode..episode + count`, each with its span. Read through the
+/// library scanner, so `Show - 07.mkv` is found as well as `S01E07`.
 /// Another season's file numbered the same is not the episode's
-/// (`services::own_season`); one whose season is unclear is only when the
-/// series has none of its own for it.
+/// (`services::own_season`); one whose season is unclear counts only when
+/// the series has no file of its own for it.
 async fn existing_files_for_episode(
     db: &sqlx::SqlitePool,
     media_root: &str,
@@ -210,14 +200,11 @@ async fn existing_files_for_episode(
         .collect()
 }
 
-/// A file the import renamed keeps the name it came with as its
-/// release. The episode template's name has no source or group in it,
-/// and the classify step reads names: a renumbered BD file came out
-/// Unknown, below every cutoff. The name is written down the way an
-/// import from a download writes the release's (a history row naming
-/// the library file, and an unclassified tag row for the classify step
-/// to fill), so `ReleaseNames::release_of` finds it. A file that keeps
-/// its name needs none of this.
+/// Record a renamed file's original name as its release, the way a
+/// download's import records it (a history row naming the library file,
+/// an unclassified tag row), so `ReleaseNames::release_of` finds it. The
+/// template's name has no source or group, and classifying it would read
+/// Unknown.
 async fn remember_own_name(
     db: &sqlx::SqlitePool,
     series_id: i64,
@@ -253,9 +240,8 @@ async fn remember_own_name(
     }
 }
 
-/// Series row for a group: the existing one for a merge, or an upsert
-/// from the AniList search entry (same fields the Add Series modal
-/// posts) for a new series. Returns `(row, created)`.
+/// Series row for a group: the existing one, or an upsert from the search
+/// entry. Returns `(row, created)`.
 async fn resolve_series_row(
     db: &sqlx::SqlitePool,
     group: &SeriesGroup,
@@ -306,28 +292,24 @@ async fn resolve_series_row(
     Ok((row, created))
 }
 
-/// A series phase 1 wrote into, carried to phase 2.
+/// A series phase 1 placed files in, carried to phase 2.
 struct Touched {
     row: series::Series,
     created: bool,
-    /// `(first episode, episode count, destination)` for every file
-    /// that landed.
+    /// `(first episode, episode count, destination)` per placed file.
     landed: Vec<(i32, i32, PathBuf)>,
 }
 
-/// The job, in two phases. Phase 1 lands files: per group, resolve
-/// the series row (upsert like Add Series), settle the folder, and
-/// hardlink / copy / move every selected file. It touches no network,
-/// so files arrive fast and a cancel between files loses nothing.
-/// Phase 2 finishes each touched series: metadata hydration for new
-/// series (the slow part: AniList detail, Jikan episodes, artwork),
-/// episode NFOs, the classify + tag scan, and the series sidecars.
-/// The scan always runs for a touched series, even after a cancel,
-/// so what landed is tagged; hydration and sidecars are skipped past
-/// the cancel point and the periodic tasks catch up.
+/// The job, in two phases. Phase 1 places files: per group, resolve the
+/// series row, settle the folder, and hardlink / copy / move each selected
+/// file. No network, so a cancel between files loses nothing. Phase 2
+/// finishes each touched series: metadata for new series (the slow part),
+/// episode NFOs, the classify scan and the sidecars. The scan runs even
+/// after a cancel so what landed is tagged; hydration and sidecars are
+/// skipped and the periodic tasks catch up.
 ///
-/// Sets the session to `Done(report)` itself so a caller awaiting it
-/// (tests) sees the same state the page does.
+/// Sets the session to `Done(report)` itself, so an awaiting caller sees
+/// what the page does.
 pub async fn run_import(
     state: AppState,
     session_id: String,
@@ -345,9 +327,8 @@ pub async fn run_import(
     if media_root.is_empty() {
         return Err("media root is not set".to_string());
     }
-    // A root that is not there is a share that is not mounted. Only the
-    // folders below it are an import's to create (post-processing holds
-    // the same line, `media_root_is_there`).
+    // A missing root is an unmounted share. Only folders below it are the
+    // import's to create (as in post-processing's `media_root_is_there`).
     if !tokio::fs::metadata(&media_root)
         .await
         .is_ok_and(|m| m.is_dir())
@@ -358,15 +339,14 @@ pub async fn run_import(
     }
     let mode = sess.mode.as_str();
     let cancel = sess.cancel.clone();
-    // A stop of Ryokan is a cancel: the file being placed is finished,
-    // no further one is started, and what landed is still tagged in
-    // phase 2. The hold keeps the process alive until then.
+    // A stop of Ryokan is a cancel: the current file is finished and what
+    // landed is tagged in phase 2. The hold keeps the process alive until
+    // then.
     let _importing = crate::services::shutdown::hold("manual import");
     let stopped = || cancel.load(Ordering::Relaxed) || crate::services::shutdown::requested();
 
-    // What the review's monitor choices ask for once the files have
-    // landed: a watch-list pass when a created series follows the
-    // list, and the sequel check for each one set to Future Seasons.
+    // Follow-ups of the monitor choices: a watch-list pass when a created
+    // series follows the list, and the sequel check for Future Seasons.
     let mut sync_wanted = false;
     let mut future_seasons_roots: Vec<i64> = Vec::new();
 
@@ -400,9 +380,9 @@ pub async fn run_import(
     let mut report = ImportReport::default();
     let mut done_files = 0usize;
     let mut touched: Vec<Touched> = Vec::new();
-    // One listing of the media root, maintained as this run creates
-    // folders, rather than a readdir per group on a runtime worker
-    // (a network mount makes that the >5ms blocking case).
+    // One listing of the media root, kept current as this run creates
+    // folders, rather than a blocking readdir per group (slow on a
+    // network mount).
     let mut disk: HashSet<String> = media::list_media_folders(&media_root).into_iter().collect();
 
     // ── Phase 1: land files ─────────────────────────────────────────
@@ -411,11 +391,8 @@ pub async fn run_import(
             report.cancelled = true;
             break;
         }
-        // Fresh library row + tags per group: the preview's snapshot
-        // may be stale (a series added since, or an earlier run of
-        // this same session), and projecting from it would re-import
-        // what is already there. Fresh folder listing too: earlier
-        // groups may have created folders this one collides with.
+        // Fresh library row and tags per group: the preview's snapshot may
+        // be stale, and projecting from it would re-import what is there.
         let mut group = stored.clone();
         super::resolve_existing(&state.db, &mut group).await;
         let group = &group;
@@ -466,20 +443,16 @@ pub async fn run_import(
                 }
             };
         gr.series_id = Some(row.id);
-        // Every user-facing string about this series (report row,
-        // toast, recycle manifest, log lines) follows the configured
-        // title language, not the frozen `series.title` column.
+        // User-facing text follows the title language, not `series.title`.
         let series_title = nfo::title_for_preference(&row, &cfg.title_language);
         gr.series_title = series_title.clone();
         gr.created = created;
 
-        // Folder: a created series keeps the upsert's generated name
-        // unless an unowned folder of that name already exists (the
-        // preview showed the suffixed name); a tracked series with no
-        // folder yet gets one the same way, as does one whose stored
-        // name is unusable (`.` / `..` from a title written before
-        // `sanitize_folder_name` handled dots), which would otherwise
-        // put the files in the media root or above it.
+        // Folder: a created series keeps the upsert's name unless an
+        // unowned folder of that name exists (the preview showed the
+        // suffixed name). A tracked series with no folder, or an unusable
+        // one (`.` / `..` from an old row, which would put files in or
+        // above the media root), gets one the same way.
         let usable = media::usable_folder_name(&row.folder_name);
         if created || !usable {
             let base = if !usable {
@@ -488,8 +461,7 @@ pub async fn run_import(
                     &cfg.title_language,
                     &naming::SeriesNames::from_series(&row),
                 );
-                // Never another series' folder: the rule a new row
-                // gets in `series::upsert`.
+                // Never another series' folder, as in `series::upsert`.
                 match series::unique_series_folder(
                     &state.db,
                     generated,
@@ -523,20 +495,13 @@ pub async fn run_import(
         gr.folder_name = row.folder_name.clone();
 
         if created {
-            // The monitor choice made for this series on the review
-            // (`SeriesGroup.monitor`), written the way every monitor
-            // picker writes one: a mode is pinned, and the sync choice
-            // leaves the series unpinned at `none` until the list has
-            // answered. Untouched, the choice is Future Episodes:
-            // imports don't grab, the user brought what they have, and
-            // `future` keeps airing shows moving without a backfill
-            // storm across a whole imported library. (It used to be
-            // written unpinned, so a linked list could change it at the
-            // next sync. Choosing Sync is how to ask for that now.)
-            // The sync choice needs a list to follow. With no account
-            // linked (it was unlinked after the review was drawn) the
-            // series would sit at `none` for good, so it gets the
-            // default instead.
+            // The review's monitor choice, written as every monitor picker
+            // writes one: a mode is pinned, and the sync choice leaves the
+            // series unpinned at `none` until the list answers. The default
+            // is Future Episodes, so an imported library doesn't start a
+            // backfill. With no account linked (unlinked since the review)
+            // the sync choice would sit at `none` for good, so it gets the
+            // default.
             let asked_sync = group.monitor == crate::models::monitoring::SYNC_CHOICE;
             let follows_list =
                 asked_sync && crate::services::external_sync::has_linked_account(&state.db).await;
@@ -584,9 +549,8 @@ pub async fn run_import(
                 FileStatus::Import => false,
                 FileStatus::WouldReplace => true,
                 FileStatus::Special => {
-                    // A special of a TV entry: into the Specials folder
-                    // under its own name, no episode row, never
-                    // replacing anything.
+                    // A TV entry's special: into the Specials folder under
+                    // its own name, no episode row, never replacing anything.
                     progress::emit(
                         "import",
                         "info",
@@ -598,9 +562,8 @@ pub async fn run_import(
                     let specials_dir = Path::new(&media_root)
                         .join(&row.folder_name)
                         .join(post_processing::SPECIALS_FOLDER);
-                    // Below the media root only, like every folder this
-                    // import makes: a root that went away since the
-                    // import began is not made again (`create_dirs_below`).
+                    // Below the media root only (`create_dirs_below`): a
+                    // root that went away is not made again.
                     let made = {
                         let (root, dir) = (PathBuf::from(&media_root), specials_dir.clone());
                         tokio::task::spawn_blocking(move || {
@@ -667,9 +630,9 @@ pub async fn run_import(
             .await;
 
             if replacing {
-                // Retire the old file(s) first, through the recycle bin
-                // when one is configured. A refused recycle must not
-                // become an overwrite: skip the file, keep the reason.
+                // Retire the old file(s) first, through the recycle bin. A
+                // refused recycle must not become an overwrite: skip the
+                // file and keep the reason.
                 let old = existing_files_for_episode(
                     &state.db,
                     &media_root,
@@ -678,15 +641,9 @@ pub async fn run_import(
                     file.episode_count,
                 )
                 .await;
-                // The same rule post-processing applies (issue #246): a
-                // file that covers fewer episodes than one it would
-                // replace is left alone, or the other episodes would go
-                // with the old file.
-                // The file to retire is the one being imported (a rescan
-                // of a folder imported by hardlink, with a tag that reads
-                // lower than the name): it is in the library already.
-                // Retiring it sent the library's own file to the bin and
-                // linked it back.
+                // The file to retire is the one being imported (a rescan of
+                // a hardlinked import whose tag reads lower than its name):
+                // it is in the library already, so leave it.
                 if old
                     .iter()
                     .any(|(path, _)| post_processing::files_share_inode(&file.path, path))
@@ -696,6 +653,9 @@ pub async fn run_import(
                     done_files += 1;
                     continue;
                 }
+                // As in post-processing: a file covering fewer episodes than
+                // the one it would replace is left alone, or the others
+                // would go with the old file.
                 let last = ep + file.episode_count.max(1) - 1;
                 if let Some((_, wider)) = old.iter().find(|(_, s)| s.first < ep || s.last > last) {
                     gr.errors.push(format!(
@@ -733,8 +693,7 @@ pub async fn run_import(
                 for held in ep..ep + file.episode_count.max(1) {
                     let _ = episode_tags::mark_grab_history_replaced(&state.db, row.id, held).await;
                     // A pinned episode keeps its override (`clear_episode_tag`
-                    // blanks a pinned row's state, which the preview never
-                    // offered to do for a second episode).
+                    // would blank it, which the preview never offered).
                     let pinned = group
                         .existing
                         .as_ref()
@@ -746,11 +705,9 @@ pub async fn run_import(
                 }
             }
 
-            // Backstop for a preview that knew of no file for the
-            // episode: another group of this run may have landed one a
-            // moment ago (two folders resolving to one series), or a
-            // file may have arrived since the scan. Never a second file
-            // for an episode.
+            // Backstop for a preview that knew of no file for the episode:
+            // another group of this run (two folders, one series) or a new
+            // arrival may have placed one. Never a second file per episode.
             if !replacing
                 && existing_files_for_episode(&state.db, &media_root, &row, ep, file.episode_count)
                     .await
@@ -774,11 +731,10 @@ pub async fn run_import(
                 &cfg.title_language,
                 &cfg.episode_file_format,
             ));
-            // Backstop for the preview's "Already on disk": a stranger
-            // at the destination is never overwritten (do_file_op
-            // would unlink it outside the recycle bin). The same-inode
-            // case is a re-import of the same file and passes through
-            // to do_file_op's no-op.
+            // Backstop for the preview's "Already on disk": a stranger at
+            // the destination is never overwritten (`do_file_op` would
+            // unlink it outside the recycle bin). The same inode is a
+            // re-import and passes to `do_file_op`'s no-op.
             if !replacing && dest.exists() && !post_processing::files_share_inode(&file.path, &dest)
             {
                 gr.errors.push(format!(
@@ -789,10 +745,8 @@ pub async fn run_import(
                 done_files += 1;
                 continue;
             }
-            // The folders the file is missing are made below the media
-            // root only: the root was there when the import began, and
-            // one that drops during a long import is not made again on
-            // the local disk for the rest of the files to land in.
+            // Missing folders are made below the media root only: a root
+            // that drops mid-import is not recreated on the local disk.
             match post_processing::do_file_op_below(Path::new(&media_root), mode, &file.path, &dest)
                 .await
             {
@@ -882,8 +836,7 @@ pub async fn run_import(
         // given (`MetadataFiles`).
         let episode_nfos = MetadataFiles::of(&cfg) == MetadataFiles::Nfo;
         for (ep, count, dest) in t.landed.iter().filter(|_| episode_nfos) {
-            // One `<episodedetails>` per episode the file holds (issue
-            // #246); the usual file has one.
+            // One `<episodedetails>` per episode the file holds.
             let entries: Vec<nfo::EpisodeNfoEntry> = (*ep..*ep + *count)
                 .map(|n| {
                     let (title, aired) = ep_meta
@@ -924,14 +877,12 @@ pub async fn run_import(
             false,
         )
         .await;
-        // Same classify + tag + history writes an external drop-in
-        // gets from the library sweep, scoped to this series. Runs
-        // even after a cancel so what landed is never left untagged.
+        // The library sweep's classify, tag and history writes, for this
+        // series. Runs even after a cancel so what landed is tagged.
         let _ = post_processing::scan_series_for_unclassified(state, t.row.id).await;
         if cancelled {
-            // The files that landed before the cancel are in the
-            // folder: Plex's file lists them, or they would be read by
-            // their own names.
+            // Files placed before the cancel are in the folder, so Plex's
+            // file lists them.
             plexmatch::sync(&state.db, &cfg, &t.row).await;
             continue;
         }
@@ -978,9 +929,8 @@ pub async fn run_import(
     )
     .await;
 
-    // The follow-ups of the monitor choices, after phase 2 has cached
-    // each new series' relations. Gated like the metadata fetch: both
-    // reach the providers, which the tests must not.
+    // The monitor follow-ups, after phase 2 cached each new series'
+    // relations. Gated like the metadata fetch (both reach the providers).
     if opts.hydrate_metadata {
         for series_id in &future_seasons_roots {
             crate::services::future_seasons::check_series(state, *series_id).await;
@@ -1033,8 +983,8 @@ mod tests {
 
     #[tokio::test]
     async fn replace_takes_this_seasons_file_over_another_seasons_namesake() {
-        // A merged Sonarr-style folder: `S02E05` used to be recycled
-        // along with the real episode 5 on a replace.
+        // A merged Sonarr-style folder: a replace of episode 5 must not
+        // take `S02E05`.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let s1 = root.join("Show/Season 01");
@@ -1152,8 +1102,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_group_matching_a_library_series_is_marked_existing() {
-        // Dogfood A5-2: on a rescan only the first of two groups that
-        // resolve to one library series read "Already in library".
+        // Two groups resolving to one library series both read existing.
         let db = in_memory_pool().await;
         crate::test_support::seed_series(&db, 7001, "Show").await;
         let mut groups = vec![
@@ -1232,10 +1181,9 @@ mod tests {
         ma.dev() == mb.dev() && ma.ino() == mb.ino()
     }
 
-    /// The Media Server card decides which files an import leaves for
-    /// the server: with the switch off none, and for Plex its
-    /// `.plexmatch` in place of the NFOs, listing the files under the
-    /// names they were imported with.
+    /// The Media Server card decides which files an import leaves: none
+    /// with the switch off, and for Plex a `.plexmatch` in place of the
+    /// NFOs, listing the files under their imported names.
     #[tokio::test]
     async fn the_files_for_the_media_server_follow_its_card() {
         use crate::services::anibridge;
@@ -1296,8 +1244,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_renumbered_file_lands_under_a_name_for_its_new_episode() {
-        // Part 2's `- 13` is its episode 1. Kept as `- 13`, every later
-        // disk check (upgrade, replace, Delete file) read it as 13.
+        // Part 2's `- 13` is its episode 1, and later disk checks read the
+        // name.
         let f = fixture("hardlink", false).await;
         let mut abs = candidate(&f.src, "Show/[G] Show - 13 [WEB 1080p].mkv", Some(1));
         abs.source_episode = Some(13);
@@ -1325,10 +1273,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_the_import_renames_keeps_the_quality_its_name_gave() {
-        // A renumbered file gets the episode template's name, which has
-        // no source in it, and the classify step then read that name:
-        // a BD file came out Unknown, below every cutoff, and a rescan
-        // of the same folder offered to replace it with itself.
+        // A renumbered file's template name has no source; the original
+        // name must be what classify reads, or a BD file reads Unknown.
         let f = fixture("hardlink", false).await;
         let mut abs = candidate(&f.src, "Show/[G] Show - 13 [BD 1080p].mkv", Some(1));
         abs.source_episode = Some(13);
@@ -1354,9 +1300,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_already_in_the_library_is_not_replaced_with_itself() {
-        // A rescan of a folder imported by hardlink, with the library's
-        // tag reading lower than the file's name: the "old" file to
-        // retire was the very file being imported, and the bin got it.
+        // A rescan of a hardlinked import whose tag reads lower than the
+        // file's name: the "old" file is the one being imported.
         let f = fixture("hardlink", true).await;
         let sid = seed_series(&f.state.db, 100, "Show").await;
         let src = candidate(&f.src, "Show/[G] Show - 01 [BD 1080p].mkv", Some(1));
@@ -1383,9 +1328,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_episode_another_group_just_imported_is_not_imported_twice() {
-        // Two folders that resolve to one new series, each with a copy
-        // of episode 1 under another name. The preview knows of no file
-        // for the series yet, so both read Import, and both landed.
+        // Two folders resolving to one new series, each with a copy of
+        // episode 1 under another name: only one lands.
         let f = fixture("hardlink", false).await;
         let first = group(
             vec![candidate(&f.src, "A/[G] Show - 01 [BD 1080p].mkv", Some(1))],
@@ -1415,8 +1359,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_media_root_is_not_created_by_an_import() {
-        // The library share is not mounted: the import made the path on
-        // the local disk and copied the folder into it.
+        // The library share is not mounted: nothing is made on the local
+        // disk.
         let f = fixture("hardlink", false).await;
         fs::remove_dir_all(&f.media).unwrap();
         let id = ready_session(
@@ -1439,10 +1383,9 @@ mod tests {
 
     #[tokio::test]
     async fn anilist_entries_sharing_a_mal_id_import_as_two_series() {
-        // #292: AniList splits Steel Ball Run into 1st STAGE and
-        // 2nd - 3rd STAGE, both MAL 61469. One TVDB season folder maps
-        // onto both; the second group used to merge into the first by
-        // MAL id, rewrite its AniList id, and skip its episode 1.
+        // AniList splits Steel Ball Run into 1st STAGE and 2nd - 3rd STAGE,
+        // both MAL 61469. Each group must get its own series, not merge
+        // into the other by MAL id.
         let f = fixture("copy", false).await;
         let dir = "JoJo (2012)/Season 06";
         let mut first = entry(190327, "SBR 1st STAGE");
@@ -1564,9 +1507,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_sync_choice_with_no_account_linked_is_the_default() {
-        // The review offered Sync while an account was linked, and it
-        // was unlinked before the import ran. Left at `none` unpinned
-        // the series would wait for a list that is not there.
+        // Sync was chosen, then the account unlinked before the import: the
+        // series gets the default rather than wait for a missing list.
         let f = fixture("hardlink", false).await;
         let rel = "Solo/[G] Solo - 01 [WEB 1080p].mkv";
         let mut g = group(vec![candidate(&f.src, rel, Some(1))], entry(301, "Solo"));
@@ -1651,8 +1593,8 @@ mod tests {
             other => panic!("expected Done, got {other:?}"),
         }
 
-        // Re-projecting the same group against the now-tracked series
-        // shows nothing left to write: the import is idempotent.
+        // Projecting again against the now-tracked series leaves nothing
+        // to write.
         let mut g = session::get(&f.state.import_sessions, &id)
             .unwrap()
             .groups
@@ -1683,8 +1625,8 @@ mod tests {
 
     #[tokio::test]
     async fn season_sidecars_go_into_the_configured_season_folder() {
-        // The sidecars used to go into a fixed `Season 01` beside the
-        // `Season 1` the files went into.
+        // The sidecars go into the files' season folder, not a fixed
+        // `Season 01`.
         let f = fixture("hardlink", false).await;
         let mut cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
         cfg.season_folder_format = "Season {season.number}".into();
@@ -1798,11 +1740,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_replaced_grabs_release_does_not_tag_the_file_that_replaced_it() {
-        // Episode 1 came from a DVD grab; the import replaces it with a
-        // BD file. The grab's row still lists the episode, and the
-        // classify step looked the release up by episode: the BD file
-        // was tagged DVD-480p, and the next rescan offered the same
-        // Replace again.
+        // Episode 1 came from a DVD grab; the import replaces it with a BD
+        // file, which must be classified by its own name, not the grab's.
         let f = fixture("hardlink", true).await;
         let sid = seed_series(&f.state.db, 100, "Show").await;
         let dvd = "[BH25] Show - 01 (DVD 480p) [HHHH0001].mkv";
@@ -1856,7 +1795,7 @@ mod tests {
         let mut cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
         cfg.title_language = "romaji".into();
         config::save_config(&f.state.db, &cfg).await.unwrap();
-        // A tracked series whose frozen `title` is the English one.
+        // A tracked series whose stored `title` is the English one.
         let sid = seed_series(&f.state.db, 100, "Show").await;
         sqlx::query("UPDATE series SET title = 'Show English', title_english = 'Show English', title_romaji = 'Show Romaji' WHERE id = ?")
             .bind(sid)
@@ -1911,8 +1850,8 @@ mod tests {
         let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
         assert_eq!(report.files_written, 0, "{:?}", report.groups[0].errors);
         assert_eq!(std::fs::read(&dest).unwrap(), b"the original", "left alone");
-        // The preview projects it as "Already on disk" (skipped); the
-        // phase-1 backstop covers the case where it did not.
+        // The preview shows it as "Already on disk"; the phase-1 backstop
+        // covers a preview that didn't.
         assert!(
             report.groups[0].skipped == 1
                 || report.groups[0]

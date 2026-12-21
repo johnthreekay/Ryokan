@@ -1,13 +1,6 @@
-//! Issue #28 — `set_seed_rules` against Transmission's
-//! `torrent-set` RPC.
-//!
-//! Wire shape: `torrent-set` with `ids: [hash]` plus
-//! `seedRatioLimit` / `seedRatioMode` for ratio rules and
-//! `seedIdleLimit` / `seedIdleMode` for idle-time rules. Mode = 1
-//! is the per-torrent override (vs 0 = global default, 2 =
-//! unlimited). `None` rules are omitted entirely so any
-//! pre-existing per-torrent setting from a prior grab stays in
-//! place.
+//! `set_seed_rules` as `torrent-set` with `seedRatioLimit` / `seedRatioMode`
+//! and `seedIdleLimit` / `seedIdleMode` (mode 1 = per-torrent override). A
+//! `None` rule is omitted so an earlier per-torrent setting stays.
 
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -88,8 +81,7 @@ async fn seed_rules_with_time_sets_idle_limit_minutes() {
 
 #[tokio::test]
 async fn seed_rules_empty_skips_wire_call() {
-    // Both fields None — the impl shouldn't issue a torrent-set
-    // call at all (mode-0 reset would clobber a previous rule).
+    // No rules: no `torrent-set` at all.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))

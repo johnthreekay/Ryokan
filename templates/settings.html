@@ -1,30 +1,18 @@
 {% extends "base.html" %}
-{# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - Settings - {{ crate::handlers::settings::section_name(tab.as_str()) }}{% endblock %}
 
 {% block content %}
-{# One column inside `.content`. The section list is in the app
-   sidebar (the `nav_settings_sub` block at the end of this file);
-   the `.tabbed-*` wrappers keep their names from the in-page sidebar
-   layout this replaced. #}
-{# The page toolbar (topbar.css): the section's name, and for a
-   section that is one form, its Save. The bar stays under the top bar
-   while the page scrolls, so a change at the top of a long form does
-   not mean a scroll to the bottom to save it; the forms used to end on
-   their own "Save Settings" button. The button belongs to its form by
-   `form=`, since it stands outside it. #}
+{# One column. The section list is in the sidebar (`nav_settings_sub`). #}
+{# The section's name and, for a one-form section, its Save, which stays
+   in view while the page scrolls. Save stands outside the form and
+   joins it by `form=`. #}
 <div class="page-toolbar settings-toolbar">
     <h2>{{ crate::handlers::settings::section_name(tab.as_str()) }}</h2>
     {% if tab == "integrations" || tab == "quality" || tab == "general" %}
     <div class="page-toolbar-end">
-        {# While the form holds something Save has not been pressed
-           for, settings.js fills this button in (`btn-flat-primary`,
-           in its own box, so it does not move), which is the whole
-           of what says so on the page: it used to be the words
-           "Unsaved changes" beside a button that looked as it always
-           did. The words are still said, to a screen reader, by the
-           status element beside it, which is not drawn. #}
+        {# With an unsaved change, settings_form.js fills the button in
+           (`btn-flat-primary`) and this status tells a screen reader. #}
         <span class="visually-hidden" id="settings-unsaved" role="status"></span>
         <button type="submit" form="settings-{{ tab }}-form" class="btn btn-flat btn-sm settings-save" id="settings-save">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
@@ -43,23 +31,15 @@
 
 <div class="tabbed-page">
 
-{# Toast/alert rendering is per-tab partial, not page-level. Each
-   partial owns its own `{% if let Some(msg) %}…` block at its top,
-   matching the *_form.html partials that already do this
-   (integrations / quality / general). XSS escaping is unchanged:
-   the partials use `{{ msg }}` (auto-escape), never `|safe`. #}
+{# Each tab's partial renders its own flash toast, auto-escaped (never
+   `|safe`). #}
 
-{# `.setting-list` (forms.css): every section's cards have the title
-   band, and a card's settings are rows of one shape. #}
 <div class="tabbed-layout">
 <div class="tabbed-content setting-list">
 
-{# Issue #129 completion — all three previously-bulk-form
-   tabs (Integrations, Quality, General) now have their own subforms
-   that post only their tab's fields. The legacy `/settings` POST
-   handler (`settings_submit`) stays mounted for any external
-   bookmark / script that still hits it, but no UI path reaches
-   it anymore. #}
+{# Each tab's form posts only its own fields. The plain `/settings` POST
+   (`settings_submit`) stays mounted for outside callers. No page uses
+   it. #}
 {% if tab == "integrations" %}
 {%~ include "partials/settings/integrations_form.html" ~%}
 {% endif %}
@@ -72,24 +52,12 @@
 {%~ include "partials/settings/general_form.html" ~%}
 {% endif %}
 
-{# Sibling form for the autobrr API key regenerate button. Lives at
-   page level (not nested inside any other form) because HTML5
-   forbids nested <form>s — the parser silently closes the outer
-   form on the inner </form>, which would drop fields after that
-   point. The button itself is rendered in
-   partials/settings/indexers.html and binds via the `form`
-   attribute. Empty body — the endpoint needs no payload, just a
-   POST. #}
-{# Two emit branches deliberately: when a key is configured,
-   regenerating it invalidates an existing autobrr deployment, so
-   the form carries the data-ryokan-confirm-* attrs that route the
-   click through the danger-styled in-app confirm modal. When no
-   key is configured (first-time Generate), there's nothing to
-   invalidate — clicking Generate fires immediately without a
-   confirm prompt. The asymmetry is intentional: a fresh
-   generation has no stale-tab race worth guarding against because
-   a key existing for a moment longer than expected hurts no
-   running deployment. #}
+{# The autobrr key's regenerate form sits at page level because forms
+   can't nest (the parser closes the outer one early). Its button is in
+   partials/settings/indexers.html and joins by `form=`. #}
+{# Two branches deliberately: regenerating an existing key breaks the
+   autobrr side, so it asks first. A first Generate has nothing to break
+   and doesn't. #}
 {% if tab == "indexers" && !config.autobrr_api_key.is_empty() %}
 <form id="autobrr-regen-form"
       method="post" action="/settings/autobrr/regenerate-key"
@@ -120,22 +88,16 @@
 </div>
 {% endif %}
 
-{# Multi-client refactor: download-clients management is rendered
-   page-level (outside the bulk Settings <form>) because each row
-   carries its own per-action <form> and HTML5 forbids nested
-   forms. Lives in its own dedicated tab. #}
+{# Outside any form: each row carries its own forms, and forms can't nest. #}
 {% if tab == "downloads" %}
 <div class="settings-tab-panel active">
 {%~ include "partials/settings/download_clients.html" ~%}
 </div>
 {% endif %}
 
-{# Issue #114 — scoped API keys. The tab's actions post through htmx
-   to /settings/api-keys/* and get the cards back rendered
-   (`handlers::api_keys::ui_*`); the JSON API under /api/api-keys/* is
-   for other callers, and for Show and Copy, which fetch the key.
-   What script is left is in static/js/settings.js under the api-keys
-   section. #}
+{# Actions post through htmx to /settings/api-keys/* and get the cards
+   back (`handlers::api_keys::ui_*`). Show and Copy use the JSON API
+   under /api/api-keys/*. #}
 {% if tab == "api_keys" %}
 <div class="settings-tab-panel active">
 {%~ include "partials/settings/api_keys.html" ~%}
@@ -149,13 +111,9 @@
 
 {% endblock %}
 
-{# The section list renders in the app sidebar, under Settings
-   (base.html's `nav_settings_sub` block). Same `?tab=X` URLs as the
-   in-page sidebar it replaces. The order follows setting Ryokan up
-   from scratch: the basics (General, which is also where Settings
-   opens), where releases come from (Connections, Download Clients,
-   Indexers), how they are graded (Quality, Custom Formats, Release
-   Groups), then API Keys. #}
+{# The section list in the sidebar. Its order follows setting Ryokan up
+   from scratch: the basics, where releases come from, how they are
+   graded, then API Keys. #}
 {% block nav_settings_sub %}
 <a href="/settings?tab=general" class="side-link side-sub{% if tab == "general" %} active{% endif %}"{% if tab == "general" %} aria-current="page"{% endif %}>General</a>
 <a href="/settings?tab=integrations" class="side-link side-sub{% if tab == "integrations" %} active{% endif %}"{% if tab == "integrations" %} aria-current="page"{% endif %}>Connections</a>

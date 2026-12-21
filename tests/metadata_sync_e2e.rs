@@ -1,25 +1,11 @@
-//! Wiremock-driven coverage for `services::metadata_sync`. Pre-this-file
-//! the only direct unit coverage was the pure helpers
-//! (`is_authoritative_detail`, `title_candidates_for_series`,
-//! `episode_needs_kitsu_backfill`) plus an empty-DB sweep contract.
-//! These tests stand up a wiremock AL endpoint and exercise the full
-//! `refresh_series_metadata` orchestration: AL fetch → series row
-//! refresh → metadata_cache upsert → relations + episode cache merge.
+//! Wiremock coverage for `services::metadata_sync`'s full refresh: the
+//! AniList fetch, the series row, `metadata_cache`, relations and the
+//! episode cache. Tests hold `ENV_LOCK` while they set the process-wide
+//! `RYOKAN_ANILIST_API_BASE`.
 //!
-//! Mirrors the shape of `tests/external_sync_e2e.rs`, which uses the
-//! same `RYOKAN_ANILIST_API_BASE` seam. A shared `tokio::sync::Mutex`
-//! serializer prevents tests in this binary from racing on the
-//! process-wide env var; tests in *other* binaries get their own
-//! process so the seam doesn't leak across test crates.
-//!
-//! Each scenario is tuned to keep the wiremock self-contained:
-//!   * MOVIE format + `episodes: 1` → `services::metadata_sync::
-//!     build_episode_cache` early-returns without hitting Jikan, so we
-//!     don't need a JIKAN_API_BASE override.
-//!   * Empty `relations.edges` → `hydrate_relation_tree` fans out zero
-//!     follow-up requests.
-//!   * `idMal: null` + empty title fields → the AL-failure paths
-//!     (5xx, rate-limit) don't fall back to Jikan / Kitsu.
+//! The basic fixtures stay self-contained: a one-episode MOVIE asks no
+//! episode provider, empty `relations.edges` walks nothing, and `idMal:
+//! null` with blank titles gives the AniList failure paths no fallback.
 
 use ryokan::models::{local_metadata, metadata_cache, series};
 use ryokan::services::{anilist, metadata_sync};
@@ -31,14 +17,11 @@ use tokio::sync::Mutex;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// One-at-a-time gate around `RYOKAN_ANILIST_API_BASE` writes so
-/// tokio's parallel test scheduler can't race two tests on the
-/// process-wide env var.
+/// Serializes tests that set the process-wide provider base variables.
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-/// Detail response for AL `Media(id: $id, idMal: $idMal)`. MOVIE
-/// format + 1 episode keeps the downstream `build_episode_cache` from
-/// reaching Jikan — see the module header.
+/// Detail response for AniList `Media(id: $id, idMal: $idMal)`: a
+/// one-episode MOVIE, so the episode cache asks no provider.
 fn media_detail_response(id: i64) -> serde_json::Value {
     json!({
         "data": {
@@ -74,10 +57,8 @@ fn media_detail_response(id: i64) -> serde_json::Value {
     })
 }
 
-/// Seed a single tracked series row and return its id. Title fields
-/// are deliberately blank so the failure-path fallback to Kitsu's
-/// title-fuzz search no-ops (no candidates → final AL retry → same
-/// Err returned).
+/// Seed one series row and return its id. Titles are blank so the
+/// failure path has no title to search Kitsu with.
 async fn seed_minimal_series(db: &SqlitePool, anilist_id: i64) -> i64 {
     sqlx::query(
         "INSERT INTO series (anilist_id, title, title_romaji, folder_name, status, format) \
@@ -94,10 +75,8 @@ async fn seed_minimal_series(db: &SqlitePool, anilist_id: i64) -> i64 {
         .unwrap()
 }
 
-/// TV variant of the seed helper. Format = TV so build_episode_cache's
-/// `episodic_format` gate fires and the function reaches the
-/// jikan/kitsu episode-titles fetch (the surface this file's TV
-/// fixture wants to exercise).
+/// TV variant of the seed helper, so the episode cache asks the episode
+/// providers.
 async fn seed_minimal_series_tv(db: &SqlitePool, anilist_id: i64) -> i64 {
     sqlx::query(
         "INSERT INTO series (anilist_id, title, title_romaji, folder_name, status, format) \
@@ -120,10 +99,9 @@ async fn refresh_series_metadata_writes_cache_on_happy_al_response() {
     anilist::reset_state_for_tests();
 
     let mock = MockServer::start().await;
-    // The Referer matcher pins the header on the wire: AniList's
-    // "temporarily disabled" 403 refuses any request without one, so a
-    // call site that bypasses `anilist_post` would 404 here instead of
-    // quietly landing on the MAL fallback in production.
+    // AniList's "temporarily disabled" 403 refuses any request without a
+    // Referer, so a call site that bypasses `anilist_post` 404s here
+    // instead of quietly landing on the MAL fallback in production.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(header("referer", anilist::ANILIST_REFERER))
@@ -131,25 +109,21 @@ async fn refresh_series_metadata_writes_cache_on_happy_al_response() {
         .respond_with(ResponseTemplate::new(200).set_body_json(media_detail_response(2026)))
         .mount(&mock)
         .await;
-    // Jikan must NOT be called for MOVIE+episodes=1: episodic_format
-    // is false AND ep_count > 1 is false, so should_fetch_jikan is
-    // false. Pins line 232's `delete !` on episodic_format (mutation
-    // would set it to true, triggering Jikan) and line 233's `> with
-    // >=` (mutation would let ep_count=1 satisfy the gate).
+    // No Jikan call for a one-episode MOVIE: `fetch_mal_episodes` asks
+    // only for an episodic format or more than one episode.
     Mock::given(method("GET"))
         .and(path("/anime/1/episodes")) // unreached path, just a sentinel
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
         .expect(0)
         .mount(&mock)
         .await;
-    // Wide-path Jikan match — any /anime/*/episodes call should fail.
     Mock::given(method("GET"))
         .and(wiremock::matchers::path_regex(r"^/anime/\d+/episodes$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
         .expect(0)
         .mount(&mock)
         .await;
-    // Kitsu must NOT be called either (ep_count > 1 is false).
+    // Nor Kitsu: a one-episode entry needs no backfill.
     Mock::given(method("GET"))
         .and(path("/anime"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
@@ -157,9 +131,8 @@ async fn refresh_series_metadata_writes_cache_on_happy_al_response() {
         .mount(&mock)
         .await;
 
-    // SAFETY: serialized via ENV_LOCK; no concurrent reader/writer
-    // within this binary, and other test binaries get their own
-    // process.
+    // SAFETY: serialized via ENV_LOCK; other test binaries are other
+    // processes.
     unsafe {
         std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
         std::env::set_var("JIKAN_API_BASE", mock.uri());
@@ -181,7 +154,6 @@ async fn refresh_series_metadata_writes_cache_on_happy_al_response() {
     assert_eq!(detail.title_english, "Test Movie EN");
     assert_eq!(detail.format, "MOVIE");
 
-    // metadata_cache row written inline by refresh_series_metadata_inner.
     let cached = metadata_cache::get_by_series_id(&db, series_id)
         .await
         .unwrap()
@@ -189,7 +161,6 @@ async fn refresh_series_metadata_writes_cache_on_happy_al_response() {
     assert_eq!(cached.detail.id, 2026);
     assert_eq!(cached.detail.title_english, "Test Movie EN");
 
-    // series_genres side table populated from detail.genres.
     let genres: Vec<String> =
         sqlx::query_scalar("SELECT genre FROM series_genres WHERE series_id = ? ORDER BY genre")
             .bind(series_id)
@@ -198,7 +169,6 @@ async fn refresh_series_metadata_writes_cache_on_happy_al_response() {
             .unwrap();
     assert_eq!(genres, vec!["Action".to_string(), "Drama".to_string()]);
 
-    // Series core columns refreshed from the AL detail.
     let refreshed = series::get_by_id(&db, series_id)
         .await
         .unwrap()
@@ -218,10 +188,8 @@ async fn refresh_series_metadata_writes_cache_on_happy_al_response() {
 
 #[tokio::test]
 async fn refresh_series_metadata_returns_error_on_al_5xx_with_no_fallback_signal() {
-    // 5xx is the "AL is down" case — `fetch_live_detail` would
-    // normally fall back to MAL/Kitsu, but a series with no mal_id
-    // and no title candidates has nowhere to fall back to. The final
-    // arm re-calls AL, hits the same 5xx, and returns Err.
+    // AniList down, and a series with no MAL id and no titles has no
+    // fallback, so the refresh returns Err.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -242,7 +210,6 @@ async fn refresh_series_metadata_returns_error_on_al_5xx_with_no_fallback_signal
     let result = metadata_sync::refresh_series_metadata(&db, &tracked, false).await;
     assert!(result.is_err(), "5xx without fallback signal must Err");
 
-    // No cache row was written when the fetch failed.
     let cached = metadata_cache::get_by_series_id(&db, series_id)
         .await
         .unwrap();
@@ -256,18 +223,15 @@ async fn refresh_series_metadata_returns_error_on_al_5xx_with_no_fallback_signal
 
 #[tokio::test]
 async fn refresh_series_metadata_returns_rate_limit_error_on_al_429() {
-    // 429 is the load-bearing case the AL state machine guards
-    // against — a rate-limit must NOT silently substitute MAL data
-    // (would burn through Jikan's 3 req/s budget on every refresh
-    // sweep). Caller gets back an `is_rate_limit_error`-tagged Err
-    // and the metadata refresh defers.
+    // A throttled AniList is waited for, not replaced by MAL data (that
+    // would burn Jikan's budget on every sweep). The Err is tagged for
+    // `is_rate_limit_error` and the refresh defers.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
     let mock = MockServer::start().await;
-    // AL signals the throttle via X-RateLimit-Remaining=0 +
-    // X-RateLimit-Reset=<epoch> on 429. The state machine reads those
-    // headers and computes the cooldown.
+    // AniList's 429 carries X-RateLimit-Remaining=0 and
+    // X-RateLimit-Reset=<epoch>, from which the cooldown is computed.
     let reset_at = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -304,13 +268,8 @@ async fn refresh_series_metadata_returns_rate_limit_error_on_al_429() {
     anilist::reset_state_for_tests();
 }
 
-/// MOVIE-format AL response with caller-controlled title fields. The
-/// existing `media_detail_response` hard-codes "Test Movie" / "Test
-/// Movie EN" / "テスト" — handy for the happy-path test, but unable
-/// to exercise the `if !detail.title_english.trim().is_empty() ...
-/// else if !detail.title_romaji ...` fallback chain in
-/// `build_episode_cache`. This lets a test populate any subset of
-/// the three title slots.
+/// MOVIE response with caller-chosen titles, for the episode cache's
+/// English, then romaji, then native title fallback.
 fn movie_detail_response_with_titles(
     id: i64,
     romaji: &str,
@@ -351,18 +310,14 @@ fn movie_detail_response_with_titles(
     })
 }
 
-/// AL fixture for a TV-format show that build_episode_cache will
-/// follow up on with a Jikan episodes fetch. `idMal` is set so the
-/// `should_fetch_jikan` branch fires; `episodes: 3` keeps the response
-/// payload + downstream loops short.
+/// A three-episode TV show with a MAL id, so the episode cache asks
+/// Jikan.
 fn tv_media_detail_response(id: i64, mal_id: i64) -> serde_json::Value {
     tv_media_detail_response_with_format(id, mal_id, "TV", 3)
 }
 
-/// Caller-controlled variant of `tv_media_detail_response`. Lets tests
-/// pin specific (format, episode-count) combinations needed to exercise
-/// the boolean assembly of `should_fetch_jikan` (line 233 of
-/// build_episode_cache: `episodic_format || ep_count > 1`).
+/// `tv_media_detail_response` with a chosen format and episode count,
+/// for `fetch_mal_episodes`' gate (`episodic_format || episodes > 1`).
 fn tv_media_detail_response_with_format(
     id: i64,
     mal_id: i64,
@@ -405,15 +360,8 @@ fn tv_media_detail_response_with_format(
 
 #[tokio::test]
 async fn refresh_series_metadata_tv_format_merges_jikan_episode_titles() {
-    // Drives the build_episode_cache path that the existing happy-path
-    // test (MOVIE format) deliberately skips. With format=TV +
-    // idMal=Some(...), `should_fetch_jikan` fires and the function
-    // hits Jikan for the per-episode titles. Pins the
-    //
-    //     jikan_eps.remove(&ep_num).map(...).or_else(...)
-    //
-    // merge ladder at line ~304: the Jikan title takes precedence
-    // when present, the fallback chain only fires when Jikan is empty.
+    // A TV show with a MAL id gets its episode titles from Jikan; the
+    // fallbacks apply only where Jikan has none.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -427,13 +375,7 @@ async fn refresh_series_metadata_tv_format_merges_jikan_episode_titles() {
         .mount(&mock)
         .await;
 
-    // Jikan episodes fixture — 3 episodes with distinct titles so the
-    // assertions can verify the per-episode title round-trips. The
-    // .expect(1..) pins line 233's `should_fetch_jikan = episodic_format
-    // || ep_count > 1` boolean: a mutation flipping `||` to `&&` would
-    // need BOTH conditions true, but TV+ep_count=3 has both anyway —
-    // so the call-count distinguishes the gate from a `delete !` that
-    // inverts episodic_format.
+    // Three episodes with distinct titles.
     Mock::given(method("GET"))
         .and(path("/anime/99999/episodes"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -449,14 +391,7 @@ async fn refresh_series_metadata_tv_format_merges_jikan_episode_titles() {
         .expect(1..)
         .mount(&mock)
         .await;
-    // Kitsu must NOT be called: with all Jikan titles populated,
-    // episode_needs_kitsu_backfill returns false → should_try_kitsu
-    // is false → no Kitsu fetch. Pins line 251's
-    // `.map(|info| !info.title.trim().is_empty())` closure: a
-    // mutation `delete !` would invert it (true when title IS empty),
-    // making episode_needs_kitsu_backfill return true even with all
-    // titles present, triggering an unwanted Kitsu fetch that
-    // .expect(0) catches.
+    // Every Jikan title is present, so Kitsu is not asked.
     Mock::given(method("GET"))
         .and(path("/anime"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
@@ -481,7 +416,6 @@ async fn refresh_series_metadata_tv_format_merges_jikan_episode_titles() {
     assert_eq!(detail.format, "TV");
     assert_eq!(detail.id_mal, Some(99999));
 
-    // The episode cache must round-trip the Jikan titles.
     let episodes = local_metadata::get_episode_map_for_series(&db, series_id)
         .await
         .expect("episode-map fetch");
@@ -498,9 +432,7 @@ async fn refresh_series_metadata_tv_format_merges_jikan_episode_titles() {
         episodes.get(&3).map(|e| e.title.as_str()),
         Some("Resolution")
     );
-    // Source label must be `jikan` since that's where the title came
-    // from. Pins the per-episode source-attribution column the UI
-    // uses to badge "from MAL/Jikan" vs "from AL/Kitsu/series".
+    // The per-episode source column, which the UI shows.
     assert_eq!(
         episodes.get(&1).map(|e| e.source.as_str()),
         Some("jikan"),
@@ -517,25 +449,14 @@ async fn refresh_series_metadata_tv_format_merges_jikan_episode_titles() {
 
 #[tokio::test]
 async fn refresh_series_metadata_movie_with_single_episode_skips_jikan_fetch() {
-    // Pins line 232's `delete !` on `episodic_format = !matches!(...)`
-    // and line 233's `> with >=` on `ep_count > 1`. Both control
-    // should_fetch_jikan = episodic_format || ep_count > 1.
-    //
-    // With MOVIE+episodes=1: original gate is false || false = false;
-    // mutated either side flips at least one operand to true. To
-    // observe the difference, the AL response must carry idMal=Some(_)
-    // so that fetch_live_detail_for_ids reaches Jikan via mal_id when
-    // the gate fires (without idMal, fetch_episode_titles_for_detail
-    // short-circuits regardless of the gate, hiding the mutation).
-    //
-    // The .expect(0) on the Jikan mock is the assertion: any unwanted
-    // call (mutation triggers the gate) fails the test on mock drop.
+    // A one-episode MOVIE fails both halves of `fetch_mal_episodes`'
+    // gate, so Jikan is never asked (`.expect(0)`). The MAL id is set so
+    // a wrongly open gate would show as a Jikan call.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
     let mock = MockServer::start().await;
     let mut detail = media_detail_response(7200);
-    // Set idMal so the gate's outcome is observable via Jikan calls.
     detail["data"]["Media"]["idMal"] = serde_json::json!(72001);
     Mock::given(method("POST"))
         .and(path("/"))
@@ -578,15 +499,8 @@ async fn refresh_series_metadata_movie_with_single_episode_skips_jikan_fetch() {
 
 #[tokio::test]
 async fn refresh_series_metadata_movie_format_with_multi_episodes_still_fetches_jikan() {
-    // Pins line 233's OR operator: `should_fetch_jikan = episodic_format
-    // || ep_count > 1`. A mutation `||→&&` would require BOTH conditions
-    // (episodic AND ep_count>1). MOVIE format makes episodic_format
-    // false; episodes=3 makes ep_count>1 true. Original: should_fetch
-    // = false || true = true → Jikan called. Mutated: false && true =
-    // false → Jikan NOT called.
-    //
-    // Also pins line 233's `>` operator on ep_count: `replace > with
-    // <=/==/<` would skip the Jikan fetch for ep_count=3.
+    // A three-episode MOVIE is not an episodic format but has more than
+    // one episode, so Jikan is asked: the gate is an OR.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -599,7 +513,6 @@ async fn refresh_series_metadata_movie_format_with_multi_episodes_still_fetches_
         ))
         .mount(&mock)
         .await;
-    // Jikan MUST be called. Mutations to either OR or > would skip it.
     Mock::given(method("GET"))
         .and(path("/anime/71001/episodes"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -615,8 +528,7 @@ async fn refresh_series_metadata_movie_format_with_multi_episodes_still_fetches_
         .expect(1..)
         .mount(&mock)
         .await;
-    // Kitsu must NOT be called (ep_count > 1 AND Jikan returned all
-    // titles → no backfill needed).
+    // Jikan returned every title, so no Kitsu backfill.
     Mock::given(method("GET"))
         .and(path("/anime"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
@@ -656,17 +568,8 @@ async fn refresh_series_metadata_movie_format_with_multi_episodes_still_fetches_
 
 #[tokio::test]
 async fn refresh_series_metadata_tv_format_falls_back_to_series_title_when_jikan_empty() {
-    // When Jikan returns no episodes (e.g. the show isn't indexed in
-    // MAL despite an idMal being set), build_episode_cache's per-
-    // episode loop falls through to the empty `local` branch and the
-    // fallback_title kicks in. For TV format with episodes > 1, the
-    // fallback_title is empty (line ~272: `String::new()` because the
-    // ep_count > 1 branch doesn't compute one). This pins the empty-
-    // title default — episodes still get cached, but with empty
-    // titles instead of Jikan ones.
-    //
-    // The mutation surface here is the `if ep_count <= 1` guard at
-    // line 264 of metadata_sync.rs and the fallback ladder around it.
+    // Jikan returns no episodes. For a multi-episode show the series
+    // title is no fallback, so episodes are cached with empty titles.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -679,22 +582,16 @@ async fn refresh_series_metadata_tv_format_falls_back_to_series_title_when_jikan
         )
         .mount(&mock)
         .await;
-    // Jikan returns empty data — no episodes cached upstream. Pinning
-    // `.expect(1..)` doubles as a check that should_fetch_jikan still
-    // fires for TV+ep_count>1.
+    // Jikan answers with no episodes.
     Mock::given(method("GET"))
         .and(path("/anime/88888/episodes"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
         .expect(1..)
         .mount(&mock)
         .await;
-    // Kitsu has no mapping for the MAL id — without this, the fallback
-    // hits real kitsu.io. .expect(1..) pins line 247's
-    // `force_kitsu_fallback || backfill` OR + line 251's closure: when
-    // Jikan returns empty, all closure results are false → backfill
-    // needed → Kitsu IS consulted. Since #235 that consultation is the
-    // `/mappings` lookup by MAL id; the title search below must stay
-    // untouched when a MAL id is known.
+    // Jikan had no titles, so Kitsu is asked, through its `/mappings`
+    // lookup by MAL id (no mapping here). The title search below must
+    // stay untouched when a MAL id is known.
     Mock::given(method("GET"))
         .and(path("/mappings"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [], "included": []})))
@@ -751,12 +648,8 @@ async fn refresh_series_metadata_tv_format_falls_back_to_series_title_when_jikan
 
 #[tokio::test]
 async fn refresh_series_metadata_movie_falls_back_to_romaji_when_english_empty() {
-    // Pin line 265's `if !detail.title_english.trim().is_empty()` guard
-    // in build_episode_cache. With title_english = "" and a non-empty
-    // title_romaji, the original code falls through to the romaji
-    // branch (line 267) and writes "Test Romaji" as the episode
-    // title. A `delete !` mutation flips the guard to "fire when
-    // title_english IS empty," which would write the empty string.
+    // A one-episode entry with no English title takes the romaji one
+    // as its episode title.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -802,11 +695,7 @@ async fn refresh_series_metadata_movie_falls_back_to_romaji_when_english_empty()
 
 #[tokio::test]
 async fn refresh_series_metadata_movie_falls_back_to_native_when_english_and_romaji_empty() {
-    // Pin line 267's `if !detail.title_romaji.trim().is_empty()` guard.
-    // With both english and romaji empty, the chain falls through to
-    // the title_native else-arm (line 270). A `delete !` mutation on
-    // line 267 would prefer the empty title_romaji over the populated
-    // title_native.
+    // With no English and no romaji title, the native one is used.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -853,8 +742,7 @@ async fn refresh_series_metadata_movie_falls_back_to_native_when_english_and_rom
 /// A request that adds several series (a Seerr request for a show of
 /// several seasons) asks AniList for their air dates once, and for the
 /// kept year only when one of them can have a slot in it
-/// (`airing_refresh::past_to_ask`). Each series used to be asked for by
-/// itself, five stretches of the year each.
+/// (`airing_refresh::past_to_ask`), not once per series.
 #[tokio::test]
 async fn the_air_dates_of_one_request_s_series_are_asked_for_together() {
     use ryokan::services::airing_refresh;
@@ -910,11 +798,9 @@ async fn the_air_dates_of_one_request_s_series_are_asked_for_together() {
 
 #[tokio::test]
 async fn refresh_all_series_metadata_skips_when_anilist_is_unreachable() {
-    // Drives `run_metadata_sweep` end-to-end with one tracked series
-    // whose AL fetch fails. `run_metadata_sweep` MUST NOT panic on a
-    // failing series; it counts the failure and continues. The
-    // sweep's (refreshed, failed) tuple is part of the
-    // `system::api_metadata_refresh` handler contract.
+    // A series whose fetch fails is counted as failed and the sweep
+    // goes on; the (refreshed, failed) counts are what the System
+    // handler reports.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -980,11 +866,9 @@ fn jikan_three_episodes() -> serde_json::Value {
 
 #[tokio::test]
 async fn manual_rebuild_drops_the_jikan_negative_cache_and_refetches_titles() {
-    // #235: a sentinel left by an empty Tenrai answer survived every
-    // manual rebuild for its 7-day TTL, so "Rebuild metadata cache"
-    // kept serving the Kitsu fallback's titles. The rebuild path now
-    // drops the series' Jikan episode cache first and reads Tenrai
-    // again; `.expect(1..)` on the episodes mock is the assertion.
+    // "Rebuild metadata cache" drops the series' Jikan episode cache
+    // first, the 7-day empty sentinel included, and reads Tenrai again
+    // (`.expect(1..)` on the episodes mock).
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -1139,11 +1023,10 @@ async fn manual_rebuild_forgets_kitsu_s_answer_for_the_series_mal_id() {
 
 #[tokio::test]
 async fn manual_rebuild_asks_the_image_hosts_again_and_a_refresh_does_not() {
-    // An image host's own word on freshness (a month on AniList's)
-    // keeps a refresh from asking about a cover for up to a week.
-    // "Rebuild metadata cache" promises a fresh fetch, so it asks about
-    // the series' own images again. The question is a conditional one,
-    // so the unchanged cover is still not downloaded.
+    // The image host's freshness (a month on AniList's) keeps a refresh
+    // from asking about a cover for up to a week. The rebuild asks about
+    // the series' own images again, conditionally, so an unchanged cover
+    // is not downloaded.
     use sha2::{Digest, Sha256};
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
@@ -1238,11 +1121,10 @@ async fn manual_rebuild_asks_the_image_hosts_again_and_a_refresh_does_not() {
 
 #[tokio::test]
 async fn refresh_with_a_jikan_sentinel_takes_kitsu_titles_by_mal_id_not_by_title() {
-    // The periodic refresh still honors the sentinel (no Tenrai call),
-    // so the Kitsu fallback runs. It must resolve the entry through
-    // Kitsu's MAL-id mapping and never the title search: #235's wrong
-    // titles came from the fuzz picking "Gabriel DropOut Specials"
-    // for "Dropout". `.expect(0)` on `/anime` is the assertion.
+    // The periodic refresh honors the sentinel (no Tenrai call), so the
+    // Kitsu fallback runs. It resolves through Kitsu's MAL-id mapping,
+    // never the title search, which matched "Gabriel DropOut Specials"
+    // for "Dropout" (`.expect(0)` on `/anime`).
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -1410,9 +1292,9 @@ async fn mal_is_down_for(mock: &MockServer, mal_id: i64) {
 #[tokio::test]
 async fn a_mal_sourced_series_refreshed_from_kitsu_keeps_its_mal_id() {
     // MAL is down and Kitsu knows the MAL id through its mapping. The
-    // Kitsu detail carries Kitsu's own id (4244), which the refresh
-    // used to store as the series' AniList id: the row left the MAL
-    // sentinel for a number every AniList reader took for an entry.
+    // Kitsu detail carries Kitsu's own id (4244), which must not replace
+    // the row's `-mal_id`: every AniList reader would take it for an
+    // AniList entry.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     ryokan::services::jikan::reset_state_for_tests().await;
@@ -1494,9 +1376,8 @@ async fn a_mal_sourced_series_refreshed_from_kitsu_keeps_its_mal_id() {
 async fn a_kitsu_title_match_is_not_written_over_a_mal_sourced_series() {
     // MAL is down and Kitsu has no mapping for the MAL id, which leaves
     // Kitsu's title search: a fuzzy match (here the show's specials)
-    // under Kitsu's own id. A MAL-sourced series took any detail as its
-    // own, so the match replaced its title, format and episode count,
-    // and its id became the series' AniList id.
+    // under Kitsu's own id. It must not replace the series' title,
+    // format, episode count or id.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     ryokan::services::jikan::reset_state_for_tests().await;
@@ -1588,11 +1469,10 @@ fn split_node(id: i64, mal_id: i64, english: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn reconcile_leaves_a_split_mal_entry_as_a_mal_series() {
-    // #292: AniList splits MAL 61469 into Steel Ball Run's 1st STAGE
-    // and 2nd - 3rd STAGE. `Media(idMal:)` answers with one of them, so
-    // a MAL-fallback row was promoted to whichever came back. The
-    // `Page` query sees both and the row stays a MAL series; a MAL id
-    // with one AniList entry is promoted as before.
+    // AniList splits MAL 61469 into Steel Ball Run's 1st STAGE and
+    // 2nd - 3rd STAGE. `Media(idMal:)` answers with just one of them;
+    // the `Page` query sees both, so the row stays a MAL series. A MAL
+    // id with one AniList entry is promoted.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -1765,8 +1645,7 @@ async fn relation_tree_is_fetched_in_batches_not_one_request_per_entry() {
     // The root names 25 entries; the first of them names 5 more. Each
     // level of the walk goes in `id_in` batches of 25, so the 30
     // uncached relations cost 2 requests (25, then 5) beside the
-    // root's own. Before the fix the prefetch ran only while the queue
-    // held the root, and each relation was its own request: 31 in all.
+    // root's own, not one request each.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -1830,11 +1709,11 @@ async fn relation_tree_is_fetched_in_batches_not_one_request_per_entry() {
 
 #[tokio::test]
 async fn a_refresh_caches_the_series_art_and_its_cards_but_no_relative_s_own_art() {
-    // Adding Attack on Titan downloaded 22.9 MB from AniList's image
-    // host: the relation tree walk cached every relative's cover and
-    // banner (and the series' own a second time, under its provider
-    // keys), which only the page of an entry outside the library reads.
-    // That page now caches them when it is viewed.
+    // The relation walk caches no relative's own cover and banner (nor
+    // the series' own a second time under its provider keys): only the
+    // page of an entry outside the library reads them, and that page
+    // caches them when viewed. Caching them on add cost 22.9 MB for
+    // Attack on Titan.
     use sha2::{Digest, Sha256};
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
@@ -2148,9 +2027,8 @@ async fn mount_short_episode_list(mock: &MockServer, mal_id: i64, times: u64) {
 #[tokio::test]
 async fn a_refresh_builds_the_series_episode_list_once() {
     // Tenrai lists 3 of the 10 aired episodes, so each build of the
-    // list asks it again. The refresh used to build the series' list
-    // three times (for its entry, again when the walk reached the
-    // root, and for the series); `.expect(1)` is the assertion.
+    // list asks it again. The refresh builds the series' list once
+    // (`.expect(1)`), not again when the walk reaches the root.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -2210,9 +2088,8 @@ async fn a_refresh_builds_the_series_episode_list_once() {
 async fn a_relative_that_arms_the_jikan_cooldown_leaves_the_series_its_titles() {
     // The walk asks Tenrai for each relative it caches; this one's list
     // answers 429 until the cooldown is armed (about 5 s of retries).
-    // The series' own list, asked after the walk, came back empty, and
-    // a series added a moment ago kept untitled rows until the next
-    // refresh. It is asked before the walk, once.
+    // The series' own list is asked before the walk, once, so the
+    // cooldown can't leave a new series with untitled rows.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     ryokan::services::jikan::reset_state_for_tests().await;
@@ -2276,7 +2153,7 @@ async fn a_relative_that_arms_the_jikan_cooldown_leaves_the_series_its_titles() 
 
 #[tokio::test]
 async fn a_split_the_walk_reveals_renumbers_the_series_list() {
-    // #303: three AniList parts of one MAL entry, one episode each. The
+    // Three AniList parts of one MAL entry, one episode each. The
     // third part's own relations name only the second, so its list is
     // built at a split of 1 before the walk; the walk caches the second
     // part's relations, which add the first part's episode. The list is
@@ -2471,9 +2348,9 @@ async fn a_relative_whose_copy_misses_a_new_neighbor_is_asked_again() {
     // The series is a new sequel. Its prequel finished long ago and was
     // cached a day ago, before AniList linked the sequel to it, so its
     // copy names only its own prequel. Writing the series' relations
-    // puts the SEQUEL edge into the prequel's rows; rewriting those from
-    // the old copy dropped that edge for as long as the copy stood. The
-    // walk asks AniList again instead, and the edge stays.
+    // puts the SEQUEL edge into the prequel's rows, and rewriting those
+    // from the old copy would drop it. The walk asks AniList again, and
+    // the edge stays.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
@@ -2635,10 +2512,8 @@ async fn assert_own_list_and_row_untouched(db: &SqlitePool, series_id: i64) {
 #[tokio::test]
 async fn a_refresh_answered_by_a_title_match_keeps_the_series_episode_list() {
     // AniList is down, the series has no MAL id, and Kitsu's title
-    // search answers with a sequel. The row and the relations were
-    // kept, but the episode list was rebuilt from the match all the
-    // same: 24 rows with no title and no air date, which is what
-    // Missing and Future Episodes are decided from.
+    // search answers with a sequel. The episode list (which Missing and
+    // Future Episodes are decided from) must not be rebuilt from it.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     ryokan::services::jikan::reset_state_for_tests().await;
@@ -2664,9 +2539,9 @@ async fn a_refresh_answered_by_a_title_match_keeps_the_series_episode_list() {
 
 #[tokio::test]
 async fn a_rebuild_answered_by_a_title_match_writes_nothing_of_it() {
-    // "Rebuild metadata cache" asks every provider afresh. It is no
-    // reason to trust a title match: the rebuild used to write it over
-    // the row, its relations and the AniList entry's cached copy.
+    // "Rebuild metadata cache" asks every provider afresh, but still
+    // writes no title match over the row, its relations or the AniList
+    // entry's cached copy.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     ryokan::services::jikan::reset_state_for_tests().await;
@@ -2697,9 +2572,8 @@ async fn a_rebuild_answered_by_a_title_match_writes_nothing_of_it() {
 
 #[tokio::test]
 async fn a_failed_refresh_says_which_provider_failed_first() {
-    // Every provider is unreachable. The answer used to be the last
-    // fallback's, "Kitsu returned no matching anime": the show cannot
-    // be found, said of an outage.
+    // Every provider is unreachable: the error says outage, not the
+    // last fallback's "Kitsu returned no matching anime".
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     ryokan::services::jikan::reset_state_for_tests().await;
@@ -2785,9 +2659,9 @@ fn tv_node_with_prequel(
 async fn a_relative_anilist_fails_for_keeps_its_anilist_relations_and_the_offset() {
     // The third season's offset is the second's 13 episodes plus the
     // first's 12. On this refresh AniList answers for the third and
-    // refuses the second, which MAL then answers for. MAL's answer was
-    // cached under the second season's AniList id, relations and all,
-    // so the walk stopped there and the offset became 13.
+    // refuses the second, which MAL then answers for. MAL's answer
+    // must not be cached under the second season's AniList id, or the
+    // walk stops there and the offset becomes 13.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     ryokan::services::jikan::reset_state_for_tests().await;

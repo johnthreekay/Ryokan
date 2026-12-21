@@ -1,13 +1,6 @@
-//! `pause` / `resume` / `delete` RPC shapes.
-//!
-//! Two Deluge-specific quirks:
-//!   * `core.pause_torrent` and `core.resume_torrent` take a
-//!     **list** of hashes even for a single torrent. A copy-paste
-//!     from qBit's single-hash flow would silently no-op here.
-//!   * `core.remove_torrent` (singular) takes `(hash, delete_data)`
-//!     positional args. The batch method is `core.remove_torrents`
-//!     (plural) with a different signature — Ryokan uses the
-//!     single-hash variant.
+//! `pause` / `resume` / `delete` RPC shapes. `core.pause_torrent` and
+//! `core.resume_torrent` take a list of hashes even for one torrent;
+//! `core.remove_torrent` (singular) takes `(hash, delete_data)`.
 
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
@@ -20,11 +13,6 @@ const HASH: &str = "aabbcc0011223344";
 
 #[tokio::test]
 async fn pause_sends_list_of_hashes_not_single_hash() {
-    // The `[[HASH]]` (list wrapped in a list) shape is critical —
-    // `core.pause_torrent` expects a list of hashes even when
-    // pausing a single torrent. A single-hash `[HASH]` call
-    // wouldn't error but would do nothing (wrong shape silently
-    // no-ops on Deluge).
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/json"))
@@ -65,9 +53,6 @@ async fn resume_sends_list_of_hashes() {
 
 #[tokio::test]
 async fn delete_sends_single_hash_and_delete_data_true() {
-    // `core.remove_torrent` (singular) takes `(hash, delete_data)`
-    // positional args. Pin both the method name (not `*_torrents`)
-    // and the `delete_data = true` flag.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/json"))
@@ -83,7 +68,6 @@ async fn delete_sends_single_hash_and_delete_data_true() {
         .expect(1)
         .mount(&server)
         .await;
-    // Belt check: the batch method must NOT fire.
     Mock::given(method("POST"))
         .and(path("/json"))
         .and(body_partial_json(json!({"method": "core.remove_torrents"})))
@@ -96,9 +80,6 @@ async fn delete_sends_single_hash_and_delete_data_true() {
 
 #[tokio::test]
 async fn delete_with_delete_data_false_preserves_data_flag() {
-    // Blocklist flow sets delete_data=false — the on-disk files
-    // should survive so the user can continue seeding under a
-    // different client if they choose.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/json"))

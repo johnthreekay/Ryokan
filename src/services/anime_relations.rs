@@ -1,39 +1,22 @@
-//! Curated absolute-numbering offsets from `anime-relations` (#206).
+//! Curated absolute-numbering offsets from
+//! [erengy/anime-relations](https://github.com/erengy/anime-relations),
+//! Taiga's episode-redirect table: a rule says releases of the source entry
+//! numbered `99-159` are episodes `1-61` of the destination. That offset is
+//! what `series.cumulative_prior_episodes` stores, and a rule beats the
+//! PREQUEL walk, which is wrong where AniList has no clean TV-to-TV edge
+//! (Dragon Ball Kai 2014's only prequel is a one-episode SPECIAL) and always
+//! 0 for a Jikan-sourced series.
 //!
-//! [erengy/anime-relations](https://github.com/erengy/anime-relations) is
-//! Taiga's episode-redirect table: one rule per line saying that releases
-//! carrying the *source* title and numbered `99-159` are episodes `1-61`
-//! of the *destination* entry. That is exactly the number
-//! `series.cumulative_prior_episodes` stores, so a rule is a curated
-//! answer to the question `models::local_metadata::
-//! compute_cumulative_prior_episodes` otherwise guesses by walking
-//! AniList's PREQUEL chain. The walk is wrong wherever AniList's graph
-//! has no clean TV-to-TV edge (Dragon Ball Kai 2014's only prequel is a
-//! one-episode SPECIAL, so the walk says 0 and a `- 105` release lands
-//! on a 69-episode series) and it is always 0 for Jikan-sourced series,
-//! which have no relation rows at all.
+//! The file is vendored at `static/anime-relations.txt` (CC0) and compiled
+//! in. No network path: refresh by copying upstream's file over it. The
+//! round-trip test pins the rule count so a bad copy fails.
 //!
-//! The file is vendored at `static/anime-relations.txt` and compiled in
-//! with `include_str!` (CC0, ~50 KB, a few hundred lines). There is no
-//! network path: a new rule arrives with the next Ryokan release, which
-//! is fine because the rules exist for franchises whose numbering is
-//! settled, not for this week's premiere. Refresh the snapshot by
-//! copying upstream's `anime-relations.txt` over the vendored file; the
-//! round-trip test pins the rule count so a bad copy fails loudly.
-//!
-//! What a rule contributes here is only its offset. Taiga also uses the
-//! `!` suffix (emit a self-rule on the destination) to decide which
-//! *title* a release may carry; Ryokan keys the offset by destination
-//! id and the title gate is `auto_search::aliases`, so the flag is
-//! parsed and kept but not acted on. Two rule shapes are deliberately
-//! ignored when building the index: a destination range that does not
-//! start at 1 (`100245:25-28 -> 100245:21-24` remaps four episodes in
-//! the middle of a run, which a single offset cannot express without
-//! breaking episodes 1-20) and a non-positive offset (episode-0
-//! specials, `:0 -> :1`). When several rules target one destination
-//! (Attack on Titan S3 Part 2 from S1 *and* from S3 Part 1) the largest
-//! offset wins: that is the root-relative numbering SubsPlease-style
-//! groups use and the same thing the PREQUEL walk sums to.
+//! Only the offset is used. The `!` flag (Taiga's title redirect) is parsed
+//! but not acted on: the title gate is `auto_search::aliases`. Deliberately
+//! dropped from the index: a destination range not starting at 1 (a mid-run
+//! remap no single offset expresses) and a non-positive offset (episode-0
+//! specials). When several rules share a destination the largest offset
+//! wins: root-relative numbering, what the PREQUEL walk sums to.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -43,8 +26,7 @@ use sqlx::SqlitePool;
 use crate::models::{local_metadata, metadata_cache};
 use crate::services::{anibridge, numbering};
 
-/// The vendored rule file. Public so tests can read the snapshot's own
-/// `last_modified` line.
+/// The vendored rule file.
 pub const RULES_TEXT: &str = include_str!("../../static/anime-relations.txt");
 
 /// Provider ids on one side of a rule. `None` is upstream's `?`.
@@ -74,10 +56,8 @@ pub struct Rule {
     pub self_rule: bool,
 }
 
-/// A parsed rule file. Lines the parser did not understand are listed
-/// in `skipped` with their 1-based line number rather than failing the
-/// whole file, since one bad upstream edit must not take every rule
-/// with it.
+/// A parsed rule file. A line that doesn't parse goes in `skipped` with its
+/// 1-based line number, so one bad upstream edit doesn't take every rule.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RuleFile {
     pub version: String,
@@ -155,9 +135,8 @@ fn parse_rule(body: &str) -> Option<Rule> {
     })
 }
 
-/// `MAL|Kitsu|AniList:episodes`. `repeat` is the source side, which
-/// `~` copies from; it is `None` while parsing the source itself so a
-/// stray `~` there is rejected.
+/// `MAL|Kitsu|AniList:episodes`. `repeat` is the source side `~` copies
+/// from, `None` while parsing the source so a `~` there is rejected.
 fn parse_side(side: &str, repeat: Option<Ids>) -> Option<(Ids, EpisodeRange)> {
     let (ids, episodes) = side.rsplit_once(':')?;
     let mut parts = ids.split('|');
@@ -177,9 +156,8 @@ fn parse_side(side: &str, repeat: Option<Ids>) -> Option<(Ids, EpisodeRange)> {
     ))
 }
 
-/// One id cell: digits, `?` (unknown → `None`), or `~` (repeat the
-/// source's cell). Returns `Some(None)` for unknown and `None` for a
-/// cell that is not any of those.
+/// One id cell: digits, `?` (unknown, `Some(None)`), or `~` (the source's
+/// cell). `None` for anything else.
 fn parse_id(cell: &str, repeat: Option<Option<i64>>) -> Option<Option<i64>> {
     match cell.trim() {
         "?" => Some(None),
@@ -218,29 +196,23 @@ pub struct Offset {
     /// Episodes to subtract from a release number: `src_range.start - 1`.
     pub episodes: i32,
     /// The rule's source entry, whose title absolute-numbered releases
-    /// carry. Its AniList id, when the rule has one, is what the search
-    /// path reads franchise aliases for.
+    /// carry. The search path reads franchise aliases for its AniList id.
     pub source: Ids,
-    /// The last episode of the rule's destination range (`1-14`): how
-    /// many episodes the entry the rule describes has. `None` for an
-    /// open range.
+    /// End of the destination range: the described entry's episode count.
+    /// `None` for an open range.
     pub dst_end: Option<i32>,
 }
 
 impl Offset {
-    /// False when the entry in hand is not the one the rule describes.
-    /// The table follows MAL's entries, and AniList cuts some
-    /// differently: its Suzumiya Haruhi no Yuuutsu (2009) is the whole
-    /// 28-episode broadcast where the rule's destination is the 14 new
-    /// episodes, so offset 14 read that entry's own `- 25` as episode
-    /// 11. Two things have to say so. The entry is longer than the
-    /// rule's destination (`episodes` is its count), and AniList lists
-    /// the rule's source as a relative that does not come before it
-    /// (`source_relation`, the relation type: the 2006 series is an
-    /// ALTERNATIVE). Length alone is not enough: AniList's Stone Ocean
-    /// Part 2 is 26 episodes against a destination of 12, and still
-    /// starts 12 episodes into its prequel. Whatever is unknown counts
-    /// for the rule.
+    /// False when the entry in hand is not the one the rule describes. The
+    /// table follows MAL's entries and AniList cuts some differently: its
+    /// Haruhi (2009) is the whole 28-episode broadcast, not the rule's 14 new
+    /// episodes. Both must hold: the entry is longer than the destination
+    /// (`episodes`), and AniList relates the rule's source as something
+    /// other than a PREQUEL (`source_relation`; Haruhi 2006 is ALTERNATIVE).
+    /// Length alone is not enough: Stone Ocean Part 2 is 26 episodes against
+    /// 12 and still follows its prequel. Anything unknown counts for the
+    /// rule.
     pub fn describes(&self, episodes: Option<i32>, source_relation: Option<&str>) -> bool {
         let longer = matches!((self.dst_end, episodes), (Some(end), Some(count)) if count > end);
         let not_before = source_relation.is_some_and(|r| r != "PREQUEL");
@@ -248,8 +220,7 @@ impl Offset {
     }
 }
 
-/// Reverse index: destination id → offset. Built once from the vendored
-/// file (see [`INDEX`]); tests build their own from hand-written rules.
+/// Destination id to offset.
 #[derive(Debug, Default)]
 pub struct Index {
     by_anilist: HashMap<i64, Offset>,
@@ -298,9 +269,8 @@ impl Index {
         index
     }
 
-    /// Look a series up by its AniList id first, then by MAL id. A
-    /// negative `anilist_id` is the Jikan-sourced sentinel (`-mal_id`)
-    /// and doubles as the MAL id when the row carries none.
+    /// By AniList id, then MAL id. A negative `anilist_id` (the `-mal_id`
+    /// sentinel) doubles as the MAL id when the row carries none.
     pub fn lookup(&self, anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
         if anilist_id > 0
             && let Some(o) = self.by_anilist.get(&anilist_id)
@@ -322,21 +292,16 @@ impl Index {
     }
 }
 
-/// The compiled-in index. Parsing ~550 lines once at first use is
-/// microseconds; nothing here is refreshed at runtime.
+/// The compiled-in index, never refreshed at runtime.
 static INDEX: LazyLock<Index> = LazyLock::new(|| Index::build(&parse(RULES_TEXT).rules));
 
-/// The curated offset for a series, if the vendored file has a rule
-/// whose destination is this entry.
+/// The rule offset whose destination is this entry, if any.
 pub fn offset_for(anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
     INDEX.lookup(anilist_id, mal_id)
 }
 
-/// [`offset_for`], less a rule that describes another entry than
-/// AniList's ([`Offset::describes`]), judged by the entry's cached
-/// count and its cached relation to the rule's source. A cache read
-/// only. The writers of `series.cumulative_prior_episodes` ask this
-/// one.
+/// [`offset_for`], less a rule that describes another entry than AniList's
+/// ([`Offset::describes`]), judged from the caches only.
 pub async fn offset_for_entry(
     db: &SqlitePool,
     anilist_id: i64,
@@ -404,9 +369,9 @@ pub fn snapshot_date() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OffsetSource {
     Rule(Offset),
-    /// Entries AniList split out of the series' own MAL entry before it
-    /// (#303), confirmed by the TVDB mapping placing the entry that far
-    /// into `tvdb_season`.
+    /// Entries AniList split out of the series' own MAL entry before it,
+    /// confirmed by the TVDB mapping placing the entry that far into
+    /// `tvdb_season`.
     Split {
         tvdb_season: i32,
     },
@@ -433,27 +398,20 @@ impl OffsetSource {
     }
 }
 
-/// The offset to store on `series.cumulative_prior_episodes`, and where
-/// it came from. This is the single decision point both writers (the
-/// metadata refresh and the grab-time hydration) go through, so they can
-/// never disagree. In order:
+/// The offset to store on `series.cumulative_prior_episodes` and its source.
+/// The single decision point every writer goes through. In order:
 ///
-/// 1. A curated anime-relations rule (#206), unless it describes
-///    another entry than AniList's ([`Offset::describes`]).
-/// 2. A split (#303): the series shares its MAL id with entries before
-///    it on its PREQUEL chain (`local_metadata::split_prior_episodes`),
-///    and the TVDB mapping places it that many episodes into its season.
-///    Two sources have to agree because the split alone does not say how
-///    groups number the entry: every group numbers Steel Ball Run 2nd -
-///    3rd STAGE from 1st STAGE (MAL 61469 and TVDB S06 both put it at
-///    offset 1), but Throne of Seal 3 shares MAL 52684 with Throne of
-///    Seal 2 and its one measured group counts from the first season
-///    instead, and anibridge has no placement for it.
+/// 1. A rule, unless it describes another entry ([`Offset::describes`]).
+/// 2. A split: the series shares its MAL id with entries before it on its
+///    PREQUEL chain, and the TVDB mapping places it that many episodes into
+///    its season. Both must agree because a shared MAL id alone does not say
+///    how groups number it: Steel Ball Run 2nd - 3rd STAGE counts on from 1st
+///    STAGE, but Throne of Seal 3 shares MAL 52684 with Throne of Seal 2 and
+///    its measured group counts from the first season.
 /// 3. The TV PREQUEL walk.
 ///
-/// `None` when a split is found but the mappings are not loaded yet: the
-/// writer keeps what is stored rather than drop a confirmed split to the
-/// walk's answer for one refresh.
+/// `None` when a split is found but the mappings are not loaded: the writer
+/// keeps what is stored rather than drop a confirmed split for one refresh.
 pub async fn cumulative_prior_episodes(
     db: &SqlitePool,
     anilist_id: i64,
@@ -471,11 +429,9 @@ pub async fn cumulative_prior_episodes(
     ))
 }
 
-/// The split offset of [`cumulative_prior_episodes`]'s second step on its
-/// own: `Some(Some((n, season)))` when the entry continues its MAL entry
-/// `n` episodes in and the TVDB mapping places it that far into
-/// `season`, `Some(None)` when either says no, `None` when a split was
-/// found but the mappings are not loaded.
+/// Step 2 of [`cumulative_prior_episodes`] alone: `Some(Some((n, season)))`
+/// when confirmed, `Some(None)` when either source says no, `None` when the
+/// mappings are not loaded.
 pub async fn confirmed_split(
     db: &SqlitePool,
     anilist_id: i64,
@@ -500,12 +456,10 @@ pub async fn walk_only(db: &SqlitePool, anilist_id: i64) -> (i32, OffsetSource) 
     )
 }
 
-/// Titles of a rule's source entry, read from `provider_metadata_cache`
-/// only. The search path must not fan out to AniList per series; the
-/// metadata refresh caches the source (`metadata_sync::
-/// hydrate_rule_source`) so this is a plain cache read by the time a
-/// search runs. Empty when the rule has no AniList id for its source
-/// or the entry is not cached yet.
+/// Titles of a rule's source entry, from `provider_metadata_cache` only: the
+/// search path must not fan out to AniList, and the metadata refresh caches
+/// the source (`metadata_sync::hydrate_rule_source`). Empty when the source
+/// has no AniList id or isn't cached.
 pub async fn source_titles(db: &SqlitePool, offset: &Offset) -> Vec<String> {
     let Some(source_id) = offset.source.anilist else {
         return Vec::new();
@@ -702,11 +656,8 @@ mod tests {
         }
     }
 
-    /// Taiga's table follows MAL, where Suzumiya Haruhi no Yuuutsu
-    /// (2009) is the 14 new episodes numbered on from the 2006 series.
-    /// AniList's 4382 is the whole 28-episode broadcast, with the 2006
-    /// series as an alternative version: the rule describes another
-    /// entry, and `- 25` is this one's episode 25.
+    /// Haruhi 2009: AniList's 4382 is the whole 28-episode broadcast, the
+    /// rule's destination MAL's 14 new episodes.
     #[tokio::test]
     async fn a_rule_for_a_shorter_entry_than_anilists_is_not_its_offset() {
         let db = crate::test_support::in_memory_pool().await;
@@ -717,10 +668,8 @@ mod tests {
         );
     }
 
-    /// A longer entry alone does not unseat a rule. AniList's Stone
-    /// Ocean Part 2 runs 26 episodes where the rule's destination is 12
-    /// (MAL splits it once more), and it still starts 12 episodes into
-    /// Stone Ocean, which AniList lists as its prequel.
+    /// A longer entry alone does not unseat a rule: Stone Ocean Part 2 runs
+    /// 26 against 12 and still follows its PREQUEL.
     #[tokio::test]
     async fn a_rule_holds_for_a_longer_entry_that_follows_its_source() {
         let db = crate::test_support::in_memory_pool().await;
@@ -912,7 +861,7 @@ mod tests {
         .expect("insert split prequel");
     }
 
-    /// #303: Steel Ball Run 2nd - 3rd STAGE (210482) shares MAL 61469 with
+    /// Steel Ball Run 2nd - 3rd STAGE (210482) shares MAL 61469 with
     /// its ONA prequel 1st STAGE (190327, one episode), and anibridge puts
     /// it at TVDB S06 offset 1. The TV walk sees nothing; the split is 1.
     #[tokio::test]
@@ -943,7 +892,7 @@ mod tests {
     }
 
     /// Throne of Seal 3 shares MAL 52684 with Throne of Seal 2, but the
-    /// mappings place it nowhere: no split, and today's walk stands.
+    /// mappings place it nowhere: no split, the walk stands.
     #[tokio::test]
     async fn a_split_the_tvdb_mapping_does_not_confirm_is_ignored() {
         let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;

@@ -1,36 +1,15 @@
 // ── Logs tab ────────────────────────────────────────────────────────────
 
-// Per-page JS files are re-executed by hx-boost on every nav-back to a
-// previously-visited page (htmx evaluates inserted `<script src>`
-// tags). Without a one-shot guard around `addEventListener` calls,
-// every visit attaches another copy of the listener — by the Nth visit,
-// every event fires N callbacks. Surfaced as the "Episode 10 deleted ×7"
-// toast spam after my Phase 2 delete migration. Same pattern applied
-// to all module-scope listeners across system.js, settings.js, series.js.
-//
-// Nothing on this tab binds a document listener now: the Download menu
-// is the app's own button menu (`[data-menu]`, base.js) and Live is a
-// button outside the swapped panel. Both had a listener here.
+// This file re-runs on every boosted visit to the page. So document
+// listeners are bound once, behind a `window` flag. Module-scope
+// declarations are `var` or functions, since redeclaring a `let` /
+// `const` is a SyntaxError that rejects the whole file. And state that
+// must outlive a re-run (timers, the Live switch) lives on `window`: a
+// module-scope timer handle would be reset while its interval kept
+// running, so each return added another poller.
 
-// `var` (not `let`) at module scope is deliberate across every per-page
-// JS file: htmx body-swap re-executes the inserted `<script>` tag when
-// the user navigates back to a previously-visited page, but the prior
-// declarations still occupy the global scope. A `let` / `const`
-// redeclaration is a parser-stage SyntaxError — the whole file is
-// rejected and the lifecycle registration never runs. `var` redeclares
-// silently. See `feedback_no_module_scope_dom_under_boost` memory.
-//
-// The poller's interval handle is not one of these: it lives on
-// `window.__ryokanLogsPollTimer`. As `var pollTimer = null` here it was
-// reset by every re-execution while the interval it named kept
-// running, so `stopPolling()` had nothing to clear and each return to
-// the Logs tab added another 3 s poller (three round trips: three
-// polls every 3 s, until a full page load).
-
-// Live is a button in the page toolbar (`#poll-toggle`), pressed while
-// new entries are being shown as they arrive. Its state is kept here so
-// it survives leaving the tab and coming back; the button is outside
-// `#logs-panel`, so a filter change or a page jump leaves it alone.
+// Live (`#poll-toggle`) is in the toolbar, outside `#logs-panel`, so filter
+// changes and page jumps leave it alone. Its state survives leaving the tab.
 window.__ryokanLogsLive = window.__ryokanLogsLive !== false;
 
 function showLogsLive() {
@@ -44,9 +23,7 @@ function setLogsLive(on) {
     if (on) startPolling(); else stopPolling();
 }
 
-// The filter and jump forms send every field, so an untouched
-// category or search would push `&category=&search=` into the URL;
-// drop empty values before the request goes out.
+// Drop empty fields so the URL doesn't fill with `&category=&search=`.
 function dropEmptyLogParams(ev) {
     const body = ev && ev.detail && ev.detail.ctx && ev.detail.ctx.request && ev.detail.ctx.request.body;
     if (!body || typeof body.delete !== 'function') return;
@@ -55,17 +32,15 @@ function dropEmptyLogParams(ev) {
     }
 }
 
-// Re-render the panel for the current filters (page 1) without a
-// reload: submitting the filter form runs its hx-get.
+// Re-render the panel for the current filters (page 1) via the form's hx-get.
 function refreshLogsPanel() {
     const form = document.getElementById('logs-filter-form');
     if (form) form.requestSubmit();
 }
 
-// One entry as text, for a bug report: its time, level, category and
-// message on a line, and its detail under it. Read off the row, so a
-// row the live poll added copies the same way. The detail's whole text
-// is in its `title` (the cell shows one line of it).
+// One entry as text for a bug report: time, level, category and message,
+// then the detail. The detail's full text is in its `title` (the cell
+// shows one line).
 function copyLogEntry(btn) {
     const row = btn.closest('tr');
     if (!row) return;
@@ -81,9 +56,7 @@ function copyLogEntry(btn) {
     window.ryokanCopy(text, btn);
 }
 
-// The filter box filters as it is typed in, a moment after the last
-// key, so there is no button to press. The timer is on `window`: this
-// file runs again on every visit.
+// Filter 300 ms after the last keystroke.
 function filterLogsSoon() {
     clearTimeout(window.__ryokanLogsFilterTimer);
     window.__ryokanLogsFilterTimer = setTimeout(refreshLogsPanel, 300);
@@ -106,21 +79,15 @@ async function clearLogs() {
     }
 }
 
-// The live poll: every three seconds, the rows that have arrived since
-// the top one, put above it. The server renders them
-// (partials/system/log_rows.html, the file the tab itself is built
-// from), so there is no copy of a row in this script.
+// Every 3 s, fetch rows newer than the top one and prepend them. The
+// server renders them with the tab's own row partial.
 function pollLogs() {
     if (!window.__ryokanLogsLive || !document.getElementById('poll-toggle')) return;
-    // Only the newest page receives live rows: prepending them to an
-    // older page put the newest entries above page 3's, which read as
-    // "it jumped back to page 1".
+    // Only page 1 takes live rows; on an older page they'd read as a
+    // jump back to page 1.
     const panel = document.getElementById('logs-panel');
     if (!panel || panel.dataset.page !== '1') return;
-    // The cursor is the top row of whatever the panel currently shows
-    // (a filter change or page jump swaps the rows under us), so the
-    // poll asks for rows newer than that and matching the same
-    // filters, search included.
+    // Cursor: the top row currently shown, with the same filters.
     const firstRow = document.querySelector('#log-tbody tr[data-id]');
     const latestId = firstRow ? parseInt(firstRow.dataset.id, 10) || 0 : 0;
 
@@ -131,18 +98,17 @@ function pollLogs() {
     if (level) params.set('level', level);
     if (category) params.set('category', category);
     if (search) params.set('search', search);
-    // A time range in the address (the page has no fields for one yet)
-    // goes along, so an entry outside it is not added to what is shown.
+    // A time range in the address (no fields for it on the page) goes
+    // along, so entries outside it are not added.
     const here = new URLSearchParams(location.search);
     for (const end of ['from', 'to']) {
         if (here.get(end)) params.set(end, here.get(end));
     }
 
-    // One request at a time: two sent from the same top row would each
-    // bring the same new rows, and both sets would be put in.
-    // A request that never answers (the database held by a backup's
-    // VACUUM, a stalled proxy) used to leave the flag set for good, and
-    // Live did nothing until a reload. It is given 15 seconds.
+    // One request at a time, or two from the same top row insert the same
+    // rows twice. Abort after 15 s so a request that never answers (a
+    // backup's VACUUM holding the database, a stalled proxy) can't leave
+    // the flag set and stop Live for good.
     if (window.__ryokanLogsPolling) return;
     window.__ryokanLogsPolling = true;
     const abort = typeof AbortController === 'function' ? new AbortController() : null;
@@ -150,29 +116,24 @@ function pollLogs() {
     fetch('/system/logs/rows?' + params.toString(), abort ? { signal: abort.signal } : undefined)
         .then(r => (r.ok ? r.text() : ''))
         .then(html => {
-            // Asked for one panel, answered into another: a filter
-            // change, a page jump or Clear swaps #logs-panel while the
-            // request is out, and these rows belong to the old one
-            // (another filter's entries, or rows just cleared).
+            // The panel was swapped (filter, page jump, Clear) while the
+            // request was out: these rows belong to the old one.
             if (document.getElementById('logs-panel') !== panel) return;
-            // Rows parse only where rows may be: a template's content.
+            // `<tr>` only parses in a table context; a template allows it.
             const fresh = document.createElement('template');
             fresh.innerHTML = html;
             const rows = Array.from(fresh.content.querySelectorAll('tr[data-id]'));
             const tbody = document.getElementById('log-tbody');
             if (!rows.length || !tbody) return;
-            // "No log entries match." no longer holds. This looked for
-            // `.logs-empty`, the class the line had before the redesign,
-            // so the first live rows of an empty list appeared over it.
+            // Remove the "No log entries match." line.
             const empty = panel.querySelector('#logs-container > .empty-state');
             if (empty) empty.remove();
-            // The highlight on a row that has just arrived fades by
-            // itself; the class comes off once it has.
+            // The new-row highlight fades by CSS; drop the class after.
             rows.forEach(tr => {
                 tr.classList.add('log-row-new');
                 setTimeout(() => tr.classList.remove('log-row-new'), 2000);
             });
-            // They come newest first, as the table is.
+            // Newest first, like the table.
             tbody.prepend(...rows);
         })
         .catch(() => {}) // Silently fail polling.
@@ -182,8 +143,8 @@ function pollLogs() {
         });
 }
 
-// A hidden tab does not poll; Live stays on and picks up again with
-// one poll at once when the tab is shown (`onLogsVisibility`).
+// A hidden browser tab does not poll. Live stays on and polls at once when
+// the tab is shown again (`onLogsVisibility`).
 function startPolling() {
     stopPolling();
     if (!document.hidden) window.__ryokanLogsPollTimer = setInterval(pollLogs, 3000);
@@ -198,8 +159,7 @@ function onLogsVisibility() {
     }
 }
 
-// Kept on `window` so a later copy of this script can remove the
-// listener an earlier copy added.
+// On `window` so a re-run of this script can remove an earlier run's listener.
 function unbindLogsVisibility() {
     if (window.__ryokanLogsVisibility) {
         document.removeEventListener('visibilitychange', window.__ryokanLogsVisibility);
@@ -214,25 +174,15 @@ function stopPolling() {
     }
 }
 
-// Page-lifecycle-aware logs poller. Phase B of the hx-boost rollout:
-// boost-swaps don't re-fire DOMContentLoaded, and a module-scope IIFE
-// only runs on initial document load. Without lifecycle wiring the
-// poll-toggle binding leaks (toggle clicked on the second visit
-// changes nothing because the listener is bound to the prior page's
-// element) and `startPolling()` accumulates duplicate intervals on
-// repeat visits.
-//
-// `mount` re-resolves the toggle element each entry, binds the change
-// listener, starts polling. `unmount` stops polling. The toggle's
-// own change handler still calls start/stop directly so the user-
-// driven toggle works regardless of nav state.
+// Logs poller tied to the page lifecycle, so leaving the tab stops it and
+// returning doesn't stack intervals.
 window.ryokanRegisterPageInit('system-logs-poll', {
     check: function () {
         return !!document.getElementById('poll-toggle');
     },
     mount: function () {
-        // The button carries its own `onclick` (setLogsLive); it only
-        // has to show the state kept across visits.
+        // The button has its own `onclick` (setLogsLive); just show the
+        // kept state.
         showLogsLive();
         if (window.__ryokanLogsLive) startPolling(); else stopPolling();
         unbindLogsVisibility();
@@ -260,12 +210,10 @@ function filterRssRows() {
     });
 }
 
-// How a run that was started from a button ended, and the page drawn
-// again with what it did. A run can take minutes, and a boosted
-// navigation does not cancel it: by its end another page may be
-// showing, and a reload there dropped what was typed in it. Only the
-// page that asked is loaded again (the toast is queued, so it survives
-// that); anywhere else the toast is all.
+// Report a button-started run and reload to show its results. A run can
+// take minutes and outlive a boosted navigation, so only reload if the
+// button's page is still showing (the queued toast survives the reload).
+// Elsewhere, just toast: a reload would drop whatever was typed there.
 function reportAndReload(btn, toast) {
     if (!btn.isConnected) {
         window.ryokanToast(toast);
@@ -278,9 +226,8 @@ function reportAndReload(btn, toast) {
 function runRssSync(btn) {
     btn.disabled = true;
     window.ryokanToast({kind: 'info', title: 'RSS sync running', body: 'Checking the feed for new episodes.'});
-    // A page load in the middle ends this request without a word here
-    // (base.js keeps a request the page left from reading as failed);
-    // the sync itself runs on, detached, in `api_rss_sync`.
+    // Leaving the page ends this request silently (base.js); the sync
+    // runs on detached on the server.
     fetch('/api/rss/sync', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -313,11 +260,8 @@ function forceRunTask(btn, taskKey) {
         rss_sync: '/api/rss/sync',
         metadata_refresh: '/api/tasks/metadata-refresh',
         airing_refresh: '/api/tasks/airing-refresh',
-        // The rebuild handler `api_rebuild_cached_metadata` writes a
-        // `metadata_rebuild` scheduled-tasks row, so once the user has
-        // ever clicked Rebuild on the Debug tab the task shows up in
-        // the Scheduled Tasks list with a Run-now button. Map it
-        // through to the same endpoint so re-runs work from there too.
+        // Debug's Rebuild writes a `metadata_rebuild` task row, so the
+        // task appears in this list once it has run.
         metadata_rebuild: '/api/system/rebuild-anilist-cache',
         cleanup: '/api/tasks/cleanup',
         post_processing: '/api/tasks/post-processing',
@@ -337,9 +281,8 @@ function forceRunTask(btn, taskKey) {
     }
     btn.disabled = true;
     btn.textContent = 'Running...';
-    // A page load in the middle ends this request without a word here
-    // (base.js); each handler runs its task detached, so the work
-    // carries on.
+    // Leaving the page ends this request silently (base.js); the task
+    // runs on detached.
     fetch(url, { method: 'POST' })
         .then(r => r.json().then(data => ({ ok: r.ok, data })).catch(() => ({ ok: r.ok, data: null })))
         .then(({ ok, data }) => {
@@ -381,19 +324,11 @@ function forceRunTask(btn, taskKey) {
 
 // ── Debug tab ───────────────────────────────────────────────────────────
 
-// Debug-tab fetch helper: all four buttons share the same toast shape —
-// info toast on start, success/error toast on completion — with the
-// disabled button as the only in-flight indicator. No inline result span.
-//
-// The long-running actions (metadata rebuild, library classify, …) run
-// detached on the server via `tokio::spawn`, so their server-side work
-// continues even if the client navigates away. The browser ends the
-// request on the way out, which base.js keeps from reading as a
-// failure; the `.catch` below is for a request that really had no
-// answer.
+// Debug-tab action: an info toast on start, a result toast on the end,
+// the button disabled and reading "Running..." meanwhile. The server runs
+// the work detached, so navigating away doesn't stop it; base.js keeps
+// the aborted request from reading as a failure.
 function runDebugAction(btn, opts) {
-    // The button says it is running, as a Scheduled Tasks row's Run
-    // now does, and gets its word back when the job ends.
     const word = btn.textContent;
     btn.disabled = true;
     btn.textContent = 'Running...';
@@ -409,9 +344,8 @@ function runDebugAction(btn, opts) {
     .then(async r => {
         const data = await r.json();
         if (!r.ok) throw new Error(data.message || opts.failureTitle);
-        // A 200 with `ok: false` is a run that did not fully succeed
-        // (some series failed) or one skipped because the same sweep
-        // is already running. Say so instead of celebrating.
+        // A 200 with `ok: false`: partly failed, or skipped because the
+        // sweep is already running.
         const partial = data.ok === false;
         window.ryokanToast({
             kind: partial ? 'warn' : 'success',
@@ -494,14 +428,7 @@ async function clearRssHistory(btn) {
     });
 }
 
-// ── System → Notifications card+modal (issue gh-121) ────────────────
-//
-// Same shape as the DC modal helpers in static/js/settings.js. Lives
-// in system.js (not settings.js) because the Notifications tab is
-// mounted on the System page, and base.html only loads the per-page
-// JS for the active page. Boot-order discipline for hx-boost re-execs:
-// `var` (not `let` / `const`) at module scope, one-shot guard via
-// `__ryokanSystemNotifModule` for the listeners.
+// ── Notifications tab ───────────────────────────────────────────────
 function openNotificationEditModal(id, name) {
     window.ryokanModal.load(
         'notif-modal',
@@ -516,9 +443,8 @@ function openNotificationAddModal() {
         'Add notification provider'
     );
 }
-// Kind-flip + clear-secret + in-modal Send-test wiring. Called on
-// every htmx:after:settle into `#notif-modal-body` so the freshly-
-// rendered form picks up behavior without per-template inline JS.
+// Kind switch, clear-secret and Send test, bound on each form loaded
+// into `#notif-modal-body`.
 function bindNotifModalForm(form) {
     if (!form || form.dataset.ryokanNotifFormBound === '1') return;
     form.dataset.ryokanNotifFormBound = '1';
@@ -530,11 +456,10 @@ function bindNotifModalForm(form) {
             form.querySelectorAll('[data-notif-field-group]').forEach(function (g) {
                 g.style.display = (g.dataset.notifFieldGroup === k) ? '' : 'none';
             });
-            // A new custom script starts with Imported alone: one that
-            // re-encodes a file has nothing to do for a grab or a
-            // failure, and would otherwise run for each. The other
-            // kinds get the form's own defaults back. Add form only (no
-            // hidden id); an existing provider keeps what was saved.
+            // Add form only (no hidden id): a new custom script starts
+            // with only Imported checked, since a script that processes
+            // a file has nothing to do on a grab or failure. Other kinds
+            // get the form's defaults back.
             if (!form.querySelector('input[name="id"]')) {
                 form.querySelectorAll('input[type="checkbox"][name^="event_"]').forEach(function (cb) {
                     cb.checked = (k === 'script') ? cb.name === 'event_Imported' : cb.defaultChecked;
@@ -558,10 +483,8 @@ function bindNotifModalForm(form) {
         btn.addEventListener('click', notifTestClickHandler);
     });
 }
-// Modal Send-test button click handler. The card no longer carries
-// a per-row test action; only the modal footer's Send-test button
-// fires this. Uses `function() { ... this ... }` (not arrow) so the
-// click target stays accessible via `this`.
+// The modal's Send test. Not an arrow function: it reads the button
+// from `this`.
 async function notifTestClickHandler() {
     var btn = this;
     var id = btn.getAttribute('data-test-provider');
@@ -574,15 +497,12 @@ async function notifTestClickHandler() {
         var r = await fetch('/api/notifications/' + id + '/test', { method: 'POST' });
         var data = await r.json();
         if (out) {
-            // The endpoint answers 200 whenever the request reached the
-            // receiver and reports what the receiver said in `status`.
-            // A wrong or expired webhook URL answers 401 / 404 / 500
-            // there, which used to show as a green "OK (500)".
+            // A 200 only means the receiver was reached; its own answer
+            // is `status`, and a dead webhook URL gives 401 / 404 / 500.
             var receiver = Number(data.status || 200);
             if (r.ok && typeof data.exit_code === 'number') {
-                // A custom script answers with its exit code and the
-                // end of what it wrote, not a receiver's status.
-                // The end of it: that is where a failing script says why.
+                // A custom script reports its exit code and output. Show
+                // the output's end: that's where a failing script says why.
                 var wrote = data.output ? ': ' + String(data.output).slice(-200) : '';
                 if (data.exit_code === 0) {
                     out.textContent = 'OK (exit 0)' + wrote;
@@ -610,8 +530,7 @@ async function notifTestClickHandler() {
         }
     }
 }
-// Boot-time + lifecycle wiring. One-shot guard so hx-boost re-execs
-// of system.js don't accumulate listener copies on every nav-back.
+// Bound once across re-runs.
 if (!window.__ryokanSystemNotifModule) {
     window.__ryokanSystemNotifModule = true;
     document.body.addEventListener('htmx:after:settle', function(ev) {
@@ -623,25 +542,20 @@ if (!window.__ryokanSystemNotifModule) {
         }
     });
 }
-// Initial pass for first-paint and boost-nav re-entries — the
-// listener above attaches once via the guard, but the pre-rendered
-// form body and the backdrop-click dismiss need wiring on every page
-// load. (The modal Send-test button is bound by `bindNotifModalForm`
-// itself when the form is wired.)
+// A form already in the page (first paint, boosted re-entry) gets no
+// settle event, so bind it here.
 function applyNotifInitialBindings() {
     document.querySelectorAll('#notif-modal-body form').forEach(bindNotifModalForm);
 }
 window.addEventListener('DOMContentLoaded', applyNotifInitialBindings);
 applyNotifInitialBindings();
 
-// ── Backup tab (issue #126) ─────────────────────────────────────────
+// ── Backup tab ──────────────────────────────────────────────────────
 //
-// Two enhancements over the plain forms and links on the tab: the
-// Download link picks up the two option checkboxes as query params,
-// and the restore upload streams the chosen file as a raw gzip body
-// (no multipart, no buffering server-side) then paints the server's
-// verdict inline. Everything else on the tab is a form the confirm
-// bridge and hx-boost already handle.
+// The Download link takes the option checkboxes as query params, and the
+// restore upload sends the file as a raw gzip body (no multipart, no
+// server-side buffering) and shows the verdict inline. The rest of the
+// tab is plain forms.
 var bindBackupTab = function () {
     const tab = document.getElementById('backup-tab');
     if (!tab || tab.dataset.ryokanBound === '1') return;
@@ -662,8 +576,8 @@ var bindBackupTab = function () {
     const button = document.getElementById('restore-upload');
     const out = document.getElementById('restore-result');
     if (!fileInput || !button || !out) return;
-    // The upload button sleeps until a file is chosen; a staged
-    // restore (data-pending) keeps it asleep either way.
+    // Upload is disabled until a file is chosen, and always while a
+    // restore is staged (data-pending).
     const nameEl = document.getElementById('restore-file-name');
     const pending = button.getAttribute('data-pending') === '1';
     const syncFile = () => {
@@ -676,9 +590,8 @@ var bindBackupTab = function () {
     };
     fileInput.addEventListener('change', syncFile);
     syncFile();
-    // Server strings (error bodies, manifest fields) are rendered as
-    // text nodes, never markup, so nothing from an uploaded archive
-    // can reach innerHTML.
+    // Server strings (errors, manifest fields) go in as text nodes, never
+    // markup: an uploaded archive must not reach innerHTML.
     const show = (parts) => {
         out.textContent = '';
         parts.forEach((p) => {

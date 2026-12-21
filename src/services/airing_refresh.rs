@@ -1,27 +1,11 @@
-//! Refresh stamp upcoming episode air dates into the local
-//! `episode_airings` table.
+//! Stamps AniList air dates into `episode_airings`: [`refresh_all`] for
+//! the whole library (the 12h `airing_refresh` task), [`refresh_for_added`]
+//! for series just added, so they are on the calendar at once.
 //!
-//! Two entry points:
-//! - [`refresh_all`] walks every positive-AL-id series in the
-//!   library, batches the AL `Page.airingSchedules` query, and
-//!   upserts the result. Called every 12h by the
-//!   `airing_refresh` supervised task in `main.rs`.
-//! - [`refresh_for_series`] does the same for a single series.
-//!   Called inline from the library add path so a freshly-added
-//!   series shows up in the calendar without waiting for the
-//!   next 12h tick.
-//!
-//! ## Why we don't fetch on demand anymore
-//!
-//! The previous calendar implementation hit
-//! `airing_schedules::fetch_airing_schedules` per-request and held
-//! a 15-min in-process cache. AL's degraded budget on this query
-//! is 30/min, so a fleet of iCal subscribers polling every 15 min
-//! could drain the budget regardless of cache. Sonarr's
-//! `Episode.AirDateUtc` shape — stamp at refresh time, serve from
-//! DB on the hot path — is strictly better at zero per-request AL
-//! cost. This module is the stamping side; `services::calendar` is
-//! the read side.
+//! Stamp at refresh time and serve from the database, as Sonarr's
+//! `Episode.AirDateUtc`: AniList allows this query about 30 a minute, which
+//! per-request fetches for iCal subscribers would drain. `services::calendar`
+//! is the read side.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,40 +19,31 @@ use crate::models::episode_airings::{self, EpisodeAiring};
 use crate::models::metadata_cache;
 use crate::services::anilist::airing_schedules;
 
-/// Default forward window the refresh stamps. 90 days matches the
-/// iCal feed's `?days` cap. Anything past 90 days is best handled
-/// by the next 12h refresh tick anyway — AL's air dates that far
-/// out are typically TBA / placeholder and shift before they fire.
+/// Days ahead the refresh stamps: the iCal feed's `?days` cap. Dates
+/// further out are usually placeholders that move anyway.
 const FORWARD_WINDOW_DAYS: i64 = 90;
 
-/// How far back an ordinary sweep asks AniList. A day is enough to
-/// catch an episode whose time moved after it was stamped; what aired
-/// before that is in the table already and does not change.
+/// Days back an ordinary sweep asks: enough to catch a time that moved
+/// after it was stamped. Older airings are already stored and don't change.
 const BACKWARD_WINDOW_DAYS: i64 = 1;
 
-/// How long past airings are kept, and how far back the schedule is
-/// asked for when there is a past to fill in ([`LOOKED_BACK`]). The
-/// calendar pages back through weeks and months, so a year: the table
-/// holds four numbers a row, and a row goes with its series.
+/// Days past airings are kept, and how far back the schedule is asked
+/// for when there is a past to fill in. A year, since the calendar pages
+/// back through months and a row is small.
 const RETAIN_PAST_DAYS: i64 = 365;
 
-/// Set once a sweep of the whole library has asked for the kept year
-/// and got an answer. Until then (the first sweep after a start) the
-/// sweep asks that far back, which fills in the months before an
-/// upgrade, when two weeks were kept, and whatever a stretch of failed
-/// sweeps missed. In memory on purpose: a start is rare, and the wide
-/// question costs a few more pages of one query.
+/// Set once a whole-library sweep has asked for the kept year and got an
+/// answer. Until then (the first sweep after a start) sweeps ask that far
+/// back, filling whatever failed sweeps missed. In memory on purpose: a
+/// start is rare and the wide question costs only a few more requests.
 static LOOKED_BACK: AtomicBool = AtomicBool::new(false);
 
-/// Process-wide lock so the supervised loop and a manual refresh
-/// trigger don't run side-by-side and double-stamp / 429 the AL
-/// budget. `try_lock` shape matches `RSS_SYNC_LOCK` /
-/// `EXTERNAL_SYNC_LOCK` — a manual run while the scheduled run is
-/// in flight returns "already running" rather than queuing.
+/// Shared by the scheduled task and the manual trigger (`try_lock`: a
+/// manual run during a sweep answers "already running") so they never
+/// spend the AniList budget twice.
 pub static AIRING_REFRESH_LOCK: LazyLock<TokioMutex<()>> = LazyLock::new(|| TokioMutex::new(()));
 
-/// Aggregate result of a refresh sweep — surfaced in the System →
-/// Tasks page via `scheduled_tasks::mark_finished` detail string.
+/// A refresh's counts, shown on the System page's task history.
 #[derive(Debug, Default, Clone)]
 pub struct RefreshSummary {
     pub series_scanned: usize,
@@ -78,8 +53,7 @@ pub struct RefreshSummary {
 }
 
 impl RefreshSummary {
-    /// The run in words, for the Result column: it read
-    /// `series=49, upserted=167, pruned=1, failures=0`.
+    /// The run in words, for the Result column.
     pub fn detail(&self) -> String {
         format!(
             "{} series checked, {} air {} saved, {} removed, {} failed",
@@ -96,10 +70,9 @@ impl RefreshSummary {
     }
 }
 
-/// Refresh airings for every positive-AL-id series in the library.
-/// Returns a summary regardless of partial AL failures — the lock
-/// is held by the caller (the supervised task or the manual
-/// trigger handler), so internally we don't try_lock again.
+/// Refresh airings for every series with a positive AniList id. Partial
+/// failures are counted, not returned. The caller holds
+/// [`AIRING_REFRESH_LOCK`].
 pub async fn refresh_all(db: &SqlitePool) -> Result<RefreshSummary, String> {
     let series = load_series_ids(db).await?;
     let wide = !LOOKED_BACK.load(Ordering::Relaxed);
@@ -110,15 +83,12 @@ pub async fn refresh_all(db: &SqlitePool) -> Result<RefreshSummary, String> {
     Ok(summary)
 }
 
-/// The stretches of time one refresh asks AniList for, as the query's
-/// two bounds (both exclusive). The first is the usual one, a day back
-/// to [`FORWARD_WINDOW_DAYS`] ahead. A refresh that looks further back
-/// asks for the rest in slices of the same length, newest first, so no
-/// question is bigger than the usual one: `fetch_airing_schedules`
-/// gives up past 50 pages, and a year of a large library in one
-/// question would be over that on every sweep. A slice's upper bound
-/// is a second past the next one's lower bound, so an airing on the
-/// boundary is in exactly one of them.
+/// The stretches one refresh asks AniList for, as exclusive bounds. The
+/// first is the usual window; any further past comes in slices of the same
+/// length, newest first, because `fetch_airing_schedules` gives up past 50
+/// pages and a year of a large library in one question would exceed that.
+/// A slice's upper bound is a second past the next one's lower bound, so a
+/// boundary airing is in exactly one.
 fn windows(now: i64, back_days: i64) -> Vec<(i64, i64)> {
     const DAY: i64 = 86_400;
     let slice = (BACKWARD_WINDOW_DAYS + FORWARD_WINDOW_DAYS) * DAY;
@@ -143,22 +113,17 @@ fn back_window(whole_past: bool) -> i64 {
     }
 }
 
-/// Refresh airings for a single series. Used by the library add
-/// path so freshly-added series show up in the calendar without
-/// waiting for the next 12h tick. Asks for the whole kept past, so a
-/// series added mid-season is on the weeks it already aired in. Quiet
-/// on AL failures — the background task will pick the series up on
-/// its next sweep.
+/// [`refresh_for_added`] for one series.
 pub async fn refresh_for_series(db: &SqlitePool, series_id: i64) -> Result<RefreshSummary, String> {
     refresh_for_added(db, &[series_id]).await
 }
 
-/// [`refresh_for_series`] for every series one request added, in one
-/// question to AniList for all of them. A Seerr request for a show of
-/// seven seasons asked for each season by itself, five stretches of the
-/// kept year each: 35 requests on an endpoint limited to 30 a minute.
-/// The past is asked for only when one of the series can have a slot in
-/// it ([`past_to_ask`]).
+/// Refresh airings for the series one request added, in one question for
+/// all of them (a seven-season Seerr request asked separately is 35
+/// requests on an endpoint allowing 30 a minute). The past is asked for
+/// only when a series can have a slot in it ([`past_to_ask`]), so a series
+/// added mid-season shows the weeks it already aired. A failure is left to
+/// the next sweep.
 pub async fn refresh_for_added(
     db: &SqlitePool,
     series_ids: &[i64],
@@ -167,9 +132,8 @@ pub async fn refresh_for_added(
     let mut back_days = BACKWARD_WINDOW_DAYS;
     let now = crate::services::datetime::now_unix();
     for series_id in series_ids {
-        // A series that doesn't exist or is a Jikan-fallback (negative
-        // AL id sentinel) is left out: AL can't serve airings for it,
-        // and the caller treats this as a soft no-op.
+        // A missing or MAL-fallback series is skipped: AniList has no
+        // airings for it.
         let row: Option<(i64, String, Option<i32>)> = sqlx::query_as(
             "SELECT anilist_id, status, end_year FROM series WHERE id = ? AND anilist_id > 0",
         )
@@ -192,11 +156,9 @@ pub async fn refresh_for_added(
     refresh_inner(db, &series, back_days).await
 }
 
-/// How many days back a newly added series' schedule is asked for: the
-/// kept year, except for a series that can have no slot in it. One that
-/// has not started has aired nothing, and one that ended before the kept
-/// year began aired nothing in it. Each stretch of the past is one more
-/// request.
+/// Days back a newly added series' schedule is asked for: the kept year,
+/// unless the series can have no slot in it (not started, or ended before
+/// the kept year began). Each slice of the past is one more request.
 fn past_to_ask(status: &str, end_year: Option<i32>, now: i64) -> i64 {
     let kept_from =
         crate::services::datetime::from_unix(now - RETAIN_PAST_DAYS * 86_400).map(|at| at.year());
@@ -244,15 +206,13 @@ async fn refresh_inner(
         ..Default::default()
     };
     if series.is_empty() {
-        // Still prune so a fully-emptied library doesn't keep stale rows.
+        // Still prune, so an emptied library doesn't keep stale rows.
         summary.airings_pruned = prune(db).await.unwrap_or(0);
         return Ok(summary);
     }
 
-    // The usual window first, then the past a slice at a time. A
-    // slice that fails ends the asking, and what came back before it
-    // is still written: rows are upserted one by one, so a part of
-    // the answer is safe to keep.
+    // A slice that fails ends the asking. What came back before it is
+    // still written: each row stands on its own.
     let ids: Vec<i32> = series.iter().map(|s| s.anilist_id).collect();
     let mut answered = Vec::new();
     for (from, to) in windows(crate::services::datetime::now_unix(), back_days) {
@@ -275,41 +235,34 @@ async fn refresh_inner(
     Ok(summary)
 }
 
-/// One stretch of time AniList was asked about (both bounds exclusive,
-/// as in the query) and answered whole, every page of it.
+/// One stretch AniList was asked about (exclusive bounds) and answered
+/// whole, every page of it.
 struct Answered {
     from: i64,
     to: i64,
     schedules: Vec<airing_schedules::AiringSchedule>,
 }
 
-/// Write what AniList answered for `series` into `episode_airings`,
-/// and take out the slots it no longer lists.
+/// Write what AniList answered for `series` into `episode_airings`, and
+/// take out the slots it no longer lists (postponed with no new date,
+/// dropped, moved past the window). Left in, such a slot shows on a day
+/// nothing aired and counts as aired once its time passes.
 ///
-/// A slot goes only when the stretch it sits in was answered whole
-/// without it: a show postponed with no new date, a planned thirteenth
-/// episode dropped, a slot moved past the window. Left in, it showed on
-/// the calendar on a day nothing aired and counted as aired once its
-/// old time had passed. A stretch whose fetch failed is not in
-/// `answered`, so nothing in it is touched, and an answer with no slot
-/// for any series may be a short one, so it removes only what the
-/// series' own entry bears out ([`remove_unlisted_by_entry`]): the last
-/// slots of the one series being refreshed, or of a library's one show
-/// that had any.
+/// A slot goes only when its stretch was answered whole without it. A
+/// failed stretch is not in `answered`, so nothing in it is touched. An
+/// answer with no slot for any series may be a short one, so it removes
+/// only what the series' own entry bears out ([`remove_unlisted_by_entry`]).
 async fn store(
     db: &SqlitePool,
     series: &[SeriesRef],
     answered: &[Answered],
     summary: &mut RefreshSummary,
 ) {
-    // Group the flat schedule list by AL id so we can run one
-    // upsert transaction per series.
+    // One upsert transaction per series.
     use std::collections::HashMap;
     let mut by_anilist_id: HashMap<i32, Vec<EpisodeAiring>> = HashMap::new();
     for s in answered.iter().flat_map(|a| &a.schedules) {
-        // Map AL id back to Ryokan series_id. Drop schedules for
-        // ids we didn't ask about (defensive — `mediaId_in` should
-        // restrict, but AL has surprised us before).
+        // Drop schedules for ids not asked about (defensive).
         let Some(series_ref) = series.iter().find(|sr| sr.anilist_id == s.media_id) else {
             continue;
         };
@@ -325,8 +278,6 @@ async fn store(
     }
 
     for (al_id, rows) in &by_anilist_id {
-        // The first row carries the series_id; all rows for one al
-        // id share it.
         let series_id = rows[0].series_id;
         match episode_airings::upsert_for_series(db, series_id, rows).await {
             Ok(()) => summary.airings_upserted += rows.len(),
@@ -340,9 +291,8 @@ async fn store(
         }
     }
 
-    // After the upserts, so a slot that moved has its new time and is
-    // judged where it now sits. An episode listed in any stretch of
-    // this refresh is kept in all of them.
+    // After the upserts, so a moved slot is judged where it now sits. An
+    // episode listed in any stretch of this refresh is kept in all of them.
     for window in answered {
         for s in series {
             if window.schedules.is_empty() {
@@ -367,11 +317,11 @@ async fn store(
 }
 
 /// Remove a series' slots in a stretch AniList answered with nothing at
-/// all, when its entry says the same: AniList's own copy, read since the
-/// slots were stamped, names no next airing episode, so a slot that was
-/// still ahead then is no slot anymore. An entry not yet released has
-/// aired nothing, so a slot behind it goes too. An entry that does name a
-/// next episode contradicts the empty answer, and every slot stays.
+/// all, when its entry agrees: AniList's own copy, read since the slots
+/// were stamped, names no next airing episode, so a slot still ahead then
+/// is gone. For an entry not yet released, past slots go too. An entry
+/// that names a next episode contradicts the empty answer: every slot
+/// stays.
 async fn remove_unlisted_by_entry(db: &SqlitePool, series: &SeriesRef, window: &Answered) -> u64 {
     if !matches!(
         episode_airings::has_slot_within(db, series.id, window.from, window.to).await,
@@ -421,9 +371,7 @@ async fn prune(db: &SqlitePool) -> Result<u64, String> {
         .map_err(|e| format!("airings prune: {e}"))
 }
 
-/// Span of one refresh tick — used to seed the supervised task's
-/// startup sleep so a process restart mid-window doesn't re-fire
-/// the sweep. Mirrors `metadata_refresh`'s 12h cadence.
+/// The scheduled task's interval.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[cfg(test)]
@@ -443,9 +391,8 @@ mod tests {
         assert_eq!(summary.al_failures, 0);
     }
 
-    /// The past is asked for when a new series can have a slot in the
-    /// kept year: not one that has not started, in any provider's words,
-    /// and not one that ended before that year began.
+    /// Not for a series that hasn't started (in any provider's words) or
+    /// ended before the kept year.
     #[test]
     fn the_past_is_asked_for_only_where_a_slot_can_be() {
         let now = crate::services::datetime::now_unix();
@@ -463,8 +410,7 @@ mod tests {
             past_to_ask("FINISHED", Some(kept_from - 1), now),
             BACKWARD_WINDOW_DAYS
         );
-        // Ended in the kept year, or nobody says when: it may have aired
-        // in it.
+        // Ended in the kept year, or unknown: it may have aired in it.
         assert_eq!(
             past_to_ask("FINISHED", Some(kept_from), now),
             RETAIN_PAST_DAYS
@@ -492,7 +438,6 @@ mod tests {
             .await
             .unwrap();
         let summary = refresh_for_series(&pool, id).await.unwrap();
-        // No AL fetch, no upsert, no failure.
         assert_eq!(summary.airings_upserted, 0);
         assert_eq!(summary.al_failures, 0);
     }
@@ -530,10 +475,7 @@ mod tests {
 
     const DAY: i64 = 86_400;
 
-    /// A slot AniList no longer lists (the episode was postponed with
-    /// no new date, or a planned thirteenth was dropped) goes when the
-    /// window it sat in is answered without it. A slot outside the
-    /// window asked about stays.
+    /// A slot outside the window asked about stays.
     #[tokio::test]
     async fn a_slot_anilist_dropped_is_removed() {
         let pool = pool().await;
@@ -585,9 +527,6 @@ mod tests {
         assert_eq!(summary.airings_pruned, 2);
     }
 
-    /// Nothing is removed on the strength of an answer that is missing
-    /// or empty: a window whose fetch failed is not in the list at all,
-    /// and an answer with no slot for anyone is taken for a short one.
     #[tokio::test]
     async fn a_failed_or_empty_answer_removes_nothing() {
         let pool = pool().await;
@@ -685,11 +624,8 @@ mod tests {
             .unwrap();
     }
 
-    /// o07: the rest of a season is pulled with no new dates. Nothing is
-    /// left to list, so the answer is empty, which alone could be a bad
-    /// answer. AniList's entry, read since the slots were stamped, names
-    /// no next episode either, and the slots go. The ones that have aired
-    /// stay.
+    /// The rest of a season pulled with no new dates: the answer is empty
+    /// and the entry agrees, so future slots go. Aired ones stay.
     #[tokio::test]
     async fn the_last_slots_of_a_series_go_when_its_entry_names_no_next_episode() {
         let pool = pool().await;
@@ -703,8 +639,6 @@ mod tests {
         assert_eq!(summary.airings_pruned, 2);
     }
 
-    /// An announced first episode whose date was pulled, and has passed
-    /// since: nothing of the series has aired.
     #[tokio::test]
     async fn a_first_episode_that_never_aired_loses_its_slot() {
         let pool = pool().await;
@@ -728,10 +662,8 @@ mod tests {
         assert!(stamped(&pool, show.id).await.is_empty());
     }
 
-    /// An empty answer on its own wipes nothing: the entry still names a
-    /// next episode (the answer came back short), was read before the
-    /// slots were stamped, is another provider's (which never names
-    /// one), or is not cached at all.
+    /// The entry names a next episode, was read before the stamp, is
+    /// another provider's, or is not cached.
     #[tokio::test]
     async fn an_empty_answer_the_entry_does_not_bear_out_removes_nothing() {
         let pool = pool().await;
@@ -764,8 +696,7 @@ mod tests {
     fn a_refresh_looks_back_a_day_or_the_kept_year() {
         assert_eq!(back_window(false), 1);
         assert_eq!(back_window(true), RETAIN_PAST_DAYS);
-        // What is asked for is never older than what is kept, or the
-        // prune would take it out again in the same sweep.
+        // Never ask older than what is kept, or the prune undoes it.
         assert!(back_window(true) <= RETAIN_PAST_DAYS);
     }
 
@@ -773,18 +704,13 @@ mod tests {
     fn the_past_is_asked_for_in_slices() {
         const DAY: i64 = 86_400;
         let now = 1_800_000_000;
-        // An ordinary sweep is one question.
         assert_eq!(windows(now, 1), vec![(now - DAY, now + 90 * DAY)]);
-        // The kept year is that question and four more, newest first,
-        // each as long as the first, reaching back to the year's edge.
         let wide = windows(now, RETAIN_PAST_DAYS);
         assert_eq!(wide.len(), 5);
         assert_eq!(wide[0], (now - DAY, now + 90 * DAY));
         assert_eq!(wide[1], (now - 92 * DAY, now - DAY + 1));
         assert_eq!(wide[4].0, now - RETAIN_PAST_DAYS * DAY);
         for pair in wide.windows(2) {
-            // Bounds are exclusive: the later slice starts after the
-            // second the earlier one ends before.
             assert_eq!(pair[0].0 + 1, pair[1].1);
             assert!(pair[1].1 - pair[1].0 <= 91 * DAY + 1);
         }

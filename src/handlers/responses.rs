@@ -1,27 +1,9 @@
-//! Shared response helpers — Phase C of the hx-boost rollout plan.
+//! Shared response helpers.
 //!
-//! ## Why this module exists
-//!
-//! Once `hx-boost="true"` lands on `<body>` (Phase D), every plain
-//! `<a>` click and every plain `<form>` submission goes through htmx.
-//! htmx 2.x's default behavior on a 3xx response is to follow it via
-//! `fetch`, then swap the destination's HTML into the form's
-//! `hx-target` (or the boost-default body target). That produces a
-//! nested-page render: the destination renders correctly but ends up
-//! inside the form-target's parent, creating duplicate `<h2>` /
-//! `<nav>` markers and a broken layout.
-//!
-//! The fix is to detect HTMX requests via the `HxRequest` extractor
-//! and return `200 OK` with an `HX-Redirect: <url>` header. htmx
-//! intercepts that header and does a real client-side `window.location`
-//! navigation, which boost then handles correctly. Non-HTMX requests
-//! get the standard 303 so the no-JS progressive-enhancement path
-//! still works.
-//!
-//! Single canonical implementation here keeps the per-handler
-//! boilerplate consistent. Existing per-tab helpers like
-//! `handlers::settings::indexers::error_redirect` were the prototype;
-//! this module collapses them into one shape.
+//! With hx-boost on `<body>`, every link and form goes through htmx, which
+//! follows a 3xx with `fetch` and swaps the destination into the form's
+//! target: a page nested inside a page. So an htmx request gets `200` with
+//! `HX-Redirect` (a real navigation), and a plain request the usual 303.
 
 use std::borrow::Cow;
 
@@ -33,11 +15,9 @@ use axum::response::{IntoResponse, Redirect, Response};
 #[template(path = "not_found.html")]
 struct NotFoundTemplate;
 
-/// The router's fallback: an address no route has. A browser asking
-/// for a page gets one that says so, where it used to get a 404 with
-/// an empty body, a blank tab. Everything else keeps the bare 404: an
-/// API client reads the status, and an htmx request does not swap a
-/// 4xx body in (`noSwap` in `base.html`).
+/// The router's fallback. A browser asking for a page gets a 404 page.
+/// Everything else gets a bare 404: an API client reads the status, and
+/// htmx does not swap a 4xx body in (`noSwap` in `base.html`).
 pub async fn not_found(req: axum::extract::Request) -> Response {
     use askama::Template;
 
@@ -60,14 +40,8 @@ pub async fn not_found(req: axum::extract::Request) -> Response {
         .into_response()
 }
 
-/// HTMX-aware redirect for middleware that holds a [`Request`]
-/// rather than the [`HxRequest`] extractor. Reads the `HX-Request`
-/// header directly. Used by the `require_auth` middleware so a
-/// session-expired boosted nav lands on `/login` cleanly instead
-/// of nesting the login page inside the prior page's layout.
-///
-/// htmx sets `HX-Request: true` on every hx-* / hx-boost request;
-/// any other value (or absent) falls through to the plain 303.
+/// [`htmx_aware_redirect`] for middleware, which has the request rather
+/// than the `HxRequest` extractor. `HX-Request: true` (any case) is htmx.
 pub fn htmx_aware_redirect_from_req(
     req: &axum::http::Request<axum::body::Body>,
     url: &str,
@@ -81,26 +55,13 @@ pub fn htmx_aware_redirect_from_req(
     htmx_aware_redirect(is_htmx, url)
 }
 
-/// HTMX-aware redirect. Returns:
-///   - HTMX request → `200 OK` with `HX-Redirect: <url>` header,
-///     empty body. htmx triggers a real `window.location` navigation
-///     so boosted callers don't try to inline-swap the destination
-///     page's HTML into the requesting form's target.
-///   - Plain request → `303 See Other` with `Location: <url>`. The
-///     no-JS form-POST path still gets a normal redirect.
-///
-/// Use this in every form-POST handler that returns a redirect on
-/// either success or error. Pass `is_htmx` from the `HxRequest`
-/// extractor; pass the absolute path (e.g. `/settings?tab=indexers&err=...`)
-/// as `url`. The url should already be percent-encoded if it contains
-/// query-string values that came from user input.
+/// The redirect every handler uses: `200` with `HX-Redirect` for an htmx
+/// request, `303 See Other` otherwise. `url` is an absolute path with its
+/// query values already percent-encoded.
 pub fn htmx_aware_redirect(is_htmx: bool, url: &str) -> Response {
-    // One value for both answers. A URL the header type refuses is
-    // almost always an ASCII control character (newline, CR, null) the
-    // caller forgot to escape. It surfaces as a 500, which the user
-    // notices and the log names: a header-less 200 would leave a
-    // boosted click stuck on its page. (`Redirect::to` answers such a
-    // URL with a 500 of its own, with no log line.)
+    // A URL the header type refuses (an unescaped control character) is
+    // a logged 500 on both branches: a header-less 200 would leave a
+    // boosted click stuck on its page.
     let url = ascii_url(url);
     let value = match HeaderValue::from_str(&url) {
         Ok(value) => value,
@@ -127,17 +88,10 @@ pub fn htmx_aware_redirect(is_htmx: bool, url: &str) -> Response {
     }
 }
 
-/// `url` with every non-ASCII byte percent-encoded (`%XX`, the bytes
-/// of its UTF-8) and everything else as it is, so a URL that is
-/// already encoded passes through unchanged.
-///
-/// A caller that put a title or a path into a flash message without
-/// encoding it sent raw UTF-8 in the header. The browser hands a
-/// response header to htmx as Latin-1, so `HX-Redirect` arrived as
-/// mojibake, and since `http` 1.6 text holding a non-ASCII character
-/// is not a header value at all (`HeaderValue::from_str`, `parse` and
-/// `TryFrom<&str>` refuse it): both answers became a 500. The encoded
-/// form is the same address.
+/// `url` with every non-ASCII byte percent-encoded and everything else as
+/// it is, so an already encoded URL passes through unchanged. Since `http`
+/// 1.6 non-ASCII text is not a header value, and browsers read headers as
+/// Latin-1 anyway.
 fn ascii_url(url: &str) -> Cow<'_, str> {
     if url.is_ascii() {
         return Cow::Borrowed(url);
@@ -153,18 +107,14 @@ fn ascii_url(url: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `payload` as the value of an `HX-Trigger` header: its JSON with
-/// every character outside printable ASCII written as a `\uXXXX`
-/// escape. Use it for any payload that carries text Ryokan did not
-/// write (a release title, a download client's error).
+/// `payload` as an `HX-Trigger` header value: its JSON with every
+/// character outside printable ASCII written as a `\uXXXX` escape. Use it
+/// for any payload carrying text Ryokan did not write (a release title, a
+/// download client's error).
 ///
-/// A header is bytes, which the browser hands to htmx as Latin-1, so
-/// a Japanese title sent as raw UTF-8 reached the toast as mojibake,
-/// and since `http` 1.6 such text is refused as a header value (the
-/// two Test buttons then fell back to a bare event name and showed an
-/// empty toast). JSON holds non-ASCII only inside strings, where the
-/// escape is the same character, so `event.detail` gets the text as it
-/// was written.
+/// Browsers read headers as Latin-1 and `http` 1.6 refuses non-ASCII
+/// values. JSON holds non-ASCII only inside strings, where the escape is
+/// the same character, so `event.detail` reads back the original text.
 pub fn hx_trigger_value(payload: &serde_json::Value) -> HeaderValue {
     let json = payload.to_string();
     let mut out = String::with_capacity(json.len());
@@ -203,9 +153,6 @@ pub fn trigger_message(message: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
 
-    /// HTMX path: empty body, 200 OK, `HX-Redirect` header carries
-    /// the destination URL. The header value is what htmx reads to
-    /// trigger the client-side navigation.
     #[test]
     fn htmx_aware_redirect_emits_hx_redirect_header_on_htmx_request() {
         let url = "/settings?tab=indexers&err=Save+failed";
@@ -218,8 +165,6 @@ mod tests {
             .to_str()
             .expect("header is ASCII");
         assert_eq!(header, url);
-        // Should NOT carry a Location header; htmx ignores 3xx
-        // responses for hx-* requests.
         assert!(
             resp.headers().get("Location").is_none(),
             "HX-Redirect path must not also set Location — that would \
@@ -227,8 +172,6 @@ mod tests {
         );
     }
 
-    /// Non-HTMX path: standard 303 redirect, `Location` header set.
-    /// Keeps the form-POST progressive-enhancement path working.
     #[test]
     fn htmx_aware_redirect_emits_303_on_plain_request() {
         let url = "/settings?tab=indexers&msg=Saved";
@@ -248,18 +191,10 @@ mod tests {
         );
     }
 
-    /// Edge case: a URL containing an ASCII control character
-    /// (newline, CR, null) — `HeaderValue` rejects those. It should
-    /// never happen via legitimate callers since `urlencoding::encode`
-    /// escapes them, but we don't want the boosted click to silently
-    /// no-op if one slips through, so the helper returns 500 on both
-    /// branches to surface the caller bug visibly.
+    /// A control character the caller forgot to escape is a visible 500,
+    /// not a silent no-op.
     #[test]
     fn htmx_aware_redirect_returns_500_when_url_rejected_by_header_value() {
-        // ASCII LF (0x0A) is rejected by HeaderValue — it's the
-        // CRLF-injection guard in hyper/http. Real-world trigger is
-        // a caller that built a redirect URL by string-concatenating
-        // an unescaped log message.
         let url = "/settings?tab=indexers&err=line1\nline2";
         let resp = htmx_aware_redirect(true, url);
         assert_eq!(
@@ -275,11 +210,8 @@ mod tests {
         );
     }
 
-    /// A URL with raw UTF-8 in it (a title or a path a caller put into
-    /// a flash message unencoded) goes out percent-encoded on both
-    /// branches. Under `http` 1.5 the raw bytes went into the header,
-    /// which htmx read as Latin-1; under 1.6 both branches answered
-    /// 500.
+    /// Raw UTF-8 in a flash message goes out percent-encoded on both
+    /// branches.
     #[test]
     fn a_url_with_non_ascii_text_is_percent_encoded_on_both_branches() {
         let url = "/settings?tab=indexers&err=漢字 failed";
@@ -293,8 +225,6 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(resp.headers().get("Location").unwrap(), encoded);
 
-        // The encoded form is the same address: decoded, the query
-        // holds the text as it was written.
         assert_eq!(urlencoding::decode("%E6%BC%A2%E5%AD%97").unwrap(), "漢字");
     }
 
@@ -308,8 +238,6 @@ mod tests {
         assert_eq!(resp.headers().get("Location").unwrap(), url);
     }
 
-    /// A pin, not a regression test: the plain branch answered 500 for
-    /// such a URL before too, through `Redirect::to`.
     #[test]
     fn a_control_character_is_a_500_on_the_plain_branch_too() {
         let resp = htmx_aware_redirect(false, "/settings?err=line1\nline2");
@@ -335,8 +263,7 @@ mod tests {
         assert!(header.len() < 4096, "{}", header.len());
     }
 
-    /// What the listener gets back from `JSON.parse` is the payload as
-    /// it was built, whatever characters its text holds.
+    /// `JSON.parse` on the header gives back the payload as built.
     #[test]
     fn an_hx_trigger_value_is_ascii_and_reads_back_as_the_payload() {
         let payload = serde_json::json!({
@@ -369,9 +296,6 @@ mod tests {
         );
     }
 
-    /// `htmx_aware_redirect_from_req` reads the `HX-Request` header.
-    /// `true` (case-insensitive) → HX-Redirect path. Anything else
-    /// → 303. Pin both branches.
     #[test]
     fn htmx_aware_redirect_from_req_reads_hx_request_header() {
         let req = axum::http::Request::builder()
@@ -421,9 +345,6 @@ mod not_found_tests {
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
-    /// A browser asking for a page that does not exist gets a page
-    /// that says so (it was a 404 with nothing in it, a blank tab).
-    /// An API client and an htmx request keep the bare status.
     #[tokio::test]
     async fn an_unknown_address_is_a_page_for_a_browser_and_a_bare_404_otherwise() {
         let (status, body) = answer("GET", "/nope", false).await;

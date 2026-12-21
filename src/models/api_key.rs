@@ -1,52 +1,26 @@
-//! Scoped API keys (issue #114).
+//! Scoped API keys: narrow per-integration keys (an iCal subscriber, a
+//! search tool) instead of one full key.
 //!
-//! Multiple per-purpose API keys with scope-based access control. Lets
-//! users hand out narrow keys to integrations (calendar-only key for
-//! an iCal subscriber, search-only key for a Recyclarr-equivalent)
-//! without sharing a full admin key.
+//! `key` is stored in plaintext, like every other integration key in
+//! `config`. Encrypting only this column would protect nothing while
+//! those sit beside it.
 //!
-//! ## Storage
+//! Scopes:
+//! - `calendar`: the iCal feed, `/api/calendar.ics`.
+//! - `search`: search Nyaa (`GET /api/search/page`). Nothing is downloaded.
+//! - `library:read`: `GET /api/library` and `GET /api/library/contains`.
+//! - `library:write`: `POST /api/library/add`.
+//! - `admin`: every other scope. Not a session: it opens the routes some
+//!   scope opens, and no others.
 //!
-//! `key` is the plaintext (UNIQUE-indexed) — same storage shape as
-//! every other Ryokan integration key (`config.sonarr_api_key`,
-//! `config.autobrr_api_key`, `config.jellyfin_api_key`). Encrypting
-//! just this one column would be a defense-in-depth illusion when
-//! those plaintext keys live alongside it in the same DB; consistency
-//! with the rest of the codebase wins over the GitHub-PAT pattern
-//! we briefly tried.
-//!
-//! ## Scopes
-//!
-//! Five scope strings: `calendar` (the iCal feed at
-//! `/api/calendar.ics`), `search` (`GET /api/search/page`),
-//! `library:read` (`GET /api/library` and `GET /api/library/contains`),
-//! `library:write` (`POST /api/library/add`) and `admin`. See
-//! [`ALL_SCOPES`].
-//!
-//! Scope semantics:
-//! - `calendar` — read-only access to the iCal feed.
-//! - `search` — search Nyaa for releases. Nothing is downloaded.
-//! - `library:read` — read-only access to library state: the list of
-//!   series, and whether one is in it.
-//! - `library:write` — library mutation; adding a series so far.
-//! - `admin` — equivalent to holding every other scope. Not a session:
-//!   it opens the routes some scope opens, and no others.
-//!
-//! ## Auth model
-//!
-//! Endpoint wiring is **opt-in default-deny**: a route takes a scoped
-//! key only with a per-scope middleware on it or a row in
-//! [`KEYED_ROUTES`](crate::handlers::scoped_auth::KEYED_ROUTES), the
-//! list of cookie routes that answer a key too. Every other route
-//! stays cookie-only.
+//! Default deny: a route takes a scoped key only with a per-scope
+//! middleware on it or a row in
+//! [`KEYED_ROUTES`](crate::handlers::scoped_auth::KEYED_ROUTES). Every
+//! other route is cookie-only.
 
 use sqlx::{Row, SqlitePool};
 
-/// Every valid scope string. Source-of-truth for both the create-key
-/// modal's checkbox list and the middleware's grant check. Adding a
-/// new scope means adding it here, in the create-key UI's checkbox
-/// row, and in `LogCategory::Auth`'s display copy if it warrants
-/// special-case logging.
+/// Every valid scope string, for the create-key form and the grant check.
 pub const ALL_SCOPES: &[&str] = &[
     "calendar",
     "search",
@@ -55,11 +29,8 @@ pub const ALL_SCOPES: &[&str] = &[
     "admin",
 ];
 
-/// In-memory shape for an `api_keys` row. The plaintext key is NOT a
-/// field here — the caller of [`create`] gets it as the second tuple
-/// element exactly once and is responsible for showing it to the
-/// user; subsequent reads of an [`ApiKey`] row from the DB never
-/// surface the plaintext.
+/// An `api_keys` row without the key itself, which only [`create`] and
+/// [`get_plaintext`] return.
 #[derive(Debug, Clone)]
 pub struct ApiKey {
     pub id: i64,
@@ -71,12 +42,8 @@ pub struct ApiKey {
 }
 
 impl ApiKey {
-    /// `true` when this row's scope set grants access to `required`.
-    /// `admin` is the universal-grant scope; otherwise an exact match
-    /// against the row's scope list. Scope strings are compared
-    /// case-sensitively because they're internal vocabulary
-    /// ([`ALL_SCOPES`]) — case-insensitive compare would imply the
-    /// user-facing UI accepts capitalized variants, which it doesn't.
+    /// Whether an enabled key holds `required` or `admin`. Exact,
+    /// case-sensitive match against [`ALL_SCOPES`] vocabulary.
     pub fn grants(&self, required: &str) -> bool {
         if !self.enabled {
             return false;
@@ -84,21 +51,15 @@ impl ApiKey {
         self.scopes.iter().any(|s| s == "admin" || s == required)
     }
 
-    /// Format `created_at` for the Settings card. UTC, "MMM DD, YYYY
-    /// HH:MM" shape — readable without locale shenanigans, no
-    /// "Loading..." → JS-hydrate flash. Single-user self-hosted PVR;
-    /// the user knows their server's timezone.
+    /// `created_at` for the Settings card, in UTC, rendered on the
+    /// server so the page needs no script to fill it in.
     pub fn created_at_display(&self) -> String {
         format_unix_ts(self.created_at)
     }
 
-    /// Same shape as [`created_at_display`] but with a `"Never"`
-    /// fallback for keys that have never been used (capitalized, as
-    /// the linked account's last sync writes it). Treats `Some(0)`
-    /// as "never" too — `touch_last_used` always writes a real epoch
-    /// timestamp, but a restored backup or a hand-edited row could
-    /// still produce that shape and "Jan 01, 1970 00:00" reads as a
-    /// glitch rather than the intended never-used state.
+    /// Like [`created_at_display`](Self::created_at_display), or
+    /// `"Never"`. `Some(0)` (a restored or hand-edited row) also reads
+    /// "Never" rather than a 1970 date.
     pub fn last_used_display(&self) -> String {
         match self.last_used_at {
             Some(ts) if ts > 0 => format_unix_ts(ts),
@@ -111,29 +72,14 @@ fn format_unix_ts(secs: i64) -> String {
     crate::services::datetime::short_stamp(secs).unwrap_or_default()
 }
 
-/// Generate a 32-byte CSPRNG plaintext key as a 64-char hex string.
-/// Same shape as [`session::generate_token`](super::session) — the
-/// security properties are the same (32 bytes is well above the
-/// 16-byte threshold for "computationally infeasible to brute-force"
-/// against any realistic attacker model).
+/// 32 random bytes as 64 hex characters, like a session token.
 pub fn generate_key() -> String {
     let bytes: [u8; 32] = rand::random();
     hex::encode(bytes)
 }
 
-/// Insert a new API key with the given name + scopes. Returns
-/// `(row_id, plaintext_key)`. The plaintext is also persisted to
-/// the `key` column so the Settings UI's per-card Show button can
-/// surface it later; this matches the storage shape of every other
-/// Ryokan integration key. Duplicate-name is permitted (users may
-/// reasonably want two "iCal subscriber" keys for redundancy);
-/// duplicate plaintext is rejected by the UNIQUE constraint, but
-/// 32-byte CSPRNG output makes collisions astronomically unlikely.
-///
-/// Scope strings are validated against [`ALL_SCOPES`]; an unknown
-/// scope returns an error rather than silently storing it (a typo
-/// in the create-key form would otherwise produce a key that grants
-/// nothing and is hard to debug).
+/// Insert a key and return `(row_id, plaintext_key)`. Names may repeat.
+/// An unknown scope is an error rather than a key that grants nothing.
 pub async fn create(
     db: &SqlitePool,
     name: &str,
@@ -162,12 +108,9 @@ pub async fn create(
     Ok((row.0, plaintext))
 }
 
-/// Read the plaintext key for a given row id. Used by the Settings
-/// UI's per-card Show button (cookie-auth gated through the regular
-/// `require_auth` middleware). Returns `Ok(None)` for a missing row
-/// OR a row with an empty `key` column (upgraders from the previous
-/// hash+encrypted schema have no plaintext available; they need to
-/// delete + recreate to recover the key value).
+/// The plaintext key for the Settings card's Show button. `None` for a
+/// missing row or an empty `key` (a row from the older hashed schema,
+/// which has no plaintext and must be recreated).
 pub async fn get_plaintext(db: &SqlitePool, id: i64) -> Result<Option<String>, String> {
     let row: Option<(String,)> = sqlx::query_as("SELECT key FROM api_keys WHERE id = ?")
         .bind(id)
@@ -177,10 +120,7 @@ pub async fn get_plaintext(db: &SqlitePool, id: i64) -> Result<Option<String>, S
     Ok(row.and_then(|(k,)| if k.is_empty() { None } else { Some(k) }))
 }
 
-/// Read every row in the `api_keys` table, sorted newest-first. Used
-/// by the Settings → API Keys tab to render the list. Doesn't expose
-/// the hash — the model layer knows the column shape but the UI has
-/// no use for it.
+/// Every key, newest first.
 pub async fn list(db: &SqlitePool) -> Result<Vec<ApiKey>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, name, scopes, created_at, last_used_at, enabled \
@@ -192,13 +132,10 @@ pub async fn list(db: &SqlitePool) -> Result<Vec<ApiKey>, sqlx::Error> {
     Ok(rows.into_iter().map(parse_row).collect())
 }
 
-/// Look up a key by its plaintext form. Returns `None` for a missing
-/// row or a row with `enabled = 0` (disabled keys behave identically
-/// to deleted keys from the request path's POV). The compare happens
-/// via SQL on a UNIQUE-indexed column — no constant-time concern
-/// because the key string is the unforgeable secret: a timing oracle
-/// on the lookup leaks at most "this key exists in the DB," which
-/// is the same answer a successful-vs-failed response conveys.
+/// The enabled key with this plaintext. A disabled key is treated as
+/// deleted. The SQL index lookup is not constant-time, which is fine: a
+/// timing oracle leaks at most whether the key exists, the same thing
+/// the response says.
 ///
 /// A sanitized backup's placeholder (`[REDACTED-key-1]`) is never a key,
 /// even where a database still holds one: anyone can guess it.
@@ -220,11 +157,8 @@ pub async fn lookup_by_plaintext(
     Ok(row.map(parse_row))
 }
 
-/// Stamp `last_used_at` after a successful request match. Best-effort:
-/// callers ignore failures here so a DB hiccup on the audit-trail
-/// side doesn't kill an otherwise-valid request. Called from the
-/// `require_scope` middleware after the scope check passes, before
-/// running the inner handler.
+/// Stamp `last_used_at`. Callers ignore a failure rather than fail the
+/// request.
 pub async fn touch_last_used(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE api_keys SET last_used_at = strftime('%s', 'now') WHERE id = ?")
         .bind(id)
@@ -233,8 +167,7 @@ pub async fn touch_last_used(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error
     Ok(())
 }
 
-/// Delete a key by id. Idempotent — already-deleted id returns Ok with
-/// zero rows affected. Used by the Settings → API Keys delete button.
+/// Delete a key by id. A missing id is not an error.
 pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM api_keys WHERE id = ?")
         .bind(id)
@@ -243,11 +176,7 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Toggle the `enabled` flag. Used by the Settings → API Keys tab so
-/// users can revoke a key without losing its name/scopes/history (re-
-/// enabling restores the row immediately). A disabled key still
-/// occupies the UNIQUE(key_hash) slot — there's no resurrection-via-
-/// re-create concern.
+/// Revoke or restore a key without losing its name, scopes or history.
 pub async fn set_enabled(db: &SqlitePool, id: i64, enabled: bool) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE api_keys SET enabled = ? WHERE id = ?")
         .bind(if enabled { 1_i64 } else { 0_i64 })
@@ -257,11 +186,8 @@ pub async fn set_enabled(db: &SqlitePool, id: i64, enabled: bool) -> Result<(), 
     Ok(())
 }
 
-/// Common row → struct conversion. JSON parse failure on `scopes`
-/// falls back to an empty list rather than dropping the row entirely
-/// — a malformed `scopes` column shouldn't make a key disappear from
-/// the Settings list, just render with no scope badges so the user
-/// can delete it manually.
+/// Malformed `scopes` JSON reads as no scopes, so the key still shows in
+/// Settings and can be deleted.
 fn parse_row(row: sqlx::sqlite::SqliteRow) -> ApiKey {
     let scopes_json: String = row.try_get("scopes").unwrap_or_default();
     let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
@@ -316,12 +242,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_plaintext_returns_none_for_upgrader_row_with_empty_key() {
-        // Upgraders from the previous hash+encrypted schema get the
-        // new `key` column with the default empty string — there's
-        // no plaintext to recover for those rows. Pin that
-        // get_plaintext returns Ok(None), distinct from "row not
-        // found," so the handler can surface a "rotate to recover"
-        // message rather than a generic 404.
+        // A row from the older hashed schema has an empty `key`.
         let pool = in_memory_pool().await;
         let (id, _) = create(&pool, "Test", &["calendar".to_string()])
             .await
@@ -366,9 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn lookup_skips_disabled_key() {
-        // Disabled keys behave identically to deleted keys from the
-        // middleware's POV — pin the contract so flipping enabled
-        // can't be a silent half-revoke.
+        // Disabling must be a full revoke.
         let pool = in_memory_pool().await;
         let (id, plaintext) = create(&pool, "Cal", &["calendar".to_string()])
             .await
@@ -408,9 +327,6 @@ mod tests {
 
     #[tokio::test]
     async fn grants_admin_satisfies_any_scope() {
-        // admin is the universal-grant scope. Pin it so a future
-        // refactor that special-cases scope strings doesn't quietly
-        // break the all-access semantics.
         let key = ApiKey {
             id: 1,
             name: "A".into(),
@@ -441,10 +357,8 @@ mod tests {
 
     #[tokio::test]
     async fn grants_returns_false_when_disabled() {
-        // Defense-in-depth: even though `lookup_by_plaintext` filters
-        // disabled rows, callers that hold an `ApiKey` from another
-        // path (tests, in-flight reload) should still see the
-        // disabled flag honored.
+        // `lookup_by_plaintext` filters disabled rows too; this holds for
+        // a key obtained any other way.
         let key = ApiKey {
             id: 1,
             name: "A".into(),
@@ -462,7 +376,6 @@ mod tests {
         let (id, _) = create(&pool, "Cal", &["calendar".to_string()])
             .await
             .unwrap();
-        // Initially NULL.
         let initial: Option<i64> =
             sqlx::query_scalar("SELECT last_used_at FROM api_keys WHERE id = ?")
                 .bind(id)
@@ -506,10 +419,8 @@ mod tests {
         let (a, _) = create(&pool, "first", &["calendar".to_string()])
             .await
             .unwrap();
-        // Force a measurable gap so ORDER BY created_at DESC
-        // produces a stable result on fast SQLite — without the
-        // sleep, both rows can land in the same epoch second and
-        // the ORDER BY tiebreaker is undefined.
+        // `created_at` has one-second resolution; same-second rows have
+        // no defined order.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let (b, _) = create(&pool, "second", &["library:read".to_string()])
             .await
@@ -522,7 +433,6 @@ mod tests {
 
     #[test]
     fn generate_key_produces_distinct_values() {
-        // 32 bytes of CSPRNG; collision is astronomically unlikely.
         let a = generate_key();
         let b = generate_key();
         assert_ne!(a, b);

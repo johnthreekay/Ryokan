@@ -1,11 +1,9 @@
-//! Outcome projection for the manual-import preview (#122): given a
-//! matched [`SeriesGroup`] and the library's current state, what would
-//! the import do to each file?
+//! Outcome projection for the manual-import preview: what the import would
+//! do to each file of a matched [`SeriesGroup`], given the library's state.
 //!
-//! Pure functions over the session. The wizard renders one card per
-//! group from a [`GroupView`]; the override controls mutate the group
-//! and re-project. Nothing here touches the disk beyond the
-//! folder-collision check the caller feeds in.
+//! The wizard renders one card per group from a [`GroupView`]; override
+//! controls change the group and project again. The only disk access is
+//! the destination-collision check on existing folders.
 
 use std::collections::HashSet;
 
@@ -16,11 +14,11 @@ use crate::services::{media, naming, post_processing, source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupKind {
-    /// AL match, not in the library: the import creates the series.
+    /// AniList match, not in the library: the import creates the series.
     New,
-    /// AL match that resolves to a tracked series.
+    /// AniList match that resolves to a tracked series.
     Merge,
-    /// AL had nothing (or the search failed).
+    /// No match (or the search failed).
     NoMatch,
     /// The user excluded the whole group.
     Skipped,
@@ -62,13 +60,12 @@ pub enum FileStatus {
     NoEpisodeNumber,
     /// Unticked by the user.
     Deselected,
-    /// The group has no AL match.
+    /// The group has no match.
     Unmatched,
     /// The group is skipped.
     Skipped,
-    /// A different file already sits at the destination path and
-    /// Ryokan has no tag for it (a drop-in, or a folder scanned
-    /// twice). Never overwritten: that would bypass the recycle bin.
+    /// An untagged file already sits at the destination. Never overwritten:
+    /// that would bypass the recycle bin.
     AlreadyOnDisk,
     /// The name marks a special (`OVA 01`) of a TV series: it goes to
     /// the Specials folder as `S00Exx`, with no episode row.
@@ -129,18 +126,15 @@ pub struct FileView {
     pub file_name: String,
     /// `E07`, or `-` when no episode number parsed.
     pub episode_label: String,
-    /// `was E18` when the TMDB mapping renumbered the file. Empty
-    /// otherwise.
+    /// `was E18` when the file was renumbered, else empty.
     pub episode_note: String,
     pub quality_label: String,
-    /// What Ryokan holds for this episode already, for the Replace /
-    /// Already-have rows. Empty otherwise.
+    /// What Ryokan already holds, for the Replace and Already-have rows.
     pub existing_quality: String,
     pub status: FileStatus,
     pub status_class: &'static str,
     pub status_label: &'static str,
-    /// Projected destination under the media root. Empty when nothing
-    /// would be written.
+    /// Destination under the media root, empty when nothing is written.
     pub dest: String,
     pub selected: bool,
     pub size: String,
@@ -168,9 +162,8 @@ pub struct GroupCounts {
 }
 
 impl GroupCounts {
-    /// Files that will be written: imports, replacements, and specials
-    /// (which go to the Specials folder). Matches `FileStatus::writes`,
-    /// so the footer's file count and byte total agree.
+    /// Files that will be written (imports, replacements, specials), by
+    /// `FileStatus::writes` like the byte total.
     pub fn writes(&self) -> usize {
         self.import + self.replace + self.special
     }
@@ -179,12 +172,11 @@ impl GroupCounts {
 #[derive(Clone, Debug)]
 pub struct GroupView {
     pub kind: GroupKind,
-    /// Folder under the media root the files would land in. For a new
-    /// series this is the auto-generated name (suffixed on collision).
+    /// Folder under the media root the files land in (for a new series,
+    /// the generated name, suffixed on collision).
     pub folder_name: String,
-    /// The plain name is taken, by another series row or by a folder
-    /// under the media root that no series row owns, so the import
-    /// would suffix.
+    /// The plain name is taken (by another series row or an unowned folder),
+    /// so the import suffixes it.
     pub folder_collision: bool,
     pub files: Vec<FileView>,
     pub counts: GroupCounts,
@@ -199,8 +191,7 @@ pub struct ProjectionContext<'a> {
     pub disk_folders: &'a HashSet<String>,
     /// `config.title_language`.
     pub title_pref: &'a str,
-    /// Naming templates (#124): the folder a new series gets and the
-    /// season folder every file lands in.
+    /// Naming templates: a new series' folder and the season folder.
     pub series_folder_format: &'a str,
     pub season_folder_format: &'a str,
     /// The episode-file template, for a file renamed on import
@@ -208,9 +199,8 @@ pub struct ProjectionContext<'a> {
     pub episode_file_format: &'a str,
 }
 
-/// The folder name `series::upsert` would generate for an AL entry:
-/// the series-folder template in the preferred title language, so the
-/// preview shows the folder the import actually creates.
+/// The folder name `series::upsert` would generate for an entry: the
+/// series-folder template in the preferred title language.
 pub fn default_folder_name(
     entry: &crate::services::anilist::AnimeEntry,
     ctx: &ProjectionContext<'_>,
@@ -238,7 +228,7 @@ fn group_names(group: &SeriesGroup) -> naming::SeriesNames<'_> {
     }
 }
 
-/// The season folder a group's files land in (#124).
+/// The season folder a group's files land in.
 pub fn season_folder_name(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> String {
     naming::season_folder(
         ctx.season_folder_format,
@@ -249,12 +239,10 @@ pub fn season_folder_name(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> S
 }
 
 /// The name an episode file is imported under: its own, unless that no
-/// longer reads as the episode it is filed as. Absolute and TMDB-numbered
-/// files are renumbered into the AniList entry's numbering (Part 2's
-/// `SPY x FAMILY - 13` is its episode 1), and every later disk check
-/// reads the name: kept as it was, an upgrade, a replace or "Delete
-/// file" of episode 13 took that file and left the real one. Such a
-/// file gets the episode template's name, as a grab's import would.
+/// longer reads as the episode it is filed as. A renumbered file (Part 2's
+/// `SPY x FAMILY - 13` is its episode 1) gets the episode template's name,
+/// because every later disk check reads the name, and an upgrade or delete
+/// of episode 13 would otherwise take this file.
 pub fn import_file_name(
     f: &CandidateFile,
     names: &naming::SeriesNames<'_>,
@@ -294,9 +282,9 @@ pub fn import_file_name(
     naming::episode_file(episode_file_format, &ctx).file_name
 }
 
-/// A folder name that collides with nothing: the plain name when it is
-/// free (or owned by a series row, which is a merge not a collision),
-/// otherwise ` (2)`, ` (3)`, ... Returns whether a suffix was needed.
+/// A folder name that collides with nothing: the plain name when free (or
+/// owned by a series row, which is a merge), else ` (2)`, ` (3)`, ...
+/// Returns whether a suffix was needed.
 pub fn unique_folder_name(base: &str, ctx: &ProjectionContext<'_>) -> (String, bool) {
     let taken = |name: &str| ctx.disk_folders.contains(name) && !ctx.owned_folders.contains(name);
     if !taken(base) {
@@ -311,13 +299,11 @@ pub fn unique_folder_name(base: &str, ctx: &ProjectionContext<'_>) -> (String, b
     (format!("{base} ({})", ctx.disk_folders.len() + 2), true)
 }
 
-/// The folder a new series' files land in, as the import picks it:
-/// `series::upsert` first gives the row a name no other series row has
-/// (`base (year)`, `base (2)`, ...), then [`unique_folder_name`] steps
-/// around a stranger folder on disk. [`unique_folder_name`] alone reads
-/// another row's folder as a merge target, so the preview showed (and
-/// ran its "Already on disk" checks in) that series' folder while the
-/// files went to the suffixed one. Returns whether either step suffixed.
+/// The folder a new series' files land in, picked as the import picks it:
+/// `series::upsert`'s name no other row has (`base (year)`, `base (2)`,
+/// ...), then [`unique_folder_name`] around a stranger folder on disk.
+/// [`unique_folder_name`] alone would treat another row's folder as a
+/// merge target. Returns whether either step suffixed.
 fn new_series_folder_name(
     entry: &crate::services::anilist::AnimeEntry,
     ctx: &ProjectionContext<'_>,
@@ -337,10 +323,8 @@ fn new_series_folder_name(
     (folder, suffixed)
 }
 
-/// `E18`, `E05-E06` for a file holding several episodes (issue #246),
-/// or `-` with no episode number. No season in the label: each AniList
-/// season is its own series in Ryokan with its own E1..En, and the
-/// card's season chip says which one this group is.
+/// `E18`, `E05-E06` for several episodes, or `-`. No season: each AniList
+/// season is its own series, and the card's chip names it.
 pub fn episode_label(episode: Option<i32>, count: i32) -> String {
     match episode {
         Some(e) if count > 1 => format!("E{:02}-E{:02}", e, e + count - 1),
@@ -349,9 +333,7 @@ pub fn episode_label(episode: Option<i32>, count: i32) -> String {
     }
 }
 
-/// Destination for the preview, relative to the media root: every
-/// file lands under it, so repeating the root on every row is noise.
-/// The import job builds the absolute path itself.
+/// Destination for the preview, relative to the media root.
 fn dest_for(media_root: &str, folder: &str, season_folder: &str, file_name: &str) -> String {
     if media_root.is_empty() || folder.is_empty() {
         return String::new();
@@ -360,13 +342,10 @@ fn dest_for(media_root: &str, folder: &str, season_folder: &str, file_name: &str
 }
 
 /// The files of a group that hold an episode another of its files is
-/// taken for. Two copies of one episode (a 720p and a 1080p, a `05`
-/// and a `05v2`, a loose file beside a `Season 1/` one) both read
-/// Import while duplicates were told apart by destination name alone,
-/// and the series ended up with two files for the episode. The better
-/// copy is taken (quality, or the same quality in a newer revision),
-/// else the first; a file loses when any episode it holds is taken by
-/// one it does not beat.
+/// taken for, so two copies of one episode (720p and 1080p, `05` and
+/// `05v2`) don't both import. The better copy wins (quality, then
+/// revision), else the first; a file loses when any episode it holds is
+/// taken by one it does not beat.
 fn episode_losers(group: &SeriesGroup, tv: bool) -> HashSet<usize> {
     let mut holder: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
     let mut losers: HashSet<usize> = HashSet::new();
@@ -453,15 +432,13 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                     } else if f.episode.is_none() {
                         FileStatus::NoEpisodeNumber
                     } else if f.special && picked.is_some_and(|e| media::is_tv_format(&e.format)) {
-                        // An OVA / SP file for a TV entry: not one of its
-                        // episodes, so no tag lookup and no replace
-                        // decision; it lands in the Specials folder.
+                        // A TV entry's special: no tag lookup or replace
+                        // decision, it goes to the Specials folder.
                         FileStatus::Special
                     } else {
                         let first = f.episode.unwrap_or_default();
                         let tags = group.existing.as_ref().map(|e| &e.tags);
-                        // A pin on any episode the file holds (issue #246)
-                        // pins the file.
+                        // A pin on any episode the file holds pins it.
                         let pinned = tags.is_some_and(|tags| {
                             (first..first + f.episode_count.max(1))
                                 .any(|n| tags.get(&n).is_some_and(|t| t.manual_override))
@@ -483,10 +460,9 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                                 } else {
                                     let incoming =
                                         source::classify_release_sync(&f.file_name, None);
-                                    // Quality, or the same quality as a
-                                    // newer revision (`05v2` beside an
-                                    // imported `05`). No group rule here:
-                                    // the user reviews the preview.
+                                    // Quality, or the same quality in a
+                                    // newer revision. No group rule: the
+                                    // user reviews the preview.
                                     if source::is_valid_upgrade(&t.classification, &incoming)
                                         || source::upgrade_policy::is_revision_upgrade(
                                             &t.classification,
@@ -590,7 +566,7 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
     }
 }
 
-/// Display title for an AL entry in the user's preferred language.
+/// Display title for an entry in the user's preferred language.
 pub fn entry_title<'a>(entry: &'a crate::services::anilist::AnimeEntry, pref: &str) -> &'a str {
     pick_title(
         pref,
@@ -828,9 +804,8 @@ mod tests {
 
     #[test]
     fn a_new_series_never_lands_in_another_series_folder() {
-        // Another series row owns `Show` (a remake sharing the title).
-        // `series::upsert` gives the new row `Show (2020)`, so that is
-        // where the files go and where "Already on disk" must look.
+        // Another row owns `Show`, so the new row gets `Show (2020)` and
+        // "Already on disk" must look there.
         let owned: HashSet<String> = ["show".to_string()].into_iter().collect();
         let disk: HashSet<String> = ["Show".to_string()].into_iter().collect();
         let g = group(
@@ -942,8 +917,7 @@ mod tests {
             .join("a")
             .join("[G] Show - 03 [BD 1080p].mkv");
         // The same name in another folder of the source: both read as
-        // episode 3. (One filed as another episode would be renamed for
-        // it, `import_file_name`, and not collide.)
+        // episode 3.
         let mut f3b = file("[G] Show - 03 [BD 1080p].mkv", Some(3));
         f3b.path = tmp
             .path()
@@ -998,9 +972,7 @@ mod tests {
 
     #[test]
     fn two_files_for_one_episode_import_once() {
-        // Duplicates were told apart by destination name only: a 720p
-        // and a 1080p copy of one episode both read Import, and the
-        // series ended up with two files for it.
+        // A 720p and a 1080p copy of one episode don't both import.
         let tmp = tempfile::tempdir().unwrap();
         let media_s = tmp.path().to_string_lossy().into_owned();
         let none: HashSet<String> = HashSet::new();
@@ -1046,10 +1018,8 @@ mod tests {
 
     #[test]
     fn a_special_and_an_episode_may_share_a_file_name() {
-        // The taken-names set is keyed by destination folder: a
-        // `Specials/` file and a `Season 01/` file with the same name
-        // both write, and only a second file bound for the same
-        // folder is a duplicate.
+        // Names are taken per destination folder: a `Specials/` file and a
+        // `Season 01/` file with one name both write.
         let owned = HashSet::new();
         let disk = HashSet::new();
         let ctx = ProjectionContext {

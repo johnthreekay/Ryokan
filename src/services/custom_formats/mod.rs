@@ -1,28 +1,13 @@
-//! Sonarr-v4-compatible Custom Formats.
+//! Sonarr-v4-compatible Custom Formats: a bundle of specifications that
+//! either matches a release (adding the format's score) or doesn't.
+//! Sonarr's JSON shape and match semantics, plus one Ryokan-only spec
+//! (`Ryokan.SeaDexBestSpecification`), namespaced so it can be told
+//! apart on export.
 //!
-//! A Custom Format is a user-authored bundle of specifications that
-//! either matches a release (CF score adds to the candidate's total)
-//! or doesn't. Ryokan's CF model is a strict subset of Sonarr v4's —
-//! same JSON shape, same match semantics — with a single Ryokan-only
-//! addition (`Ryokan.SeaDexBestSpecification`) surfaced via the
-//! `Ryokan.` namespace so Sonarr-safe exports can detect and skip it.
-//!
-//! This module owns the parser, the per-candidate evaluator, and the
-//! DB-backed startup loader. It does **not** own cache invalidation or
-//! the `AppState` plumbing — Phase 5 wires the compiled-CF cache onto
-//! `AppState` and adds `rebuild_cf_cache`, and Phase 6 plugs
-//! `total_cf_score` into the three `auto_search.rs` call sites.
-//!
-//! The critical piece of correctness here is §5.7 of the plan: the
-//! match rule is NOT "all specs true" — it's group-by-type DidMatch
-//! with a subtle required-hard-fail rule. See [`evaluate`] and the
-//! worked examples in its unit tests for the exact semantics.
+//! The match rule is not "all specs true": specs are grouped by type,
+//! with a required-spec rule. See [`evaluate`].
 
-// A handful of spec fields (negate, required, source's raw Sonarr int)
-// are parsed but not read by the current evaluator path — they're
-// preserved so round-trip export matches Sonarr byte-for-byte and the
-// semantics stay visible in the debugger. Scope the allow narrowly to
-// this file rather than annotating each struct field.
+// Some parsed fields are kept only so the data round-trips like Sonarr's.
 #![allow(dead_code)]
 
 use std::collections::HashSet;
@@ -40,10 +25,6 @@ mod parser;
 pub use evaluator::{evaluate, total_cf_score_for_release, total_cf_score_with_breakdown};
 pub use parser::compile_from_json;
 
-// ───────────────────────────────────────────────────────────────────────────
-// Types
-// ───────────────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone)]
 pub struct CompiledCustomFormat {
     pub id: i64,
@@ -52,10 +33,8 @@ pub struct CompiledCustomFormat {
     pub specs: Vec<CompiledSpec>,
 }
 
-/// Every spec variant carries both `negate` and `required`, matching
-/// Sonarr's `ICustomFormatSpecification` interface. `required` is
-/// consumed by the group-by-type DidMatch rule in [`evaluate`] (§5.7),
-/// not inside the per-spec kernel.
+/// `required` is read by [`evaluate`]'s group rule, not the per-spec
+/// kernel.
 #[derive(Debug, Clone)]
 pub struct CompiledSpec {
     pub kind: SpecKind,
@@ -78,23 +57,17 @@ pub enum SpecKind {
     Resolution {
         value: Resolution,
     },
-    /// Stores Sonarr's raw `QualitySource` integer (see plan §4.5).
-    /// Dispatch happens inside `evaluate_spec_kernel` — one branch per
-    /// supported Sonarr int, with `2` (TelevisionRaw) rejected at parse
-    /// time.
+    /// Sonarr's raw `QualitySource` integer. `2` (TelevisionRaw) is
+    /// refused at parse time.
     Source {
         sonarr_value: u8,
     },
-    /// Ryokan-only: matches when the candidate's info_hash is in the
-    /// SeaDex "best" hash set for the current anilist_id. Namespaced
-    /// as `Ryokan.SeaDexBestSpecification` in exported JSON.
+    /// Ryokan-only: the candidate's info hash is a SeaDex "best" pick.
     SeaDexBest,
 }
 
 impl SpecKind {
-    /// Group-by-type discriminator used by [`evaluate`]. Two specs
-    /// belong to the same group iff this returns the same value.
-    /// Mirrors Sonarr's `.GroupBy(t => t.GetType())`.
+    /// [`evaluate`]'s group key, Sonarr's `.GroupBy(t => t.GetType())`.
     pub fn type_tag(&self) -> u8 {
         match self {
             SpecKind::ReleaseTitle { .. } => 1,
@@ -107,36 +80,19 @@ impl SpecKind {
     }
 }
 
-/// Evaluation context threaded through [`evaluate`] / [`total_cf_score`].
-///
-/// Holds borrowed references to the candidate, its classification, and
-/// the (possibly empty) set of SeaDex best hashes for the current
-/// anilist_id. Lifetimes keep everything non-allocating on the per-
-/// candidate path.
 pub struct EvalContext<'a> {
     pub result: &'a SearchResult,
     pub classification: &'a ClassificationResult,
-    /// Lowercased info hashes that SeaDex has flagged as `isBest` for
-    /// the current anilist_id. Empty when SeaDex is disabled, the entry
-    /// is missing, or `pick_best` rejected every candidate.
+    /// Lowercased SeaDex "best" hashes for the series. Empty when SeaDex
+    /// is off or has no entry.
     pub seadex_hashes: &'a HashSet<String>,
 }
 
-/// Shared cache container — an `RwLock` around an `Arc<Vec<...>>` so
-/// evaluation code can cheap-clone the inner `Arc` and release the read
-/// lock before iterating over candidates. Phase 5 adds a field of this
-/// type to `AppState`; this alias is declared here so both sides agree
-/// on the shape.
+/// Readers clone the inner `Arc` and release the lock before scoring.
 pub type CompiledCfCache = Arc<RwLock<Arc<Vec<CompiledCustomFormat>>>>;
 
-// ───────────────────────────────────────────────────────────────────────────
-// DB-backed startup loader
-// ───────────────────────────────────────────────────────────────────────────
-
-/// Load every CF row, join its V1-profile score, and compile each one.
-/// A CF that fails to parse is logged at WARN and skipped; the rest of
-/// the set still loads. Phase 5 wraps the returned Vec in an `Arc` and
-/// stashes it on `AppState` at startup.
+/// Load and compile every Custom Format with its profile-1 score. One
+/// that fails to parse is logged and skipped.
 pub async fn load_compiled_cfs(db: &SqlitePool) -> Vec<CompiledCustomFormat> {
     let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
         r#"
@@ -165,14 +121,8 @@ pub async fn load_compiled_cfs(db: &SqlitePool) -> Vec<CompiledCustomFormat> {
         .collect()
 }
 
-/// Re-run `load_compiled_cfs` and atomically swap the compiled set into
-/// the shared `CompiledCfCache`. Callers take the write lock only long
-/// enough to replace the inner `Arc`; readers on the scoring hot path
-/// clone the `Arc` out under the read lock and then release it — so a
-/// reader arriving mid-swap blocks for at most the duration of the Arc
-/// replacement (microseconds) before returning a consistent snapshot.
-/// Used by the Custom Formats settings page after any create / update /
-/// delete / import.
+/// Reload and swap the compiled set into the cache. The write lock is
+/// held only for the swap.
 pub async fn rebuild_cf_cache(cache: &CompiledCfCache, db: &SqlitePool) {
     // One rebuild at a time, from the table read to the swap, so the
     // rebuild of an earlier save never swaps in after a later one's
@@ -183,11 +133,8 @@ pub async fn rebuild_cf_cache(cache: &CompiledCfCache, db: &SqlitePool) {
     *cache.write().await = fresh;
 }
 
-/// `true` if any compiled CF contains a `SeaDexBest` spec. Used to
-/// suppress the hardcoded SeaDex score boost when the user has opted
-/// into controlling that boost themselves through a Custom Format —
-/// otherwise a candidate on SeaDex would earn both the CF score and
-/// the hardcoded `SEADEX_SCORE_BOOST` bump, which is double counting.
+/// Whether any Custom Format has a `SeaDexBest` spec. One suppresses the
+/// fixed `SEADEX_SCORE_BOOST`, so a pick is never counted twice.
 pub fn has_seadex_cf(cfs: &[CompiledCustomFormat]) -> bool {
     cfs.iter().any(|cf| {
         cf.specs
@@ -196,13 +143,7 @@ pub fn has_seadex_cf(cfs: &[CompiledCustomFormat]) -> bool {
     })
 }
 
-// ───────────────────────────────────────────────────────────────────────────
-// Shared test helpers
-// ───────────────────────────────────────────────────────────────────────────
-//
-// Used by the `tests` modules in both `parser.rs` and `evaluator.rs`.
-// Kept here so the two test sides share one construction style for
-// `SearchResult` / `ClassificationResult` / `EvalContext` fixtures.
+// Fixtures shared by the parser and evaluator tests.
 
 #[cfg(test)]
 pub(super) mod test_helpers {

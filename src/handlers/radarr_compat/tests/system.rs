@@ -1,6 +1,5 @@
-//! Radarr shim response-shape snapshots. Parallel to the Sonarr
-//! system tests — same philosophy: pin the JSON shape with `insta`
-//! so a silent drift breaks CI instead of Seerr.
+//! Radarr shim response shapes, pinned with `insta` so a drift breaks CI
+//! instead of Seerr.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -64,10 +63,8 @@ async fn root_folder_list_snapshot_with_default_media_root() {
     let state = build_test_app_state(db, None);
     let app = radarr_router(state);
     let body = get_json(app, "/radarr/api/v3/rootfolder").await;
-    // Radarr's RootFolder has a DIFFERENT shape than Sonarr's
-    // (accessible: bool instead of totalSpace etc.). Snapshotting
-    // here fences that distinction — a refactor that accidentally
-    // unified the two would break Seerr's Radarr integration.
+    // Radarr's RootFolder differs from Sonarr's (`accessible` rather than
+    // `totalSpace`); unifying the two would break Seerr's Radarr side.
     insta::assert_json_snapshot!("radarr_root_folder", body);
 }
 

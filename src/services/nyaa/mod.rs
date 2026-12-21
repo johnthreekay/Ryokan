@@ -5,15 +5,8 @@ use tokio::sync::Semaphore;
 
 const NYAA_BASE_DEFAULT: &str = "https://nyaa.si";
 
-/// Nyaa scrape origin, with a `RYOKAN_NYAA_API_BASE` override the same
-/// shape as `RYOKAN_ANILIST_API_BASE` / `JIKAN_API_BASE`. Re-read on
-/// every call rather than cached so wiremock fixtures can flip it
-/// per-fixture without process restart; the env-var lookup is
-/// sub-microsecond and dwarfed by the network round-trip that follows.
-///
-/// Production should leave this unset. Test-only — keeps Nyaa as the
-/// "protected hot path" CLAUDE.md flags by adding a seam at the URL
-/// builder rather than refactoring Nyaa into a generic Indexer trait.
+/// Nyaa's origin. `RYOKAN_NYAA_API_BASE` is a test-only override, re-read
+/// on every call so each wiremock fixture can set its own.
 pub(super) fn nyaa_base() -> String {
     std::env::var("RYOKAN_NYAA_API_BASE")
         .ok()
@@ -21,16 +14,10 @@ pub(super) fn nyaa_base() -> String {
         .unwrap_or_else(|| NYAA_BASE_DEFAULT.to_string())
 }
 
-/// Process-global `reqwest::Client` for Nyaa search requests. A fresh
-/// `Client` per search throws away keep-alive connections and forces a
-/// new TLS handshake every call — Nyaa gets hit many times a minute
-/// between RSS sync, auto-search, upgrade sweeps, and interactive
-/// search, and the per-request client was needless overhead. A 30-second
-/// per-call timeout caps the damage from a single hung connection so
-/// the outer RSS/upgrade-search timeouts aren't the only backstop.
-/// Redirects are followed only within the host they started on, and
-/// bodies are read through `http_body::read_capped`: SeaDex hands this
-/// client view-page URLs, and Nyaa itself is a third party.
+/// Shared client for every Nyaa request, with a 30 s timeout per call.
+/// Redirects are followed only on the same host and bodies are read
+/// through `http_body::read_capped`: SeaDex hands this client view-page
+/// URLs, and Nyaa itself is a third party.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
@@ -67,11 +54,10 @@ const VIEW_BODY_CAP: usize = 2 << 20;
 
 /// The Nyaa listing page (`<nyaa base>/view/<id>`) for `link`, or `None`
 /// when `link` is not one. Accepts the page itself, `/torrent/<id>`, and
-/// `/download/<id>.torrent` (the Nyaa RSS `<link>`). Links come from
-/// search results, feeds, indexers and SeaDex, and fetching one that
-/// merely contained `nyaa.si/view/` (`https://evil.example/?nyaa.si/view/1`)
-/// let a third party point Ryokan at any address on its network. Only
-/// the Nyaa origin (`RYOKAN_NYAA_API_BASE` in tests) passes.
+/// `/download/<id>.torrent` (the Nyaa RSS `<link>`). Only the Nyaa origin
+/// passes: links come from feeds, indexers and SeaDex, and matching a
+/// mere `nyaa.si/view/` substring (`https://evil.example/?nyaa.si/view/1`)
+/// would let a third party point Ryokan at any address on its network.
 pub(crate) fn view_page_url(link: &str) -> Option<String> {
     view_page_url_on(&nyaa_base(), link)
 }
@@ -99,31 +85,17 @@ pub(crate) fn view_page_url_on(base: &str, link: &str) -> Option<String> {
     Some(format!("{}/view/{id}", base.as_str().trim_end_matches('/')))
 }
 
-/// Process-global concurrency cap for outbound Nyaa HTTP requests. Every
-/// `search` / `fetch_view_page` call must acquire a permit before firing
-/// its request, so the total in-flight count across the entire process
-/// never exceeds `NYAA_MAX_CONCURRENCY` regardless of how many
-/// auto-search / RSS-sync / upgrade-sweep callers are running
-/// concurrently. Two permits is the sweet spot — one is no-gain vs.
-/// today's sequential behavior, and anything ≥ 5 has tripped
-/// Cloudflare on nyaa.si in past reports. Two roughly doubles
-/// single-search throughput while staying well under every known
-/// rate-limit anecdote.
-///
-/// The permit is acquired INSIDE `search` / `fetch_view_page` rather
-/// than at the caller site so every outbound request goes through it,
-/// including the description-body fetcher in `source_description` and
-/// the SeaDex-view-URL fetcher. A caller-side semaphore would be easy
-/// to forget on a new code path; here it's unmissable.
+/// Process-wide cap on Nyaa requests in flight. Five or more have
+/// tripped Cloudflare on nyaa.si; two roughly doubles throughput over
+/// one. The permit is taken inside `search` / `fetch_view_page`, not by
+/// callers, so no request path can skip it.
 pub const NYAA_MAX_CONCURRENCY: usize = 2;
 static NYAA_CONCURRENCY: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(NYAA_MAX_CONCURRENCY));
 
-/// Buffer size for callers running queries through
-/// `futures_util::stream::buffer_unordered`. Set to 4× the semaphore's
-/// permit count so that whenever a permit frees, a future is already
-/// polling and ready to grab it — pure pipelining, no effect on peak
-/// outbound concurrency because the semaphore is the hard cap.
+/// `buffer_unordered` width for callers' query streams: enough queued
+/// futures to take a permit the moment one frees. The semaphore stays
+/// the real cap.
 pub const NYAA_BUFFER: usize = NYAA_MAX_CONCURRENCY * 4;
 
 mod scraper;
@@ -141,22 +113,16 @@ pub struct SearchResult {
     pub seeders: i32,
     pub leechers: i32,
     pub downloads: i32,
-    /// Release group (`release_title::release_fields`). Kept as `String` for backward-
-    /// compat with the old ad-hoc bracket parse; empty string means "no
-    /// group detected."
+    /// Release group (`release_title::release_fields`), empty when none.
     pub group: String,
-    /// Resolution as a bare digit string ("1080", "720", …) or empty. Kept
-    /// for UI callers that render just the resolution tag; richer callers
-    /// should use `quality_label` which encodes source+resolution+sub-tier.
+    /// Resolution as bare digits ("1080", "720", ...) or empty.
     pub resolution: String,
-    /// Pre-computed Sonarr-parity label (`WEB-1080p`, `BD-1080p Remux`,
-    /// etc.) produced from the same [`crate::services::source::ClassificationResult::label`]
-    /// logic as the grab-side pipeline, so the value the user sees in
-    /// interactive search equals the value persisted once grabbed.
-    /// Empty when neither source nor resolution was determined.
+    /// Sonarr-style label (`WEB-1080p`, `BD-1080p Remux`) from the same
+    /// [`crate::services::source::ClassificationResult::label`] the grab
+    /// stores, so search shows what a grab will record. Empty when
+    /// neither source nor resolution is known.
     pub quality_label: String,
-    /// Source enum as a string (`"Web"`, `"BluRay"`, …) or empty when
-    /// unknown. Mirrors `Source::as_str()` exactly.
+    /// `Source::as_str()` (`"Web"`, `"BluRay"`, ...) or empty when unknown.
     pub source: String,
     /// Web sub-variant (`"WEB-DL"`, `"WEBRip"`, or empty for Unknown).
     /// Only meaningful when `source == "Web"`.
@@ -167,48 +133,26 @@ pub struct SearchResult {
     pub is_trusted: bool,
     pub score: i32,
     pub info_hash: String,
-    /// v1.3.0 — per-component breakdown of the base score (what rules
-    /// fired, with what delta and a human-readable detail). Populated
-    /// by the search scraper alongside `score` so the UI can render a
-    /// "why this score" expansion on search results. Note this covers
-    /// only the base scoring rules; Custom Format contributions are
-    /// tracked separately at the auto-search site.
+    /// The base score's rules, each with its delta and detail, for the
+    /// "why this score" view. Custom Format contributions are not here.
     #[serde(default)]
     pub score_breakdown: Vec<crate::services::scoring::ScoreComponent>,
-    /// v1.3.0 — upload date as Nyaa renders it in the table ("YYYY-
-    /// MM-DD HH:MM" UTC). Empty string when the column couldn't be
-    /// parsed (e.g. for releases fetched via the view page rather
-    /// than the listing). Surfaced to the UI so the search-results
-    /// table matches Nyaa's own listing shape.
+    /// Upload date as Nyaa shows it (`YYYY-MM-DD HH:MM` UTC), empty when
+    /// it couldn't be read.
     #[serde(default)]
     pub upload_date: String,
-    /// Issue #28 — FK to `indexers.id` of the indexer that
-    /// surfaced this release. `None` for Nyaa-direct results (the
-    /// existing behavior; Nyaa stays out-of-band per plan
-    /// decision #1). `Some(id)` for results from a torznab/newznab
-    /// indexer fan-out, set in [`crate::services::indexers::Release::into_search_result`].
-    /// Propagates to `grabbed_torrents.indexer_id` at grab time so
-    /// the upgrade sweep can apply per-indexer rules retroactively.
-    /// Default-skipped on serialize so existing JSON consumers don't
-    /// break and Nyaa-only flows don't add noise to API responses.
+    /// `indexers.id` of the torznab/newznab indexer that found this
+    /// release, `None` for Nyaa-direct. Carried to
+    /// `grabbed_torrents.indexer_id` at grab time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexer_id: Option<i64>,
-    /// Display name of the indexer that surfaced this release. Empty
-    /// for Nyaa-direct results — the interactive-search UI renders
-    /// "Nyaa" as the fallback so the column is never blank. Sourced
-    /// from `Release.indexer_name` for torznab/newznab fan-out
-    /// results. Kept distinct from `indexer_id` because the UI needs
-    /// the name without an extra round-trip to /api/indexers, and
-    /// because the name survives indexer-row deletion (the FK
-    /// becomes dangling but the historical name stays meaningful in
-    /// grab-history records that join on the search payload).
+    /// The indexer's name, empty for Nyaa-direct (the UI shows "Nyaa").
+    /// Kept beside the id so it survives the indexer's deletion.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub indexer_name: String,
-    /// How this release's title matched the series (which alias,
-    /// verbatim or fuzzy, which search phase). Stamped by the auto-search
-    /// collectors when the candidate passes the title gate; `None` for
-    /// manual-search results and for JSON written before the field
-    /// existed. Scoring turns it into the "Title match confidence" line.
+    /// How the title matched the series (alias, verbatim or fuzzy, search
+    /// phase), stamped by the auto-search title gate. `None` for manual
+    /// searches and older JSON. Scoring's "Title match confidence" line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_provenance: Option<crate::services::auto_search::MatchProvenance>,
 }
@@ -219,13 +163,7 @@ impl SearchResult {
         crate::services::html::safe_href(&self.link)
     }
 
-    /// `upload_date` trimmed to just the date portion ("YYYY-MM-DD").
-    /// Nyaa publishes timestamps as `YYYY-MM-DD HH:MM` UTC; the search
-    /// page renders only the date in the cell with the full UTC
-    /// datetime on hover (`partials/search/rows.html`, which renders
-    /// every page of results; no script touches the cell).
-    /// Falls back to the full string when shorter than 10 chars
-    /// (defensive — a malformed cell still shows something readable).
+    /// `upload_date`'s `YYYY-MM-DD`, or the whole string when shorter.
     pub fn upload_date_short(&self) -> &str {
         if self.upload_date.len() >= 10 && self.upload_date.is_char_boundary(10) {
             &self.upload_date[..10]
@@ -341,11 +279,10 @@ impl ListingOrder {
     };
 }
 
-/// The most recent failed [`search`] and when it failed. The search
-/// collectors run dozens of queries per target and keep only the hits
-/// (`Err(_) => continue`), so a caller left with nothing asks
-/// [`search_failure_since`] whether that was "no release" or "Nyaa did
-/// not answer". Never cleared: a reader compares the time.
+/// The most recent failed [`search`] and when. Collectors skip failed
+/// queries, so a caller left with nothing asks [`search_failure_since`]
+/// whether that was "no release" or "Nyaa did not answer". Never
+/// cleared: a reader compares the time.
 static LAST_SEARCH_FAILURE: LazyLock<std::sync::Mutex<LastFailures>> =
     LazyLock::new(Default::default);
 
@@ -358,11 +295,10 @@ struct LastFailures {
     sent: Option<(std::time::Instant, String)>,
 }
 
-/// The error of a Nyaa search that failed at or after `since`, when
-/// there was one. Process-wide, so a search another request started in
-/// the same moments counts too; a caller reads it only to explain an
-/// empty result, and with Nyaa failing next door "could not be
-/// searched" is the truer account of an empty list.
+/// The error of a Nyaa search that failed at or after `since`, if any.
+/// Process-wide, so another request's failure counts too: it is read
+/// only to explain an empty result, and then "could not be searched" is
+/// the truer account.
 pub fn search_failure_since(since: std::time::Instant) -> Option<String> {
     search_failure_since_for(since, Asked::Automatically)
 }
@@ -384,11 +320,6 @@ pub fn search_failure_since_for(since: std::time::Instant, asked: Asked) -> Opti
         .map(|(_, error)| error.clone())
 }
 
-/// A Nyaa that answered 429 or 503: automatic searches are not sent to
-/// it until `until` ([`Asked`]). One value, replaced by the next
-/// throttle and cleared by the first 2xx from the same address once it
-/// has run out. Against a fake Nyaa answering 429, one upgrade sweep
-/// sent 10,492 searches in 34 s before this existed.
 /// Test seam: end any running cooldown, so a test that throttled a pooled
 /// wiremock address does not leave the next test that draws it refused.
 #[cfg(any(test, feature = "test-support"))]
@@ -396,6 +327,11 @@ pub fn end_cooldown_for_tests() {
     *COOLDOWN.lock().unwrap() = None;
 }
 
+/// A Nyaa that answered 429 or 503: automatic searches are not sent to
+/// it until `until` ([`Asked`]). One value, replaced by the next
+/// throttle and cleared by the first 2xx from the same address once it
+/// has run out. Without it, one upgrade sweep against a Nyaa answering
+/// 429 sent 10,492 searches in 34 s.
 static COOLDOWN: LazyLock<std::sync::Mutex<Option<Cooldown>>> =
     LazyLock::new(|| std::sync::Mutex::new(None));
 
@@ -503,16 +439,13 @@ pub fn cooling_down() -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
     /// A search a person started and waits on, begun at `since`
-    /// ([`Asked::by_person`]): the Search page, the interactive
-    /// searches (an episode's, a batch's, the Wanted page's episode
-    /// set), one episode's auto-search button and Mark failed's
-    /// replacement search. Sent while a cooldown that was running when
-    /// it began holds; refused once a throttle comes back while it runs.
+    /// ([`Asked::by_person`]): the Search page, the interactive searches,
+    /// one episode's auto-search button. Sent through a cooldown that was
+    /// running when it began; refused once a throttle comes back while
+    /// it runs.
     ByPerson { since: std::time::Instant },
-    /// Every other search: the upgrade sweep, auto-grab on add, the
-    /// shims' queued searches, Wanted's Search all, series-wide and
-    /// batch searches, the re-search after a failed download. Refused
-    /// while Nyaa cools down, with the cooldown's error.
+    /// Every other search. Refused while Nyaa cools down, with the
+    /// cooldown's error.
     Automatically,
 }
 
@@ -705,9 +638,8 @@ async fn search_inner(
         .send()
         .await
         .map_err(|e| format!("Nyaa request failed: {}", e.without_url()))?;
-    // An error page (5xx, a 429, a block page) holds no result rows.
-    // Parsed like a results page it read as "nothing found", which is
-    // what every caller then told the user.
+    // An error page (5xx, 429, a block page) is a failure, never parsed
+    // as a results page that found nothing.
     let status = resp.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
@@ -754,21 +686,14 @@ async fn search_inner(
     })
 }
 
-/// Enrich already-parsed search results with Layer 3 (group identity
-/// table) signals. Walks each result whose filename classifier didn't
-/// produce a source, looks up the group in `group_source_map`, and fills
-/// in `source` / `quality_label` when the group is known.
-///
-/// No-op for results that already have a filename-derived source — the
-/// filename is more specific than the group map (e.g. a SubsPlease
-/// release explicitly tagged "BluRay" remains BluRay, even though the
-/// group map says SubsPlease == Web).
+/// Fills `source` / `quality_label` from `group_source_map` for results
+/// whose name gave no source. A source from the name always wins: it is
+/// more specific than the group's usual one.
 pub async fn enrich_results_with_group_map(db: &sqlx::SqlitePool, results: &mut [SearchResult]) {
     use crate::services::source::{Resolution, Source};
     use crate::services::source_groups::classify_group;
 
-    // Small per-batch cache so we only hit the DB once per unique group
-    // across a typical 75-row result page.
+    // One lookup per group per page.
     let mut seen: std::collections::HashMap<
         String,
         Option<(Source, crate::services::source::WebKind)>,
@@ -791,19 +716,13 @@ pub async fn enrich_results_with_group_map(db: &sqlx::SqlitePool, results: &mut 
 
         if let Some((src, web_kind)) = group_hint {
             r.source = src.as_str().to_string();
-            // Rebuild quality_label now that source is known. Resolution
-            // string is bare digits ("1080"); translate back into the
-            // Resolution enum for label formatting.
             let res_enum = if r.resolution.is_empty() {
                 Resolution::Unknown
             } else {
                 Resolution::from_str(&format!("{}p", r.resolution))
             };
-            // Web releases unify the WebDl and bare-WEB sub-tiers into
-            // a single "WEB" label (issue #48) — matches
-            // `ClassificationResult::label()`. WebRip stays distinct
-            // because it's the lower-quality sub-tier power users want
-            // to spot.
+            // As `ClassificationResult::label()`: WEB-DL and bare WEB are
+            // one "WEB" label, WEBRip stays apart.
             let source_label = match src {
                 Source::Web => match web_kind {
                     crate::services::source::WebKind::WebRip => "WEBRip".to_string(),
@@ -823,29 +742,11 @@ pub async fn enrich_results_with_group_map(db: &sqlx::SqlitePool, results: &mut 
     }
 }
 
-/// Extract the 40-char lowercase-hex info-hash from a magnet URI.
-/// Returns an empty string when the magnet doesn't carry a `btih:`
-/// URN. Handles both the 40-char hex form and the 32-char
-/// base32-encoded form — the latter gets canonicalized to hex so
-/// every downstream comparison (SeaDex hash set membership,
-/// `grabbed_torrents.info_hash` uniqueness) can assume a single
-/// representation. BTIH URN matching is case-insensitive.
+/// The magnet's info-hash as 40 lowercase hex chars, or "" when it has
+/// none. A base32 hash is converted to hex, so the dedup key in
+/// `grabbed_torrents` has one shape and matches what Deluge and
+/// Transmission report. `btih:` is matched in any case.
 pub(crate) fn extract_hash(magnet: &str) -> String {
-    // BTIH URN is case-insensitive (`urn:btih:` and `urn:BTIH:` both
-    // occur in the wild) — match on the lowercased copy.
-    //
-    // 40-char hex hashes: lowercase them, done.
-    //
-    // 32-char base32 hashes (RFC 4648 alphabet A-Z + 2-7,
-    // case-insensitive per the RFC): decode to the 20 raw bytes of
-    // the info-hash and re-emit as lowercase hex. We canonicalize at
-    // the source so `grabbed_torrents.hash` — Ryokan's dedup key — is
-    // one shape regardless of the magnet's encoding. Non-qBit clients
-    // (Deluge, Transmission) normalize hashes to lowercase hex
-    // internally; leaving a base32 string in the DB would mean our
-    // stored hash didn't match the client's reported hash, silently
-    // breaking dedup the first time a base32 magnet landed under a
-    // non-qBit client. See #63.
     let lower = magnet.to_ascii_lowercase();
     let Some(pos) = lower.find("btih:") else {
         return String::new();
@@ -854,10 +755,8 @@ pub(crate) fn extract_hash(magnet: &str) -> String {
     let end = payload.find('&').unwrap_or(payload.len());
     let hash = &payload[..end];
 
-    // Anything that isn't a real hash comes back "" ("no hash"). This
-    // used to lowercase and return whatever followed `btih:`, so a feed
-    // link like `...?btih:all` stored the hash `all`, which qBittorrent
-    // reads as every torrent (see `download_client::normalize_info_hash`).
+    // Anything that isn't a real hash is "": a stored hash of `all`
+    // (from `...?btih:all`) means every torrent to qBittorrent.
     match hash.len() {
         32 => base32_decode_infohash(hash)
             .map(hex::encode)

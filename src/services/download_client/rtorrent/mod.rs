@@ -1,51 +1,23 @@
-//! rtorrent implementation of [`DownloadClient`]. Speaks XML-RPC over
-//! HTTP to the `/RPC2` endpoint (the one every realistic deployment
-//! exposes behind ruTorrent's nginx/lighttpd or a standalone
-//! mod_scgi_mgr bridge — raw SCGI isn't worth supporting).
+//! rtorrent implementation of [`DownloadClient`]: XML-RPC over HTTP to
+//! `/RPC2` (ruTorrent's web server or a mod_scgi bridge; raw SCGI is not
+//! supported).
 //!
-//! rtorrent-specific quirks worth flagging (verified against rtorrent
-//! 0.9.8 via ruTorrent LSIO container, live-probed 2026-04-21):
-//!   - **Hashes are UPPERCASE on the wire.** Every `d.<method>` /
-//!     `f.<method>` call keyed by hash takes an uppercase-hex string.
-//!     The trait contract says callers pass lowercase hex; the
-//!     [`UPPER_HASH`](call_on_torrent) conversion happens inside every
-//!     helper, not at call sites.
-//!   - **Every method takes a target**, even if it's a no-op. `d.*`
-//!     methods' first param is the torrent hash; `f.*` methods' first
-//!     param is `"<HASH>:f<index>"`; `d.multicall2` takes an empty
-//!     string as its target (rtorrent's "all commands have a target,
-//!     empty is legal" convention).
-//!   - **Duplicate-add is silent.** `load.start_verbose` returns `0`
-//!     on both a fresh add and a duplicate — no fault, no warning.
-//!     Ryokan pre-checks by listing hashes and returns
-//!     `AddOutcome::AlreadyPresent` when the hash is already known.
-//!   - **File priority is binary 0/1, NOT Deluge's 0/4**, BUT after
-//!     setting priorities you MUST call `d.update_priorities(<hash>)`
-//!     or the new priorities don't take effect. The single most
-//!     common "my script sets priorities and nothing happens" bug in
-//!     rtorrent automation.
-//!   - **`d.erase` does NOT touch disk.** Per rtorrent's cmd-ref
-//!     verbatim: "the data stored for the item is not touched in any
-//!     way." Ryokan reads `content_path` first, calls `d.erase`, then
-//!     recursively removes the filesystem path — guarded by
-//!     `content_path != d.directory` so a multi-file torrent dumped
-//!     at the save root doesn't nuke the user's entire download dir.
-//!   - **`d.base_path` is empty on closed/stopped torrents** (and
-//!     after rtorrent restart). Fall back to `d.directory + "/" +
-//!     d.name` when empty. During metadata fetch base_path ends in
-//!     `.meta` — also a signal metadata hasn't arrived yet.
-//!   - **Metadata-ready signal**: pre-metadata magnets show
-//!     `base_path = ".../{HASH}.meta"` with `size_bytes=1`,
-//!     `size_files=1`. Post-metadata: base_path rewrites to the
-//!     actual content name. Poll for `!base_path.ends_with(".meta")`
-//!     at 500ms cadence, **60s budget** — longer than the other
-//!     clients because cold DHT legitimately takes longer.
-//!   - **Duplicate-add detection via pre-check.** The plan doc
-//!     suggested fault-string matching on `"info-hash already used"`
-//!     but rtorrent 0.9.8 silently accepts dup-adds, so we pre-check
-//!     with a `d.multicall2` and short-circuit before `load.start_verbose`.
-//!   - **i8 vs i4 wire tags.** rtorrent returns `<i8>` for sizes,
-//!     rates, and most counters; the decoder accepts both.
+//! Wire quirks (rtorrent 0.9.8, ruTorrent LSIO container):
+//! - Hashes are uppercase on the wire. Callers pass lowercase; every helper
+//!   uppercases.
+//! - Every method takes a target: the hash for `d.*`, `"<HASH>:f<index>"`
+//!   for `f.*`, an empty string for `d.multicall2`.
+//! - Duplicate add is silent: `load.start_verbose` returns `0` for a fresh
+//!   add and a duplicate alike, so the add pre-checks the hash list.
+//! - File priority is 0/1, and nothing takes effect until
+//!   `d.update_priorities(<hash>)` runs.
+//! - `d.erase` leaves the data on disk; the delete removes it itself.
+//! - `d.base_path` is empty on closed or stopped torrents and after a
+//!   restart: fall back to `d.directory + "/" + d.name`.
+//! - Before metadata arrives, `base_path` is `.../{HASH}.meta` with one
+//!   1-byte file. Metadata is ready once it no longer ends in `.meta`.
+//! - Sizes, rates and most counters come as `<i8>`; the decoder takes `<i4>`
+//!   too.
 
 use async_trait::async_trait;
 use reqwest::Client;
@@ -59,22 +31,13 @@ mod xmlrpc;
 
 use xmlrpc::{XmlValue, decode_response, encode_request, xml_attr_escape};
 
-/// 60s budget vs the 10s used by qBit/Deluge/Transmission — cold DHT
-/// fetches on a fresh rtorrent legitimately take longer, and the
-/// alternative (fall through to FullDownload after 10s) is worse
-/// than waiting a minute once.
+/// Longer than the other clients' 10s: cold DHT on a fresh rtorrent takes
+/// longer, and falling back to a full download is worse than waiting.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Normalize a user-entered base URL into a full XML-RPC endpoint.
-/// Trims trailing slashes and appends `/RPC2` when the path doesn't
-/// already end in it (case-insensitive so `/rpc2` pasted from docs is
-/// treated as already-canonical). Empty in → empty out so an
-/// unconfigured client builds without a dangling `/RPC2`.
-///
-/// The append happens here rather than at config-save time so the
-/// stored URL matches what the user typed — same convention Deluge
-/// and Transmission use for their own path suffixes (`/json` and
-/// `/transmission/rpc` respectively).
+/// Base URL to XML-RPC endpoint: trims trailing slashes and appends `/RPC2`
+/// unless it already ends in it (any case). Empty stays empty. Done here,
+/// not at save time, so the stored URL stays as typed.
 fn canonicalize_endpoint(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -87,12 +50,7 @@ fn canonicalize_endpoint(raw: &str) -> String {
 }
 
 pub struct RtorrentClient {
-    /// Full URL of the XML-RPC endpoint (e.g. `http://host:8081/RPC2`).
-    /// Constructed in [`RtorrentClient::new`] from the user-entered
-    /// base URL by appending `/RPC2` when it isn't already there — same
-    /// invisible-to-the-user convention Deluge (`/json`) and
-    /// Transmission (`/transmission/rpc`) use so the stored config
-    /// value stays as the user typed it.
+    /// Full XML-RPC URL (e.g. `http://host:8081/RPC2`).
     endpoint: String,
     user: String,
     password: String,
@@ -120,8 +78,7 @@ impl RtorrentClient {
         }
     }
 
-    /// Wire-level XML-RPC round-trip. Returns the single `<param>`
-    /// response value, or a decoded fault string.
+    /// One XML-RPC round trip: the single `<param>` value, or the fault.
     async fn call(&self, method: &str, params: &[XmlValue]) -> Result<XmlValue, String> {
         let body = encode_request(method, params);
         let mut req = self
@@ -151,8 +108,7 @@ impl RtorrentClient {
         decode_response(&text)
     }
 
-    /// Helper: call a method whose first arg is the torrent hash.
-    /// Uppercases the hash before sending per the rtorrent contract.
+    /// Call a method whose target is the torrent hash (uppercased).
     async fn call_on_torrent(
         &self,
         method: &str,
@@ -165,8 +121,7 @@ impl RtorrentClient {
         self.call(method, &params).await
     }
 
-    /// d.multicall2 against the `"main"` view with the given getter
-    /// accessors. Returns rows as a vec of value vecs in getter order.
+    /// `d.multicall2` over the `main` view; columns in getter order.
     async fn main_view(&self, getters: &[&str]) -> Result<Vec<Vec<XmlValue>>, String> {
         let mut params = vec![
             XmlValue::String(String::new()),
@@ -221,8 +176,7 @@ impl RtorrentClient {
         Ok(out)
     }
 
-    /// Does a hash currently exist in the client? Used to detect
-    /// duplicate adds (rtorrent is silent about them — see module doc).
+    /// Whether the client holds this hash (duplicate adds are silent).
     async fn hash_exists(&self, info_hash: &str) -> Result<bool, String> {
         let rows = self.main_view(&["d.hash="]).await?;
         let hash_uc = info_hash.to_ascii_uppercase();
@@ -255,31 +209,22 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
-        // Also what turns a malformed URL into an error here: rtorrent's
-        // `load.start_verbose` returns 0 (success) for a garbage string
-        // without creating a torrent (#85 parity gap, 2026-04-23).
+        // Also the only check on a malformed URL: `load.start_verbose`
+        // returns 0 for a garbage string without creating a torrent.
         super::check_release_url(url)?;
 
-        // Pre-check — rtorrent silently accepts duplicate adds so we
-        // need to detect them ourselves. The cost is one extra
-        // multicall, which is cheap relative to the magnet load that
-        // follows.
-        // NOTE: hash_exists is O(all-daemon-torrents). Typical Ryokan
-        // deployments stay under the ≤100 assumption in list_scoped's
-        // comment; a shared seedbox with thousands of torrents would
-        // pay this cost per add_torrent. Server-side filter-view is
-        // heavier code; defer until a real user hits it.
+        // rtorrent accepts duplicate adds silently, so check first. This
+        // lists every torrent in the daemon; a seedbox with thousands pays
+        // that per add.
         let already = if info_hash.is_empty() {
             false
         } else {
             match self.hash_exists(info_hash).await {
                 Ok(b) => b,
                 Err(e) => {
-                    // Swallow and fall through to load.start_verbose —
-                    // rtorrent's silent dup-add means the torrent ends
-                    // up added once either way. If the underlying issue
-                    // (network / auth) persists, the load.start_verbose
-                    // that follows will surface a clearer error.
+                    // Fall through: a duplicate add is harmless, and a
+                    // lasting network or auth problem fails the load below
+                    // with a clearer error.
                     tracing::debug!(
                         target: "ryokan::download_client::rtorrent",
                         error = %e,
@@ -290,10 +235,8 @@ impl DownloadClient for RtorrentClient {
             }
         };
         if already {
-            // Re-apply the scoping label in case the user (or a prior
-            // session) added this torrent without it — matches the
-            // Deluge/Transmission impls' "adopt existing torrent"
-            // semantics so it becomes visible to list_scoped.
+            // Adopt an existing torrent: stamp the label so list_scoped
+            // sees it, as Deluge and Transmission do.
             if !self.label.is_empty() {
                 let _ = self
                     .call_on_torrent(
@@ -306,12 +249,9 @@ impl DownloadClient for RtorrentClient {
             return Ok(AddOutcome::AlreadyPresent);
         }
 
-        // load.start_verbose takes (target, uri, commands...). The
-        // trailing commands are executed on the new torrent *before*
-        // it's started, which is the idiomatic place to stamp the
-        // custom1 label. Without this the torrent appears in `main`
-        // unlabeled for one tick and briefly leaks out of
-        // list_scoped's filter.
+        // load.start_verbose takes (target, uri, commands...). The commands
+        // run before the torrent starts, so the label is there from its
+        // first appearance in `main`.
         let label_cmd = format!("d.custom1.set=\"{}\"", xml_attr_escape(&self.label));
         self.call(
             "load.start_verbose",
@@ -325,46 +265,28 @@ impl DownloadClient for RtorrentClient {
         Ok(AddOutcome::Added)
     }
 
-    /// Add a torrent for the interactive file picker. rtorrent's
-    /// `d.pause` is a soft flag — it lowers upload rates but doesn't
-    /// fully stop peer communication, so a torrent that's paused
-    /// immediately after load can still be fetching chunks by the
-    /// time the user opens the picker modal. The contract the picker
-    /// relies on ("no file data is being downloaded until confirm")
-    /// breaks.
-    ///
-    /// Workaround mirrors qBit / Deluge / Transmission: add running,
-    /// wait for metadata via the `base_path` `.meta`-sentinel signal,
-    /// set every file's priority to 0 (skip) + mandatory
-    /// `d.update_priorities` flush, then pause. Every file at priority
-    /// 0 means no chunks flow regardless of what pause means; pausing
-    /// afterward just stops the peer churn while the user deliberates.
+    /// Add for the interactive file picker. `d.pause` is soft (peers keep
+    /// talking and chunks can still arrive), so as in the other clients the
+    /// torrent is added running, every file set to priority 0 once metadata
+    /// arrives, and only then paused. Priority 0 is what stops the data.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         super::check_release_url(url)?;
         let outcome = self.add_torrent(url, info_hash).await?;
 
         if info_hash.is_empty() {
-            // No pre-computed hash → can't address the post-add calls.
-            // Caller gets back the Added/AlreadyPresent outcome but
-            // the torrent may be running. Upstream validation normally
-            // ensures info_hash is set for paused adds, but fall
-            // through gracefully rather than hard-failing.
+            // Nothing to address the torrent by; it may be left running.
             return Ok(outcome);
         }
 
-        // Don't touch a pre-existing torrent. If the user already has
-        // this release running from a prior grab, blanket-skipping
-        // all its files out from under them is destructive — the
-        // handler is responsible for surfacing the existing state to
-        // the modal instead (same-hash dedup flow, plan decision #6).
+        // Never skip the files of a torrent that was already there: the
+        // handler shows its existing state instead.
         if outcome == AddOutcome::AlreadyPresent {
             return Ok(outcome);
         }
 
-        // Small settle loop: wait until the hash appears in
-        // `d.multicall2`. `load.start_verbose` returns before rtorrent
-        // finishes registering the torrent; subsequent commands
-        // return "No such download" on some versions. Budget 2s.
+        // `load.start_verbose` returns before the torrent is registered, and
+        // commands before that answer "No such download" on some versions.
+        // Wait up to 2s for the hash to appear.
         let hash_uc = info_hash.to_ascii_uppercase();
         let start = Instant::now();
         let mut delay = Duration::from_millis(100);
@@ -387,15 +309,9 @@ impl DownloadClient for RtorrentClient {
             delay = (delay * 2).min(Duration::from_millis(500));
         }
 
-        // Poll for metadata. `file_list` is the raw `f.multicall`
-        // helper and returns the `<HASH>.meta` placeholder (size 1)
-        // during metadata fetch — `files.is_empty()` is NOT a
-        // sufficient "not ready" signal because the placeholder
-        // satisfies it. The `.meta` filter on the trait-level
-        // `get_files` is a separate layer and doesn't fire here.
-        // Require at least one non-`.meta` entry; rtorrent's
-        // metadata-pending and metadata-arrived states are mutually
-        // exclusive, so one real file means the whole list is real.
+        // Wait for metadata. The raw `f.multicall` lists the `<HASH>.meta`
+        // placeholder until then, so an empty check is not enough: wait for
+        // one non-`.meta` entry, which means the whole list is real.
         let metadata_start = Instant::now();
         let mut metadata_delay = Duration::from_millis(500);
         let file_count = loop {
@@ -413,10 +329,8 @@ impl DownloadClient for RtorrentClient {
                 }
             }
             if metadata_start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Timeout fallback matches the other impls: try to
-                // pause the still-metadata-less torrent and return
-                // Added. Picker modal will surface an error on its
-                // polling loop; the sweep auto-commits on TTL.
+                // As in the other clients: pause and return. The picker
+                // shows an error, and the sweep handles the row on its TTL.
                 let _ = self.pause(info_hash).await;
                 return Ok(outcome);
             }
@@ -424,9 +338,8 @@ impl DownloadClient for RtorrentClient {
             metadata_delay = (metadata_delay * 2).min(Duration::from_secs(2));
         };
 
-        // Skip every file. Mandatory `d.update_priorities` flush or
-        // the writes don't take effect — the single biggest rtorrent
-        // gotcha this impl exists to paper over.
+        // Skip every file, then flush with `d.update_priorities` or the
+        // writes don't take effect.
         for i in 0..file_count {
             self.call(
                 "f.priority.set",
@@ -457,14 +370,10 @@ impl DownloadClient for RtorrentClient {
 
         self.add_torrent(url, info_hash).await?;
 
-        // Poll for metadata readiness. Signal is base_path no longer
-        // ending in `.meta` — size_files/size_bytes are always at
-        // least 1 even pre-metadata (the sentinel file), so the
-        // plan-doc-proposed `size_bytes > 0` heuristic doesn't work
-        // in practice.
+        // Metadata is ready once base_path stops ending in `.meta`.
+        // size_bytes / size_files are at least 1 before that (the
+        // placeholder), so they can't tell.
         let hash_uc = info_hash.to_ascii_uppercase();
-        // Hoisted out of the poll loop — params are invariant across
-        // iterations and there's no reason to rebuild on every tick.
         let poll_params = vec![
             XmlValue::String(String::new()),
             XmlValue::String("main".into()),
@@ -497,10 +406,8 @@ impl DownloadClient for RtorrentClient {
                 break self.file_list(info_hash).await?;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Same fallback as qBit/Deluge/Transmission: torrent
-                // stays added, full download. The label is already
-                // stamped so list_scoped will still see it once
-                // metadata eventually arrives.
+                // As in the other clients: keep the torrent, download it
+                // all. The label is already set.
                 return Ok(SelectiveOutcome::FullDownload);
             }
             tokio::time::sleep(delay).await;
@@ -513,9 +420,8 @@ impl DownloadClient for RtorrentClient {
             _ => return Ok(SelectiveOutcome::FullDownload),
         };
 
-        // Re-narrow idempotency: if any existing file is priority 0
-        // (skip), merge additively — only flip new keeps to 1 and
-        // leave existing unwanted files alone.
+        // Idempotent re-narrow: once any file is skipped, only turn new
+        // keeps on and leave the existing skips alone.
         let already_narrowed = files.iter().any(|f| f.priority == 0);
 
         for (i, f) in files.iter().enumerate() {
@@ -542,9 +448,7 @@ impl DownloadClient for RtorrentClient {
             }
         }
 
-        // Mandatory: without this, the priority writes above don't
-        // actually take effect. This is the single biggest rtorrent
-        // gotcha and the reason this trait impl has a long comment.
+        // Without this the priority writes don't take effect.
         self.call("d.update_priorities", &[XmlValue::String(hash_uc.clone())])
             .await?;
 
@@ -552,12 +456,8 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        // One multicall fetches all the columns list_scoped needs.
-        // rtorrent doesn't have a server-side "custom1 equals" filter
-        // on d.multicall2, so we pull all and filter client-side —
-        // the typical scoping size is tiny (≤100 torrents) so this is
-        // fine. If that changes we can switch to the filter-view
-        // idiom (`d.views.new_filtered` / `d.custom1=`) once.
+        // d.multicall2 has no label filter, so every torrent is fetched
+        // and filtered on custom1 here.
         let getters = &[
             "d.hash=",
             "d.name=",
@@ -572,13 +472,10 @@ impl DownloadClient for RtorrentClient {
             "d.message=",
             "d.base_path=",
             "d.directory=",
-            // Issue #228: set by the default ratio-group action
-            // (`d.try_close= ; d.ignore_commands.set=1`), which is the
-            // one signal that separates "closed at ratio" from a stop
-            // by hand or after a restart. The reader tolerates a
-            // 13-column row (older fixtures) as "not set"; an rTorrent
-            // without the command would fault the whole multicall, but
-            // `d.ignore_commands` has been in the 0.9 series throughout.
+            // Set by the default ratio-group action (`d.try_close= ;
+            // d.ignore_commands.set=1`): the one sign of "closed at ratio"
+            // as opposed to a manual stop or a restart. A 13-column row
+            // reads as not set.
             "d.ignore_commands=",
         ];
         let rows = self.main_view(getters).await?;
@@ -615,13 +512,11 @@ impl DownloadClient for RtorrentClient {
             };
             let save_path = directory.clone();
             let content_path = content_path(&base_path, &directory, &name);
-            // rTorrent's default ratio-group action closes a finished
-            // item and sets its ignore flag; only that combination is
-            // done seeding (issue #228). A stop by hand leaves the item
-            // open; a restart reloads stopped items closed but without
-            // the flag; a tracker or disk error carries a message. A
-            // custom group action that does not set the flag never
-            // reads as done, which is the safe way to be wrong.
+            // Only the ratio-group close (closed + ignore flag) is done
+            // seeding. A manual stop leaves the item open, a restart reloads
+            // it closed without the flag, an error carries a message. A
+            // custom group action without the flag never reads as done,
+            // which is the safe way to be wrong: the sweep deletes data.
             let seeding_done =
                 complete && !is_open && !is_active && ignore_commands && message.is_empty();
             out.push(DownloadItem {
@@ -646,13 +541,9 @@ impl DownloadClient for RtorrentClient {
         let files = self.file_list(info_hash).await?;
         Ok(files
             .into_iter()
-            // During metadata fetch rtorrent exposes a single
-            // `<UPPERCASE-HASH>.meta` placeholder (size 1) before the
-            // real file list arrives. The `DownloadClient` trait
-            // contract says an empty `get_files` = metadata not ready,
-            // so filter the placeholder out or the preview endpoint
-            // flips to `status: ready` with one fake file and the
-            // picker modal renders a checkbox next to a .meta stub.
+            // Drop the `<HASH>.meta` placeholder listed before metadata
+            // arrives: an empty list is the trait's "not ready", and the
+            // picker would otherwise offer the stub as a file.
             .filter(|f| !f.path.ends_with(".meta"))
             .map(|f| {
                 let progress = if f.size_chunks > 0 {
@@ -681,16 +572,12 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String> {
-        // rtorrent's d.erase does NOT touch disk. For delete_files=true
-        // we read base_path / directory first, erase from the client,
-        // then rm the filesystem path — guarded by
-        // `base_path != directory` so a torrent dumped at the save
-        // root doesn't take the entire download dir down with it.
+        // d.erase leaves the data on disk: read the paths first, erase,
+        // then remove what `safe_delete_target` allows.
         let paths = if delete_files {
-            // `d.is_multi_file=` tells a pack's own folder from a save
-            // root (`safe_delete_target`). Should a build not know the
-            // command, the lookup is made without it and every item
-            // reads as single-file, which only ever removes less.
+            // `d.is_multi_file=` tells a pack's own folder from a save root.
+            // If the call faults, retry without it: every item then reads
+            // as single-file, which only ever removes less.
             let rows = match self
                 .main_view(&[
                     "d.hash=",
@@ -772,18 +659,13 @@ impl DownloadClient for RtorrentClient {
         "RTorrent"
     }
 
-    /// Issue #28 asked for per-torrent seed rules; rTorrent has none
-    /// (issue #228). Its only per-item ratio command is the read-only
-    /// `d.ratio`; ratio handling is configured per *group* in
-    /// `.rtorrent.rc` (`group.seeding.ratio.enable`,
-    /// `group2.seeding.ratio.min/max/upload.set`, the action in
-    /// `group.seeding.ratio.command`) and applies to every item in the
-    /// group. Until #228 this called a `d.ratio.max.set` that does not
-    /// exist, so every seed-ruled grab faulted and nothing was applied.
-    /// Returning `Err` makes `apply_indexer_seed_rules` log the gap per
-    /// grab; the `respect_seed_rules` flag is still set, so Ryokan
-    /// keeps its hands off the item and rTorrent's own ratio group
-    /// decides when seeding ends.
+    /// rTorrent has no per-torrent seed limits: the only per-item ratio
+    /// command is the read-only `d.ratio`, and ratio handling is per group
+    /// in `.rtorrent.rc` (`group.seeding.ratio.enable`,
+    /// `group2.seeding.ratio.min/max/upload.set`,
+    /// `group.seeding.ratio.command`). Don't call a `d.ratio.*.set`: none
+    /// exists. The `Err` gets logged per grab; `respect_seed_rules` is
+    /// still set, so Ryokan leaves the item to rTorrent's ratio group.
     async fn set_seed_rules(&self, info_hash: &str, rules: super::SeedRules) -> Result<(), String> {
         let ratio = rules
             .ratio
@@ -799,32 +681,12 @@ impl DownloadClient for RtorrentClient {
     }
 }
 
-/// Resolve a filesystem path to remove for `delete(delete_files=true)`,
-/// applying three safety rails:
+/// The path `delete(delete_files=true)` may remove, or `None` to leave the
+/// disk alone. Never the save root or an ancestor of it (trailing slashes
+/// normalized, so `/` and `/downloads/` vs `/downloads` are caught), except
+/// a multi-file item's own folder. A `.meta` placeholder path is ignored.
 ///
-///   1. **Empty ends → no-op.** Nothing reliable to delete.
-///   2. **`.meta` sentinel → no-op.** Pre-metadata torrent; rtorrent
-///      handles its own cleanup and there's no real content to remove.
-///   3. **Never delete the save root or any ancestor of it.**
-///      Normalization of trailing slashes prevents a
-///      `base_path = "/downloads/"` vs `directory = "/downloads"`
-///      mismatch from bypassing the guard. The ancestor check is
-///      belt-and-braces against a misconfigured rtorrent that reports
-///      a `base_path` *above* the `directory` — a bug we shouldn't
-///      paper over by wiping the user's entire download tree.
-///      Note: `effective == "/"` is caught by the empty-after-normalize
-///      branch (`trim_end_matches('/')` on `"/"` yields `""`), not by
-///      an explicit `== "/"` check.
-///
-/// **Out of scope: symlink traversal.** If rtorrent reports a
-/// `base_path` that's a symlink to somewhere else on disk,
-/// `remove_dir_all` follows through the link. The threat model here
-/// assumes a trustworthy daemon; a compromised rtorrent is outside
-/// what this function defends against. Flagged so anyone porting
-/// this logic into a less-trusted context knows the gap.
-///
-/// Returns `None` if no safe removal target exists. Callers treat
-/// `None` as "client-side erase already happened; disk unchanged."
+/// Trusts the daemon: a `base_path` that is a symlink is not resolved.
 fn safe_delete_target(
     base_path: &str,
     directory: &str,
@@ -833,14 +695,10 @@ fn safe_delete_target(
 ) -> Option<String> {
     let norm = |p: &str| p.trim_end_matches('/').to_string();
     let d = norm(directory);
-    // A multi-file item's own folder: rTorrent says the item is
-    // multi-file, and the directory it reports ends in the item's name.
-    // `d.directory.set` appends the name for such an item, so its
-    // `d.directory` is that folder, the same path as its `d.base_path`
-    // (and its only path while the item is closed and has none). A
-    // multi-file item whose files sit in the save root itself
-    // (`d.directory_base.set`) reports a directory that is not named
-    // after it, and is still refused below.
+    // `d.directory.set` appends the item's name for a multi-file item, so
+    // a pack's `d.directory` is its own folder (equal to `d.base_path`).
+    // Files put straight into a save root (`d.directory_base.set`) report
+    // a directory not named after the item and are still refused.
     let own_folder = multi_file
         && !name.is_empty()
         && std::path::Path::new(&d)
@@ -859,22 +717,15 @@ fn safe_delete_target(
     };
 
     let e = norm(&effective);
-    // Empty after normalization catches the `effective = "/"` case
-    // (no explicit root check needed — `trim_end_matches('/')` strips
-    // the single slash leaving "") plus the degenerate empty-input
-    // case.
+    // Also catches `effective = "/"`, which normalizes to "".
     if e.is_empty() || d.is_empty() {
         return None;
     }
-    // Equal-after-normalization: dumped at save root. Refuse, unless
-    // it is the multi-file item's own folder. Without that exception
-    // every pack was refused: the item was erased from the client and
-    // all of its files stayed on disk.
+    // Dumped at the save root: refuse, unless it is a pack's own folder.
     if e == d {
         return own_folder.then_some(e);
     }
-    // Effective is an ancestor of directory. `d.starts_with("e/")`
-    // catches cases like effective="/downloads", directory="/downloads/anime".
+    // Effective is an ancestor of directory.
     let e_prefix = format!("{e}/");
     if d.starts_with(&e_prefix) {
         return None;
@@ -883,10 +734,8 @@ fn safe_delete_target(
 }
 
 fn content_path(base_path: &str, directory: &str, name: &str) -> String {
-    // Base path is rtorrent's authoritative content location when
-    // populated and not the .meta sentinel. When empty (closed /
-    // stopped / post-restart) or mid-metadata-fetch, reconstruct from
-    // `directory + "/" + name` per the kannibalox cmd-ref fallback.
+    // base_path is empty when closed, stopped or after a restart, and a
+    // `.meta` placeholder before metadata: then use directory/name.
     if !base_path.is_empty() && !base_path.ends_with(".meta") {
         base_path.to_string()
     } else if !directory.is_empty() && !name.is_empty() {
@@ -896,23 +745,13 @@ fn content_path(base_path: &str, directory: &str, name: &str) -> String {
     }
 }
 
-/// 10-variant state mapping from rtorrent's (complete, is_active,
-/// hashing, is_open, message) signals. rtorrent has fewer distinct
-/// UI states than qBit; the Paused/PausedComplete and Checking
-/// distinctions are preserved but stalled-vs-active isn't exposed
-/// natively so we collapse it into Downloading/Seeding.
+/// rtorrent has no stalled state, so stalled reads as Downloading/Seeding.
 ///
-/// **rtorrent never reports a failed download.** A torrent that is
-/// entirely stopped (`!is_active && !hashing && !is_open`) with a
-/// non-empty `d.message` surfaces as `Warning`: post-processing waits
-/// on it and the Downloads page shows the message. It is never
-/// `Errored`, which blocklists the release, deletes it with its data,
-/// and searches again; rtorrent's message is a tracker or disk fault
-/// the user may fix, and Sonarr's rtorrent client has no failed
-/// state either. An active torrent that's seeing a persistent tracker
-/// 410 shows Downloading/Seeding with the raw message still available
-/// in `DownloadItem.state` for the UI: transient tracker hiccups on
-/// running torrents are normal.
+/// rtorrent never reports a failed download. A torrent stopped in every
+/// sense with a non-empty `d.message` is `Warning`, never `Errored` (which
+/// blocklists and deletes the data): the message is a tracker or disk fault
+/// the user may fix, and Sonarr's rtorrent client has no failed state
+/// either. A message on a running torrent is normal tracker noise.
 fn map_state(
     complete: bool,
     is_active: bool,
@@ -921,11 +760,6 @@ fn map_state(
     message: &str,
 ) -> DownloadItemState {
     use DownloadItemState::*;
-    // rtorrent uses `d.message` to surface tracker errors and other
-    // fault conditions. Non-empty + "[No peers]" etc. are normal; a
-    // message on a torrent that is stopped in every sense is the
-    // warning shape (see the doc comment above), still never a failed
-    // download.
     if !message.is_empty() && !is_active && !hashing && !is_open {
         return Warning;
     }
@@ -1028,8 +862,6 @@ mod tests {
 
     #[test]
     fn content_path_prefers_base_path_when_populated() {
-        // Normal running/complete torrent — base_path points at the
-        // actual content location.
         assert_eq!(
             content_path("/downloads/sintel", "/downloads", "sintel"),
             "/downloads/sintel"
@@ -1038,19 +870,12 @@ mod tests {
 
     #[test]
     fn content_path_falls_back_when_base_path_empty() {
-        // Closed/stopped torrents: base_path comes back empty.
-        // Reconstruct from directory + name.
         assert_eq!(content_path("", "/downloads", "Show"), "/downloads/Show");
-        // Trailing-slash on directory is normalized.
         assert_eq!(content_path("", "/downloads/", "Show"), "/downloads/Show");
     }
 
     #[test]
     fn content_path_falls_back_when_base_path_is_meta_sentinel() {
-        // Pre-metadata: rtorrent populates base_path with a `.meta`
-        // sentinel, which isn't a real content location. Fall through
-        // to directory+name (also not real yet, but more useful once
-        // metadata arrives without another poll).
         assert_eq!(
             content_path("/downloads/incoming/ABC.meta", "/downloads", "Show"),
             "/downloads/Show"
@@ -1064,34 +889,28 @@ mod tests {
 
     #[test]
     fn state_mapping_completion_semantics() {
-        // Seeding: complete + active + open, not hashing.
         let s = map_state(true, true, false, true, "");
         assert_eq!(s, DownloadItemState::Seeding);
         assert!(s.is_complete());
 
-        // Downloading.
         let s = map_state(false, true, false, true, "");
         assert_eq!(s, DownloadItemState::Downloading);
         assert!(!s.is_complete());
 
-        // Paused complete.
         let s = map_state(true, false, false, false, "");
         assert_eq!(s, DownloadItemState::PausedComplete);
         assert!(s.is_complete());
 
-        // Paused incomplete.
         let s = map_state(false, false, false, false, "");
         assert_eq!(s, DownloadItemState::Paused);
         assert!(!s.is_complete());
 
-        // Hashing (verifying): Checking, complete or not.
         let s_checking_dl = map_state(false, false, true, false, "");
         assert_eq!(s_checking_dl, DownloadItemState::CheckingDownload);
         let s_checking_seed = map_state(true, false, true, false, "");
         assert_eq!(s_checking_seed, DownloadItemState::CheckingSeed);
 
-        // Warning: non-empty message AND not active AND not hashing AND
-        // not open. Never Errored: that blocklists and deletes.
+        // A message on a fully stopped torrent: Warning, never Errored.
         let s = map_state(false, false, false, false, "Tracker returned 410");
         assert_eq!(s, DownloadItemState::Warning);
         assert!(!s.is_errored());
@@ -1128,8 +947,7 @@ mod tests {
 
     #[test]
     fn xml_attr_escape_handles_backslash_and_quote() {
-        // rtorrent's own command parser uses backslash escapes; XML
-        // attribute escaping isn't what we need here.
+        // rtorrent's command parser uses backslash escapes, not XML ones.
         assert_eq!(xml_attr_escape(r#"a"b\c"#), r#"a\"b\\c"#);
     }
 
@@ -1162,7 +980,6 @@ mod tests {
 
     #[test]
     fn decode_nested_array_response() {
-        // Shape of d.multicall2 response: array of arrays.
         let xml = r#"<?xml version="1.0"?>
 <methodResponse>
 <params><param><value><array><data>
@@ -1201,7 +1018,6 @@ mod tests {
 
     #[test]
     fn decode_empty_string_implicit_and_explicit() {
-        // Explicit form.
         let xml1 = r#"<?xml version="1.0"?>
 <methodResponse>
 <params><param><value><string></string></value></param></params>
@@ -1212,9 +1028,7 @@ mod tests {
 
     #[test]
     fn decode_implicit_string_value_without_inner_tag() {
-        // XML-RPC spec allows bare `<value>text</value>` as equivalent
-        // to `<value><string>text</string></value>`. rtorrent rarely
-        // emits this but it's legal; guard against a future regression.
+        // XML-RPC allows bare `<value>text</value>` for a string.
         let xml = r#"<?xml version="1.0"?>
 <methodResponse>
 <params><param><value>plain</value></param></params>
@@ -1225,9 +1039,6 @@ mod tests {
 
     #[test]
     fn decode_fault_with_escaped_chars() {
-        // Fault strings may contain XML-escaped characters (`&lt;`,
-        // `&amp;`, `&quot;`). fault_message() unescapes them so the
-        // error surfaced to the user reads naturally.
         let xml = r#"<?xml version="1.0"?>
 <methodResponse>
 <fault>
@@ -1246,8 +1057,6 @@ mod tests {
 
     #[test]
     fn safe_delete_target_populated_base_path() {
-        // Normal case: base_path points at the real content location,
-        // different from the save root.
         assert_eq!(
             safe_delete_target("/downloads/sintel", "/downloads", "sintel", false),
             Some("/downloads/sintel".into())
@@ -1256,7 +1065,6 @@ mod tests {
 
     #[test]
     fn safe_delete_target_refuses_save_root() {
-        // base_path == directory: save-root collision. Must return None.
         assert_eq!(
             safe_delete_target("/downloads", "/downloads", "sintel", false),
             None
@@ -1265,8 +1073,6 @@ mod tests {
 
     #[test]
     fn safe_delete_target_refuses_trailing_slash_divergence() {
-        // base_path="/downloads/", directory="/downloads" — normalize
-        // both before comparing, still collides, still refuse.
         assert_eq!(
             safe_delete_target("/downloads/", "/downloads", "sintel", false),
             None
@@ -1279,8 +1085,6 @@ mod tests {
 
     #[test]
     fn safe_delete_target_refuses_ancestor() {
-        // base_path is an ancestor of directory — even more dangerous
-        // than equality. Refuse.
         assert_eq!(
             safe_delete_target("/downloads", "/downloads/anime/airing", "sintel", false),
             None
@@ -1289,13 +1093,11 @@ mod tests {
 
     #[test]
     fn safe_delete_target_refuses_root() {
-        // `effective = "/"` would spawn `remove_dir_all("/")` — no.
         assert_eq!(safe_delete_target("/", "/downloads", "sintel", false), None);
     }
 
     #[test]
     fn safe_delete_target_refuses_meta_sentinel() {
-        // Pre-metadata .meta sentinel: nothing real to delete yet.
         assert_eq!(
             safe_delete_target(
                 "/downloads/incoming/ABC.meta",
@@ -1309,7 +1111,6 @@ mod tests {
 
     #[test]
     fn safe_delete_target_falls_back_to_directory_plus_name() {
-        // Closed/stopped torrent: base_path is empty. Reconstruct.
         assert_eq!(
             safe_delete_target("", "/downloads", "sintel", false),
             Some("/downloads/sintel".into())
@@ -1323,12 +1124,8 @@ mod tests {
         assert_eq!(safe_delete_target("", "", "sintel", false), None);
     }
 
-    /// o08: for a multi-file item rTorrent's `d.directory` is the
-    /// item's own folder (`d.directory.set` appends the name), the same
-    /// path as `d.base_path`. Read as "dumped at the save root", that
-    /// refused every pack: the item was erased from the client and all
-    /// of its files stayed on disk. The item's own folder is the one
-    /// whose last part is the item's name.
+    /// A pack's `d.directory` is its own folder, equal to `d.base_path`:
+    /// that is not "dumped at the save root".
     #[test]
     fn safe_delete_target_takes_a_multi_file_items_own_folder() {
         assert_eq!(
@@ -1340,17 +1137,15 @@ mod tests {
             ),
             Some("/downloads/Show Batch".into())
         );
-        // Closed (at its ratio, after a restart): no base path, and the
-        // folder is not `directory/name` a second time.
+        // Closed: no base path, and the folder is not `directory/name`.
         assert_eq!(
             safe_delete_target("", "/downloads/Show Batch/", "Show Batch", true),
             Some("/downloads/Show Batch".into())
         );
     }
 
-    /// The guard's own case stays refused: a multi-file item whose
-    /// files sit in the save root itself (`d.directory_base.set`), where
-    /// the folder is not named after the item.
+    /// A multi-file item placed straight in the save root
+    /// (`d.directory_base.set`) is still refused.
     #[test]
     fn safe_delete_target_still_refuses_a_multi_file_item_at_the_save_root() {
         assert_eq!(
@@ -1362,21 +1157,18 @@ mod tests {
             Some("/downloads/Show Batch".into()),
             "a directory that is the parent keeps the old reading"
         );
-        // What rTorrent calls single-file is never read this way.
+        // A single-file item never takes the own-folder exception.
         assert_eq!(
             safe_delete_target("/downloads/sintel", "/downloads/sintel", "sintel", false),
             None
         );
     }
 
-    /// Live smoke test against a running rtorrent at
-    /// `http://localhost:8081/RPC2` (ruTorrent LSIO default). Opt in:
+    /// Live smoke against rtorrent at `http://localhost:8081/RPC2`
+    /// (ruTorrent LSIO default):
     ///
     ///     RYOKAN_RTORRENT_E2E=1 cargo test rtorrent::tests::live_smoke \
     ///       -- --ignored --nocapture
-    ///
-    /// Exercises the trait surface Ryokan itself hits. `#[ignore]` so
-    /// CI never depends on a daemon being up.
     #[tokio::test]
     #[ignore = "requires live rtorrent at localhost:8081/RPC2"]
     async fn live_smoke() {
@@ -1431,7 +1223,7 @@ mod tests {
             .await
             .expect("get_files() failed");
 
-        // delete(_, false) — remove from client only, leave any files.
+        // delete(_, false): from the client only, files stay.
         client
             .delete(info_hash, false)
             .await
@@ -1448,18 +1240,10 @@ mod tests {
         eprintln!("smoke passed");
     }
 
-    /// Upload a local `.torrent` to rtorrent via the XML-RPC
-    /// `load.raw_start_verbose` method, which accepts the entire
-    /// `.torrent` payload as a `<base64>` blob — the canonical
-    /// rtorrent pattern for loading a local torrent without a
-    /// filesystem mount or HTTP round-trip. Stops (pauses) the
-    /// torrent immediately after load so it doesn't try to download
-    /// fake content from the bogus tracker. Applies the Ryokan
-    /// label via `d.custom1.set` after load.
-    ///
-    /// Returns the infohash rtorrent assigned (extracted from the
-    /// torrent's bencode — the only way since `load.raw_start_verbose`
-    /// returns 0 on success, not the hash).
+    /// Load a local `.torrent` as a `<base64>` blob through
+    /// `load.raw_start_verbose`, labeled, then pause it so it doesn't chase
+    /// the fake tracker. Returns the infohash computed from the bencode,
+    /// since the load returns 0, not the hash.
     async fn upload_torrent_file_rtorrent(
         rpc_url: &str,
         label: &str,
@@ -1468,25 +1252,14 @@ mod tests {
         let bytes = std::fs::read(torrent_path).expect("read .torrent");
         let client = RtorrentClient::new(rpc_url, "", "", label);
 
-        // Compute the infohash client-side by SHA1'ing the bencoded
-        // `info` dict (shared helper in test_helpers).
         let info_hash = super::super::test_helpers::bencode_info_hash(&bytes)
             .expect("extract infohash from .torrent");
         let hash_uc = info_hash.to_ascii_uppercase();
 
-        // `load.raw_start_verbose` auto-starts the torrent, which is
-        // necessary for rtorrent to populate `d.base_path` — required
-        // by `add_torrent_with_file_filter`'s metadata-readiness
-        // poll (sibling smoke). Then we explicitly pause via the
-        // trait's pause method so the torrent ends up in the soft-
-        // paused state (`is_active=false`, `is_open=true`) that
-        // `client.resume()` → `d.resume` can cleanly undo.
-        //
-        // Post-load commands passed to `load.raw_start_verbose` run
-        // BEFORE the session-level auto-start scheduler fires, so a
-        // post-command `d.pause` races and sometimes doesn't stick.
-        // Pausing from the outside after a short settle is more
-        // reliable.
+        // Start it so rtorrent fills `d.base_path` (the narrowing smoke
+        // waits on it), then pause from outside: a `d.pause` post-load
+        // command runs before the auto-start and sometimes doesn't stick.
+        // Paused leaves it open, which `d.resume` undoes cleanly.
         client
             .call(
                 "load.raw_start_verbose",
@@ -1499,10 +1272,7 @@ mod tests {
             .await
             .expect("load.raw_start_verbose failed");
 
-        // Wait for the torrent to register in the main view, then
-        // pause it explicitly. Poll because rtorrent's post-load
-        // bookkeeping is async: the hash needs to appear via
-        // `d.multicall2` before `d.pause` addresses anything.
+        // Registration is async: retry `d.pause` until the hash exists.
         let hash_uc_clone = hash_uc.clone();
         for _ in 0..20 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1518,11 +1288,8 @@ mod tests {
         info_hash.to_ascii_lowercase()
     }
 
-    /// Live smoke covering `add_torrent_with_file_filter` narrowing
-    /// (C1) and the re-narrow preservation contract (C2) against
-    /// rtorrent. Mirrors the qBit/Deluge/Transmission equivalents;
-    /// differences are XML-RPC encoding and rtorrent's mandatory
-    /// `d.update_priorities` call after file-priority writes.
+    /// Live smoke for `add_torrent_with_file_filter` narrowing and the
+    /// re-narrow keeping earlier choices.
     ///
     ///     RYOKAN_RTORRENT_E2E=1 cargo test \
     ///       rtorrent::tests::live_smoke_narrowed -- --ignored --nocapture
@@ -1545,8 +1312,6 @@ mod tests {
 
         let client = RtorrentClient::new(rpc_url, "", "", label);
 
-        // rtorrent needs a moment to register files after load — poll
-        // briefly until metadata is visible via get_files.
         let mut files = Vec::new();
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1636,7 +1401,6 @@ mod tests {
         }
         eprintln!("C2 re-narrow verified");
 
-        // A7: delete with delete_files=true removes torrent + files
         client
             .delete(&info_hash, true)
             .await
@@ -1656,9 +1420,8 @@ mod tests {
         eprintln!("narrowed-smoke passed");
     }
 
-    /// Live smoke for B2: rtorrent `list_scoped` filters by the
-    /// `custom1` field (the ruTorrent "Label" convention).
-    /// A torrent with a different `custom1` value must not surface.
+    /// Live smoke: `list_scoped` leaves out a torrent with another
+    /// `custom1` label.
     ///
     ///     RYOKAN_RTORRENT_E2E=1 cargo test \
     ///       rtorrent::tests::live_smoke_scoped_exclusion -- --ignored --nocapture
@@ -1688,8 +1451,7 @@ mod tests {
         eprintln!("ryokan={ryokan_hash} foreign={foreign_hash}");
         assert_ne!(ryokan_hash, foreign_hash);
 
-        // rtorrent needs a brief moment to register custom1 labels
-        // after load.raw_start_verbose runs the post-load commands.
+        // The label lands a moment after the load.
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         let client = RtorrentClient::new(rpc_url, "", "", ryokan_label);
@@ -1720,7 +1482,7 @@ mod tests {
         eprintln!("scoped-exclusion smoke passed");
     }
 
-    /// Error-path live smoke (F1 / F2 / F3) against rtorrent.
+    /// Live smoke for the error paths.
     #[tokio::test]
     #[ignore = "requires live rtorrent via ruTorrent at localhost:8081"]
     async fn live_smoke_error_paths() {
@@ -1744,13 +1506,8 @@ mod tests {
             .add_torrent("this-is-not-a-valid-url-or-magnet", fake_hash)
             .await;
         eprintln!("F3 rtorrent add(malformed) → {result:?}");
-        // Fixed 2026-04-23: rtorrent's `add_torrent` now rejects
-        // non-magnet / non-http(s) URLs up front. Before the fix
-        // `load.start_verbose` silently returned 0 (success) on
-        // garbage strings, which would have let a typo'd URL appear
-        // to succeed from Ryokan's side while creating no torrent.
-        // This smoke fails regression-detection if that validation
-        // is removed.
+        // `load.start_verbose` returns 0 for a garbage string, so only
+        // `check_release_url` turns this into an error.
         assert!(
             result.is_err(),
             "F3: add_torrent with malformed URL must return Err (got {result:?})"
@@ -1759,7 +1516,7 @@ mod tests {
         eprintln!("error-paths smoke passed");
     }
 
-    /// E1+E2 live smoke for rtorrent.
+    /// Live smoke for state and progress mapping.
     #[tokio::test]
     #[ignore = "requires live rtorrent via ruTorrent at localhost:8081 + transmission-create"]
     async fn live_smoke_state_progress() {
@@ -1801,7 +1558,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("torrent never appeared"))
         }
 
-        // Uploaded with d.stop post-command → expect Paused.
+        // The upload helper paused it.
         let t = poll_until_state(
             &client,
             &info_hash,
@@ -1863,13 +1620,6 @@ mod tests {
     }
 }
 
-/// Wire-level XML-RPC trait coverage via `wiremock`. The existing
-/// inline tests above cover the XML-RPC codec (encode/decode,
-/// i4/i8 variants, fault extraction) thoroughly. This submodule
-/// fills the gap on the trait-method side — the rtorrent quirks
-/// that matter for correctness: uppercase-hash wire contract,
-/// silent-0-return-on-dup pre-check via `hash_exists`, mandatory
-/// `d.update_priorities` flush after `f.priority.set`, and the
-/// base_path-empty fallback for closed/restarted torrents.
+/// Trait methods over a mocked XML-RPC endpoint.
 #[cfg(test)]
 mod wiremock_tests;

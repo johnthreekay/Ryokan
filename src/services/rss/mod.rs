@@ -22,10 +22,7 @@ use crate::{
 pub mod feed;
 use feed::{build_item_key, fetch_feeds, hashless_item_key};
 
-/// multi-rss commit F — flatten an `RssSource` to the
-/// `(source_str, source_id_opt)` pair `rss_seen.source` +
-/// `rss_seen.source_id` actually store. Used at every record_decision
-/// callsite + the dedup-key check below.
+/// The `(rss_seen.source, rss_seen.source_id)` pair for a source.
 fn source_dedup_key(s: &RssSource) -> (&'static str, Option<i64>) {
     match s {
         RssSource::Nyaa => ("nyaa", None),
@@ -34,24 +31,11 @@ fn source_dedup_key(s: &RssSource) -> (&'static str, Option<i64>) {
     }
 }
 
-/// multi-rss commit F — resolve the per-item dispatch client based
-/// on the item's source. Each source has its own pin column:
-///   * Nyaa → `config.nyaa_download_client_id`
-///   * Indexer → `indexers.download_client_id`
-///   * UserFeed → `direct_rss_feeds.download_client_id`
-///
-/// Returns `None` when no client is configured at all (pool empty).
-/// The caller treats this as a per-item reject; other items in the
-/// same sync tick may still resolve to a client (e.g. if a single
-/// indexer's pin points at a deleted client, that indexer's items
-/// reject but everything else still flows).
-///
-/// `direct_feed_pins` is pre-loaded by the caller from the same
-/// `list_enabled` query the fan-out used; passing it down avoids
-/// an N×SELECT-per-item lookup inside the grab loop. Indexer + Nyaa
-/// pins resolve through the in-memory caches already (`state
-/// .indexers` / `state.download_clients`); only direct feeds
-/// needed this dimension. PR 112 review #5.
+/// The client an item is sent to, by its source's pin
+/// (`config.nyaa_download_client_id`, `indexers.download_client_id`,
+/// `direct_rss_feeds.download_client_id`), else a default. `None` rejects
+/// this item only. `direct_feed_pins` is loaded once per sync so the grab
+/// loop does no query per item.
 async fn resolve_dispatch_for_item(
     state: &AppState,
     cfg: &config::Config,
@@ -69,8 +53,6 @@ async fn resolve_dispatch_for_item(
         }
         RssSource::Indexer { id, .. } => state.client_for_indexer_with_id(Some(*id)).await,
         RssSource::UserFeed { id, .. } => {
-            // Direct-feed pin lookup via the pre-loaded HashMap —
-            // no DB round-trip per item.
             let pin = direct_feed_pins.get(id).copied().unwrap_or(None);
             let pool = state.download_clients.read().await.clone();
             if let Some(pinned) = pin
@@ -78,9 +60,8 @@ async fn resolve_dispatch_for_item(
             {
                 return Some((client.clone(), pinned));
             }
-            // No pin: the default for what the item is. An NZB went to
-            // the torrent default with everything else, which answered
-            // Ok and added nothing.
+            // No pin: the default for what the item is. A torrent client
+            // answers Ok to an NZB and adds nothing.
             let default_id = pool.default_for_protocol(item_protocol(item).unwrap_or("torrent"))?;
             let client = pool.clients.get(&default_id)?.clone();
             Some((client, default_id))
@@ -123,7 +104,6 @@ pub fn is_running() -> bool {
 }
 
 // ── Pre-compiled regexes ───────────────────────────────────────────────────
-// Core-title normalisation
 static RE_CORE_TITLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|s\d{1,2}(?:e\d{1,4})?|part\s*\d+|cour\s*\d+|final|end(?:ing)?s?)\b").unwrap()
 });
@@ -134,37 +114,22 @@ static RE_CORE_TITLE: LazyLock<Regex> = LazyLock::new(|| {
 static RE_ALIAS_PART_LIST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bpart\s*\d+(?:\s+(?:and\s+)?\d+)+\b").unwrap());
 
-/// Multi-RSS — provenance attribution for each item the sync
-/// loop sees. Carried alongside the item through dedup, scoring, and
-/// grab so logs / grab-row routing can answer "which feed produced
-/// this release". Also drives per-source download-client pin
-/// resolution: a Nyaa-direct item routes through `config
-/// .nyaa_download_client_id`; a `UserFeed` item through the feed's
-/// own `download_client_id`; an `Indexer` item through the
-/// indexer's `download_client_id`. Cross-feed dedup keeps
-/// the highest-priority source when the same release shows up in
-/// multiple places.
+/// Which feed produced an item: for logs, `rss_seen`, and the client pin
+/// (`resolve_dispatch_for_item`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RssSource {
-    /// The historical Nyaa-direct path. Stays out-of-band per
-    /// the codebase's "Nyaa is the protected hot path" rule —
-    /// never gets a row in `rss_feeds` or `indexers`.
+    /// Nyaa's own feed. Out-of-band: never a row in `direct_rss_feeds`
+    /// or `indexers`.
     Nyaa,
-    /// User-configured RSS URL from the `rss_feeds` table
-    /// (multi-rss Option A). Carries the row id so the grab
-    /// path can re-read the row's `download_client_id` if
-    /// needed without holding a borrow across the sync.
+    /// A `direct_rss_feeds` row.
     UserFeed { id: i64, name: String },
-    /// torznab/newznab indexer with `rss_enabled = 1` (multi-rss
-    /// Option B). `kind` distinguishes torrent-vs-NZB at grab
-    /// time so the protocol guard can route to the right
-    /// download client; `id` is the `indexers` row id.
+    /// A torznab / newznab indexer with `rss_enabled = 1`. `kind` is its
+    /// protocol.
     Indexer { id: i64, name: String, kind: String },
 }
 
 impl RssSource {
-    /// Short slug for log lines / `rss_seen.source` column. Stable
-    /// strings so log-grep / DB queries don't break across releases.
+    /// Label for log lines. Keep the strings stable.
     pub fn label(&self) -> String {
         match self {
             RssSource::Nyaa => "nyaa".to_string(),
@@ -185,10 +150,6 @@ pub struct RssItem {
     pub group: String,
     pub resolution: String,
     pub is_batch: bool,
-    /// Multi-RSS — which feed produced this item. The legacy
-    /// Nyaa-only sync writes `RssSource::Nyaa` everywhere; the
-    /// multi-source fan-out populates this distinctly per
-    /// feed.
     pub source: RssSource,
 }
 
@@ -389,10 +350,8 @@ struct PendingCandidate {
     score: i32,
     new_episode_count: i32,
     is_upgrade: bool,
-    /// Full pre-disk classification of this item — filename layer,
-    /// group-map, temporal, and description-body-when-ambiguous
-    /// combined. Computed once in the upgrade gate and reused by the
-    /// grab path so the same item isn't classified twice per cycle.
+    /// The item's source classification, computed once in the upgrade
+    /// gate and reused by the grab.
     classification: ClassificationResult,
 }
 
@@ -531,8 +490,8 @@ impl SeriesMeta {
     }
 
     /// `own_season_words` when a release's season is the series' own:
-    /// the season its names give, or (#303) the TVDB season a split part
-    /// counts in. "JoJo's Bizarre Adventure - S06E08" is Steel Ball Run
+    /// the season its names give, or the TVDB season a split part counts
+    /// in. "JoJo's Bizarre Adventure - S06E08" is Steel Ball Run
     /// 2nd - 3rd STAGE by its tag alone, the way `Mushoku Tensei -
     /// S03E11` is the third season.
     fn own_season_words_for(&self, season_hint: Option<i32>) -> Option<&HashSet<String>> {
@@ -617,10 +576,9 @@ impl SeriesMeta {
 
     /// Whether the release's show name still has a word left once the
     /// series' own words are taken out: `Death Note The Musical` for
-    /// Death Note, `Toaru Majutsu no Index II` for the first series. The
-    /// search gate's rule (`auto_search::names_more_than_the_series`),
-    /// episode titles after the name excepted there. Such a release
-    /// holds the alias and is not the series.
+    /// Death Note, `Toaru Majutsu no Index II` for the first series. Such
+    /// a release holds the alias and is not the series. The search gate's
+    /// rule (`auto_search::names_more_than_the_series`).
     fn names_more(&self, parsed: &ParsedRelease) -> bool {
         let Some(claimed) = parsed.title.series_title.as_deref() else {
             return false;
@@ -767,15 +725,12 @@ impl SeriesMeta {
     /// release names no episode either (`[Asenshi] Little Witch Academia
     /// [BD 810p AAC]` is the 25-episode series, and the 2013 film has the
     /// same name), so not when another entry of the franchise fits the
-    /// title as well. The franchise says nothing of a library row it does
-    /// not hold (two entries AniList does not relate, or a row with no
-    /// cached detail): there, not when such a row holds several episodes
-    /// and is named by the title exactly, by as much of it
-    /// (`alias_reach`), in a year the title does not rule out. And a
+    /// title as well, nor when a library row outside the franchise holds
+    /// several episodes and is named by the title exactly, by as much of
+    /// it (`alias_reach`), in a year the title does not rule out. A
     /// series with its OVA (`Show + OVA`) is a pack.
     ///
-    /// One rule for RSS, autobrr and the searches
-    /// (`resolve_episode_numbers`, [`WholeEntry`]).
+    /// One rule for RSS, autobrr and the searches ([`WholeEntry`]).
     fn whole_entry_refusal(
         &self,
         parsed: &ParsedRelease,
@@ -1114,13 +1069,8 @@ pub async fn sync_once(state: &AppState, trigger: &str) -> Result<SyncSummary, S
         .try_lock()
         .map_err(|_| "RSS sync is already running".to_string())?;
 
-    // PR 112 review #3 — hoist the master-flag check up to here
-    // so an off install doesn't write a `rss_runs` row + two log
-    // rows every 60s tick. The cheap config read is a single
-    // SELECT; we eat that to honor the kill switch's intent
-    // ("don't poll, don't make noise"). Returning the same
-    // SyncSummary shape the inner function would for the
-    // master-off branch keeps callers' summary parsing stable.
+    // Checked before `start_run` so a switched-off install writes no run
+    // row and no log rows every tick.
     let cfg_master_off = config::get_config(&state.db)
         .await
         .ok()
@@ -1186,45 +1136,23 @@ pub async fn sync_once(state: &AppState, trigger: &str) -> Result<SyncSummary, S
     result
 }
 
-/// multi-rss commit F — fan out across every enabled source and
-/// return the merged `Vec<RssItem>`. Each item carries its own
-/// `RssSource` attribution (set by the per-source fetch helper)
-/// so the rest of `sync_once_inner` is feed-source-blind on the
-/// hot path.
-///
-/// Per-source error isolation: a failing source logs + writes its
-/// `last_poll_error` row but doesn't poison the rest of the
-/// fan-out. The success path writes `last_polled_at` +
-/// `last_item_count` so the Settings UI's status chips reflect
-/// the most recent run.
-///
-/// Sources fetched (in the order their items land in the merged
-/// vec — relevant for the cross-source dedup tiebreak: first
-/// occurrence wins):
-///   1. Nyaa (when `cfg.rss_enabled` is on),
-///   2. each `indexers` row with `enabled=1 AND rss_enabled=1`,
-///   3. each `direct_rss_feeds` row with `enabled=1`.
-///
-/// The order matches the plan's "Nyaa is the protected hot path"
-/// invariant — Nyaa's items go in first so a release surfaced on
-/// both Nyaa and an indexer attributes to Nyaa for grab routing,
-/// matching the v1 behavior.
-/// Whether the built-in Nyaa feed is polled: the Nyaa card's RSS toggle
-/// (`rss_enabled`, with the older `disable_nyaa_rss` opt-out still
-/// honored) and the card's master switch. Indexer and direct feeds
-/// have their own per-row flags; `rss_master_enabled` above them all.
+/// Whether the built-in Nyaa feed is polled: Nyaa on, its RSS box
+/// (`rss_enabled`) ticked, and the older `disable_nyaa_rss` opt-out off.
 pub fn nyaa_rss_enabled(cfg: &config::Config) -> bool {
     cfg.nyaa_enabled && cfg.rss_enabled && !cfg.disable_nyaa_rss
 }
 
 /// Whether the scheduled sync runs: the switch for all RSS
-/// (`rss_master_enabled`, General). The loop used to ask `rss_enabled`,
-/// the Nyaa card's own box, so with Nyaa's feed off no indexer or direct
-/// feed was polled on schedule while System showed auto sync as on.
+/// (`rss_master_enabled`), never `rss_enabled`, which is the Nyaa card's
+/// own box and would stop indexer and direct feeds with it.
 pub fn scheduled_sync_enabled(cfg: &config::Config) -> bool {
     cfg.rss_master_enabled
 }
 
+/// Fetches every enabled source: Nyaa, then RSS-enabled indexers, then
+/// direct feeds. Items land in that order and the first copy of a release
+/// wins the cross-source dedup, so Nyaa's comes first. A failing source is
+/// logged and its poll metrics written; the others still run.
 async fn fetch_all_sources(
     state: &AppState,
     cfg: &config::Config,
@@ -1233,11 +1161,6 @@ async fn fetch_all_sources(
 ) -> Vec<RssItem> {
     let mut items: Vec<RssItem> = Vec::new();
 
-    // 1. Nyaa — gate on `cfg.rss_enabled` (legacy v1 flag, plan
-    //    decision #8 keeps its semantics) AND `!cfg.disable_nyaa_rss`
-    //    (Nyaa-specific opt-out for users who only
-    //    want indexer-RSS / direct-RSS feeds polled). Master flag
-    //    has already been honored at the sync_once_inner top.
     if nyaa_rss_enabled(cfg) {
         let (nyaa_items, failed) = fetch_feeds(cfg.allow_non_english, has_music_series).await;
         items.extend(nyaa_items);
@@ -1252,27 +1175,16 @@ async fn fetch_all_sources(
         }
     }
 
-    // 2. Indexer-RSS — every torznab/newznab indexer with
-    //    `rss_enabled = 1`. Each fetch runs `Indexer::search()`
-    //    with empty `q` against `?t=tvsearch&cat=<what the library
-    //    needs>` (`indexers::rss_categories`: anime, plus Movies or
-    //    XXX when a tracked series would search them), narrowed by
-    //    the caps or replaced by the row's override inside the
-    //    client, and short-circuits on the existing rate-limit
-    //    cooldown state machine in `services/indexers/torznab/client.rs`.
+    // Indexers: an empty query over the categories the library needs
+    // (`indexers::rss_categories`: anime, plus Movies or XXX when a
+    // tracked series would search them).
     let indexer_rows = crate::models::indexers::list_rss_enabled(&state.db)
         .await
         .unwrap_or_default();
     let indexer_snapshot = state.indexers.read().await.clone();
     for row in &indexer_rows {
-        // Look up the live `Arc<dyn Indexer>` from the in-memory
-        // cache so we don't re-instantiate the reqwest client per
-        // tick. The cache is rebuilt on every indexer upsert (see
-        // commit G's cache-invalidation hook), so a freshly-flipped
-        // `rss_enabled` row is reachable on the next tick.
         let live = indexer_snapshot.iter().find(|i| i.id() == row.id).cloned();
         let Some(indexer) = live else {
-            // DB has the row but cache is stale — log + skip.
             logger::debug(
                 &state.db,
                 LogCategory::Rss,
@@ -1301,16 +1213,8 @@ async fn fetch_all_sources(
                     &err,
                 )
                 .await;
-                // Opportunistic IndexerDown notification with per-id
-                // 1h dedup. Suppress the cooldown shape since that's
-                // the upstream's own rate-limit signaling and not an
-                // "indexer is down" condition the user needs paged
-                // about — once the cooldown lifts, the next tick
-                // either succeeds (no event) or returns a real error
-                // (real event). The string-prefix match here mirrors
-                // the project-wide tag-prefix error convention; the
-                // exact prefix is set in
-                // `services/indexers/torznab/client.rs`'s 429 path.
+                // A rate-limit cooldown is not "indexer down": no
+                // notification for it.
                 if !err.starts_with("Indexer rate-limited") {
                     crate::services::notifications::emit_indexer_down(state, row.id, &err).await;
                 }
@@ -1318,11 +1222,6 @@ async fn fetch_all_sources(
         }
     }
 
-    // 3. Direct feeds — every `direct_rss_feeds` row with
-    //    `enabled = 1`. `feed::fetch_user_feed` already stamps
-    //    `RssSource::UserFeed { id, name }` per the source we
-    //    pass in. Each feed gets its own poll-metrics row write
-    //    so the Settings UI's chip is accurate per-feed.
     let direct_rows = crate::models::direct_rss_feeds::list_enabled(&state.db)
         .await
         .unwrap_or_default();
@@ -1365,17 +1264,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
-    // multi-rss commit F — master kill switch. Off short-circuits
-    // before any fetch fires; the supervised-task loop stays alive
-    // so flipping the master back on takes effect within one tick
-    // (no restart needed). Per the plan's truth table, the master
-    // overrides every per-source flag.
-    //
-    // PR 112 review #3 — the outer `sync_once` already
-    // short-circuits on the master flag before writing a
-    // `rss_runs` row, so this branch is defense-in-depth (covers
-    // a future caller that bypasses `sync_once`). The cheap
-    // re-read is acceptable for the redundancy.
+    // `sync_once` checks this first; repeated for any other caller.
     if !cfg.rss_master_enabled {
         return Ok(SyncSummary {
             items_seen: 0,
@@ -1411,14 +1300,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     let (seadex_needs_lookup, seadex_boost_enabled) = auto_search::seadex_gates(&cfg, &gates.cfs);
     let no_seadex_hashes: HashSet<String> = HashSet::new();
 
-    // PR 112 review #5 — pre-load every direct feed's
-    // `download_client_id` pin into a HashMap so the per-item
-    // grab dispatcher resolves in-memory rather than firing one
-    // SELECT per direct-fed item. The fan-out's `list_enabled`
-    // call already pulled these rows from the DB; we re-query
-    // here so the snapshot is fresh at grab time (a feed pin
-    // edited mid-tick still gets honored). Single SELECT vs
-    // N×items.
+    // Direct feeds' client pins, read once rather than per item.
     let direct_feed_pins: HashMap<i64, Option<i64>> =
         crate::models::direct_rss_feeds::list_all(&state.db)
             .await
@@ -1441,13 +1323,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     )
     .await;
 
-    // One SELECT instead of N: pre-load every previously-grabbed
-    // (item_key, source, source_id) triple so the per-item dedup
-    // check is an in-memory HashSet lookup rather than a round-
-    // trip per feed item. Multi-rss commit F: scoped variant pins
-    // per-source so a SubsPlease item with `guid=12345` doesn't
-    // collide with an unrelated Nyaa item that happens to share
-    // the GUID.
+    // Every grabbed (item_key, source, source_id), read once. Scoped by
+    // source so two feeds' equal guids don't collide.
     let already_grabbed = rss::grabbed_item_keys_scoped(&state.db)
         .await
         .map_err(|e| e.to_string())?;
@@ -1469,11 +1346,9 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         if grabbed_hashes.contains(item_key.as_str())
             || already_grabbed.contains(&(hashless_item_key(&item), src_str.to_string(), src_id))
         {
-            // Counted, never recorded: the `grabbed` row is this
-            // check's own tombstone and the log's record of the grab.
-            // Writing "skipped" over it dropped the item from
-            // `already_grabbed`, so every second sync grabbed it again
-            // for as long as it stayed in the feed.
+            // Counted, never recorded: the `grabbed` row is this check's
+            // tombstone. Writing "skipped" over it drops the item from
+            // `already_grabbed`, and the next sync grabs it again.
             skipped += 1;
             continue;
         }
@@ -1563,15 +1438,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         // series (a title or alias contained verbatim, or the same words);
         // a token-overlap match is left for interactive search.
         //
-        // The check reads the winner `best_series_match` picked by its
-        // season- and episode-adjusted score, on purpose. When that
-        // winner is inexact and an exact match sits lower, the exact one
-        // is the series the release fits worse (a season-less entry for
-        // a `S2` release, a wrong episode range); grabbing it there would
-        // be the wrong-season misgrab the adjustments exist to prevent.
-        // Dropping the item is the safe answer, and the sequel-variant
-        // aliases (`SeriesMeta::from_series`) keep the right season exact
-        // in the common case.
+        // Deliberately judged on the score-adjusted winner: when it is
+        // inexact and an exact match sits lower, the exact one fits worse
+        // (a season-less entry for an `S2` release), and taking it would
+        // be a wrong-season misgrab. Dropping the item is the safe answer.
         if found.alias_score < 1.0 {
             skipped += 1;
             let reason = format!(
@@ -1647,10 +1517,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     let seadex_hashes =
         auto_search::seadex_hashes_for_rss(&state.db, seadex_needs_lookup, &pending_anilist_ids)
             .await;
-    // The Custom Format minimum, as the automatic search applies it
-    // (`apply_cf_seadex_overlay`): a release whose Custom Format total is
-    // under it is not taken, whatever else it scores. Read here, where
-    // the SeaDex hashes a SeaDex Custom Format needs are in.
+    // The Custom Format minimum, as the automatic search applies it.
+    // Read here, where the SeaDex hashes a SeaDex Custom Format needs are in.
     let mut scored: Vec<PendingCandidate> = Vec::with_capacity(pending.len());
     for mut cand in pending {
         let hashes = seadex_hashes
@@ -1704,13 +1572,11 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     }
     let pending = scored;
 
-    // Each logical item's candidates, best first, the items in the order
-    // the feeds listed them. The best one that can be grabbed is: a
-    // blocklisted release, one no client resolves for, or one the client
-    // refuses gives way to the next. The winner used to be fixed here
-    // and the rest refused for their lower score before it was known to
-    // be grabbable, so a blocklisted release that outscored the others
-    // kept its episode from being grabbed at every sync.
+    // Each logical item's candidates, best first, the items in feed
+    // order. The best one that can be grabbed wins: a blocklisted release,
+    // one no client resolves for, or one the client refuses gives way to
+    // the next. Don't fix the winner before that is known, or a
+    // blocklisted top scorer blocks its episode at every sync.
     let mut bucket_order: Vec<String> = Vec::new();
     let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, cand) in pending.iter().enumerate() {
@@ -1727,10 +1593,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         grab_order.extend(ranked);
     }
 
-    // No client at all. Per-item dispatch routing happens inside the
-    // grab loop via `resolve_dispatch_for_item`. This asked for the
-    // torrent default, so a setup with SABnzbd alone had every item
-    // refused here before its own routing was tried.
+    // No client at all. Not "no torrent default": a setup with SABnzbd
+    // alone grabs, routed per item by `resolve_dispatch_for_item`.
     if state.download_clients.read().await.clients.is_empty() {
         for cand in pending {
             skipped += 1;
@@ -1846,22 +1710,14 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             cand.item.link.clone()
         };
 
-        // The feed's own `<nyaa:infoHash>` first (`parse_feed` has
-        // validated it): a `.torrent` link, which is preferred over
-        // the magnet and is all Nyaa's feed carries, names no hash, and
-        // a grab recorded without one skips the client's and
-        // `record_grab`'s hash dedup and hash-keyed post-processing.
+        // The item's own hash first (`parse_feed` validated it): a
+        // `.torrent` link names none, and a grab without one skips hash
+        // dedup and hash-keyed post-processing.
         let mut info_hash = if cand.item.info_hash.is_empty() {
             crate::services::nyaa::extract_hash(&grab_url)
         } else {
             cand.item.info_hash.clone()
         };
-        // multi-rss commit F — resolve the dispatch client per-item
-        // based on the source's pin (Nyaa pin / indexer pin /
-        // direct-feed pin). A pin pointing at a deleted client
-        // returns None — record the per-item rejection without
-        // shutting down the whole sync (other items in this tick
-        // may have valid pins).
         let Some((client, dispatch_client_id)) =
             resolve_dispatch_for_item(state, &cfg, &cand.item, &direct_feed_pins).await
         else {
@@ -1891,16 +1747,14 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
             continue;
         };
-        // No hash in the feed or in a magnet: read it from the .torrent,
-        // as the autobrr receiver does. Recorded without one, the grab
-        // could only be found in the client by name, which a single-file
-        // torrent named after its file never matches, and it was marked
-        // removed while it downloaded. Torrent clients only: fetching an
-        // NZB can count against an indexer's daily grab limit. A link
-        // that can't be read goes on without a hash, as before. One that
-        // was read and holds no torrent is not sent: the client answers
-        // Ok, adds nothing, and the item was recorded as grabbed and
-        // never tried again.
+        // No hash in the feed or a magnet: read it from the .torrent, as
+        // the autobrr receiver does. Without one the grab can only be
+        // found in the client by name, which a single-file torrent named
+        // after its file never matches, so it is marked removed while it
+        // downloads. Torrent clients only: fetching an NZB can count
+        // against an indexer's daily grab limit. A link that can't be read
+        // goes on without a hash. One that was read and holds no torrent
+        // is not sent: the client answers Ok and adds nothing.
         if info_hash.is_empty() && client.protocol() == "torrent" {
             use crate::services::torrent_file::ReleaseLink;
             let no_torrent = match crate::services::torrent_file::read_release_link(&grab_url).await
@@ -1944,10 +1798,6 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 continue;
             }
         }
-        // use the returning-id variant so SAB grabs persist
-        // their `nzo_id` instead of the pre-computed BT-style hash.
-        // For BT clients the returned id equals `info_hash` (default
-        // impl), no behavior change.
         // Misgrab guardrails: the blocklist wins over RSS matching. A
         // release the sweep removed (or the user failed) is never
         // re-grabbed from a feed, by hash or by exact title.
@@ -2137,10 +1987,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     },
                 )
                 .await;
-                // Record for post-processing. Persist the canonical
-                // id returned by the client (BT: matches info_hash;
-                // SAB: nzo_id) so post-processing's match-by-hash
-                // works for both.
+                // The client's own id (the hash, or SABnzbd's nzo_id), which
+                // post-processing matches on.
                 let ep_list: Vec<i32> = cand.found.resolved_eps.iter().copied().collect();
                 let grab_id = ahead
                     .sent(
@@ -2194,13 +2042,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                         source_indexer,
                     )
                     .await;
-                    // Issue #118 — fire `Grabbed`. RSS path doesn't
-                    // run a scoring pass (feed → match-by-title is
-                    // direct), so `score = None`. Indexer attribution
-                    // is the source's name: indexer-RSS rows carry an
-                    // indexers-table id we resolve via the cache;
-                    // direct user-feed rows surface their feed name
-                    // verbatim; Nyaa-direct stays None.
+                    // The indexer named in the notification: the indexer's
+                    // or the direct feed's name, none for Nyaa.
                     let indexer = match &cand.item.source {
                         RssSource::Nyaa => None,
                         RssSource::UserFeed { name, .. } => Some(name.clone()),
@@ -2220,27 +2063,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     )
                     .await;
                 }
-                // Reuse the pre-disk classification computed earlier
-                // during the upgrade gate (stashed on the pending
-                // candidate). Saves a second DB + potential HTTP round
-                // trip per grabbed item.
                 let classification = &cand.classification;
                 for ep_num in ep_list.iter().filter(|_| recorded) {
-                    // RSS items don't carry size info in the feed — the
-                    // grab history row starts at 0 and post-processing
-                    // fills it in with the actual imported file size at
-                    // import time. For batches, every per-episode row
-                    // of the pack carries the same pack-total zero here
-                    // until post-processing refines to per-file size.
-                    //
-                    // `is_batch` is threaded through from the RSS item
-                    // so episode_grab_history.is_batch correctly flags
-                    // rows that came from a pack. Older comments here
-                    // asserted RSS feeds only surface single-episode
-                    // releases — that's no longer true: RSS now handles
-                    // batches (see the evaluate_candidate batch branch)
-                    // and the flag feeds the Needs Review UI and the
-                    // post-processing sibling-routing safety net.
+                    // Size 0: a feed gives none, and post-processing fills
+                    // in the imported file's.
                     let _ = episode_tags::record_grab(
                         &state.db,
                         cand.found.series.id,
@@ -2254,22 +2080,12 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     .await;
                 }
 
-                // Grab-time sibling detection for batch grabs — without
-                // this, a Monogatari-batch that actually contains
-                // Owarimonogatari files has its per-sibling grab_history
-                // rows transiently attributed to the parent series until
-                // post-processing's import-time safety net re-routes
-                // them. Files end up in the right folder either way,
-                // but the series page reads grab history for progress
-                // display so the UI looked wrong in the meantime.
-                //
-                // Only runs on batch grabs with a positive provider_id
-                // (AniList-sourced series). Jikan-fallback series with
-                // synthetic negative ids can't walk AL relations to
-                // discover siblings, so auto_expand isn't useful there.
-                // The `tokio::spawn` is fire-and-forget with a 180s
-                // metadata wait inside — the RSS sync cycle finishes
-                // long before this completes.
+                // Auto-expand at grab time, so a pack holding a sibling
+                // series' files (a Monogatari batch with Owarimonogatari)
+                // shows them under that series before the import routes
+                // them. AniList ids only: a MAL-fallback row can't walk
+                // relations. Detached, with up to 180 s waiting for the
+                // file list.
                 if cand.item.is_batch
                     && let Some(grab_id) = grab_id
                     && cand.found.series.anilist_id > 0
@@ -2288,11 +2104,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                         size_bytes: 0,
                     };
                     tokio::spawn(async move {
-                        // Cache-only detail lookup: if metadata hasn't
-                        // been cached yet (unusual for a series the
-                        // user has added) we fall back to letting
-                        // post-processing handle sibling routing at
-                        // import time.
+                        // Cached detail only; without it the import routes.
                         let detail = match crate::models::metadata_cache::get_by_provider_id(
                             &db_task,
                             provider_id,
@@ -2374,10 +2186,8 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
 }
 
 /// What a release that named a series exactly is judged against, loaded
-/// once: for a sweep's every feed item, or for one pushed release
-/// (`judge_push`). One set of checks for both, since the autobrr
-/// receiver had none of them: it grabbed a push for an unmonitored
-/// episode, for one already on disk, and for one already downloading.
+/// once per sweep or per pushed release (`judge_push`). One set of checks
+/// for both: a new check goes in `judge`, never in one caller.
 struct Gates<'a> {
     state: &'a AppState,
     cfg: &'a config::Config,
@@ -2387,9 +2197,8 @@ struct Gates<'a> {
     /// Upgrade policy for the on-disk gate: quality cutoff, proper
     /// policy, and the Custom Format cutoff / increment.
     policy: source::UpgradePolicy,
-    /// The private trackers' ids, for the upgrade gate: RSS replaced a
-    /// file from one whatever the series' own box said, which only the
-    /// daily upgrade search honored.
+    /// The private trackers' ids, for the upgrade gate's
+    /// `allow_pt_upgrades` check.
     private_trackers: HashSet<i64>,
     /// Anchors the revision window.
     now_secs: i64,
@@ -2410,9 +2219,7 @@ struct Gates<'a> {
 struct Accepted {
     new_episode_count: i32,
     is_upgrade: bool,
-    /// Full pre-disk classification of the release (filename layer,
-    /// group map, temporal, and the description body when ambiguous),
-    /// computed once and reused by the grab's tag rows.
+    /// The release's source classification, reused by the grab's tag rows.
     classification: ClassificationResult,
 }
 
@@ -2457,20 +2264,12 @@ impl<'a> Gates<'a> {
     async fn judge(&mut self, item: &RssItem, found: &MatchResult) -> Result<Accepted, String> {
         let db = &self.state.db;
         // A film or one-episode entry, and a title that names no episode
-        // and that a series of the same name can claim as well. Read as
-        // no episode it was refused further down, unless it was titled
-        // as a pack: `[MiniMTBB] Little Witch Academia S1 (BD 1080p)`,
-        // the series' first season, went to the film as a finished
-        // entry's pack with nothing on disk.
+        // and that a series of the same name can claim as well. Refused
+        // here, before the finished-entry pack path below could take it
+        // (`[MiniMTBB] Little Witch Academia S1 (BD 1080p)` for the film).
         if found.resolution_mode == CLAIMED_BY_ANOTHER {
             return Err("Names no episode and could be a series of the same name".to_string());
         }
-        // #330 — The series' group filter: its own "Only grab from
-        // groups" list, else the strict Preferred Group list, and the
-        // Blocked Group list (a group the series' own list names passes
-        // it). Before the switch this gate treated any non-empty
-        // Preferred Group list as strict; the migration turned the
-        // switch on for installs that had one.
         if let Err(refusal) =
             GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.group)
         {
@@ -2527,15 +2326,8 @@ impl<'a> Gates<'a> {
                 .entry(found.series.id)
                 .or_insert(tags)
         };
-        // Classify the incoming release once per item using the full
-        // pre-disk pipeline (filename + group-map + temporal +
-        // description-body-when-ambiguous).
-        //
-        // Description-body fetching inside `classify_release` is
-        // already self-gated: clean L1+L3+L4 verdicts skip the HTTP
-        // entirely; ambiguous items fetch once and cache via
-        // `nyaa_description_cache` so downstream (scoring, grab) hits
-        // the cache.
+        // Classified once per item. `classify_release` fetches the
+        // description only for an ambiguous title, and caches it.
         let classification = source::classify_release(
             db,
             &item.title,
@@ -2554,8 +2346,7 @@ impl<'a> Gates<'a> {
         .await;
         // BD only, as the automatic search applies it: a finished
         // series takes no release classified as anything but BluRay (an
-        // unknown source passes). RSS read the setting for a pack's
-        // score alone and queued the WEB-DL the search had just refused.
+        // unknown source passes).
         if self.bd_only
             && matches!(
                 found.series.status.as_str(),
@@ -2565,14 +2356,10 @@ impl<'a> Gates<'a> {
         {
             return Err("Not a BluRay release, and finished series take BluRay only".to_string());
         }
-        // The release's own Custom Format total, compared against the
-        // on-disk file's inside the upgrade gate. Same evaluator call
-        // `score_candidate` makes; RssItem carries no size, so Size
-        // specs stay unmatched on this side too. Both sides are scored
-        // without SeaDex, as the sweep scores them
-        // (`upgrade::judge_release_for_episode`): the file on disk
-        // carries no hash to look up, so a pick on the incoming side
-        // only would tilt every comparison.
+        // The release's Custom Format total, for the upgrade gate's
+        // comparison with the file on disk. No size (a feed gives none)
+        // and no SeaDex on either side: the file on disk has no hash to
+        // look up, so a pick on one side only would tilt every comparison.
         let incoming_cf_score = crate::services::custom_formats::total_cf_score_for_release(
             &self.cfs,
             &classification,
@@ -2609,14 +2396,12 @@ impl<'a> Gates<'a> {
             return Err(reason);
         }
 
-        // What is already downloading, then Sonarr's queue check: the
-        // gate above judged disk files only. The item itself queued at
-        // this revision or a later one, or another queued release that
-        // holds some of its episodes, keeps it out. A lower revision of
-        // the item queued while the episode is not on disk is the `v1`
-        // downloading when its `v2` posts: the release would replace it
-        // at import, so the rules for a file apply here too
-        // (`judge_queued_revision`).
+        // What is already downloading (the gate above judged disk files
+        // only). The item queued at this revision or later, or another
+        // queued release holding some of its episodes, keeps it out. A
+        // lower revision queued is the `v1` downloading when its `v2`
+        // posts: the `v2` would replace it at import, so the file rules
+        // apply (`judge_queued_revision`).
         let incoming_version = media::parse_release_revision(&item.title).version;
         if let Some(queued) = self.history.queued(found, incoming_version) {
             return Err(if queued.revision > incoming_version {
@@ -2800,19 +2585,10 @@ async fn load_canonical_history(
     history
 }
 
-/// Match a release title against every tracked series in the library
-/// and return the best match's series id + resolved episode set, or
-/// `None` if no series cleared the matcher's confidence threshold or the
-/// winner's franchise gives the release to an entry the library doesn't
-/// track (`identified_series_match`, the sweep's rule).
-/// Used by the manual-search grab path (v1.3.0 plan item 6d) to
-/// link grabs to existing library entries without re-implementing
-/// the RSS matcher.
-///
-/// `is_batch` comes from the caller (the search UI already knows),
-/// so we don't need to re-run `detect_batch` here. Returns the
-/// resolved episode numbers so the grab recorder can populate
-/// episode_grab_history correctly.
+/// The library series a release title names and its resolved episodes,
+/// by the sweep's matcher (`identified_series_match`). `None` when no
+/// series clears it or the winner's franchise gives the release to an
+/// entry the library doesn't track. For the Search page's grab.
 pub async fn match_library_title(
     db: &sqlx::SqlitePool,
     title: &str,
@@ -2823,9 +2599,7 @@ pub async fn match_library_title(
         return None;
     }
     let all_meta = series_metas(db, &all_series).await;
-    // Synthetic RssItem for the matcher — `source` doesn't matter
-    // here because this path is title-only matching for the
-    // post-grab attribution helper, not a sync-time fetch.
+    // `source` is unused by the matcher.
     let fields = release_title::release_fields(title);
     let pseudo = RssItem {
         title: title.to_string(),
@@ -2871,11 +2645,9 @@ struct HistoryEntry {
 /// its `v1` (`queued`) while the `v1` is still there to judge the `v2`
 /// against (`lower_revision`, the queue check).
 ///
-/// It used to be read from every title RSS ever grabbed (`rss_seen`),
-/// whatever became of the grab. A grab that failed, was removed or was
-/// flagged a misgrab then kept every other release of its episode out
-/// for 30 days, and an imported one kept out the upgrade of its own
-/// file, which is the file gate's to judge (`episode_is_upgradeable`).
+/// Built from live state, never `rss_seen`: a failed, removed or
+/// misgrabbed grab must not keep its episode out, and a file on disk is
+/// the file gate's to judge (`episode_is_upgradeable`).
 #[derive(Debug, Default)]
 struct CanonicalHistory {
     /// By series family (`MatchResult::family_key`).
@@ -2943,9 +2715,8 @@ impl CanonicalHistory {
     /// (`grabbed_torrent_series`, written by auto-expand once the client
     /// lists the pack's files): that series' own episodes, numbered as
     /// it numbers them. The grab's row names only the series the pack
-    /// was grabbed for, so a routed episode read as not downloading and
-    /// a single release of it was taken beside the pack. A route that
-    /// lists no episode holds its whole series, as a pack does.
+    /// was grabbed for, so without this a routed episode reads as not
+    /// downloading. A route that lists no episode holds its whole series.
     fn insert_route(
         &mut self,
         route: &crate::models::grabbed_torrents::GrabSeriesRoute,
@@ -3031,9 +2802,8 @@ impl CanonicalHistory {
     /// Whether a queued release that is another item holds some of
     /// `found`'s episodes: a single while the file holding it and its
     /// neighbor downloads, or the other way round, or an episode while
-    /// its pack does. A pack that names no range holds every episode of
-    /// its series. One sweep used to send three downloads for two
-    /// episodes (`- 20`, `- 21`, `- 20-21`).
+    /// its pack does (`- 20`, `- 21` and `- 20-21` are two downloads, not
+    /// three). A pack that names no range holds every episode of its series.
     fn overlaps(&self, found: &MatchResult) -> bool {
         let episodes = logical_episodes(found);
         self.items
@@ -3116,12 +2886,10 @@ fn compare_candidates(a: &PendingCandidate, b: &PendingCandidate) -> Ordering {
         .then_with(|| a.item.title.cmp(&b.item.title))
 }
 
-/// The within-sweep bucket: every release that delivers the same
-/// logical item competes for one grab, a `v1` and its `v2` included
-/// (`compare_candidates` prefers the higher revision at equal score).
-/// The revision is deliberately not part of this key; it belongs to
-/// the history (`CanonicalHistory`), where it keeps a later `v2` from
-/// being swallowed as "already queued".
+/// The within-sweep bucket: every release of the same logical item
+/// competes for one grab, a `v1` and its `v2` included. The revision is
+/// deliberately not in the key: it lives on `CanonicalHistory`, where it
+/// keeps a later `v2` from being swallowed as "already queued".
 fn logical_bucket_key(cand: &PendingCandidate) -> String {
     logical_episode_key(&cand.found)
 }
@@ -3139,8 +2907,7 @@ fn logical_episodes(found: &MatchResult) -> &HashSet<i32> {
 /// The logical item a release delivers: series family and the episode
 /// set. A pack and a single file holding the same episodes are one item,
 /// so a sweep never grabs both. A pack that names no range is its
-/// series' own item: keyed by nothing, every such pack in the library
-/// shared one bucket and one sweep took one of them.
+/// series' own item, never one bucket shared by every such pack.
 fn logical_episode_key(found: &MatchResult) -> String {
     let episodes = logical_episodes(found);
     if episodes.is_empty() {
@@ -3172,10 +2939,7 @@ async fn score_candidate(
 ) -> (i32, i32) {
     let preferred_source = Source::from_str(&cfg.preferred_source);
     let preferred_resolution = Resolution::from_str(&cfg.preferred_resolution);
-    // Scoring uses the coarse Source rank, so collapse any BluRay sub-tier
-    // (bluray_remux/bluray_bdmv) back to plain BluRay here. Upgrade-detection
-    // and anywhere else that needs the sub-tier already went through
-    // `parse_cutoff_source` at their own call sites.
+    // Scoring uses the coarse Source rank: the BluRay sub-tier is dropped.
     let (cutoff_source, _, _) = source::parse_cutoff_source(&cfg.cutoff_source);
     let cutoff_resolution = Resolution::from_str(&cfg.cutoff_resolution);
     let finished_mode = quality::FinishedSeriesMode::from_str(&cfg.finished_series_quality);
@@ -3244,14 +3008,9 @@ async fn score_candidate(
         score += delta;
     }
 
-    // CF overlay — the auto-search and upgrade paths fold the user's
-    // compiled Custom Formats into scoring at the equivalent layer; RSS
-    // used to skip this and silently rank candidates by the heuristic
-    // pieces above only. `total_cf_score_for_release` saturates the
-    // sum across CFs so a 10k-magnitude TRaSH boost can't wrap to a
-    // negative on overflow. RssItem doesn't carry size_bytes today, so
-    // CFs with a Size spec (rare in TRaSH-anime) won't match — known
-    // limitation, separable from this fix.
+    // Custom Formats, as in the searches. The sum saturates, so a
+    // 10k-magnitude TRaSH score can't wrap. A feed gives no size, so a
+    // Size spec never matches here.
     let cf_score = crate::services::custom_formats::total_cf_score_for_release(
         cfs,
         &classification,
@@ -3284,16 +3043,6 @@ fn resolution_rank(value: &str) -> i32 {
     }
 }
 
-/// Decide whether an RSS candidate should be grabbed. `incoming` is
-/// the pre-disk classification of the release (filename + group-map +
-/// temporal + description-when-ambiguous) computed once by the caller
-/// — passed in here for the upgrade gate and reused later by the
-/// grab path for `episode_tags::record_grab`, so we only classify
-/// each item once per cycle even when it reaches the grab stage.
-///
-/// Synchronous: no DB or HTTP inside this function. All the live
-/// lookups happen in the caller before calling this. That also makes
-/// the function unit-testable without a pool or mock client.
 /// Everything the on-disk upgrade gate needs beyond the item's
 /// classification: the user's policy, the compiled Custom Formats
 /// (to score the file on disk), and the release's own revision, group
@@ -3324,6 +3073,9 @@ pub(crate) struct UpgradeGate<'a> {
     pub unclear: &'a HashSet<i32>,
 }
 
+/// Whether a candidate is taken, judged against the files on disk.
+/// `parsed_eps` is the monitored part of `covered_eps`. Pure: the caller
+/// does every lookup.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_candidate(
     found: &series::Series,
@@ -3350,20 +3102,9 @@ fn evaluate_candidate(
 
     if item.is_batch {
         if !parsed_eps.is_empty() {
-            // Pack-level decision: accept only when every episode in
-            // the pack's *covered* range is either missing from disk
-            // or a genuine upgrade over what's on disk. This matches
-            // the behavior we'd want Sonarr-style — per-episode upgrade
-            // evaluation — without the complication of selective-file
-            // download in RSS, because `do_file_op` in post-processing
-            // imports *every* file from the torrent folder and
-            // `fs::rename`/`fs::copy`/`fs::hard_link` silently overwrite
-            // on conflict. Grabbing a pack where even one covered
-            // episode would be a sidegrade or downgrade means that
-            // episode gets clobbered at import time — possibly with a
-            // worse-quality version from a different group. So the
-            // conservative rule is "every covered episode in the pack
-            // must be actionable" (missing or upgradeable).
+            // Every covered episode must be missing or a real upgrade:
+            // the import takes every file of the pack, so one sidegrade
+            // or downgrade would replace a file on disk.
             let new_count = parsed_eps
                 .iter()
                 .filter(|ep| !existing_ep_numbers.contains(ep))
@@ -3414,11 +3155,9 @@ fn evaluate_candidate(
             };
         }
 
-        // The pack's range is known and none of it is monitored. Only a
-        // pack that names no range goes on to the finished-series path
-        // below: `parsed_eps` is the monitored part of the range, so it
-        // is empty here for a series set to None too, and that series
-        // got the whole pack.
+        // The pack's range is known and none of it is monitored (a
+        // series set to None included). Only a pack that names no range
+        // goes on to the finished-series path below.
         if !covered_eps.is_empty() {
             return CandidateDecision {
                 reject_reason: Some(
@@ -3437,15 +3176,9 @@ fn evaluate_candidate(
                     is_upgrade: false,
                 };
             }
-            // Finished-series batch with no parsed range. The convenience
-            // path is: user adds an old series, a BD batch shows up,
-            // grab it. But we can only grab blindly when nothing is on
-            // disk — otherwise `do_file_op` in post-processing would
-            // silently overwrite existing episodes with whatever the
-            // batch contains, with no per-episode upgrade check
-            // possible (the pack's episode range is unknown). Safer to
-            // reject and let the user grab intentionally via manual
-            // search when they have existing episodes.
+            // A finished series' pack with no range is taken only with
+            // nothing on disk: with its range unknown, no per-episode
+            // upgrade check is possible before the import overwrites.
             if !existing_ep_numbers.is_empty() {
                 return CandidateDecision {
                     reject_reason: Some(format!(
@@ -3536,25 +3269,15 @@ fn evaluate_candidate(
     }
 }
 
-/// Decide whether the release would upgrade the file on disk for
-/// `ep`. `Err` carries the gate's reason (`source::judge_upgrade`),
-/// `Ok` the kind of upgrade.
+/// Whether the release would upgrade the file on disk for `ep`. `Err`
+/// carries the gate's reason (`source::judge_upgrade`), `Ok` the kind of
+/// upgrade.
 ///
-/// The multi-episode span rule (issue #246) runs first: a file holding
-/// several episodes is only replaced by a release that covers every
-/// one of them. The existing side is rehydrated from the tag row
-/// (structured columns, else its release title), its revision and
-/// group from the same row's release title and group, its Custom
-/// Format total from the compiled set against that release title,
-/// and its age from the file's mtime. A file with no tag row has no
-/// known group, so a revision can never replace it (Sonarr's
-/// "existing release group is unknown"), while quality and score
-/// upgrades still can.
-///
-/// Caller is responsible for running the incoming classification once
-/// per item (it's expensive enough — group-map DB lookup + potentially
-/// a description fetch — that re-doing it per covered episode in a
-/// batch would be wasteful).
+/// The existing side is rebuilt from the tag row: classification,
+/// revision and group from its release title, its Custom Format total,
+/// and its age from the file's mtime. A file with no tag row has no known
+/// group, so a revision can never replace it (Sonarr's "existing release
+/// group is unknown"), while quality and score upgrades still can.
 fn episode_is_upgradeable(
     ep: &i32,
     parsed_eps: &HashSet<i32>,
@@ -3564,9 +3287,7 @@ fn episode_is_upgradeable(
     quality_tags: &HashMap<i32, crate::models::episode_tags::EpisodeQualityTag>,
 ) -> Result<source::UpgradeKind, source::UpgradeRejection> {
     let Some(existing) = disk_files.iter().find(|f| f.holds(*ep)) else {
-        // Not on disk: a new episode, not an upgrade. Callers never
-        // ask about one, so any verdict here is unreachable in
-        // practice; "unclassified" is the conservative one.
+        // Not on disk: callers never ask. The conservative answer.
         return Err(source::UpgradeRejection::ExistingUnclassified);
     };
     if gate.unclear.contains(ep) {
@@ -3578,9 +3299,9 @@ fn episode_is_upgradeable(
     if gate.private_tracker_blocked {
         return Err(source::UpgradeRejection::PrivateTracker);
     }
-    // A multi-episode file (issue #246) is only replaced by a release
-    // that covers every episode it holds; the import would otherwise
-    // retire the file and lose the rest (Sonarr's "same episodes" rule).
+    // A multi-episode file is only replaced by a release that covers
+    // every episode it holds; the import would otherwise retire the file
+    // and lose the rest (Sonarr's "same episodes" rule).
     if existing.is_multi_episode() && !existing.episodes().all(|e| parsed_eps.contains(&e)) {
         return Err(source::UpgradeRejection::SpanNotCovered);
     }
@@ -3590,10 +3311,10 @@ fn episode_is_upgradeable(
     }
     let existing_classification = auto_search::resolve_existing_classification(existing, tag);
     // A file with no tag row has no release title: no group (so no
-    // revision) and no score. The renamed library file is not a
-    // release title and is not scored. The group is read from the stored
-    // title the way the incoming one is: a row written before
-    // `release_fields` holds another reader's group.
+    // revision) and no score, since the renamed library file is not a
+    // release title. The group is read from the stored title as the
+    // incoming one is, not from the row's group column, which older rows
+    // filled with another reader's value.
     let (release_title, release_group, scorable) = match tag {
         Some(t) if !t.release_title.is_empty() => (
             t.release_title.as_str(),
@@ -3684,9 +3405,8 @@ fn match_against(
     meta: &SeriesMeta,
     all_meta: &[SeriesMeta],
 ) -> Option<(f32, MatchTie, MatchResult)> {
-    // `score_alias_overlap`, except that an alias in a title that names
-    // more is another show's or another entry's (`names_more`): only
-    // the words the two share count then.
+    // An alias in a title that names more is another show's or another
+    // entry's (`names_more`): only the words the two share count then.
     let mut alias_score = if meta.alias_names(parsed, item_view) {
         1.0
     } else {
@@ -3747,8 +3467,8 @@ fn match_against(
     let canonical_abs_eps = canonical_absolute_numbers(meta, &siblings, &resolved_eps);
     let family_key = canonical_family_key(&siblings);
 
-    // #303 — A split part's own season is also the TVDB season its
-    // offset counts in (`S06E07` for Steel Ball Run 2nd - 3rd STAGE).
+    // A split part's own season is also the TVDB season its offset
+    // counts in (`S06E07` for Steel Ball Run 2nd - 3rd STAGE).
     let numbering = meta.series.numbering();
     let own_season = |season: i32| {
         meta.season_num == Some(season)
@@ -3761,8 +3481,7 @@ fn match_against(
             _ if own_season(item_season) => score += 0.55,
             Some(_) => score -= 0.45,
             // A series named by no season is its first: an item naming
-            // season 2+ is another entry's, episodes or not (a pack with
-            // none used to clear the bar and grab for a finished series).
+            // season 2+ is another entry's, episodes or not.
             None if item_season > 1 => score -= 0.45,
             None => score -= 0.10,
         }
@@ -3788,10 +3507,10 @@ fn match_against(
     }
     // Ties: an exact alias (an entry name is not one), then the item's
     // own season, then episodes this series can place, then the oldest
-    // row. List order used to decide. An explicit season tag is taken as
-    // written, so a number past the series' known count (`S01E06` for
-    // one-episode Steel Ball Run 1st STAGE, #303) places nothing: the row
-    // that shares the alias and holds that episode wins the tie.
+    // row. A season tag is taken as written, so a number past the series'
+    // known count (`S01E06` for one-episode Steel Ball Run 1st STAGE)
+    // places nothing: the row that shares the alias and holds that
+    // episode wins the tie.
     let placed = !resolved_eps.is_empty()
         && meta
             .series
@@ -3924,7 +3643,7 @@ fn canonical_absolute_numbers(
     if resolved_eps.is_empty() {
         return HashSet::new();
     }
-    // #303 — A split part names no season, so the family adds nothing;
+    // A split part names no season, so the family adds nothing;
     // its own offset keeps its episode 1 apart from the earlier part's
     // (Steel Ball Run 2nd - 3rd STAGE's `- 02` and 1st STAGE's `- 01`
     // are two items, not one).
@@ -3996,12 +3715,9 @@ fn compare_series_meta(a: &SeriesMeta, b: &SeriesMeta) -> Ordering {
     }
 }
 
-/// Four parallel views of an RSS item title — normalized, core-only,
-/// and a collapsed (alphanumeric-only) variant of each — grouped so
-/// `score_alias_overlap` can take a single bundle instead of six
-/// positional `&str`/`&HashSet` args. Four `&str`s that happen to be
-/// next to each other in a signature is exactly the kind of thing the
-/// compiler can't protect you from at the call site.
+/// An item title's views (normalized, core, and the collapsed
+/// alphanumeric-only form of each), bundled so they can't be swapped at a
+/// call site.
 struct ItemView<'a> {
     normalized: &'a str,
     /// `normalized`'s words in order.
@@ -4013,9 +3729,7 @@ struct ItemView<'a> {
     collapsed_core: &'a str,
 }
 
-/// The four parallel alias lists on a `SeriesMeta`, bundled together
-/// for the same reason as `ItemView`: four `&[String]` args in a row
-/// is a positional-swap hazard.
+/// A `SeriesMeta`'s alias lists, bundled like `ItemView`.
 struct AliasSet<'a> {
     alias_forms: &'a [AliasForm],
     core_aliases: &'a [String],
@@ -4066,7 +3780,7 @@ fn alias_in_item(item: &ItemView<'_>, meta: &AliasSet<'_>) -> f32 {
             // Spacing and punctuation aside, the alias is the title, or
             // a run of its whole words (`ReZero kara ...` for "Re:Zero
             // kara ..."). A name with no word breaks of its own (kanji,
-            // kana) counts anywhere in the title, as it always did.
+            // kana) counts anywhere in the title.
             let inside = item.collapsed.contains(alias.as_str())
                 && (!alias.is_ascii() || collapsed_run_with_only(item.words, alias, |_| true));
             if item.collapsed == *alias || item.collapsed_core == *alias || inside {
@@ -4113,15 +3827,14 @@ fn alias_token_overlap(item: &ItemView<'_>, meta: &AliasSet<'_>) -> f32 {
 /// franchise words. "Jujutsu Kaisen" is inside "Jujutsu Kaisen 2nd
 /// Season"; "Steel Ball Run" is not inside "Steel Ball Run 1st STAGE",
 /// and the franchise name "JoJos Bizarre Adventure" is not inside "STEEL
-/// BALL RUN JoJo's Bizarre Adventure". Any substring used to count, with
-/// no word boundaries in the collapsed forms.
+/// BALL RUN JoJo's Bizarre Adventure".
 ///
 /// When the item names the season the series' own names give
 /// (`own_season_words`), the entry's own names and the season's number
 /// may be left over too: "Jujutsu Kaisen - S03E08" is inside "JUJUTSU
 /// KAISEN Season 3: The Culling Game Part 1", "Mairimashita! Iruma-kun -
 /// S04E23" inside "Mairimashita! Iruma-kun 4". A split part's TVDB season
-/// (#303) opens it as well: "JoJos Bizarre Adventure S06E08" is Steel
+/// opens it as well: "JoJos Bizarre Adventure S06E08" is Steel
 /// Ball Run 2nd - 3rd STAGE's episode 7. Without a season the franchise
 /// name names no entry.
 ///
@@ -4147,9 +3860,9 @@ fn alias_holds_item(item: &ItemView<'_>, meta: &AliasSet<'_>) -> bool {
 
 /// Whether `needle` is in `haystack` as whole words, both normalized
 /// (words split by single spaces): "nana" is in "nana 02", not in
-/// "banana fish 01". Any substring used to count, so NANA took Banana
-/// Fish. A needle that starts or ends in a character outside ASCII has
-/// no word break to ask for on that side (kanji and kana run together).
+/// "banana fish 01". A needle that starts or ends in a character outside
+/// ASCII has no word break to ask for on that side (kanji and kana run
+/// together).
 fn holds_whole_words(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -4263,7 +3976,7 @@ fn resolve_episode_numbers(
     own_name: bool,
     nothing_else_claims: &dyn Fn() -> bool,
 ) -> (HashSet<i32>, &'static str) {
-    // #303 — Under a single absolute reading (a split part) every number
+    // Under a single absolute reading (a split part) every number
     // counts on from the earlier parts, the TVDB season the split counts
     // in included (`S06E07`); only a tag of another season counts within
     // it.
@@ -4284,15 +3997,12 @@ fn resolve_episode_numbers(
         }
     }
     let Some(&first) = reading.iter().min() else {
-        // A film or a one-episode entry is one release, and that release
-        // names no episode: it is the entry's episode 1, as the grab
-        // side records it (`grab_commit::grab_episode_list`). Not a
-        // trailer or a creditless ending, which name the entry and are
-        // not it. Not a title a series of the same name can claim, or
-        // one that is the series with its OVA
-        // (`SeriesMeta::whole_entry_refusal`): that is nothing of the
-        // entry's, a pack of it included (`Gates::judge`). And not a
-        // pack nothing else claims, whose rules are the pack's own.
+        // A film or one-episode entry's release names no episode: it is
+        // episode 1, as the grab side records it
+        // (`grab_commit::grab_episode_list`). Not an extra, and not a
+        // title something else can claim (`whole_entry_refusal`), which
+        // `Gates::judge` refuses, pack or not. A pack nothing else claims
+        // follows the pack rules.
         let title = &parsed.title;
         let single = media::EntryShape::of(&meta.series.format, meta.series.episodes).is_single();
         if !single || title.extra || title.half_episode || title.special {
@@ -4329,10 +4039,9 @@ fn resolve_episode_numbers(
             };
         }
     }
-    // #303 — The series' own offset reads the way its numbering says:
-    // AniList numbering never maps, and a split part (absolute only)
-    // takes no bare number at or below its offset, the way a season-
-    // named sequel never has.
+    // The series' own offset reads the way its numbering says: AniList
+    // numbering never maps, and a split part (absolute only) takes no bare
+    // number at or below its offset, as a season-named sequel doesn't.
     let (offset, absolute_only) = if meta.series.cumulative_prior_episodes > 0 {
         match numbering.reading {
             numbering::Reading::Relative => (0, false),

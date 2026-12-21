@@ -1,43 +1,21 @@
-//! Scoped API key middleware (issue #114).
+//! Scoped API key middleware. Default-deny: a scoped key is accepted in
+//! two places and nowhere else.
 //!
-//! Default-deny by design. A scoped key is accepted in two places and
-//! nowhere else:
+//! - Routes with a per-scope middleware (e.g. [`require_calendar_scope`]),
+//!   which take a key and nothing else.
+//! - Routes of the cookie group listed in [`KEYED_ROUTES`]. `require_auth`
+//!   hands a request that shows a key there to [`check_scope`], with no
+//!   fallback to the cookie.
 //!
-//! - Routes that attach a per-scope middleware (e.g.
-//!   [`require_calendar_scope`]). Those take a key and nothing else.
-//! - Routes of the cookie group listed in [`KEYED_ROUTES`], which the
-//!   browser reaches with its session and a script with a key.
-//!   `require_auth` hands a request that shows a key there to
-//!   [`check_scope`], with no fallback to the cookie.
+//! Every other route stays cookie-only, for an `admin` key too.
 //!
-//! Every other route stays cookie-only, for an `admin` key too. Before
-//! [`KEYED_ROUTES`] the create-key form offered `library:write` and
-//! `admin` while no route but the iCal feed read a key, so such a key
-//! on `POST /api/library/add` got the redirect to `/login`.
+//! The key comes as an `X-Api-Key` header or a percent-encoded `?apikey=`
+//! query parameter, like the Sonarr/Radarr/autobrr keys. Calendar apps
+//! support only the query form.
 //!
-//! ## Wire shape
-//!
-//! Accepts the key as either:
-//! - An `X-Api-Key` HTTP header.
-//! - A percent-encoded `?apikey=` query string parameter.
-//!
-//! Same surface as the existing Sonarr/Radarr/autobrr keys (see
-//! `handlers/arr_auth.rs`). Calendar subscribers (Google Calendar /
-//! Apple Calendar / Thunderbird) only support the query-string form,
-//! so embedding the key in the URL is the load-bearing path here;
-//! the header form is for richer clients.
-//!
-//! ## Audit logging
-//!
-//! Every successful match writes a `LogCategory::Auth` row with the
-//! key name (NOT the key) and the matched scope. Failed matches log
-//! at `warn` level so the System → Logs panel filtered to Auth
-//! surfaces probing attempts.
-//!
-//! Per-scope rate-limited audit logging is a non-goal for now (see
-//! issue #114 plan doc). The existing `cleanup` task's log rotation
-//! handles volume; revisit if iCal subscriber load makes the table
-//! noisy.
+//! An accepted key logs an `Auth` row with the key's name (never the key)
+//! and the scope. A rejected one logs a warn, so probing shows in
+//! System → Logs.
 
 use axum::{
     extract::MatchedPath,
@@ -60,11 +38,9 @@ pub struct KeyedRoute {
     pub scope: &'static str,
 }
 
-/// The routes of the cookie group (`protected_routes` in `main.rs`)
-/// that answer a scoped key too, and the scope each one asks for.
-/// Every route not listed stays cookie-only, for an `admin` key as
-/// well: `admin` stands for every scope, and a scope reaches only the
-/// routes named for it here.
+/// The routes of the cookie group (`protected_routes` in `main.rs`) that
+/// answer a scoped key too, and the scope each asks for. `admin` stands
+/// for every scope, but only on these routes.
 pub const KEYED_ROUTES: &[KeyedRoute] = &[
     KeyedRoute {
         method: "POST",
@@ -97,13 +73,12 @@ pub const KEYED_ROUTES: &[KeyedRoute] = &[
 pub struct AskedByKey;
 
 /// The scope `req` is answered by, when it shows a key on one of the
-/// [`KEYED_ROUTES`]. `None` is every other request, which the session
-/// cookie decides as before.
+/// [`KEYED_ROUTES`]. `None` leaves it to the session cookie.
 ///
-/// Showing a key is enough, right or wrong: `require_auth` hands such
-/// a request to [`check_scope`] and never falls back to the cookie.
-/// The host check stands aside for it on the strength of that
-/// (`host_check::apply`), so keep the two reading this one function.
+/// Showing a key is enough, right or wrong: `require_auth` then never
+/// falls back to the cookie. The host check stands aside for such a
+/// request on the strength of that (`host_check::apply`), so both must
+/// read this one function.
 pub(crate) fn keyed_request_scope(req: &Request<axum::body::Body>) -> Option<&'static str> {
     let route = req
         .extensions()
@@ -134,9 +109,7 @@ pub(crate) async fn check_scope(
     let plaintext = match extract_api_key(&req) {
         Some(k) => k,
         None => {
-            // No key supplied at all — 401, no log row (this is the
-            // "browser hits the URL without a subscription token"
-            // case and would be noisy if logged).
+            // No log row: a browser opening the URL is common and noisy.
             return (StatusCode::UNAUTHORIZED, "Missing API key").into_response();
         }
     };
@@ -144,10 +117,9 @@ pub(crate) async fn check_scope(
     let key = match api_key::lookup_by_plaintext(&state.db, &plaintext).await {
         Ok(Some(k)) => k,
         Ok(None) => {
-            // Wrong / disabled / nonexistent key. Log at warn so
-            // probing surfaces in System → Logs, once a minute per
+            // Wrong, disabled or unknown key. Logged once a minute per
             // client: each line is a database row, and a probe loop
-            // otherwise wrote thousands a second.
+            // would write thousands a second.
             let peer = req
                 .extensions()
                 .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -168,10 +140,8 @@ pub(crate) async fn check_scope(
             return (StatusCode::UNAUTHORIZED, "Invalid API key").into_response();
         }
         Err(e) => {
-            // DB error during the lookup. Treat as 503 so the client
-            // backs off briefly rather than treating it as a hard
-            // auth failure (Google Calendar will rage-poll on 401
-            // less than on 5xx).
+            // 503 so the client backs off briefly instead of treating it
+            // as a hard auth failure.
             logger::error(
                 &state.db,
                 LogCategory::Auth,
@@ -189,9 +159,6 @@ pub(crate) async fn check_scope(
     };
 
     if !key.grants(required_scope) {
-        // Key exists but doesn't carry the right scope. Log so the
-        // user can see why their key isn't working when they
-        // troubleshoot.
         logger::warn(
             &state.db,
             LogCategory::Auth,
@@ -210,10 +177,7 @@ pub(crate) async fn check_scope(
             .into_response();
     }
 
-    // Best-effort last-used stamp. A DB hiccup here doesn't kill the
-    // request — the audit trail can survive a missed touch but the
-    // user shouldn't see a 5xx because their iCal feed momentarily
-    // can't update its `last_used_at`.
+    // Best effort: a missed stamp is not worth failing the request.
     let _ = api_key::touch_last_used(&state.db, key.id).await;
 
     logger::info(
@@ -232,20 +196,12 @@ pub(crate) async fn check_scope(
     next.run(req).await
 }
 
-/// Pull the API key out of the `X-Api-Key` header first, then fall
-/// back to a `?apikey=` query parameter. Same precedence as the
-/// arr-shim and autobrr-webhook auth paths so users only have to
-/// learn one shape. Query-string values are percent-decoded — the
-/// generated keys are 64 hex chars (no special characters), but a
-/// future format change shouldn't silently break user-pasted URLs.
+/// The key from the `X-Api-Key` header, else the percent-decoded
+/// `?apikey=` query parameter (the shims' and autobrr's precedence).
 ///
-/// Both branches reject empty values: the `WHERE key = ?` lookup
-/// would otherwise match any row whose `key` column is empty
-/// string (impossible for fresh installs because the column has
-/// UNIQUE + every row gets a 64-char hex value, but possible for
-/// upgraders from the previous hash+encrypted schema where the
-/// `key` column was added via ALTER with `DEFAULT ''` and SQLite
-/// can't add UNIQUE through ALTER). PR #165 review.
+/// Both reject an empty value: the `WHERE key = ?` lookup would match a
+/// row whose `key` is empty, which an older schema's `ALTER ... DEFAULT ''`
+/// can leave behind (SQLite can't add UNIQUE through ALTER).
 fn extract_api_key(req: &Request<axum::body::Body>) -> Option<String> {
     if let Some(header_val) = req.headers().get("x-api-key")
         && let Ok(s) = header_val.to_str()
@@ -270,11 +226,9 @@ fn extract_api_key(req: &Request<axum::body::Body>) -> Option<String> {
     None
 }
 
-/// Middleware: require a `calendar`-scoped key. Wire onto a route via
-/// `.layer(middleware::from_fn_with_state(state.clone(), require_calendar_scope))`.
-/// Gates `/api/calendar.ics` (issue #115), a route no browser session
-/// reaches. A route the web UI calls too takes its key through
-/// [`KEYED_ROUTES`] instead.
+/// Middleware requiring a `calendar`-scoped key, for `/api/calendar.ics`.
+/// A route the web UI calls too takes its key through [`KEYED_ROUTES`]
+/// instead.
 pub async fn require_calendar_scope(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: Request<axum::body::Body>,
@@ -292,8 +246,6 @@ mod tests {
     use axum::{Router, middleware};
     use tower::ServiceExt;
 
-    /// Trivial inner handler so the middleware-rejection paths can
-    /// be observed without coupling to any real route's behavior.
     async fn ok_handler() -> &'static str {
         "ok"
     }
@@ -324,20 +276,11 @@ mod tests {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// PR #165 review — pin the empty-`?apikey=` rejection. Without
-    /// the `is_empty()` guard in `extract_api_key`'s query branch,
-    /// a request with `?apikey=` (no value) would hit
-    /// `lookup_by_plaintext` with an empty string and silently match
-    /// any row whose `key` column is empty (a real shape on dev-
-    /// branch upgraders from the previous hash+encrypted schema,
-    /// since SQLite can't add UNIQUE through ALTER ADD COLUMN).
+    /// An empty `?apikey=` must not match a row whose `key` is empty
+    /// (see `extract_api_key`).
     #[tokio::test]
     async fn empty_apikey_query_returns_401() {
         let pool = crate::test_support::in_memory_pool().await;
-        // Insert a row with the upgrader-shape empty `key` column to
-        // model the worst case: bypass `create()` (which generates
-        // a 64-char hex plaintext) so the row's `key` is literally
-        // the empty string the empty-`?apikey=` value would match.
         sqlx::query("INSERT INTO api_keys (name, key, scopes, enabled) VALUES (?, ?, ?, ?)")
             .bind("legacy-upgrader")
             .bind("")
@@ -379,9 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn key_missing_scope_returns_403() {
-        // A `library:read` key shouldn't satisfy `calendar`. Pin
-        // the default-deny policy: the *exact* required scope (or
-        // `admin`) is the only thing that grants access.
+        // Only the exact scope (or `admin`) grants access.
         let pool = crate::test_support::in_memory_pool().await;
         let (_, plaintext) = api_key::create(&pool, "read-only", &["library:read".to_string()])
             .await
@@ -422,10 +363,6 @@ mod tests {
 
     #[tokio::test]
     async fn admin_scope_grants_calendar_access() {
-        // admin is the universal scope — pin it at the middleware
-        // layer too, not just on `ApiKey::grants`, so a future
-        // refactor that moves the special-case can't silently break
-        // the all-access semantics.
         let pool = crate::test_support::in_memory_pool().await;
         let (_, plaintext) = api_key::create(&pool, "root", &["admin".to_string()])
             .await
@@ -446,8 +383,6 @@ mod tests {
 
     #[tokio::test]
     async fn x_api_key_header_path_works() {
-        // Header-precedence + body-shape pin: header form satisfies
-        // a calendar-scoped request without the query string.
         let pool = crate::test_support::in_memory_pool().await;
         let (_, plaintext) = api_key::create(&pool, "cal", &["calendar".to_string()])
             .await
@@ -524,8 +459,6 @@ mod tests {
             .unwrap_or("")
     }
 
-    /// The report: an `admin` key, and a key holding `library:read` and
-    /// `library:write`, were both sent to the login page.
     #[tokio::test]
     async fn library_add_takes_an_admin_key_and_a_read_write_key() {
         for scopes in [
@@ -557,9 +490,8 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
     }
 
-    /// o18: axum answers a HEAD with the GET route, and the keyed-route
-    /// lookup compared the method's name, so a HEAD with a good key (an
-    /// uptime check, a client probing first) got the login redirect.
+    /// axum answers a HEAD with the GET route, so the keyed lookup must
+    /// treat HEAD as GET (uptime checks send HEAD).
     #[tokio::test]
     async fn a_head_request_on_a_keyed_get_route_is_answered_by_its_key() {
         let (state, key) = state_with_key(&["library:read"]).await;
@@ -651,8 +583,8 @@ mod tests {
         }
     }
 
-    /// A wrong key is told so. Before, every keyed request got the
-    /// redirect to `/login`, which says nothing to a script.
+    /// A wrong key gets a 401, not the `/login` redirect a script can't
+    /// read.
     #[tokio::test]
     async fn library_add_answers_a_wrong_or_disabled_key_with_401() {
         let (state, key) = state_with_key(&["admin"]).await;
@@ -691,8 +623,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// The browser's own path is as it was: the cookie, and the
-    /// same-origin check on it.
+    /// Without a key: the cookie and its same-origin check.
     #[tokio::test]
     async fn library_add_without_a_key_is_still_the_session_cookies() {
         let pool = crate::test_support::in_memory_pool().await;
@@ -733,11 +664,9 @@ mod tests {
         assert_eq!(location(&res), "/login");
     }
 
-    /// `KEYED_ROUTES` names routes by the string `main.rs` registers,
-    /// and both `require_auth` and the host check act on it: a path
-    /// that isn't a route never takes a key (the bug this table fixed,
-    /// back again without a word), and one outside the cookie group
-    /// would skip the host check with nothing checking the key.
+    /// A `KEYED_ROUTES` path that isn't a registered route never takes a
+    /// key, and one outside the cookie group would skip the host check
+    /// with nothing checking the key.
     #[test]
     fn keyed_routes_are_routes_of_the_cookie_group() {
         let main_rs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))
@@ -765,10 +694,8 @@ mod tests {
         }
     }
 
-    /// o18: Settings offered a `search` scope that no route read: a key
-    /// made with it alone got the redirect to `/login` everywhere. A scope a key can be made
-    /// with opens something: the calendar feed's own middleware, or a
-    /// row of `KEYED_ROUTES`.
+    /// Every scope a key can be made with opens something: the calendar
+    /// feed's middleware or a row of `KEYED_ROUTES`.
     #[test]
     fn every_scope_a_key_can_be_made_with_opens_a_route() {
         for scope in api_key::ALL_SCOPES {
@@ -797,9 +724,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_key_returns_401() {
-        // lookup_by_plaintext filters disabled rows; pin that
-        // disabled keys behave identically to deleted keys from
-        // the middleware's POV (401, not 403).
+        // A disabled key is a deleted key: 401, not 403.
         let pool = crate::test_support::in_memory_pool().await;
         let (id, plaintext) = api_key::create(&pool, "cal", &["calendar".to_string()])
             .await

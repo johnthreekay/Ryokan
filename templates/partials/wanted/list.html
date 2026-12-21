@@ -1,6 +1,5 @@
-{# Wanted list partial. Embedded by wanted.html, and returned on its
-   own (HX-Request without hx-boost) when wanted.js fetches the rows
-   again after a grab. #}
+{# The Wanted list, embedded by wanted.html and fetched alone by wanted.js after
+   a grab. #}
 {% if rows.is_empty() %}
 <div class="wanted-empty">
     {% if library_is_empty %}
@@ -30,10 +29,10 @@
             <div class="wanted-row-meta">
                 <div class="wanted-row-title" title="{{ row.title }}">{{ row.title }}</div>
                 <div class="wanted-row-slots">
-                    {# A long-running series can want hundreds of episodes;
-                       past the first row or two the chips carry no
-                       information, so the rest collapses into a count
-                       (the row's total sits beside the buttons). #}
+                    {# A long series can want hundreds of episodes; past the
+                       first rows the chips carry no information, so the rest
+                       collapse into a count (the total sits beside the
+                       buttons). #}
                     {% for slot in row.slots %}
                     {% if loop.index0 < crate::handlers::wanted::SLOT_CHIPS_SHOWN %}
                     <span class="tag wanted-slot"{% if !slot.quality.is_empty() %} title="On disk: {{ slot.quality }}"{% endif %}>{{ slot.label }}{% if !slot.quality.is_empty() %} ({{ slot.quality }}){% endif %}</span>
@@ -47,10 +46,8 @@
         </a>
         <div class="wanted-row-actions">
             <span class="form-hint">{{ row.count() }} {% if tab == "cutoff" %}below cutoff{% else %}missing{% endif %}</span>
-            {# The series page's two search buttons (its episode rows):
-               the magnifier searches and grabs, the list with a
-               magnifier opens the releases to pick from. They were
-               worded buttons here. #}
+            {# The series page's two search buttons: search and grab, and list
+               the releases to pick from. #}
             <button type="button" class="icon-btn" data-wanted-search-one="{{ row.series_id }}" data-wanted-title="{{ row.title }}" title="Auto search" aria-label="Auto search {{ row.title }}">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
             </button>

@@ -1,25 +1,11 @@
-# Build the docs site with Zensical and deploy into the `docs/`
-# subdirectory of the `gh-pages` branch. The OAuth broker pages
-# already living at `gh-pages/auth/` are preserved by the
-# `keep_files: true` flag on `peaceiris/actions-gh-pages`; without
-# it the action wipes everything else under `gh-pages` on each
-# deploy and breaks the OAuth flow.
+# Builds the docs with Zensical (from `mkdocs.yml`) into `gh-pages/docs/`.
+# `gh-pages/auth/` holds the OAuth broker and must survive each deploy.
 #
-# Triggered only when the docs source actually changes so a code-
-# only commit doesn't churn gh-pages. Manual `workflow_dispatch`
-# stays available so you can force a rebuild without committing.
-#
-# Zensical reads `mkdocs.yml` directly — no separate `zensical.toml`
-# file is needed.
-#
-# Supply chain: every action is pinned to a commit SHA (Dependabot
-# bumps the SHA and the version comment together), and the build runs
-# third-party code (Zensical and its dependencies, installed from the
-# hash-pinned `docs-requirements.txt`) in a job that holds only a
-# read-only token. Only the deploy job can push, and it runs nothing
-# but the pinned deploy action. gh-pages also serves the OAuth broker,
-# so a token that can push there could swap the broker for one that
-# forwards AniList tokens elsewhere.
+# Supply chain: third-party code (Zensical, from the hash-pinned
+# `docs-requirements.txt`) runs in a read-only job. Only the deploy job
+# can push, and it runs nothing but the pinned deploy action: a token
+# that can push to gh-pages could swap the broker for one that forwards
+# AniList tokens elsewhere.
 name: Build and deploy docs
 
 on:
@@ -35,8 +21,7 @@ on:
 permissions:
   contents: read
 
-# Only one docs deploy at a time — back-to-back pushes shouldn't
-# race each other on the gh-pages branch.
+# Back-to-back pushes must not race on gh-pages.
 concurrency:
   group: docs-deploy
   cancel-in-progress: false
@@ -60,15 +45,12 @@ jobs:
           cache-dependency-path: docs-requirements.txt
 
       - name: Install Zensical
-        # Every package is pinned with its hashes; pip refuses anything
-        # else. To change versions, edit docs-requirements.in and
-        # regenerate (the command is in that file).
+        # To change versions, edit docs-requirements.in and regenerate
+        # (the command is in that file).
         run: pip install --require-hashes -r docs-requirements.txt
 
       - name: Build site
-        # `-s` (strict) upgrades broken internal links and other
-        # warnings to errors so a typo'd `[link](missing.md)` fails
-        # the workflow instead of shipping a 404.
+        # Strict: a broken internal link fails the build.
         run: zensical build -s
 
       - name: Hand the site to the deploy job
@@ -83,9 +65,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # `peaceiris/actions-gh-pages` pushes to the gh-pages branch with
-    # the workflow's GITHUB_TOKEN. It publishes from the branch, so
-    # neither `pages: write` nor `id-token: write` is needed.
+    # Pages publishes from the branch, so no `pages` or `id-token` scope.
     permissions:
       contents: write
     steps:
@@ -100,13 +80,8 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./site
-          # `destination_dir` puts the built site under
-          # `gh-pages/docs/` instead of the branch root, so the
-          # OAuth broker at `gh-pages/auth/` is untouched.
           destination_dir: docs
-          # Critical: without this the action wipes `gh-pages/auth/`
-          # on every deploy. With it, only `gh-pages/docs/` is
-          # rewritten.
+          # Without it the action wipes `gh-pages/auth/` (the OAuth broker).
           keep_files: true
           user_name: 'github-actions[bot]'
           user_email: 'github-actions[bot]@users.noreply.github.com'

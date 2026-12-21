@@ -62,14 +62,9 @@ pub async fn list_tags() -> Json<Vec<Tag>> {
     Json(vec![])
 }
 
-/// GET /api/v3/downloadclient — fake Sonarr-shaped response reflecting
-/// Ryokan's active download client. Seerr doesn't strictly require this
-/// endpoint today, but filing it alongside the #63 pluggable-client
-/// refactor keeps the shim consistent with the rest of Ryokan: the
-/// `implementation` field varies with the active client rather than
-/// being hardcoded to `QBittorrent`. Returns an empty list when no
-/// client is configured — matches Sonarr's behavior for an unset
-/// download client slot.
+/// GET /api/v3/downloadclient: the default download client in Sonarr's
+/// shape, `implementation` following its kind. Empty with no client, as
+/// Sonarr answers for an unset slot.
 pub async fn list_download_clients(
     State(state): State<AppState>,
 ) -> Json<Vec<DownloadClientEntry>> {
@@ -82,12 +77,7 @@ pub async fn list_download_clients(
         id: 1,
         name: "Ryokan".to_string(),
         enable: true,
-        // PR 112 review #2 — derive the protocol from the live
-        // client (`"torrent"` for BT, `"usenet"` for SAB) instead
-        // of hardcoding `"torrent"`. Sonarr's own shim emits
-        // `"usenet"` for a SAB default-client install; matching
-        // here keeps Seerr's "show me the user's clients" view
-        // accurate.
+        // "usenet" for SABnzbd, as Sonarr reports it.
         protocol: client.protocol().to_string(),
         implementation: impl_name.to_string(),
         config_contract: format!("{impl_name}Settings"),

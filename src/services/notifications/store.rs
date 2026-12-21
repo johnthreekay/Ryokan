@@ -1,6 +1,5 @@
-//! DB-side CRUD on `notification_providers` and per-event opt-in
-//! lookups on `notification_settings`. Read paths land in the
-//! dispatcher's hot path; write paths are settings-handler bound.
+//! Reads of `notification_providers` and the per-event opt-in matrix in
+//! `notification_settings`.
 
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -15,9 +14,7 @@ pub struct ProviderRow {
     pub config_json: String,
 }
 
-/// Read every enabled provider row. Caller (the cache rebuild) walks
-/// these, picks the right trait impl per `kind`, and assembles the
-/// `Vec<Arc<dyn NotificationProvider>>` snapshot.
+/// Every enabled provider row, for the cache rebuild.
 pub async fn list_enabled(db: &SqlitePool) -> Result<Vec<ProviderRow>, sqlx::Error> {
     sqlx::query_as::<_, ProviderRow>(
         "SELECT id, name, kind, enabled, config_json
@@ -29,12 +26,7 @@ pub async fn list_enabled(db: &SqlitePool) -> Result<Vec<ProviderRow>, sqlx::Err
     .await
 }
 
-/// Fetch one provider row by id. Returns the disabled rows too (the
-/// test-send handler resolves through the live cache already; this is
-/// only used to reconstruct a one-shot impl for the inline test
-/// response when the cached `Arc<dyn NotificationProvider>` doesn't
-/// expose its underlying config). The caller is responsible for any
-/// access-policy gating.
+/// One provider row by id, disabled rows included.
 pub async fn get_provider(db: &SqlitePool, id: i64) -> Result<Option<ProviderRow>, sqlx::Error> {
     sqlx::query_as::<_, ProviderRow>(
         "SELECT id, name, kind, enabled, config_json
@@ -45,16 +37,8 @@ pub async fn get_provider(db: &SqlitePool, id: i64) -> Result<Option<ProviderRow
     .await
 }
 
-/// Read the per-event opt-in matrix for a single provider, returning
-/// a HashMap keyed by `event_kind` string. Used by the dispatcher
-/// to decide whether to fan out a given event to a given provider.
-///
-/// **Default-deny** — an event_kind missing from the matrix is
-/// treated as opted-out by the dispatcher. The settings handler
-/// seeds default-on rows at provider-creation time so a freshly
-/// added provider receives the four conservative defaults
-/// (Grabbed / Imported / ImportFailed / ExternalSyncReLinkRequired)
-/// without further user action.
+/// One provider's opt-ins by `event_kind`. A kind missing from the map
+/// is off.
 pub async fn matrix_for_provider(
     db: &SqlitePool,
     provider_id: i64,
@@ -68,11 +52,8 @@ pub async fn matrix_for_provider(
     Ok(rows.into_iter().collect())
 }
 
-/// Seed a freshly-created provider's matrix with the conservative
-/// default-on policy (`DEFAULT_ON_EVENT_KINDS`). Called from the
-/// settings handler at provider-create time. Idempotent via
-/// `INSERT OR IGNORE` — re-running for an existing provider is a
-/// no-op.
+/// Turns on `DEFAULT_ON_EVENT_KINDS` for a new provider. `INSERT OR
+/// IGNORE`, so a re-run never re-enables a kind the user turned off.
 pub async fn seed_default_matrix(db: &SqlitePool, provider_id: i64) -> Result<(), sqlx::Error> {
     for kind in super::event::DEFAULT_ON_EVENT_KINDS {
         sqlx::query(
@@ -131,10 +112,8 @@ mod tests {
 
     #[tokio::test]
     async fn seed_default_matrix_is_idempotent() {
-        // Running twice must not duplicate rows nor flip an
-        // already-disabled row back to enabled — a user who turned
-        // off `Grabbed` and then re-saved the provider config
-        // shouldn't see their preference silently reverted.
+        // A re-run neither duplicates rows nor re-enables one the
+        // user turned off.
         let db = in_memory_pool().await;
         let id = insert_provider(&db, "p", "webhook", true).await;
         seed_default_matrix(&db, id).await.unwrap();
@@ -155,11 +134,8 @@ mod tests {
 
     #[tokio::test]
     async fn provider_delete_cascades_matrix_rows() {
-        // `notification_settings.provider_id` carries
-        // `ON DELETE CASCADE` in the migration. Pinned here so a
-        // future migration that drops the constraint produces a
-        // loud test failure rather than silently leaving orphan
-        // rows that re-attach if a provider id is reused.
+        // `ON DELETE CASCADE` on `notification_settings.provider_id`:
+        // orphan rows would re-attach if a provider id were reused.
         let db = in_memory_pool().await;
         sqlx::query("PRAGMA foreign_keys = ON")
             .execute(&db)

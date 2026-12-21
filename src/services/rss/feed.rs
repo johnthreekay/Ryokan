@@ -1,13 +1,4 @@
-//! Nyaa RSS feed fetch + XML parse.
-//!
-//! Owns the HTTP client pool, the nyaa.si base URL, and the regex-driven
-//! `<item>`/tag/entity decoding pipeline. The `RssItem` type it produces is
-//! defined in the parent `services::rss::mod` — kept there because it's the
-//! canonical data model the rest of the sync pipeline consumes.
-//!
-//! Public (to `super`) surface:
-//! - `fetch_feeds` / `fetch_feed` — network I/O
-//! - `build_item_key` — the dedup key sync uses to detect already-seen items
+//! RSS feed fetch and XML parse, for Nyaa and user-configured feeds.
 //!
 //! An item's group, resolution and batch flag come from
 //! `release_title::release_fields`, as on every other source.
@@ -18,12 +9,8 @@ use regex_lite::Regex;
 
 use super::{RssItem, RssSource};
 
-/// Process-global `reqwest::Client` for RSS fetches. See the same pattern
-/// in `source_description.rs`/`nyaa.rs`: a fresh client per call throws
-/// away connection keepalive and re-handshakes TLS every tick. 30-second
-/// per-request timeout caps the damage from a hung connection so the
-/// 5-minute outer `sync_once` timeout isn't the only backstop — a single
-/// slow DNS lookup used to be able to eat the whole sync budget.
+/// The 30-second per-request timeout keeps one hung connection or slow
+/// DNS lookup from eating the whole 5-minute `sync_once` budget.
 static RSS_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
@@ -37,6 +24,8 @@ const NYAA_RSS_BASE: &str = "https://nyaa.si/?page=rss&f=0";
 /// An item's open tag may carry attributes (RSS 1.0's `rdf:about`).
 static RE_ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<item(?:\s[^>]*)?>(.*?)</item>").unwrap());
+
+/// The `rss_seen` dedup key: `hash:`, else `guid:`, `link:`, `title:`.
 pub(super) fn build_item_key(item: &RssItem) -> String {
     if !item.info_hash.is_empty() {
         return format!("hash:{}", item.info_hash.to_lowercase());
@@ -64,10 +53,8 @@ async fn fetch_feed(base: &str, category: &str) -> Result<Vec<RssItem>, String> 
         .send()
         .await
         .map_err(|e| format!("RSS request failed: {}", e.without_url()))?;
-    // PR 112 review #A — cap Nyaa-direct fetch at the same 10 MB
-    // ceiling as `fetch_user_feed`. Nyaa is "trusted" but a
-    // reverse-proxy redirect / CF challenge / hijacked domain
-    // can still serve gigabytes; the asymmetry was a smell.
+    // Capped like a user feed: a redirect, a challenge page or a hijacked
+    // domain can still serve gigabytes.
     let status = resp.status();
     let xml = read_capped_body(resp).await?;
     // An error page parses to no items, which read as a quiet feed.
@@ -77,23 +64,13 @@ async fn fetch_feed(base: &str, category: &str) -> Result<Vec<RssItem>, String> 
     Ok(parse_feed(&xml, RssSource::Nyaa))
 }
 
-/// 10 MB streaming-body cap shared between every RSS fetch path
-/// (Nyaa-direct, user-supplied direct feeds, torznab indexer
-/// polls). PR 112 review #A — user-supplied URLs were already
-/// capped via `fetch_user_feed`, but the Nyaa + indexer paths
-/// shared the same OOM-on-hostile-source threat shape. Extracted
-/// here so all three sites use one cap.
-///
-/// Streams via `Response::chunk()` (default-enabled in reqwest;
-/// avoids the `stream` feature flag) and bails with a clear error
-/// once the total crosses the cap. Returns the concatenated body
-/// as a String via `from_utf8_lossy` — RSS bodies are XML, which
-/// is conventionally UTF-8; replacement chars on malformed input
-/// are preferable to a parse refusal.
+/// Reads a feed body with a 10 MB cap, for Nyaa and user feeds. Streams
+/// by `Response::chunk()` (no `stream` feature needed) because some
+/// servers omit Content-Length. Decodes lossily: a replacement character
+/// beats refusing the feed.
 pub(crate) async fn read_capped_body(resp: reqwest::Response) -> Result<String, String> {
-    /// 10 MB — far above any real feed (SubsPlease 1080p ~80 KB,
-    /// largest Nyaa category response ~1.5 MB), far below a
-    /// memory-pressure problem on the smallest deployments.
+    /// Far above any real feed (SubsPlease 1080p ~80 KB, the largest Nyaa
+    /// category ~1.5 MB), far below memory pressure on a small host.
     const RSS_BODY_CAP_BYTES: usize = 10 * 1024 * 1024;
 
     let mut resp = resp;
@@ -114,26 +91,9 @@ pub(crate) async fn read_capped_body(resp: reqwest::Response) -> Result<String, 
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Multi-RSS — generic RSS fetch for user-configured feeds
-/// from `models::rss_feeds`. Reuses the same XML parser the
-/// Nyaa-direct path uses, but feeds it the caller's `source` so
-/// every item carries the right `RssSource::UserFeed { id, name
-/// }` attribution.
-///
-/// User-supplied URLs are arbitrary, so we don't trust them: the
-/// 30s `RSS_HTTP_CLIENT` timeout caps a hung connection from
-/// blocking the sync, and a non-2xx response surfaces as an Err
-/// the caller can log + skip without aborting the rest of the
-/// fan-out (a single broken feed shouldn't take down RSS sync
-/// for every other source).
-///
-/// PR 112 review #6 — body-size cap. Read the response in chunks
-/// and bail with a clear error once we cross 10 MB. Real anime
-/// RSS feeds are tiny (SubsPlease's 1080p index is ~80 KB; the
-/// largest Nyaa category response is ~1.5 MB); the cap exists so
-/// a hostile / misconfigured source can't OOM the sync by serving
-/// gigabytes. Streaming-with-cap rather than a Content-Length
-/// check because some servers omit the header.
+/// Fetches a user-configured feed, tagging its items with `source`. A
+/// non-2xx answer is an `Err` the caller logs and skips, so one broken
+/// feed doesn't stop the others.
 pub async fn fetch_user_feed(url: &str, source: RssSource) -> Result<Vec<RssItem>, String> {
     let url = validate_feed_url(url)?;
     let resp = RSS_HTTP_CLIENT
@@ -144,24 +104,18 @@ pub async fn fetch_user_feed(url: &str, source: RssSource) -> Result<Vec<RssItem
     let status = resp.status();
     let xml = read_capped_body(resp).await?;
     if !status.is_success() {
-        // Truncate the body for the error string so a Cloudflare
-        // HTML error page doesn't render multi-KB inline in the
-        // Settings UI / log line. Same shape as `services::mal`'s
-        // `excerpt` helper — keep it self-contained here.
+        // A short preview, so an HTML error page doesn't fill the
+        // Settings toast and the log line.
         let preview: String = xml.chars().take(120).collect();
         return Err(format!("RSS feed returned {status}: {preview}"));
     }
     Ok(parse_feed(&xml, source))
 }
 
-/// A direct feed URL must be plain HTTP(S) with a host. reqwest's
-/// client refuses every other scheme at send time anyway, so a
-/// `file://` feed never reads the disk, but that refusal happens
-/// after the row is saved and surfaces as a generic "request failed".
-/// Checking up front keeps `file://`, `ftp://`, and friends out of
-/// the table, and running the same check inside `fetch_user_feed`
-/// makes every poll path (sync tick, Test button, a row written
-/// straight into the DB) fail closed on one rule.
+/// A direct feed URL must be plain HTTP(S) with a host. reqwest refuses
+/// other schemes anyway, but only at send time and as a generic "request
+/// failed". Checked on save and again in `fetch_user_feed`, so a row
+/// written straight into the DB fails closed too.
 pub fn validate_feed_url(url: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid feed URL: {e}"))?;
     match parsed.scheme() {
@@ -178,11 +132,10 @@ pub fn validate_feed_url(url: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-/// Fetch RSS items from all relevant Nyaa categories.
-/// Uses English-translated (1_2) by default; adds music categories (1_1, 2_0)
-/// if any tracked series has MUSIC format; uses All (1_0) when allow_non_english.
-/// Returns what the categories that answered hold, and an error for each
-/// that did not.
+/// Fetches the Nyaa categories: English-translated (1_2), or All (1_0)
+/// with `allow_non_english`, plus 1_1 and 2_0 for a MUSIC series. Returns
+/// the items of the categories that answered and an error for each that
+/// did not.
 pub(super) async fn fetch_feeds(
     allow_non_english: bool,
     has_music_series: bool,
@@ -230,17 +183,9 @@ async fn fetch_categories(base: &str, categories: &[&str]) -> (Vec<RssItem>, Vec
     (all_items, failed)
 }
 
-/// Parse an RSS XML body into `RssItem`s. The Nyaa-direct path
-/// passes `RssSource::Nyaa`; user-configured feeds and
-/// torznab/newznab indexer RSS pass their own source so
-/// downstream dedup + grab routing knows which feed produced each
-/// release.
-///
-/// The `nyaa:*` namespaced tags (downloadurl / magneturi / infohash)
-/// are Nyaa-specific extensions; non-Nyaa feeds will read them as
-/// empty strings, and the `link` tag carries the .torrent URL
-/// instead. The torznab path augments this further with
-/// `<torznab:attr name="...">` extraction.
+/// Parses an RSS body into `RssItem`s tagged with `source`. The `nyaa:*`
+/// tags are Nyaa's own; other feeds leave them empty and carry the
+/// download in `<link>` or `<enclosure>`.
 pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
     let mut items = Vec::new();
 
@@ -260,8 +205,8 @@ pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
             .trim()
             .to_string();
         // A standard RSS 2.0 release feed has a details page in `<link>`
-        // and the file in `<enclosure>`. Without this the page itself
-        // was handed to the client, which took it and added nothing.
+        // and the file in `<enclosure>`. Sending the page, a client
+        // answers Ok and adds nothing.
         if torrent.is_empty()
             && magnet.is_empty()
             && let Some(url) = enclosure_download(block)
@@ -307,12 +252,8 @@ pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
     items
 }
 
-/// Pre-compiled regexes keyed by RSS tag name. Populated lazily on first
-/// feed parse so we don't re-compile six regexes per item across thousands
-/// of items per sync. Only the six tags `parse_feed` actually reads are
-/// included; `extract_tag` returns an empty string for any other tag,
-/// matching the old behavior of `Regex::new(...).unwrap()` silently
-/// returning no captures for an unmatched pattern.
+/// Compiled once for the tags `parse_feed` reads. `extract_tag` returns
+/// an empty string for any other tag.
 static RE_EXTRACT_TAGS: LazyLock<HashMap<&'static str, Regex>> = LazyLock::new(|| {
     let mut m = HashMap::new();
     for tag in [
@@ -396,20 +337,9 @@ fn strip_cdata(value: &str) -> String {
         .to_string()
 }
 
-/// Decode XML character references in a single pass.
-///
-/// Handles the five predefined XML entities (`&amp;`, `&lt;`, `&gt;`,
-/// `&quot;`, `&apos;`) plus decimal (`&#NNN;`) and hexadecimal
-/// (`&#xHH;`) numeric character references. Unknown entities are left
-/// untouched.
-///
-/// The previous implementation used chained `str::replace` calls, which
-/// had two problems: (1) it missed `&apos;` and any numeric reference
-/// other than the specific literal `&#39;`, so feeds emitting e.g.
-/// `&#039;` or `&#x27;` for apostrophes came through mangled; and (2)
-/// the `&amp;` → `&` pass ran first, which could cause double-decoding
-/// on pathological input like `&amp;lt;`. Scanning once from left to
-/// right avoids both issues.
+/// Decodes the five predefined XML entities and decimal / hex numeric
+/// references, leaving unknown ones untouched. One left-to-right pass, so
+/// `&amp;lt;` decodes to `&lt;`, never `<`.
 fn decode_xml(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = String::with_capacity(value.len());
@@ -469,14 +399,8 @@ fn decode_xml(value: &str) -> String {
 
 #[cfg(test)]
 mod parser_tests {
-    //! Coverage for the RSS feed parser primitives (`decode_xml`,
-    //! `extract_tag`, `strip_cdata`, `extract_group`,
-    //! `extract_resolution`, `build_item_key`) plus the entry-point
-    //! `parse_feed` and a fuzz-lite battery of malformed-XML inputs
-    //! it must reject without panicking. Same shape that surfaced
-    //! the stack-overflow bug in the rtorrent XML-RPC codec — the
-    //! RSS path also takes external Nyaa XML, so an unbounded
-    //! input range is real.
+    //! The feed parser's pieces, `parse_feed`, and malformed XML it must
+    //! survive without panicking.
     use super::*;
 
     #[test]
@@ -495,19 +419,11 @@ mod parser_tests {
 
     #[test]
     fn decode_xml_handles_predefined_entities() {
-        // The five XML 1.0 spec entities. A regression in any of these
-        // mangles every release title containing `&` (every magnet URI
-        // does), `<` / `>` (titles with episode ranges in angle
-        // brackets), or quotes (rare but real).
         assert_eq!(decode_xml("&amp;&lt;&gt;&quot;&apos;"), "&<>\"'",);
     }
 
     #[test]
     fn decode_xml_handles_decimal_numeric_references() {
-        // `&#39;` → `'`, `&#039;` → `'`, `&#65;` → `A`. The previous
-        // implementation only matched the literal `&#39;` for
-        // apostrophes, so feeds emitting any other padded form came
-        // through mangled.
         assert_eq!(decode_xml("&#39;"), "'");
         assert_eq!(decode_xml("&#039;"), "'");
         assert_eq!(decode_xml("&#65;"), "A");
@@ -515,37 +431,28 @@ mod parser_tests {
 
     #[test]
     fn decode_xml_handles_hex_numeric_references() {
-        // Lower / upper case `x` both legal per spec.
         assert_eq!(decode_xml("&#x27;"), "'");
         assert_eq!(decode_xml("&#X27;"), "'");
         assert_eq!(decode_xml("&#x41;"), "A");
-        // Multi-byte: U+1F600 GRINNING FACE.
         assert_eq!(decode_xml("&#x1F600;"), "😀");
     }
 
     #[test]
     fn decode_xml_leaves_unknown_named_entity_intact() {
-        // `&copy;` etc. aren't in our table — pass through verbatim
-        // rather than dropping the text. Some Nyaa torrent titles
-        // carry literal `&` followed by random tokens.
+        // Some titles carry a literal `&` followed by a token.
         assert_eq!(decode_xml("Show & &foo; rest"), "Show & &foo; rest");
     }
 
     #[test]
     fn decode_xml_unterminated_ampersand_passes_through() {
-        // No `;` within a 16-byte window after `&` — emit `&` and keep
-        // scanning. A streaming-encoded Nyaa title that gets cut at
-        // the boundary shouldn't panic.
+        // No `;` within 16 bytes of the `&`.
         assert_eq!(decode_xml("Show & no entity"), "Show & no entity");
     }
 
     #[test]
     fn decode_xml_invalid_codepoint_passes_through() {
-        // U+D800 is an unpaired surrogate, not a valid Unicode scalar.
-        // `char::from_u32` returns None; the entity is emitted
-        // literally rather than panicking.
+        // An unpaired surrogate is no `char`: kept literally.
         assert_eq!(decode_xml("&#xD800;"), "&#xD800;");
-        // Numeric overflow: way past u32::MAX.
         assert_eq!(
             decode_xml("&#9999999999999999999;"),
             "&#9999999999999999999;"
@@ -554,10 +461,6 @@ mod parser_tests {
 
     #[test]
     fn decode_xml_does_not_double_decode() {
-        // The previous chain-of-replace approach decoded `&amp;` to
-        // `&` first, so `&amp;lt;` (escaped form of `&lt;`) became
-        // `<` instead of staying as `&lt;`. The single-pass scanner
-        // doesn't reprocess its own output.
         assert_eq!(decode_xml("&amp;lt;"), "&lt;");
     }
 
@@ -581,15 +484,11 @@ mod parser_tests {
 
     #[test]
     fn strip_cdata_passes_through_unwrapped() {
-        // Nyaa's RSS doesn't actually use CDATA but the helper has to
-        // round-trip arbitrary content for the case where someone
-        // proxies a different feed through it.
         assert_eq!(strip_cdata("plain text"), "plain text");
     }
 
     #[test]
     fn strip_cdata_requires_both_open_and_close() {
-        // Just an open marker isn't CDATA — leave intact.
         assert_eq!(
             strip_cdata("<![CDATA[never closed"),
             "<![CDATA[never closed"
@@ -598,10 +497,8 @@ mod parser_tests {
 
     // ── build_item_key ────────────────────────────────────────────────
     //
-    // The dedup key feeds into `rss_seen.item_key`. A change in
-    // priority order (hash → guid → link → title) silently re-grabs
-    // every previously-seen item with a missing-from-the-prior-row
-    // identity column, so pin the precedence here.
+    // The key is `rss_seen.item_key`: changing the precedence re-grabs
+    // items already seen.
 
     fn make_item(info_hash: &str, guid: &str, link: &str, title: &str) -> RssItem {
         RssItem {
@@ -621,9 +518,7 @@ mod parser_tests {
     #[test]
     fn build_item_key_prefers_info_hash() {
         let item = make_item("ABC123", "guid-1", "https://nyaa.si/view/1", "Title");
-        // Hash gets lowercased to canonical form so case drift
-        // between feed runs (some Nyaa endpoints uppercase the hex)
-        // doesn't produce two keys for the same release.
+        // Lowercased: some Nyaa endpoints uppercase the hex.
         assert_eq!(build_item_key(&item), "hash:abc123");
     }
 
@@ -642,10 +537,6 @@ mod parser_tests {
     #[test]
     fn build_item_key_falls_back_to_title_lowercased() {
         let item = make_item("", "", "", "Show TITLE");
-        // Title-only fallback fires for feeds that emit no identity
-        // columns at all — extremely rare, but real for the e2e
-        // wiremock fixtures. Lowercase so a feed run that capitalizes
-        // differently doesn't double-grab.
         assert_eq!(build_item_key(&item), "title:show title");
     }
 
@@ -683,7 +574,6 @@ mod parser_tests {
         assert_eq!(item.guid, "https://nyaa.si/view/1");
         assert_eq!(item.torrent, "https://nyaa.si/download/1.torrent");
         assert_eq!(item.magnet, "magnet:?xt=urn:btih:abc");
-        // info_hash is lowercased even though the feed emitted uppercase.
         assert_eq!(item.info_hash, "abcdef0123abcdef0123abcdef0123abcdef0123");
         assert_eq!(item.group, "SubsPlease");
         assert_eq!(item.resolution, "1080");
@@ -692,9 +582,6 @@ mod parser_tests {
 
     #[test]
     fn parse_feed_skips_items_with_empty_title() {
-        // Defensive: an `<item>` block with no title is unparseable
-        // upstream; better to drop than to seed a blank-title row that
-        // confuses every dedup downstream of it.
         let xml = make_feed(
             r#"<item>
                 <title></title>
@@ -711,8 +598,6 @@ mod parser_tests {
 
     #[test]
     fn parse_feed_decodes_xml_entities_in_title() {
-        // Entity-encoded title is the standard case — Nyaa emits
-        // `&amp;` for any literal `&` in the original release name.
         let xml = make_feed(
             r#"<item>
                 <title>[Group] Show &amp; Tell &lt;Vol 1&gt;</title>
@@ -734,11 +619,7 @@ mod parser_tests {
         assert_eq!(titles, vec!["One", "Two", "Three"]);
     }
 
-    // ── parse_feed: malformed input battery (fuzz-lite) ───────────────
-    //
-    // Each input here must produce an empty `Vec<RssItem>` rather
-    // than panic. A future cargo-fuzz target seeded from this corpus
-    // would extend the same contract under random mutation.
+    // ── parse_feed: malformed input ───────────────────────────────────
 
     #[test]
     fn parse_feed_empty_returns_empty() {
@@ -752,9 +633,6 @@ mod parser_tests {
 
     #[test]
     fn parse_feed_truncated_item_returns_empty() {
-        // `<item>` opened but never closed → the regex's `.*?` lazy
-        // match doesn't span back to the next `<item>`, so the block
-        // captures nothing. No panic on slicing.
         let xml = "<rss><channel><item><title>Show";
         let _ = parse_feed(xml, RssSource::Nyaa); // contract: no panic; emptiness depends on regex match
     }
@@ -767,9 +645,7 @@ mod parser_tests {
 
     #[test]
     fn parse_feed_handles_huge_title_without_panic() {
-        // 100 KB title, well past anything Nyaa would emit: no
-        // quadratic blowup or slicing panic, and the item is dropped at
-        // the release-title cap rather than handed to the parsers.
+        // Dropped at the release-title cap, never handed to the parsers.
         let huge = "X".repeat(100_000);
         let xml = format!("<rss><channel><item><title>{huge}</title></item></channel></rss>");
         let items = parse_feed(&xml, RssSource::Nyaa);
@@ -778,9 +654,6 @@ mod parser_tests {
 
     #[test]
     fn parse_feed_handles_tag_with_attributes() {
-        // The extract_tag regex pattern is `<{tag}[^>]*>(.*?)</{tag}>` —
-        // accepts attributes on the open tag (some RSS variants emit
-        // `<title type="text">…</title>`).
         let xml = make_feed(r#"<item><title type="text">With attrs</title></item>"#);
         let items = parse_feed(&xml, RssSource::Nyaa);
         assert_eq!(items.len(), 1);
@@ -790,8 +663,7 @@ mod parser_tests {
     #[test]
     fn parse_feed_takes_the_download_from_the_enclosure() {
         // Standard RSS 2.0 torrent feeds: a details page in `<link>` and
-        // the file in `<enclosure>`. Only `<link>` was read, so the page
-        // was handed to the client.
+        // the file in `<enclosure>`.
         let xml = make_feed(
             r#"<item>
                 <title>[BHT] Yoru no Kurage wa Oyogenai - 06 (1080p)</title>
@@ -845,9 +717,8 @@ mod parser_tests {
 
     #[test]
     fn parse_feed_reads_the_hash_out_of_a_magnet() {
-        // SubsPlease's feed: the magnet in `<link>`, no hash tag, and
-        // the hash in base32. The item had none, so SeaDex never knew
-        // it and it was keyed by its guid.
+        // SubsPlease's feed: the magnet in `<link>`, no hash tag, and the
+        // hash in base32.
         let hex = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
         let xml = make_feed(&format!(
             r#"<item>
@@ -928,8 +799,6 @@ mod parser_tests {
 
     #[tokio::test]
     async fn one_failed_category_leaves_the_others() {
-        // With a music series or non-English on there are several, and
-        // one that failed dropped what the others had answered.
         use wiremock::matchers::query_param;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let mock = MockServer::start().await;

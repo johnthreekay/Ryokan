@@ -1,7 +1,6 @@
-//! CSRF session-id handshake. Transmission returns 409 +
-//! `X-Transmission-Session-Id` on every first-contact request; the
-//! client captures the header and retries. Mid-stream rotation
-//! (daemon restart → fresh session id) goes through the same path.
+//! CSRF session-id handshake: a request without a current session id gets a
+//! 409 with `X-Transmission-Session-Id`, and the client retries with it. A
+//! daemon restart rotates the id through the same path.
 
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
@@ -13,10 +12,7 @@ use crate::services::download_client::transmission::TransmissionClient;
 
 #[tokio::test]
 async fn first_request_receives_409_and_retries_with_captured_header() {
-    // `new_fixture()` installs the 409+header handshake with
-    // up_to_n_times(1). Install a matching session-get mock that
-    // requires the header — if the retry doesn't include it, this
-    // mock doesn't match and the client surfaces an error.
+    // The session-get mock requires the header, so a retry without it fails.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -34,10 +30,7 @@ async fn first_request_receives_409_and_retries_with_captured_header() {
 
 #[tokio::test]
 async fn missing_session_id_header_on_409_surfaces_as_error() {
-    // Malformed daemon: 409 without the expected header. Nothing
-    // to retry with — the impl surfaces a distinctive error so
-    // the operator sees the actual cause instead of a generic
-    // "auth failed."
+    // 409 without the header: nothing to retry with, so a distinct error.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -54,9 +47,7 @@ async fn missing_session_id_header_on_409_surfaces_as_error() {
 
 #[tokio::test]
 async fn repeated_409_after_retry_surfaces_as_error() {
-    // If the daemon rotates the session-id between retry
-    // attempts (rare but possible), the impl caps retries at 1
-    // to avoid an infinite loop. Two consecutive 409s → error.
+    // One retry only: two 409s in a row are an error, not a loop.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -75,9 +66,7 @@ async fn repeated_409_after_retry_surfaces_as_error() {
 
 #[tokio::test]
 async fn http_401_surfaces_as_auth_failure_not_session_rotation() {
-    // Transmission returns 401 for bad Basic-Auth credentials, NOT
-    // a 409. The impl distinguishes so a misconfigured password
-    // doesn't masquerade as "session rotation."
+    // Bad Basic-Auth credentials are a 401, reported as such, not as rotation.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))

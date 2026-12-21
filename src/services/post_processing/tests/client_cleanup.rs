@@ -1,11 +1,7 @@
-//! Issue #228: removing finished downloads from their client.
-//!
-//! The import-time half drives the full `run_once` path against a real
-//! temp filesystem with a recording mock client, so the assertions are
-//! about what the client was told after a real import. The sweep half
-//! seeds imported rows and canned client listings and checks
-//! `sweep_finished_seeds_now`'s tally plus the `client_removed_at`
-//! stamp.
+//! Removing finished downloads from their client: after an import (the
+//! full `run_once` path with a recording mock client) and by the
+//! finished-seed sweep (`sweep_finished_seeds_now` and the
+//! `client_removed_at` stamp).
 
 use crate::models::download_clients::{
     DownloadClientForm, insert as insert_dc, set_remove_completed,
@@ -151,9 +147,8 @@ fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     (root, downloads, media)
 }
 
-/// Post-processing on with the given mode, plus one download-client row
-/// (id 1, matching the mock the pool holds at id 1) whose "Remove
-/// completed downloads" switch is `remove`.
+/// Post-processing on with the given mode, plus download-client row 1 (the
+/// pool's mock) with "Remove completed downloads" set to `remove`.
 async fn seed_config(db: &sqlx::SqlitePool, media_root: &Path, mode: &str, remove: bool) {
     sqlx::query(
         "INSERT INTO config (id, post_processing_enabled, media_root, post_processing_mode) \
@@ -401,10 +396,9 @@ async fn sweep_stamps_an_item_the_client_no_longer_has() {
     assert_eq!(again, SweepReport::default());
 }
 
-/// A grab's client was disabled for a while. The sweep asked the
-/// default client instead, did not find the item there, and wrote the
-/// row off as gone, so the torrent was never removed once it had
-/// finished seeding in the client it is really in.
+/// A grab whose client is disabled waits. Asking the default client
+/// instead would write the row off as gone, and the torrent would never be
+/// removed from the client it is really in.
 #[tokio::test]
 async fn sweep_waits_for_a_grab_whose_client_is_only_disabled() {
     let db = in_memory_pool().await;
@@ -441,9 +435,8 @@ async fn sweep_waits_for_a_grab_whose_client_is_only_disabled() {
 
 #[tokio::test]
 async fn sweep_removes_move_mode_rows_whose_sources_left_their_folder() {
-    // The move-mode rule: the row was imported in move mode (its own
-    // stamp, or the current mode for a row stamped before 1.9.3), its
-    // stamped source files are gone, and their folder is still there.
+    // The move-mode rule: imported in move mode (its own stamp, else the
+    // current mode), stamped sources gone, their folder still there.
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-move");
     seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
@@ -490,9 +483,8 @@ async fn sweep_removes_move_mode_rows_whose_sources_left_their_folder() {
 
 #[tokio::test]
 async fn sweep_waits_on_an_errored_item_and_on_a_missing_source_folder() {
-    // An errored state is never a reason on its own, and a stamped
-    // source whose folder is gone reads as a dropped mount, not a moved
-    // file, even in move mode.
+    // An errored state is never a reason on its own, and a source whose
+    // folder is gone reads as a dropped mount, even in move mode.
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-errored");
     std::fs::write(downloads.join(FILE), b"x").unwrap();
@@ -600,9 +592,8 @@ async fn sweep_ignores_rows_advanced_without_an_import() {
 
 #[tokio::test]
 async fn sweep_never_touches_a_partial_import() {
-    // The episodes that failed are still only in the download folder;
-    // move mode would otherwise read the succeeded files' absence as
-    // "sources gone" and delete the lot.
+    // The failed episodes are only in the download folder. Move mode would
+    // otherwise read the landed files' absence as "sources gone".
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-partial");
     seed_config(&db, Path::new("/tmp/x"), "move", true).await;

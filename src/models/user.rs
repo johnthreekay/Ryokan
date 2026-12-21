@@ -8,32 +8,22 @@ pub struct User {
     pub password_hash: String,
 }
 
-/// Pre-computed bcrypt hash of a dummy password, used to equalize the
-/// timing of failed logins against nonexistent usernames with failed
-/// logins against existing usernames. Without this, the `None` branch
-/// of [`verify_user`] would short-circuit to `Ok(None)` and finish ~50ms
-/// faster than the `Some` branch that actually calls `bcrypt::verify`,
-/// giving an attacker a trivial timing side channel for username
-/// enumeration. Computed once at first use so the cost is paid only
-/// once for the entire process.
+/// A bcrypt hash of a dummy password. [`verify_user`] verifies against it
+/// when the username doesn't exist, so that failure takes as long as a
+/// wrong password and timing can't enumerate usernames.
 static DUMMY_BCRYPT_HASH: LazyLock<String> = LazyLock::new(|| {
-    // The input password here is irrelevant — no real user will ever
-    // authenticate against this hash because the comparison always
-    // happens against random attacker-supplied input.
     bcrypt::hash("ryokan-timing-equalizer-dummy-password", 10)
         .expect("bcrypt::hash of a fixed input should not fail")
 });
 
-/// Force the [`DUMMY_BCRYPT_HASH`] LazyLock to initialise. Call once during
-/// startup so the ~50ms `bcrypt::hash` cost is paid before the first login
-/// probe hits it — otherwise a cold process has a one-shot timing oracle on
-/// its first failed-username attempt (bcrypt::hash + bcrypt::verify ≈ 100ms
-/// vs the ~50ms of every subsequent attempt).
+/// Build [`DUMMY_BCRYPT_HASH`] at startup. Built lazily, the first unknown
+/// username would pay hash plus verify (~100ms instead of ~50ms), a one-shot
+/// timing oracle.
 pub fn warm_timing_equalizer() {
     let _ = &*DUMMY_BCRYPT_HASH;
 }
 
-/// Check if any users exist (for first-run setup detection).
+/// Whether any account exists (first-run setup detection).
 pub async fn has_users(db: &SqlitePool) -> Result<bool, sqlx::Error> {
     let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(db)
@@ -43,9 +33,7 @@ pub async fn has_users(db: &SqlitePool) -> Result<bool, sqlx::Error> {
 
 /// bcrypt-hash `password` at cost 10.
 async fn hash_password(password: &str) -> Result<String, String> {
-    // bcrypt::hash burns ~50ms of CPU on a runtime worker. Move it to a
-    // blocking thread so a setup POST under any concurrent async load
-    // doesn't stall every other task on the same worker.
+    // ~50ms of CPU: off the runtime workers.
     let password_owned = password.to_string();
     tokio::task::spawn_blocking(move || bcrypt::hash(&password_owned, 10))
         .await
@@ -53,7 +41,6 @@ async fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| format!("Hash error: {}", e))
 }
 
-/// Create a new user with a bcrypt-hashed password.
 pub async fn create_user(db: &SqlitePool, username: &str, password: &str) -> Result<i64, String> {
     let hash = hash_password(password).await?;
 
@@ -70,12 +57,9 @@ pub async fn create_user(db: &SqlitePool, username: &str, password: &str) -> Res
 /// Create the first-run admin account, but only while the users table
 /// is empty. Returns `Ok(None)` when an account already exists.
 ///
-/// The emptiness check and the insert are one statement, so two
-/// concurrent `/setup` submissions can't both create an account. A
-/// `has_users()` check before a plain insert can't promise that: both
-/// requests pass the check during the ~50ms bcrypt hash, then both
-/// insert, and `UNIQUE(username)` only stops them when the usernames
-/// match.
+/// The emptiness check and the insert are one statement, so two concurrent
+/// `/setup` submissions can't both create an account (a `has_users()`
+/// check first would let both pass during the bcrypt hash).
 pub async fn create_first_user(
     db: &SqlitePool,
     username: &str,
@@ -99,38 +83,24 @@ pub async fn create_first_user(
     Ok(Some(result.last_insert_rowid()))
 }
 
-/// Wipe all user and session rows. Used by the password-recovery boot
-/// path (`#22`) — when `RYOKAN_RESET_AUTH=1` is set alongside a
-/// `data/.reset-auth` sentinel file, `main()` calls this before the
-/// router mounts so `has_users()` reports false and `/setup` re-renders.
-///
-/// Deliberately does NOT touch the `config` table — Jellyfin / qBit
-/// credentials and other settings survive a password reset. The user's
-/// recovery recipe is "reset auth, re-create admin, log back in" — not
-/// "factory reset the whole install."
+/// Wipe all user and session rows, for the `RYOKAN_RESET_AUTH` recovery
+/// boot, so `/setup` opens again. Deliberately leaves `config` alone: a
+/// password reset is not a factory reset.
 pub async fn reset_all(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM sessions").execute(db).await?;
     sqlx::query("DELETE FROM users").execute(db).await?;
     Ok(())
 }
 
-/// Verify credentials and return the user if valid.
-///
-/// Timing note: when the username does not exist, this still runs a
-/// `bcrypt::verify` against a dummy hash so the failure path takes the
-/// same wall time as a real "wrong password" failure. Without this,
-/// an attacker can enumerate valid usernames in a timing side channel
-/// (the missing-user branch would short-circuit ~50ms faster than the
-/// bcrypt-verify branch).
+/// Verify credentials and return the user if valid. An unknown username
+/// still runs one `bcrypt::verify` (see [`DUMMY_BCRYPT_HASH`]).
 pub async fn verify_user(
     db: &SqlitePool,
     username: &str,
     password: &str,
 ) -> Result<Option<User>, String> {
-    // The name without regard to case: a phone capitalizes the first
-    // letter of a plain text field, and "Admin" was refused with the
-    // right password. There is one account, so no two names can meet;
-    // were there ever two differing only in case, the exact one wins.
+    // Case-insensitive: a phone capitalizes the first letter of a text
+    // field. Should two names ever differ only in case, the exact one wins.
     let row: Option<(i64, String, String)> = sqlx::query_as(
         "SELECT id, username, password_hash FROM users
          WHERE username = ? COLLATE NOCASE
@@ -142,14 +112,9 @@ pub async fn verify_user(
     .await
     .map_err(|e| format!("DB error: {}", e))?;
 
-    // bcrypt::verify is ~50ms of CPU work; running it on a runtime
-    // worker stalls every other async task on that worker. Wrap both
-    // branches in spawn_blocking so concurrent login attempts don't
-    // serialise behind each other on a single worker thread. The
-    // timing-equalisation invariant (the no-such-user branch must
-    // take the same wall time as the wrong-password branch) is
-    // preserved — both branches still go through one bcrypt::verify
-    // and one spawn_blocking trip.
+    // bcrypt::verify is ~50ms of CPU, so it runs on a blocking thread. Both
+    // branches make exactly one verify and one spawn_blocking trip, keeping
+    // their timing equal.
     let password_owned = password.to_string();
     match row {
         Some((id, uname, hash)) => {
@@ -170,15 +135,9 @@ pub async fn verify_user(
             }
         }
         None => {
-            // Burn equivalent CPU time against the dummy hash and
-            // discard the result. DUMMY_BCRYPT_HASH is a
-            // `static LazyLock<String>` so the closure can reference it
-            // without capturing. Propagate JoinError with `?` to match
-            // the Some branch — without parity, an extremely-rare
-            // spawn_blocking panic would distinguish the two branches
-            // by both wall time AND result shape, defeating the
-            // username-enumeration timing equaliser the function
-            // exists to provide.
+            // Same work as the Some branch, result discarded. The JoinError
+            // propagates the same way too, so the two branches can't be told
+            // apart by result shape either.
             let _ = tokio::task::spawn_blocking(move || {
                 bcrypt::verify(&password_owned, &DUMMY_BCRYPT_HASH).unwrap_or(false)
             })
@@ -193,8 +152,6 @@ pub async fn verify_user(
 mod tests {
     use super::*;
 
-    /// #22: reset_all must wipe both users and sessions, so `has_users()`
-    /// returns false after it runs and the first-run setup page re-renders.
     #[tokio::test]
     async fn reset_all_wipes_users_and_sessions() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -204,9 +161,6 @@ mod tests {
             .await
             .expect("create admin");
 
-        // Seed a session row directly — real sessions are minted by the
-        // login handler, but for this test we only need a row present so
-        // reset_all has something to delete.
         sqlx::query("INSERT INTO sessions (token, user_id) VALUES ('sid', 1)")
             .execute(&db)
             .await
@@ -229,8 +183,7 @@ mod tests {
         assert_eq!(session_count.0, 0, "sessions wiped");
     }
 
-    /// `create_first_user` inserts into an empty table and refuses once
-    /// any account exists, whatever the username.
+    /// Refused once any account exists, whatever the username.
     #[tokio::test]
     async fn create_first_user_only_inserts_into_empty_table() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();

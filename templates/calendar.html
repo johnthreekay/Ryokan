@@ -1,19 +1,12 @@
 {% extends "base.html" %}
 {% import "ui.html" as ui %}
-{# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - Calendar{% endblock %}
 
 {% block content %}
-{# The page toolbar (`.page-toolbar`, topbar.css) holds everything that
-   moves the calendar: back, Today and forward with the page's name,
-   which is the days shown, at the left; at the right the box that
-   narrows the entries to one series, the View menu, the Monitored
-   only switch, and iCal Link, which opens the dialog with
-   the subscription address (calendar.js finds the button by its id).
-   The two groups that change with the page are partials the handler
-   sends again with the grid; the box and iCal Link stay as they are,
-   so what was typed in the box survives a change of page. #}
+{# The two groups that change with the page are partials the handler
+   sends again with the grid. The search box and iCal Link stay, so
+   typed text survives a change of page. #}
 <div class="page-toolbar calendar-toolbar">
     {%~ include "partials/calendar/nav.html" ~%}
     <div class="page-toolbar-end">
@@ -36,10 +29,6 @@
     <div class="calendar-grid" id="calendar-grid">
     {%~ include "partials/calendar/grid.html" ~%}
     </div>
-    {# The key to the state bars under the grid, where Sonarr's
-       calendar has its legend, behind a small "i" that opens it in
-       place. An entry's tooltip was the only place its state was in
-       words, and a touch screen never shows a tooltip. #}
     {% call ui::key_footer("calendar-key", "What the colors mean") %}
         <ul class="key-list">
             {% for state in crate::services::calendar::EpisodeState::ALL %}
@@ -49,14 +38,8 @@
     {% endcall %}
 </div>
 
-{# The iCal dialog, opened by the toolbar's iCal Link. Sonarr's, in
-   this app's pieces: its three options as setting rows, then the feed's
-   address with the buttons that act on it, in a row of the same split
-   (what it is for at the left, the field and its buttons at the right;
-   `pages/calendar.css`). calendar.js writes the address from the
-   ticks and the picked key, so nothing here posts.
-   Sonarr's fourth option, tags, has nothing to pick from: Ryokan's
-   series have none. #}
+{# Sonarr's iCal dialog, without tags (Ryokan has none). calendar.js
+   writes the address from the ticks and the key, so nothing posts. #}
 {% call ui::modal("calendar-subscribe-modal", "iCal subscription") %}
         <div class="modal-body">
             {% if calendar_keys.is_empty() %}
@@ -76,9 +59,8 @@
                     <input type="checkbox" id="calendar-ical-allday">
                 {% endcall %}
             </div>
-            {# Which key the address carries is a question only with
-               more than one to choose from; with one, the picker is
-               there for the script and not shown. #}
+            {# With one key the picker is still rendered for the script,
+               but hidden. #}
             {% if calendar_keys.len() > 1 %}
             {% call ui::field("API key", for_id = "calendar-subscribe-key") %}
                 <select id="calendar-subscribe-key">
@@ -98,9 +80,7 @@
                 <div class="field-with-actions">
                     <input type="text" id="calendar-subscribe-url" readonly value="Loading...">
                     <button type="button" class="btn btn-secondary" id="calendar-subscribe-copy-btn" disabled>Copy</button>
-                    {# A `webcal:` address is the same feed, handed to the
-                       calendar app this computer opens such links with.
-                       Not boosted: htmx has nothing to fetch there. #}
+                    {# Not boosted: htmx has nothing to fetch at `webcal:`. #}
                     <a class="btn btn-secondary" id="calendar-subscribe-webcal" hx-boost="false" aria-disabled="true"
                        title="Open the feed in this device's calendar app">Subscribe</a>
                 </div>

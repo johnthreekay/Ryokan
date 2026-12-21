@@ -1,16 +1,6 @@
-//! Session cookie shape + HTTP round-trip coverage. Two groups:
-//!
-//!   * `set_session_cookie_with_secure` / `clear_session_cookie_with_secure`
-//!     — pure-function tests pinning the cookie attributes (`HttpOnly`,
-//!     `SameSite=Lax`, `Path=/`, `Max-Age=604800` on set, `Max-Age=0`
-//!     on clear, `Secure` only when the flag is on), plus
-//!     `cookie_secure_for_with`: forced flag, or `X-Forwarded-Proto:
-//!     https` only while proxy headers are trusted.
-//!   * HTTP round-trip through `handler_router` — anonymous hits to
-//!     `/api/health` redirect, a valid `session=<token>` cookie
-//!     passes, an unknown token is rejected; `POST /logout` ends the
-//!     session from the same origin only, and a `GET /logout` is a 405
-//!     that leaves it alone.
+//! Session cookie attributes and the `Secure` decision, then round trips
+//! through `handler_router`: `require_auth` with and without a session,
+//! and `/logout` (POST, same origin only).
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -23,7 +13,7 @@ use crate::test_support::{
     build_test_app_state, handler_router, in_memory_pool, logged_in_session,
 };
 
-// ─── Cookie shape — set path ───────────────────────────────────────
+// ─── Cookie shape: set path ────────────────────────────────────────
 
 #[test]
 fn set_session_cookie_contains_core_attributes() {
@@ -113,7 +103,7 @@ fn secure_reads_the_leftmost_forwarded_proto_hop() {
     assert!(cookie_secure_for_with(&xfp("  https  "), false, true));
 }
 
-// ─── Cookie shape — clear path ─────────────────────────────────────
+// ─── Cookie shape: clear path ──────────────────────────────────────
 
 #[test]
 fn clear_session_cookie_uses_max_age_zero() {
@@ -136,10 +126,8 @@ fn clear_session_cookie_mirrors_secure_flag() {
 
 #[test]
 fn clear_session_cookie_keeps_path_and_httponly() {
-    // Browsers match cookies on (name, domain, path) — clearing
-    // must share the Path of the set cookie or the browser keeps
-    // the original. HttpOnly is preserved to match set-path
-    // attribute fingerprint.
+    // Browsers match cookies on (name, domain, path): a clear with
+    // another Path leaves the original in place.
     let cookie = clear_session_cookie_with_secure(false);
     assert!(cookie.contains("Path=/"));
     assert!(cookie.contains("HttpOnly"));
@@ -195,9 +183,8 @@ async fn anonymous_api_post(headers: &[(&str, &str)]) -> axum::response::Respons
 
 #[tokio::test]
 async fn a_script_request_without_a_session_is_401_not_a_redirect() {
-    // Dogfood a1. `fetch` follows the 303, gets the login page as a
-    // 200 and reports `ok`, so the page's own POSTs "succeeded" after
-    // the session had ended.
+    // `fetch` follows a 303 and reports the login page as an `ok` 200,
+    // so a script's POST would "succeed" after the session ended.
     for mode in ["cors", "same-origin", "no-cors"] {
         let response = anonymous_api_post(&[("sec-fetch-mode", mode)]).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{mode}");
@@ -216,7 +203,7 @@ async fn a_script_request_without_a_session_is_401_not_a_redirect() {
 #[tokio::test]
 async fn navigations_and_htmx_keep_their_way_to_the_login_page() {
     // A page load, a plain form post, and a client that says nothing
-    // about itself: redirected, as before.
+    // about itself: redirected.
     for headers in [vec![("sec-fetch-mode", "navigate")], vec![]] {
         let response = anonymous_api_post(&headers).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "{headers:?}");
@@ -267,7 +254,7 @@ async fn unknown_session_token_is_rejected() {
         )
         .await
         .unwrap();
-    // Unknown cookie treated same as no cookie: 303 → /login.
+    // Unknown cookie, same as none: 303 to /login.
     assert!(matches!(
         response.status(),
         StatusCode::SEE_OTHER | StatusCode::FOUND
@@ -284,8 +271,7 @@ async fn malformed_cookie_header_is_rejected() {
             Request::builder()
                 .method("GET")
                 .uri("/api/health")
-                // Cookie header without a session= key — parse should
-                // yield None and the handler should redirect to login.
+                // No `session=` in it.
                 .header(header::COOKIE, "other=value; irrelevant=1")
                 .body(Body::empty())
                 .unwrap(),
@@ -348,9 +334,7 @@ async fn same_origin_logout_post_ends_the_session() {
 
 #[tokio::test]
 async fn cross_origin_logout_post_is_rejected() {
-    // The reason /logout is a POST: another site can't end the
-    // session, because `require_auth` checks the Origin on unsafe
-    // methods.
+    // Why /logout is a POST: the Origin check stops another site.
     let db = in_memory_pool().await;
     let (state, cookie) = logged_in_session(&db).await;
     let response = post_logout(state, &cookie, "https://evil.example").await;

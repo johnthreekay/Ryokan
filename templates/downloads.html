@@ -1,21 +1,14 @@
 {% extends "base.html" %}
-{# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - {% if tab == "history" %}History{% else if tab == "blocklist" %}Blocklist{% else %}Queue{% endif %}{% endblock %}
 
 {% block content %}
-{# The page toolbar names the open Activity page (the sidebar lists
-   the three), then the content at the toolbar's left edge. #}
 <div class="page-toolbar">
     <h2>{% if tab == "history" %}History{% else if tab == "blocklist" %}Blocklist{% else %}Queue{% endif %}</h2>
 </div>
 
-{# Each Activity page is its table set straight on the page, the
-   Search page's recipe (`.results-table`, static/AGENTS.md): no panel
-   around it, the heading row pinned under the page toolbar, and the
-   page itself scrolling. Each was a table inside a card that scrolled
-   sideways within it. Under about 760px of room a row is a block
-   (`pages/downloads.css`). #}
+{# The Search page's `.results-table` recipe (static/AGENTS.md). Under
+   about 760px a row is a block (downloads.css). #}
 <div class="subpage activity-page">
 
 
@@ -26,10 +19,7 @@
 {% if history.is_empty() %}
 <div class="empty-state"><p>No download history yet.</p></div>
 {% else %}
-{# Every grab is in the page, so the box and the list filter the rows
-   in place as they change (`filterHistory`, downloads.js), which also
-   keeps the count beside them and shows the line under the table when
-   nothing matches. No button, as on Logs. #}
+{# Every grab is in the page, so filtering is in place (`filterHistory`). #}
 <div class="search-bar activity-search" role="search">
     <input type="text" id="history-filter" placeholder="Search history..." aria-label="Search history" autocomplete="off" oninput="filterHistory()">
     <select id="history-state-filter" aria-label="State" onchange="filterHistory()">
@@ -44,9 +34,7 @@
 <div class="results-bar">
     <p class="results-count" id="history-count" data-total="{{ history.len() }}">{{ history.len() }} grab{% if history.len() != 1 %}s{% endif %}</p>
 </div>
-{# A grab's episodes are labels, one a run (`E05`, `E01-E12`:
-   `GrabbedTorrentWithSeries::episode_labels`), here and on the
-   Blocklist. A grab with none leaves the cell empty. #}
+{# One label per run of episodes (`episode_labels`). #}
 <table class="results-table activity-table history-table" id="history-table">
     <thead>
         <tr>
@@ -94,9 +82,8 @@
 {% endif %}
 
 {% else if tab == "blocklist" %}
-{# The line under the table is always in the page: the stylesheet
-   shows it when the table has no rows, which is also the state after
-   the last row is removed in place. #}
+{# Always rendered: the stylesheet shows it once the table has no rows,
+   including after the last row is removed in place. #}
 {% if !blocklist.is_empty() %}
 <table class="results-table activity-table blocklist-table" id="blocklist-table">
     <thead>
@@ -141,9 +128,7 @@
 </div>{# /.subpage #}
 {% endblock %}
 
-{# Queue, History and Blocklist are the sidebar's Activity entries.
-   This page knows which one is open and how long the blocklist is,
-   so it fills base.html's `nav_activity` block itself. #}
+{# Filled here: only this page knows which Activity entry is open. #}
 {% block nav_activity %}
 <a href="/downloads?tab=queue" class="side-link{% if tab == "queue" %} active{% endif %}"{% if tab == "queue" %} aria-current="page"{% endif %}>Queue</a>
 <a href="/downloads?tab=history" class="side-link{% if tab == "history" %} active{% endif %}"{% if tab == "history" %} aria-current="page"{% endif %}>History</a>

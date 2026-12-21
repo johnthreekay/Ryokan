@@ -1,119 +1,74 @@
-//! AniList rate-limit pacing and cooldown machinery.
+//! AniList rate-limit pacing and cooldown: the process-wide throttle state
+//! (burst spacing, window reset, cooldown-until, the header snapshot) and the
+//! pure helpers that decide when to sleep and for how long.
 //!
-//! Split out of `anilist/mod.rs` because this file owns all of the process-wide
-//! mutable state around AniList throttling (burst spacing, window reset,
-//! cooldown-until, the rate-limit header snapshot) plus the pure helpers that
-//! decide *when* to sleep and *for how long*. The module's public surface
-//! (`anilist_cooldown_active`, `is_rate_limit_error`) is re-exported from the
-//! parent so existing callers still reach it at `services::anilist::foo`.
-//!
-//! See `throttle_before_anilist_request` for the overall pacing strategy and
-//! `classify_anilist_failure` for the failure-kind taxonomy (throttle vs.
-//! unavailable vs. not-found) that downstream code keys MAL-fallback decisions
-//! off of.
+//! `throttle_before_anilist_request` is the pacing strategy;
+//! `classify_anilist_failure` is the failure taxonomy (throttle, unavailable,
+//! not found) the MAL fallback keys on.
 
 use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How long to treat AniList as unavailable after a 429/5xx. If AniList sends a
-/// `Retry-After` header we use that value instead (capped at 5 minutes).
+/// Cooldown after a 429/5xx when AniList sends no `Retry-After` (which is
+/// otherwise used, capped at `ANILIST_COOLDOWN_MAX`).
 pub(super) const ANILIST_COOLDOWN_DEFAULT: Duration = Duration::from_secs(60);
 const ANILIST_COOLDOWN_MAX: Duration = Duration::from_secs(300);
 
-/// Safety margin added to AL's `Retry-After` value (or to the default
-/// cooldown when no Retry-After is present). Without this, waiting
-/// exactly the duration AL hands back consistently lands the next
-/// request at the window boundary and trips a fresh 429 — observed
-/// live during a sweep where the second 429 followed the first by
-/// roughly the original Retry-After value. 2s clears the boundary in
-/// practice without meaningfully extending sweep time.
+/// Added to every cooldown and window wait. Waiting exactly what AniList
+/// hands back lands the next request on the window boundary and trips a fresh
+/// 429. 2s clears it.
 const COOLDOWN_SAFETY_MARGIN: Duration = Duration::from_secs(2);
 
-/// Below this many `X-RateLimit-Remaining`, switch from "minimum
-/// inter-request spacing" to "wait until window reset." Picked low so
-/// we mostly run at full headroom-driven speed and only slow down when
-/// we're about to bump the cap.
+/// At or below this `X-RateLimit-Remaining`, wait for the window reset
+/// instead of only spacing requests. Low, so pacing slows only near the cap.
 const REMAINING_HEADROOM_THRESHOLD: u32 = 3;
 
-/// Per-minute pacing rate Ryokan throttles AL requests against. Used
-/// both as the fallback when no rate-limit header has been seen yet
-/// AND as a hard ceiling regardless of what `X-RateLimit-Limit`
-/// reports — see `decide_wait` for the one-line clamp.
+/// Requests per minute to pace against: the fallback before any header is
+/// seen, and a hard ceiling on whatever `X-RateLimit-Limit` says.
 ///
-/// The ceiling exists because AL's `Limit` header is not trustworthy
-/// during degraded operation: live observation 2026-05-03 had AL
-/// continuing to return `Limit: 90` (the normal-mode value) while
-/// actually enforcing the documented 30 req/min degraded cap. With
-/// the original adapt-up-from-fallback logic that meant Ryokan paced
-/// at 84 req/min and ate 429s every 30-60s through a 12-minute
-/// sweep. Capping spacing at the documented degraded limit costs
-/// ~50s on a 27-series sweep in normal mode (27/min vs ~84/min)
-/// but eliminates the loop. The header's `Remaining` and `Reset`
-/// fields are still trusted — those are about state within the
-/// current window and don't depend on the window's reported size.
+/// Deliberate: during degraded operation AniList keeps sending `Limit: 90`
+/// while enforcing its documented 30/min, so trusting the header ate a 429
+/// every 30 to 60 seconds through a sweep. `Remaining` and `Reset` are still
+/// trusted, since they describe the current window, not its size.
 const ANILIST_LIMIT_FALLBACK: u32 = 30;
 
-/// Per-response snapshot of AniList's rate-limit headers, used by
-/// `throttle_before_anilist_request` to pace the next call without
-/// guessing.
+/// The latest response's rate-limit headers.
 #[derive(Clone, Copy)]
 struct RateLimitState {
-    /// `X-RateLimit-Limit` — total requests in the current window.
+    /// `X-RateLimit-Limit`.
     limit: u32,
-    /// `X-RateLimit-Remaining` from the latest response.
+    /// `X-RateLimit-Remaining`.
     remaining: u32,
-    /// `X-RateLimit-Reset` translated from a Unix timestamp into our
-    /// monotonic clock at recording time. None when the header was
-    /// absent, which AL only sends on 429s in normal operation.
+    /// `X-RateLimit-Reset` moved onto the monotonic clock. AniList normally
+    /// sends it only on a 429.
     reset_at: Option<Instant>,
 }
 
 static RATE_LIMIT_STATE: LazyLock<StdMutex<Option<RateLimitState>>> =
     LazyLock::new(|| StdMutex::new(None));
 
-/// Last time we sent a request to AniList. Used to enforce a minimum
-/// inter-request spacing derived from the current per-minute limit, so
-/// a relation walk that fires N back-to-back AL calls can't burst over
-/// AL's burst limiter (which is documented but not header-exposed).
+/// When the last AniList request went out, for the minimum spacing that
+/// keeps a relation walk under AniList's burst limiter (documented, but not in
+/// the headers).
 static LAST_AL_REQUEST: LazyLock<StdMutex<Option<Instant>>> = LazyLock::new(|| StdMutex::new(None));
 
-/// Monotonically-set "AniList is in cooldown until Instant". Consulted at the
-/// top of every search so that once we've learned AniList is rate-limiting us,
-/// we stop wasting a round-trip per search (which was dragging Jikan into the
-/// rate-limit bucket too).
+/// AniList is in cooldown until this instant. Checked before every request so
+/// a throttled AniList costs no round trip.
 static ANILIST_COOLDOWN_UNTIL: LazyLock<StdMutex<Option<Instant>>> =
     LazyLock::new(|| StdMutex::new(None));
 
-/// Sliding 60-second window of AL request timestamps issued from
-/// THIS process. Surfaced on 429s so a user staring at "AL says
-/// remaining=0 but I'm not making any calls!" can see exactly how
-/// many requests Ryokan itself fired in the last minute. If the
-/// count is well under AL's 30/min cap and AL still 429s, the
-/// remainder of the cap is being burned by something else on the
-/// same IP — another tab on anilist.co (each page load makes
-/// many GraphQL calls), a second Ryokan instance, an extension or
-/// helper tool sharing the IP. Without this counter every 429 was
-/// indistinguishable from "Ryokan over-fired" vs "external traffic
-/// stole the budget" and the user had to guess.
-///
-/// The window is bounded by `max(N, oldest > now - 60s)`; entries
-/// are popped from the front as they age out, capped at a defensive
-/// `RECENT_AL_REQUESTS_MAX_LEN` so a runaway bug can't grow the
-/// `VecDeque` without bound.
+/// This process's AniList requests in the last 60 seconds, reported on a 429.
+/// A count well under the cap means something else on the same IP (an
+/// anilist.co tab, a second instance) spent the budget.
 static RECENT_AL_REQUESTS: LazyLock<StdMutex<std::collections::VecDeque<Instant>>> =
     LazyLock::new(|| StdMutex::new(std::collections::VecDeque::new()));
 
-/// Hard cap on the recent-requests deque length. The 60s window
-/// should keep this comfortably under 90 (the highest AL limit
-/// Ryokan plausibly paces against if it ever uplifts the clamp);
-/// the larger ceiling defends against an unexpected burst, like a
-/// runaway loop, growing the deque past reasonable size.
+/// Bound on `RECENT_AL_REQUESTS` against a runaway loop. Pacing keeps the
+/// 60s window far below it.
 const RECENT_AL_REQUESTS_MAX_LEN: usize = 256;
 
-/// Compute the minimum spacing between AL requests for a given
-/// per-minute limit. 60s / limit, with a 10% safety pad on top so that
-/// clock drift / measurement noise can't accidentally push us above
-/// the cap. Returns a defensive 2s when limit is 0 (shouldn't happen).
+/// Minimum spacing for a per-minute limit: 60s / limit plus 10% against clock
+/// noise, at least 100ms. 2s for a limit of 0.
 fn min_inter_request(limit: u32) -> Duration {
     if limit == 0 {
         return Duration::from_secs(2);
@@ -121,11 +76,8 @@ fn min_inter_request(limit: u32) -> Duration {
     Duration::from_millis((66_000 / limit as u64).max(100))
 }
 
-/// Capture rate-limit headers from the latest AL response. Called for
-/// every AL response (success or error) so the next throttle decision
-/// is based on AL's fresh count rather than our stale belief. Headers
-/// AL doesn't send (e.g. `X-RateLimit-Reset` outside of throttling)
-/// just leave the corresponding field at None / unchanged.
+/// Record the rate-limit headers of an AniList response, success or error. A
+/// header that is absent keeps the previous value.
 pub(super) fn record_rate_limit_headers(headers: &reqwest::header::HeaderMap) {
     let parse = |name: &str| -> Option<u64> {
         headers
@@ -138,7 +90,6 @@ pub(super) fn record_rate_limit_headers(headers: &reqwest::header::HeaderMap) {
     let remaining = parse("x-ratelimit-remaining").map(|v| v as u32);
     let reset_unix = parse("x-ratelimit-reset");
 
-    // If AL didn't send anything useful, leave existing state alone.
     if limit.is_none() && remaining.is_none() && reset_unix.is_none() {
         return;
     }
@@ -146,9 +97,8 @@ pub(super) fn record_rate_limit_headers(headers: &reqwest::header::HeaderMap) {
     let reset_at = reset_unix.and_then(|reset| {
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         if reset > now_unix {
-            // AniList's windows are a minute long. Clamped, and
-            // `checked_add`: a header of u64::MAX overflowed `Instant` and
-            // panicked every AniList response.
+            // Windows are a minute long. Clamped and `checked_add`, since a
+            // header of u64::MAX overflows `Instant` and panics.
             let secs = (reset - now_unix).min(3600);
             Instant::now().checked_add(Duration::from_secs(secs))
         } else {
@@ -163,39 +113,22 @@ pub(super) fn record_rate_limit_headers(headers: &reqwest::header::HeaderMap) {
                 .or(prev.map(|s| s.limit))
                 .unwrap_or(ANILIST_LIMIT_FALLBACK),
             remaining: remaining.or(prev.map(|s| s.remaining)).unwrap_or(0),
-            // Keep the prior reset_at if AL didn't send one this time —
-            // it's the most recent ground truth we have for when the
-            // window flips.
             reset_at: reset_at.or(prev.and_then(|s| s.reset_at)),
         });
     }
 }
 
-/// Pure throttle decision. Returns how long to sleep before the next
-/// AniList request, given the latest rate-limit snapshot, the
-/// timestamp of our last request (if any), and the current instant.
-/// Extracted from `throttle_before_anilist_request` so the branching
-/// is unit-testable without `tokio::time::sleep`.
+/// How long to sleep before the next AniList request.
 ///
-/// Two strategies, in priority order:
-///   - **Window-flip** (`remaining <= REMAINING_HEADROOM_THRESHOLD`
-///     and `reset_at` is in the future): wait until the next window
-///     opens. Returns the larger of (window-wait, burst-guard) so we
-///     don't accidentally undercut burst spacing.
-///   - **Burst guard** (always): don't exceed `60s / limit` between
-///     consecutive requests. Returns 0 if the last request was long
-///     enough ago.
+/// - Window flip: with `remaining <= REMAINING_HEADROOM_THRESHOLD` and a
+///   future `reset_at`, wait for the reset (never less than the burst guard).
+/// - Burst guard: otherwise keep `min_inter_request` since the last request.
 fn decide_wait(
     state: Option<RateLimitState>,
     last_request: Option<Instant>,
     now: Instant,
 ) -> Duration {
-    // Clamp the header-reported limit to `ANILIST_LIMIT_FALLBACK`
-    // (the documented degraded cap). AL has been observed returning
-    // `X-RateLimit-Limit: 90` while actually enforcing 30 req/min,
-    // and the prior `unwrap_or(30)` adapt-up-from-fallback shape
-    // would happily pace against 90 in that case. See the
-    // `ANILIST_LIMIT_FALLBACK` doc-comment for the full incident.
+    // Clamped on purpose: see `ANILIST_LIMIT_FALLBACK`.
     let limit = state
         .map(|s| s.limit)
         .unwrap_or(ANILIST_LIMIT_FALLBACK)
@@ -215,15 +148,9 @@ fn decide_wait(
         && let Some(reset_at) = s.reset_at
         && reset_at > now
     {
-        // Same `+ COOLDOWN_SAFETY_MARGIN` as the cooldown path. AL's
-        // `X-RateLimit-Reset` is integer-seconds and `Instant::now()`
-        // came from `SystemTime::now().as_secs()` at recording time —
-        // both truncate, so a real reset that's 0.4s away can be
-        // recorded as 0s. A bare `+1s` margin is then collapsed by
-        // truncation noise, lands at the boundary, and trips a fresh
-        // 429 (live-reproduced during the 2026-05-02 sweep where
-        // `remaining=0 wait=1` was followed by a 429 ~1.5s later). The
-        // shared safety margin keeps the two paths in sync.
+        // The reset is whole seconds, truncated when recorded, so a reset
+        // 0.4s away can read as 0s. A 1s margin is eaten by that and trips a
+        // 429. Use the cooldown path's margin.
         let window_wait = reset_at.saturating_duration_since(now) + COOLDOWN_SAFETY_MARGIN;
         return window_wait.max(burst_wait);
     }
@@ -231,19 +158,13 @@ fn decide_wait(
     burst_wait
 }
 
-/// Pace the next AniList request to stay inside the documented window
-/// and burst limits, using the latest rate-limit headers as the source
-/// of truth. Without this, a relation walk burst-fires N calls in
-/// seconds — even when N is well under the per-minute limit, AL's
-/// burst limiter trips and we eat a full minute of cooldown for what
-/// would've been a 1-second pause if we'd just paced ourselves.
+/// Pace the next AniList request inside the window and burst limits. A
+/// relation walk fired unpaced trips the burst limiter even under the
+/// per-minute limit, and costs a minute of cooldown.
 pub(super) async fn throttle_before_anilist_request() {
-    // One caller at a time through decide / sleep / stamp. Without this,
-    // concurrent callers (a series add hydrating metadata while the
-    // airing refresh runs, a Seerr fan-out of auto-searches) all read the
-    // same `LAST_AL_REQUEST`, computed the same wait and fired together,
-    // which is the burst this function exists to prevent: a 429 and a
-    // global cooldown. Same shape as `source_description::rate_limit`.
+    // One caller at a time through decide / sleep / stamp. Otherwise
+    // concurrent callers read the same `LAST_AL_REQUEST`, compute the same
+    // wait and fire together: the burst this exists to prevent.
     static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _turn = TURN.lock().await;
 
@@ -252,8 +173,7 @@ pub(super) async fn throttle_before_anilist_request() {
     let wait = decide_wait(snap, last, Instant::now());
 
     if !wait.is_zero() {
-        // Only log the headroom-low case — burst-guard waits are
-        // sub-second and dominate normal operation, no point spamming.
+        // Log only the headroom wait. Burst-guard waits are sub-second.
         if let Some(s) = snap
             && s.remaining <= REMAINING_HEADROOM_THRESHOLD
             && wait > Duration::from_secs(1)
@@ -275,10 +195,7 @@ pub(super) async fn throttle_before_anilist_request() {
     record_recent_al_request(now);
 }
 
-/// Append `at` to the recent-requests deque and prune entries older
-/// than 60s. Called from `throttle_before_anilist_request` after the
-/// throttle decision so every Ryokan-issued AL request is counted —
-/// the window is what surfaces in the 429 diagnostic.
+/// Append `at` to `RECENT_AL_REQUESTS`, pruning entries older than 60s.
 fn record_recent_al_request(at: Instant) {
     if let Ok(mut guard) = RECENT_AL_REQUESTS.lock() {
         let cutoff = at.checked_sub(Duration::from_secs(60));
@@ -287,8 +204,6 @@ fn record_recent_al_request(at: Instant) {
                 guard.pop_front();
             }
         }
-        // Defensive cap — see `RECENT_AL_REQUESTS_MAX_LEN`. Drop
-        // the oldest if we've somehow grown past the ceiling.
         while guard.len() >= RECENT_AL_REQUESTS_MAX_LEN {
             guard.pop_front();
         }
@@ -296,13 +211,8 @@ fn record_recent_al_request(at: Instant) {
     }
 }
 
-/// Number of AL requests Ryokan issued from this process in the
-/// last 60 seconds. Used to disambiguate "Ryokan over-fired"
-/// (count at or above the 30/min cap) from "external traffic stole
-/// the budget" (count is small but AL says `remaining=0`) on a
-/// 429. Pruning happens lazily — callers see entries up to 60s
-/// old by definition because every `throttle_before_anilist_request`
-/// call prunes before pushing.
+/// AniList requests this process sent in the last 60 seconds, to tell
+/// "Ryokan over-fired" from "something else spent the budget" on a 429.
 pub fn recent_al_request_count_60s() -> usize {
     let now = Instant::now();
     let cutoff = match now.checked_sub(Duration::from_secs(60)) {
@@ -316,11 +226,9 @@ pub fn recent_al_request_count_60s() -> usize {
     }
 }
 
-/// Compute cooldown duration on a 429 from AL's headers, preferring
-/// `X-RateLimit-Reset` (absolute timestamp, the most precise signal AL
-/// gives us) over `Retry-After` (relative seconds), with the configured
-/// default as the last fallback. The result is capped and padded the
-/// same way as the default-only path.
+/// Cooldown for a 429: `X-RateLimit-Reset` (the most precise), else
+/// `Retry-After`, else `default_dur`. Capped and padded like
+/// `compute_cooldown_duration`.
 pub(super) fn cooldown_from_headers(
     headers: &reqwest::header::HeaderMap,
     default_dur: Duration,
@@ -357,42 +265,31 @@ pub fn anilist_cooldown_active() -> bool {
     false
 }
 
-/// Single source of truth for "this AniList error means we're being
-/// throttled / blocked." Callers use this to decide whether to
-/// defer-and-retry (preserve AL fidelity) vs. treat AL as down and fall
-/// back to MAL.
-///
-/// All errors classified as throttle by `classify_anilist_failure` carry
-/// the `AniList rate-limited` prefix; the in-process cooldown short-circuit
-/// uses `cooldown active`. Non-throttle failures (5xx, 403 with
-/// non-Cloudflare body, parse errors) deliberately do *not* match — those
-/// are "AL is genuinely down" and fallback callers should substitute MAL.
+/// Whether an AniList error means throttled: the caller defers and retries
+/// rather than falling back to MAL. Matches the `AniList rate-limited` tag and
+/// the cooldown short-circuit's `cooldown active`. Deliberately not 5xx, a
+/// non-Cloudflare 403 or a parse error: those mean AniList is down, and MAL
+/// stands in.
 pub fn is_rate_limit_error(err: &str) -> bool {
     err.contains("AniList rate-limited") || err.contains("cooldown active")
 }
 
-/// Classification of an AniList failure response. Drives both the
-/// error-string wording and whether `set_anilist_cooldown` is called.
+/// Why an AniList request failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AniListFailureKind {
     /// Throttle: 429, Cloudflare challenge, or GraphQL-level "too many
     /// requests". Caller should defer-and-retry; do not substitute MAL.
     RateLimited,
-    /// AL itself is unhealthy: 5xx, body parse failure, or a 403 whose
-    /// body doesn't look like Cloudflare (suggests an AL-side problem
-    /// rather than upstream throttling). Caller may fall back to MAL.
+    /// AniList is unhealthy: 5xx, unparseable body, or a 403 that isn't a
+    /// Cloudflare page. Caller may fall back to MAL.
     Unavailable,
     /// AL responded successfully but the requested entity doesn't exist.
     NotFound,
 }
 
-/// Inspect status + body to figure out *why* AniList rejected the call.
-/// Status alone is ambiguous (especially 403 — Cloudflare vs. AL itself
-/// vs. auth issue), so we also look for body markers. Returns the kind
-/// plus a tagged error string the caller can return to its consumers;
-/// downstream code matches on the tag prefix (`AniList rate-limited` /
-/// `AniList unavailable` / `AniList not found`) rather than HTTP codes,
-/// so adding new wordings doesn't break the policy.
+/// Classify a failed AniList response by status and body (a 403 alone is
+/// ambiguous). The error string starts with the tag downstream code matches
+/// on: `AniList rate-limited`, `AniList unavailable` or `AniList not found`.
 pub(super) fn classify_anilist_failure(
     status: reqwest::StatusCode,
     body_text: &str,
@@ -400,8 +297,7 @@ pub(super) fn classify_anilist_failure(
     let parsed: Option<serde_json::Value> = serde_json::from_str(body_text).ok();
     let gql_msg = parsed.as_ref().and_then(extract_graphql_error);
 
-    // Cloudflare HTML challenge — distinctive body markers, can come back
-    // with any 4xx/5xx status. Treat as throttle.
+    // A Cloudflare challenge page, under any status, is a throttle.
     let lower = body_text.to_ascii_lowercase();
     let is_cloudflare = lower.contains("cf-ray")
         || lower.contains("just a moment")
@@ -441,10 +337,8 @@ pub(super) fn classify_anilist_failure(
             AniListFailureKind::NotFound,
             format!("AniList not found (HTTP 404): {}", detail),
         ),
-        // 403 lands here when the body wasn't Cloudflare-shaped — that's
-        // AL-side (auth / blocked at the app layer), not upstream
-        // throttling, so it's "unavailable" and callers may MAL-fallback.
-        // 5xx is the same family.
+        // A non-Cloudflare 403 is AniList's own refusal, like a 5xx: MAL
+        // may stand in.
         _ => (
             AniListFailureKind::Unavailable,
             format!("AniList unavailable (HTTP {}): {}", status, detail),
@@ -452,8 +346,7 @@ pub(super) fn classify_anilist_failure(
     }
 }
 
-/// Truncate a body string for inclusion in an error message. Char-aware
-/// so it can't slice in the middle of a multi-byte UTF-8 sequence.
+/// The first 200 characters of a body, for an error message.
 pub(super) fn excerpt(text: &str) -> String {
     const MAX_CHARS: usize = 200;
     let trimmed = text.trim();
@@ -466,8 +359,7 @@ pub(super) fn excerpt(text: &str) -> String {
     }
 }
 
-/// Pure cooldown-duration computation. Extracted from `set_anilist_cooldown`
-/// for unit-testability — the wall-clock side effect lives in the caller.
+/// `Retry-After` or `default_dur`, capped, plus the safety margin.
 fn compute_cooldown_duration(retry_after_secs: Option<u64>, default_dur: Duration) -> Duration {
     let base = retry_after_secs
         .map(Duration::from_secs)
@@ -481,19 +373,8 @@ pub(super) fn set_anilist_cooldown(retry_after_secs: Option<u64>, default_dur: D
     set_cooldown_until_now_plus(dur);
 }
 
-/// Apply the AL rate-limit policy to a response from any AL endpoint
-/// reachable outside the `services::anilist` module. Records the
-/// `X-RateLimit-*` headroom counters on every response (so the next
-/// in-module AL call sees a fresh-from-AL view of the window), and
-/// flips the process-wide cooldown on 429 / 5xx so subsequent AL
-/// calls (metadata sync, library page render, scoring path) back
-/// off.
-///
-/// Exists so the link-flow viewer fetch in `handlers::oauth` can
-/// fully participate in the same throttle state as the in-module
-/// callers without exposing the internal `(super)` primitives.
-/// Mirrors the per-response `record_rate_limit_headers` call plus
-/// the 429/5xx branch in `fetch_media_list_collection`.
+/// Feed an AniList response made outside this module into the shared throttle
+/// state: record its headers, and start the cooldown on a 429 or 5xx.
 pub fn note_external_anilist_response(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
@@ -505,20 +386,12 @@ pub fn note_external_anilist_response(
     }
 }
 
-/// Set the cooldown-until marker to `now + dur`. Used by `mod.rs` call sites
-/// that have already computed a duration via `cooldown_from_headers` — they
-/// don't need the `compute_cooldown_duration` step.
+/// Start a cooldown of `dur`.
 ///
-/// Also clears `RATE_LIMIT_STATE` so the post-cooldown first request falls
-/// to the conservative `min_inter_request(ANILIST_LIMIT_FALLBACK)` spacing
-/// instead of acting on a stale `remaining=0, reset_at=…` snapshot from
-/// the response that triggered this cooldown. Without the reset, the
-/// first call after cooldown either takes the window-flip path against a
-/// `reset_at` that's already in the past (no-op, falls through to burst
-/// guard) or — if the recorded `reset_at` was very close to the cooldown
-/// expiry — fires right at the boundary and trips a fresh 429. Clearing
-/// state forces a probe-style first request, and the fresh response's
-/// headers re-populate the snapshot for subsequent calls.
+/// Also clears `RATE_LIMIT_STATE`, so the first request after the cooldown
+/// uses the fallback spacing rather than the stale `remaining=0` snapshot of
+/// the 429, whose `reset_at` near the cooldown's end would fire it on the
+/// window boundary and trip a fresh 429.
 pub(super) fn set_cooldown_until_now_plus(dur: Duration) {
     if let Ok(mut g) = RATE_LIMIT_STATE.lock() {
         *g = None;
@@ -528,11 +401,9 @@ pub(super) fn set_cooldown_until_now_plus(dur: Duration) {
     }
 }
 
-/// Test-only: clear the global cooldown + rate-limit-headroom state.
-/// Both are process-wide LazyLocks, so a stray cooldown left over
-/// from one test (e.g. a wiremock that returned 429) would block the
-/// next test's request. Tests that exercise the AL HTTP path should
-/// call this at entry and exit.
+/// Clear the process-wide cooldown and header snapshot, which a test's 429
+/// would otherwise leave for the next test. Call at entry and exit of tests on
+/// the AniList HTTP path.
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_state_for_tests() {
     if let Ok(mut g) = ANILIST_COOLDOWN_UNTIL.lock() {
@@ -543,9 +414,7 @@ pub fn reset_state_for_tests() {
     }
 }
 
-/// Extract the first GraphQL-level error message from an AniList response
-/// body. Shared with `mod.rs` callers that need to surface the GraphQL
-/// message alongside the HTTP status.
+/// The first GraphQL error message in an AniList response body.
 pub(super) fn extract_graphql_error(body: &serde_json::Value) -> Option<String> {
     body["errors"]
         .as_array()
@@ -560,11 +429,10 @@ mod tests {
 
     #[test]
     fn an_absurd_reset_header_does_not_panic() {
-        // Writes the process-global snapshot, so it holds the lock and
-        // clears the snapshot again before asserting: a reset an hour
-        // out left behind made the next throttle sleep that hour. The
-        // remaining count sits above the headroom threshold so even the
-        // instant it is recorded no other test's throttle waits on it.
+        // Writes the global snapshot: hold the lock and clear it before
+        // asserting, since a leftover reset an hour out makes the next
+        // throttle sleep the hour. `remaining` sits above the threshold so no
+        // other test waits on it meanwhile.
         let _g = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         reset_state_for_tests();
         let mut headers = reqwest::header::HeaderMap::new();
@@ -626,16 +494,9 @@ mod tests {
         );
     }
 
-    /// Regression for the 2026-04-28 AniList outage where AL returned a
-    /// 403 with a JSON body announcing the API was "temporarily disabled
-    /// due to severe stability issues." The body has no Cloudflare
-    /// markers and the GraphQL message contains no rate-limit keywords,
-    /// so the classifier must route this to `Unavailable` (caller may
-    /// MAL-fallback) rather than `RateLimited` (caller defers, no
-    /// fallback). Misclassifying this as RateLimited would silently
-    /// prevent the metadata sweep from substituting MAL data and
-    /// leave every series stranded on its previously-cached row for
-    /// the duration of the outage.
+    /// AniList's "temporarily disabled" 403 must be `Unavailable`, so MAL
+    /// stands in. As a throttle, the sweep would defer forever and every series
+    /// would keep its stale row.
     #[test]
     fn classify_403_disabled_outage_message_is_unavailable() {
         let body = r#"{"errors":[{"message":"The AniList API has been temporarily disabled due to severe stability issues. Please check the announcements channel in the official AniList Discord for more information.","status":403,"locations":[{"line":1,"column":1}]}],"data":null}"#;
@@ -691,21 +552,12 @@ mod tests {
         assert_eq!(dur, ANILIST_COOLDOWN_MAX + COOLDOWN_SAFETY_MARGIN);
     }
 
-    /// `set_cooldown_until_now_plus` must clear `RATE_LIMIT_STATE` so
-    /// the post-cooldown first request falls to defensive spacing
-    /// instead of acting on the stale `remaining=0, reset_at=…`
-    /// snapshot from the 429 that triggered this cooldown. Pinned
-    /// because the visible failure mode is silent — `decide_wait`
-    /// just takes the wrong branch and a sweep eats more 429s.
-    ///
-    /// Touches process-global state, so this test serializes itself
-    /// behind `COOLDOWN_TEST_LOCK` to avoid cross-test pollution. Every
-    /// test here that touches these globals takes the same lock; the
-    /// rest are pure (compute_* / decide_wait).
+    /// The failure is silent otherwise: `decide_wait` takes the wrong branch
+    /// and a sweep eats more 429s. Every test here that touches the globals
+    /// takes `COOLDOWN_TEST_LOCK`.
     #[test]
     fn set_cooldown_clears_rate_limit_state() {
         let _g = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        // Seed state to a known non-None value.
         if let Ok(mut g) = RATE_LIMIT_STATE.lock() {
             *g = Some(RateLimitState {
                 limit: 30,
@@ -720,11 +572,7 @@ mod tests {
             "RATE_LIMIT_STATE must be cleared after cooldown set; got {:?}",
             snap.map(|s| (s.limit, s.remaining))
         );
-        // Belt-and-suspenders: clean up the cooldown-until marker too,
-        // since later tests may run while this one's brief cooldown is
-        // still notionally "active." The Duration::from_millis(1) above
-        // expires before any test could observe it, but explicit reset
-        // makes that not depend on test ordering.
+        // Don't leave even the 1ms cooldown for later tests.
         if let Ok(mut g) = ANILIST_COOLDOWN_UNTIL.lock() {
             *g = None;
         }
@@ -742,15 +590,13 @@ mod tests {
 
     #[test]
     fn concurrent_callers_are_spaced_not_fired_together() {
-        // A request went out 1 s ago, so both callers have to wait. They
-        // used to read that same stamp, sleep the same ~1 s and fire
-        // together. With no rate-limit headers the spacing is 60 / 30 = 2 s.
+        // A request went out 1 s ago, so both callers wait. With no headers
+        // the spacing is about 2 s, and the second must come that long after
+        // the first, not with it.
         //
-        // The throttle reads the process-global snapshot, so this runs
-        // under the lock from a cleared one (a leftover `remaining = 0`
-        // with a reset an hour out made it sleep the hour). A plain test
-        // driving its own runtime, so the lock is never held across an
-        // `.await`.
+        // Runs under the lock from a cleared snapshot (a leftover reset an
+        // hour out would sleep the hour). It drives its own runtime, so the
+        // lock is never held across an `.await`.
         let _g = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         reset_state_for_tests();
         *LAST_AL_REQUEST.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
@@ -803,30 +649,14 @@ mod tests {
         assert_eq!(decide_wait(Some(s), Some(last), now), Duration::ZERO);
     }
 
-    /// Pin Fix C — the live-observed AL header lie where `Limit: 90`
-    /// is reported while AL is actually enforcing the documented 30
-    /// req/min degraded cap. Decide_wait must clamp the header value
-    /// down to ANILIST_LIMIT_FALLBACK (30) so spacing stays at
-    /// `min_inter_request(30) ≈ 2200ms` instead of paced-against-90's
-    /// 733ms. Without the clamp, a 27-series sweep over-fires 3x and
-    /// eats 429s every 30-60s.
-    ///
-    /// Setup: state with limit=90 (the lie), remaining high (no
-    /// window-flip), no last request — so the function reduces to
-    /// the limit→min_spacing path. The wait should be the
-    /// degraded-equivalent value.
+    /// A header `Limit: 90` is clamped to 30: about 2200ms spacing, not 733ms.
+    /// See `ANILIST_LIMIT_FALLBACK`.
     #[test]
     fn decide_wait_clamps_limit_to_fallback_when_header_reports_higher() {
         let now = Instant::now();
         let s = state(90, 50, None);
-        // No last request → burst_wait would be 0 even if we paced
-        // against 90; need a recent last_request to expose the
-        // spacing decision.
         let last = now - Duration::from_millis(0);
         let w = decide_wait(Some(s), Some(last), now);
-        // At limit=30 (clamped), min_inter_request = 2200ms. Burst
-        // wait with 0 elapsed = 2200ms. If the clamp didn't fire we
-        // would have paced against 90 → 733ms.
         assert!(
             w >= Duration::from_millis(2000),
             "expected ~2200ms (limit clamped to 30) but got {:?} — clamp may have regressed back to header-trusts",
@@ -848,11 +678,8 @@ mod tests {
         assert!(w <= Duration::from_secs(32), "got {:?}", w);
     }
 
-    /// Pin the exact safety margin so a future "shorten the wait"
-    /// refactor can't silently regress to the +1s value that was
-    /// observed live to land at the AL window boundary and trip a
-    /// fresh 429. If you change the margin, change `COOLDOWN_SAFETY_MARGIN`
-    /// and update this assertion.
+    /// The window wait carries the full safety margin: a 1s margin lands on
+    /// the boundary and trips a 429.
     #[test]
     fn decide_wait_window_flip_uses_cooldown_safety_margin() {
         let now = Instant::now();

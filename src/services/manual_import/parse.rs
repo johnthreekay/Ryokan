@@ -1,16 +1,12 @@
-//! Per-file parsing for the manual-import wizard (#122): which series
-//! a file belongs to, and which episode it is.
+//! Per-file parsing for the manual-import wizard: which series a file
+//! belongs to, and which episode it is.
 //!
-//! Title, year and group come from `release_title` (the title through
-//! `library_link::extract_anime_title`, the reading the grab-time
-//! resolver trusts) and the title falls back to the parent folder when
-//! the filename carries no
-//! title at all (`01.mkv`, `S01E05.mkv`, `Episode 07.mkv`), skipping
-//! season-style folders (`Season 01`, `Specials`) on the way up so
-//! `Anime/Naruto/Season 01/01.mkv` resolves to "Naruto". Episode and
-//! season numbers come from `media::parse_episode_number`, the same
-//! parser the library scan uses, so the preview's `S01E07` is the one
-//! the import would write.
+//! Title, year and group come from `release_title`. A file name with no
+//! title (`01.mkv`, `S01E05.mkv`, `Episode 07.mkv`) takes its parent
+//! folder's, climbing past season-style folders, so
+//! `Anime/Naruto/Season 01/01.mkv` reads "Naruto". Episode and season come
+//! from `media::parse_episode_span`, the library scan's parser, so the
+//! preview's `S01E07` is the one the import writes.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -19,8 +15,8 @@ use regex_lite::Regex;
 
 use crate::services::{library_link, media};
 
-/// Where the series-title hint for a file came from. Shown in the
-/// preview so a wrong match is explainable ("it read the folder name").
+/// Where a file's title hint came from, shown in the preview so a wrong
+/// match can be explained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum TitleSource {
     Filename,
@@ -35,15 +31,14 @@ pub struct ParsedFile {
     pub season: Option<i32>,
     /// The first (usually only) episode the file holds.
     pub episode: Option<i32>,
-    /// How many episodes the file holds (issue #246): 1 for the usual
-    /// file, 2 for `S01E05-E06`.
+    /// How many episodes the file holds: 1 usually, 2 for `S01E05-E06`.
     pub episode_count: i32,
     /// The name marks a special (`OVA 01`, `SP1`, `S00E01`). Whether
     /// that means the Specials folder depends on the matched entry's
     /// format (`media::is_tv_format`).
     pub special: bool,
-    /// Year hint from the filename or, failing that, the folder the
-    /// title came from. Feeds the match ranking; never persisted.
+    /// Year from the file name, else from the title's folder. Ranking input
+    /// only.
     pub year: Option<i32>,
     pub group: Option<String>,
 }
@@ -59,8 +54,8 @@ static RE_SEASON_FOLDER: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Trailing season marker on a title: `Title S3`, `Title S03`,
 /// `Title Season 3`, `Title 3rd Season`, `Title II`. SubsPlease names
-/// sequels `Title S3 - 18`, and the series title keeps the `S3` inside the
-/// title, which AniList's search then refuses to match at all.
+/// sequels `Title S3 - 18`, and with the `S3` left in, AniList's search
+/// matches nothing.
 static RE_TITLE_SEASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)[\s._-]+(?:s(\d{1,2})|season\s*(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+season)\s*$",
@@ -75,9 +70,9 @@ static RE_TITLE_ROMAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+(II|III|IV)$").expect("RE_TITLE_ROMAN compiles"));
 
 /// Trailing special marker on a title: `Title - OVA`, `Title OAD`,
-/// `Title Specials`. The series title keeps the marker when
-/// it sits between the show and the number (`Title - OVA 02`), which
-/// would put the file in a group of its own beside its series.
+/// `Title Specials`. The parsed title keeps a marker between show and
+/// number (`Title - OVA 02`), which would group the file apart from its
+/// series.
 static RE_TITLE_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[\s._-]+(?:ovas?|oads?|sp|specials?)\s*$").expect("RE_TITLE_SPECIAL compiles")
 });
@@ -94,9 +89,8 @@ static RE_YEAR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})(?:[^0-9]|$)").expect("RE_YEAR compiles")
 });
 
-/// Parsed "titles" that are really episode markers. `Episode 07.mkv`
-/// parses with `AnimeTitle = "Episode"`; that must fall through to the
-/// folder.
+/// Parsed "titles" that are really episode markers (`Episode 07.mkv`
+/// reads as title "Episode"); they fall through to the folder.
 const NOT_A_TITLE: &[&str] = &[
     "episode", "episodes", "ep", "e", "ova", "ona", "oad", "special", "specials", "movie",
     "season", "part", "volume", "vol", "disc", "bonus", "extra", "extras",
@@ -123,9 +117,8 @@ pub fn folder_season(name: &str) -> Option<i32> {
         .and_then(|m| m.as_str().parse().ok())
 }
 
-/// Split a trailing season marker off a title: `("Enen no Shouboutai S3")`
-/// becomes `("Enen no Shouboutai", Some(3))`. Titles without a marker
-/// come back unchanged with `None`.
+/// Split a trailing season marker off a title: `Enen no Shouboutai S3`
+/// becomes `("Enen no Shouboutai", Some(3))`.
 pub fn split_season_marker(title: &str) -> (String, Option<i32>) {
     let t = title.trim();
     if let Some(caps) = RE_TITLE_SEASON.captures(t) {
@@ -166,11 +159,10 @@ pub fn strip_special_marker(title: &str) -> String {
     t.to_string()
 }
 
-/// Season marker on the series folder, when the folder names the same
-/// show as the file: `Overlord IV/Overlord - 03.mkv` gives 4. Season-
-/// style folders (`Season 3`, `Specials`) are climbed past first. A
-/// folder naming a different show is ignored so a mixed folder can't
-/// stamp its season onto a stranger's files.
+/// Season marker on the series folder when it names the same show as the
+/// file (`Overlord IV/Overlord - 03.mkv` gives 4), climbing past
+/// season-style folders. A folder naming another show is ignored, so a
+/// mixed folder can't stamp its season on a stranger's files.
 fn season_from_series_folder(rel_path: &Path, file_title: &str) -> Option<i32> {
     let mut cur = rel_path.parent();
     while let Some(dir) = cur {
@@ -211,10 +203,8 @@ pub fn year_hint(s: &str) -> Option<i32> {
         .and_then(|m| m.as_str().parse().ok())
 }
 
-/// Strip bracket / paren groups and collapse whitespace: the raw-folder
-/// fallback when the release-title reading finds no title in a folder
-/// name like `[Judas] Naruto (2002) [BD 1080p]` (it usually does; this
-/// is the last resort).
+/// Strip bracket and paren groups and collapse whitespace: the last
+/// resort when the release-title reading finds no title in a folder name.
 fn clean_folder_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut depth = 0i32;
@@ -239,12 +229,11 @@ static RE_RELEASE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("RE_RELEASE_TOKEN compiles")
 });
 
-/// Title hint from a folder name. Bracket groups (`[Group]`, `(2019)`,
-/// `[BD 1080p]`) are stripped first; when nothing release-shaped is
-/// left the remainder IS the title. The release-title reading only runs
-/// when release tokens survive the strip, because it leaves out a bare
-/// number ending the title (`Mob Psycho 100` becomes `Mob Psycho`), and
-/// folders don't carry episode numbers.
+/// Title hint from a folder name. Bracket groups are stripped first, and
+/// when nothing release-shaped is left the rest is the title. The
+/// release-title reading runs only when release tokens survive, because it
+/// drops a number ending the title (`Mob Psycho 100` becomes `Mob Psycho`)
+/// and folders carry no episode numbers.
 fn title_from_folder(name: &str) -> Option<String> {
     let cleaned = clean_folder_name(name);
     if cleaned.is_empty() {
@@ -261,9 +250,8 @@ fn title_from_folder(name: &str) -> Option<String> {
     looks_like_title(&cleaned).then_some(cleaned)
 }
 
-/// Walk `rel_path`'s ancestors nearest-first, returning the first
-/// folder that names a series (and that folder's raw name for the
-/// year hint).
+/// The nearest ancestor folder of `rel_path` that names a series, with
+/// its raw name for the year hint.
 fn parent_title(rel_path: &Path) -> Option<(String, String)> {
     let mut cur = rel_path.parent();
     while let Some(dir) = cur {
@@ -295,8 +283,6 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
         .unwrap_or(&file_name)
         .to_string();
 
-    // One release-title parse for the title/year/group trio; the file
-    // parser (`media::parse_episode_span`) owns the episode and season.
     let parsed = crate::services::release_title::parse(&file_name);
     let mut title = parsed
         .series_title
@@ -336,11 +322,9 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
         }
     }
 
-    // A season marker inside the title (`Title S3`, `Title II`) names
-    // the season and must leave the title, or the AniList search
-    // gets a string it can't match. An explicit `S03E18` in the
-    // filename wins when both are present; a `Season N` folder is the
-    // last resort.
+    // A season marker in the title leaves it (AniList can't match it) and
+    // names the season. An explicit `S03E18` wins over it; a `Season N`
+    // folder is the last resort.
     let mut season = season;
     if let Some(t) = title.take() {
         let (clean, marker) = split_season_marker(&t);
@@ -349,9 +333,8 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
             season = marker;
         }
     }
-    // The marker that flagged the special (`- OVA 02`) is part of
-    // the series title; it names the Specials folder, not the show, and
-    // left in place it groups the file apart from its own series.
+    // The marker that flagged the special (`- OVA 02`) names the Specials
+    // folder, not the show; left in, it groups the file apart.
     if special && let Some(t) = title.take() {
         title = Some(strip_special_marker(&t));
     }
@@ -508,8 +491,7 @@ mod tests {
 
     #[test]
     fn subsplease_sequel_naming_reads_the_season_out_of_the_title() {
-        // The four shapes from a real library scan that AniList
-        // returned nothing for while `S3` sat inside the query.
+        // Real file names AniList matched nothing for with `S3` in the query.
         let cases = [
             (
                 "Fire Force/Season 3/[SubsPlease] Enen no Shouboutai S3 - 18 (1080p) [1E9E354E].mkv",

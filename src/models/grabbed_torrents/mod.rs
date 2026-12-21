@@ -10,20 +10,15 @@ pub struct GrabbedTorrent {
     pub episode_numbers: Vec<i32>,
     pub state: String,
     pub grabbed_at: String,
-    /// Whether the original Nyaa listing was marked as a batch/season
-    /// pack. Persisted at grab time so the post-download classifier can
-    /// re-run Layer 4 (temporal inference) with the same value the
-    /// pre-download pass used — otherwise the "finished 1+ year ago +
-    /// batch → BluRay" rule never fires on library-sweep reclassifies.
+    /// The listing was a batch / season pack. Kept so a post-download
+    /// reclassify feeds the classifier the same flag (its "finished a
+    /// year ago + batch means BluRay" rule needs it).
     pub is_batch: bool,
-    /// Multi-client refactor — id of the `download_clients` row this
-    /// grab was dispatched to. NULL on legacy rows (pre-multi-client
-    /// upgrade) and on grabs whose pin resolution returned None.
-    /// Post-processing routes `list_scoped` / `get_files` against the
-    /// recorded client; falls back to the current default when NULL.
+    /// The `download_clients` row the grab was sent to. NULL on old rows;
+    /// post-processing then asks the current default client.
     pub download_client_id: Option<i64>,
-    /// Misgrab guardrails: NULL until the file list has been checked;
-    /// then `verified`, `misgrab`, `whitelisted`, or `unverifiable`.
+    /// NULL until the file list has been checked; then `verified`,
+    /// `misgrab`, `whitelisted`, or `unverifiable`.
     pub verification: Option<String>,
     /// What the sweep did about a misgrab: `removed`,
     /// `removed_no_delete` (seed rules kept the torrent), or `flagged`.
@@ -35,41 +30,21 @@ pub struct GrabbedTorrent {
     pub respect_seed_rules: bool,
 }
 
-/// Record a torrent grab for post-processing.
+/// Record a grab for post-processing.
 ///
 /// Outcomes:
 ///
-///  1. **Fresh insert** → `Ok(Some(new_id))`. No prior active row for
-///     this hash — a new grab row is inserted at state `pending`.
-///  2. **Reactivation** → `Ok(Some(existing_id))`. A prior row with the
-///     same non-empty hash exists in state `imported`. That row is
-///     flipped back to `pending`, `imported_at` and `client_content_path`
-///     are cleared, and `series_id` / `episode_numbers` / `torrent_name`
-///     / `is_batch` are refreshed to the new request. Post-processing
-///     will re-import the torrent as if it were fresh. This handles
-///     the "I deleted the library file, re-grabbed the same release,
-///     nothing happened" drift case — without it, the `INSERT OR
-///     IGNORE` silently swallowed the second grab and the episode tag
-///     would get stuck at `grabbed` forever.
-///  3. **Pending-row dedup** → `Ok(None)`. A prior row exists in state
-///     `pending`. Another flow (typically post-processing mid-import)
-///     is actively working on this hash and we must not clobber its
-///     columns. Callers treat `None` as "in-flight, leave it alone"
-///     and skip any follow-up route/tag writes.
-///  4. **Empty-hash pass-through** → `Ok(Some(new_id))`. Hash is empty
-///     (legacy grab paths). Partial UNIQUE index excludes empty-hash
-///     rows, so a fresh insert can't trip that constraint. If the
-///     INSERT OR IGNORE still returns no row id (an unexpected
-///     NOT NULL / CHECK / UNIQUE violation that OR IGNORE swallowed),
-///     we surface `Ok(None)` so the anomaly is visible rather than
-///     papered over. FK violations aren't in that set —
-///     `PRAGMA foreign_keys = ON` bubbles them up as `Err` via the
-///     `?` before reaching this branch.
-///
-/// `is_batch` is the caller's view (from the Nyaa listing or search
-/// hit) of whether the release is a batch/season pack. Persisted so
-/// the post-download classifier can feed the same flag back into
-/// Layer 4.
+///  1. Fresh insert: `Ok(Some(new_id))`, a new `pending` row.
+///  2. Reactivation: `Ok(Some(existing_id))`. An `imported` row with the
+///     same non-empty hash goes back to `pending` with the new request's
+///     series, episodes, title and batch flag, and is imported again.
+///     This is a re-grab of a release whose library file was deleted.
+///  3. Pending dedup: `Ok(None)`. A `pending` row has the hash: another
+///     flow (often post-processing mid-import) owns it. Callers leave it
+///     alone and skip their follow-up writes.
+///  4. Empty hash (usenet): always a fresh insert, since the partial
+///     UNIQUE index excludes empty hashes. `Ok(None)` here means OR
+///     IGNORE swallowed some other violation. FK violations are `Err`.
 pub async fn record_grab(
     db: &SqlitePool,
     hash: &str,
@@ -81,11 +56,9 @@ pub async fn record_grab(
     let eps_json = serde_json::to_string(episode_numbers).unwrap_or_else(|_| "[]".to_string());
     let is_batch_i = if is_batch { 1_i64 } else { 0_i64 };
 
-    // Step 1 — attempt a fresh insert. Partial UNIQUE index on (hash)
-    // WHERE hash != '' AND state IN ('pending', 'imported') makes
-    // INSERT OR IGNORE atomically dedup against an active row for the
-    // same hash. Empty-hash rows bypass the index (see the outcome #3
-    // comment on the fn) and always land.
+    // The partial UNIQUE index on (hash) WHERE hash != '' AND state IN
+    // ('pending', 'imported') makes OR IGNORE dedup atomically against a
+    // live row.
     let inserted_id: Option<i64> = sqlx::query_scalar(
         "INSERT OR IGNORE INTO grabbed_torrents
              (hash, torrent_name, series_id, episode_numbers, state, is_batch)
@@ -104,49 +77,23 @@ pub async fn record_grab(
         return Ok(Some(id));
     }
 
-    // Empty-hash insert can't conflict (excluded by partial index), so
-    // reaching here with an empty hash means something else went wrong
-    // (e.g. a FK violation on series_id). Report None to surface the
-    // anomaly instead of silently papering over it.
     if hash.is_empty() {
         return Ok(None);
     }
 
-    // Step 2 — dedup hit. Reactivate the existing row ONLY when it's
-    // already imported. `RETURNING id` gives us the existing grab's
-    // primary key so callers get a consistent `Some(id)` on the drift
-    // path.
+    // Reactivate only an `imported` row. A `pending` row is mid-import
+    // (`stamp_client_content_path` runs before `import_torrent`), and
+    // clearing its `client_content_path` would lose where the client
+    // left the file.
     //
-    // Why gate on `state='imported'` instead of `IN ('pending',
-    // 'imported')`:
-    //   A `pending` row means another concurrent flow — most likely
-    //   post-processing mid-import — is actively working on the
-    //   torrent. `stamp_client_content_path` runs BEFORE `import_torrent`,
-    //   so at that moment the row is `pending` with a non-empty
-    //   `client_content_path`. If we null-clobbered those columns here,
-    //   the in-flight import would finish on a row that no longer
-    //   knows where the download client left the file. Leaving pending rows alone
-    //   (and returning Ok(None) when the insert is deduped against a
-    //   pending row) matches the pre-reactivation "silent dedup"
-    //   semantics for the narrow "already in progress" case and only
-    //   diverges for the drift case (imported row the user wants to
-    //   re-import).
-    //
-    // Refresh series_id / episode_numbers / torrent_name / is_batch
-    // from the new request: a user who re-grabs typed a release
-    // against a different episode set than the original (e.g. was a
-    // batch, now a single episode) should see post-processing import
-    // the new intent, not the stale one.
-    //
-    // The verdict on its files goes too. It was reached for the grab
-    // that is over, against that series' names, and a re-grab for
-    // another series kept "verified, file names <the first series>":
-    // the import judges only a grab nobody has judged, so the first
-    // series' files were imported as the second's. A whitelist is the
-    // user's own word that the release is this series', and stays for
-    // the series it was given for. The old grab's file routes go the
-    // same way (auto-expand writes them again for a pack), and so does
-    // the "routed files only" mark of a hand-over.
+    // The new request's series and episodes win: the re-grab may be for
+    // a different episode set. The misgrab verdict is reset too: it was
+    // judged against the old series' names, and the import only judges
+    // an unjudged grab, so a kept "verified" would import the files as
+    // the new series'. A whitelist stays when the series is the same
+    // (it is the user's word for that series). The old file routes and
+    // the "routed files only" mark go as well; auto-expand rewrites
+    // routes for a pack.
     let mut tx = db.begin().await?;
     let reactivated: Option<i64> = sqlx::query_scalar(
         "UPDATE grabbed_torrents
@@ -190,21 +137,16 @@ pub async fn record_grab(
     Ok(reactivated)
 }
 
-/// The release is already a `pending` grab of this same series (picked
-/// again from another episode's list while it downloads): its row
-/// takes `episodes` on as well, and its id is the answer, so the
-/// caller's tag rows have a grab behind them and the import claims the
-/// files for them. `None` when no pending grab of this series has the
-/// hash: the download is another series', and nothing was recorded for
-/// this one.
+/// The release is already a `pending` grab of this series (picked again
+/// from another episode's list while it downloads): add `episodes` to its
+/// row and return its id, so the caller's tag rows have a grab behind
+/// them. `None` when no pending grab of this series has the hash.
 ///
 /// For the paths a person waits on, after `sent` / [`record_grab`]
-/// answered `None`. [`record_grab`] itself leaves a pending row alone,
-/// whoever asks.
+/// answered `None` ([`record_grab`] itself leaves a pending row alone).
 ///
-/// `by_hand` says a person picked the release. A grab Ryokan had begun
-/// by itself is theirs from then on ([`is_automatic`]): it lands over a
-/// file on disk whatever its quality.
+/// `by_hand`: a person picked the release, so an automatic grab becomes
+/// theirs ([`is_automatic`]) and lands over a file whatever its quality.
 pub async fn join_pending_grab(
     db: &SqlitePool,
     hash: &str,
@@ -232,8 +174,8 @@ pub async fn join_pending_grab(
             .await;
     }
     let mut claimed: Vec<i32> = serde_json::from_str(&stored).unwrap_or_default();
-    // An empty list is a row with no episodes named (a pack read by
-    // its files, a row written ahead): it claims every file already.
+    // An empty list (a pack read by its files, a row written ahead)
+    // already claims every file.
     if claimed.is_empty() {
         return Some(id);
     }
@@ -253,17 +195,14 @@ pub async fn join_pending_grab(
     .map(|_| id)
 }
 
-/// Whose download a release already is: the series of the `pending`
-/// grab that holds `hash`, when there is one. Asked before a client is.
+/// The series of the `pending` grab that holds `hash`, if any. Asked
+/// before the client is.
 ///
-/// A download has one grab row, so a release that is downloading is one
-/// series'. A second grab of it for that series joins the row
-/// ([`join_pending_grab`]). For any other series it is refused, and it
-/// has to be refused before the client hears of it: a selective add or a
-/// file picker's selection changes which files of the download are
-/// wanted, and that download is the first series'. A read that fails
-/// says nothing, and the grab goes on as one of a release not seen
-/// before.
+/// A downloading release belongs to one series. A second grab for that
+/// series joins the row ([`join_pending_grab`]); for any other series it
+/// is refused, before the client hears of it, since a selective add or a
+/// picker selection would change which files the first series' download
+/// wants. A failed read is `None`: the grab goes on as a new release.
 pub async fn pending_series_for_hash(db: &SqlitePool, hash: &str) -> Option<i64> {
     if hash.is_empty() {
         return None;
@@ -279,10 +218,9 @@ pub async fn pending_series_for_hash(db: &SqlitePool, hash: &str) -> Option<i64>
     .flatten()
 }
 
-/// The hash of every download a live grab holds (lower case), and
-/// whether that grab is still `pending`. An imported grab counts while
-/// its item has not left the client: a hash seen there after that is a
-/// download added again.
+/// Every hash a live grab holds (lower case), and whether that grab is
+/// `pending`. An imported grab counts until its item leaves the client;
+/// after that, the hash in the client is a download added again.
 pub async fn live_hashes(
     db: &SqlitePool,
 ) -> Result<std::collections::HashMap<String, bool>, sqlx::Error> {
@@ -300,10 +238,10 @@ pub async fn live_hashes(
 }
 
 /// Give a pending grab recorded with no hash the one its download was
-/// found under. An imported grab of the same torrent is over with that,
-/// as [`record_grab`] takes such a row over for a re-grab: only one live
-/// row can have a hash. Answers `false`, with nothing changed, when the
-/// grab is no longer pending or another pending grab has the hash.
+/// found under. An imported grab of the same hash becomes `replaced`,
+/// since only one live row can hold a hash. `false`, with nothing
+/// changed, when the grab is no longer pending or another pending grab
+/// has the hash.
 pub async fn adopt_hash(db: &SqlitePool, id: i64, hash: &str) -> Result<bool, sqlx::Error> {
     let hash = hash.trim();
     if hash.is_empty() {
@@ -346,66 +284,53 @@ pub struct GrabAhead<'a> {
     pub is_batch: bool,
     /// The client the release is about to be sent to. On the row from
     /// the start: post-processing looks for the download in the client
-    /// the row names, and an unstamped row is looked for in the default
-    /// one.
+    /// the row names, and in the default one when unstamped.
     pub download_client_id: Option<i64>,
     /// The magnet or .torrent URL, which Restore re-adds from.
     pub source_url: &'a str,
     /// Ryokan chose the release itself (RSS, the upgrade search, an
-    /// automatic search nobody waits on, autobrr): the import lets it
-    /// replace a file only as an upgrade ([`is_automatic`]). Written
-    /// with the row. It used to be stamped once the client had
-    /// answered, so a row whose process died in between came back from
-    /// the reconcile as a release a person picked, and replaced a
-    /// pinned or better file.
+    /// unattended search, autobrr): the import lets it replace a file
+    /// only as an upgrade ([`is_automatic`]). Written with the row, so a
+    /// row whose process died before the client answered doesn't come
+    /// back as a person's pick and replace a pinned or better file.
     pub automatic: bool,
 }
 
 /// A grab's row, written before its release is sent to the client.
 ///
-/// The order used to be the other way round everywhere: send, then
-/// [`record_grab`]. A process that died in between (a power cut, a kill
-/// at the end of a stop's grace period) left a download in the client
-/// that Ryokan had no row for, so it was never imported, and the
-/// episode it was for stayed wanted and was grabbed again. Sonarr has
-/// the same order and survives it by adopting whatever sits in its
-/// category by title; a title alone does not say which season or cour
-/// an anime release belongs to, so Ryokan writes down what it meant to
-/// grab first.
-///
-/// With the row first, the same death leaves one of two things, and the
-/// reconcile in `post_processing::run_once` already handles both: a row
-/// whose download is in the client, which is tracked and imported like
-/// any other, or a row whose download never arrived, which is marked
-/// removed within a minute like a download the user deleted.
+/// Send-then-record loses a download when the process dies in between:
+/// it sits in the client with no row, is never imported, and the episode
+/// is grabbed again. Sonarr adopts whatever sits in its category by
+/// title, but a title alone doesn't say which season or cour an anime
+/// release is, so Ryokan writes down what it meant to grab first. A death
+/// after the write leaves a row the reconcile in
+/// `post_processing::run_once` handles: found in the client, it is
+/// imported; not found, it is marked removed within a minute.
 ///
 /// Three outcomes, each one call:
 ///
 /// * [`AheadGrab::sent`]: the client took it. Writes the final hash,
-///   title and episodes onto the row and returns its id, in the place
-///   and with the meaning `record_grab` had.
+///   title and episodes onto the row and returns its id, as
+///   `record_grab` would.
 /// * [`AheadGrab::refused`]: the client answered with an error. The row
-///   is deleted, so a failed grab leaves no trace, as before.
-/// * Neither is called (the caller's future was dropped, or it died):
-///   the row stays. Nobody knows whether the client has the release, so
-///   the reconcile decides. There is deliberately no `Drop` that
-///   deletes: a request cancelled while the client was still answering
-///   would then lose a download the client went on to accept.
+///   is deleted, so a failed grab leaves no trace.
+/// * Neither (the caller's future was dropped, or it died): the row
+///   stays and the reconcile decides. There is deliberately no `Drop`
+///   that deletes: a request cancelled while the client was still
+///   answering would lose a download the client went on to accept.
 ///
-/// No row is written ahead, and `sent` falls back to `record_grab`,
-/// when the hash is empty (a usenet release: the id is the client's to
-/// give, so there is nothing to find the download by yet) or when a
-/// live row already has it (`pending`: another flow owns it;
-/// `imported`: a re-grab, which `record_grab` reactivates and which
-/// could not be undone if the client then refused).
+/// No row is written ahead, and `sent` falls back to `record_grab`, when
+/// the hash is empty (usenet: the id is the client's to give) or a live
+/// row already has it (`pending`: another flow owns it; `imported`: a
+/// re-grab, which `record_grab` reactivates and which could not be undone
+/// if the client then refused).
 ///
-/// A series is not removed while a grab for it is between `write` and
-/// its outcome ([`close_series_gate`]): the removal waits, so the
-/// release it then finds a row for is in the client and goes with the
-/// series' other downloads. A grab written after the removal finds the
-/// series gone ([`AheadGrab::series_gone`]) and must not be sent:
-/// nothing could record it, and the download would sit in the client
-/// with no row and no series.
+/// A series is not removed while one of its grabs is between `write` and
+/// its outcome ([`close_series_gate`]): the removal waits, so the release
+/// goes with the series' other downloads. A grab written after the
+/// removal finds the series gone ([`AheadGrab::series_gone`]) and must
+/// not be sent: the download would sit in the client with no row and no
+/// series.
 #[must_use = "call sent() once the client takes the release, or refused() when it errors"]
 pub struct AheadGrab {
     db: SqlitePool,
@@ -418,9 +343,9 @@ pub struct AheadGrab {
     _open: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
-/// One gate per series, by library id: open to any number of grabs at
-/// once, closed by the one removal. In memory, so it holds within one
-/// process, which is all Ryokan runs as.
+/// One gate per series id: shared by any number of grabs, closed by a
+/// removal. In memory, so it holds within one process (all Ryokan runs
+/// as).
 static SERIES_GATES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<tokio::sync::RwLock<()>>>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -436,14 +361,12 @@ fn series_gate(series_id: i64) -> std::sync::Arc<tokio::sync::RwLock<()>> {
 
 /// Wait for every grab of the series that is between its row and its
 /// client's answer, and let no other begin until the guard drops.
-/// `series::remove` holds it around the delete.
 pub(crate) async fn close_series_gate(series_id: i64) -> tokio::sync::OwnedRwLockWriteGuard<()> {
     series_gate(series_id).write_owned().await
 }
 
-/// Drop a removed series' gate, so the table holds only series that
-/// are there. A grab still waiting on it holds its own handle, and
-/// finds the series gone once it gets through.
+/// Drop a removed series' gate. A grab still waiting holds its own
+/// handle and finds the series gone once through.
 pub(crate) fn forget_series_gate(series_id: i64) {
     SERIES_GATES.lock().unwrap().remove(&series_id);
 }
@@ -451,10 +374,9 @@ pub(crate) fn forget_series_gate(series_id: i64) {
 impl AheadGrab {
     pub async fn write(db: &SqlitePool, grab: GrabAhead<'_>) -> Self {
         let open = series_gate(grab.series_id).read_owned().await;
-        // Asked outright, not read off the insert's error: a hash that
-        // is live for another series is ignored by the insert before
-        // its foreign key is looked at, and an empty hash inserts
-        // nothing. A failed read is not "gone".
+        // Asked outright, not read off the insert's error: OR IGNORE
+        // drops a hash live for another series before the FK is checked,
+        // and an empty hash inserts nothing. A failed read is not "gone".
         let series_gone = matches!(
             sqlx::query_scalar::<_, i64>("SELECT 1 FROM series WHERE id = ?")
                 .bind(grab.series_id)
@@ -490,8 +412,8 @@ impl AheadGrab {
             .bind(i64::from(grab.automatic))
             .fetch_optional(db)
             .await
-            // A failed write is not a failed grab: the caller goes on
-            // and records the grab after sending, as it always did.
+            // A failed write is not a failed grab: `sent` then records
+            // the grab after sending.
             .unwrap_or(None)
         };
         Self {
@@ -515,9 +437,8 @@ impl AheadGrab {
         }
     }
 
-    /// The series the grab is for is no longer in the library (removed
-    /// while the search that found the release was still running). The
-    /// release must not be sent to the client.
+    /// The series left the library (removed while the search ran). The
+    /// release must not be sent.
     pub fn series_gone(&self) -> bool {
         self.series_gone
     }
@@ -528,12 +449,8 @@ impl AheadGrab {
     }
 
     /// The client took the release. Same arguments and return value as
-    /// [`record_grab`]; `hash` is the id the client answered with.
-    ///
-    /// The row this answers with carries [`GrabAhead::automatic`]
-    /// whichever way it was written: on the row written ahead from the
-    /// start, and stamped here on one recorded only now (no hash to
-    /// write ahead by, or a re-grab of an imported release).
+    /// [`record_grab`]; `hash` is the id the client answered with. The
+    /// row carries [`GrabAhead::automatic`] however it was written.
     pub async fn sent(
         mut self,
         hash: &str,
@@ -564,9 +481,8 @@ impl AheadGrab {
         .await?;
         match finished {
             Some(id) => Ok(Some(id)),
-            // The row is no longer pending (the client was so slow that
-            // the reconcile gave up on it, or someone removed it). The
-            // release is in the client all the same, so record it.
+            // No longer pending (the reconcile gave up on a slow client,
+            // or it was removed), but the client has it: record it.
             None => {
                 self.record_afresh(hash, torrent_name, series_id, episode_numbers, is_batch)
                     .await
@@ -596,8 +512,7 @@ impl AheadGrab {
         if let Some(id) = recorded
             && self.automatic
         {
-            // The grab is recorded either way; a failed stamp must not
-            // read as a grab that was not.
+            // A failed stamp must not read as a failed grab.
             let _ = mark_automatic(&self.db, id).await;
         }
         Ok(recorded)
@@ -614,22 +529,13 @@ impl AheadGrab {
     }
 }
 
-/// Per-file routing row for a grabbed torrent. Used to drive
-/// post-processing for multi-series batch releases: when a Phase 2
-/// grab detects sibling series in a megapack, one of these gets
-/// written per sibling (plus one for the parent, covering unclaimed
-/// files). Post-processing iterates the torrent's video files and
-/// consults the routes to decide which series' media folder each file
-/// belongs to.
+/// Which files of a multi-series pack go to which series. One row per
+/// sibling series found in the pack, plus one for the grab's own series
+/// covering unclaimed files.
 ///
-/// `file_indices` are zero-based indices into the torrent's canonical
-/// file list as returned by qBit's `torrents/files` endpoint — the
-/// same ordering the detection function saw at grab time.
-///
-/// `episode_numbers` is pre-parsed at grab time so post-processing
-/// doesn't have to re-derive episode numbers from filenames (and so
-/// we can record them on the parent `grabbed_torrents` row for the
-/// existing `find_imported_for_episode` lookup to keep working).
+/// `file_indices` index the client's file list in the order seen at grab
+/// time. `episode_numbers` are parsed at grab time, so post-processing
+/// needn't re-derive them from file names.
 #[derive(Debug, Clone)]
 pub struct GrabSeriesRoute {
     pub grab_id: i64,
@@ -637,20 +543,14 @@ pub struct GrabSeriesRoute {
     pub file_indices: Vec<usize>,
     pub episode_numbers: Vec<i32>,
     pub matched_subtitle: String,
-    /// Amount to subtract from each file's parsed episode number at
-    /// rename/tag time. Non-zero for siblings whose files use
-    /// numbering that's continuous across the parent (e.g. an E14
-    /// file in a 20-ep Owarimonogatari batch is actually Owari S2's
-    /// E01 and needs `episode_offset = 13`). Zero for siblings with
-    /// arc-local numbering.
+    /// Subtracted from each file's parsed episode number. Non-zero when a
+    /// sibling's files continue the parent's numbering (E14 of a 20-ep
+    /// Owarimonogatari batch is Owari S2 E01: offset 13).
     pub episode_offset: i32,
 }
 
-/// Write one or more `grabbed_torrent_series` rows for a freshly
-/// recorded grab. Used by the Phase 2 auto-expand path in
-/// `handlers::library` to persist per-sibling file routing. Single-
-/// series grabs don't need to call this — post-processing falls
-/// through to `grab.series_id` when no route rows exist.
+/// Write a grab's routes. A single-series grab needs none:
+/// post-processing falls back to `grab.series_id`.
 pub async fn record_grab_series_routes(
     db: &SqlitePool,
     routes: &[GrabSeriesRoute],
@@ -678,16 +578,11 @@ pub async fn record_grab_series_routes(
     Ok(())
 }
 
-/// Fetch every route row for a grab. Returns an empty vec for legacy
-/// single-series grabs that predate Phase 2 — post-processing treats
-/// an empty result as "route all files to grab.series_id" in that
-/// case.
+/// A grab's routes; empty means every file goes to `grab.series_id`.
 pub async fn get_series_routes(
     db: &SqlitePool,
     grab_id: i64,
 ) -> Result<Vec<GrabSeriesRoute>, sqlx::Error> {
-    // COALESCE on episode_offset keeps legacy rows (written before
-    // the ALTER TABLE migration) readable as offset=0.
     let rows = sqlx::query(
         r#"SELECT grab_id, series_id, file_indices, episode_numbers, matched_subtitle,
                   COALESCE(episode_offset, 0) AS episode_offset
@@ -717,14 +612,8 @@ pub async fn get_series_routes(
         .collect())
 }
 
-/// Bulk variant of [`get_series_routes`] — fetches routes for many
-/// grabs in one round-trip and groups by `grab_id`. The download-
-/// progress poller calls this once per poll instead of fanning out
-/// N queries for N pending grabs; the poller runs every few seconds
-/// on every open series page, so the difference matters.
-///
-/// Grabs with no routes are simply absent from the result map; callers
-/// should treat a missing entry as an empty route list.
+/// [`get_series_routes`] for many grabs in one query, by grab id (the
+/// progress poll runs every few seconds). A grab with no routes is absent.
 pub async fn get_series_routes_for_grabs(
     db: &SqlitePool,
     grab_ids: &[i64],
@@ -733,10 +622,7 @@ pub async fn get_series_routes_for_grabs(
         return Ok(std::collections::HashMap::new());
     }
 
-    // sqlx doesn't bind `IN (?)` against a slice directly, so build
-    // the placeholder list at runtime. `grab_ids` comes from a
-    // `SELECT id FROM grabbed_torrents` loop so every value is a
-    // trusted i64 — no injection surface.
+    // sqlx doesn't bind a slice to `IN (?)`: one placeholder per id.
     let placeholders = vec!["?"; grab_ids.len()].join(", ");
     let sql = format!(
         r#"SELECT grab_id, series_id, file_indices, episode_numbers, matched_subtitle,
@@ -771,14 +657,8 @@ pub async fn get_series_routes_for_grabs(
     Ok(grouped)
 }
 
-/// Look up the stored `is_batch` flag for a grab by its torrent name.
-/// Returns `None` when the row doesn't exist — that's the case for
-/// externally-imported library files that Ryokan never grabbed, which
-/// have no batch signal one way or the other.
-///
-/// Used by post-download reclassification: the classifier has the
-/// torrent name (via `grab.torrent_name`) but needs to know if the
-/// original grab was a batch to feed Layer 4 correctly.
+/// The stored `is_batch` of the newest grab with this name, for a
+/// post-download reclassify. `None` for a file Ryokan never grabbed.
 pub async fn get_is_batch_by_name(
     db: &SqlitePool,
     series_id: i64,
@@ -851,13 +731,11 @@ pub async fn get_all_pending(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>, sql
         .collect())
 }
 
-/// Issue #228: grabs post-processing fully imported (`imported_at`
-/// set and `import_mode` not `partial`; `mark_completed_no_import`
-/// rows and partial imports never qualify, their download folder still
-/// holds the only copy of something) whose item may still sit in a
-/// download client (never removed by Ryokan, never seen gone). The
-/// finished-seed sweep's work list; rows leave it through
-/// `stamp_client_removed`.
+/// The finished-seed sweep's work list: grabs fully imported
+/// (`imported_at` set, `import_mode` not `partial`) whose item may still
+/// be in a client. `mark_completed_no_import` rows and partial imports
+/// never qualify: their download holds the only copy of something. Rows
+/// leave through `stamp_client_removed`.
 pub async fn list_imported_in_client(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
     let sql = format!(
         "SELECT {GRAB_COLS} FROM grabbed_torrents \
@@ -870,9 +748,8 @@ pub async fn list_imported_in_client(db: &SqlitePool) -> Result<Vec<GrabbedTorre
     Ok(rows.iter().map(row_to_grab).collect())
 }
 
-/// Issue #228: the item left its download client (Ryokan removed it,
-/// or it was already gone). Idempotent; `record_grab`'s reactivation
-/// clears it again.
+/// The item left its client (Ryokan removed it, or it was gone).
+/// Idempotent; `record_grab`'s reactivation clears it.
 pub async fn stamp_client_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE grabbed_torrents SET client_removed_at = CURRENT_TIMESTAMP \
@@ -884,9 +761,7 @@ pub async fn stamp_client_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::
     Ok(())
 }
 
-/// Batch form of [`stamp_client_removed`] for the sweep's "already gone"
-/// rows. Chunked so a first pass over a long history is a handful of
-/// statements, not one per row.
+/// [`stamp_client_removed`] for many rows, in chunks of 500.
 pub async fn stamp_client_removed_many(db: &SqlitePool, ids: &[i64]) -> Result<(), sqlx::Error> {
     for chunk in ids.chunks(500) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
@@ -903,9 +778,8 @@ pub async fn stamp_client_removed_many(db: &SqlitePool, ids: &[i64]) -> Result<(
     Ok(())
 }
 
-/// Issue #228: the file-operation mode this grab was imported under
-/// (`hardlink` / `copy` / `move`), or `partial` for a partial import;
-/// `None` for rows imported before the column existed.
+/// The mode the grab was imported under (`hardlink` / `copy` / `move`,
+/// or `partial`); `None` for rows older than the column.
 pub async fn import_mode(db: &SqlitePool, id: i64) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>("SELECT import_mode FROM grabbed_torrents WHERE id = ?")
         .bind(id)
@@ -937,10 +811,8 @@ pub async fn client_removed_at(db: &SqlitePool, id: i64) -> Option<String> {
     .flatten()
 }
 
-/// Only a `pending` grab becomes `imported`. A copy-mode import can run
-/// for minutes, and a user who cancels meanwhile marks the grab `removed`
-/// (and deletes its torrent); the unconditional UPDATE then flipped it
-/// back to `imported` when the copy finished.
+/// Only a `pending` grab becomes `imported`: a copy can run for minutes,
+/// and a cancel meanwhile marks the grab `removed`, which must stick.
 pub async fn mark_imported(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE grabbed_torrents SET state = 'imported', imported_at = CURRENT_TIMESTAMP \
@@ -952,15 +824,12 @@ pub async fn mark_imported(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> 
     Ok(())
 }
 
-/// [`mark_imported`] with what kind of import it was (`hardlink` /
-/// `copy` / `move`, or `partial`), in one statement, answering whether
-/// the grab was still `pending` and is `imported` now.
+/// [`mark_imported`] plus the import mode, in one statement; `true` when
+/// the grab was still `pending`.
 ///
-/// The import pass used to write the state and the mode one after the
-/// other. A process that stopped between the two left a partial
-/// import's row `imported` with no mode, which the finished-seed sweep
-/// reads as a whole import: once the client reported the seeding done
-/// it deleted the download, with the files that were never filed in it.
+/// One statement on purpose: a partial import left `imported` with no
+/// mode reads to the finished-seed sweep as a whole import, and it would
+/// delete the download with the files never filed.
 pub async fn mark_imported_as(db: &SqlitePool, id: i64, mode: &str) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE grabbed_torrents \
@@ -974,19 +843,12 @@ pub async fn mark_imported_as(db: &SqlitePool, id: i64, mode: &str) -> Result<bo
     Ok(result.rows_affected() > 0)
 }
 
-/// Mark a grab as finalized without recording an actual import. Used by
-/// `advance_state_without_import` when post-processing is disabled: the
-/// torrent is complete on qBit's side and we want to stop polling it
-/// (hence the `state = 'imported'` flip, which matches the unique-index
-/// and pending-filter semantics elsewhere), but Ryokan never moved a
-/// file, so `imported_at` stays NULL. Any future report or filter keyed
-/// on `imported_at IS NOT NULL` will correctly see this grab as "not
-/// imported by us."
+/// Finish a grab with post-processing off: `imported`, so polling stops,
+/// but `imported_at` stays NULL because Ryokan moved no file.
 ///
-/// Only a grab that is still `pending`, like [`mark_imported`], and the
-/// answer says whether it was: the pass reads its grabs before it lists
-/// the clients, and a download cancelled in between was written back
-/// to `imported` and its episode shown as downloaded.
+/// Only a `pending` grab, as in [`mark_imported`]; `true` when it was. A
+/// download cancelled between the pass's read and this write must stay
+/// cancelled.
 pub async fn mark_completed_no_import(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE grabbed_torrents SET state = 'imported' WHERE id = ? AND state = 'pending'",
@@ -997,20 +859,9 @@ pub async fn mark_completed_no_import(db: &SqlitePool, id: i64) -> Result<bool, 
     Ok(result.rows_affected() > 0)
 }
 
-/// Stamp the qBit-reported content_path (or save_path fallback) on the
-/// grabbed_torrents row the first time we observe the torrent as
-/// complete. Sonarr-parity dual-path tracking: the qBit-side path is
-/// recorded here; the library-side path lives on
-/// `episode_grab_history.file_name` after post-processing.
-///
-/// Persist the source-side paths Ryokan imported from for this grab.
-/// Stored as JSON array of strings in `grabbed_torrents.imported_source_paths`.
-/// Per-grab (not per-episode) — fine because SAB grabs are 1:1 with jobs
-/// and the per-episode delete path skips batch grabs at the client-delete
-/// stage anyway. Used by `delete_episode_file` (in addition to the
-/// inode-based fallback that covers hardlink mode) and by the series
-/// remove path for copy-mode and move-mode imports where shared inodes
-/// don't help.
+/// Store the source paths Ryokan imported this grab from (a JSON array),
+/// so deletes can find the download-side copy where inodes don't help
+/// (copy and move modes). Per grab, not per episode.
 pub async fn stamp_imported_source_paths(
     db: &SqlitePool,
     grab_id: i64,
@@ -1025,10 +876,8 @@ pub async fn stamp_imported_source_paths(
     Ok(())
 }
 
-/// Read back the JSON-array source paths persisted by
-/// [`stamp_imported_source_paths`]. Empty Vec when the column is NULL,
-/// the grab id doesn't exist, or the JSON parses badly — all benign
-/// for the cleanup-pass caller (nothing to remove).
+/// The paths [`stamp_imported_source_paths`] stored; empty when there are
+/// none or they don't parse.
 pub async fn get_imported_source_paths(db: &SqlitePool, grab_id: i64) -> Vec<String> {
     let raw: Option<String> =
         sqlx::query_scalar("SELECT imported_source_paths FROM grabbed_torrents WHERE id = ?")
@@ -1043,15 +892,10 @@ pub async fn get_imported_source_paths(db: &SqlitePool, grab_id: i64) -> Vec<Str
     }
 }
 
-/// All `(grab_id, imported_source_paths_json)` tuples for grabs in
-/// state='imported' for a given series. Used by the delete-from-disk
-/// fallback when `find_imported_for_episode` returns empty for an
-/// episode whose media file exists on disk — the file may have been
-/// imported by a sibling grab whose `episode_numbers` doesn't claim
-/// it (a side-effect of the pre-fix wide-walk SAB bug, where one
-/// grab's import swept in files belonging to other SAB jobs in the
-/// same complete dir). The caller then matches by inode against the
-/// JSON paths to recover the real source file.
+/// `(grab_id, imported_source_paths_json)` for the series' imported
+/// grabs. The delete fallback when no grab claims an episode whose file
+/// exists: another grab may have imported it, and the caller matches by
+/// inode against these paths.
 pub async fn imported_source_paths_for_series(
     db: &SqlitePool,
     series_id: i64,
@@ -1070,11 +914,8 @@ pub async fn imported_source_paths_for_series(
         .collect())
 }
 
-/// Read back `client_content_path` for a grab id. Used by the
-/// delete-from-disk path to know where to look for the source file
-/// to clean up alongside the media-library hardlink. Empty string
-/// when the column is NULL or the grab id doesn't exist; both cases
-/// are treated as "no source path known" by the caller.
+/// A grab's `client_content_path`, where a delete looks for the
+/// download-side copy. Empty when unknown.
 pub async fn get_client_content_path(db: &SqlitePool, grab_id: i64) -> String {
     sqlx::query_scalar::<_, String>(
         "SELECT COALESCE(client_content_path, '') FROM grabbed_torrents WHERE id = ?",
@@ -1087,8 +928,10 @@ pub async fn get_client_content_path(db: &SqlitePool, grab_id: i64) -> String {
     .unwrap_or_default()
 }
 
-/// Idempotent: `WHERE COALESCE(client_content_path, '') = ''` so a
-/// later completion tick on an already-stamped row is a no-op.
+/// Stamp the client-side path of the finished download (its
+/// `content_path`, or `save_path` as fallback) the first time it is seen
+/// complete. The library side is `episode_grab_history.file_name`.
+/// Idempotent: a stamped row is left alone.
 pub async fn stamp_client_content_path(
     db: &SqlitePool,
     id: i64,
@@ -1131,11 +974,9 @@ pub async fn mark_failed_with_reason(
     Ok(())
 }
 
-/// Import robustness (#205): record the first post-processing tick that
-/// saw the download client report this grab complete. Idempotent
-/// (`WHERE completed_seen_at IS NULL`) so the stall timer measures the
-/// whole "complete but not imported" window, not the latest tick.
-/// Reactivating an imported row (`record_grab`) clears it again.
+/// Record when a tick first saw the client report the grab complete.
+/// Idempotent, so the stall timer measures the whole "complete but not
+/// imported" window. `record_grab`'s reactivation clears it.
 pub async fn stamp_completed_seen(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE grabbed_torrents SET completed_seen_at = CURRENT_TIMESTAMP \
@@ -1173,22 +1014,10 @@ pub async fn completed_seen_at(db: &SqlitePool, id: i64) -> Option<String> {
     .flatten()
 }
 
-/// Issue #28 — stamp the indexer attribution + the
-/// respect_seed_rules flag on a grab row after the grab has been
-/// added to the download client and any per-indexer
-/// `set_seed_rules` call has been made.
-///
-/// Called separately from `record_grab` (rather than added as
-/// extra params) so existing call sites don't break, and so the
-/// stamp can also fire from non-record_grab paths (e.g.,
-/// commit_grab_and_expand) without restructuring those flows.
-///
-/// `indexer_id` of `None` means the grab came from Nyaa (the v1.4
-/// default); the column stays NULL. `respect_seed_rules` flips
-/// to true only when the indexer had real seed rules and the
-/// client honored them — the delete-path skip and the
-/// upgrade sweep's per-indexer rules in later PRs both key off
-/// this flag.
+/// Stamp the source indexer and `respect_seed_rules` once the client has
+/// the grab and its seed rules. `None` means Nyaa. `respect_seed_rules`
+/// is true only when the indexer had seed rules and the client took
+/// them; deletes then leave the download to those rules.
 pub async fn set_indexer_attribution(
     db: &SqlitePool,
     grab_id: i64,
@@ -1204,31 +1033,10 @@ pub async fn set_indexer_attribution(
     Ok(())
 }
 
-/// Update an existing grab row's batch metadata after auto-expand
-/// inspected the actual file list and found more episodes than the
-/// title-based `record_grab` registered. The motivating case: a BD
-/// batch like "[Arid] Land of the Lustrous [Dual-Audio][BDRip 1080p
-/// Hi10 FLAC] | Houseki no Kuni" has no episode-range token in the
-/// title, so the title readers of the time (`parse_release_numbers`,
-/// `batch_episode_numbers`, `detect_batch_from_title`, since replaced by
-/// `release_title`) found no range, fell back to `[1]` and missed it (no `[bd]` / `(bd)` / `season pack` / `batch` /
-/// `complete` keyword). The grab row lands as
-/// `episode_numbers=[1], is_batch=0`, and post-processing's
-/// `grab_claims_episode` guard rejects every file beyond ep 1 — the
-/// remaining 11 episodes' history rows stay stuck at `grabbed`
-/// forever even though the files imported to disk fine via
-/// auto-expand's overflow path.
-///
-/// auto-expand has the actual file list at grab time. Once it walks
-/// the parent files and discovers the real episode coverage, call
-/// this helper to overwrite the grab row's `episode_numbers` (sorted,
-/// deduped) and `is_batch` flag so post-processing's guard sees the
-/// full picture when the torrent finally lands.
-///
-/// No-op (or a tightening) if `episode_numbers` is empty / single —
-/// don't unset is_batch on a row that auto-expand legitimately
-/// observed as single-file (would clobber the search-time classification
-/// for an already-correct row).
+/// Overwrite a grab's `episode_numbers` (sorted, deduped) and `is_batch`
+/// with what its files show. A title with no episode range (a BD batch
+/// named by show only) is recorded as `[1]`, and the import would then
+/// refuse every other episode's file.
 pub async fn update_episode_coverage(
     db: &SqlitePool,
     grab_id: i64,
@@ -1249,15 +1057,12 @@ pub async fn update_episode_coverage(
     Ok(())
 }
 
-/// Record that Ryokan chose this release itself. The grab paths say so
-/// when they write the row ([`GrabAhead::automatic`]: RSS, the upgrade
-/// search, an automatic search nobody waits on, autobrr); this is for a
-/// grab that is found to be Ryokan's pick afterwards (the replacement
-/// Mark failed searched for). The import reads it back through
-/// [`is_automatic`] and lets such a grab replace a file on disk only
-/// when it is an upgrade over it (`source::judge_upgrade`); a release
-/// a person picked from a list is never marked, and lands whatever its
-/// quality.
+/// Record that Ryokan chose this release itself, for a grab found to be
+/// its pick after the row was written (the replacement Mark failed
+/// searched for); grab paths otherwise say so via
+/// [`GrabAhead::automatic`]. Such a grab replaces a file only as an
+/// upgrade (`source::judge_upgrade`); a person's pick is never marked
+/// and lands whatever its quality.
 pub async fn mark_automatic(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE grabbed_torrents SET automatic = 1 WHERE id = ?")
         .bind(grab_id)
@@ -1266,9 +1071,8 @@ pub async fn mark_automatic(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::E
     Ok(())
 }
 
-/// Whether [`mark_automatic`] was called for the grab. False for every
-/// row written before the column existed, and when the read fails: a
-/// grab of unknown origin counts as picked by hand.
+/// Whether the grab is automatic. False for old rows and on a failed
+/// read: a grab of unknown origin counts as picked by hand.
 pub async fn is_automatic(db: &SqlitePool, grab_id: i64) -> bool {
     sqlx::query_scalar::<_, i64>("SELECT COALESCE(automatic, 0) FROM grabbed_torrents WHERE id = ?")
         .bind(grab_id)
@@ -1280,8 +1084,7 @@ pub async fn is_automatic(db: &SqlitePool, grab_id: i64) -> bool {
 }
 
 /// Whether the grab imports only the files its routes name
-/// ([`hand_shared_grabs_to_siblings`] sets it). False when the read
-/// fails, which is every grab's reading before the column existed.
+/// ([`hand_shared_grabs_to_siblings`] sets it). False on a failed read.
 pub async fn imports_routed_files_only(db: &SqlitePool, grab_id: i64) -> bool {
     sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(routed_files_only, 0) FROM grabbed_torrents WHERE id = ?",
@@ -1294,11 +1097,8 @@ pub async fn imports_routed_files_only(db: &SqlitePool, grab_id: i64) -> bool {
     .is_some_and(|v| v != 0)
 }
 
-/// Multi-client refactor — stamp the `download_clients.id` that
-/// received the grab. NULL means "no pool entry at grab time" and
-/// post-processing falls back to the current default. Called from
-/// every dispatch site (autobrr, RSS, manual, auto-search) right
-/// after `record_grab`.
+/// Stamp the `download_clients.id` that received the grab. NULL means
+/// post-processing asks the current default.
 pub async fn set_download_client(
     db: &SqlitePool,
     grab_id: i64,
@@ -1312,11 +1112,7 @@ pub async fn set_download_client(
     Ok(())
 }
 
-/// Issue #28 — true when `info_hash` is already in
-/// `grabbed_torrents` in any active state (`pending` or
-/// `imported`). Used by the autobrr webhook to dedup against
-/// already-handled releases — autobrr can race against torznab
-/// polling and the user's manual UI grab.
+/// Whether a `pending` or `imported` grab has `info_hash`.
 pub async fn is_known_hash(db: &SqlitePool, info_hash: &str) -> bool {
     if info_hash.is_empty() {
         return false;
@@ -1368,12 +1164,10 @@ pub async fn grabbed_since(db: &SqlitePool, info_hash: &str, since: i64) -> Hash
     }
 }
 
-/// The state of the newest grab of each of `hashes`: `pending`,
-/// `imported` or `failed` (the blocklist), keyed by the hash in lower
-/// case. A hash the table has never held is left out, and so is one
-/// whose newest grab is `removed` or `replaced` (unless an older grab
-/// of it is still on the blocklist): the Search page marks its results
-/// from this, and those two leave nothing to say.
+/// The state of the newest grab of each hash (`pending`, `imported` or
+/// `failed`), keyed by lower-case hash, for marking search results. A
+/// hash never grabbed is absent, and so is one whose newest grab is
+/// `removed` or `replaced`, unless an older grab still blocklists it.
 pub async fn states_for_hashes(
     db: &SqlitePool,
     hashes: &[String],
@@ -1396,13 +1190,10 @@ pub async fn states_for_hashes(
         query = query.bind(hash);
     }
     let mut states = std::collections::HashMap::new();
-    // Oldest first, so the newest grab of a hash is the one kept. A
-    // `removed` or `replaced` grab has nothing to say itself, but it
-    // does not lift a block an older row still holds: the release was
-    // shown with no tag while `is_blocklisted` (any `failed` row) went
-    // on refusing it on every automatic path. Unblocking turns the
-    // `failed` rows into `replaced`, so a release the user let back in
-    // loses the tag as before.
+    // Oldest first, so the newest grab wins. A later `removed` or
+    // `replaced` grab doesn't lift an older `failed` row's block, since
+    // `is_blocklisted` (any `failed` row) still refuses the release.
+    // Unblocking turns `failed` rows into `replaced`, which clears it.
     for (hash, state) in query.fetch_all(db).await.unwrap_or_default() {
         if matches!(state.as_str(), "pending" | "imported" | "failed") {
             states.insert(hash, state);
@@ -1413,13 +1204,9 @@ pub async fn states_for_hashes(
     states
 }
 
-/// Resolve a grab's `download_client_id` by hash. Used by the
-/// queue-action endpoints (pause/resume/delete) so a SAB job's
-/// nzo_id routes to the SAB client and a qBit hash routes to qBit
-/// — the actions only carry the hash on the wire, not the client
-/// id. Returns `None` for unknown hashes or for legacy rows that
-/// pre-date the multi-client refactor (column NULL); callers fall
-/// back to the torrent default in both cases.
+/// The `download_client_id` of the newest grab with `hash`, for queue
+/// actions that carry only the hash. `None` when unknown or unstamped;
+/// callers then use the torrent default.
 pub async fn client_id_for_hash(db: &SqlitePool, hash: &str) -> Option<i64> {
     if hash.is_empty() {
         return None;
@@ -1437,19 +1224,13 @@ pub async fn client_id_for_hash(db: &SqlitePool, hash: &str) -> Option<i64> {
     .flatten()
 }
 
-/// Issue #28 — read back the `respect_seed_rules` flag for
-/// a grab row by hash. Used by delete paths (manual delete,
-/// upgrade-replace) to decide whether to skip the underlying
-/// `client.delete()` call so the per-tracker seed-rule policy
-/// can play out. Returns false (don't skip) when the row is
-/// absent or has the flag clear; that matches the Nyaa-default
-/// behavior — pre-#28 grabs and Nyaa grabs delete normally.
+/// Whether a grab with `info_hash` has `respect_seed_rules`: delete
+/// paths then skip the client delete and let the indexer's seed rules
+/// play out. False when absent (Nyaa grabs delete normally).
 pub async fn respects_seed_rules(db: &SqlitePool, info_hash: &str) -> bool {
     if info_hash.is_empty() {
         return false;
     }
-    // `WHERE respect_seed_rules = 1` makes the row's mere existence
-    // the answer — no need to read the column value back.
     sqlx::query_scalar::<_, i64>(
         "SELECT 1 FROM grabbed_torrents \
          WHERE hash = ? AND respect_seed_rules = 1 \
@@ -1463,19 +1244,9 @@ pub async fn respects_seed_rules(db: &SqlitePool, info_hash: &str) -> bool {
     .is_some()
 }
 
-/// Mark every `pending` grab row as `failed`. Used by the #63
-/// client-switch handler: when the user changes `active_client` in
-/// Settings, any grab that was in-flight against the old client is
-/// now orphaned (the new client has never seen that hash). Dropping
-/// them from `pending` means they fall out of the partial UNIQUE
-/// index on `(hash) WHERE state IN ('pending', 'imported')` and the
-/// user can cleanly re-grab in the new client without a dedupe
-/// collision. Returns the number of rows updated so the caller can
-/// surface "N pending grabs cancelled" in the UI notice.
-///
-/// No reason string is stored — `grabbed_torrents` has no free-text
-/// failure_reason column today. Callers log the reason separately
-/// at `info` level if they want it on the trail.
+/// Fail every `pending` grab, which takes their hashes out of the partial
+/// UNIQUE index so they can be grabbed again. Returns the count. No
+/// `failure_reason` is written.
 pub async fn mark_all_pending_failed(db: &SqlitePool) -> Result<u64, sqlx::Error> {
     let result =
         sqlx::query("UPDATE grabbed_torrents SET state = 'failed' WHERE state = 'pending'")
@@ -1492,14 +1263,12 @@ pub async fn mark_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// [`mark_removed`] for a caller that decided "this download is gone
-/// from its client" from a client listing and a row it read a while
-/// ago: only a grab that is still `pending` changes, and the answer
-/// says whether one did. Post-processing imports a grab and, in move
-/// mode or for a usenet job, deletes its item from the client at once;
-/// a reconcile that had read the row as pending then found the item
-/// missing and wrote `removed` over `imported`. When this answers
-/// `false` the caller leaves the grab's tags alone too.
+/// [`mark_removed`] for a caller that judged the download gone from a
+/// client listing and a row read a while ago: only a `pending` grab
+/// changes; `true` when one did. An import (move mode, usenet) removes
+/// the item from the client at once, and a stale reconcile must not
+/// write `removed` over `imported`. On `false` the caller leaves the
+/// tags alone too.
 pub async fn mark_removed_if_pending(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE grabbed_torrents SET state = 'removed' WHERE id = ? AND state = 'pending'",
@@ -1510,12 +1279,9 @@ pub async fn mark_removed_if_pending(db: &SqlitePool, id: i64) -> Result<bool, s
     Ok(result.rows_affected() > 0)
 }
 
-/// [`mark_failed_with_reason`] for the import pass, which judges each
-/// grab against a list of pending grabs it read when the pass began:
-/// only a grab that is still `pending` fails, and the answer says
-/// whether one did. A download the user cancelled while an earlier
-/// import of the same pass ran is `removed` by the time its turn
-/// comes, and failing it then put a release they had only cancelled on
+/// [`mark_failed_with_reason`] for the import pass, whose pending list
+/// is read when the pass begins: only a `pending` grab fails; `true`
+/// when one did. A download cancelled during the pass must not land on
 /// the blocklist. An empty `reason` is an import failure, as
 /// [`mark_failed`] writes it.
 pub async fn mark_failed_if_pending(
@@ -1534,33 +1300,25 @@ pub async fn mark_failed_if_pending(
     Ok(result.rows_affected() > 0)
 }
 
-/// One gate per grab, by id, between the import putting the grab's
-/// files in place and a person ending it (Cancel download, Mark
-/// failed). The import holds it from just before its first file is
-/// placed until the outcome is on the row ([`begin_filing`]); the
-/// ending only ever tries it, around its one state write
-/// ([`end_unless_filing`]). So exactly one of the two happens: the
-/// grab is ended and none of its files replaces anything, or the
-/// import goes through and the person is told so.
+/// One gate per grab between the import placing its files and a person
+/// ending it (Cancel download, Mark failed). The import holds it from
+/// just before its first file is placed until the outcome is on the row
+/// ([`begin_filing`]); the ending only tries it, around its one state
+/// write ([`end_unless_filing`]). So exactly one happens: the grab ends
+/// and none of its files replaces anything, or the import goes through
+/// and the person is told so. Without it, a cancel during the import's
+/// file-list read was followed by the cancelled release replacing the
+/// file on disk.
 ///
-/// Without it a cancel that landed while the import was still asking
-/// the client for the grab's file list marked the row removed, and the
-/// import, which had read it as pending a moment earlier, went on and
-/// replaced the file on disk with the release that had been cancelled.
-///
-/// In memory: one process is all Ryokan runs as. An entry nobody holds
-/// is dropped the next time the table is used. The key names the
-/// database as well as the grab ([`gate_key`]), so that tests, which
-/// each have a database of their own with the same few ids in it and
-/// share one process under plain `cargo test`, do not hold each
-/// other's gates.
+/// In memory: Ryokan is one process. Unheld entries are dropped on the
+/// next use. The key includes the database ([`gate_key`]) so tests, each
+/// with its own database and the same few ids, don't share gates.
 type GrabGates = std::collections::HashMap<(usize, i64), std::sync::Arc<tokio::sync::Mutex<()>>>;
 static GRAB_GATES: std::sync::LazyLock<std::sync::Mutex<GrabGates>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The pool's own connect options are one allocation for as long as the
-/// pool lives, shared by its clones: its address tells one database
-/// from another.
+/// The pool's connect options are one allocation shared by its clones
+/// for the pool's life, so its address identifies the database.
 fn gate_key(db: &SqlitePool, grab_id: i64) -> (usize, i64) {
     let database = std::sync::Arc::as_ptr(&db.connect_options()) as usize;
     (database, grab_id)
@@ -1569,8 +1327,7 @@ fn gate_key(db: &SqlitePool, grab_id: i64) -> (usize, i64) {
 fn grab_gate(db: &SqlitePool, grab_id: i64) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     let key = gate_key(db, grab_id);
     let mut gates = GRAB_GATES.lock().unwrap();
-    // A handle outside the table is a gate somebody holds or is about
-    // to take; the rest are of grabs that are done with.
+    // A gate with a handle outside the table is held or about to be.
     gates.retain(|held, gate| *held == key || std::sync::Arc::strong_count(gate) > 1);
     gates.entry(key).or_default().clone()
 }
@@ -1580,10 +1337,9 @@ pub(crate) struct Filing {
     _held: tokio::sync::OwnedMutexGuard<()>,
 }
 
-/// Take the grab's gate for the import, and say whether the grab is
-/// still the import's to file: `None` when it is no longer `pending`
-/// (ended while the import was reading its file list). The wait is for
-/// an ending's one statement at most, since nothing else holds the gate.
+/// Take the grab's gate for the import. `None` when the grab is no
+/// longer `pending` (ended while the import read its file list). Waits
+/// at most for an ending's one statement.
 pub(crate) async fn begin_filing(db: &SqlitePool, grab_id: i64) -> Option<Filing> {
     let held = grab_gate(db, grab_id).lock_owned().await;
     let pending = sqlx::query_scalar::<_, i64>(
@@ -1620,10 +1376,9 @@ pub enum Ended {
 }
 
 /// End a `pending` grab for a person, unless the import has begun
-/// filing it. The state write is the only thing done under the gate:
-/// what follows it (asking the client to delete the download, clearing
-/// the grab's rows) is the caller's to do afterwards, so an import
-/// never waits on a download client for it.
+/// filing it. Only the state write is done under the gate; the client
+/// delete and row cleanup are the caller's, afterwards, so an import
+/// never waits on a download client.
 pub async fn end_unless_filing(
     db: &SqlitePool,
     grab_id: i64,
@@ -1644,14 +1399,13 @@ pub async fn end_unless_filing(
     })
 }
 
-/// Take a grab [`mark_failed_if_pending`] failed off the blocklist again
-/// without making it importable: `removed`. For a Mark failed whose
-/// "add to the blocklist" box was left unticked, once the search for
-/// another release is over.
+/// Take a failed grab off the blocklist without making it importable:
+/// `removed`. For a Mark failed with "add to the blocklist" unticked,
+/// once the search for another release is over.
 ///
-/// Its download is still in the client, unlike any other `removed`
-/// grab's: Mark failed takes none out. [`GIVEN_UP`] on the row says so,
-/// and the removal of the series ([`get_all_for_series`]) takes it.
+/// Unlike other `removed` grabs, its download is still in the client.
+/// [`GIVEN_UP`] says so, and removing the series
+/// ([`get_all_for_series`]) takes it.
 pub async fn release_failed_to_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE grabbed_torrents SET state = 'removed', failure_reason = ? \
@@ -1668,30 +1422,26 @@ pub async fn release_failed_to_removed(db: &SqlitePool, id: i64) -> Result<(), s
 /// was left in the client ([`release_failed_to_removed`]).
 const GIVEN_UP: &str = "given_up";
 
-/// What a grab's import left behind in its download folder, and what
-/// says whether it is still there: see [`import_sources_for_series`].
+/// What a grab's import read from its download folder, and whether it
+/// can still be there ([`import_sources_for_series`]).
 #[derive(Debug, Clone)]
 pub struct ImportSources {
     pub grab_id: i64,
     pub hash: String,
     pub download_client_id: Option<i64>,
     pub state: String,
-    /// `hardlink` / `copy` / `move`, `partial`, or empty for a row
-    /// imported before the column existed.
+    /// `hardlink` / `copy` / `move`, `partial`, or empty for old rows.
     pub import_mode: String,
-    /// Set once the item left its client (Ryokan removed it, or it was
-    /// seen gone).
+    /// The item left its client.
     pub client_removed: bool,
-    /// When the import finished, as Unix seconds.
+    /// When the import finished, in Unix seconds.
     pub imported_at: Option<i64>,
-    /// The paths the import read from (`imported_source_paths`).
+    /// `imported_source_paths`.
     pub paths: Vec<String>,
 }
 
-/// Every grab of a series that stamped source paths at import, in any
-/// state, with the columns that say whether those paths can still be
-/// the files it imported. The episode delete and the series removal
-/// read it before unlinking anything under a download folder.
+/// Every grab of a series with stamped source paths, in any state. Read
+/// before unlinking anything under a download folder.
 pub async fn import_sources_for_series(
     db: &SqlitePool,
     series_id: i64,
@@ -1727,16 +1477,9 @@ pub async fn import_sources_for_series(
         .collect())
 }
 
-/// Flip a previously-imported grab to the `replaced` state and stamp
-/// `replaced_by_grab_id` with the id of the new grab that took its
-/// place. Called by post-processing when a higher-scoring upgrade
-/// lands on the same episode(s) as an existing import — distinct from
-/// `mark_removed`, which is the user-cancel / cleanup path.
-///
-/// The history UI reads both columns: `replaced` rows show a "replaced
-/// by <new release>" tooltip + link so users can see why an earlier
-/// download disappeared, and the replacing grab's row surfaces a
-/// "superseded N grabs" note derived from the reverse lookup.
+/// Mark an imported grab `replaced` by the upgrade that landed over it
+/// (a cancel is [`mark_removed`]). The history shows "replaced by" on
+/// this row and a count on the replacing one.
 pub async fn mark_replaced(
     db: &SqlitePool,
     id: i64,
@@ -1752,17 +1495,9 @@ pub async fn mark_replaced(
     Ok(())
 }
 
-/// Build the `series_title` SELECT expression honoring the user's
-/// `title_language` preference. Mirrors the fallback order in
-/// `services::nfo::title_for_preference` — `NULLIF(col, '')` is needed
-/// because `series` columns are `NOT NULL DEFAULT ''` rather than
-/// nullable, so a plain COALESCE would return the first empty string
-/// instead of skipping to the next field.
-///
-/// Fallback order (must match nfo::title_for_preference):
-/// - `romaji`  → english → native → title
-/// - `native`  → english → romaji → title
-/// - english / anything else → romaji → native → title
+/// The `series_title` SELECT expression for a `title_language`, in the
+/// fallback order of `services::nfo::title_for_preference` (keep them in
+/// step). `NULLIF` because the title columns default to `''`, not NULL.
 fn title_select_expr(preference: &str) -> &'static str {
     match preference {
         "romaji" => {
@@ -1881,13 +1616,10 @@ pub async fn is_blocklisted(db: &SqlitePool, hash: &str) -> Result<bool, sqlx::E
     is_blocklisted_for(db, hash, None).await
 }
 
-/// Is this infohash blocklisted for `series_id`? A misgrab verdict
-/// means "not this series", so its failed row blocks the hash for the
-/// series it was grabbed for only; it used to block the release for
-/// the series it really is. Every other failure blocks it everywhere.
-/// Checked by the interactive file-picker preview endpoint so the
-/// modal can render the inline-unblock warning (plan decision #12),
-/// and by autobrr.
+/// Is this infohash blocklisted for `series_id`? A misgrab means "not
+/// this series", so it blocks the hash only for the series it was
+/// grabbed for, not the one it really is. Any other failure blocks it
+/// everywhere.
 pub async fn is_blocklisted_for(
     db: &SqlitePool,
     hash: &str,
@@ -1907,18 +1639,12 @@ pub async fn is_blocklisted_for(
     Ok(existing.is_some())
 }
 
-/// Flip every `state='failed'` row that blocks this hash for
-/// `series_id` (see [`is_blocklisted_for`]) to `state='replaced'` with
-/// a back-pointer to the new grab id. Called by the inline-unblock path
-/// in `handlers::grab::grab_confirm` and by the Misgrabs tab's Restore,
-/// after `record_grab` writes the fresh pending row. Another series'
-/// misgrab row stays: it says the release is not *that* series, which
-/// a grab for this one doesn't change, and clearing it let that
-/// series' automatic searches grab the release again.
+/// Turn every `failed` row that blocks this hash for `series_id` (see
+/// [`is_blocklisted_for`]) into `replaced`, pointing at the new grab.
+/// Another series' misgrab row stays: it says the release is not that
+/// series, which a grab for this one doesn't change.
 ///
-/// Using `replaced` (rather than `removed`) preserves the hash→id
-/// audit trail: the Downloads page's blocklist view filters on
-/// `state='failed'`, and the new pending row's provenance is still
+/// `replaced`, not `removed`, so the trail to the new grab stays
 /// walkable through `replaced_by_grab_id`.
 pub async fn unblock_by_hash(
     db: &SqlitePool,
@@ -1959,14 +1685,11 @@ pub async fn mark_failed_by_name(
     Ok(result.rows_affected())
 }
 
-/// Give a grab that has no episode list the episodes its import
-/// landed. A row written ahead of a send its process did not survive
-/// ([`AheadGrab`]) is in that state: the list is written once the
-/// client has answered, and nobody was there to hear the answer. The
-/// import goes by the files' own names and does not need the list, but
-/// the lookups below ([`find_imported_for_episode`]: an upgrade's old
-/// torrent, an episode delete) find a grab by it. Never replaces a list
-/// that is there.
+/// Give a grab with no episode list the episodes its import landed: a
+/// row written ahead ([`AheadGrab`]) whose process died before the
+/// client answered has none. The import goes by file names, but
+/// [`find_imported_for_episode`] finds a grab by its list. Never
+/// replaces an existing list.
 pub async fn fill_episode_numbers(
     db: &SqlitePool,
     id: i64,
@@ -1989,26 +1712,15 @@ pub async fn fill_episode_numbers(
     Ok(())
 }
 
-/// Find previously imported grabs for a series that cover a given episode.
-/// Used by post-processing to identify old torrents to clean up during upgrades.
-///
-/// Unions two paths so Phase 2 sibling-routed imports get found
-/// correctly: (1) legacy path — grab rows where `series_id` is the
-/// primary and the episode appears in `grabbed_torrents.episode_numbers`;
-/// (2) routes path — grab rows where the series appears in
-/// `grabbed_torrent_series` (as a sibling of a batch torrent) and the
-/// episode appears in the route row's `episode_numbers`. Without the
-/// second path, upgrades for a sibling series would never find the
-/// batch import to clean up.
+/// Imported grabs of a series that cover an episode, e.g. an upgrade's
+/// old torrent to clean up. Matches the grab's own `episode_numbers` and
+/// also its routes, so a sibling series routed from a pack finds it too.
 pub async fn find_imported_for_episode(
     db: &SqlitePool,
     series_id: i64,
     episode_number: i32,
 ) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
-    // episode_numbers is stored as a JSON array, so we search with
-    // json_each on both the legacy column and the routes column.
-    // UNION dedups grabs where the same series matches through both
-    // paths (parent of a single-series grab).
+    // UNION dedups a grab that matches through both paths.
     let rows = sqlx::query(
         r#"SELECT id, hash, torrent_name, series_id, episode_numbers, grabbed_at, is_batch, download_client_id FROM (
              SELECT g.id AS id, g.hash AS hash, g.torrent_name AS torrent_name,
@@ -2080,17 +1792,9 @@ pub async fn find_imported_for_episode(
         .collect())
 }
 
-/// Same shape as [`find_imported_for_episode`] but for pending rows —
-/// the torrent is in qBit but post-processing hasn't imported it yet.
-/// Used by the cancel-pending handler to find what to pull out of qBit
-/// before marking the row 'removed'.
-///
-/// `grabbed_torrents.state = 'pending'` is the on-the-wire label for
-/// this stage (distinct from `episode_tags.state = 'grabbed'`, which
-/// describes the episode's UI state and uses a different vocabulary
-/// — yes, it's confusing). Returns both direct single-series grabs
-/// and routed multi-series grabs (parent batch whose route targets
-/// this series+episode), same UNION shape as the imported variant.
+/// [`find_imported_for_episode`] for `pending` grabs (in the client, not
+/// imported yet), for the cancel handler. A grab's `pending` is the
+/// episode tag's `grabbed`: the two tables use different words.
 pub async fn find_pending_for_episode(
     db: &SqlitePool,
     series_id: i64,
@@ -2167,22 +1871,12 @@ pub async fn find_pending_for_episode(
         .collect())
 }
 
-/// Bulk variant for post-processing's library scan: fetch every
-/// imported grab covering this series in one round-trip, including
-/// grabs that reach the series via the sibling-routes path. Returns
-/// `(torrent_name, episode_numbers)` for each, sorted most-recent
-/// first by `grabbed_at`.
+/// `(torrent_name, episode_numbers)` of every imported grab covering the
+/// series (routes included), newest first, in one query, so the library
+/// scan can build a map instead of querying per file.
 ///
-/// scan_library_for_unclassified used to do *two* per-file queries
-/// (`find_imported_for_episode` + a fallback `most_recent_…`) per
-/// disk file inside a held POST_PROC_LOCK. For a 100-series, 24-ep
-/// library that's ~4800 sequential round-trips per pass. With this
-/// helper the caller pre-builds an in-memory map per series and the
-/// per-file path is lock-free dictionary lookups.
-///
-/// `UNION ALL` (not `UNION`) because dedup falls naturally out of the
-/// caller's `entry().or_insert_with()` first-write-wins semantics; we
-/// don't pay for SQLite's UNION-side sort/hash.
+/// `UNION ALL`: the caller keeps the first entry per key, so SQLite's
+/// dedup would be wasted.
 pub async fn imported_grabs_for_series(
     db: &SqlitePool,
     series_id: i64,
@@ -2229,17 +1923,12 @@ pub async fn remove(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Whether deleting `hash` (series `series_id`'s grab `grab_id`) from
-/// the client would take another series' download with it: another
-/// series has a live grab with that hash (this series' grab was
-/// cancelled and the release re-grabbed there), or the grab is a batch
-/// that also routes files to another series. A lookup error counts as
-/// "in use", so in doubt the data stays.
-///
-/// Live is `pending` / `imported`, the states the partial unique index
-/// on `hash` covers. A failed, removed or replaced row is a grab that
-/// is over (an old misgrab of this release for another series, say),
-/// and counting it left this series' own download in the client.
+/// Whether deleting `hash` (grab `grab_id` of `series_id`) from the
+/// client would take another series' download with it: another series
+/// has a live (`pending` / `imported`) grab of it, or the grab routes
+/// files to another series. Ended grabs don't count, or an old misgrab
+/// elsewhere would keep this series' download in the client forever. A
+/// lookup error counts as in use: in doubt the data stays.
 pub async fn hash_in_use_elsewhere(
     db: &SqlitePool,
     hash: &str,
@@ -2262,22 +1951,17 @@ pub async fn hash_in_use_elsewhere(
     .map_or(true, |in_use| in_use != 0)
 }
 
-/// A pack grabbed for `series_id` that also routes files to other
-/// series (auto-expand's `grabbed_torrent_series` rows) is handed to
-/// one of them before the series goes, or before its grabs are cleared:
-/// the row is the one thing that ties the download to the siblings,
-/// and it belongs to the series it was grabbed for, so it used to go
-/// with it. The pack stayed in the client, because a sibling uses it,
-/// with nothing left to import it for that sibling or to find it by.
+/// Before a series goes (or its grabs are cleared), hand each live pack
+/// grabbed for it that also routes files to other series to one of
+/// them. The row is the only thing tying the download to the siblings;
+/// deleted with the series, it would leave the pack in the client with
+/// nothing to import it for them.
 ///
-/// The row takes the sibling's id and episode list (the lowest series
-/// id among its routes, so the choice is the same every time), the
-/// departing series' own route is dropped, and `routed_files_only` is
-/// set: the files no remaining route names were the departing series',
-/// and the import must not file them under the new owner. Only a live
-/// grab (`pending` / `imported`) is handed over; a failed one is the
-/// departing series' blocklist entry and goes with it. Returns how
-/// many were handed over.
+/// The row takes the sibling's id and episodes (the lowest routed series
+/// id, so the choice is stable), the departing series' route is dropped,
+/// and `routed_files_only` is set so the departing series' files aren't
+/// filed under the new owner. A `failed` grab is the departing series'
+/// blocklist entry and goes with it. Returns how many were handed over.
 pub async fn hand_shared_grabs_to_siblings(
     db: &SqlitePool,
     series_id: i64,
@@ -2322,19 +2006,14 @@ pub async fn hand_shared_grabs_to_siblings(
     Ok(handed)
 }
 
-/// A pack grabbed for another series that routes files to `series_id`,
-/// which is leaving the library: from here on it imports only the
-/// files its remaining routes name (`routed_files_only`), as a pack
-/// handed over by [`hand_shared_grabs_to_siblings`] does. Called in the
-/// transaction that deletes the series, whose cascade takes the
-/// departing series' route with it.
+/// Packs of other series that route files to `series_id`, which is
+/// leaving: from now on they import only files their remaining routes
+/// name (`routed_files_only`). Called in the transaction that deletes
+/// the series, whose cascade drops its route.
 ///
-/// That route used to go without a word. The pack's own route was still
-/// there, so siblings were not looked for again at import, and the
-/// departed series' files, which no route named any more, fell back to
-/// "the grab's series": filed as its episodes over the ones it had, or
-/// two files for one slot, which failed the whole pack and blocklisted
-/// the release.
+/// Otherwise the departed series' files, named by no route, fall back
+/// to the grab's own series: filed over its episodes, or two files for
+/// one slot, which fails the whole pack and blocklists the release.
 pub(crate) async fn route_only_packs_feeding(
     tx: &mut sqlx::SqliteConnection,
     series_id: i64,
@@ -2359,9 +2038,9 @@ pub struct DepartedGrab {
     pub respect_seed_rules: bool,
 }
 
-/// Delete the series' live grabs (`pending` / `imported`) and say which
-/// they were. For `series::remove`, inside the transaction that deletes
-/// the series: the cascade would take them anyway, without a word.
+/// Delete the series' live grabs (`pending` / `imported`) and return
+/// them. For `series::remove`'s transaction, so the caller learns what
+/// the cascade would have dropped silently.
 pub(crate) async fn take_live_for_series(
     tx: &mut sqlx::SqliteConnection,
     series_id: i64,
@@ -2385,24 +2064,16 @@ pub(crate) async fn take_live_for_series(
         .collect())
 }
 
-/// The (id, hash, client) of every grab of `series_id` whose download
-/// can still be in its client. Used by the "remove series" handler so
-/// we can stop seeding and tell the client to drop the data when the
-/// user removes a series from the library; without this, the client
-/// keeps holding torrent state for a series Ryokan has already
-/// forgotten about.
+/// `(id, hash, client)` of every grab of `series_id` whose download can
+/// still be in its client, for removing the series' downloads with it.
 ///
-/// Not every row the series ever had. A `removed` grab was cancelled or
-/// vanished from the client, a `replaced` one was taken out by the
-/// upgrade that replaced it (or is kept for its seed rules, which the
-/// caller honors anyway), and a row stamped `client_removed_at` was
-/// taken out by the client cleanup. Asking for those again failed the
-/// cleanup on a client that faults on an unknown hash, and deleted,
-/// with its data, whatever sat in the client under an old cancelled
-/// hash by then (a torrent the user had re-added by hand). A `failed`
-/// grab is listed: an import failure leaves its download in the client.
-/// So is a `removed` one that Mark failed gave up on ([`GIVEN_UP`]),
-/// until a later grab of the same release has spoken for the download.
+/// Not `removed` (cancelled or gone), `replaced` (taken out by its
+/// upgrade, or kept for seed rules the caller honors anyway), or rows
+/// stamped `client_removed_at`. Asking for those fails on clients that
+/// fault on an unknown hash, and could delete a torrent the user since
+/// re-added by hand under that hash. `failed` is listed (an import
+/// failure leaves its download), and so is a [`GIVEN_UP`] `removed` row
+/// until a later grab of the same hash speaks for the download.
 pub async fn get_all_for_series(
     db: &SqlitePool,
     series_id: i64,
@@ -2431,10 +2102,8 @@ pub async fn get_all_for_series(
         .collect())
 }
 
-/// Delete every grabbed_torrents row for a series in one query. Called
-/// after the per-torrent qBit delete pass during series removal so the
-/// table doesn't accumulate stale rows pointing at hashes qBit no longer
-/// knows about.
+/// Delete every grab row of a series, after its downloads were deleted
+/// from the clients.
 pub async fn delete_all_for_series(db: &SqlitePool, series_id: i64) -> Result<u64, sqlx::Error> {
     let result = sqlx::query("DELETE FROM grabbed_torrents WHERE series_id = ?")
         .bind(series_id)
@@ -2443,12 +2112,9 @@ pub async fn delete_all_for_series(db: &SqlitePool, series_id: i64) -> Result<u6
     Ok(result.rows_affected())
 }
 
-/// A series' downloads are gone but the series stays (its files were
-/// deleted from the library page): the grabs that were live are marked
-/// `removed`, like a download the user deleted in the client. Unlike
-/// [`delete_all_for_series`] the rows stay, so the history keeps its
-/// trail and the `failed` rows, which are the series' blocklist, keep
-/// blocking.
+/// The series' downloads are gone but the series stays: mark its live
+/// grabs `removed`. Unlike [`delete_all_for_series`] the rows stay, so
+/// the history keeps its trail and `failed` rows keep blocking.
 pub async fn mark_live_removed_for_series(
     db: &SqlitePool,
     series_id: i64,
@@ -2475,38 +2141,23 @@ pub struct GrabbedTorrentWithSeries {
     pub imported_at: Option<String>,
     pub series_title: String,
     pub anilist_id: i64,
-    /// When `state = 'replaced'`, the id of the grab that superseded
-    /// this one (upgrade-driven replacement from post-processing).
-    /// `None` for any other state and for replaced rows written before
-    /// the column was introduced.
+    /// For a `replaced` row, the grab that superseded it (an upgrade, or
+    /// an unblock).
     pub replaced_by_grab_id: Option<i64>,
-    /// Title of the grab referenced by `replaced_by_grab_id`, resolved
-    /// via a LEFT JOIN at query time so the UI can render a "replaced
-    /// by <release>" tooltip without a second round-trip. Empty when
-    /// the pointer is NULL or dangles.
+    /// That grab's title; empty when the pointer is NULL or dangles.
     pub replaced_by_torrent_name: String,
-    /// Count of rows that carry `replaced_by_grab_id = this.id` — i.e.
-    /// how many prior grabs this one superseded. Drives the
-    /// "superseded N grabs" note on the replacing row. Zero for the
-    /// common case.
+    /// How many grabs this one superseded.
     pub replaces_count: i64,
     /// Why a `failed` row is on the blocklist: `misgrab`,
-    /// `import_stalled`, `client_error` (the download client reported
-    /// the item failed), or empty for an import failure that recorded
-    /// no reason.
+    /// `import_stalled`, `client_error`, `not_an_upgrade`, or empty for
+    /// an import failure.
     pub failure_reason: String,
 }
 
 impl GrabbedTorrentWithSeries {
-    /// Server-rendered short-form humanized `grabbed_at` for the
-    /// Downloads → History + Blocklist timestamp columns. Mirrors the
-    /// JS renderer in `static/js/base.js` exactly so the 30s tick
-    /// produces the same string (idempotent textContent assignment,
-    /// no paint). Pre-rendering eliminates the boost-nav flash where
-    /// the raw "2026-05-04 12:34:56" briefly showed before JS replaced
-    /// it with "5h ago" — and the column-width snap that followed
-    /// (table-layout: auto sized to the longer hidden text). See
-    /// `services::relative_time` for the full rationale.
+    /// Short relative `grabbed_at` ("5h ago"), rendered server-side the
+    /// same way `static/js/base.js` does so the page doesn't flash the
+    /// raw timestamp. See `services::relative_time`.
     pub fn grabbed_at_relative(&self) -> String {
         crate::services::relative_time::humanize_sqlite_short_now(&self.grabbed_at)
     }
@@ -2530,16 +2181,13 @@ impl GrabbedTorrentWithSeries {
     }
 }
 
-/// How many labels [`episode_run_labels`] writes before it counts the
-/// rest: two lines of the Episodes column.
+/// Labels [`episode_run_labels`] writes before counting the rest (two
+/// lines of the Episodes column).
 const EPISODE_LABELS_SHOWN: usize = 6;
 
-/// Episode numbers as the labels the Wanted page and the Calendar use
-/// (`E05`), one label a run of episodes: `E01-E12` for a pack, so a
-/// season is one label and not a line of numbers, and `E03`, `E07` for
-/// two picked apart. Sorted, each number once. Past
-/// [`EPISODE_LABELS_SHOWN`] labels the last one counts the episodes
-/// left out (`+14 more`), as the Wanted page does past its own limit.
+/// Episode labels in the Wanted page's style, one per run: `E01-E12` for
+/// a pack, `E03`, `E07` for scattered ones. Sorted and deduped. Past
+/// [`EPISODE_LABELS_SHOWN`] the last label counts the rest (`+14 more`).
 pub fn episode_run_labels(episodes: &[i32]) -> Vec<String> {
     let mut sorted = episodes.to_vec();
     sorted.sort_unstable();
@@ -2580,8 +2228,7 @@ pub struct VerificationDetail {
     /// A sample of the media file names (at most a handful).
     #[serde(default)]
     pub files: Vec<String>,
-    /// How many media files the list held in total, so the tab can say
-    /// "24 files, first 5 shown" instead of counting the sample.
+    /// Media files in the whole list ("24 files, first 5 shown").
     #[serde(default)]
     pub file_count: usize,
     /// The file that matched an alias, when one did.
@@ -2666,10 +2313,10 @@ pub async fn stamp_verification(
     Ok(result.rows_affected() > 0)
 }
 
-/// Take back an `unverifiable` verdict so the grab is judged again.
-/// Only for one given without a file list to read
+/// Take back an `unverifiable` verdict so the grab is judged again. Only
+/// for one given without a file list
 /// (`misgrab::reopen_verdict_given_without_files`); a verdict reached
-/// from the files is never reopened. Returns whether it was taken back.
+/// from the files is never reopened.
 pub async fn reopen_unverifiable(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE grabbed_torrents \
@@ -2707,10 +2354,9 @@ pub async fn get_verification(db: &SqlitePool, id: i64) -> Option<String> {
     .flatten()
 }
 
-/// True when a row of this series for the hash was whitelisted by
-/// Restore, so a re-added torrent (a new row) is never flagged again.
-/// For the series only: the user said the release is that series', and
-/// a later grab of it for another series is judged like any other.
+/// Whether Restore whitelisted the hash for this series, so a re-added
+/// torrent (a new row) is never flagged again. Per series: a grab of it
+/// for another series is judged as usual.
 pub async fn is_whitelisted_hash(db: &SqlitePool, hash: &str, series_id: i64) -> bool {
     if hash.is_empty() {
         return false;
@@ -2727,12 +2373,10 @@ pub async fn is_whitelisted_hash(db: &SqlitePool, hash: &str, series_id: i64) ->
     .unwrap_or(false)
 }
 
-/// Whitelist every row of `series_id` for the hash: the user said the
-/// release is that series'. Another series' rows are left as they are,
-/// its misgrab verdict (see [`unblock_by_hash`], so it stays on the
-/// Misgrabs tab) and any other: [`is_whitelisted_hash`] is read per
-/// series, and a row of another series marked here made a later grab
-/// of the release for that series skip its verdict.
+/// Whitelist every row of `series_id` for the hash (misgrab row
+/// included). Other series' rows are left alone, since
+/// [`is_whitelisted_hash`] is per series. With no series, every row for
+/// the hash that is not a misgrab.
 pub async fn whitelist_by_hash(
     db: &SqlitePool,
     hash: &str,
@@ -2741,9 +2385,6 @@ pub async fn whitelist_by_hash(
     if hash.is_empty() {
         return Ok(0);
     }
-    // The series' own rows, its misgrab row included. With no series
-    // to go by, every row for the hash that is not a misgrab verdict,
-    // as before.
     let result = sqlx::query(
         "UPDATE grabbed_torrents \
          SET verification = 'whitelisted', reviewed_at = CURRENT_TIMESTAMP \
@@ -2849,10 +2490,9 @@ pub async fn set_source_url(db: &SqlitePool, id: i64, url: &str) -> Result<(), s
     Ok(())
 }
 
-/// Blocklist check by hash (any series, except a misgrab's, which is
-/// this series only: see [`is_blocklisted_for`]) or by exact release
-/// title for this series. The failed row written by a misgrab, an
-/// import failure, or the user's "mark failed" is the blocklist entry.
+/// Blocklisted by hash (as in [`is_blocklisted_for`]) or by exact
+/// release title for this series. Every `failed` row is a blocklist
+/// entry.
 pub async fn is_blocklisted_release(
     db: &SqlitePool,
     series_id: i64,
@@ -2898,11 +2538,10 @@ impl BlocklistSnapshot {
 
 pub async fn blocklist_snapshot(db: &SqlitePool, anilist_id: i64) -> BlocklistSnapshot {
     let mut snapshot = BlocklistSnapshot::default();
-    // Two indexed reads instead of one joined scan: failed hashes come
-    // off `idx_grabbed_torrents_state`, and the titles only for the
-    // series being searched through the partial
-    // `(series_id, torrent_name) WHERE state = 'failed'` index.
-    // A misgrab's hash counts only for the series it was misgrabbed for.
+    // Two indexed reads instead of one joined scan: hashes off
+    // `idx_grabbed_torrents_state`, titles off the partial
+    // `(series_id, torrent_name) WHERE state = 'failed'` index. A
+    // misgrab's hash counts only for its own series.
     if let Ok(hashes) = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT hash FROM grabbed_torrents WHERE state = 'failed' AND hash != '' \
            AND (COALESCE(failure_reason, '') != 'misgrab' \
@@ -2932,11 +2571,10 @@ pub async fn blocklist_snapshot(db: &SqlitePool, anilist_id: i64) -> BlocklistSn
     snapshot
 }
 
-/// Failed grabs of a series *grabbed* within the last `hours`: the
-/// loop breaker for the automatic re-search after a failed download.
-/// Windowed on the grab time on purpose: the loop it breaks is a run
-/// of quick re-grabs that keep failing, and each re-grab is a fresh
-/// row; one old download that fails after days is a single failure.
+/// Failed grabs of a series grabbed within the last `hours`, the loop
+/// breaker for the re-search after a failed download. Windowed on grab
+/// time on purpose: the loop is quick re-grabs that keep failing, while
+/// one old download failing after days is a single failure.
 pub async fn count_recent_failed(
     db: &SqlitePool,
     series_id: i64,
@@ -2983,8 +2621,7 @@ pub struct MisgrabEntry {
     pub misgrab_action: String,
     pub verified_at: String,
     pub files_sample: Vec<String>,
-    /// Total media files in the release (0 for rows stamped before the
-    /// count was recorded; the template then falls back to the sample).
+    /// Total media files; 0 for old rows (see `total_files`).
     pub file_count: usize,
     pub notes: Vec<String>,
 }

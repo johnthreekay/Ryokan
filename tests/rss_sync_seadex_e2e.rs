@@ -1,12 +1,10 @@
-//! SeaDex inside the RSS sync loop (`services::rss::sync_once`). Two
-//! feed items for the same episode compete for one grab; the one whose
-//! hash is a SeaDex pick for the series has to win it while the
-//! `seadex_enabled` switch is on, as it would win a search.
+//! SeaDex inside the RSS sync loop (`services::rss::sync_once`). Two feed
+//! items for one episode compete for one grab. With `seadex_enabled` on,
+//! the series' SeaDex pick wins, as it would in a search.
 //!
 //! No network: the pick is seeded into the persisted SeaDex cache and
-//! warmed into memory the way boot does it, so the sync's lookup is a
-//! cache hit and never reaches releases.moe. Nyaa's own feed is off in
-//! the seeded config, so the only source is the wiremock feed.
+//! warmed the way boot does, so the lookup never reaches releases.moe.
+//! Nyaa's feed is off, so the only source is the wiremock feed.
 
 use async_trait::async_trait;
 use ryokan::models::direct_rss_feeds::{self, DirectRssFeedForm};
@@ -19,10 +17,8 @@ use std::sync::{Arc, Mutex};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// `sync_once` takes the process-wide `RSS_SYNC_LOCK` with `try_lock`
-/// and errors when a sync is running. Tests sharing a process (plain
-/// `cargo test`; nextest gives each its own) overlapped, so each holds
-/// this while it syncs.
+/// `sync_once` takes the process-wide `RSS_SYNC_LOCK` with `try_lock`;
+/// tests sharing a process (plain `cargo test`) hold this while they sync.
 static SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const ANILIST_ID: i64 = 9201;
@@ -186,8 +182,7 @@ async fn rss_grabs_the_seadex_pick_over_a_better_scored_release() {
 
 #[tokio::test]
 async fn rss_grabs_the_better_scored_release_with_seadex_off() {
-    // The control: with the switch off nothing is looked up and the
-    // pick has no bonus, so the 1080p release wins. This is what shows
-    // the test above was decided by SeaDex and not by the fixture.
+    // The control: with the switch off the 1080p release wins, so the test
+    // above was decided by SeaDex and not by the fixture.
     assert_eq!(sync_with_seadex(false).await, vec![PLAIN_HASH.to_string()]);
 }

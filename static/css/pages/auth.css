@@ -1,4 +1,4 @@
-/* pages/auth.css — auto-split from style.css. */
+/* Sign-in, setup, password recovery and error pages. */
 
 .auth-page {
     display: flex;
@@ -16,10 +16,8 @@
     border-radius: var(--radius-lg);
 }
 
-/* The forgotten password page: the sign-in card, wide enough that a
-   step and its command each keep to one line. It was 520px while the
-   page held one short list; with a section for Docker and one without
-   it, that width wrapped most steps. */
+/* The forgotten password page: wide enough that a step and its command
+   each keep to one line. */
 .recovery-container {
     width: 100%;
     max-width: 720px;
@@ -37,24 +35,20 @@
     color: var(--text);
 }
 
-/* One way of doing it, whole: its name, its steps, and where the
-   docs go into it. A line parts it from what is above. */
+/* One recovery method: its name, its steps and a docs link. */
 .recovery-section {
     margin-top: 24px;
     padding-top: 20px;
     border-top: 1px solid var(--border);
 }
 
-/* The last one is closed off too, so the way back to the sign-in page
-   does not read as its final step. The same 24px a section leaves
-   over the line that follows it. */
+/* The last one is ruled off too, so the link back to sign-in doesn't
+   read as its final step. */
 .recovery-section:last-of-type {
     padding-bottom: 24px;
     border-bottom: 1px solid var(--border);
 }
 
-/* The section's name, and at the end of its line the icon that opens
-   the same steps in the docs. */
 .recovery-heading {
     display: flex;
     align-items: center;
@@ -110,10 +104,9 @@
     }
 }
 
-/* The mark over the name, both centered. The name is the wordmark
-   the top bar sets (`.nav-brand`, topbar.css): Murecho 600, tracked
-   0.05em. It was the page's body face at 700 here, so the name was in
-   one typeface before signing in and another after. */
+/* The mark over the name. The name matches the top bar's wordmark
+   (`.nav-brand`, topbar.css) so it reads the same before and after
+   signing in. */
 .auth-brand {
     display: flex;
     flex-direction: column;
@@ -174,14 +167,9 @@
     opacity: 0.7;
 }
 
-/* The error page's text is on the app's sizes. It was sized in rem
-   (16px, not the page's 15px), which put every line between two
-   steps: the title at 25.6px, the message at 16px, the details at
-   13.6px and 12.8px. The title is a page heading (the display face at
-   22px, the size the pages' own headings had before the page toolbar
-   took them over), the message is the page's own text, as an
-   empty state's is, and the technical detail is the size a log
-   entry's detail is. */
+/* The error page uses the app's px sizes, not rem (16px, off the
+   page's 15px scale): a page heading, body text, and log-detail size
+   for the technical detail. */
 .error-title {
     font-family: var(--font-display);
     font-size: 22px;

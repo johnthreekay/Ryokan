@@ -1,8 +1,4 @@
 {% import "ui.html" as ui %}
-    {# Per-tab toast. Page-level alert was dropped from
-       settings.html so every tab anchors its alerts inside
-       `.tabbed-content` rather than spanning the breakout
-       `.tabbed-page` width across the sidebar. #}
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="Custom Formats" hidden>{{ msg }}</div>
     {% endif %}
@@ -11,10 +7,9 @@
     {% endif %}
 
 
-    {# ── Test box (#18) ─────────────────────────────────────────────
-       Paste a release filename, see which CFs match and what score
-       the release would get. Title-based specs only; Size and SeaDex
-       specs aren't testable from a title alone. #}
+    {# ── Test box ──────────────────────────────────────────────────
+       Paste a release name to see which formats match and the score it gets.
+       Size and SeaDex specs can't be tested from a title. #}
     {% if !custom_formats.is_empty() %}
     <div class="cf-section">
         <div class="cf-section-header">
@@ -32,15 +27,10 @@
     </div>
     {% endif %}
 
-    {# ── Card grid (#11.1, Sonarr-style) ─────────────────────────────
-       Sonarr renders CFs as a full-width flex-wrap grid of ~300px cards,
-       not a table. Each card shows the name, the score (Ryokan
-       extension — Sonarr stores score per-profile instead), an origin
-       dot, and a row of condition pills (one per spec, colored green
-       when required and red when negated). A trailing "+ Add Custom
-       Format" tile starts the create flow. Click a card → deep-link
-       `?edit_id=N` which scrolls the editor below into view; same-page
-       form edits stay until the modal work lands in stage 2. #}
+    {# ── Card grid ─────────────────────────────────────────────────
+       Sonarr-style cards: name, score (Sonarr keeps it per profile, Ryokan per
+       format), an origin dot, and a pill per spec (green when required, red
+       when negated). A card links to `?edit_id=N`, which opens the editor. #}
     {% if custom_formats.is_empty() %}
     <div class="cf-section">
         <div class="cf-section-header">
@@ -116,9 +106,8 @@
                 </div>
             </div>
             {% endfor %}
-            {# Trailing add card mirrors Sonarr's "+ Add Custom Format" tile.
-               Opens the editor modal in add mode via JS — no URL change
-               so hitting Cancel just returns to the same grid view. #}
+            {# Opens the editor in add mode by script, with no URL change, so
+               Cancel returns to the same grid. #}
             <button type="button" class="cf-card cf-card-add" onclick="openCfEditorModal()">
                 <div class="cf-card-add-icon">+</div>
                 <div class="cf-card-add-label">Add custom format</div>
@@ -129,42 +118,21 @@
         </div>
     </div>
 
-    {# Editor modal — opens on card click (deep-link via ?edit_id=N auto-
-       opens on load), or on "+ Add Custom Format" tile click. The form
-       still submits natively to the server; a successful save redirects
-       back to the tab (no modal) and a validation error redirects back
-       with ?edit_id=N and the modal re-opens with the error in &err.
-
-       `hx-disable` walls the editor off from any future hx-* parent.
-       The CF editor has its own state machine (live JSON validation,
-       expandable sections, the spec-row repeater) that doesn't fit
-       HTMX's server-round-trip model — Phase 4 of the migration
-       deliberately left it as hand-rolled JS. Without `hx-disable`,
-       a re-introduction of `hx-boost` (or any ancestor sprouting an
-       hx-* attribute later) would silently start intercepting the
-       editor's clicks. Defensive: today nothing inside hits an hx-*
-       parent so this is a no-op, but it locks in the boundary. #}
-    {# Server-render `display:flex` directly when this page is in
-       edit mode (`?edit_id=N` query → handler hands us
-       `custom_format_edit = Some(...)`). The previous JS-driven
-       auto-open relied on reading `window.location.search` from an
-       inline IIFE, but htmx pushes the URL *after* it evaluates
-       inserted body scripts on a boost-nav, so the IIFE saw the
-       old URL on first card click and left the modal hidden — only
-       a hard refresh would land it on a URL where the IIFE could
-       see `edit_id`. Letting the server own the open/closed initial
-       state cuts JS out of the timing-sensitive path entirely. #}
+    {# Editor modal, opened by a card (`?edit_id=N`) or the Add tile. The form
+       submits natively; a validation error comes back with `?edit_id=N` and the
+       modal open. `hx-disable` keeps htmx out of the editor's own script (live
+       JSON validation, the spec-row repeater) should an ancestor ever gain hx-*
+       attributes. #}
+    {# The server decides whether the modal starts open (`custom_format_edit` is
+       Some in edit mode). Don't move this to a script reading
+       `location.search`: on a boosted navigation htmx runs inserted scripts
+       before it pushes the URL, so the script sees the old one. #}
     {%- let cf_editor_title = crate::handlers::settings::cf_editor_title(custom_format_edit.as_ref()) %}
     {% call ui::modal("cf-editor-modal", cf_editor_title, box_class = "cf-editor-modal modal-lg", starts_open = custom_format_edit.is_some(), backdrop_attrs = "hx-ignore") %}
-            {# The form wraps only the body. The footer's Save submits
-               it from outside through `form="cf-upsert-form"`, so the
-               Delete form can sit in the same footer without being
-               nested in this one.
-
-               A score and the format's JSON, and nothing else. The
-               name and the TRaSH id are the JSON's own (`name`,
-               `trash_id`): the editor had a field for each as well,
-               and the two copies of a name could disagree. #}
+            {# The form wraps only the body; the footer's Save submits it
+               through `form="cf-upsert-form"`, so the Delete form can share the
+               footer without nesting. Only a score and the JSON: the name and
+               TRaSH id are the JSON's own (`name`, `trash_id`). #}
             <form id="cf-upsert-form" method="post" action="/settings/custom-formats/upsert" class="settings-form cf-editor-form">
                 <div class="modal-body dialog-rows">
                     {% if let Some(edit) = custom_format_edit %}
@@ -183,18 +151,12 @@
                     {% endcall %}
                 </div>
             </form>
-            {# Footer uses `margin-left: auto` on the right-side button
-               group to pin it to the right regardless of whether the
-               Delete form is rendered or display:none'd. Using
-               `justify-content: space-between` here left Cancel+Save
-               stuck at the start when the Delete form was JS-hidden
-               during the in-place Add reset (flex space-between with
-               one child aligns to start). #}
+            {# `margin-left: auto` pins the right-hand buttons to the right
+               whether or not Delete is shown. `space-between` left them at the
+               start when Delete was hidden (one child aligns to start). #}
             <div class="modal-footer">
-                {# Delete lives on the left so it doesn't sit adjacent to
-                   Save Changes (reduces the chance of a misclick). Only
-                   rendered when editing; hidden by JS for the in-place
-                   Add reset. #}
+                {# Delete sits on the left, away from Save. Rendered only when
+                   editing; script hides it for the in-place Add reset. #}
                 {% if let Some(edit) = custom_format_edit %}
                 <form id="cf-delete-form" method="post" action="/settings/custom-formats/delete"
                       data-ryokan-confirm-title="Delete Custom Format"
@@ -217,17 +179,12 @@
     {% endcall %}
     {% endif %}
 
-    {# ── Import (#11.3) ─────────────────────────────────────────────
-       Two-stage flow:
-       1. Paste / Upload → POST /settings/custom-formats/import.
-          - If every entry is cleanly new, server imports silently and
-            flash-toasts the summary on redirect (unchanged behavior).
-          - If any entry collides or fails to parse, server re-renders
-            this tab with custom_format_import_review populated.
-       2. Review panel shows every parsed entry with a status badge
-          (new / collision / invalid) and error message where applicable,
-          plus per-collision skip/overwrite/rename controls. Single
-          "Apply & Import" button commits everything the user chose. #}
+    {# ── Import ────────────────────────────────────────────────────
+       Paste or upload posts to `/settings/custom-formats/import`. If every
+       entry is new it imports at once and toasts the summary. Otherwise the tab
+       re-renders with `custom_format_import_review`: each entry with its status
+       (new, collision, invalid), skip, overwrite or rename per collision, and
+       one Apply & Import. #}
     <div class="cf-section">
         <div class="cf-section-header">
             <h3>Import</h3>
@@ -317,10 +274,9 @@
         {% endif %}
     </div>
 
-    {# ── Export (#11.4) ─────────────────────────────────────────────
-       Per-CF checkbox selector + mode radio + two actions (download
-       file / copy to clipboard). The selector only renders when at
-       least one CF exists — exporting 0 rows isn't useful. #}
+    {# ── Export ────────────────────────────────────────────────────
+       Pick formats and a mode, then download or copy. Shown only when a format
+       exists. #}
     {% if !custom_formats.is_empty() %}
     <div class="cf-section">
         <div class="cf-section-header">
@@ -368,7 +324,7 @@
     </div>
     {% endif %}
 
-    {# ── Bundled Defaults (#11.5) ────────────────────────────────── #}
+    {# ── Bundled Defaults ────────────────────────────────────────── #}
     <div class="cf-section">
         <div class="cf-section-header">
             <h3>Bundled Defaults</h3>

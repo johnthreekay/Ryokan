@@ -1,13 +1,7 @@
-// The dialog component: `ui::modal` (templates/ui.html) and the one
-// controller behind it (`ryokanModal` in base.js).
-//
-// Before it, each dialog had its own script for opening and closing,
-// and they had drifted: some closed on Escape and some did not, some
-// by a click outside and some not, none put the focus back. A dialog
-// built with the macro gets all of it from the controller and has no
-// script of its own for any of it. The library's "Set monitor mode"
-// dialog is used here because the fixture app serves the real library
-// page; nothing below is specific to that dialog.
+// The dialog component: `ui::modal` (templates/ui.html) and its one
+// controller (`ryokanModal` in base.js), which gives every macro-built
+// dialog its open, close and focus behavior. The library's "Set monitor
+// mode" dialog is just a convenient real instance.
 
 import { test, expect, assertHtmxLoaded, exec, withMessage } from './harness.js';
 
@@ -27,8 +21,8 @@ test('a_dialog_closes_by_its_x_its_cancel_escape_and_the_backdrop', async ({ app
   await page.locator('a.series-card').first().click();
   await expect(opener).toBeEnabled();
 
-  // Only the macro writes these: the marker the controller looks for,
-  // and the dialog role with its heading as the label.
+  // Written only by the macro: the controller's marker, and the dialog
+  // role labeled by its heading.
   await expect(dialog).toHaveAttribute('data-modal', '');
   await expect(dialog.locator('.modal')).toHaveAttribute('role', 'dialog');
   await expect(dialog.locator('.modal')).toHaveAttribute(
@@ -76,11 +70,9 @@ test('a_dialog_closes_by_its_x_its_cancel_escape_and_the_backdrop', async ({ app
   await expect(dialog).toBeHidden();
 });
 
-// The confirm dialog had a document-level key handler that answered
-// Yes on any Enter. It ran before the focused button's own click, so
-// with the focus on No (where it is put, so that Enter cannot confirm
-// by surprise) Enter still confirmed. Enter now presses whichever
-// button has the focus.
+// Enter presses the focused button. Focus starts on No so Enter can't
+// confirm by surprise; a document-level Enter handler would still answer
+// Yes.
 test('enter_in_a_confirm_presses_the_button_that_has_the_focus', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/');
@@ -107,9 +99,8 @@ test('enter_in_a_confirm_presses_the_button_that_has_the_focus', async ({ page }
   expect(await exec(page, 'return window.__answer;'), 'Enter on Yes answers Yes').toBe(true);
 });
 
-// "/" puts the cursor in the top bar's search box from anywhere on a
-// page, but not from under a dialog: the box is behind the backdrop
-// there, and the focus went to it all the same.
+// "/" focuses the top bar's search, but not under a dialog, where the
+// box is behind the backdrop.
 test('the_slash_shortcut_stands_down_while_a_dialog_is_open', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/');
@@ -130,8 +121,8 @@ test('the_slash_shortcut_stands_down_while_a_dialog_is_open', async ({ page }) =
   await expect(search).toBeFocused();
 });
 
-// Escape closes an open toolbar menu. The library's own Escape (leave
-// select mode, dropping the selection) used to fire on the same key.
+// Escape closes an open toolbar menu without also firing the library's
+// own Escape (leave select mode, dropping the selection).
 test('escape_on_an_open_menu_keeps_the_bulk_selection', async ({ app, page }) => {
   await app.seed('series', { anilist_id: 154587, title: 'Frieren' });
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -157,11 +148,9 @@ test('escape_on_an_open_menu_keeps_the_bulk_selection', async ({ app, page }) =>
   expect(await exec(page, 'return bulkSelectedIds.size;')).toBe(0);
 });
 
-// The alert dialog had a document-level handler that closed it on
-// Enter. Once closing put the focus back on the button that had opened
-// the alert, the browser delivered that same key press to the button,
-// which opened the alert again: Enter could not dismiss it. Enter is
-// now simply the focused OK button's.
+// Enter belongs to the focused OK button. A document-level Enter handler
+// closes the alert, returns focus to its opener, and the same key press
+// then reopens it.
 test('enter_dismisses_an_alert_without_pressing_what_opened_it', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/');
@@ -193,9 +182,8 @@ test('enter_dismisses_an_alert_without_pressing_what_opened_it', async ({ page }
   expect(await exec(page, 'return window.__alertOpens;'), 'opened once').toBe(1);
 });
 
-// Tab stays inside the dialog on top. It used to walk on into the page
-// behind the backdrop, where Enter on a link navigated away with the
-// dialog still waiting for its answer.
+// Tab stays inside the top dialog, never reaching links behind the
+// backdrop.
 test('tab_stays_inside_the_open_dialog', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/');

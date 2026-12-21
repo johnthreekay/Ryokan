@@ -2,10 +2,9 @@
 
 import { test, expect } from './harness.js';
 
-// htmx makes the scripts of an answer anew, and the browser runs such a
-// script as soon as it arrives. With the helpers the slow ones, the
-// series page's own script ran first, stopped at the first name it
-// lacked, and the page never asked how its downloads were doing.
+// htmx recreates an answer's scripts and the browser runs each as soon as
+// it arrives, so a slow helper would let the series page's script run
+// first and fail on a missing name.
 test('a_boosted_page_runs_its_scripts_in_order', async ({ app, page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));

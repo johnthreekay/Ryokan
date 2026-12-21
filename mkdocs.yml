@@ -1,18 +1,6 @@
-# Config for the user-facing Ryokan docs site. The file is named
-# `mkdocs.yml` for historical reasons but is consumed by Zensical,
-# which reads the MkDocs config format as-is (no separate
-# zensical.toml needed).
-#
-# Builds to `site/` (default) and the GH Actions workflow at
-# `.github/workflows/docs.yml` ships that into the `docs/`
-# subdirectory of the `gh-pages` branch, co-existing with the
-# pre-existing OAuth broker pages under `gh-pages/auth/` rather
-# than overwriting them. Final URL is
-# `https://johnthreekay.github.io/Ryokan/docs/`.
-#
-# `-s` (strict) is set in the build step so a broken internal link
-# fails the workflow rather than shipping a 404 to users. Build
-# locally with `zensical serve` from the repo root.
+# The user docs site. Zensical reads this MkDocs-format file as-is.
+# `.github/workflows/docs.yml` builds it (strict) into `gh-pages/docs/`.
+# Preview locally with `zensical serve` from the repo root.
 
 site_name: Ryokan
 site_description: Self-hosted anime PVR; install, configure, troubleshoot.
@@ -21,15 +9,12 @@ repo_url: https://github.com/johnthreekay/Ryokan
 repo_name: johnthreekay/Ryokan
 edit_uri: edit/main/docs/
 
-# Project URL is `/Ryokan/docs/`, not `/Ryokan/`. Zensical needs the
-# explicit base so internal `[link](other-page.md)` refs resolve
-# correctly under the deployed subdirectory.
 docs_dir: docs
 
 theme:
   name: material
-  # The app's tab icon (a copy of `static/icons/favicon.svg`). The mark in
-  # the top bar is drawn by the stylesheet, so it takes each scheme's accent.
+  # A copy of `static/icons/favicon.svg`. The top bar's mark is drawn by
+  # the stylesheet, so it takes each scheme's accent.
   favicon: images/favicon.svg
   features:
     - navigation.sections
@@ -39,12 +24,9 @@ theme:
     - search.highlight
     - content.code.copy
     - content.code.annotate
-  # The colors live in `docs/stylesheets/ryokan.css`, which gives the two
-  # schemes the app's own themes: `slate` is its Default theme, `default`
-  # its Light theme. The `primary` / `accent` keys here are placeholders
-  # the theme needs for its toggle; the stylesheet sets the real values.
-  # There is no tabs row: the sections are headings in the sidebar, as
-  # in the app.
+  # Colors come from `docs/stylesheets/ryokan.css`: `slate` is the app's
+  # Default theme, `default` its Light theme. `primary` / `accent` are
+  # placeholders the toggle needs.
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -60,10 +42,8 @@ theme:
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
-  # No Google Fonts. Body text is the self-hosted Noto Sans declared in
-  # `docs/stylesheets/ryokan.css` (the same files the app ships under
-  # `static/fonts/`); code is the self-hosted Noto Sans Mono, as in
-  # the app.
+  # No Google Fonts: `ryokan.css` self-hosts Noto Sans and Noto Sans Mono,
+  # as the app does.
   font: false
 
 nav:

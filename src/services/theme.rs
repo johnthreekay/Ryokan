@@ -1,27 +1,21 @@
 //! Themes: the colors the interface is drawn in.
 //!
-//! A theme is a stylesheet with one job: it gives the names in the
-//! theme block of `static/css/base.css` other values. The base
-//! stylesheet's own values are the default theme (named Default; it is
-//! a dark one), so a page with no theme stylesheet, or one that failed
-//! to load, is a whole page and never a half-drawn one. Three more
-//! ship in `static/css/themes/` (Light, Kuroblack, and Kokuyo, the
-//! cream one), and a person's own are the `.css` files
-//! in the data folder's `themes/` ([`paths::themes_dir`]), served at
-//! `/themes/<name>.css` by `handlers::themes`. A file there is listed
-//! in Settings the next time the page is opened; nothing is installed
-//! or registered.
+//! A theme is a stylesheet that gives the names in the theme block of
+//! `static/css/base.css` other values. The base stylesheet's own values are
+//! the default theme (Default, a dark one), so a page whose theme failed to
+//! load is still whole. Light, Kuroblack and Kokuyo ship in
+//! `static/css/themes/`; a person's own are the `.css` files in
+//! [`paths::themes_dir`], served at `/themes/<name>.css` by
+//! `handlers::themes` and listed in Settings when the page next opens.
 //!
-//! The server reads three things off a theme and nothing more: its
-//! `color-scheme`, `--bg` and `--text`, for the page shell's first
-//! paint (`templates/partials/shell/theme_first_paint.html`), which
-//! happens before any stylesheet has arrived. For the themes that ship
-//! they are read out of the stylesheets compiled into the binary, so
-//! no color is written down twice, in CSS and again in Rust.
+//! The server reads only a theme's `color-scheme`, `--bg` and `--text`, for
+//! the shell's first paint before any stylesheet arrives
+//! (`templates/partials/shell/theme_first_paint.html`). For shipped themes
+//! they are read from the compiled-in stylesheets, so no color is written
+//! twice.
 //!
-//! The one in force is `config.theme` (`models::config::get_theme`),
-//! held here as a snapshot ([`current`]) because every page's shell
-//! needs it and a template has no database to ask.
+//! The one in force is `config.theme` (`models::config::get_theme`), held
+//! as a snapshot ([`current`]) because a template has no database to ask.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -170,10 +164,9 @@ fn is_scheme(value: &str) -> bool {
 }
 
 /// Whether `value` may be written into the shell's inline style as a
-/// color: a hex or a color function of plain numbers, and nothing that
-/// could close the rule, open another, or name an address. A theme
-/// file is the owner's own, but it is still text that ends up in every
-/// page's `<head>`, the sign-in page included.
+/// color: a hex or a color function of plain numbers, nothing that could
+/// close the rule or name an address. The text lands in every page's
+/// `<head>`, the sign-in page included.
 fn is_plain_color(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     !value.is_empty()
@@ -186,9 +179,9 @@ fn is_plain_color(value: &str) -> bool {
         && !lower.contains("expression")
 }
 
-/// Whether `id` can name a theme of the person's own: lower-case
-/// letters, digits, `-` and `_`, starting with a letter or a digit. It
-/// is a file name and part of an address, so nothing else.
+/// Whether `id` can name a theme of the person's own: lower-case letters,
+/// digits, `-` and `_`, starting with a letter or digit. It is a file name
+/// and part of an address.
 pub fn valid_id(id: &str) -> bool {
     let mut chars = id.chars();
     chars
@@ -313,10 +306,8 @@ pub fn custom_path_in(dir: &Path, id: &str) -> Option<PathBuf> {
     (valid_id(id) && !is_shipped(id)).then(|| dir.join(format!("{id}.css")))
 }
 
-/// The stylesheet of the person's own theme `id` in `dir`: what
-/// `/themes/<id>.css` answers with. `None` for a name that cannot be a
-/// theme, a file that is not there, one too large to be a theme, and
-/// one that is not text.
+/// The stylesheet `/themes/<id>.css` answers with. `None` for an invalid
+/// id, or a file that is missing, too large or not text.
 pub async fn custom_css_in(dir: &Path, id: &str) -> Option<String> {
     let path = custom_path_in(dir, id)?;
     let bytes = tokio::fs::read(&path).await.ok()?;
@@ -381,10 +372,8 @@ pub async fn choose(db: &SqlitePool, id: &str) -> Result<Arc<Theme>, String> {
     Ok(set_current(theme))
 }
 
-/// Read a custom theme's first paint again from its stylesheet, when it
-/// is the one in force. `handlers::themes` calls this with the text it
-/// is about to serve, so a page loaded after the file was edited paints
-/// first in the colors it then turns out to have.
+/// Re-read the first paint of the custom theme in force from the text
+/// about to be served, so an edited file's first paint matches it.
 pub fn refresh_first_paint(id: &str, css: &str) {
     let now = current();
     if now.id != id || !now.custom {

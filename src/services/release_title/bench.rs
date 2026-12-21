@@ -1,6 +1,4 @@
-//! Corpus dumps for checking a classification change (the phase 3
-//! anitomy benchmark lived here until the crate was dropped in phase
-//! 12e).
+//! Corpus dumps for checking a classification change.
 
 use super::corpus::{sample_titles, verified_titles};
 use crate::services::source_filename::classify_filename;

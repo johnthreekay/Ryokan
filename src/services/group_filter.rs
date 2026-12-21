@@ -1,25 +1,19 @@
-//! #330 — The release group filter: which release groups the automatic
-//! grab paths may take a release from.
+//! The release group filter: which groups the automatic grab paths may take
+//! a release from.
 //!
-//! Two lists decide it. The **Blocked Group** list (`config.blocked_groups`)
-//! is never grabbed automatically. The **allowed** list is the series' own
-//! "Only grab from groups" (`series.only_groups`) when it is filled in,
-//! else the Preferred Group list (`config.preferred_groups`) when the
-//! Settings → Quality switch makes it strict (`config.strict_preferred_groups`),
-//! else nothing (any group). A group the series' own list names is taken
-//! even when it is globally blocked: naming it on the series is the
-//! exception to the global block.
+//! The Blocked Group list (`config.blocked_groups`) is never grabbed
+//! automatically. The allowed list is the series' own "Only grab from
+//! groups" (`series.only_groups`) when filled in, else the Preferred Group
+//! list when `config.strict_preferred_groups` makes it strict, else none (any
+//! group). A group the series' own list names is taken even when globally
+//! blocked: that is the exception to the block.
 //!
-//! Every automatic path asks [`GroupFilter::check`]: RSS, auto-search
-//! (and through it the upgrade sweep, the Wanted searches, the shim
-//! searches and the failed-download re-search), the batch auto-grab and
-//! the autobrr webhook. A SeaDex pick gets no pass. Manual search keeps
-//! every release: the interactive lists sink the ones the filter refuses
-//! below the rest ([`sink_refused`]) and mark them.
+//! Every automatic path asks [`GroupFilter::check`]; a SeaDex pick gets no
+//! pass. Manual search keeps every release: the interactive lists sink the
+//! refused ones ([`sink_refused`]) and mark them.
 //!
-//! Matching is the RSS rule it replaced: the group as the release title
-//! gives it (`release_title::release_fields`), trimmed, compared without
-//! ASCII case. A release that names no group passes the Blocked list and
+//! Matching: the group as `release_title::release_fields` gives it, trimmed,
+//! ASCII case ignored. A release naming no group passes the Blocked list and
 //! fails an allowed list.
 
 use crate::models::config::Config;
@@ -59,8 +53,8 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The reason a log line, the RSS decision list or the auto-search
-    /// report shows for a release from `group`.
+    /// The reason shown in logs, the RSS decision list and the auto-search
+    /// report.
     pub fn reason(self, group: &str) -> String {
         match self {
             Refusal::Blocked => format!("Blocked group: {}", group.trim()),
@@ -79,8 +73,8 @@ impl Refusal {
 }
 
 impl GroupFilter {
-    /// The filter `config` and a series' own list (`series_only_groups`,
-    /// blank for none) give.
+    /// From `config` and a series' own list (`series_only_groups`, blank for
+    /// none).
     pub fn new(config: &Config, series_only_groups: &str) -> Self {
         let series_list = parse_group_list(series_only_groups);
         let (allowed, allowed_from) = if !series_list.is_empty() {
@@ -156,10 +150,9 @@ impl GroupFilter {
         }
     }
 
-    /// The interactive lists' group queries: the allowed list and the
-    /// Preferred list both, allowed groups first. Manual search lists
-    /// every group, so a series' own list must not take the preferred
-    /// groups' queries away from it; the automatic paths use
+    /// The interactive lists' group queries: allowed groups first, then the
+    /// Preferred list. Manual search lists every group, so a series' own list
+    /// must not take the Preferred queries away; the automatic paths use
     /// [`GroupFilter::query_groups`], since they would refuse the rest.
     pub fn interactive_query_groups(&self, preferred: &[String]) -> Vec<String> {
         let mut out: Vec<String> = self.allowed.clone();
@@ -172,9 +165,8 @@ impl GroupFilter {
     }
 }
 
-/// Stable-sort `results` so every release the filter refuses comes after
-/// every release it takes, each side keeping its order. The interactive
-/// lists show them all; this is the "pushed to the bottom" half.
+/// Stable sort putting every refused release after every taken one. The
+/// interactive lists show both.
 pub fn sink_refused(results: &mut [SearchResult], filter: &GroupFilter) {
     results.sort_by_key(|r| !filter.admits(&r.group));
 }

@@ -1,20 +1,8 @@
-// Themes: the colors the interface is drawn in.
-//
-// A theme is a stylesheet that gives the tokens of base.css's theme
-// block other values (`services::theme`). The server writes the one in
-// force into every `<head>`: its id on `<html>`, its color scheme, its
-// first paint, and its stylesheet after every other. What this file
-// holds:
-//
-// - a page arrives in the default theme, with nothing added to it;
-// - saving another in Settings draws the open page in it on the spot
-//   (a `<head>` is never swapped, so a script does it), the next load
-//   arrives drawn in it, and so does the sign-in page;
-// - each theme that ships really is another set of colors, from the
-//   page's fill to the accent, and the default comes back whole;
-// - a `.css` file in the data folder's `themes/` is a theme of one's
-//   own: listed, applied, and read again when it is edited;
-// - the route that serves such a file serves nothing else.
+// Themes (`services::theme`): a stylesheet overriding the tokens of
+// base.css's theme block. The server writes the theme in force into every
+// `<head>`: its id on `<html>`, color scheme, first paint, and stylesheet
+// last. A boosted page never swaps `<head>`, so a save applies it by
+// script.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,7 +10,6 @@ import { test, expect, assertHtmxLoaded, dataDir } from './harness.js';
 
 const themesDir = path.join(dataDir, 'themes');
 
-// What the page is drawn in right now.
 const drawn = (page) =>
   page.evaluate(() => {
     const root = document.documentElement;
@@ -71,8 +58,7 @@ test('a_page_arrives_in_the_default_theme', async ({ page, app }) => {
   // The picker lists the four that ship, the default first and chosen.
   await expect(page.locator('#theme option')).toHaveText(['Default', 'Light', 'Kuroblack', 'Kokuyo']);
   await expect(page.locator('#theme')).toHaveValue('default');
-  // Nothing is said under it: what a theme picker does is plain, and
-  // adding one's own is the docs' to describe.
+  // No hint under it: adding one's own theme is for the docs.
   await expect(page.locator('.form-group:has(#theme) .form-hint')).toHaveCount(0);
 });
 
@@ -90,8 +76,7 @@ test('saving_a_theme_draws_the_page_in_it_at_once_and_from_then_on', async ({
   });
 
   await pick(page, 'light');
-  // On the spot: the id, the stylesheet, the browser's own look, and
-  // with them the page's colors. No reload did it.
+  // Applied on the spot, no reload.
   await expect.poll(async () => (await drawn(page)).page).toBe('rgb(244, 244, 247)');
   const light = await drawn(page);
   expect(light.href).toMatch(/^\/static\/css\/themes\/light\.css\?v=/);
@@ -126,8 +111,7 @@ test('saving_a_theme_draws_the_page_in_it_at_once_and_from_then_on', async ({
   expect(await drawn(signIn)).toMatchObject({ id: 'light', scheme: 'light', page: 'rgb(244, 244, 247)' });
   await visitor.close();
 
-  // And the default comes back whole: its stylesheet is base.css
-  // itself, so the theme's link goes.
+  // The default's stylesheet is base.css itself, so the theme link goes.
   await page.goto('/settings');
   await pick(page, 'default');
   await expect.poll(async () => (await drawn(page)).page).toBe('rgb(15, 15, 19)');
@@ -209,8 +193,7 @@ test('a_css_file_in_the_themes_folder_is_a_theme_of_ones_own', async ({ page, ap
     await page.reload();
     expect(await firstPaint(page)).toContain('background: #123456; color: #fedcba; color-scheme: light;');
 
-    // An edit shows on the next load, with no restart: the file is
-    // asked for again every time.
+    // An edit shows on the next load: the file is read every time.
     fs.writeFileSync(file, ':root { color-scheme: dark; --bg: #654321; --text: #fedcba; }');
     await page.reload();
     await expect.poll(async () => (await drawn(page)).page).toBe('rgb(101, 67, 33)');

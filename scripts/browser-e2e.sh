@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run the browser tests in tests/browser (Playwright Test).
 #
-# Builds the fixture host the tests talk to, installs the one npm
-# dependency on first use, and hands every argument on to Playwright:
+# Builds the fixture host, installs the npm dependency on first use, and
+# passes every argument to Playwright:
 #
 #   scripts/browser-e2e.sh                       # the whole suite, both engines
 #   scripts/browser-e2e.sh --project=chromium    # one engine (or firefox)
@@ -10,8 +10,7 @@
 #   scripts/browser-e2e.sh -g cancel_keeps_row   # tests whose title matches
 #   scripts/browser-e2e.sh --headed --workers=1  # watch it run
 #
-# Needs Node.js and Playwright's browser builds. The first run on a
-# machine without them stops with Playwright's own instruction:
+# Needs Node.js and Playwright's browsers:
 #   (cd tests/browser && npx playwright install chromium firefox)
 #
 # Environment:

@@ -15,20 +15,17 @@ use crate::services::{
 const MAX_RELATION_TREE_NODES: usize = 64;
 
 /// How old a relation entry's cached copy may be before a refresh asks
-/// its provider again. Under the 12-hour sweep interval, so an entry
-/// still airing is fetched on every scheduled sweep, but not again by a
-/// refresh shortly after one.
+/// its provider again. Under the 12-hour sweep interval, so an airing
+/// entry is fetched on every scheduled sweep but not by a refresh shortly
+/// after one.
 const RELATION_FRESH_SECS: i64 = 6 * 60 * 60;
 
-/// The same for a finished or cancelled entry, whose data rarely
-/// changes (6 days). A library series' own entry is fetched on every
-/// refresh, and its relation cards are read from that entry's edges.
+/// The same for a finished or cancelled entry (6 days).
 ///
-/// Kept a whole sweep interval and more under the series page's "may be
-/// out of date" banner (`METADATA_STALE_WARNING_DAYS`), which reads a
-/// cached entry's age for an entry outside the library too: a reused
-/// copy keeps its `cached_at`, so at the banner's age it would warn of
-/// a provider outage that is not there.
+/// Kept more than a sweep interval under the series page's "may be out of
+/// date" banner (`METADATA_STALE_WARNING_DAYS`): a reused copy keeps its
+/// `cached_at`, so at the banner's age it would warn of an outage that
+/// isn't there.
 const FINISHED_RELATION_FRESH_SECS: i64 = (metadata_cache::METADATA_STALE_WARNING_DAYS * 24
     - 2 * metadata_cache::METADATA_REFRESH_INTERVAL_HOURS)
     * 3600;
@@ -37,12 +34,9 @@ const _: () = assert!(
         < metadata_cache::METADATA_STALE_WARNING_DAYS * 86400
 );
 
-/// Serializes the two library-wide sweeps, the 12h refresh and the
-/// manual rebuild. Same `try_lock` shape as `RSS_SYNC_LOCK`: a rebuild
-/// click while a sweep is running answers "already running" instead of
-/// starting a second sweep over the same rows. Issue #235's log showed
-/// exactly that, two "Rebuilt cached metadata" lines two seconds apart
-/// for one series.
+/// Serializes the two library-wide sweeps (the 12h refresh and the manual
+/// rebuild). Taken with `try_lock`: a rebuild click during a sweep answers
+/// "already running" instead of sweeping the same rows twice.
 pub static METADATA_SWEEP_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -54,12 +48,9 @@ pub static METADATA_SWEEP_LOCK: LazyLock<tokio::sync::Mutex<()>> =
 /// such a detail settles the series' numbering offset. See
 /// `is_trustworthy_write` for the looser "write this data" gate.
 ///
-/// A MAL-sourced row used to accept any detail, on the grounds that it
-/// has no AniList id to compare. That let Kitsu's title search through
-/// (`kitsu::get_anime_detail_by_titles`, the last resort while MAL is
-/// down): a fuzzy match under Kitsu's own positive id, which rewrote
-/// the row's title, format and episode count and was then stored as
-/// the row's AniList id.
+/// A MAL-sourced row must not accept any detail: Kitsu's title search (the
+/// last resort while MAL is down) is a fuzzy match under Kitsu's own
+/// positive id, and would rewrite the row and be stored as its AniList id.
 fn is_authoritative_detail(tracked: &series::Series, detail: &anilist::AnimeDetail) -> bool {
     if tracked.anilist_id <= 0 {
         return detail.id < 0;
@@ -67,35 +58,18 @@ fn is_authoritative_detail(tracked: &series::Series, detail: &anilist::AnimeDeta
     detail.id > 0 && detail.id == tracked.anilist_id
 }
 
-/// Map a fetched `detail` to the `LogCategory` of the provider that
-/// produced it, so per-series success / fallback log rows show up
-/// under the correct System → Logs filter.
+/// The `LogCategory` of the provider that produced `detail`, so log rows
+/// land under the right System → Logs filter.
 ///
-///   - `detail.id < 0`  → Jikan (the negative `-mal_id` sentinel that
-///     `services::jikan::*` stamps on every response). For a
-///     MAL-sourced series, Kitsu's detail found by MAL id carries the
-///     same sentinel (`fetch_live_detail_for_ids`) and is filed here
-///     too: nothing on the detail tells the two apart.
-///   - `detail.id > 0 && detail.id == tracked.anilist_id` → AniList
-///     (canonical AL response for an AL-tracked series).
-///   - everything else (positive id that doesn't equal the tracked
-///     anilist_id, or any positive id when tracked has no AL id) →
-///     Kitsu, since Kitsu's `to_anime_detail` stamps its own positive
-///     id space which can't collide with AL or MAL.
+/// - `detail.id < 0`: Jikan (the `-mal_id` sentinel). A MAL-sourced
+///   series' Kitsu detail found by MAL id carries the same sentinel and is
+///   filed here too: nothing on the detail tells them apart.
+/// - `detail.id == tracked.anilist_id` (positive): AniList.
+/// - any other positive id: Kitsu, whose ids can't collide with AL's.
 ///
-/// Without this dispatch, every metadata-related log row was filed
-/// under `LogCategory::AniList` even when AL was the unhealthy
-/// provider and Jikan / Kitsu carried the load — making the System →
-/// Logs Jikan/Kitsu filters dead-letter dropdowns and obscuring which
-/// provider was actually responsible for each line during an outage.
-///
-/// **Caller invariant**: `tracked.anilist_id` must be non-zero. The
-/// external-sync normalize pipeline uses `0` as an *intermediate*
-/// sentinel during the MAL→AL merge, but by the time the metadata
-/// sweep reads `tracked.anilist_id` it's been resolved to either a
-/// positive AL id or a negative MAL fallback marker. A zero here
-/// would mis-route an AL canonical response to Kitsu, so the
-/// debug_assert in this function pins the contract.
+/// `tracked.anilist_id` must be non-zero. `0` is external sync's
+/// intermediate state during the MAL→AL merge and would misfile an
+/// AniList answer as Kitsu.
 pub(crate) fn provider_category_for_detail(
     tracked: &series::Series,
     detail: &anilist::AnimeDetail,
@@ -116,22 +90,12 @@ pub(crate) fn provider_category_for_detail(
     }
 }
 
-/// `true` when `detail` is *trustworthy enough to write* to the row
-/// (core metadata, relations, episode cache), even if it isn't the
-/// canonical AL detail. Looser than `is_authoritative_detail` because
-/// it treats Jikan's negative-id fallback (`detail.id = -mal_id`) as
-/// trustworthy — `mal_id` is an exact lookup, not a fuzzy title match,
-/// so the data is correct just from a different provider.
-///
-/// Used so the periodic refresh writes MAL data through during an AL
-/// outage instead of taking the "Preserving cached AniList relations"
-/// branch and pinning every series to whatever stale row was last
-/// written before AL went down.
-///
-/// Kitsu's title-fuzz fallback returns a positive id from Kitsu's own
-/// id space that won't equal `tracked.anilist_id`, so the function
-/// correctly rejects those — that's the sequel-mismatch defense the
-/// `is_authoritative_detail` check was built around, preserved here.
+/// `true` when `detail` may be written to the row (core metadata,
+/// relations, episode cache). Looser than `is_authoritative_detail`: a
+/// MAL detail (`id = -mal_id`) is an exact lookup by id, so the refresh
+/// writes it through during an AniList outage. Kitsu's title-fuzz result
+/// carries a positive Kitsu id that won't equal `tracked.anilist_id`, so
+/// it is still refused (the sequel-mismatch defense).
 fn is_trustworthy_write(tracked: &series::Series, detail: &anilist::AnimeDetail) -> bool {
     if is_authoritative_detail(tracked, detail) {
         return true;
@@ -168,8 +132,7 @@ async fn fetch_live_detail(
 /// alone: the MAL provider, then Kitsu through its MAL mapping. Never
 /// AniList and never a title search, so the answer is the entry with
 /// that id or an error, and its `id` is the MAL sentinel (`-mal_id`)
-/// whichever of the two gave it. For an add that names a MAL id
-/// (`library_add::look_up`).
+/// whichever of the two gave it.
 pub async fn fetch_detail_by_mal_id(mal_id: i64) -> Result<anilist::AnimeDetail, String> {
     fetch_live_detail_for_ids(-mal_id, Some(mal_id), &[], None, true).await
 }
@@ -181,19 +144,14 @@ async fn fetch_live_detail_for_ids(
     episode_count: Option<i32>,
     force_mal_fallback: bool,
 ) -> Result<anilist::AnimeDetail, String> {
-    // Fallback policy: when an entry has a real AniList ID and the user
-    // hasn't explicitly opted into MAL, MAL is only used when AL is
-    // genuinely *down* (5xx, network error, parse failure, etc.). A 429
-    // rate-limit means AL is responding but throttling us — we surface
-    // an Err so the caller can defer-and-retry, preserving AL fidelity
-    // instead of silently substituting MAL data. Persistent rate-limits
-    // are the user's own library not getting fully refreshed; we'd
-    // rather leave the previous AL data in place than overwrite it with
-    // a MAL approximation.
-    // Why each provider gave no answer, in the order they were asked.
-    // When none does, the error is the first one's with the others
-    // after it: reported as the last fallback's alone, an outage of all
-    // three read "Kitsu returned no matching anime".
+    // For an AniList entry (and no forced MAL), MAL stands in only when
+    // AniList is down. A 429 or an active cooldown is an Err for the
+    // caller to retry later: better stale AniList data than a MAL
+    // approximation over it.
+    //
+    // Each provider's failure, in order. The final error leads with the
+    // first, so an outage of all three doesn't read as "Kitsu returned no
+    // matching anime".
     let mut failures: Vec<String> = Vec::new();
     if provider_id > 0 && !force_mal_fallback {
         if anilist::anilist_cooldown_active() {
@@ -248,21 +206,15 @@ async fn fetch_live_detail_for_ids(
             }
         }
 
-        // Kitsu can resolve a MAL id directly via its mappings filter
-        // in one round-trip — try that before the multi-query title-fuzz
-        // path, which costs 1–4 requests and risks a sequel false match.
+        // Kitsu's MAL mapping is one request and exact. Try it before the
+        // title fuzz, which costs 1 to 4 requests and can match a sequel.
         match kitsu::get_anime_detail_by_mal_id(mid).await {
             Ok(Some(mut detail)) => {
-                // A Kitsu detail carries Kitsu's own id, a positive
-                // number. For an entry known by its MAL id alone
-                // (`provider_id` is the `-mal_id` sentinel) the mapping
-                // names the entry MAL itself would have answered for,
-                // so the detail takes that entry's sentinel. Left as it
-                // came, the Kitsu id was stored as `series.anilist_id`
-                // by the refresh and by an add by MAL id, and read from
-                // then on as an AniList id. An AniList entry's fallback
-                // keeps the Kitsu id: it is not that entry's own data,
-                // and the trust checks tell it apart by the id.
+                // For an entry known by its MAL id alone, the detail takes
+                // the `-mal_id` sentinel: left as Kitsu's own positive id,
+                // it would be stored as `series.anilist_id`. An AniList
+                // entry's fallback keeps the Kitsu id so the trust checks
+                // can tell it isn't that entry's own data.
                 if provider_id <= 0 {
                     detail.id = -mid;
                 }
@@ -362,27 +314,21 @@ async fn merge_episode_cache(
     mal_eps: HashMap<i32, jikan::EpisodeInfo>,
     split: i32,
 ) -> Vec<local_metadata::CachedEpisodeMetadata> {
-    // Use the effective count so airing series (episodes=null on AniList)
-    // still get an episode cache built from `nextAiringEpisode - 1`. Without
-    // this, shows like One Piece end up with zero rows in
-    // `series_episode_metadata`, which in turn leaves `episode_monitor_state`
-    // empty and breaks the monitoring UI.
+    // The effective count, so an airing series with no AniList count
+    // (One Piece) still gets rows from `nextAiringEpisode - 1`; without them
+    // monitoring has no episodes.
     let ep_count = detail.effective_episode_count();
 
-    // #303 — Jikan and Kitsu list the MAL entry's episodes. When AniList
-    // split that entry and this is a later part, AniList episode `e` is
-    // the MAL entry's `e + split` (Steel Ball Run 2nd - 3rd STAGE's
-    // episode 1 is MAL 61469's episode 2; read 1:1 it wore 1st STAGE's
-    // title and air date).
+    // Jikan and Kitsu list the MAL entry's episodes. For a later part of
+    // an entry AniList split, AniList episode `e` is MAL's `e + split`
+    // (Steel Ball Run 2nd - 3rd STAGE's episode 1 is MAL 61469's episode 2).
     let mut jikan_eps =
         shift_mal_episodes(mal_eps, split, |e: &mut jikan::EpisodeInfo| &mut e.title);
 
-    // AniList gives a show on a break neither a count nor a next
-    // episode, which read as no episodes at all: the list was built
-    // empty over the one stored, with MAL's list in hand. MAL lists
-    // what has aired, so its last episode is the count. Not Kitsu's
-    // list, which runs past what has aired, and not for an entry that
-    // has not started.
+    // AniList gives a show on a break neither a count nor a next episode.
+    // MAL lists what has aired, so its last episode is the count. Not
+    // Kitsu's list (it runs past what has aired), and not for an entry that
+    // hasn't started.
     let ep_count = if ep_count == 0 && !local_metadata::not_started(&detail.status) {
         jikan_eps
             .keys()
@@ -412,11 +358,9 @@ async fn merge_episode_cache(
     } else {
         HashMap::new()
     };
-    // Say so in System → Logs when Kitsu actually supplies titles. Until
-    // #235 the hand-off from MAL to Kitsu left no trace in the UI, so a
-    // series wearing another provider's titles had no line to explain
-    // it. Quiet when Kitsu had nothing, so relation-tree entries with no
-    // mapping don't spam the log.
+    // Log when Kitsu supplies titles, so a series wearing another
+    // provider's titles has a line explaining it. Quiet when Kitsu had
+    // nothing, so relation entries with no mapping don't spam the log.
     if !kitsu_eps.is_empty() {
         let reason = if force_kitsu_fallback {
             "forced"
@@ -527,15 +471,12 @@ async fn merge_episode_cache(
     merged
 }
 
-/// How far into its MAL entry the AniList entry `anilist_id` starts
-/// (#303): the episodes of the earlier parts AniList split out of the
-/// same MAL entry (`local_metadata::split_prior_episodes`, a cache read
-/// of the relations the refresh has just written), else the library
-/// row's stored split when its relations are a fallback provider's (an
-/// AniList outage replaces them with MAL's, which name no AniList
-/// entry), else 0. A fact about MAL's episode list, so no TVDB
-/// confirmation: Throne of Seal 3's episode 1 is MAL 52684's episode 131
-/// however its releases are numbered.
+/// How far into its MAL entry the AniList entry `anilist_id` starts: the
+/// episodes of the earlier parts AniList split out of the same MAL entry
+/// (`local_metadata::split_prior_episodes`, read from cached relations),
+/// else the library row's stored split when the relations are a fallback
+/// provider's (MAL's name no AniList entry), else 0. A fact about MAL's
+/// episode list, so no TVDB confirmation is needed.
 pub(crate) async fn mal_entry_split(db: &SqlitePool, anilist_id: i64, mal_id: Option<i64>) -> i32 {
     if anilist_id <= 0 {
         return 0;
@@ -554,38 +495,30 @@ pub(crate) async fn mal_entry_split(db: &SqlitePool, anilist_id: i64, mal_id: Op
     }
 }
 
-/// #303 — How long a split MAL entry's stored titles stand before a
-/// refresh asks MAL again: the parts of one entry share the row, and the
-/// 12h refresh would otherwise fetch it twice a day per part.
+/// How long a split MAL entry's stored titles stand before a refresh asks
+/// MAL again. The parts of one entry share the row.
 const MAL_ENTRY_TITLES_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 
-/// The titles a MAL entry's detail carries that are stored, in order:
-/// its romaji title and its English title. Never its synonyms: RSS reads
-/// each stored title as a full alias, and a short synonym ("SBR") inside
-/// any collapsed release title would match it, where AniList's synonyms
-/// only enter the auto-search's extended pass.
+/// The MAL entry titles to store: romaji, then English. Never synonyms:
+/// RSS reads each stored title as a full alias, and a short one ("SBR")
+/// would match inside unrelated release titles.
 fn mal_entry_title_list(detail: &anilist::AnimeDetail) -> Vec<String> {
     vec![detail.title_romaji.clone(), detail.title_english.clone()]
 }
 
-/// #303 — When AniList split the series' MAL entry into several entries
-/// (`mal_entry_titles::is_split_member`, read from the relations the
-/// refresh has just written), store that MAL entry's own titles: release
-/// groups follow the MAL entry, and no AniList part carries its names.
+/// When AniList split the series' MAL entry
+/// (`mal_entry_titles::is_split_member`), store that MAL entry's own
+/// titles: release groups follow the MAL entry, and no AniList part
+/// carries its names.
 ///
-/// - A MAL (Jikan) detail of the entry is its titles already, so they
-///   are stored without a fetch. Such a refresh has replaced the AniList
-///   relations with MAL's, which name no AniList entry, so a row an
-///   earlier AniList refresh stored stands as the proof of the split.
-/// - An AniList detail fetches the MAL entry's titles
-///   (`jikan::get_anime_titles`: the detail cache, else one request)
-///   unless the stored row is younger than
-///   [`MAL_ENTRY_TITLES_MAX_AGE_SECS`].
-/// - Any other detail (Kitsu) means MAL failed moments ago: nothing is
-///   fetched and the stored row stands.
+/// - A MAL detail of the entry already is its titles. Its relations name
+///   no AniList entry, so a row stored by an earlier AniList refresh
+///   stands as proof of the split.
+/// - An AniList detail fetches the titles unless the stored row is
+///   younger than [`MAL_ENTRY_TITLES_MAX_AGE_SECS`].
+/// - Any other detail (Kitsu) means MAL just failed: nothing is fetched.
 ///
-/// Soft throughout: a failed fetch or write is a debug line and the
-/// stored titles stay.
+/// A failed fetch or write is a debug line and the stored titles stay.
 async fn store_split_mal_entry_titles(
     db: &SqlitePool,
     anilist_id: i64,
@@ -680,19 +613,14 @@ async fn cache_provider_detail(
         .await
         .map_err(|e| e.to_string())?;
 
-    // No artwork here: this runs for every entry of a relation tree, and
-    // downloading each one's cover and banner cost 21 MB for one large
-    // franchise. A library series' own art and its relation cards are
-    // cached by the refresh under `series-` keys; an entry outside the
-    // library gets its art when its page is viewed
-    // (`artwork::cache_provider_images_on_view`).
+    // No artwork here: this runs for every entry of a relation tree (21 MB
+    // for one large franchise). An entry outside the library gets its art
+    // when its page is viewed (`artwork::cache_provider_images_on_view`).
     Ok(())
 }
 
-/// `cache_provider_detail` less the episode list: the entry's detail
-/// and its relations. The refresh writes a series' own entry this way
-/// and its episode list once, with the series' own, before the
-/// relation walk.
+/// `cache_provider_detail` without the episode list: the entry's detail
+/// and its relations.
 async fn cache_provider_entry(
     db: &SqlitePool,
     cache_provider_id: i64,
@@ -707,17 +635,13 @@ async fn cache_provider_entry(
 }
 
 /// The cached detail of relation entry `id` when the walk may use it
-/// in place of asking its provider and caching the entry's detail and
-/// episode list again: always
-/// for an entry this sweep cached (`sweep_cached`), and outside a
-/// rebuild for an entry whose cached copy
-/// - is the entry's own, not a fallback provider's answer stored
-///   under its id,
-/// - is younger than [`RELATION_FRESH_SECS`], or
-///   [`FINISHED_RELATION_FRESH_SECS`] once the entry has finished,
+/// instead of asking its provider: always for an entry this sweep cached
+/// (`sweep_cached`), and outside a rebuild for a cached copy that
+/// - is the entry's own, not a fallback provider's answer under its id,
+/// - is younger than [`RELATION_FRESH_SECS`] (or
+///   [`FINISHED_RELATION_FRESH_SECS`] once finished),
 /// - and was cached by a walk, as its episode list shows. A page view
-///   caches an entry's detail alone, without its relations or episode
-///   list, and the offset walks read those relations.
+///   caches the detail alone, without the relations the offset walks read.
 async fn reusable_detail(
     db: &SqlitePool,
     id: i64,
@@ -756,14 +680,10 @@ async fn reusable_detail(
 }
 
 /// Whether entry `id`'s relation rows name a neighbor its cached `copy`
-/// does not. A neighbor's write puts the reverse of its relation into
-/// `id`'s rows (`replace_relations_for_provider`), so such a copy
-/// predates the neighbor (a sequel announced since, for one), and
-/// writing it would drop that edge: the walk asks again instead. A
-/// one-way relation looks the same and costs that entry one request a
-/// sweep, as before reuse. A new entry nothing has written yet is found
-/// only once the copy ages out (Future Seasons refreshes its chains
-/// daily, `future_seasons::refresh_chain`).
+/// does not. A neighbor's write puts the reverse edge into `id`'s rows, so
+/// such a copy predates the neighbor (a newly announced sequel) and
+/// writing it would drop that edge: the walk asks again instead. A one-way
+/// relation looks the same and costs one request a sweep.
 async fn copy_misses_a_neighbor(db: &SqlitePool, id: i64, copy: &anilist::AnimeDetail) -> bool {
     let Ok(rows) = local_metadata::get_relations_for_provider(db, id).await else {
         return true;
@@ -772,10 +692,8 @@ async fn copy_misses_a_neighbor(db: &SqlitePool, id: i64, copy: &anilist::AnimeD
         .any(|row| !copy.relations.iter().any(|rel| rel.id == row.id))
 }
 
-/// #206 — One `AniList` info line when a series takes its
-/// absolute-numbering offset from the vendored anime-relations file
-/// and the stored value changes, so System → Logs shows why a `- 105`
-/// release imports as episode 7.
+/// Logs a series taking its offset from the anime-relations file, so
+/// System → Logs shows why a `- 105` release imports as episode 7.
 pub async fn log_rule_offset(
     db: &SqlitePool,
     tracked: &series::Series,
@@ -816,13 +734,11 @@ pub(crate) enum OffsetPlan {
 /// - A curated rule is written whatever the detail's provider: it does
 ///   not read relations.
 /// - A fallback provider's detail (MAL / Kitsu) replaced the AniList
-///   relation rows the split and the walk read, so it never overwrites
-///   an offset already known: an AniList outage used to reset every
-///   sequel's offset to 0, and a split part's with it.
-/// - An undecided split keeps a stored split (a refresh must not drop
-///   it to the walk for one round), and otherwise stores the walk, as
-///   before #303, so `{episode.absolute}` and a TV sequel's offset are
-///   not held back by mappings that failed to load.
+///   relation rows the split and the walk read, so it never overwrites a
+///   known offset (an AniList outage would reset every sequel to 0).
+/// - An undecided split keeps a stored split, and otherwise stores the
+///   walk, so a TV sequel's offset isn't held back by mappings that
+///   failed to load.
 pub(crate) fn plan_offset_write(
     decision: Option<(i32, anime_relations::OffsetSource)>,
     authoritative_detail: bool,
@@ -840,10 +756,9 @@ pub(crate) fn plan_offset_write(
     }
 }
 
-/// #303 — Say in System → Logs when a series' numbering starts counting
-/// on from the entries AniList split out of its MAL entry: from here on
-/// its releases read absolute only, so a user wondering why `- 01` no
-/// longer matches it has a line to find.
+/// Logs a series starting to count on from the parts AniList split out of
+/// its MAL entry: its releases read absolute only from then on, so this
+/// explains why `- 01` no longer matches.
 pub async fn log_split_offset(db: &SqlitePool, tracked: &series::Series, offset: i32) {
     logger::info(
         db,
@@ -864,15 +779,11 @@ pub async fn log_split_offset(db: &SqlitePool, tracked: &series::Series, offset:
     .await;
 }
 
-/// #303 — Store the split offset for every library series whose stored
-/// offset does not have it yet: a cache-only pass of the decision point's
-/// split step, run once the TVDB mappings are loaded at boot. Without it
-/// an install upgrading with a split part in the library would read that
-/// part's releases the old way, RSS included, until the series' next
-/// metadata refresh. Rows with a curated rule are left to the refresh
-/// (the rule wins there). The episode titles move to the part's own
-/// numbering on that refresh, which has to fetch them. Returns how many
-/// rows changed.
+/// Stores the split offset for every library series that lacks it: a
+/// cache-only pass of the decision point's split step, run at boot once
+/// the TVDB mappings load, so a split part reads its releases right
+/// before its next refresh. Rows with a curated rule are left to the
+/// refresh. Returns how many rows changed.
 pub async fn apply_split_offsets(db: &SqlitePool) -> usize {
     let Ok(rows) = series::get_all(db).await else {
         return 0;
@@ -882,8 +793,7 @@ pub async fn apply_split_offsets(db: &SqlitePool) -> usize {
         if row.anilist_id <= 0 || row.mal_id.is_none_or(|m| m <= 0) {
             continue;
         }
-        // The single decision point: a curated rule outranks a split and
-        // is left to the refresh; only a split it confirms is stored here.
+        // A curated rule outranks a split and is left to the refresh.
         let Some((split, source @ anime_relations::OffsetSource::Split { tvdb_season })) =
             anime_relations::cumulative_prior_episodes(db, row.anilist_id, row.mal_id).await
         else {
@@ -915,14 +825,11 @@ pub async fn apply_split_offsets(db: &SqlitePool) -> usize {
     changed
 }
 
-/// #206 — Make sure a rule's source entry sits in
-/// `provider_metadata_cache`, so the search path can read its titles
-/// (`anime_relations::source_titles`) without touching AniList. The
-/// source is usually already there as a cached PREQUEL, but the rules
-/// exist precisely for the entries AniList does not link (Dragon Ball
-/// Kai for Kai 2014), so this is the one place a missing source is
-/// fetched. Soft-fails: a rate-limited AniList just means no franchise
-/// aliases until the next refresh.
+/// Makes sure a rule's source entry is in `provider_metadata_cache`, so
+/// the search path reads its titles (`anime_relations::source_titles`)
+/// without asking AniList. Rules exist for entries AniList doesn't link
+/// (Dragon Ball Kai for Kai 2014), so the source may not be cached as a
+/// PREQUEL. Soft-fails: no franchise aliases until the next refresh.
 pub async fn hydrate_rule_source(
     db: &SqlitePool,
     series_provider_id: i64,
@@ -966,13 +873,12 @@ pub async fn hydrate_rule_source(
     }
 }
 
-/// Walks and caches the relation tree under `root_provider_id`, whose
-/// own entry the caller has just cached. `sweep_cached` holds the
-/// entries the running sweep has cached (it gains each one cached
-/// here); those, and outside a `rebuild` fresh ones, are read from the
-/// cache instead (`reusable_detail`, `copy_misses_a_neighbor`). Their
-/// relations are walked and written all the same, so the walk reaches
-/// the same entries and leaves the same relation rows.
+/// Walks and caches the relation tree under `root_provider_id`, whose own
+/// entry the caller has just cached. Entries in `sweep_cached` (which
+/// gains each one cached here), and outside a `rebuild` fresh ones, are
+/// read from the cache instead; their relations are still walked and
+/// written, so the walk leaves the same relation rows. Returns false when
+/// some relative couldn't be read.
 async fn hydrate_relation_tree(
     db: &SqlitePool,
     root_provider_id: i64,
@@ -982,28 +888,16 @@ async fn hydrate_relation_tree(
     rebuild: bool,
     sweep_cached: &mut HashSet<i64>,
 ) -> bool {
-    // Trees stay strictly separate. AL mode walks AL's relation graph
-    // (positive AL IDs only); MAL mode walks MAL's, where Jikan stamps
-    // each card with `id = -mal_id` as a "no AL mapping" sentinel. Mode
-    // is determined by which provider gave us the root: positive root
-    // detail id = AL, negative = MAL fallback (or user opted into MAL).
-    // We never interleave the two — a MAL fallback mid-walk would
-    // pollute AL's graph with MAL-only siblings (e.g. JoJo Part 6 is 3
-    // entries on MAL but 2 on AL).
-    //
-    // Rate-limited AL relations defer-and-retry within the walk, but we
-    // never substitute MAL on rate-limit; "MAL only when AL is down"
-    // means non-rate-limit errors (5xx/network), which fetch_live_detail
-    // already handles inline before this walker is even called.
+    // The AniList and MAL trees are never mixed: the root's provider picks
+    // the mode (positive id AniList, negative MAL), and MAL entries in an
+    // AniList walk would add MAL-only siblings (JoJo Part 6 is 3 entries on
+    // MAL, 2 on AniList). Rate-limited AniList relations are deferred and
+    // retried, never replaced by MAL.
     const MAX_AL_RETRY_ROUNDS: usize = 3;
     const COOLDOWN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-    // Hard ceiling on total cooldown waits across all retry rounds for
-    // a single hydration. With MAX_AL_RETRY_ROUNDS=3 and AniList's
-    // 300s ANILIST_COOLDOWN_MAX, the worst-case naïve wait is ~15
-    // minutes — long enough that a manual rebuild click feels broken
-    // during a sustained AL outage. Cap at 5 minutes total so the
-    // request returns predictably; remaining deferred relations get
-    // picked up by the next periodic refresh.
+    // Cap on cooldown waits across all retry rounds of one walk. Uncapped,
+    // three rounds of AniList's 300 s cooldown could hold a manual rebuild
+    // for 15 minutes. What is left goes to the next refresh.
     const MAX_HYDRATION_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(300);
 
     if root_provider_id == 0 {
@@ -1011,9 +905,8 @@ async fn hydrate_relation_tree(
     }
 
     let mal_mode = force_mal_fallback || root_detail.id < 0;
-    // False once a relative could not be read from the provider the
-    // walk is on: the relation rows are then short of the tree, and so
-    // is anything summed over them.
+    // False once a relative couldn't be read: the relation rows (and any
+    // offset summed over them) are then short of the tree.
     let mut whole = true;
 
     let mut seen: HashSet<i64> = HashSet::new();
@@ -1027,10 +920,9 @@ async fn hydrate_relation_tree(
 
     loop {
         // Ids already sent in a batch this round. The batch runs when the
-        // walk reaches an id not yet in it, so each BFS level's ids go in
-        // `Page(media(id_in:[]))` requests and the per-id fetch below is
-        // a DETAIL_CACHE hit. (It used to run once before the round, when
-        // the queue held only the root, so every relation cost a request.)
+        // walk reaches an id not yet in it, so each BFS level goes out in
+        // `Page(media(id_in:[]))` requests and the per-id fetch below is a
+        // DETAIL_CACHE hit.
         let mut prefetched: HashSet<i64> = HashSet::new();
         // Details of prefetched ids the walk reads from the cache
         // (`reusable_detail`), taken out of the batch. At most one level.
@@ -1074,10 +966,8 @@ async fn hydrate_relation_tree(
                 if !pending_ids.is_empty()
                     && let Err(e) = anilist::get_anime_details_batch(&pending_ids).await
                 {
-                    // Best-effort prefetch: a failure here just means
-                    // the per-id loop below pays the historical cost.
-                    // Cooldown / 429 has been recorded by the batch
-                    // helper already; the per-id loop will defer too.
+                    // Best-effort: the per-id loop below still fetches,
+                    // and defers on a cooldown the batch recorded.
                     tracing::debug!(
                         target: "ryokan::metadata_sync",
                         error = %e,
@@ -1119,9 +1009,7 @@ async fn hydrate_relation_tree(
                 {
                     Ok(detail) => (Cow::Owned(detail), true),
                     Err(err) => {
-                        // Only AL rate-limits are worth retrying. MAL
-                        // failures or genuine AL-down errors are already
-                        // terminal by the time this returns.
+                        // Only AniList rate limits are worth retrying.
                         if anilist::is_rate_limit_error(&err) && !mal_mode {
                             deferred.push_back((provider_id, mal_id));
                         } else {
@@ -1132,13 +1020,11 @@ async fn hydrate_relation_tree(
                 }
             };
 
-            // On AniList's tree, an answer that is not AniList's: it
-            // failed for this one entry and MAL or Kitsu stood in. The
-            // answer's relations are that provider's, which name no
-            // AniList entry, so written under the AniList id they cut
-            // every walk through this entry short (a third season's
-            // offset fell to the second's count alone). An AniList
-            // copy already cached stays, relations and all.
+            // On AniList's tree, MAL or Kitsu stood in for this entry. Its
+            // relations name no AniList entry, so written under the
+            // AniList id they would cut every walk through it short (a
+            // third season's offset fell to the second's count). An
+            // AniList copy already cached stays.
             if fetched && !mal_mode && provider_id > 0 && detail.id != provider_id {
                 whole = false;
                 let own_copy = metadata_cache::get_by_provider_id(db, provider_id)
@@ -1161,11 +1047,10 @@ async fn hydrate_relation_tree(
                     sweep_cached.insert(provider_id);
                 }
             } else if provider_id != root_provider_id {
-                // Its relations are written all the same, in the walk's
-                // order: writing an entry's relations drops the reverse
-                // edges its neighbors wrote into its rows (a side story
-                // naming the root as its parent), and only the neighbor
-                // writing its own puts them back.
+                // Relations are written anyway, in walk order: writing an
+                // entry's relations drops the reverse edges its neighbors
+                // wrote into its rows, and only the neighbor writing its own
+                // puts them back.
                 let _ =
                     local_metadata::replace_relations_for_provider(db, provider_id, &detail).await;
             }
@@ -1187,10 +1072,7 @@ async fn hydrate_relation_tree(
 
         let wait_budget_exhausted = total_cooldown_wait >= MAX_HYDRATION_WAIT_TOTAL;
         if deferred.is_empty() || al_round >= MAX_AL_RETRY_ROUNDS || wait_budget_exhausted {
-            // Anything still deferred after the retry budget is left out
-            // of this sweep's cache — the next periodic refresh picks it
-            // up. We don't substitute MAL on rate-limit (would mix trees
-            // and downgrade fidelity).
+            // Whatever is still deferred waits for the next refresh.
             if !deferred.is_empty() {
                 whole = false;
                 tracing::warn!(
@@ -1211,10 +1093,7 @@ async fn hydrate_relation_tree(
         let wait_start = std::time::Instant::now();
         let remaining_budget = MAX_HYDRATION_WAIT_TOTAL.saturating_sub(total_cooldown_wait);
         while anilist::anilist_cooldown_active() {
-            // Stop polling if the per-hydration wait budget is exhausted —
-            // the next iteration of the outer loop will drop the
-            // remaining deferred and exit. Without this guard a
-            // pathological AL outage could pin the sweep for ~15 min.
+            // Budget spent: the outer loop drops what is deferred.
             if wait_start.elapsed() >= remaining_budget {
                 break;
             }
@@ -1241,15 +1120,10 @@ async fn refresh_series_metadata_inner(
     let authoritative_detail = is_authoritative_detail(tracked, &detail);
     let trustworthy_write = is_trustworthy_write(tracked, &detail);
 
-    // The manual rebuild promises a re-fetch, so drop this series' Jikan
-    // episode cache before the merges below read it. Without this a
-    // `__RYOKAN_EMPTY__` row left by an empty or cold Tenrai answer
-    // survived every rebuild for its 7-day TTL and kept the Kitsu
-    // fallback in charge of the titles (#235). Relations hydrated below
-    // stay cache-driven: one Tenrai episodes request per tracked series
-    // per rebuild, paced by the sweep's inter-series delay. Kitsu's
-    // remembered mapping answer for the MAL id goes too, so a mapping
-    // Kitsu added since its "no mapping" is found.
+    // The manual rebuild promises a re-fetch: drop this series' Jikan
+    // episode cache (a `__RYOKAN_EMPTY__` row would otherwise stand for its
+    // 7-day TTL) and Kitsu's remembered mapping answer. Relatives stay
+    // cache-driven.
     if allow_degraded_cache_rebuild && let Some(mid) = detail.id_mal.filter(|m| *m > 0) {
         kitsu::forget_mal_mapping(mid);
         if let Err(err) = jikan::invalidate_episode_cache(db, mid).await {
@@ -1262,9 +1136,8 @@ async fn refresh_series_metadata_inner(
         }
     }
 
-    // The fresh fetch covers the series' images too: their hosts are
-    // asked again below, whatever time they gave for which an image
-    // stays fresh. An unchanged image is still not downloaded.
+    // The rebuild re-asks the image hosts too, ignoring their freshness
+    // times. An unchanged image is still not downloaded.
     if allow_degraded_cache_rebuild
         && let Err(err) = artwork_cache::ask_again_for_series(db, tracked.id).await
     {
@@ -1282,21 +1155,15 @@ async fn refresh_series_metadata_inner(
         .map(|cfg| cfg.force_kitsu_fallback)
         .unwrap_or(false);
 
-    // The id the row is held under, which a refresh never changes
-    // (`series::refresh_core_metadata` does not write the column): an
-    // AniList row takes only its own entry's detail as authoritative,
-    // and a MAL-sourced row stays `-mal_id` until `series::upsert`
-    // promotes it. Everything below is cached under this id. It used
-    // to be `detail.id` for an authoritative detail, which for a
-    // MAL-sourced row was whatever answered, Kitsu's own id included.
+    // The id the row is held under, which a refresh never changes: a
+    // MAL-sourced row stays `-mal_id` until `series::upsert` promotes it.
+    // Everything below is cached under this id, never `detail.id` (which
+    // could be Kitsu's own).
     let stored_anilist_id = tracked.anilist_id;
 
-    // The rebuild also writes a fallback provider's answer that is not
-    // the series' own detail, when it was looked up by the series' MAL
-    // id. Never Kitsu's title search: the rebuild flag used to let that
-    // through whole, and the match (a sequel, the specials) replaced
-    // the row's title, format and count, its relations, and the
-    // AniList entry's cached copy.
+    // The rebuild also writes a fallback answer looked up by the series'
+    // MAL id. Never Kitsu's title search, whose match (a sequel, the
+    // specials) would replace the row's title, count and relations.
     let exact_fallback = answers_for_mal_id(tracked, &detail);
     if trustworthy_write || (allow_degraded_cache_rebuild && exact_fallback) {
         let primary_title = if !detail.title_english.trim().is_empty() {
@@ -1332,11 +1199,8 @@ async fn refresh_series_metadata_inner(
             .await
             .map_err(|e| e.to_string())?;
 
-        // #62 — extract genres into the per-row side table for
-        // the library filter. Best-effort: a write failure here logs
-        // but doesn't fail the whole metadata refresh — the cache
-        // upsert above is the canonical source and the side table
-        // can be rebuilt from it on the next tick.
+        // Genres for the library filter. Best-effort: the cache above is
+        // the source, and the next refresh rewrites this.
         if let Err(e) =
             crate::models::series_genres::replace_for_series(db, tracked.id, &detail.genres).await
         {
@@ -1369,12 +1233,9 @@ async fn refresh_series_metadata_inner(
         if stored_anilist_id != 0 {
             cache_provider_entry(db, stored_anilist_id, &detail).await?;
         }
-        // One build for the entry's list and the series' own, before
-        // the walk. The walk asks Tenrai for each relative it caches,
-        // and a 429 there arms the Jikan cooldown: a list asked after
-        // it came back empty for a series added a moment ago, whose
-        // titles then waited for the next refresh. Written now, the
-        // rows are what the series page reads while the walk runs.
+        // Built before the walk: the walk asks Tenrai for each relative,
+        // and a 429 there arms the Jikan cooldown, which would leave a new
+        // series' list empty until the next refresh.
         let mal_eps = fetch_mal_episodes(db, &detail).await;
         let split = mal_entry_split(db, stored_anilist_id, detail.id_mal).await;
         let merged =
@@ -1399,35 +1260,18 @@ async fn refresh_series_metadata_inner(
         )
         .await;
 
-        // #30 — With the franchise graph freshly cached, walk the PREQUEL
-        // chain and store the cumulative prior-cour episode count on
-        // the series row. Search reads this at query time to match
-        // absolute-numbered Nyaa titles against relative-numbered AL
-        // episodes. Must run AFTER hydrate_relation_tree so the cache
-        // covers the whole chain, not just the immediate neighbors.
-        //
-        // #206 — A curated anime-relations rule for this entry wins
-        // over the walk; see `services::anime_relations`.
-        //
-        // #303 — A split of the series' own MAL entry comes between the
-        // two (`OffsetSource::Split`); `None` means the TVDB mappings
-        // that confirm a split are not loaded yet, and the stored offset
-        // stands until a refresh can decide.
+        // The absolute-numbering offset (rule, then split, then PREQUEL
+        // walk). After `hydrate_relation_tree`, so the cache covers the
+        // whole chain. `None`: a split was found but the TVDB mappings that
+        // confirm it aren't loaded.
         let decision = anime_relations::cumulative_prior_episodes(
             db,
             stored_anilist_id,
             detail.id_mal.or(tracked.mal_id),
         )
         .await;
-        // Known once a curated rule or an authoritative AniList detail
-        // produced it; a fallback provider's walk sees no relations and
-        // would stamp a wrong zero as final.
-        //
-        // A fallback detail's relations are the fallback's own (they
-        // replaced the AniList rows above), so its walk is not allowed
-        // to overwrite an offset an AniList refresh already settled: an
-        // AniList outage used to reset every sequel's offset to 0, and a
-        // split sibling's with it.
+        // A fallback detail's relations replaced the AniList rows above,
+        // so its walk must not overwrite an offset already known.
         let stored_known = series::absolute_offset_if_known(db, tracked.id)
             .await
             .ok()
@@ -1435,9 +1279,7 @@ async fn refresh_series_metadata_inner(
             .is_some();
         let stored_split = numbering::OffsetSource::from_str(&tracked.cumulative_offset_source)
             == numbering::OffsetSource::Split;
-        // The same holds for a tree a relative is missing from: the
-        // split and the walk sum over relation rows that are short of
-        // it, and their answer does not replace a known offset.
+        // Likewise for a tree missing a relative: the sums come up short.
         let offset_authoritative = authoritative_detail && whole_tree;
         let write =
             match plan_offset_write(decision, offset_authoritative, stored_known, stored_split) {
@@ -1482,9 +1324,7 @@ async fn refresh_series_metadata_inner(
             }
         }
 
-        // #303 — A part of a split MAL entry keeps that entry's titles,
-        // the names release groups use. After the relations writes
-        // above, which `is_split_member` reads.
+        // After the relation writes above, which `is_split_member` reads.
         store_split_mal_entry_titles(
             db,
             stored_anilist_id,
@@ -1494,11 +1334,9 @@ async fn refresh_series_metadata_inner(
         )
         .await;
 
-        // #303 — The walk and the offset step can move the split the
-        // list was built at: a third part of a split MAL entry counts
-        // its first part only once the walk has cached the second
-        // part's relations. Renumbered from the MAL list in hand, with
-        // no request.
+        // The walk can move the split the list was built at (a third part
+        // counts the first only once the second's relations are cached).
+        // Renumbered from the MAL list in hand, with no request.
         let split_now = mal_entry_split(db, stored_anilist_id, detail.id_mal).await;
         if split_now != split {
             let merged =
@@ -1540,11 +1378,9 @@ async fn refresh_series_metadata_inner(
             ),
         )
         .await;
-        // The episode list is rebuilt only from the series' own entry
-        // under another provider's name. A title match's list is that
-        // match's: its count, and no title or air date, since it has
-        // no MAL id to ask for them. It replaced the stored list, and
-        // Missing and Future Episodes are decided from those dates.
+        // Rebuild the episode list only from the series' own entry under
+        // another provider. A title match's list is some other entry's,
+        // and Missing / Future Episodes are decided from its dates.
         if exact_fallback {
             let merged =
                 build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
@@ -1570,9 +1406,8 @@ async fn write_own_episode_lists(
     merged: &[local_metadata::CachedEpisodeMetadata],
     sweep_cached: &mut HashSet<i64>,
 ) -> Result<(), String> {
-    // No count from the detail and no list from MAL: nothing is known,
-    // which is no reason to drop the list stored before. Monitoring
-    // counts a series with no count by that list.
+    // Nothing known is no reason to drop the stored list: monitoring
+    // counts a series with no count by it.
     if merged.is_empty() && count_unknown(detail) {
         return Ok(());
     }
@@ -1613,45 +1448,24 @@ pub async fn refresh_series_metadata(
     refresh_series_metadata_inner(db, tracked, force_mal_fallback, false, &mut HashSet::new()).await
 }
 
-/// Shared sweep driver for the manual rebuild and the periodic refresh.
-/// `rebuild_artifacts = true` runs the full rebuild path (re-derives
-/// episode metadata, artwork, etc. via refresh_series_metadata_inner's
-/// `rebuild` flag); `false` runs the lighter periodic refresh.
+/// Sweep driver for the manual rebuild (`rebuild_artifacts`) and the
+/// periodic refresh.
 ///
-/// Defer-and-retry policy: when a series is rate-limited by AniList,
-/// it's parked in `deferred` instead of counted as `failed`. After the
-/// main pass completes, the helper waits for the AniList cooldown to
-/// clear and re-runs the deferred series. This is what makes the
-/// manual rebuild button do what its name promises — a sweep that hits
-/// rate limiting won't leave the user with stale or substituted data
-/// for half their library; it'll finish what it started.
-///
-/// Bounded by `MAX_RETRY_ROUNDS` so a sustained AniList outage doesn't
-/// pin the sweep forever; anything still deferred at the end counts as
-/// failed and the next periodic refresh will pick it up.
+/// A series AniList rate-limits is deferred, not failed: after the main
+/// pass the sweep waits out the cooldown and retries, up to
+/// `MAX_RETRY_ROUNDS`. Anything still deferred then counts as failed.
 async fn run_metadata_sweep(
     db: &SqlitePool,
     rebuild_artifacts: bool,
 ) -> Result<(usize, usize), String> {
     const MAX_RETRY_ROUNDS: usize = 3;
     const COOLDOWN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-    // Inter-series spacing: AniList allows 30 req/min for anonymous
-    // clients, but in practice sustained bursts trip rate limits
-    // even when the per-minute average is low. A 1-second sleep
-    // between iterations paces the sweep at ~50 req/min worst-case
-    // (one request every 1 + call-duration seconds, where the call
-    // itself takes 0.5–2s for a typical entry), which empirically
-    // stays under the rate limit on a small library.
+    // Sustained bursts trip AniList's rate limit even under its per-minute
+    // average; a second between series has stayed under it in practice.
     const INTER_SERIES_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-    // Hard ceiling on total cooldown waits across all retry rounds for
-    // a single sweep. Without this, a sustained AL outage where
-    // concurrent callers (library page renders, RSS-driven scoring,
-    // transitive relation walks) keep observing 5xx responses
-    // re-arms the cooldown every ~60s — faster than the poll
-    // interval clears it — so the inner wait loop spins forever and
-    // the manual `metadata_rebuild` task row stays at status='running'
-    // until the process restarts. Mirrors the matching cap in
-    // `hydrate_relation_tree`.
+    // Cap on cooldown waits across all retry rounds. In a sustained
+    // outage other callers re-arm the cooldown faster than it clears, and
+    // the wait would never end.
     const MAX_COOLDOWN_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(300);
 
     let sweep_label = if rebuild_artifacts {
@@ -1695,20 +1509,15 @@ async fn run_metadata_sweep(
     let mut failed = 0usize;
     let mut deferred: Vec<series::Series> = Vec::new();
     // Entries cached so far in this sweep, so an entry several series'
-    // trees share is cached once (a sweep of a 49-series library made
-    // 1,118 visits to 688 entries).
+    // trees share is cached once.
     let mut sweep_cached: HashSet<i64> = HashSet::new();
 
     let should_defer = |tracked: &series::Series| -> bool {
         anilist::anilist_cooldown_active() && tracked.anilist_id > 0 && !force_mal_fallback
     };
 
-    // ── Main pass ────────────────────────────────────────────────────────
     let total = tracked.len();
     for (idx, tracked) in tracked.into_iter().enumerate() {
-        // Pre-check: if AL cooldown is already active, don't burn the
-        // call — defer immediately. (Saves a guaranteed-to-fail HTTP
-        // round trip per series.)
         if should_defer(&tracked) {
             deferred.push(tracked);
             if idx + 1 < total {
@@ -1742,9 +1551,7 @@ async fn run_metadata_sweep(
                 }
             }
             Err(err) => {
-                // Post-check: this call may have been the 429 that just
-                // tripped the cooldown. If so, defer instead of failing
-                // so the retry round picks it up.
+                // This call may have been the 429 that armed the cooldown.
                 if should_defer(&tracked) {
                     deferred.push(tracked);
                 } else {
@@ -1764,7 +1571,6 @@ async fn run_metadata_sweep(
         }
     }
 
-    // ── Retry rounds for deferred series ─────────────────────────────────
     let mut round = 0;
     let mut total_cooldown_wait = std::time::Duration::ZERO;
     while !deferred.is_empty() && round < MAX_RETRY_ROUNDS {
@@ -1856,9 +1662,6 @@ async fn run_metadata_sweep(
         round += 1;
     }
 
-    // Anything still deferred after MAX_RETRY_ROUNDS counts as failed —
-    // at that point AniList is sustainedly unavailable and we should
-    // surface that rather than spin. Next periodic refresh will pick it up.
     if !deferred.is_empty() {
         failed += deferred.len();
         for tracked in &deferred {
@@ -1875,8 +1678,7 @@ async fn run_metadata_sweep(
         }
     }
 
-    // Match the previous summary-log behaviour: rebuild always logs;
-    // refresh only logs when something happened.
+    // A rebuild always logs a summary; a refresh only when it did something.
     if rebuild_artifacts || succeeded > 0 || failed > 0 {
         let detail = if rebuild_artifacts {
             format!("rebuilt={}, skipped=0, failed={}", succeeded, failed)
@@ -1901,9 +1703,7 @@ pub async fn rebuild_cached_metadata_for_all(
     db: &SqlitePool,
 ) -> Result<(usize, usize, usize), String> {
     let (rebuilt, failed) = run_metadata_sweep(db, true).await?;
-    // The middle "skipped" counter has been zero for a while — the
-    // sweep doesn't have a "skip without trying" branch — but the
-    // tuple shape is part of the handler contract so keep it.
+    // "Skipped" is always 0; the tuple shape is the handler's contract.
     Ok((rebuilt, 0, failed))
 }
 
@@ -1916,7 +1716,7 @@ pub async fn refresh_all_series_metadata(db: &SqlitePool) -> Result<(usize, usiz
 mod tests {
     use super::*;
 
-    /// #303: the refresh writer's rule. A rule always writes; a fallback
+    /// The refresh writer's rule. A rule always writes; a fallback
     /// detail never overwrites a known offset; an undecided split keeps a
     /// stored split and otherwise stores the walk.
     #[test]
@@ -1988,7 +1788,7 @@ mod tests {
         assert_eq!(mal_entry_split(&db, -61469, Some(61469)).await, 0);
     }
 
-    /// #303: the boot pass stores a confirmed split for a series written
+    /// The boot pass stores a confirmed split for a series written
     /// before the source existed, and leaves an unconfirmed one alone.
     #[tokio::test]
     async fn apply_split_offsets_stores_a_confirmed_split_only() {
@@ -2036,7 +1836,7 @@ mod tests {
         assert_eq!(apply_split_offsets(&db).await, 0);
     }
 
-    /// #303: a split part stores its MAL entry's romaji and English
+    /// A split part stores its MAL entry's romaji and English
     /// titles, never its synonyms. An AniList refresh fetches them (here
     /// from the seeded Jikan detail cache, so nothing reaches the network)
     /// at most once a week; a MAL detail is stored as it is; a Kitsu
@@ -2134,7 +1934,7 @@ mod tests {
         jikan::clear_detail_cache_entry_for_tests(MAL).await;
     }
 
-    /// #303: a split part reads the MAL entry's episode `e + split` as
+    /// A split part reads the MAL entry's episode `e + split` as
     /// its episode `e`; the earlier parts' episodes drop out.
     #[test]
     fn mal_episodes_shift_into_a_split_part_numbering() {
@@ -2216,9 +2016,8 @@ mod tests {
             .collect()
     }
 
-    /// AniList drops `nextAiringEpisode` for a show on a break while
-    /// its count stays null. The count then read as zero and the list
-    /// was built empty, with MAL's twenty episodes in hand.
+    /// A show on a break has no count and no `nextAiringEpisode`: MAL's
+    /// list gives the count.
     #[tokio::test]
     async fn an_entry_with_no_count_takes_the_episodes_mal_lists() {
         let db = crate::test_support::in_memory_pool().await;
@@ -2316,19 +2115,15 @@ mod tests {
         }
     }
 
-    // ── is_authoritative_detail ──────────────────────────────────────
-
     #[test]
     fn a_mal_sourced_row_takes_only_a_mal_entry_detail_as_its_own() {
-        // `series.anilist_id = -mal_id`: MAL's detail carries the same
-        // sentinel, and so does Kitsu's when it was found through the
-        // MAL id mapping (`fetch_live_detail_for_ids` restamps it).
+        // A MAL-sourced row: MAL's detail and Kitsu's (found by MAL id)
+        // both carry the `-mal_id` sentinel.
         let tracked = series_fixture(-12345);
         assert!(is_authoritative_detail(&tracked, &detail_fixture(-12345)));
 
-        // Kitsu's title search answers under Kitsu's own positive id.
-        // It is a fuzzy match, and it used to be written over the row
-        // with its id stored as the row's AniList id.
+        // Kitsu's title search answers under Kitsu's own positive id: a
+        // fuzzy match, never the row's own.
         let fuzzy = detail_fixture(4242);
         assert!(!is_authoritative_detail(&tracked, &fuzzy));
         assert!(!is_trustworthy_write(&tracked, &fuzzy));
@@ -2348,9 +2143,7 @@ mod tests {
 
     #[test]
     fn detail_with_mismatched_id_is_not_authoritative() {
-        // Title-fuzz fallback path (Kitsu by titles) can return a
-        // sequel — same name, different id. Reject it so the caller
-        // doesn't overwrite the canonical row's metadata.
+        // Kitsu's title fuzz can return a sequel: same name, other id.
         let tracked = series_fixture(1234);
         let detail = detail_fixture(9999);
         assert!(!is_authoritative_detail(&tracked, &detail));
@@ -2358,34 +2151,19 @@ mod tests {
 
     #[test]
     fn detail_with_zero_id_is_not_authoritative_for_real_al_series() {
-        // Some upstreams return an empty result with id=0 — explicitly
-        // rejected even when tracked is a real positive-id AL series.
+        // An empty answer with id 0 is rejected.
         let tracked = series_fixture(1234);
         let detail = detail_fixture(0);
         assert!(!is_authoritative_detail(&tracked, &detail));
     }
 
-    // ── is_trustworthy_write ─────────────────────────────────────────
-
-    /// Regression for the 2026-04-28 AL outage. When AL is Unavailable
-    /// and Jikan succeeds, `fetch_live_detail` returns an `AnimeDetail`
-    /// whose id is the negative MAL sentinel (`-mal_id`).
-    /// `is_authoritative_detail` correctly rejects these (so the row's
-    /// `anilist_id` column doesn't get clobbered with the negative
-    /// sentinel), but the looser `is_trustworthy_write` accepts them
-    /// so the periodic refresh writes the MAL data through instead of
-    /// leaving the user's row pinned to whatever stale data was
-    /// written before AL went down.
+    /// During an AniList outage a MAL detail (`id = -mal_id`) is not
+    /// authoritative for an AniList row, but is still written through.
     #[test]
     fn negative_id_jikan_fallback_is_trustworthy_for_write() {
         let tracked = series_fixture(1234);
-        // Detail from a Jikan fallback during AL outage — id = -mal_id.
         let detail = detail_fixture(-5678);
-        // Strict authoritative check still rejects (the row's anilist_id
-        // column should NOT be overwritten with -5678).
         assert!(!is_authoritative_detail(&tracked, &detail));
-        // But the looser write gate accepts it so the data lands in
-        // metadata_cache + relations + episode rows.
         assert!(
             is_trustworthy_write(&tracked, &detail),
             "MAL fallback (exact mal_id lookup, not fuzzy) must be \
@@ -2393,11 +2171,8 @@ mod tests {
         );
     }
 
-    // ── provider_category_for_detail ─────────────────────────────────
-
     #[test]
     fn provider_category_routes_negative_id_to_jikan() {
-        // -mal_id sentinel from a Jikan/MAL fallback during AL outage.
         let tracked = series_fixture(1234);
         let detail = detail_fixture(-5678);
         assert_eq!(
@@ -2418,8 +2193,7 @@ mod tests {
 
     #[test]
     fn provider_category_routes_mismatched_positive_id_to_kitsu() {
-        // Kitsu's title-fuzz / by-mal-id paths stamp Kitsu's own id
-        // space — positive but not equal to tracked.anilist_id.
+        // Kitsu's own id: positive, not equal to tracked.anilist_id.
         let tracked = series_fixture(1234);
         let detail = detail_fixture(9999);
         assert_eq!(
@@ -2430,8 +2204,7 @@ mod tests {
 
     #[test]
     fn provider_category_for_mal_only_series_uses_jikan() {
-        // MAL-only tracked series (anilist_id <= 0) with the matching
-        // negative sentinel back from Jikan still routes to Jikan.
+        // A MAL-only series with its own sentinel back still routes to Jikan.
         let tracked = series_fixture(-12345);
         let detail = detail_fixture(-12345);
         assert_eq!(
@@ -2442,11 +2215,8 @@ mod tests {
 
     #[test]
     fn provider_category_for_zero_id_routes_to_kitsu_not_jikan() {
-        // Pin the `detail.id < 0` sign-boundary at line 62. Mutating to
-        // `<=` would route id=0 to Jikan instead of falling through to
-        // Kitsu — wrong because id=0 isn't the negative-mal_id sentinel
-        // Jikan responses use, it's an empty / sentinel-error value
-        // from a provider that doesn't fit either AL or MAL shape.
+        // Pins the `detail.id < 0` boundary: id 0 is an empty answer, not
+        // the MAL sentinel, so it must not route to Jikan.
         let tracked = series_fixture(1234);
         let detail = detail_fixture(0);
         assert_eq!(
@@ -2458,12 +2228,10 @@ mod tests {
 
     #[test]
     fn is_trustworthy_write_rejects_zero_id_detail() {
-        // Pin the `detail.id < 0` sign-boundary at line 91. Mutating to
-        // `<=` would treat id=0 as trustworthy and write zeroed-out
-        // metadata over a real series row.
+        // Pins the `detail.id < 0` boundary: id 0 must not be written over
+        // a real row.
         let tracked = series_fixture(1234);
         let detail = detail_fixture(0);
-        // Sanity: not authoritative (already pinned by an earlier test).
         assert!(!is_authoritative_detail(&tracked, &detail));
         assert!(
             !is_trustworthy_write(&tracked, &detail),
@@ -2471,11 +2239,8 @@ mod tests {
         );
     }
 
-    /// Kitsu's title-fuzz fallback (the multi-query path used when the
-    /// series has no MAL id) returns a positive id from Kitsu's own id
-    /// space. If that id differs from tracked.anilist_id, the match
-    /// could be a sequel — silently overwriting the row's metadata
-    /// would corrupt it. Both gates must reject this case.
+    /// Kitsu's title-fuzz result carries Kitsu's own positive id and may
+    /// be a sequel: both gates reject it.
     #[test]
     fn kitsu_title_fuzz_mismatched_id_is_not_trustworthy() {
         let tracked = series_fixture(1234);
@@ -2487,8 +2252,6 @@ mod tests {
              risk — must not overwrite the row"
         );
     }
-
-    // ── title_candidates_for_series ──────────────────────────────────
 
     #[test]
     fn title_candidates_drop_empty_and_whitespace_entries() {
@@ -2503,19 +2266,13 @@ mod tests {
 
     #[test]
     fn title_candidates_returns_empty_when_all_titles_blank() {
-        // No fuzz-match seed available — caller is expected to skip
-        // the title-fuzz path entirely on an empty list.
         let s = series_fixture(1);
         assert!(title_candidates_for_series(&s).is_empty());
     }
 
-    // ── episode_needs_kitsu_backfill ─────────────────────────────────
-
     #[test]
     fn episode_needs_kitsu_backfill_short_circuits_for_single_episode() {
-        // ep_count <= 1 → never need Kitsu (movies, OVAs, etc. don't
-        // need per-episode title backfill). The closure is never even
-        // consulted; we mark it `unreachable!` to prove that.
+        // A one-episode entry never needs Kitsu; the closure isn't called.
         assert!(!episode_needs_kitsu_backfill(0, |_| unreachable!()));
         assert!(!episode_needs_kitsu_backfill(1, |_| unreachable!()));
     }
@@ -2528,7 +2285,6 @@ mod tests {
 
     #[test]
     fn episode_needs_kitsu_backfill_true_when_any_title_missing() {
-        // Episode 7 missing a title → fall back to Kitsu.
         let result = episode_needs_kitsu_backfill(12, |n| n != 7);
         assert!(result);
     }
@@ -2539,13 +2295,8 @@ mod tests {
         assert!(result);
     }
 
-    // ── run_metadata_sweep / refresh_all_series_metadata ─────────────
-
     #[tokio::test]
     async fn refresh_all_series_metadata_returns_zero_zero_on_empty_db() {
-        // No series rows → run_metadata_sweep iterates an empty list
-        // and returns (0 refreshed, 0 failed). The shape of the tuple
-        // is part of the handler contract for `system::api_metadata_refresh`.
         let db = crate::test_support::in_memory_pool().await;
         let (refreshed, failed) = refresh_all_series_metadata(&db)
             .await
@@ -2556,11 +2307,8 @@ mod tests {
 
     #[tokio::test]
     async fn sweeps_report_already_running_while_the_lock_is_held() {
-        // #235: two rebuild sweeps ran over the same series two
-        // seconds apart. Both entry points now share
-        // `METADATA_SWEEP_LOCK` with the `try_lock` shape the other
-        // supervised tasks use, so the second caller gets a readable
-        // Err instead of a duplicate sweep.
+        // Both entry points share `METADATA_SWEEP_LOCK`: a second caller
+        // gets a readable Err instead of a duplicate sweep.
         let db = crate::test_support::in_memory_pool().await;
         let guard = METADATA_SWEEP_LOCK.lock().await;
         let err = refresh_all_series_metadata(&db)
@@ -2578,9 +2326,6 @@ mod tests {
 
     #[tokio::test]
     async fn rebuild_cached_metadata_for_all_returns_triple_zero_on_empty_db() {
-        // Three-tuple shape (rebuilt, skipped, failed) — kept for
-        // handler contract even though the middle slot has been
-        // hard-coded zero since the sweep refactor.
         let db = crate::test_support::in_memory_pool().await;
         let (rebuilt, skipped, failed) = rebuild_cached_metadata_for_all(&db)
             .await

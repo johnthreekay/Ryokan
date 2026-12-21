@@ -1,8 +1,7 @@
-//! #330 — The release group filter inside the RSS sync loop
-//! (`services::rss::sync_once`), driven through a real direct feed as
-//! `rss_sync_blocklist_e2e.rs` drives the blocklist. Four items for four
-//! episodes of one series, one per group (`Group`, `Other`, `EMBER`, and
-//! one that names no group), so every outcome of
+//! The release group filter inside the RSS sync loop
+//! (`services::rss::sync_once`), driven through a direct feed. Four items
+//! for four episodes of one series, one per group (`Group`, `Other`,
+//! `EMBER`, and one with no group), so every outcome of
 //! `group_filter::GroupFilter::check` shows in the decisions.
 
 use async_trait::async_trait;
@@ -209,8 +208,8 @@ async fn strict_preferred_list_grabs_only_its_groups() {
 
 #[tokio::test]
 async fn preferred_list_without_the_switch_only_scores() {
-    // Before #330 a non-empty list was strict in RSS. With the switch off
-    // it is a preference: every group but the blocked one is grabbed.
+    // With the switch off a non-empty list is a preference: every group
+    // but the blocked one is grabbed.
     let (grabbed, rejected) = sync_with(
         Config {
             preferred_groups: "Group".into(),

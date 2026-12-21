@@ -1,21 +1,13 @@
-/* grab_picker.css — interactive file-picker modal (issue #83).
- *
- * Layered on top of modals.css. The picker is wider than the default
- * shared modal because a 50-file pack needs a readable filename
- * column; at < 640px the modal-backdrop media query in modals.css
- * already flips the whole modal to full-screen, and this file adds
- * grab-picker-specific table + footer styles on top.
- */
+/* Interactive file-picker modal, on top of modals.css. Wider than the
+ * default modal so a big pack's file names stay readable. */
 
 .grab-picker-modal {
-    /* Override the modal.max-width: 600px default. 880px keeps long
-     * release filenames readable without needing horizontal scroll in
-     * the common case, and the viewport cap keeps mobile sane. */
+    /* Overrides the modal's 600px default. */
     max-width: min(880px, calc(100vw - 48px));
 }
 
-/* Full screen on a phone, like every dialog (modals.css): the width
-   above took 48px off the sheet there, 24px of backdrop each side. */
+/* Full screen on a phone, like every dialog (modals.css). The width
+   cap above would leave 24px of backdrop each side. */
 @media (max-width: 640px) {
     .grab-picker-modal {
         max-width: none;
@@ -78,8 +70,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 4px;
-    /* 12px on the left: the box for every file stands over the rows'
-       own boxes (the list's cells are padded 12px). */
+    /* 12px left, so the select-all box lines up over the rows' boxes. */
     padding: 6px 12px;
     border-bottom: 1px solid var(--border);
     background: var(--bg-elevated);
@@ -89,18 +80,17 @@
     flex: 1;
 }
 
-/* The box has no label, so the label element is its hit area: the
-   bar's height, and the width of the list's tick column (36px less the
-   12px the bar already pads). */
+/* The label element is the box's hit area: the bar's height and the
+   list's tick column width (36px less the bar's 12px padding). */
 .grab-picker-all {
     align-self: stretch;
     width: 24px;
     min-height: 32px;
 }
 
-/* With the tap size the label is that wide: it reaches out to the
-   dialog's edge and a little over the gap after it, so the box stays
-   over the rows' boxes and the bar's buttons stay where they are. */
+/* At tap size the label reaches out to the dialog's edge and over the
+   gap after it, so the box stays over the rows' boxes and the bar's
+   buttons don't move. */
 @media (max-width: 640px), (pointer: coarse) {
     .grab-picker-all {
         width: var(--tap);
@@ -109,9 +99,7 @@
     }
 }
 
-/* The tick boxes in the list and the tree are the shared recipe
-   (forms.css names `.grab-picker-file-list` and `.grab-picker-tree`
-   in its list), the same box as "Select all" above them. */
+/* The tick boxes are the shared checkbox recipe in forms.css. */
 
 .grab-picker-file-list {
     flex: 1;
@@ -120,7 +108,7 @@
 }
 
 /* A row is 34px in both views: a 20px line with 7px above and below
-   (here the hairline is one of the lower seven). */
+   (the hairline is one of the lower seven). */
 .grab-picker-file-list table {
     width: 100%;
     border-collapse: collapse;
@@ -128,7 +116,6 @@
     line-height: 20px;
 }
 
-/* A file's whole row ticks it, in both views. */
 .grab-picker-file-list tbody tr,
 .grab-picker-tree-file {
     cursor: pointer;
@@ -170,27 +157,23 @@
     width: 90px;
 }
 
-/* A long name breaks at its spaces and hyphens, and inside a word only
-   when the word alone is too long for the line (`break-all` cut
-   "Frieren" and "HEVC" in two on a phone). */
+/* Break at spaces and hyphens, and inside a word only when it alone is
+   too long for the line (`break-all` split short words on a phone). */
 .grab-picker-file-name {
     overflow-wrap: anywhere;
 }
 
-/* The Tree view. Every row is the same three columns and then the
-   size: an arrow (a folder's; empty for a file), a box, the name. A
-   folder's contents sit one column further in (22px: the arrow and
-   the gap), with a line down from under the folder's arrow, so depth
-   reads off the boxes and the line says where a folder ends. No rules
-   between rows: the lines here run down, not across. */
+/* Tree view. Each row: arrow (empty for a file), box, name, size. A
+   folder's contents sit 22px further in with a line down from under its
+   arrow that marks where the folder ends. No rules between rows. */
 .grab-picker-tree {
     padding: 0 12px;
     font-size: 13px;
     line-height: 20px;
 }
 
-/* 34px, like the Default view's rows. The arrow and the box stand on
-   the name's first line when the name runs to several. */
+/* 34px, like the Default view. Arrow and box align to the name's first
+   line when it wraps. */
 .grab-picker-tree-row {
     display: flex;
     align-items: flex-start;
@@ -215,8 +198,7 @@
     transform: rotate(90deg);
 }
 
-/* The summary is a row like any other; the arrow drawn in it stands
-   in for the browser's own marker. */
+/* The drawn arrow replaces the browser's summary marker. */
 .grab-picker-tree summary {
     list-style: none;
     cursor: pointer;
@@ -242,8 +224,8 @@
     outline-offset: -2px;
 }
 
-/* 7px, the 1px line (under the middle of the folder's 16px arrow),
-   then 14px: the contents' rows start 22px in from the folder's own. */
+/* 7px, the 1px line (under the middle of the 16px arrow), then 14px:
+   22px of indent in all. */
 .grab-picker-tree-children {
     margin-left: 7px;
     padding-left: 14px;
@@ -260,8 +242,7 @@
     text-decoration: line-through;
 }
 
-/* The size column is 90px (base.css `.col-size`), as in the Default
-   view's table, and like there its figures end on one edge. */
+/* 90px like `.col-size` (base.css), figures right-aligned. */
 .grab-picker-tree .col-size {
     flex: none;
     text-align: right;
@@ -298,13 +279,9 @@
     gap: 8px;
 }
 
-/* Blocklist warning banner — rendered inside the file-list body when
- * the preview response carries `blocklisted: true`. Sits above the
- * file table, not in the toolbar, so the warning is unmissable. One-
- * click dismissal via the primary button sets session.unblockAcked
- * which both hides the banner and carries forward as the `unblock`
- * flag on confirm. Per plan decision #12.
- */
+/* Blocklist warning, shown above the file table when the preview says
+ * `blocklisted: true`. Its button acknowledges and sends `unblock` on
+ * confirm. */
 .grab-picker-blocklist-banner {
     display: flex;
     flex-wrap: wrap;
@@ -337,29 +314,21 @@
     color: var(--text-bright);
 }
 
-/* Timeout dialog — sits over the file list when the GET poll flips
- * to status=error. Two buttons per plan decision #1: "Wait another
- * 30s" and "Grab with defaults". Not a separate modal — replaces the
- * status area inline so the backdrop stays single-layer. */
-
-/* The Wanted page's batch grab pre-selects the wanted episodes' files
-   and says so above the list; every file row shows the episode its
-   name parses to, so the selection can be checked at a glance. */
+/* The Wanted page's batch grab pre-selects the wanted files and says so
+   above the list. Each row shows its parsed episode. */
 .grab-picker-preselect {
     margin: 12px 16px 0;
 }
 
-/* The tag is as tall as the line (20px), and stands at the line's top
-   so it fills it and does not push it open: aligned on the middle it
-   made a row with a tag a pixel or two taller than one without. */
+/* As tall as the line and aligned to its top: middle alignment made a
+   row with a tag a pixel or two taller than one without. */
 .grab-picker-file-ep {
     margin-left: 8px;
     font-family: var(--font-mono);
     vertical-align: top;
 }
 
-/* Where a row is pressed with a finger (the condition `--tap` is set
-   under, base.css), one line of it is 44px tall. */
+/* Touch layouts (where base.css sets `--tap`): 44px lines. */
 @media (max-width: 640px), (pointer: coarse) {
     .grab-picker-file-list td {
         padding: 12px 12px 11px;

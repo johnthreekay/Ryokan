@@ -1,39 +1,31 @@
-// A section that is one form: Settings' General, Quality & Releases and
-// Connections, and System → Debug. Each is one form
-// (`#settings-<section>-form`) whose Save is in the page toolbar. Its
-// own file so the System page can load it without the rest of
-// settings.js; Debug had the toolbar Save and none of this, so nothing
-// said a change was unsaved and leaving dropped it.
-// Three things follow the form's state, all from one refresh:
+// A settings section that is one form (`#settings-<section>-form`) with
+// its Save in the page toolbar: Settings' General, Quality & Releases and
+// Connections, and System > Debug. A file of its own so the System page
+// can load it without settings.js. One refresh keeps four things current.
 //
-//  1. Unsaved changes. The toolbar's Save is the filled button while
-//     what the form would post differs from what it held when it arrived,
-//     and leaving the page then asks first (a link in the app, Back or
-//     Forward, a search from the top bar, or the browser's own prompt
-//     for a reload or a closed tab). Nothing said
-//     so before, and an edit was dropped without a word on the way to
-//     another section. (The guard that stood here watched
-//     `form[action="/settings"]`, the bulk form the three subforms
-//     replaced, so it had matched nothing since.)
-//  2. What a switch turns off. A setting that has no effect while
-//     another is off is dimmed and says why on hover; it stays
-//     editable, and is still posted, so it can be set up beforehand.
-//  3. Refresh Library is off while the media server's fields differ
-//     from the saved ones: it works on the saved connection, and Test
-//     beside it on what is typed.
-//  4. A setting named after a choice (the media server's files switch,
-//     which is NFOs for one Type and Plex's own file for another) takes
-//     the picked option's name for it. The names are the server's: the
-//     row is drawn with the saved one, and each option carries its own
-//     (`data-follower-name`).
+// Unsaved changes. Save is the filled button while what the form would
+// post differs from what it arrived with, and leaving asks first (an
+// in-app link, Back or Forward, a top-bar search, or the browser's own
+// prompt on reload or close).
 //
-// A save swaps the form for a new one, so "what it held when it
-// arrived" is kept on the form element itself and read the first time
-// a form is seen. This file runs again on every boosted visit: the
-// document's listeners are made once and call the newest functions.
+// What a switch turns off. A setting with no effect while another is off
+// is dimmed with the reason on hover. It stays editable and is still
+// posted, so it can be set up beforehand.
+//
+// Refresh Library is disabled while the media server fields differ from
+// the saved ones: it uses the saved connection (Test uses what is typed).
+//
+// A row named after a choice (the media server's files switch: NFOs for
+// one Type, Plex's own file for another) takes the picked option's
+// `data-follower-name`. The server renders the saved one.
+//
+// A save swaps in a new form, so the arrival snapshot is kept on the form
+// element and taken the first time a form is seen. This file re-runs on
+// every boosted visit: document listeners are bound once and call the
+// newest functions through `window`.
 
-// [the control that switches, by name; what it needs to be to count as
-// on; the names of the settings that need it]
+// on: the switching control's name; not / filled: what counts as on
+// (default: checked); needs: the settings that depend on it.
 var RYOKAN_SETTING_NEEDS = [
     { on: 'post_processing_enabled', needs: ['post_processing_mode', 'import_stall_hours', 'import_extra_files', 'extra_file_extensions'] },
     { on: 'import_extra_files', needs: ['extra_file_extensions'] },
@@ -69,12 +61,9 @@ var ryokanSettingName = function (control) {
     return name ? name.textContent.trim() : '';
 };
 
-// Whether the toolbar's Save says there is something to save: the
-// flat button filled in (`btn-flat-primary`, a state of the flat
-// button, so it turns where it stands), and the words for a screen
-// reader in the status element beside it. Set only when it changes, so
-// the button's one pulse (settings.css) plays once a change and not on
-// every keystroke after it.
+// Fills the toolbar's Save (`btn-flat-primary`) and sets the screen-reader
+// status beside it. Touched only on a change, so the button's pulse
+// (settings.css) plays once and not on every keystroke.
 var ryokanSettingsMarkUnsaved = function (dirty) {
     const save = document.getElementById('settings-save');
     const mark = document.getElementById('settings-unsaved');
@@ -91,15 +80,13 @@ var ryokanSettingsRefresh = function () {
         ryokanSettingsMarkUnsaved(false);
         return;
     }
-    // Where the form is, for Back to put the address back to.
+    // This page's address, for the Back guard to restore.
     form.__ryokanUrl = location.pathname + location.search + location.hash;
     if (form.__ryokanSaved === undefined) {
-        // A form the page, or a save's answer, has just brought. What
-        // it holds is what is saved, unless the answer was a refusal:
-        // then what is saved is still what the form before it started
-        // from (kept when it was submitted), and the answer holds what
-        // was typed, or the saved settings again when the server could
-        // not hand that back.
+        // A newly arrived form holds the saved settings, unless it is a
+        // refused save's answer: that holds what was typed, so the saved
+        // snapshot is the previous form's (kept on submit). With none to
+        // match, `null` means always dirty.
         const refused = !!(form.parentElement && form.parentElement.querySelector('.alert-error'));
         const before = window.__ryokanSettingsBefore;
         if (!refused) {
@@ -174,9 +161,8 @@ var ryokanSettingsRefresh = function () {
     }
 };
 
-// Ask before leaving with unsaved changes. On Leave the changes are let
-// go (the form counts as saved) and `go` takes the way out again, which
-// now goes through.
+// On Leave the form counts as saved, so `go` repeating the exit goes
+// through.
 var ryokanSettingsAskToLeave = function (go) {
     return window.ryokanConfirm({
         title: 'Leave without saving?',
@@ -192,9 +178,8 @@ var ryokanSettingsAskToLeave = function (go) {
     });
 };
 
-// A link in the app, pressed with unsaved changes: ask first. A
-// boosted navigation unloads nothing, so the browser's own prompt
-// never comes for these.
+// In-app links: a boosted navigation unloads nothing, so beforeunload
+// never fires for them.
 var ryokanSettingsGuardLeave = function (evt) {
     if (evt.defaultPrevented || evt.button !== 0) return;
     if (evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return;
@@ -210,9 +195,8 @@ var ryokanSettingsGuardLeave = function (evt) {
     ryokanSettingsAskToLeave(function () { link.click(); });
 };
 
-// A search from the top bar (a boosted GET form) leaves the page too.
-// A form that answers in place (`hx-get`, `hx-post`) and one in a
-// dialog do not.
+// A boosted GET form (the top-bar search) leaves the page too. In-place
+// htmx forms and forms in a dialog do not.
 var ryokanSettingsGuardSubmit = function (evt) {
     const form = evt.target;
     if (!(form instanceof HTMLFormElement) || evt.defaultPrevented) return;
@@ -225,16 +209,12 @@ var ryokanSettingsGuardSubmit = function (evt) {
     ryokanSettingsAskToLeave(function () { form.requestSubmit(); });
 };
 
-// Back or Forward. The address has already moved when htmx is about to
-// fetch the page it names, and htmx is told to wait; the address is put
-// back to this page's (a new entry, where the one gone to was), and on
-// Leave the browser goes back to it, and htmx shows it. This page's
-// address is the one the form was last seen at (`__ryokanUrl`).
+// Back or Forward: the address has already moved when htmx is about to
+// restore. Cancel the restore, push this page's address (`__ryokanUrl`)
+// back as a new entry, and on Leave go back to the entry the user picked.
 //
-// A second Back while the question is open is held off and nothing
-// more is done. Asked twice, the address went back twice, and Leave's
-// step back landed on this page again (htmx used to fire the event
-// once per instance, and ran again with every boosted page).
+// A second Back while the question is open is only cancelled: asking
+// twice pushes twice, and Leave's single step back lands here again.
 var ryokanSettingsGuardHistory = function (evt) {
     if (!ryokanSettingsIsDirty()) return;
     if (window.__ryokanLeaveAsked) {
@@ -264,12 +244,10 @@ if (!window.__ryokanSettingsFormBound) {
     const later = function () { setTimeout(refresh, 0); };
     document.addEventListener('input', refresh);
     document.addEventListener('change', refresh);
-    // What the form started from, kept for the answer to its save,
-    // and where the first setting in view stood: the answer is a new
-    // form, often with a banner over it, and the page is moved so that
-    // setting stays where it was. (The browser's own scroll anchoring
-    // cannot do it: the element it would hold on to is the one being
-    // replaced.)
+    // On submit, keep the saved snapshot for the answer, and the first
+    // setting in view with its position so the page can be scrolled to
+    // keep it in place after the swap (often with a banner added above).
+    // Browser scroll anchoring can't: its anchor is the replaced element.
     document.addEventListener('submit', function (evt) {
         const form = evt.target;
         if (!form || !form.matches || !form.matches('form.settings-form[id^="settings-"][id$="-form"]')) return;
@@ -295,9 +273,8 @@ if (!window.__ryokanSettingsFormBound) {
         if (!form || form.__ryokanSaved !== undefined) return;
         const name = before.anchor;
         before.anchor = null;
-        // A refused save: the reason is the banner over the form, which
-        // the hold below kept out of sight under the bars. It comes into
-        // view instead.
+        // A refused save: show the error banner instead, which holding
+        // the position would leave hidden under the bars.
         const refusal = form.parentElement && form.parentElement.querySelector('.alert-error');
         if (refusal) {
             refusal.scrollIntoView({block: 'nearest'});
@@ -309,8 +286,8 @@ if (!window.__ryokanSettingsFormBound) {
         const moved = el.getBoundingClientRect().top - before.top;
         if (Math.abs(moved) >= 1) window.scrollBy(0, moved);
     });
-    // A button that fills a field by script (a key's Generate, a
-    // naming template's Reset) sends no input event.
+    // A button that fills a field by script (Generate, Reset) sends no
+    // input event.
     document.addEventListener('click', later);
     document.addEventListener('htmx:after:swap', later);
     // A save that never got an answer has saved nothing.

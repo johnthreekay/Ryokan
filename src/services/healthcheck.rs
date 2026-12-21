@@ -1,15 +1,10 @@
-//! `ryokan --healthcheck`: the container's own health probe.
-//!
-//! The image used to carry `curl` for one job, `curl -fsS
-//! http://localhost:8978/login`. This asks the same question with
-//! nothing but the standard library: is a Ryokan answering on the
-//! address it was told to listen on? It runs before the runtime's
-//! logging and touches no state, so Docker can call it every 30 seconds
+//! `ryokan --healthcheck`: the container's health probe, with the standard
+//! library only. Asks whether a Ryokan answers on the address it was told to
+//! listen on. Runs before logging and touches no state, so Docker can call it
 //! as any user.
 //!
-//! "Up" is curl's `-f`: any status below 400. A container with no
-//! account yet answers `/login` with a 303 to `/setup`, which is a
-//! running Ryokan.
+//! Healthy is any status below 400 (curl's `-f`): a fresh install answers
+//! `/login` with a 303 to `/setup`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -19,13 +14,10 @@ use std::time::Duration;
 /// of the answer. Docker's own limit on the command is 5 seconds.
 pub const TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The addresses to probe, in order, for a server bound to
-/// `listen_addr` (`LISTEN_ADDR`: `0.0.0.0:8978`, `[::]:8978`,
-/// `192.168.1.5:9000`, `localhost:8978`). A wildcard bind is reached
-/// over loopback. A `[::]` one also takes IPv4, which is the only way
-/// in where the container's network has IPv6 turned off (a common
-/// setting beside a VPN container): there `::1` does not exist while
-/// the listener serves, so `127.0.0.1` is tried after it.
+/// The addresses to probe, in order, for a server bound to `listen_addr`
+/// (`LISTEN_ADDR`). A wildcard bind is reached over loopback. A `[::]` bind
+/// also takes IPv4, the only way in where the container's network has IPv6
+/// off (common beside a VPN container), so `127.0.0.1` is tried after `::1`.
 pub fn targets(listen_addr: &str) -> Result<Vec<SocketAddr>, String> {
     let addr = listen_addr
         .to_socket_addrs()
@@ -50,11 +42,10 @@ pub fn probe(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
         .set_read_timeout(Some(timeout))
         .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|e| format!("{addr}: {e}"))?;
-    // The Host is the address itself: an IP literal always passes the
-    // host check (`handlers::host_check`), whatever names are allowed.
-    // Built first and sent in one write: `write!` straight to the socket
-    // sends each piece of the format on its own, and a server that
-    // answers and closes after the first piece resets the rest.
+    // The Host is the address itself: an IP literal always passes the host
+    // check. Sent in one write: `write!` to the socket sends each format piece
+    // separately, and a server that answers and closes after the first resets
+    // the rest.
     let request = format!(
         "GET /login HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: Ryokan/0.1 healthcheck\r\nConnection: close\r\n\r\n"
     );
@@ -106,10 +97,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                // Read the whole request before answering. Closing with
-                // part of it unread resets the connection, and the probe
-                // then fails on its own write or read (the test failed
-                // that way under load).
+                // Read the whole request first: closing with part of it unread resets
+                // the connection, and the probe then fails on its write or read.
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 512];
                 while !request.windows(4).any(|w| w == b"\r\n\r\n") {

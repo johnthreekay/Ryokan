@@ -1,31 +1,18 @@
-//! qBittorrent implementation of [`DownloadClient`]. Speaks the
-//! qBit v2 Web API (https://github.com/qbittorrent/qBittorrent/wiki/
-//! WebUI-API-(qBittorrent-4.1)). Authenticates via `/auth/login`
-//! with a session cookie and falls back to a re-login on 403.
+//! qBittorrent implementation of [`DownloadClient`] over the v2 Web API.
+//! Logs in through `/auth/login` with a session cookie and logs in again
+//! on a 403.
 //!
-//! qBit-specific quirks worth flagging for future readers (most of
-//! these are explained in the #63 plan at ~/Documents/ryokan-plan-
-//! pluggable-download-clients.md):
-//!   - `content_path` is exposed natively (≥ 2.6.1); no common-prefix
-//!     computation needed like Deluge/Transmission/rtorrent.
-//!   - `?category=X` is the scoping mechanism — all Ryokan-owned
-//!     torrents are tagged with `config.qbit_category`.
-//!   - File priority scale is 0/1/6/7. Ryokan only writes 0 (skip)
-//!     and 1 (normal); the higher levels are a qBit-only feature.
-//!   - qBit 5.x renamed pause/resume to stop/start. This impl tries
-//!     the new names first and falls back to the old ones so 4.x
-//!     and 5.x both work without a version probe.
-//!   - Short-TTL coalescing cache on `list_scoped` so a burst of UI
-//!     polls collapses to one upstream fetch — the cache mutex is
-//!     never held across the HTTP round trip so mutation calls
-//!     don't serialize behind a hung seedbox's in-flight GET.
-//!   - qBit 5.x changed `POST /torrents/add` duplicate-response body
-//!     from the silent `200 "Ok."` older versions returned to
-//!     `200 "Fails."` — indistinguishable from the body used for a
-//!     genuinely-malformed magnet. `add_torrent` disambiguates by
-//!     probing `/torrents/info?hashes=<hash>` after a `Fails.` and
-//!     reporting `AddOutcome::AlreadyPresent` when the hash is
-//!     present in the session. See the comment on `add_torrent`.
+//! Wire quirks:
+//!   - `content_path` is reported (Web API 2.6.1 and later).
+//!   - Scoping is by category (`?category=`), the client row's label.
+//!   - File priorities are 0 / 1 / 6 / 7; Ryokan writes 0 and 1.
+//!   - qBit 5.x renamed pause / resume to stop / start. The new names
+//!     are tried first, then the old, with no version probe.
+//!   - `list_scoped` is served from a 2 s cache. Its mutex is never held
+//!     across the HTTP call, so other calls don't queue behind a slow
+//!     seedbox.
+//!   - qBit 5.x answers a duplicate `torrents/add` with `200 "Fails."`,
+//!     the same as for a malformed magnet; see `add_torrent`.
 
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
@@ -39,29 +26,20 @@ use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
 
-/// How long a successful `get_torrents` result is served from the
-/// client-side cache before a fresh HTTP round trip is made. The
-/// downloads page and every open series tab poll this endpoint every
-/// 5s; with a remote qBit (seedbox) each one pays a full network RTT.
-/// Coalescing at 2s means a burst of N concurrent polls collapses to
-/// a single upstream fetch while the UI still refreshes on its own
-/// 5s cadence — the user-visible staleness ceiling is 2s, not 5s.
+/// How long a `/torrents/info` result is served from the cache. The
+/// Downloads page and every open series tab poll every 5 s, each a full
+/// round trip to a remote seedbox; 2 s collapses a burst into one fetch.
 const TORRENTS_CACHE_TTL: Duration = Duration::from_secs(2);
 
-/// Stamped cache slot for the `/torrents/info` result. Held under a
-/// `Mutex` on `QbitClient` and read/written only in short critical
-/// sections — never across an await that does I/O. Aliased here so
-/// the struct field and the get/invalidate call sites stay readable
-/// and clippy stops flagging the nested generics.
+/// The cached `/torrents/info` result and when it was fetched. Never
+/// locked across I/O.
 type TorrentsCacheSlot = Option<(Instant, Vec<DownloadItem>)>;
 
-/// How long a login qBittorrent refused is answered from memory
-/// (`login_failed`) before it is asked again. qBittorrent bans an
-/// address for an hour after five failed logins by default, and an
-/// open Activity tab polls every 5 s: logging in again on every call
-/// earned the ban 15 s after a wrong password, against a real
-/// qBittorrent in 2026-12. With the hold it took four minutes. Only a
-/// good login or a served ban clears qBittorrent's count, so this
+/// How long a refused login is answered from memory (`login_failed`).
+/// qBittorrent bans an address for an hour after five failed logins by
+/// default, and an open Activity tab polls every 5 s: without the hold a
+/// wrong password earned the ban in 15 s, with it in about four minutes.
+/// Only a good login or a served ban resets qBittorrent's count, so this
 /// slows the ban rather than preventing it.
 const LOGIN_FAILURE_HOLD: Duration = Duration::from_secs(60);
 
@@ -76,27 +54,20 @@ pub struct QbitClient {
     category: String,
     http: Client,
     logged_in: Arc<Mutex<bool>>,
-    /// The last login qBittorrent refused (`Fails.`, HTTP 401 or 403),
-    /// answered by `ensure_login` for [`LOGIN_FAILURE_HOLD`] without a
-    /// request. A transport error is not kept: nothing reached
-    /// qBittorrent to count against the address. A successful login
-    /// clears it, `test()` always asks, and a Settings save builds a
-    /// new client, so a corrected password works at once.
+    /// The last refused login (`Fails.`, HTTP 401 or 403), answered by
+    /// `ensure_login` for [`LOGIN_FAILURE_HOLD`]. A transport error isn't
+    /// kept (qBittorrent never counted it). A good login clears it,
+    /// `test()` always asks, and a Settings save builds a new client, so
+    /// a corrected password works at once.
     login_failed: Arc<Mutex<LoginFailureSlot>>,
     torrents_cache: Arc<Mutex<TorrentsCacheSlot>>,
-    /// Single-flight election flag for the `/torrents/info` fetch.
-    /// An `AtomicBool` rather than `Mutex<bool>` specifically so the
-    /// RAII `FetchFlightGuard` below can clear it from `Drop` — which
-    /// is sync and can't `.await` a `tokio::sync::Mutex`. The guard
-    /// ensures a panic inside `list_scoped_uncached` can't wedge the
-    /// flag at `true` forever, silently turning every subsequent
-    /// caller into a waiter stuck on `notify_waiters()` that will
-    /// never fire.
+    /// Single-flight flag for the `/torrents/info` fetch. Atomic so
+    /// `FetchFlightGuard` can clear it from a sync `Drop`, which keeps a
+    /// panicking fetch from leaving every later caller waiting forever.
     torrents_fetch_in_flight: Arc<AtomicBool>,
     torrents_fetch_done: Arc<Notify>,
-    /// How long `set_seed_rules` waits for a torrent that was just
-    /// added to show up in the session ([`SESSION_WAIT`]; tests
-    /// shorten it).
+    /// How long `set_seed_rules` waits for a fresh add to appear in the
+    /// session ([`SESSION_WAIT`]; tests shorten it).
     session_wait: Duration,
 }
 
@@ -106,10 +77,9 @@ pub struct QbitClient {
 /// hundred milliseconds.
 const SESSION_WAIT: Duration = Duration::from_secs(10);
 
-/// RAII guard that clears the in-flight flag and wakes waiters on
-/// drop — on both the happy and panic paths. Constructed only on the
-/// fetcher branch of `list_scoped`, immediately after the
-/// compare-and-swap that claimed leadership.
+/// Clears the in-flight flag and wakes waiters on drop, panics
+/// included. Built right after the compare-and-swap that elects the
+/// fetcher.
 struct FetchFlightGuard<'a> {
     flag: &'a AtomicBool,
     notify: &'a Notify,
@@ -122,9 +92,7 @@ impl Drop for FetchFlightGuard<'_> {
     }
 }
 
-/// Raw torrent shape qBit returns from `/torrents/info`. Deserialized
-/// into `Vec<QbitRawTorrent>`, then each is converted to
-/// [`DownloadItem`] (mapping state strings to the normalized enum).
+/// One torrent from `/torrents/info`.
 #[derive(Debug, Deserialize)]
 struct QbitRawTorrent {
     hash: String,
@@ -139,13 +107,11 @@ struct QbitRawTorrent {
     save_path: String,
     #[serde(default)]
     content_path: String,
-    /// Share-limit progress (issue #228). `max_ratio`,
-    /// `max_seeding_time` (minutes) and `max_inactive_seeding_time`
-    /// (minutes) are the *effective* limits: the per-torrent override
-    /// when one is set, else the global one, and `-1` when there is no
-    /// limit. `seeding_time` is seconds; `last_activity` a unix time.
-    /// Builds that predate a field (inactive limits arrived in 4.6)
-    /// read as "no limit".
+    /// Share-limit progress. `max_ratio`, `max_seeding_time` (minutes)
+    /// and `max_inactive_seeding_time` (minutes) are the effective
+    /// limits (the torrent's own, else the global one), `-1` for none.
+    /// `seeding_time` is seconds; `last_activity` a unix time. A field a
+    /// build lacks (inactive limits arrived in 4.6) reads as no limit.
     #[serde(default)]
     ratio: f64,
     #[serde(default = "no_limit_f64")]
@@ -168,18 +134,15 @@ fn no_limit_i64() -> i64 {
     -1
 }
 
-/// Raw per-file shape qBit returns from `/torrents/files`. Converted
-/// to [`DownloadFile`] on read (qBit `priority == 0` → `wanted=false`).
+/// One file from `/torrents/files`. Priority 0 means not wanted.
 #[derive(Debug, Deserialize)]
 struct QbitRawFile {
     name: String,
     size: i64,
     progress: f64,
-    /// qBit file priority: 0 = skip, 1 = normal, 6 = high, 7 = max.
-    /// Defaulted to `1` (normal) on the off chance qBit omits the
-    /// field — safer than defaulting to 0 "skip", which our
-    /// additive-merge logic interprets as "this torrent has been
-    /// narrowed before".
+    /// 0 = skip, 1 = normal, 6 = high, 7 = max. A missing field reads as
+    /// 1: a 0 would make the narrowing think the torrent was narrowed
+    /// before.
     #[serde(default = "default_file_priority")]
     priority: i32,
 }
@@ -248,11 +211,9 @@ impl QbitClient {
             .map_err(|e| format!("qbit login failed: {}", e))?;
 
         // qBittorrent answers a login with 200 either way (`Ok.` or
-        // `Fails.`). Anything else is not a login: 403 is its ban on an
-        // address after repeated bad passwords, and a 401 / 404 / 5xx
-        // is a proxy or some other server at this URL. Only the
-        // `Fails.` body used to count, so all of those "logged in" and
-        // the Test button reported Connected.
+        // `Fails.`). 403 is its ban on an address after repeated bad
+        // passwords; a 401 / 404 / 5xx is a proxy or another server at
+        // this URL. None of those is a login.
         let status = resp.status();
         if !status.is_success() {
             let hint = if status == StatusCode::FORBIDDEN {
@@ -346,8 +307,7 @@ impl QbitClient {
         }
     }
 
-    /// Set per-file priority (qBit's native 0/1/6/7 scale). Ryokan
-    /// only uses 0 and 1 internally; higher levels are untouched.
+    /// Set file priority on qBit's 0 / 1 / 6 / 7 scale.
     async fn set_file_priority(
         &self,
         hash: &str,
@@ -380,10 +340,8 @@ impl QbitClient {
         Ok(())
     }
 
-    /// Wait for qBit to finish pulling metadata for a magnet. Returns
-    /// the file list once available. Used internally by
-    /// `add_torrent_with_file_filter` for the narrow-after-metadata
-    /// flow; external callers use the free [`super::wait_for_files`].
+    /// Wait for a torrent's metadata and return its files. Callers
+    /// outside this impl use [`super::wait_for_files`].
     async fn wait_for_metadata(
         &self,
         hash: &str,
@@ -440,14 +398,12 @@ impl QbitClient {
     /// (its own category, or any when it has none), `Ok(false)` when it
     /// does not hold it. Held under another category is an error.
     ///
-    /// The list Ryokan reads is its category's alone, so a release held
-    /// under another one (added by hand, another app's, or Ryokan's own
-    /// category renamed since) was "already there" to the add and "not
-    /// in the client" to everything after it: the grab was recorded and
-    /// marked removed a minute later, on every search. The torrent is
-    /// left as it is, unlike in the three clients that re-label a
-    /// duplicate: it may be another app's, and what Ryokan follows it
-    /// also removes.
+    /// Ryokan lists its own category only, so a release held under
+    /// another one would be "already there" to the add and missing to
+    /// everything after: recorded, then marked removed a minute later,
+    /// on every search. Unlike the clients that re-label a duplicate,
+    /// this one leaves it alone: it may be another app's, and what Ryokan
+    /// follows it also removes.
     async fn already_present(&self, info_hash: &str) -> Result<bool, String> {
         match self.held_category(info_hash).await {
             None => Ok(false),
@@ -467,20 +423,16 @@ impl QbitClient {
         }
     }
 
-    /// Raw `/torrents/files?hash=X` fetch. qBit 5.x returns **404
-    /// with `"Not Found"` body** for this endpoint while the torrent
-    /// is still fetching metadata — not an empty JSON array. We
-    /// translate 404 → `Ok(vec![])` so the wait loop's "empty →
-    /// retry" arm drives the poll correctly.
+    /// `/torrents/files`. qBit 5.x answers 404 `"Not Found"` while the
+    /// torrent is still fetching metadata, read here as an empty list so
+    /// the wait loops keep polling.
     ///
-    /// 404 is also the answer for a hash the session does not hold at
-    /// all: a torrent removed a moment ago reads as an empty list too.
-    /// So an empty list from a torrent client is never "a finished job
-    /// with no file list" (that is SABnzbd), and post-processing walks
-    /// a download folder for a usenet client only. It stays `Ok`
-    /// rather than an error on purpose: the import fails and
-    /// blocklists a grab whose file list errored, and a torrent that
-    /// has just gone is for the next pass's listing to mark removed.
+    /// 404 is also the answer for a hash the session doesn't hold, so a
+    /// torrent removed a moment ago reads as empty too. That stays `Ok`
+    /// on purpose: the import fails and blocklists a grab whose file
+    /// list errored, and a vanished torrent is for the next listing to
+    /// mark removed. (An empty list from a torrent client is never a
+    /// finished job; post-processing walks a folder for usenet only.)
     async fn get_torrent_files_raw(&self, hash: &str) -> Result<Vec<QbitRawFile>, String> {
         super::check_info_hash(hash)?;
         let endpoint = format!("/api/v2/torrents/files?hash={}", hash);
@@ -508,9 +460,8 @@ impl QbitClient {
         let endpoint = if self.category.is_empty() {
             "/api/v2/torrents/info".to_string()
         } else {
-            // Encoded: a label like `Anime & Co+1#x` otherwise asked for
-            // category `Anime`, listing another category's torrents and
-            // never this client's own.
+            // Encoded: unencoded, `Anime & Co+1#x` asks for category
+            // `Anime`, another category's torrents.
             format!(
                 "/api/v2/torrents/info?category={}",
                 urlencoding::encode(&self.category)
@@ -530,14 +481,12 @@ impl QbitClient {
 #[async_trait]
 impl DownloadClient for QbitClient {
     async fn test(&self) -> Result<String, String> {
-        // A test always asks qBittorrent: a remembered refusal would
-        // report a password fixed on qBittorrent's side, or a lifted
-        // ban, as still failing.
+        // Always ask: a remembered refusal would report a password fixed
+        // on qBittorrent's side, or a lifted ban, as still failing.
         *self.login_failed.lock().await = None;
         let resp = self.do_get("/api/v2/app/version").await?;
-        // The body of an error page is not a version. Returned as one,
-        // a 500, a proxy's 401 or another web app at this URL showed
-        // as "Connected: <whatever it said>".
+        // An error page's body is not a version: a 500, a proxy's 401 or
+        // another web app would show as "Connected: <its text>".
         let status = resp.status();
         if !status.is_success() {
             return Err(format!("qBittorrent returned HTTP {status}"));
@@ -556,11 +505,10 @@ impl DownloadClient for QbitClient {
         super::check_release_url(url)?;
         if !info_hash.is_empty() {
             super::check_info_hash(info_hash)?;
-            // qBittorrent 4.x answers `Ok.` to a duplicate add as well, so
-            // the add's own answer can't say whether this call created the
-            // torrent. The file picker took that `Ok.` to mean "ours" and
-            // its cancel deleted the torrent with its data, which could be
-            // another grab's download. Ask first.
+            // qBittorrent 4.x answers `Ok.` to a duplicate add too, so the
+            // answer can't say whether this call created the torrent, and
+            // the file picker's cancel would delete another grab's download
+            // with its data. Ask first.
             if self.already_present(info_hash).await? {
                 return Ok(AddOutcome::AlreadyPresent);
             }
@@ -574,25 +522,11 @@ impl DownloadClient for QbitClient {
         if !status.is_success() {
             return Err(format!("qbit add failed (HTTP {status}): {body}"));
         }
-        // qBit returns 200 OK with body "Fails." in two different
-        // scenarios that are indistinguishable from the response
-        // alone: a genuinely-malformed magnet (bad hash length, bad
-        // URN scheme) and — the case live-verified against v5.1.4
-        // during the Phase 1 download-client smoke work — a *duplicate*
-        // magnet whose info-hash is already in the session. Older
-        // builds are silent about duplicates (the "always 200 Ok."
-        // behavior the module-header comment describes); v5.x changed
-        // that, and the auto-search path lit up with
-        // `qBit returned 'Fails.'` errors on every re-grab of a
-        // torrent already in the client (e.g. RSS re-emitting an item
-        // whose grab row was lost on a crash, or a manual grab +
-        // upgrade-sweep hitting the same release).
-        //
-        // We can disambiguate after the fact: look the info-hash up
-        // via `/torrents/info?hashes=`. Present → duplicate, report
-        // `AlreadyPresent` and let the caller record the grab
-        // normally. Missing → the magnet really was rejected; surface
-        // the error so auto-search backs off.
+        // qBit 5.x (checked on 5.1.4) answers `200 "Fails."` both for a
+        // malformed magnet and for a duplicate already in the session
+        // (one that arrived between the check above and the add). Look
+        // the hash up: present is `AlreadyPresent`, missing is a real
+        // rejection.
         if body.trim() == "Fails." {
             if !info_hash.is_empty() && self.already_present(info_hash).await? {
                 return Ok(AddOutcome::AlreadyPresent);
@@ -603,37 +537,16 @@ impl DownloadClient for QbitClient {
             ));
         }
         self.invalidate_torrents_cache().await;
-        // On the 200 "Ok." path qBit returns the same body whether the
-        // hash was new or (on older builds) a silent duplicate. We
-        // report `Added` either way; the `AlreadyPresent` path only
-        // fires for the v5.x "Fails." duplicate disambiguation above.
         Ok(AddOutcome::Added)
     }
 
-    /// Add a torrent in a state where no file data downloads, for the
-    /// interactive file picker (#83).
+    /// The file picker's add. A stopped torrent on qBit 5.x never
+    /// publishes its file list, so instead: add running, wait up to 10 s
+    /// for metadata, then set every file to priority 0. The torrent stays
+    /// running; the picker's `resume` is harmless here.
     ///
-    /// The trait contract is "paused," but qBit 5.x can't deliver that
-    /// directly: a stopped torrent doesn't publish its file list
-    /// through `/torrents/files`, so the picker would never have
-    /// files to render. Instead we race — add running, wait for
-    /// metadata (same 10s budget as `add_torrent_with_file_filter`),
-    /// then set **every** file to priority 0 before returning. From
-    /// the caller's perspective the post-condition holds: files are
-    /// visible and nothing is downloading peer data.
-    ///
-    /// Confirm-time flow: caller flips the user's wanted files back
-    /// to priority 1 via `set_file_wanted(indices, wanted=true)`. The
-    /// torrent is already running so no explicit `resume` is needed —
-    /// calling `resume` is still harmless, and matches the uniform
-    /// cross-client contract the handler uses (see Deluge /
-    /// Transmission / rTorrent impls which DO need the resume).
-    ///
-    /// Metadata-fetch failure: if the 10s budget elapses, the
-    /// torrent is left running with every file at default priority
-    /// (all-wanted). The caller can surface this as "metadata
-    /// timeout, grab with defaults" — matching the plan doc's
-    /// decision #1 two-button dialog.
+    /// On a metadata timeout the torrent is left running with every file
+    /// wanted, and the picker offers a grab with defaults.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         super::check_release_url(url)?;
         if !info_hash.is_empty() {
@@ -646,19 +559,13 @@ impl DownloadClient for QbitClient {
 
         let outcome = self.add_torrent(url, &hash_lc).await?;
 
-        // Don't touch a pre-existing torrent's priorities. The user
-        // may have partial-downloaded this release from an earlier
-        // grab with careful file-selection; mark-all-skip would wipe
-        // that and force them to re-pick. Handler is responsible for
-        // surfacing the existing state to the modal instead (same-
-        // hash dedup flow, plan decision #6).
+        // Leave an existing torrent's priorities alone: skipping every
+        // file would wipe an earlier grab's selection.
         if outcome == AddOutcome::AlreadyPresent {
             return Ok(outcome);
         }
 
-        // Explicit resume so a fresh add that landed in stopped state
-        // starts flowing metadata. Matches the pattern in
-        // `add_torrent_with_file_filter`.
+        // A fresh add can land stopped, which fetches no metadata.
         let _ = self.resume(&hash_lc).await;
 
         match self
@@ -666,49 +573,27 @@ impl DownloadClient for QbitClient {
             .await
         {
             Ok(files) => {
-                // Mark every file skipped so the torrent idles until
-                // the caller flips selections back via set_file_wanted.
                 let all_ids: Vec<usize> = (0..files.len()).collect();
                 if !all_ids.is_empty() {
                     self.set_file_priority(&hash_lc, &all_ids, 0).await?;
                 }
             }
             Err(_) => {
-                // Metadata timeout — leave the torrent running at
-                // default priorities. Handler will see an empty /
-                // not-yet-populated file list on the GET preview
-                // endpoint and surface the timeout dialog to the
-                // user. No data loss, just a UX prompt.
+                // Left running with every file wanted; the picker sees no
+                // files and shows its timeout dialog.
             }
         }
 
         Ok(outcome)
     }
 
-    /// Add a torrent, wait for metadata, invoke `pick`, and mark the
-    /// rest as skip.
+    /// Add running (a torrent added stopped on qBit 5.x never publishes
+    /// its file list), wait for metadata, run `pick`, skip the rest. The
+    /// file list usually arrives within seconds, before much data moves.
     ///
-    /// Notably: we do **not** add paused. qBit 5.x renamed pause/resume
-    /// to stop/start and — more importantly — a torrent added in
-    /// stopped state doesn't publish its file list through
-    /// `/torrents/files`, so the old "add paused → wait metadata →
-    /// set priorities → resume" flow hangs forever on 5.x. Instead
-    /// we add unpaused and race `filePrio` against qBit's
-    /// peer-discovery startup; for a `.torrent` URL qBit parses the
-    /// file list within a couple seconds — well before real data
-    /// transfer — so the window where unwanted pieces might be
-    /// requested is small and bounded.
-    ///
-    /// An explicit `resume` call after the add handles the dedup case
-    /// where qBit already has the same info hash sitting in stopped
-    /// state from an earlier failed grab.
-    ///
-    /// **Additive merge**: when a second selective grab lands on a
-    /// torrent that's already been narrowed, we only bump the *new*
-    /// wanted files from skip → normal. Files already at normal/high
-    /// stay untouched so previous grabs on this megapack keep
-    /// downloading. Detection via per-file priority readback: any
-    /// file at priority 0 means the torrent was narrowed before.
+    /// A file already at priority 0 means an earlier grab narrowed this
+    /// torrent: then only the new picks go from skip to normal, and
+    /// files already wanted are left alone.
     async fn add_torrent_with_file_filter(
         &self,
         url: &str,
@@ -723,9 +608,7 @@ impl DownloadClient for QbitClient {
 
         self.add_torrent(url, &hash_lc).await?;
 
-        // If qBit already had this hash sitting in stopped state,
-        // the add above is a dedup no-op and the torrent is still
-        // stopped. Explicitly start it so metadata flows.
+        // A duplicate add leaves an already-stopped torrent stopped.
         self.resume(&hash_lc).await?;
 
         let files = match self
@@ -775,14 +658,11 @@ impl DownloadClient for QbitClient {
             }
         }
 
-        // Register for the wake-up BEFORE we try to become the fetcher
-        // so a fast fetcher can't complete and wake between our CAS
-        // attempt and our await — that would make us miss the wake-up
-        // and hang until the next mutation.
+        // Register for the wake-up before the compare-and-swap, or a fast
+        // fetcher can finish and notify in between and this caller hangs.
         let notified = self.torrents_fetch_done.notified();
         tokio::pin!(notified);
 
-        // Atomic compare-and-swap elects exactly one fetcher per burst.
         let is_fetcher = self
             .torrents_fetch_in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -798,19 +678,12 @@ impl DownloadClient for QbitClient {
                     return Ok(torrents.clone());
                 }
             }
-            // Leader's fetch errored (cache still empty). Fall through
-            // to an uncoordinated direct fetch so this waiter doesn't
-            // return stale or empty data.
+            // The fetcher failed: fetch directly rather than return
+            // nothing.
             return self.list_scoped_uncached().await;
         }
 
-        // Fetcher path. `_flight_guard` clears the in-flight flag and
-        // wakes waiters in its `Drop`, so a panic inside
-        // `list_scoped_uncached` can't wedge the flag at `true` and
-        // leave every subsequent caller stuck awaiting a notify that
-        // never fires. Without this, a single panic inside
-        // JSON-parsing would silently brick the downloads queue for
-        // the life of the process.
+        // Clears the flag and wakes waiters on drop, a panic included.
         let _flight_guard = FetchFlightGuard {
             flag: &self.torrents_fetch_in_flight,
             notify: &self.torrents_fetch_done,
@@ -822,7 +695,6 @@ impl DownloadClient for QbitClient {
             *guard = Some((Instant::now(), torrents.clone()));
         }
         result
-        // _flight_guard drops here: clears flag + notifies waiters.
     }
 
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
@@ -839,9 +711,8 @@ impl DownloadClient for QbitClient {
             .collect())
     }
 
-    /// qBit 5.x renamed `/torrents/pause` to `/torrents/stop`. Try
-    /// the new name first and fall back to the old one so both
-    /// generations work without a version probe.
+    /// qBit 5.x renamed `/torrents/pause` to `/torrents/stop`: the new
+    /// name first, then the old.
     async fn pause(&self, info_hash: &str) -> Result<(), String> {
         if info_hash.is_empty() {
             return Ok(());
@@ -864,7 +735,6 @@ impl DownloadClient for QbitClient {
     }
 
     /// qBit 5.x renamed `/torrents/resume` to `/torrents/start`.
-    /// Same dual-path strategy as pause.
     async fn resume(&self, info_hash: &str) -> Result<(), String> {
         if info_hash.is_empty() {
             return Ok(());
@@ -907,8 +777,6 @@ impl DownloadClient for QbitClient {
         files: &[usize],
         wanted: bool,
     ) -> Result<(), String> {
-        // qBit priority 0 = skip, 1 = normal. The higher levels
-        // (6=high, 7=max) are intentionally unused by Ryokan.
         let priority = if wanted { 1 } else { 0 };
         self.set_file_priority(info_hash, files, priority).await
     }
@@ -917,39 +785,21 @@ impl DownloadClient for QbitClient {
         "QBittorrent"
     }
 
-    /// Issue #28 — qBit's per-torrent share-limit endpoint.
+    /// `POST /torrents/setShareLimits`. Per the Web API docs `-2` = the
+    /// global limit, `-1` = no limit, anything else the torrent's own.
     ///
-    /// Wire shape: `POST /api/v2/torrents/setShareLimits` with
-    /// form fields `hashes`, `ratioLimit`, `seedingTimeLimit`, and
-    /// `inactiveSeedingTimeLimit`. Per the qBit WebUI API docs:
-    /// - `-2` = use the global limit.
-    /// - `-1` = no limit for this torrent.
-    /// - any other value = the per-torrent override.
-    ///
-    /// Ryokan's [`SeedRules`] uses `Option<f64>` / `Option<u64>`; a
-    /// `None` field translates to `-2` so the torrent keeps the
-    /// user's global rule for that dimension (the `respect_seed_rules`
-    /// flag tracks whether ANY rule is in effect, so a None field
-    /// doesn't mean "no rule" at the model layer). Before #228 this
-    /// sent `-1`, which switched every unset dimension to "unlimited"
-    /// and disabled the global seeding-time and inactivity limits on
-    /// each grab from a ratio-only indexer.
-    /// `inactiveSeedingTimeLimit` isn't in the trait; `-2` keeps the
-    /// global inactivity limit.
+    /// A `None` field and the untracked `inactiveSeedingTimeLimit` go as
+    /// `-2`, keeping the user's global limits. Don't send `-1` there: it
+    /// switched off the global seeding-time and inactivity limits on
+    /// every grab from a ratio-only indexer.
     async fn set_seed_rules(&self, info_hash: &str, rules: super::SeedRules) -> Result<(), String> {
         if info_hash.is_empty() {
             return Ok(());
         }
         super::check_info_hash(info_hash)?;
-        // The limits go to a torrent that is in the session, and one
-        // that was added a moment ago may not be there yet: the add is
-        // queued, and `setShareLimits` for a hash the session does not
-        // hold answers 200 and changes nothing. Every straight grab
-        // sent its limits into that gap (found against a real
-        // qBittorrent 5.3.0: the grab was flagged as one the client
-        // stops by itself, and the client had been told nothing). The
-        // file picker's grabs were the exception, their torrent having
-        // sat paused in the client since the preview.
+        // A fresh add may not be in the session yet (the add is queued),
+        // and `setShareLimits` for a hash the session doesn't hold
+        // answers 200 and changes nothing. Seen on qBittorrent 5.3.0.
         if !self.wait_until_in_session(info_hash).await {
             return Err(format!(
                 "qbit: the torrent was not in the session after {:?}, so its seed limits were not set",
@@ -965,14 +815,11 @@ impl DownloadClient for QbitClient {
             .map(|m| m.to_string())
             .unwrap_or_else(|| "-2".to_string());
         // qBittorrent 5.3 (Web API 2.16) answers 400 "Missing required
-        // parameters: shareLimitAction, shareLimitsMode" without the
-        // last two, so on a current qBittorrent no torrent was ever
-        // given its limit, while its grab was still flagged as one the
-        // client stops by itself. `Default` leaves both as the client
-        // has them set (what to do at the limit, and whether any limit
-        // or every limit has to be reached); it is what `torrents/info`
-        // reports for a torrent nobody has touched. An older
-        // qBittorrent does not read the two and ignores them.
+        // parameters: shareLimitAction, shareLimitsMode" without the last
+        // two. `Default` keeps the client's own choices (what to do at
+        // the limit, and whether any or every limit must be reached) and
+        // is what `torrents/info` reports for an untouched torrent. Older
+        // builds ignore both.
         let form = [
             ("hashes", info_hash),
             ("ratioLimit", ratio.as_str()),
@@ -1016,35 +863,26 @@ fn to_download_item(raw: QbitRawTorrent) -> DownloadItem {
     }
 }
 
-/// qBit stops a torrent itself when a share limit is reached (its
-/// "pause" / "stop" action; the "remove" actions make it vanish). A
-/// stopped-complete torrent whose ratio, seeding time, or inactivity
-/// has reached the effective limit is therefore done seeding; a
-/// stopped-complete torrent below every limit was paused by hand and
-/// is left alone. Mirrors Sonarr's `HasReachedSeedLimit`.
+/// qBit stops a torrent itself at a share limit (its "remove" actions
+/// make it vanish instead). A stopped, complete torrent at or past an
+/// effective limit is done seeding; one below every limit was paused by
+/// hand. Sonarr's `HasReachedSeedLimit`.
 fn qbit_seeding_done(raw: &QbitRawTorrent, now_unix: i64) -> bool {
     if !matches!(raw.state.as_str(), "pausedUP" | "stoppedUP") {
         return false;
     }
     let ratio_met = raw.max_ratio >= 0.0 && raw.ratio >= raw.max_ratio;
     let time_met = raw.max_seeding_time >= 0 && raw.seeding_time >= raw.max_seeding_time * 60;
-    // The inactivity branch is the one place user intent and client
-    // intent blur: a torrent paused by hand that then sits idle past a
-    // global inactivity limit reads as done. qBit would normally have
-    // stopped it itself first, so the window is small, and the library
-    // keeps its own copy either way.
+    // A torrent paused by hand that then sits idle past the inactivity
+    // limit reads as done. qBit would usually have stopped it first, and
+    // the library keeps its own copy either way.
     let inactive_met = raw.max_inactive_seeding_time >= 0
         && raw.last_activity > 0
         && now_unix - raw.last_activity >= raw.max_inactive_seeding_time * 60;
     ratio_met || time_met || inactive_met
 }
 
-/// Map qBit's native state strings to the normalized
-/// [`DownloadItemState`] enum. qBit's state machine covers 10+
-/// distinct values; any unknown string falls back to `Downloading`
-/// (generic in-progress) rather than `Errored` so a future qBit
-/// version introducing a new state label doesn't flip active
-/// torrents red in the UI until we update this table.
+/// qBit's state strings in the shared vocabulary.
 fn map_qbit_state(state: &str) -> DownloadItemState {
     use DownloadItemState::*;
     match state {
@@ -1058,16 +896,13 @@ fn map_qbit_state(state: &str) -> DownloadItemState {
         "checkingUP" => CheckingSeed,
         "pausedDL" | "stoppedDL" => Paused,
         "pausedUP" | "stoppedUP" => PausedComplete,
-        // Neither is a failed download (Sonarr shows both as a
-        // warning): a failed one is blocklisted and deleted with its
-        // data. A full or read-only disk puts every active torrent in
-        // `error` at once, and an unmounted download path does the same
-        // with `missingFiles`. A person can resume both once it is fixed.
+        // Not failures (Sonarr warns on both): a failed download is
+        // blocklisted and deleted with its data. A full or read-only disk
+        // puts every active torrent in `error` at once, an unmounted
+        // download path in `missingFiles`, and both resume once fixed.
         "error" | "missingFiles" => Warning,
-        // `metaDL`, `allocating`, `moving`, `unknown`, and any
-        // future state label all fall back to `Downloading` (generic
-        // in-progress) rather than `Errored` so a new qBit version
-        // with an unseen state doesn't flip active torrents red.
+        // `metaDL`, `allocating`, `moving`, `unknown` and any future
+        // state: in progress, never complete or failed.
         _ => Downloading,
     }
 }
@@ -1082,10 +917,9 @@ fn normalize_base_url(base_url: &str) -> String {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    // RFC 1918 + loopback + hostname "localhost". The 172.16.0.0/12
-    // block covers 172.16–172.31; each second octet is listed
-    // explicitly (not as a `172.2` prefix) because `172.2`.starts_with
-    // also matches `172.2.x.x` (public) and `172.200-172.255.x.x`.
+    // A bare host gets HTTP on loopback or a private address, else
+    // HTTPS. 172.16.0.0/12 is listed octet by octet: a `172.2` prefix
+    // would also match public 172.2.x.x and 172.200 to 172.255.
     let is_local = lower.starts_with("localhost")
         || lower.starts_with("127.")
         || lower.starts_with("10.")
@@ -1150,9 +984,7 @@ mod tests {
 
     #[test]
     fn normalize_base_url_rfc1918_full_172_range() {
-        // Every octet in 172.16–172.31 should be treated as local. The
-        // old `starts_with("172.2")` check caught 172.20–172.29 but
-        // also (incorrectly) 172.2.x.x — a public IP.
+        // All of 172.16 to 172.31 is private.
         for octet in 16..=31 {
             let host = format!("172.{octet}.0.1:8080");
             assert_eq!(
@@ -1165,7 +997,6 @@ mod tests {
 
     #[test]
     fn normalize_base_url_public_172_2_is_not_local() {
-        // 172.2.x.x is public IP space; must get https, not http.
         assert_eq!(
             normalize_base_url("172.2.3.4:8080"),
             "https://172.2.3.4:8080"
@@ -1199,9 +1030,6 @@ mod tests {
 
     #[test]
     fn qbit_state_maps_error_states() {
-        // A full disk and an unmounted download path are warnings,
-        // never a failed download: failing it would blocklist the
-        // release and delete the data.
         for state in ["error", "missingFiles"] {
             assert_eq!(map_qbit_state(state), DownloadItemState::Warning, "{state}");
         }
@@ -1215,24 +1043,15 @@ mod tests {
         );
     }
 
-    /// Live smoke test against a running qBittorrent at
-    /// `http://localhost:8080` (lscr.io/linuxserver/qbittorrent
-    /// defaults — user `admin`, password the one printed on first
-    /// startup to the container log). Opt in:
+    /// Live smoke against qBittorrent at `http://localhost:8080`, user
+    /// `admin` (the linuxserver image prints a generated password on
+    /// first start, hence `QBIT_PASS`):
     ///
     ///     RYOKAN_QBIT_E2E=1 QBIT_PASS=<pw> cargo test \
     ///       qbittorrent::tests::live_smoke -- --ignored --nocapture
     ///
-    /// Exercises the full surface Ryokan itself hits: test →
-    /// add_torrent → list_scoped (category round-trip) →
-    /// duplicate-add → pause/resume → get_files → delete. Gated
-    /// behind `#[ignore]` + env var so CI never depends on a daemon
-    /// being up. Mirrors the pattern in the other three client impls.
-    ///
-    /// Unlike the Deluge/Transmission/rtorrent smokes, qBit's
-    /// password is generated at container first-boot (linuxserver
-    /// image pattern), so we take it via a second env var rather
-    /// than hardcoding a default.
+    /// Covers test, add, the category round-trip, duplicate add,
+    /// pause / resume, get_files and delete.
     #[tokio::test]
     #[ignore = "requires live qBittorrent at localhost:8080"]
     async fn live_smoke() {
@@ -1250,7 +1069,6 @@ mod tests {
         let magnet = "magnet:?xt=urn:btih:7a14d93f4c13e9c1ae255e0aa3b85a9aaf0cf52d&dn=sintel&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce";
         let info_hash = "7a14d93f4c13e9c1ae255e0aa3b85a9aaf0cf52d";
 
-        // Clean slate.
         let _ = client.delete(info_hash, false).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -1259,10 +1077,7 @@ mod tests {
             .await
             .expect("add_torrent() failed");
         eprintln!("add_torrent outcome: {outcome:?}");
-        // qBit's add API doesn't surface duplicate-add to the caller;
-        // a re-add returns Added silently. Accept either outcome here
-        // so the smoke survives a prior-run leftover the cleanup
-        // didn't catch.
+        // Either, in case a prior run left the torrent behind.
         assert!(matches!(
             outcome,
             AddOutcome::Added | AddOutcome::AlreadyPresent
@@ -1280,13 +1095,7 @@ mod tests {
             "qBit category should round-trip as DownloadItem.category"
         );
 
-        // Duplicate-add contract: qBit 5.x responds with 200 "Fails."
-        // when asked to add a hash already in the session, which
-        // `add_torrent` now disambiguates via `/torrents/info?hashes=`
-        // and surfaces as `AddOutcome::AlreadyPresent`. Older builds
-        // silently returned 200 "Ok." and `AddOutcome::Added`. Both
-        // must succeed — a bare `Err` here would mean the v5.x
-        // disambiguation regressed.
+        // A duplicate add must succeed, not fail on qBit 5.x's "Fails.".
         let dup_outcome = client
             .add_torrent(magnet, info_hash)
             .await
@@ -1332,24 +1141,11 @@ mod tests {
         eprintln!("smoke passed");
     }
 
-    /// Live smoke covering `add_torrent_with_file_filter` narrowing
-    /// (C1) and the re-narrow preservation contract (C2). Uses a
-    /// synthetic multi-file `.torrent` (built via
-    /// `transmission-create`) uploaded directly via qBit's multipart
-    /// endpoint so metadata is present immediately — no DHT
-    /// dependency, no flakiness window.
-    ///
-    /// Contract verified:
-    /// * C1 — narrowing a full file list down to a proper subset
-    ///   returns `SelectiveOutcome::Filtered(kept_indices)` and
-    ///   writes `wanted=false` to every non-selected file.
-    /// * C2 — re-narrowing with an expanded pick bumps previously-
-    ///   skipped files that are now wanted, but does *not* re-skip
-    ///   files the expanded pick dropped. Matches the `already_narrowed`
-    ///   branch in `add_torrent_with_file_filter` whose contract says
-    ///   "re-narrow must not clobber user edits."
-    ///
-    /// Gated the same way as `live_smoke`:
+    /// Live smoke for `add_torrent_with_file_filter`, with a synthetic
+    /// `.torrent` (from `transmission-create`) uploaded so metadata is
+    /// there at once:
+    /// * C1: narrowing returns `Filtered` and skips every other file.
+    /// * C2: a re-narrow with a wider pick adds files and skips none.
     ///
     ///     RYOKAN_QBIT_E2E=1 QBIT_PASS=<pw> cargo test \
     ///       qbittorrent::tests::live_smoke_narrowed -- --ignored --nocapture
@@ -1380,11 +1176,6 @@ mod tests {
 
         let client = QbitClient::new(base_url, "admin", &pass, category);
 
-        // Cleanup-on-panic safety: if any assertion fails below, we want
-        // the torrent gone so the next test run starts clean. Accomplish
-        // via a drop-guard closure pattern — but since we can't early-
-        // return from a test with cleanup, just ensure the final delete
-        // runs and previous state is cleared at entry too.
         let files = client
             .get_files(&info_hash)
             .await
@@ -1433,7 +1224,6 @@ mod tests {
             }
         }
 
-        // Verify priorities actually applied to the client state.
         let files_after_c1 = client
             .get_files(&info_hash)
             .await
@@ -1511,12 +1301,8 @@ mod tests {
         eprintln!("narrowed-smoke passed");
     }
 
-    /// Live smoke covering B2 (`list_scoped` isolation): uploads a
-    /// Ryokan-scoped torrent alongside a non-Ryokan torrent and
-    /// asserts `list_scoped` returns exactly one (the Ryokan one).
-    /// Validates the scoping mechanism (qBit's `?category=` filter)
-    /// does the right thing when other tooling's torrents are also
-    /// present in the client.
+    /// Live smoke (B2): a torrent under another category stays out of
+    /// `list_scoped`.
     ///
     ///     RYOKAN_QBIT_E2E=1 QBIT_PASS=<pw> cargo test \
     ///       qbittorrent::tests::live_smoke_scoped_exclusion -- --ignored --nocapture
@@ -1583,7 +1369,6 @@ mod tests {
         );
         eprintln!("B2 scoped exclusion verified (Ryokan present, foreign absent)");
 
-        // Cleanup both — foreign one via a separate client instance scoped to it.
         client
             .delete(&ryokan_hash, true)
             .await
@@ -1596,14 +1381,8 @@ mod tests {
         eprintln!("scoped-exclusion smoke passed");
     }
 
-    /// Live smoke covering error paths (F1, F2, F3): `delete` and
-    /// `get_files` on a non-existent hash must not panic and must
-    /// surface a sensible result; `add_torrent` with a malformed URL
-    /// must return `Err`. Validates defensive behavior Ryokan's
-    /// handlers depend on (e.g. post-processing calling `get_files`
-    /// on a hash that might have been deleted by another path, or
-    /// the user pasting garbage into the interactive-search URL
-    /// field).
+    /// Live smoke: delete and get_files of an unknown hash don't panic
+    /// (F1, F2), and a malformed add is an `Err` (F3).
     ///
     ///     RYOKAN_QBIT_E2E=1 QBIT_PASS=<pw> cargo test \
     ///       qbittorrent::tests::live_smoke_error_paths -- --ignored --nocapture
@@ -1618,18 +1397,11 @@ mod tests {
         let client = QbitClient::new("http://localhost:8080", "admin", &pass, "ryokan-e2e-errs");
         let fake_hash = "0000000000000000000000000000000000000000";
 
-        // F1: delete non-existent hash — should return Ok (qBit's
-        // DELETE is idempotent; deleting a hash not in the session
-        // is a no-op). Must not panic regardless.
+        // F1: qBit answers success for an unknown hash; either is fine.
         let result = client.delete(fake_hash, false).await;
         eprintln!("F1 qBit delete(non-existent) → {result:?}");
-        // qBit's actual behavior: silently succeeds. Accept both so
-        // a future qBit version that starts erroring doesn't regress
-        // the test — the essential property is "no panic".
 
-        // F2: get_files non-existent — per trait contract returns
-        // empty `Vec` or Err (qBit returns 404, which the impl maps
-        // to Err). Must not panic.
+        // F2: qBit answers 404, which the impl reads as an empty list.
         let result = client.get_files(fake_hash).await;
         eprintln!("F2 qBit get_files(non-existent) → {result:?}");
         if let Ok(files) = result {
@@ -1638,9 +1410,7 @@ mod tests {
                 "F2: Ok result must be empty Vec per trait contract"
             );
         }
-        // Err is also acceptable per trait contract; only panic is a fail.
 
-        // F3: add with malformed URL. Must return Err, not panic.
         let result = client
             .add_torrent("this-is-not-a-valid-url-or-magnet", fake_hash)
             .await;
@@ -1653,12 +1423,9 @@ mod tests {
         eprintln!("error-paths smoke passed");
     }
 
-    /// Live smoke for E1+E2: verifies `DownloadItemState` transitions
-    /// correctly through pause→resume→pause and that `progress` stays
-    /// in its contract range [0.0, 1.0] throughout. Uses the synthetic
-    /// testpack so there's no real content to download — the torrent
-    /// sits at ~0 progress, letting us observe state changes without
-    /// racing a real download.
+    /// Live smoke: states through pause, resume, pause (E1), and progress
+    /// within 0.0 to 1.0 (E2). The synthetic testpack has no peers, so it
+    /// sits near 0 progress.
     ///
     ///     RYOKAN_QBIT_E2E=1 QBIT_PASS=<pw> cargo test \
     ///       qbittorrent::tests::live_smoke_state_progress -- --ignored --nocapture
@@ -1687,21 +1454,13 @@ mod tests {
         .await;
         let client = QbitClient::new(base_url, "admin", &pass, category);
 
-        // qBit 5.x ignores the `paused` / `stopped` multipart flag on
-        // add — empirically verified against v5.1.4. Issue an explicit
-        // pause so the torrent settles into the Paused state we
-        // expect to observe. This isn't cheating the test: the
-        // `pause()` RPC round-trip is what the test would exercise on
-        // the Resume→Pause transition anyway.
+        // qBit 5.x (5.1.4) ignores the multipart `paused` / `stopped`
+        // flag on add, so pause explicitly.
         tokio::time::sleep(Duration::from_millis(500)).await;
         client.pause(&info_hash).await.expect("initial pause");
 
-        /// Poll list_scoped until the target hash appears AND its
-        /// state_kind matches one of `acceptable`. qBit goes through
-        /// transient states on add (e.g. `checkingResumeData` which
-        /// the state mapping surfaces as Downloading) before settling
-        /// to the requested pause/resume state — we need the stable
-        /// state, not the first observation.
+        /// Poll until the torrent is in one of `acceptable`: qBit passes
+        /// through transient states (`checkingResumeData`) first.
         async fn poll_until_state(
             client: &QbitClient,
             hash: &str,
@@ -1719,8 +1478,7 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            // Fall through: return the last observed state so the
-            // assertion below produces a useful error message.
+            // The last state seen, for the assertion's message.
             let list = client.list_scoped().await.expect("list_scoped");
             list.iter()
                 .find(|t| t.hash.eq_ignore_ascii_case(hash))
@@ -1728,8 +1486,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("torrent never appeared in list_scoped"))
         }
 
-        // Uploaded paused → state should settle to Paused (after qBit
-        // completes resume-data checking, typically <1s).
         let t = poll_until_state(
             &client,
             &info_hash,
@@ -1755,7 +1511,6 @@ mod tests {
             t.progress
         );
 
-        // Resume → state transitions to a Downloading* variant.
         client.resume(&info_hash).await.expect("resume");
         let t = poll_until_state(
             &client,
@@ -1790,7 +1545,6 @@ mod tests {
             t.progress
         );
 
-        // Pause again → back to Paused.
         client.pause(&info_hash).await.expect("pause");
         let t = poll_until_state(
             &client,
@@ -1817,23 +1571,15 @@ mod tests {
     }
 }
 
-/// Wire-level tests backed by `wiremock` — covers the trait methods
-/// (add_torrent, list_scoped, get_files, pause/resume/delete,
-/// set_file_wanted) against a mock HTTP server, filling the
-/// request-construction gap that Sonarr's proxy-layer mocking
-/// deliberately skips. Separate top-level submodule rather than
-/// living inside the existing `tests` module so wiremock's
-/// `tokio::test`-based server spin-up doesn't entangle with the
-/// pure-function tests above.
+/// Wire tests of the trait methods against a mock qBittorrent.
 #[cfg(test)]
 mod wiremock_tests;
 
 #[cfg(test)]
 mod login_failure_tests {
-    //! A refused login is remembered for `LOGIN_FAILURE_HOLD`, so a
-    //! poll doesn't log in again on every call. Here rather than in
-    //! `wiremock_tests/auth.rs` because they read and backdate the
-    //! private `login_failed` slot, which is the clock seam.
+    //! A refused login is remembered for `LOGIN_FAILURE_HOLD`. Here, not
+    //! in `wiremock_tests/auth.rs`, because these backdate the private
+    //! `login_failed` slot.
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2007,9 +1753,8 @@ mod login_failure_tests {
 
 #[cfg(test)]
 mod seeding_done_tests {
-    //! Issue #228: `qbit_seeding_done` reads qBit's effective share
-    //! limits off `torrents/info`. Units: `seeding_time` seconds,
-    //! `max_seeding_time` / `max_inactive_seeding_time` minutes,
+    //! `qbit_seeding_done` against `torrents/info`'s share limits.
+    //! `seeding_time` is seconds, the `max_*` times minutes,
     //! `last_activity` unix seconds, `-1` = no limit.
     use super::*;
 

@@ -1,5 +1,4 @@
-//! /movie/lookup, /movie, /movie/{id}, /command — the Radarr resource
-//! surface.
+//! `/movie/lookup`, `/movie`, `/movie/{id}` and `/command`.
 
 use axum::{
     Json,
@@ -65,7 +64,7 @@ pub async fn movie_lookup(
     Ok(Json(movies))
 }
 
-/// GET /radarr/api/v3/movie — list all tracked series as movies.
+/// GET /radarr/api/v3/movie: every library series, as movies.
 pub async fn list_movies(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<RadarrMovie>>, (StatusCode, String)> {
@@ -112,7 +111,7 @@ pub async fn get_movie(
     ))
 }
 
-/// POST /radarr/api/v3/movie — add a new movie (anime).
+/// POST /radarr/api/v3/movie: add a film.
 pub async fn add_movie(
     State(state): State<AppState>,
     Json(body): Json<AddMovieBody>,
@@ -150,7 +149,7 @@ pub async fn add_movie(
             ));
         }
     } else {
-        // No anibridge mapping — fall back to AniList title search.
+        // No mapping: fall back to an AniList title search.
         let search_title = body.title.as_deref().unwrap_or("");
         if search_title.is_empty() {
             return Err((
@@ -179,8 +178,7 @@ pub async fn add_movie(
     };
 
     // AniList unreachable, MAL data in hand: the MAL entry may be one
-    // AniList split (#292), and `upsert` would hand back the sibling's
-    // row for this request.
+    // AniList split, and `upsert` would hand back the sibling's row.
     if let (Some(al_id), Some(mal_id), true) = (requested_anilist_id, detail.id_mal, detail.id <= 0)
         && let Some(sibling) = series::other_anilist_entry_on_mal_id(&state.db, al_id, mal_id)
             .await
@@ -239,8 +237,7 @@ pub async fn add_movie(
         false,
     )
     .await;
-    // What an add from the Add New page starts: the metadata fetch, the
-    // air date and the classify scan.
+    // As an Add New add: metadata, air date and classify scan.
     let hydrated = match series::get_by_id(&state.db, id).await {
         Ok(Some(row)) if created => Some(crate::services::library_add::start_hydration_tracked(
             &state, &row,
@@ -256,7 +253,6 @@ pub async fn add_movie(
     )
     .await;
 
-    // Auto-search if requested.
     if body
         .add_options
         .as_ref()
@@ -308,7 +304,7 @@ pub async fn add_movie(
     ))
 }
 
-/// PUT /radarr/api/v3/movie — update an existing movie.
+/// PUT /radarr/api/v3/movie: update a film.
 pub async fn update_movie(
     State(state): State<AppState>,
     Json(body): Json<UpdateMovieBody>,
@@ -344,7 +340,7 @@ pub async fn update_movie(
     ))
 }
 
-/// POST /radarr/api/v3/command — execute a command. Seerr sends MoviesSearch.
+/// POST /radarr/api/v3/command. Seerr sends `MoviesSearch` with `movieIds`.
 pub async fn execute_command(
     State(state): State<AppState>,
     Json(body): Json<RadarrCommandBody>,

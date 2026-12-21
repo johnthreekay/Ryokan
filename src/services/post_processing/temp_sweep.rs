@@ -1,39 +1,26 @@
-//! Orphaned temporary-file sweep (issue #205).
+//! Sweep of import temp files a crash left behind.
 //!
-//! Every copy `do_file_op` makes (copy mode, hardlink mode falling back
-//! across filesystems, a cross-filesystem move) is written to
-//! `<dest>.ryokan-tmp`, and an upgrade lands at `.<basename>.ryokan-new`
-//! (`staging_path`), before the final rename onto the destination. Both are removed in-process
-//! when the copy fails, but a crash, an OOM kill, or a container stop
-//! mid-copy leaves the file in the season folder for good, where a media
-//! server indexes it as junk. The hourly `cleanup` task calls
-//! [`sweep_orphaned_temp_files`] to clear them.
+//! Every staged copy is written to `<dest>.ryokan-tmp`, and an upgrade
+//! lands at `.<basename>.ryokan-new` (`staging_path`), before the rename
+//! onto the destination. A crash or container stop mid-copy leaves them in
+//! the season folder, where a media server indexes them as junk. The
+//! hourly `cleanup` task calls [`sweep_orphaned_temp_files`].
 //!
-//! Two phases, because timestamps alone cannot tell a leftover from a
-//! file being staged right now. `.ryokan-tmp` is always written by
-//! `fs::copy`, so its mtime is fresh while the copy runs; but a
-//! `.ryokan-new` made by `fs::hard_link` (hardlink mode) or a same-fs
-//! `fs::rename` (move mode) shares the source's inode and reads as old as
-//! the download it came from, the second it is staged. So the walk
-//! (`spawn_blocking`, no symlink following) only collects files older
-//! than [`ORPHAN_MIN_AGE`] by mtime, and the removals run under
-//! `POST_PROC_LOCK` and `IMPORT_LOCK`, the two locks every writer of these
-//! names holds: with both taken nothing can be mid-copy, so whatever is
-//! still there is a crash leftover. When either lock is busy the hour is
-//! skipped rather than waited for.
+//! Timestamps alone can't tell a leftover from a file being staged now: a
+//! `.ryokan-new` made by `hard_link` or a same-fs `rename` shares the
+//! source's inode and reads as old as the download the second it is
+//! staged. So the walk only collects files older than [`ORPHAN_MIN_AGE`],
+//! and removal runs under `POST_PROC_LOCK` and `IMPORT_LOCK`, which every
+//! writer of these names holds. With both taken nothing is mid-copy. When
+//! either is busy the hour is skipped.
 //!
-//! What "remove" means depends on the suffix. A `.ryokan-tmp` is a
-//! partial copy, or at worst a duplicate of a source that is still in
-//! place (copy and hardlink modes never touch the source, and the move
-//! path unlinks it only after the rename), so it is a direct unlink. A `.ryokan-new` is a complete file and in move mode
-//! can be the only copy of the episode, so it goes through
-//! `recycle::recycle` like any other library delete.
+//! A `.ryokan-tmp` is a partial copy or a duplicate of a source still in
+//! place, so it is unlinked. A `.ryokan-new` is a whole file and in move
+//! mode may be the only copy, so it goes through `recycle::recycle`.
 //!
-//! Not covered: the directory-form `<dst>.ryokan-tmp` that a crashed
-//! cross-filesystem recycle *restore* can leave in the media root (its
-//! files carry normal names), and anything inside the recycle bin, which
-//! is excluded when it sits under the media root because a recycled
-//! leftover belongs to a manifest.
+//! Not covered: the directory-form `<dst>.ryokan-tmp` a crashed
+//! cross-filesystem recycle restore can leave, and anything inside the
+//! recycle bin (excluded: a recycled leftover belongs to a manifest).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -67,7 +54,7 @@ pub enum TempKind {
     /// a hardlink that fell back to copying, a cross-filesystem move).
     PartialCopy,
     /// `.<basename>.ryokan-new`: the upgrade's place-then-swap staging
-    /// file (issue #202).
+    /// file.
     UpgradeStaging,
 }
 
@@ -91,10 +78,9 @@ pub fn is_temp_file_name(name: &str) -> bool {
 pub struct TempCandidate {
     pub path: PathBuf,
     pub kind: TempKind,
-    /// The top-level folder under the media root the file sits in (the
-    /// series folder for anything the import paths write); empty for a
-    /// file directly in the root. Names the recycle-bin entry for a
-    /// `.ryokan-new`, which has no series row to point at.
+    /// The top-level folder under the media root (the series folder), empty
+    /// for a file in the root. Names the recycle-bin entry, since the sweep
+    /// has no series row.
     pub series_folder: String,
 }
 
@@ -179,9 +165,8 @@ pub async fn sweep_orphaned_temp_files(
         return Ok(report);
     };
 
-    // Re-check under the locks: an import may have finished (renaming its
-    // staging file away) between the walk and now, and the candidate
-    // path could since have been reused for something newer.
+    // Re-check under the locks: an import may have finished since the walk,
+    // and the path may now name something newer.
     let candidates = scan.candidates;
     let (partials, stagings, mut recheck_errors): (Vec<_>, Vec<_>, Vec<String>) =
         tokio::task::spawn_blocking(move || {
@@ -239,10 +224,9 @@ pub async fn sweep_orphaned_temp_files(
     Ok(report)
 }
 
-/// The walk behind [`sweep_orphaned_temp_files`]: every temp-named
-/// regular file under `root` (not entering `exclude`, never following
-/// symlinks) whose mtime is at least `min_age` before `now`. `now` is a
-/// parameter so tests can pin the clock. Removes nothing.
+/// Every temp-named regular file under `root` (not entering `exclude`,
+/// never following symlinks) whose mtime is at least `min_age` before
+/// `now`. Removes nothing.
 pub(crate) fn find_candidates(
     root: &Path,
     exclude: &[PathBuf],
@@ -258,9 +242,8 @@ pub(crate) fn find_candidates(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(scan),
         Err(e) => return Err(format!("read {}: {e}", root.display())),
     }
-    // Canonical forms so a bin reached through a symlink or given with a
-    // different spelling still matches the walked paths; a path that
-    // does not resolve (bin not created yet) stays as given.
+    // Canonical forms so a bin given through a symlink still matches. One
+    // that does not resolve yet stays as given.
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let exclude: Vec<PathBuf> = exclude
         .iter()
@@ -402,9 +385,8 @@ mod tests {
         write_with_age(&old_tmp, OLD, now);
         write_with_age(&fresh_tmp, Duration::from_secs(10 * 60), now);
         write_with_age(&video, Duration::from_secs(30 * 24 * 3600), now);
-        // A staging file hardlinked from an old download reads old the
-        // moment it is made; the walk must list it (the locks, not the
-        // clock, decide whether it is a leftover).
+        // A staging file hardlinked from an old download reads old at once.
+        // The walk lists it, and the locks decide whether it is a leftover.
         let old_new = root.join("Show/Season 01/.Show - S01E02.mkv.ryokan-new");
         fs::hard_link(&video, &old_new).unwrap();
 

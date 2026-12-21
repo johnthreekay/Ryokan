@@ -1,43 +1,21 @@
-//! HTMX foundation tests.
+//! The scaffolding the rest of the HTMX surface depends on:
 //!
-//! Pins the load-bearing scaffolding the rest of the HTMX surface
-//! depends on:
-//!
-//!   1. The vendored htmx 4 core exists on disk at the expected path
-//!      with the expected shape. If anyone renames / moves /
-//!      accidentally deletes it, this fails before a user hits a
-//!      missing-script 404 in production. There are no extensions:
-//!      the progress toast streams over native `EventSource`, and the
-//!      `<head>` is static across boosted navs (all CSS bundled in
-//!      base.html), so neither the SSE nor the head-support extension
-//!      of the htmx 2 days is needed.
-//!   2. `templates/base.html` references the core before `base.js`
-//!      so custom JS that reads the `htmx.*` global sees it on first
-//!      paint, and in the `<head>`, so a boosted navigation does not
-//!      run it again.
+//!   1. The vendored htmx 4 core is on disk in the expected shape. No
+//!      extensions are needed: the progress toast uses native
+//!      `EventSource`, and `<head>` is static across boosted navs.
+//!   2. `base.html` loads the core in `<head>`, before `base.js`.
 //!   3. `<body hx-boost:inherited="true">`. htmx 4 inherits attributes
 //!      only with the `:inherited` suffix; a bare `hx-boost="true"`
-//!      would boost nothing below it and every nav would become a
-//!      full document load.
-//!   4. The `htmx-config` meta keeps two htmx 2 behaviors Ryokan was
-//!      built against: `noSwap` covering 4xx/5xx (handlers return
-//!      plain-text errors on those statuses and rely on the HX-Trigger
-//!      toast) and no request timeout (interactive search can run
-//!      past htmx 4's 60s default).
-//!   5. Nothing in templates / JS still speaks htmx 2: the removed
-//!      attributes, the old event names, and `htmx.ajax`'s `pushUrl`
-//!      option all silently stop working under 4 rather than erroring.
+//!      would boost nothing below it.
+//!   4. The `htmx-config` meta keeps two htmx 2 behaviors: no swap on
+//!      4xx/5xx (handlers return plain-text errors there and rely on the
+//!      HX-Trigger toast) and no request timeout (interactive search can
+//!      run past htmx 4's 60s default).
+//!   5. No htmx 2 vocabulary in templates or JS: htmx 4 ignores it
+//!      silently.
 //!
-//! Per-handler `HxRequest` branching, fragment-vs-page response shape,
-//! and DOM-state assertions live alongside their handlers
-//! (`tests/browser/*.spec.js` for the browser layer).
-//!
-//! Asserts against on-disk artifacts directly rather than going through
-//! the test router (`handler_router` is a minimal test surface that
-//! doesn't mount `/static` or page renderers, so a router-based test
-//! would fail for unrelated reasons). The on-disk approach is also
-//! strictly more robust — it catches a missing file regardless of
-//! what the router happens to mount.
+//! These read files on disk rather than going through the test router,
+//! which doesn't mount `/static` or the page renderers.
 
 use std::path::Path;
 
@@ -58,7 +36,7 @@ fn htmx_core_vendored_with_expected_shape() {
         body.contains("version=\"4.0.2\"") || body.contains("version='4.0.2'"),
         "asset at {HTMX_CORE_PATH} does not report version 4.0.2"
     );
-    // The 4.0.2 minified bundle is ~37KB; the unminified one is ~100KB.
+    // The 4.0.2 minified bundle is ~37KB, the unminified one ~100KB.
     let len = body.len();
     assert!(
         (25_000..=60_000).contains(&len),
@@ -105,10 +83,8 @@ fn base_template_wires_htmx_correctly() {
         "htmx script tag must appear before base.js so the htmx global is available \
          to any custom JS"
     );
-    // In the `<head>`, which a boosted navigation never swaps. In the
-    // body it ran again with every boosted page and left one more htmx
-    // instance listening each time (one Back fired the history restore
-    // once per page visited).
+    // In `<head>`, which a boosted navigation never swaps. In the body it
+    // re-runs on every boosted page and stacks one more htmx instance.
     let head_end = body.find("</head>").expect("base.html has a </head>");
     assert!(
         htmx_pos < head_end,

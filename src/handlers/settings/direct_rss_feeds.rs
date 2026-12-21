@@ -1,17 +1,9 @@
-//! Settings → Direct RSS feeds CRUD + Test-button handler.
+//! Settings → Direct RSS feeds: upsert and delete (redirecting to the
+//! indexers tab) and a JSON Test endpoint.
 //!
-//! Multi-rss commit G. Mirrors the shape of
-//! `handlers::settings::indexers` — form-driven upsert + delete
-//! that redirect back to the indexers tab (where the new fieldset
-//! lives), plus a JSON Test endpoint the form's "Test feed"
-//! button polls before Save.
-//!
-//! Test endpoint contract (per plan §"Test button error
-//! surfacing"): always returns a JSON envelope with
-//! `{ok, error?, item_count?, first_title?, detected_protocol?}`.
-//! A bare-string error response would parse as `{}` in the
-//! frontend and leave the test pill stuck spinning — same class
-//! of regression as the `sync_now` JSON-body fix (PR #94 r2).
+//! The Test endpoint always answers the JSON envelope
+//! (`DirectRssFeedTestResponse`): a bare-string error parses as `{}` in
+//! the frontend and leaves the test pill spinning.
 
 use axum::{Form, Json, extract::State, response::Response};
 use axum_htmx::HxRequest;
@@ -27,19 +19,17 @@ use crate::models::log::LogCategory;
 use crate::services::logger;
 use crate::services::rss::{RssSource, feed};
 
-/// Form for create / update of a `direct_rss_feeds` row.
-/// `id == None` creates; `id == Some(n)` updates row `n`.
+/// Create (`id` None) or update a `direct_rss_feeds` row.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct DirectRssFeedUpsertForm {
     pub id: Option<i64>,
     pub name: String,
     pub url: String,
-    /// HTML checkbox — only POSTs when checked; presence-
-    /// equivalent to true.
+    /// A checkbox: present means true.
     pub enabled: Option<String>,
-    /// Empty string = NULL (use default client at grab time).
+    /// Empty means the default client at grab time.
     pub download_client_id: Option<String>,
-    /// Empty string = NULL (use global default timeout).
+    /// Empty means the global default timeout.
     pub request_timeout_secs: Option<String>,
 }
 
@@ -48,10 +38,7 @@ pub struct DirectRssFeedDeleteForm {
     pub id: i64,
 }
 
-/// Test-feed request — caller passes either a row id (test an
-/// existing feed) or a raw URL (test before save). At most one of
-/// the two is meaningful per request; the handler picks `id`
-/// first, falling back to `url`.
+/// Test a saved feed by `id`, or a URL before saving. `id` wins.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct DirectRssFeedTestForm {
     pub id: Option<i64>,
@@ -86,9 +73,8 @@ pub async fn settings_direct_rss_feeds_upsert(
         let msg = urlencoding::encode("Direct RSS feed: name and URL are required.").into_owned();
         return htmx_aware_redirect(is_htmx, &format!("/settings?tab=indexers&err={msg}"));
     }
-    // Only http(s) reaches the table; `feed::fetch_user_feed` applies
-    // the same rule on every poll, so a row that predates this check
-    // fails closed too.
+    // Only http(s) reaches the table. `feed::fetch_user_feed` applies the
+    // same rule on every poll, so an older row fails closed too.
     if let Err(e) = feed::validate_feed_url(&url) {
         let msg = urlencoding::encode(&format!("Direct RSS feed: {e}")).into_owned();
         return htmx_aware_redirect(is_htmx, &format!("/settings?tab=indexers&err={msg}"));
@@ -96,34 +82,8 @@ pub async fn settings_direct_rss_feeds_upsert(
 
     let download_client_id = parse_optional_i64(&form.download_client_id);
 
-    // PR 112 review #1 — protocol guard. The model doc promises
-    // the upsert path enforces protocol match against
-    // `detected_protocol` (populated by the Test button on first
-    // successful fetch). Without this gate, a user who tested a
-    // torrent feed and then saved with an SAB pin would silently
-    // persist the mismatch and only fail at grab time. Mirrors
-    // the indexer-pin guard at `handlers::settings::indexers`.
-    //
-    // Only enforced on the update path: a fresh feed has no
-    // detected_protocol yet (the Test button hasn't run), so the
-    // first save is permissive. Once the user runs Test, the
-    // protocol becomes known and subsequent saves are gated.
-    //
-    // PR 112 review #2 (4th pass) — the INSERT path is intentionally
-    // unguarded. The current Add form doesn't expose a download-
-    // client picker on insert (only the Test button → confirm → save
-    // flow is wired), so an INSERT can't carry a `download_client_id`
-    // through the UI. Curl-driven inserts and a future Add-form-with-
-    // client-picker would bypass this branch; if/when that lands,
-    // either run Test inline during INSERT or extend this guard to
-    // cover both paths.
-    //
-    // PR 112 review #C — fail closed on transient DB errors. A
-    // hiccup at save time shouldn't let a mismatch through; if
-    // we can't read the row, refuse the save with a retry-now
-    // toast rather than skipping the gate.
-    // An edit of a feed that is gone (deleted in another tab) is refused
-    // in words. It used to answer "updated" with nothing written.
+    // An edit of a feed deleted in another tab is refused, not answered
+    // "updated" with nothing written.
     if let Some(id) = form.id
         && matches!(get_by_id(&state.db, id).await, Ok(None))
     {
@@ -132,6 +92,10 @@ pub async fn settings_direct_rss_feeds_upsert(
             "/settings?tab=indexers&err=This+feed+was+deleted.+Nothing+was+saved.",
         );
     }
+    // A client pin must match the protocol the Test detected, or the
+    // mismatch only fails at grab time. A feed never tested has none, so
+    // its first save (and every insert: the Add form has no client
+    // picker) is unchecked. A failed read refuses the save.
     if let (Some(id), Some(client_id)) = (form.id, download_client_id) {
         let feed_row = match get_by_id(&state.db, id).await {
             Ok(Some(row)) => Some(row),
@@ -266,10 +230,8 @@ pub async fn settings_direct_rss_feeds_delete(
     }
 }
 
-/// JSON envelope returned by every Test endpoint. Spelling out
-/// the shape so the frontend toast can finalize cleanly on every
-/// branch — bare-string error bodies would parse as `{}` and
-/// leave the test pill stuck spinning.
+/// The envelope every Test answer uses, so the frontend toast can finish
+/// on every branch.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct DirectRssFeedTestResponse {
     pub ok: bool,
@@ -279,9 +241,8 @@ pub struct DirectRssFeedTestResponse {
     pub item_count: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_title: Option<String>,
-    /// `"torrent"` / `"usenet"` — populated on success based on
-    /// the first item's enclosure URL. Drives the protocol-guard
-    /// + display in the form.
+    /// `"torrent"` / `"usenet"`, from the first item's enclosure URL. Feeds
+    /// the protocol guard on save.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_protocol: Option<String>,
 }
@@ -300,9 +261,8 @@ pub async fn settings_direct_rss_feeds_test(
     State(state): State<AppState>,
     Json(form): Json<DirectRssFeedTestForm>,
 ) -> Json<DirectRssFeedTestResponse> {
-    // Resolve the URL to test from either the row id or the raw
-    // form-supplied URL. Row id wins so a saved-then-edited feed
-    // tests the persisted URL rather than the un-saved form value.
+    // The saved URL wins over the form's, so a saved feed tests what is
+    // stored.
     let url = if let Some(id) = form.id {
         match get_by_id(&state.db, id).await {
             Ok(Some(row)) => row.url,
@@ -341,9 +301,7 @@ pub async fn settings_direct_rss_feeds_test(
                 .and_then(crate::services::rss::item_protocol)
                 .map(str::to_string);
 
-            // If the caller supplied a row id and we detected a
-            // protocol, persist it so the pin save path can enforce
-            // protocol match next save. Test → Save flow.
+            // Stored for the save's protocol guard.
             if let (Some(id), Some(proto)) = (form.id, detected_protocol.as_deref()) {
                 let _ = set_detected_protocol(&state.db, id, proto).await;
             }
@@ -372,8 +330,7 @@ mod tests {
     use crate::test_support::{build_test_app_state, in_memory_pool};
     use axum::response::IntoResponse;
 
-    /// o17: a save for a feed deleted in another tab said "updated"
-    /// with nothing written.
+    /// A save for a feed deleted in another tab is refused.
     #[tokio::test]
     async fn a_save_for_a_feed_that_was_deleted_says_so() {
         let db = in_memory_pool().await;
@@ -535,10 +492,6 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_protocol_guard_rejects_torrent_feed_pinned_to_sab() {
-        // PR 112 review #1 — the model doc says the upsert path
-        // enforces protocol match against detected_protocol. Pin
-        // the rejection so a regression that drops the guard
-        // fails this test loudly.
         let db = in_memory_pool().await;
         let sab_id = crate::models::download_clients::insert(
             &db,
@@ -556,9 +509,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // Insert a feed + stamp detected_protocol = "torrent"
-        // (mimics post-Test state). Then attempt to update with a
-        // SAB pin — should reject.
+        // A feed tested as torrent, then saved with a SAB pin: refused.
         let feed_id = crate::models::direct_rss_feeds::insert(
             &db,
             crate::models::direct_rss_feeds::DirectRssFeedForm {
@@ -613,8 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_protocol_guard_permits_matching_protocol() {
-        // Sibling case: torrent feed pinned to qBit (matching
-        // protocol) saves cleanly.
+        // A matching pin saves.
         let db = in_memory_pool().await;
         let qbit_id = crate::models::download_clients::insert(
             &db,
@@ -671,9 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_protocol_guard_permissive_when_protocol_not_yet_detected() {
-        // Fresh feed (no Test pass yet) — detected_protocol is
-        // empty, so the pin save permits any client. The user
-        // can re-test later and the next save will gate.
+        // Not tested yet: no detected protocol, so any client is allowed.
         let db = in_memory_pool().await;
         let sab_id = crate::models::download_clients::insert(
             &db,

@@ -1,62 +1,38 @@
-//! iCal calendar feed (issue #115).
+//! The Calendar page (`GET /calendar`) and the iCal feed
+//! (`GET /api/calendar.ics`).
 //!
-//! `GET /api/calendar.ics` — returns an iCalendar 2.0 document
-//! covering the next N days of upcoming episodes (default 30) for
-//! the user's library. Subscribed by Google Calendar / Apple
-//! Calendar / Thunderbird via the per-key URL surfaced in the
-//! Settings → Calendar panel.
+//! The feed is authorized by a `calendar`-scoped API key
+//! (`handlers::scoped_auth::require_calendar_scope`), since calendar
+//! apps can't carry cookies.
 //!
-//! Auth: `calendar`-scoped API key (`require_calendar_scope`
-//! middleware in `handlers::scoped_auth`). Calendar subscribers
-//! can't carry cookies, which is why the scoped-key system in
-//! #114 had to land first.
-//!
-//! ## Output shape
-//!
-//! Hand-rolled iCalendar 2.0 text (no `ics`-crate dependency —
-//! the format is small and the round-trip we care about is just
-//! "RFC-5545 compatible enough for Google + Apple + Thunderbird").
-//!
+//! Feed shape:
+//! Hand-written iCalendar 2.0, enough for Google, Apple and Thunderbird.
 //! Per VEVENT, after Sonarr's feed (`CalendarFeedController`):
-//! - `SUMMARY`: `<series> - <NN> - <episode title>`, the title left
-//!   out when no provider has one. No season: each anime "season" is
-//!   its own series in Ryokan with its own E1..EN numbering, so a
-//!   hardcoded `S01` would read as wrong when the title already names
-//!   the season ("Re:Zero ... 4th Season - 1x07").
-//! - `DTSTART` / `DTEND`: from `airing_at` + `duration_minutes`, or
-//!   the day alone (`VALUE=DATE`) with `allDayEvents`.
-//! - `UID`: `ryokan-<series_id>-<episode>@ryokan.local` — stable
-//!   across feed fetches so calendar clients dedupe.
-//! - `STATUS`: `CONFIRMED` once the episode is downloaded, `TENTATIVE`
-//!   until then, which calendar apps draw apart. (It used to go by
-//!   how far off the episode was.)
-//! - `DESCRIPTION`: the episode's state in words. Sonarr puts the
-//!   episode's overview there; no provider Ryokan reads has one.
-//! - `CATEGORIES`: the series' format (`TV`, `MOVIE`), where Sonarr
-//!   has the network.
-//! - `URL`: deep link back to `/series/{id}` on the request's host
-//!   (best-effort; falls back to a relative URL if the host can't
-//!   be resolved).
+//! - `SUMMARY`: `<series> - <NN> - <episode title>`, the title left out
+//!   when no provider has one. No season: each anime season is its own
+//!   series with its own numbering, and an `S01` would contradict a
+//!   title that names the season.
+//! - `DTSTART` / `DTEND`: from `airing_at` + `duration_minutes`, or the
+//!   day alone (`VALUE=DATE`) with `allDayEvents`.
+//! - `UID`: `ryokan-<series_id>-<episode>@ryokan.local`, stable across
+//!   fetches so clients dedupe.
+//! - `STATUS`: `CONFIRMED` once downloaded, `TENTATIVE` until then.
+//! - `DESCRIPTION`: the episode's state in words (Sonarr's overview; no
+//!   provider Ryokan reads has one).
+//! - `CATEGORIES`: the series' format (`TV`, `MOVIE`), where Sonarr has
+//!   the network.
+//! - `URL`: `/series/{id}` on the request's host, else relative.
 //!
-//! The options are Sonarr's too (`pastDays`, `futureDays`,
-//! `unmonitored`, and its `premieresOnly` and `asAllDay` under the
-//! names `seriesPremieresOnly` and `allDayEvents`), read by
-//! [`IcalQuery`].
-//! Its `tags` has nothing to select here: Ryokan's series have none.
+//! The options are Sonarr's ([`IcalQuery`]). Its `tags` has nothing to
+//! select here: Ryokan's series have none.
 //!
-//! ## Caching
-//!
-//! Server-side: the calendar reader joins against the local
-//! `episode_airings` table, kept fresh by the 12h `airing_refresh`
-//! supervised task — no per-request AL fetch, no in-process cache.
-//! HTTP-side: `Cache-Control: private, max-age=600` + an `ETag`
-//! hashed over what each event is drawn from, so calendar clients
-//! honor conditional GETs for free.
-//! `private`, not `public`: the feed is authorized by the key in its
-//! URL, so a shared cache (a caching proxy) must not keep a copy. The
-//! 304 carries the same value, since a 304's headers replace the
-//! client's stored ones and the site-wide `no-store` default would
-//! otherwise land there.
+//! Caching:
+//! Episodes come from the local `episode_airings` table (kept by the
+//! `airing_refresh` task), never a per-request provider fetch. The
+//! response has an `ETag` and `Cache-Control: private, max-age=600`:
+//! `private` because the key is in the URL, so a shared cache must not
+//! keep a copy. The 304 repeats it, since a 304's headers replace the
+//! client's stored ones and the site-wide `no-store` would land there.
 
 use askama::Template;
 use axum::{
@@ -77,21 +53,17 @@ use crate::services::datetime;
 /// The iCal feed's `Cache-Control`, on both the 200 and the 304.
 const ICAL_CACHE_CONTROL: &str = "private, max-age=600";
 
-/// The cookie the page's script keeps the browser's distance from UTC
-/// in, as minutes east (`-360` for US Central in winter). The server
-/// has no other way to know where a day begins for the person looking,
-/// and a day in UTC put a Saturday evening's episode under Sunday for
-/// anyone west of Greenwich. It is the offset of the moment the page
-/// was opened, used for every day shown: across a clock change an
-/// episode that airs within an hour of midnight can sit a day off.
+/// The cookie holding the browser's offset from UTC in minutes east
+/// (`-360` for US Central in winter), so days begin at the viewer's
+/// midnight. One offset for every day shown: across a clock change an
+/// episode within an hour of midnight can sit a day off.
 const TZ_COOKIE: &str = "ryokan_tz";
 
 /// Offsets a real zone has: UTC-12:00 to UTC+14:00.
 const TZ_MINUTES: std::ops::RangeInclusive<i64> = -12 * 60..=14 * 60;
 
-/// The years a calendar page can be asked for. Airings are kept for a
-/// year back and fetched three months ahead, so nothing is lost, and
-/// date arithmetic at the edges of what `time::Date` holds can't panic.
+/// The years a calendar page can be asked for, so date arithmetic near
+/// `time::Date`'s limits can't panic. Far wider than the airings kept.
 const YEARS: std::ops::RangeInclusive<i32> = 1970..=2200;
 
 const DAY: i64 = 86_400;
@@ -138,8 +110,8 @@ impl View {
         }
     }
 
-    /// `?view=`, or the `?range=` the page took before it had views
-    /// (`this_week`, `next_week`, `month`), which old bookmarks carry.
+    /// `?view=`, or the legacy `?range=` (`this_week`, `next_week`,
+    /// `month`) that old bookmarks carry.
     fn from_query(view: Option<&str>, range: Option<&str>) -> Self {
         match (view, range) {
             (Some("month"), _) | (None, Some("month")) => View::Month,
@@ -148,9 +120,8 @@ impl View {
     }
 }
 
-/// How the days of a page are laid out: seven across, or one under
-/// another. A page too narrow for seven columns is a list whatever
-/// this says (`pages/calendar.css`); this is the list asked for.
+/// Seven days across, or one under another. A window too narrow for
+/// seven columns shows a list whatever this says (`pages/calendar.css`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Layout {
     #[default]
@@ -189,23 +160,21 @@ impl Layout {
     }
 }
 
-/// The choices an address carries beside its days, which every link on
-/// the page keeps unless it is the one that changes them.
+/// The choices an address carries beside its days, kept by every link
+/// except the one that changes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Shown {
     monitored_only: bool,
     layout: Layout,
 }
 
-/// The days one page shows: whole weeks, Sunday first. A week is its
-/// seven days; a month is the weeks its days fall in, so the grid is a
-/// rectangle of four to six rows with the neighboring months' days at
-/// its corners.
+/// The days one page shows: whole weeks, Sunday first. A month is the
+/// four to six weeks its days fall in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Span {
     view: View,
-    /// The first day of what was asked for: the week's Sunday, or the
-    /// first of the month. It is the date the page's address carries.
+    /// The week's Sunday or the first of the month: the date the
+    /// page's address carries.
     anchor: Date,
     /// The grid's first day (the anchor, or the Sunday before the
     /// first of the month).
@@ -248,8 +217,8 @@ impl Span {
         self.first + SignedDuration::days(self.days() - 1)
     }
 
-    /// Whether `day` is one of the days asked for. A month's grid also
-    /// draws a few days of the months beside it; those are not it.
+    /// Whether `day` is one of the days asked for, not a neighboring
+    /// month's day on a month grid.
     fn holds(&self, day: Date) -> bool {
         match self.view {
             View::Week => (self.first..=self.last()).contains(&day),
@@ -268,10 +237,9 @@ impl Span {
         Span::holding(self.view, day)
     }
 
-    /// The same stretch of time in the other view. A page that holds
-    /// today goes to today's week or month. Otherwise a month opens at
-    /// its first week, and a week opens the month most of it is in
-    /// (its Wednesday's).
+    /// The same stretch of time in `view`. A page holding today goes to
+    /// today's week or month; otherwise a month opens at its first week,
+    /// and a week opens its Wednesday's month.
     fn in_view(&self, view: View, today: Date) -> Self {
         if view == self.view {
             return *self;
@@ -295,8 +263,8 @@ impl Span {
         }
     }
 
-    /// The page's address. One that holds today carries no date, so
-    /// the address means "now" and a bookmark of it stays current.
+    /// The page's address. One holding today carries no date, so a
+    /// bookmark of it stays current.
     fn url(&self, today: Date, shown: Shown) -> String {
         let mut url = format!("/calendar?view={}", self.view.as_str());
         if shown.layout == Layout::List {
@@ -318,20 +286,17 @@ pub struct CalendarPageQuery {
     /// `week` (the default) or `month`.
     #[serde(default)]
     pub view: Option<String>,
-    /// `list` for the days one under another on a window of any
-    /// width; anything else is the grid.
+    /// `list`, or anything else for the grid.
     #[serde(default)]
     pub layout: Option<String>,
-    /// Any day of the week or month to show, as `2026-12-10`. Without
-    /// it the page shows today's.
+    /// Any day of the week or month to show, as `2026-12-10`; none is
+    /// today.
     #[serde(default)]
     pub date: Option<String>,
-    /// `?monitored=true` filters to only monitored series. Default
-    /// off — surfaces every airing series.
+    /// Monitored series only. Off by default.
     #[serde(default)]
     pub monitored: Option<bool>,
-    /// What the page took before it had views: `this_week`,
-    /// `next_week` or `month`. Read so an old bookmark still opens.
+    /// Legacy: `this_week`, `next_week` or `month`, for old bookmarks.
     #[serde(default)]
     pub range: Option<String>,
 }
@@ -342,19 +307,14 @@ struct CalendarPageTemplate {
     page: String,
     title_language: String,
     cal: CalendarView,
-    /// Always false here: the page holds the toolbar's pieces where
-    /// they stand. See [`CalendarSwapTemplate`].
+    /// Always false on the full page. See [`CalendarSwapTemplate`].
     oob: bool,
-    /// Calendar-scoped API keys for the Subscribe section. Filtered
-    /// to enabled keys with the `calendar` or `admin` scope so
-    /// users only see ones that'd actually authorize the feed.
+    /// Keys the iCal dialog may offer ([`collect_calendar_keys`]).
     calendar_keys: Vec<CalendarKeyOption>,
 }
 
-/// What a press on a toolbar button gets: the grid, and the toolbar's
-/// pieces (the arrows and the heading, the view buttons) marked to be
-/// swapped in where they stand, since their addresses and states are
-/// the new page's.
+/// A toolbar button's answer: the grid, plus the toolbar's pieces out
+/// of band, since their addresses are the new page's.
 #[derive(Template)]
 #[template(path = "partials/calendar/swap.html")]
 struct CalendarSwapTemplate {
@@ -369,18 +329,14 @@ pub struct EpisodeView {
     pub series_title: String,
     pub cover_url: String,
     pub episode: i32,
-    /// Unix epoch seconds (UTC). The page's script writes the time of
-    /// day from it in the browser's own format.
+    /// Unix seconds. The page's script writes the time in the browser's
+    /// own format.
     pub airing_at: i64,
-    /// What the episode is right now, as the last word of its class
-    /// (`is-on-air`) and in words for its tooltip. See
-    /// `calendar::EpisodeState`.
+    /// `calendar::EpisodeState` as a class suffix (`is-on-air`) and as
+    /// tooltip words.
     pub state: &'static str,
     pub state_label: &'static str,
-    /// Lowercase concatenation of every title variant (romaji +
-    /// english + native + db-stored) so the page's series-name
-    /// search input matches against any of them, not just the
-    /// resolved `title_language` form. Server-precomputed once.
+    /// Every title variant, lowercased, for the page's name filter.
     pub search_haystack: String,
 }
 
@@ -397,8 +353,7 @@ pub struct DayCell {
     pub date: String,
     /// The day of the month.
     pub day: u8,
-    /// `Dec` on the first of a month, where the grid says which month
-    /// begins; empty on every other day.
+    /// `Dec` on the first of a month, else empty.
     pub month: String,
     /// `Thursday, Dec 10`: the day's name where the calendar is a list.
     pub name: String,
@@ -409,11 +364,9 @@ pub struct DayCell {
     pub episodes: Vec<EpisodeView>,
 }
 
-/// One row of the toolbar's View menu, the library's Sort menu in
-/// shape: a link to the same stretch of time in that view. The row of
-/// the view in force links to its other layout instead, and says the
-/// one it is in now, so picking it again turns a grid into a list and
-/// a list back into a grid.
+/// One row of the toolbar's View menu: a link to the same stretch of
+/// time in that view. The row of the view in force links to its other
+/// layout instead, so picking it again toggles grid and list.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ViewLink {
     /// `week` or `month`.
@@ -451,14 +404,12 @@ pub struct CalendarView {
     pub days: Vec<DayCell>,
     /// Episodes on the days asked for.
     pub total: usize,
-    /// True when the library has no series the schedule covers, which
-    /// changes what an empty page says.
+    /// No series the schedule covers: changes what an empty page says.
     pub library_is_empty: bool,
 }
 
-/// The first day of the page a request asks for: `?date=` when it is a
-/// date the calendar can show, else today, and a week on for the old
-/// `range=next_week`.
+/// The day a request asks for: `?date=` when valid, else today, a week
+/// on for the legacy `range=next_week`.
 fn asked_day(params: &CalendarPageQuery, today: Date) -> Date {
     let day = params
         .date
@@ -521,8 +472,6 @@ fn build_view(
         .into_iter()
         .map(|(view, label)| {
             let active = view == span.view;
-            // The row in force leads to this page's other layout; the
-            // other row to the same stretch of time, laid out as now.
             let to = if active {
                 Shown {
                     layout: shown.layout.other(),
@@ -564,18 +513,11 @@ fn build_view(
     }
 }
 
-/// `GET /calendar` — the in-app calendar page. Cookie-auth gated
-/// (sits inside the `protected_routes` group).
-///
-/// The address says what is shown: `view` (week or month), `layout`
-/// (`list`, or the grid), `date` (any day of it; none means today's)
-/// and `monitored`. The toolbar's
-/// buttons are links to such addresses that swap `#calendar-grid`, and
-/// a request with that target gets the grid plus the toolbar's pieces
-/// out of band (`partials/calendar/swap.html`). Everything else gets
-/// the whole page: a plain load, a boosted one from the sidebar, and
-/// htmx's reload on Back and Forward, which is also an htmx request
-/// that is not boosted.
+/// `GET /calendar`. The address says what is shown
+/// ([`CalendarPageQuery`]). A request targeting `#calendar-grid` (the
+/// toolbar's links) gets [`CalendarSwapTemplate`]; everything else gets
+/// the whole page, including htmx's history reload, which is an htmx
+/// request that is not boosted.
 pub async fn page(
     State(state): State<AppState>,
     HxTarget(target): HxTarget,
@@ -612,8 +554,7 @@ pub async fn page(
             search_haystack: e.search_haystack,
         })
         .collect::<Vec<_>>();
-    // The cached copy of each cover where there is one, as the library
-    // shows it, rather than AniList's image host.
+    // The cached covers, as the library shows them, not AniList's host.
     populate_series_cover_urls(
         &state.db,
         &mut episodes,
@@ -645,9 +586,8 @@ pub async fn page(
     Html(tmpl.render().unwrap_or_default())
 }
 
-/// Whether a request's `HX-Target` names the grid. htmx 4 sends the
-/// element's tag with its id (`div#calendar-grid`); htmx 2 sent the id
-/// alone.
+/// Whether a request's `HX-Target` names the grid. htmx 4 sends tag and
+/// id (`div#calendar-grid`), so compare the part after `#`.
 fn targets_grid(target: Option<&str>) -> bool {
     target.is_some_and(|t| t.rsplit('#').next() == Some("calendar-grid"))
 }
@@ -661,12 +601,9 @@ async fn library_has_no_positive_al_series(db: &sqlx::SqlitePool) -> bool {
 }
 
 /// The keys the iCal dialog may write into a feed address: enabled, with
-/// the `calendar` scope, and not `admin`. The feed itself still answers
-/// an admin key, but the dialog never hands one out: a feed address is
-/// stored by a calendar service and passed around, and an admin key
-/// also opens `POST /api/library/add`. It listed admin keys too, newest
-/// first, so the address could carry one with a calendar key right
-/// beside it. With no calendar key the dialog says to make one.
+/// the `calendar` scope, and not `admin`. The feed answers an admin key,
+/// but a feed address is kept by a calendar service and passed around,
+/// and an admin key also adds series.
 async fn collect_calendar_keys(db: &sqlx::SqlitePool) -> Vec<CalendarKeyOption> {
     let keys = crate::models::api_key::list(db).await.unwrap_or_default();
     keys.into_iter()
@@ -682,39 +619,32 @@ async fn collect_calendar_keys(db: &sqlx::SqlitePool) -> Vec<CalendarKeyOption> 
         .collect()
 }
 
-/// Query string for the iCal endpoint. The options are the ones
-/// Sonarr's feed takes. Two go by this app's own names, the owner's
-/// choice (`seriesPremieresOnly`, `allDayEvents`); Sonarr's names for
-/// them are read as well, so a URL written for Sonarr's feed still
-/// means the same here. `days` and `monitored` are what this feed took
-/// before and still does. Every field is optional.
+/// Query string for the iCal feed: Sonarr's options. Two go by the
+/// owner's names (`seriesPremieresOnly`, `allDayEvents`) and also read
+/// Sonarr's, so a URL written for Sonarr means the same. `days` and
+/// `monitored` are this feed's older options. All optional.
 #[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
 pub struct IcalQuery {
-    /// Days before today to include. Sonarr's default, 7; at most the
-    /// year of airings Ryokan keeps.
+    /// Days before today. Sonarr's default, 7; at most the year of
+    /// airings Ryokan keeps.
     #[serde(default, rename = "pastDays", alias = "pastdays")]
     pub past_days: Option<i64>,
-    /// Days from today on to include. 30 by default (Sonarr's is 28),
-    /// capped at 90, which is as far ahead as airings are fetched.
+    /// Days from today on. 30 by default (Sonarr's is 28), at most 90,
+    /// as far ahead as airings are fetched.
     #[serde(default, rename = "futureDays", alias = "futuredays")]
     pub future_days: Option<i64>,
     /// The older name of `futureDays`.
     #[serde(default)]
     pub days: Option<i64>,
-    /// Sonarr's switch: `false` leaves out series that are not
-    /// monitored. With neither this nor `monitored` the feed holds
-    /// every series, as it always has here (Sonarr's own default is
-    /// monitored only), so a subscription made before the option
-    /// existed keeps its events.
+    /// Sonarr's switch: `false` leaves out unmonitored series. With
+    /// neither this nor `monitored` the feed holds every series (unlike
+    /// Sonarr), so older subscriptions keep their events.
     #[serde(default)]
     pub unmonitored: Option<bool>,
-    /// `true` leaves out series that are not monitored: the older
-    /// spelling of `unmonitored=false`.
+    /// The older spelling of `unmonitored=false`.
     #[serde(default)]
     pub monitored: Option<bool>,
-    /// Only the first episode of each series. Sonarr calls it
-    /// `premieresOnly` (its premieres are a season's; here a season is
-    /// a series), which is read too.
+    /// Only each series' first episode (a season is a series here).
     #[serde(
         default,
         rename = "seriesPremieresOnly",
@@ -722,8 +652,7 @@ pub struct IcalQuery {
         alias = "premieresOnly"
     )]
     pub premieres_only: Option<bool>,
-    /// Events take the whole day they air on, with no time. Sonarr's
-    /// `asAllDay`, which is read too.
+    /// Events take the whole day they air on, with no time.
     #[serde(
         default,
         rename = "allDayEvents",
@@ -732,9 +661,8 @@ pub struct IcalQuery {
     )]
     pub as_all_day: Option<bool>,
     /// Minutes east of UTC that a day begins at, for `allDayEvents` and
-    /// for where "today" starts. The iCal dialog writes the browser's
-    /// into the URL; without it days are UTC's, which is what Sonarr
-    /// uses.
+    /// "today". The iCal dialog writes the browser's; without it days
+    /// are UTC's, as in Sonarr.
     #[serde(default)]
     pub tz: Option<i64>,
 }
@@ -787,9 +715,7 @@ impl FeedOptions {
     }
 }
 
-/// `GET /api/calendar.ics`. Wired in `main.rs` behind the
-/// `require_calendar_scope` middleware so only `calendar`-scoped
-/// API keys reach it.
+/// `GET /api/calendar.ics`, behind `require_calendar_scope`.
 #[utoipa::path(
     get,
     path = "/api/calendar.ics",
@@ -836,10 +762,7 @@ pub async fn ical_feed(
     {
         Ok(v) => v,
         Err(e) => {
-            // 503 + Retry-After so calendar clients back off (they
-            // rage-poll on 401 less than on 5xx). The auth
-            // middleware already gated; anything bubbling out here
-            // is the database's.
+            // A database error: 503 + Retry-After so clients back off.
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(header::RETRY_AFTER, "60")],
@@ -856,8 +779,6 @@ pub async fn ical_feed(
     let body = render_ical(&episodes, &options, host_and_scheme.as_ref(), now);
     let etag = etag_for(&episodes);
 
-    // Conditional GET — if the client sent the same etag they're
-    // already showing, return 304 with empty body.
     if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
         && let Ok(s) = if_none_match.to_str()
         && if_none_match_names(s, etag.as_str())
@@ -880,10 +801,8 @@ pub async fn ical_feed(
         (header::CACHE_CONTROL, ICAL_CACHE_CONTROL.to_string()),
         (header::ETAG, etag),
     ];
-    // `Content-Disposition` so a direct browser hit downloads as
-    // ryokan.ics rather than rendering inline as text/plain. Some
-    // calendar apps (Apple Calendar, Outlook) want the file path
-    // to end in `.ics` for their auto-import handlers.
+    // A file name ending in `.ics`, which some calendar apps (Apple
+    // Calendar, Outlook) want for their import handlers.
     response_headers.push((
         HeaderName::from_static("content-disposition"),
         "inline; filename=\"ryokan.ics\"".to_string(),
@@ -903,29 +822,17 @@ pub async fn ical_feed(
     })
 }
 
-/// Best-effort extraction of the request's external host so the
-/// iCal `URL` field can deep-link back to the series page. Returns
-/// `(host, scheme)` when resolvable, or `None` when nothing is
-/// trustworthy enough to emit (in which case the URL field falls
-/// back to a relative path).
-///
-/// `X-Forwarded-Host` and `X-Forwarded-Proto` are honored only
-/// when `RYOKAN_TRUSTED_PROXY` is set, matching the auth path's
-/// header-trust contract: trusting them by default would let any
-/// HTTP client write whatever they want into iCal events. With
-/// the flag off we use the request's `Host` header (browsers /
-/// HTTP clients always set this, and an attacker can't usefully
-/// spoof it for someone else's calendar feed) and default the
-/// scheme to `http`.
+/// The request's external `(host, scheme)` for the events' `URL`, or
+/// `None` (a relative URL then). The forwarded headers count only under
+/// `RYOKAN_TRUSTED_PROXY`; otherwise `Host` and `http`. A spoofed `Host`
+/// only changes the requester's own feed.
 fn extract_host_and_scheme(headers: &HeaderMap) -> Option<(String, &'static str)> {
     host_and_scheme(headers, *crate::handlers::auth::TRUST_PROXY_HEADERS)
 }
 
 /// Whether an `If-None-Match` value names `etag`. The header is a list
-/// (RFC 9110), `*` matches anything, and the comparison is the weak
-/// one: a proxy that compressed the feed hands the validator back as
-/// `W/"..."`. Compared as one exact string, any of those cost a full
-/// download of an unchanged feed.
+/// (RFC 9110), `*` matches anything, and the comparison is weak: a
+/// proxy that compressed the feed hands the validator back as `W/"..."`.
 fn if_none_match_names(value: &str, etag: &str) -> bool {
     value.split(',').map(str::trim).any(|candidate| {
         candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
@@ -942,8 +849,8 @@ fn host_and_scheme(headers: &HeaderMap, trust: bool) -> Option<(String, &'static
         headers.get(header::HOST)
     }
     .and_then(|h| h.to_str().ok())
-    // A chain of proxies sends a list. The first entry is the address
-    // the user asked for, as for the scheme below.
+    // A proxy chain sends a list; the first entry is what the user
+    // asked for, as for the scheme below.
     .and_then(|h| h.split(',').next())
     .map(str::trim)
     .filter(|h| !h.is_empty())?
@@ -976,19 +883,15 @@ fn event_summary(ep: &UpcomingEpisode) -> String {
     }
 }
 
-/// Hand-rolled iCalendar 2.0 text. RFC 5545 compatible enough for
-/// Google Calendar / Apple Calendar / Thunderbird auto-subscribe;
-/// not a complete implementation (no recurring events, no VTIMEZONE,
-/// no per-event TIMEZONE — every DTSTART is plain UTC `Z`-suffixed,
-/// or a bare date for an all-day event).
+/// The iCalendar 2.0 text. No recurrence and no VTIMEZONE: every
+/// DTSTART is UTC with a `Z`, or a bare date for an all-day event.
 fn render_ical(
     episodes: &[UpcomingEpisode],
     options: &FeedOptions,
     host_and_scheme: Option<&(String, &'static str)>,
     now_unix: i64,
 ) -> String {
-    // CRLF line endings per RFC 5545 §3.1. Some clients are lax
-    // about LF, but Apple Calendar specifically rejects mixed.
+    // CRLF line endings (RFC 5545 §3.1): Apple Calendar rejects mixed.
     let mut out = String::with_capacity(256 + episodes.len() * 256);
     out.push_str("BEGIN:VCALENDAR\r\n");
     out.push_str("VERSION:2.0\r\n");
@@ -1002,8 +905,7 @@ fn render_ical(
 
     for ep in episodes {
         let uid = format!("ryokan-{}-{}@ryokan.local", ep.series_id, ep.episode);
-        // Sonarr's rule: an episode that has its file is confirmed,
-        // every other one tentative.
+        // Sonarr's rule: confirmed once it has its file.
         let status = if ep.state == EpisodeState::Downloaded {
             "CONFIRMED"
         } else {
@@ -1015,16 +917,13 @@ fn render_ical(
         };
 
         out.push_str("BEGIN:VEVENT\r\n");
-        // DTSTAMP is required per RFC 5545; use now as the
-        // server-side stamp. Some validators reject events
-        // without it. Every content line below routes through
-        // `push_folded_line` so a long title (the SUMMARY/UID
-        // most likely to overflow) gets the §3.1 75-octet fold.
+        // DTSTAMP is required by RFC 5545. Every content line goes
+        // through `push_folded_line` for the 75-octet fold.
         push_folded_line(&mut out, &format!("DTSTAMP:{}", format_ical_utc(now_unix)));
         push_folded_line(&mut out, &format!("UID:{}", escape_ical_text(&uid)));
         if options.all_day {
-            // The day it airs on where the subscriber is. The end is
-            // the day after: a date range's end is not part of it.
+            // The day it airs on where the subscriber is. The end is the
+            // next day: a date range's end is exclusive.
             let day = datetime::from_unix(ep.airing_at + options.tz_secs)
                 .map_or(time::Date::MIN, |at| at.date());
             let next = day.next_day().unwrap_or(day);
@@ -1070,17 +969,14 @@ fn render_ical(
     out
 }
 
-/// Format a Unix epoch seconds value as an RFC 5545 UTC timestamp:
-/// `YYYYMMDDTHHMMSSZ`. The `Z` suffix marks UTC; without it the
-/// time gets interpreted as floating local time and shows up
-/// shifted in subscribers' calendars.
+/// Unix seconds as `YYYYMMDDTHHMMSSZ`. Without the `Z` clients read a
+/// floating local time and shift the event.
 fn format_ical_utc(unix_secs: i64) -> String {
     datetime::ical_utc(unix_secs).unwrap_or_else(|| "19700101T000000Z".to_string())
 }
 
-/// Escape per RFC 5545 §3.3.11. Backslash, comma, semicolon get
-/// escaped; literal newlines become `\n`. Carriage returns are
-/// dropped (they'd be re-introduced by the line wrapper).
+/// Escape per RFC 5545 §3.3.11; newlines become `\n` and carriage
+/// returns are dropped.
 fn escape_ical_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1096,12 +992,9 @@ fn escape_ical_text(s: &str) -> String {
     out
 }
 
-/// Build an ETag by hashing what every event is drawn from: which
-/// episode, when, its state and its names. The same events hash the
-/// same way, and anything that changes the text (an episode moved, one
-/// downloaded, a title arriving) changes the digest. The request's own
-/// options need no part in it: they are in the URL, and an ETag belongs
-/// to one URL.
+/// An ETag hashed over everything the events are drawn from, so any
+/// change to the text changes it. The request's options are left out:
+/// they are in the URL, and an ETag belongs to one URL.
 fn etag_for(episodes: &[UpcomingEpisode]) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -1119,14 +1012,8 @@ fn etag_for(episodes: &[UpcomingEpisode]) -> String {
     format!("\"{:x}\"", hasher.finish())
 }
 
-/// Fold a content line per RFC 5545 §3.1: lines longer than 75
-/// octets are split with CRLF followed by a single space, which
-/// the parser folds back together. Splits respect UTF-8 char
-/// boundaries — the 75-octet limit is byte-based, but cutting
-/// mid-codepoint would corrupt non-ASCII titles.
-///
-/// Emits a trailing `\r\n` so callers can write a complete content
-/// line in one push.
+/// Write one content line with its CRLF, folded per RFC 5545 §3.1: past
+/// 75 octets, CRLF plus a space. Cuts fall on UTF-8 char boundaries.
 fn push_folded_line(out: &mut String, line: &str) {
     const MAX: usize = 75;
     let bytes = line.as_bytes();
@@ -1140,7 +1027,6 @@ fn push_folded_line(out: &mut String, line: &str) {
     while start < bytes.len() {
         let budget = if first { MAX } else { MAX - 1 }; // continuation lines start with a space
         let mut end = (start + budget).min(bytes.len());
-        // Walk back to the nearest UTF-8 char boundary.
         while end < bytes.len() && !line.is_char_boundary(end) {
             end -= 1;
         }
@@ -1165,10 +1051,8 @@ mod tests {
             .expect("create key");
     }
 
-    /// o18: the dialog listed `admin` keys beside `calendar` ones,
-    /// newest first, and wrote the first into the feed's address. A
-    /// feed address is kept by a calendar service and passed around,
-    /// and an admin key in it also adds series.
+    /// A feed address is kept by a calendar service and passed around,
+    /// and an admin key in it would also add series.
     #[tokio::test]
     async fn the_ical_dialog_offers_calendar_keys_and_never_an_admin_key() {
         let db = crate::test_support::in_memory_pool().await;
@@ -1211,9 +1095,8 @@ mod tests {
         assert!(!if_none_match_names("a44c", etag));
     }
 
-    /// A chain of proxies sends `X-Forwarded-Host` as a list, the
-    /// address the user typed first. The whole list went into every
-    /// event's link.
+    /// A proxy chain sends `X-Forwarded-Host` as a list, the address the
+    /// user typed first.
     #[test]
     fn the_events_link_takes_the_first_forwarded_host() {
         let mut headers = HeaderMap::new();

@@ -21,10 +21,6 @@ const CAPS_BODY: &str = r#"<?xml version="1.0"?>
 
 #[tokio::test]
 async fn caps_sends_get_with_t_caps_and_apikey() {
-    // Pin the URL shape Prowlarr expects: GET to the base URL's
-    // path with `t=caps` and the configured apikey. Other clients
-    // using the same Prowlarr instance won't see this request
-    // since wiremock isolates per-test.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -47,9 +43,7 @@ async fn caps_sends_get_with_t_caps_and_apikey() {
 
 #[tokio::test]
 async fn caps_surfaces_torznab_error_body_as_err() {
-    // HTTP 200 + <error/> body is the spec'd shape for bad
-    // creds. The client must surface this as Err even though
-    // the status was 200.
+    // Bad credentials arrive as a 200 with an `<error/>` body.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))

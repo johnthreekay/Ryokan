@@ -1,5 +1,5 @@
 //! Corpora for `services::release_title`, the release-title and file-name
-//! parser that replaces the old per-module parsers.
+//! parser.
 //!
 //! - `tests/fixtures/nyaa-titles/`: real Nyaa release titles in buckets, each
 //!   with a hand-verified expectation (see the README there).
@@ -383,7 +383,7 @@ fn parser_matches_the_hand_verified_corpus() {
 }
 
 /// The episodes a multi-episode title holds around a clicked episode, the
-/// rule `grab::held_episodes` pins: the claimed run when it holds the
+/// rule of `grab_commit::grab_episode_list`: the claimed run when it holds the
 /// episode and spans at most `MAX_FILE_SPAN`, else that episode alone.
 fn held_episodes(parsed: &ParsedTitle, episode: i32) -> Vec<i32> {
     match &parsed.episodes {
@@ -399,7 +399,7 @@ fn held_episodes(parsed: &ParsedTitle, episode: i32) -> Vec<i32> {
     }
 }
 
-/// What the new parser answers for one regression case, in the shape of
+/// What the parser answers for one regression case, in the shape of
 /// that case's `expect`.
 fn regression_answer(case: &Value) -> Value {
     let func = case["fn"].as_str().unwrap_or_default();
@@ -783,10 +783,9 @@ fn readings_are_consistent_on_every_corpus_title() {
 
 // ── The AnimeTosho corpus ────────────────────────────────────────────
 //
-// Each test below holds a number measured on 2026-10-28 as a floor (or a
-// ceiling). A parser change that moves one prints what moved; if the move
-// is an improvement, raise the floor; if it is a deliberate trade, say so
-// in the commit and lower it.
+// Each test below holds a measured number as a floor (or a ceiling). A
+// parser change that moves one prints what moved. Raise the floor for an
+// improvement; lower it only for a deliberate trade, said in the commit.
 
 #[test]
 fn animetosho_corpus_is_well_formed() {

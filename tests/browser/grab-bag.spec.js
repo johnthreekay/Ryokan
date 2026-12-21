@@ -1,19 +1,7 @@
-// Phase 1.5 grab-bag (issue #129) browser tests.
-//
-// Three things under test:
-//
-// - **The Episodes column** of History and the Blocklist: a grab's
-//   episodes as labels, one a run.
-// - **Row removal** (blocklist-remove): same shape as the Phase 1
-//   settings deletes: confirm modal, click Yes, row stripped. Drives the
-//   real `/downloads?tab=blocklist` page so any drift between the row
-//   template and the production handler shows up.
-// - **Inline-result swap** (jellyfin/test, jellyfin/refresh,
-//   download-clients/test): button click, htmx posts the form, the
-//   handler returns a small HTML fragment, which swaps into the result
-//   span. Drives a fixture page in `test_support::e2e` that mirrors the
-//   production button shape (see the fixture for the exact
-//   `hx-include` / `hx-target` attrs).
+// Downloads and connection-test odds and ends: blocklist row removal on
+// the real page, the Episodes column of History and the Blocklist, the
+// queue's row actions and poll, and inline-result swaps for the connection
+// tests (a `test_support::e2e` fixture mirroring the production buttons).
 
 import {
   test,
@@ -28,13 +16,8 @@ import {
 } from './harness.js';
 
 test('blocklist_remove_swaps_row_out_in_browser', async ({ app, page }) => {
-  // Seed two blocklist rows. The test deletes the first and asserts:
-  //   (a) the deleted row is gone from the DOM
-  //   (b) the surviving row is STILL in the DOM
-  //   (c) the surviving DB row is untouched
-  // Without (b), a stray `hx-target="closest div"` (which would swap
-  // the entire containing div) passes silently: caught during a
-  // mutation-testing pass while writing the e2e suite.
+  // Two rows: delete one, and the survivor must stay in the DOM and the
+  // database (an over-broad `hx-target="closest div"` would take it too).
   const seriesId = await app.seed('series', { anilist_id: 9001, title: 'BrowserBlock Anime' });
   await app.sql(
     'INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) ' +
@@ -49,8 +32,6 @@ test('blocklist_remove_swaps_row_out_in_browser', async ({ app, page }) => {
 
   await page.goto('/downloads?tab=blocklist');
 
-  // Click the row's delete button. The form sits inside the row; we
-  // identify it by the unique torrent name in the surrounding tr.
   await exec(
     page,
     `
@@ -68,11 +49,9 @@ test('blocklist_remove_swaps_row_out_in_browser', async ({ app, page }) => {
   await page.locator('#ryokan-confirm-yes').click();
 
   await waitForRowRemoved(page, 'BrowserBlock.Doomed.Release', 3000);
-  // Survivor row stays: guard against an over-broad swap target.
   await assertDomContains(page, 'BrowserBlock.Survivor.Release');
   await assertHtmxHandledInPlace(page, `${app.baseURL}/downloads`);
 
-  // DB-side sanity.
   const remaining = await app.sql(
     'SELECT COUNT(*) AS n FROM grabbed_torrents WHERE hash = ?',
     'blockhash-1',
@@ -81,8 +60,8 @@ test('blocklist_remove_swaps_row_out_in_browser', async ({ app, page }) => {
 });
 
 test('history_and_blocklist_show_episodes_as_labels', async ({ app, page }) => {
-  // The Episodes column is the labels the Wanted page and the Calendar
-  // use, one a run of episodes, and never a line of bare numbers.
+  // Episode labels as on Wanted and the Calendar: one per run, never bare
+  // numbers.
   const seriesId = await app.seed('series', { anilist_id: 9002, title: 'Label Anime' });
   await app.sql(
     'INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) VALUES ' +
@@ -128,11 +107,8 @@ test('history_and_blocklist_show_episodes_as_labels', async ({ app, page }) => {
 });
 
 test('jellyfin_test_renders_failure_message_in_browser', async ({ page }) => {
-  // Drives the connection-test fixture: bogus URL, the handler returns
-  // the failure partial, htmx swaps it into #jellyfin-test-result.
-  // Match on "127.0.0.1" specifically (the URL the fixture form sends):
-  // a generic "any text present" check would miss a "rendered the
-  // wrong template" regression.
+  // Match the fixture's URL, not just any text, so a wrong template
+  // fails.
   await page.goto('/__test/connection-test-fixture');
   await page.locator('#btn-jellyfin-test').click();
   await waitUntilSubstring(page, '#jellyfin-test-result', '127.0.0.1', 5000);
@@ -144,28 +120,23 @@ test('jellyfin_refresh_renders_not_configured_in_browser', async ({ page }) => {
   await waitUntilSubstring(page, '#jellyfin-test-result', 'No media server connected', 3000);
 });
 
-// A queue item id that ends an inline `onclick` JS string. HTML
-// escaping doesn't stop it there: the parser decodes `&#39;` back to
-// `'` before the handler runs. The fixture host's fake download client
-// (`QueueClient` in `host.rs`) serves one downloading item under this
-// id and records the pauses it is asked for.
+// A queue item id that would end an inline `onclick` JS string (HTML
+// escaping doesn't help: `&#39;` is decoded before the handler runs). The
+// fake client (`QueueClient` in `host.rs`) serves one item under it.
 const HOSTILE_HASH = "x');window.__pwned=1;('";
 
 test.describe(() => {
   test.use({ appOptions: { queueClient: true } });
 
   test('queue_row_actions_send_the_hash_as_data_not_code', async ({ app, page }) => {
-    // The queue's buttons used to build `onclick="pauseTorrent('<id>')"`
-    // from the client's id, so an id with a quote ran as script. The
-    // rows of the first paint and the rows a poll puts in their place
-    // are both clicked, and each must post the id verbatim.
+    // Rows from the first paint and from a poll must both post the id
+    // verbatim, never run it.
     await page.goto('/downloads');
     const pause = '#queue-container button[title="Pause"]';
     for (let round = 1; round <= 2; round++) {
       if (round === 2) {
-        // A poll leaves rows alone when its answer is what is shown, so
-        // take them out first: the button clicked next is one the poll
-        // brought.
+        // A poll leaves unchanged rows alone, so empty the table first to
+        // click a row the poll drew.
         await exec(
           page,
           "document.querySelector('#queue-container tbody').replaceChildren(); loadQueue();",
@@ -199,10 +170,9 @@ test.describe(() => {
   });
 
   test('queue_poll_sends_one_request_at_a_time', async ({ page }) => {
-    // A download client that hangs holds the answer for longer than
-    // the five seconds between polls. Requests used to pile up behind
-    // it and could answer out of order. Now a call made while one is
-    // out waits for it, and several such calls are one more request.
+    // A slow client can outlast the 5 s poll interval. A call made while
+    // one is out waits for it, and several such calls fold into one more
+    // request, so answers never pile up or arrive out of order.
     await page.goto('/downloads');
     let out = 0;
     let most = 0;
@@ -228,9 +198,7 @@ test.describe(() => {
 });
 
 test('download_clients_test_renders_url_required_in_browser', async ({ page }) => {
-  // The DC form fixture has an empty URL field; the handler should
-  // surface "URL required": an easy assertion that doesn't depend on a
-  // real qBit-style daemon.
+  // The fixture's URL field is empty, so no daemon is needed.
   await page.goto('/__test/connection-test-fixture');
   await page.locator('#btn-dc-test').click();
   await waitUntilSubstring(page, '.dc-test-result', 'URL required', 3000);

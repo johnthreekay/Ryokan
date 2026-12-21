@@ -5,19 +5,12 @@
 //! container with its own mount, a seedbox share). Blank means both
 //! see the same paths and nothing is rewritten.
 //!
-//! The setting names Ryokan's side only. The client's side used to be
-//! taken to be each item's own save path, so the item's whole save
-//! path was replaced by the folder: a torrent saved in a subfolder of
-//! the download folder (a qBittorrent category with its own save path,
-//! Deluge's move-completed per label, a torrent the user moved) was
-//! looked for in the folder's top level, never found, and failed as a
-//! stalled import a day later. For SABnzbd, whose save path is the
-//! job's own folder, every job mapped onto the whole complete folder,
-//! which the import then walked.
-//!
-//! [`resolve`] works out the client's side per item: the save path is
-//! the folder or somewhere below it, and the candidate under which the
-//! item's content is really there on Ryokan's side is the one taken.
+//! The setting names Ryokan's side only. [`resolve`] works out the
+//! client's side per item: the save path is the folder or somewhere below
+//! it (a qBittorrent category, a Deluge label's move-completed folder), and
+//! the candidate under which the item's content exists on Ryokan's side is
+//! taken. A SABnzbd save path is the job's own folder, never the whole
+//! download folder.
 
 use std::path::{Path, PathBuf};
 
@@ -89,12 +82,10 @@ pub(crate) async fn resolve(
 /// lie below the download folder", most first: `/downloads/anime` under
 /// a Download path of `/mnt/dl` is looked for as
 /// `/mnt/dl/downloads/anime`, then `/mnt/dl/anime`, then `/mnt/dl`. The
-/// first under which the item's content exists wins. When none does
-/// (the folder is not mounted yet), the answer is the old reading, the
-/// save path being the folder itself, so the import's "cannot see its
-/// files" line names the same path it always did; for a usenet job it
-/// is the job's folder directly inside the download folder, which does
-/// not exist either, so nothing is walked.
+/// first under which the item's content exists wins. When none does (not
+/// mounted yet), the save path is read as the folder itself; for a usenet
+/// job it is the job's folder directly inside the download folder, which
+/// does not exist either, so nothing is walked.
 fn choose(
     save_path: &str,
     content_path: &str,

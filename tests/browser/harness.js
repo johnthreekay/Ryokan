@@ -1,20 +1,14 @@
-// Shared harness for the browser tests.
+// Shared harness for the browser tests. Import `test` from here, not from
+// '@playwright/test', to get:
 //
-// What a test gets by importing `test` from here instead of from
-// '@playwright/test':
+//   app   One fixture app per test (own in-memory database, logged-in user,
+//         port), made by the fixture host (host.rs, one per worker).
+//         `app.seed(...)` and `app.sql(...)` reach into its database.
+//   page  Carries the session cookie and resolves paths against the app.
+//         Requests off the local app are refused.
 //
-//   app   One Ryokan fixture app for this test: its own in-memory
-//         database, a logged-in user, its own port. `app.seed(...)` and
-//         `app.sql(...)` reach into that database. Created by the
-//         fixture host (host.rs), which the harness starts once per
-//         worker.
-//   page  Already carries the session cookie, and `page.goto('/settings')`
-//         resolves against the app. Requests to anything but the local
-//         app are refused, so a test never depends on the network.
-//
-// The assertion helpers below are the suite's false-positive guards.
-// `tests/AGENTS.md` ("Browser e2e") says which ones a new row-mutation
-// test has to call and why.
+// The assertion helpers are the suite's false-positive guards;
+// `tests/AGENTS.md` ("Browser e2e") says which a row-mutation test needs.
 
 import { test as base, expect } from '@playwright/test';
 import { spawn } from 'node:child_process';
@@ -28,11 +22,9 @@ const hostBinary =
   process.env.RYOKAN_E2E_HOST || path.join(repoRoot, 'target', 'debug', 'ryokan-e2e-host');
 
 /**
- * The fixture host's data folder: where a test puts what the app reads
- * off the disk (a theme of its own, in `themes/`). Under `target/`, so
- * it is on disk, out of the checkout's own `data/`, and cleared with
- * the build. Every worker's host shares it, so a test names its files
- * for itself.
+ * The fixture host's data folder, for files the app reads off disk (a
+ * theme in `themes/`). Under `target/`, so on disk and out of the
+ * checkout's `data/`. Every worker shares it: name files per test.
  */
 export const dataDir = path.join(repoRoot, 'target', 'browser-e2e-data');
 
@@ -46,12 +38,9 @@ function startHost() {
   }
   // stdin stays open and unused: the host exits when it closes, so it
   // cannot outlive this process. stderr passes through for RUST_LOG.
-  // A key of its own: without one the host reads, or creates, the
-  // checkout's `data/.ryokan-key` the first time a seed encrypts
-  // something (the linked account's token).
-  // Nor does the app ask a provider or Nyaa: a page or an action that
-  // would is refused at once (port 9 is the discard port, with nothing
-  // on it), where it used to send a test's made-up ids to the real ones.
+  // The key keeps a seed that encrypts from touching the checkout's
+  // `data/.ryokan-key`. Providers and Nyaa point at port 9 (discard,
+  // nothing listening) so a call fails at once instead of going out.
   fs.mkdirSync(dataDir, { recursive: true });
   const nowhere = 'http://127.0.0.1:9';
   const env = {
@@ -104,16 +93,14 @@ class App {
   }
 
   /**
-   * Seed a row through the model function the app itself uses.
-   * Kinds: series {anilist_id, title}, episode_series {anilist_id, title,
-   * episodes} (a series whose page renders offline), episode_monitored {series_id,
-   * episode, monitored}, indexer {name, api_key?}, download_client {name,
-   * is_default}, custom_format {name}, group {name}, external_account
-   * (a linked AniList account), config_default, config_distinct,
-   * grab {hash, name, series_id, episodes, batch},
-   * import_review (a finished Library Import preview of three series;
-   * resolves to its id for `/library/import?session=<id>`).
-   * Resolves to the new row's id where there is one.
+   * Seed a row through the app's own model function; resolves to its id
+   * where there is one. Kinds: series {anilist_id, title}, episode_series
+   * {anilist_id, title, episodes} (page renders offline), episode_monitored
+   * {series_id, episode, monitored}, indexer {name, api_key?},
+   * download_client {name, is_default}, custom_format {name}, group {name},
+   * external_account (linked AniList), config_default, config_distinct,
+   * grab {hash, name, series_id, episodes, batch}, import_review (a finished
+   * Library Import preview; resolves to its session id).
    */
   async seed(kind, fields = {}) {
     const result = await control(this.controlUrl, 'POST', `/apps/${this.id}/seed`, {
@@ -181,7 +168,6 @@ export const test = base.extend({
   },
 
   context: async ({ context, app }, use) => {
-    // Same shape the old WebDriver harness planted: Path=/, SameSite=Lax.
     await context.addCookies([
       { name: 'session', value: app.session, url: app.baseURL, sameSite: 'Lax' },
     ]);
@@ -199,21 +185,18 @@ export { expect };
 // ─── Script execution ───────────────────────────────────────────────
 
 /**
- * Run a script body in the page the way WebDriver's "execute script"
- * does: the extra arguments arrive as `arguments[0]`, `arguments[1]`,
- * and `return` hands a value back. The suite was ported from WebDriver
- * with its script bodies unchanged; a new test can just as well call
- * `page.evaluate(() => ...)`.
+ * Run a script body as WebDriver's "execute script" does: extra arguments
+ * arrive as `arguments[0]`, ..., and `return` hands a value back. A new
+ * test can use `page.evaluate(() => ...)` instead.
  */
 export function exec(page, body, ...args) {
   return page.evaluate(({ body, args }) => new Function(body)(...args), { body, args });
 }
 
 /**
- * Script errors a fixture page captured (`window.__ryokanFixtureErrors`,
- * installed by every `__test/*` fixture before the vendored scripts).
- * Put this in a failure message so "the toast never appeared" says
- * whether a script threw first.
+ * Script errors a `__test/*` fixture page captured
+ * (`window.__ryokanFixtureErrors`). Put in a failure message so a timeout
+ * says whether a script threw first.
  */
 export async function fixtureErrors(page) {
   try {
@@ -223,10 +206,7 @@ export async function fixtureErrors(page) {
   }
 }
 
-/**
- * Await `promise`; when it rejects, fail with `<message>: <cause>`.
- * Gives a wait or a click the label a Rust `.expect("...")` gave it.
- */
+/** Await `promise`; when it rejects, fail with `<message>: <cause>`. */
 export async function withMessage(promise, message) {
   try {
     return await promise;
@@ -238,9 +218,8 @@ export async function withMessage(promise, message) {
 // ─── Assertions ─────────────────────────────────────────────────────
 
 /**
- * `window.htmx` is defined, i.e. the vendored script loaded. Use this
- * where the htmx-handled action is allowed to change the URL
- * (HX-Refresh), so `assertHtmxHandledInPlace` does not apply.
+ * The vendored htmx loaded. For actions allowed to change the URL
+ * (HX-Refresh), where `assertHtmxHandledInPlace` does not apply.
  */
 export async function assertHtmxLoaded(page) {
   const loaded = await page.evaluate(() => typeof window.htmx === 'object' && !!window.htmx);
@@ -250,10 +229,9 @@ export async function assertHtmxLoaded(page) {
 }
 
 /**
- * htmx loaded AND the last action did not navigate. Without this, a
- * row-mutation test passes when htmx never loaded: the form's
- * `action` + `method="post"` fallback gets a 303, the page reloads, and
- * the row is gone all the same.
+ * htmx loaded and the last action did not navigate. Without this a
+ * row-mutation test passes with no htmx: the form's POST fallback gets a
+ * 303, the page reloads, and the row is gone all the same.
  */
 export async function assertHtmxHandledInPlace(page, expectedUrlPrefix) {
   const loaded = await page.evaluate(() => typeof window.htmx === 'object' && !!window.htmx);
@@ -279,10 +257,9 @@ export async function assertHtmxHandledInPlace(page, expectedUrlPrefix) {
 }
 
 /**
- * The confirm modal's title / body / yes / no slot contains the text.
- * `slot` maps to `#ryokan-confirm-{slot}` in `templates/base.html`.
- * Catches a `data-ryokan-confirm-*` attribute typo that falls through
- * to the default copy.
+ * The confirm modal's `#ryokan-confirm-{slot}` (title, body, yes, no)
+ * contains the text. Catches a `data-ryokan-confirm-*` typo that falls
+ * through to the default copy.
  */
 export async function assertModalText(page, slot, expectedSubstring) {
   const actual = await page.evaluate((id) => {
@@ -295,9 +272,8 @@ export async function assertModalText(page, slot, expectedSubstring) {
 }
 
 /**
- * Some node still contains `marker`. The survivor check after a delete:
- * an over-broad swap target takes the neighbors out with the deleted
- * row, and only this notices.
+ * Some node still contains `marker`: the survivor check after a delete,
+ * which catches an over-broad swap target taking the neighbors too.
  */
 export async function assertDomContains(page, marker) {
   const present = await page.evaluate((m) => document.body.textContent.includes(m), marker);
@@ -323,9 +299,8 @@ async function waitFor(page, predicate, arg, timeout, describe) {
 
 /** Wait until no `<tr>` / `<article>` contains the marker. */
 export async function waitForRowRemoved(page, uniqueMarker, timeout = 5000) {
-  // Rows are <tr> in the table-shaped sections and <article> in the
-  // card grids (indexers). The confirm modal also quotes the marker, so
-  // never scan the whole body.
+  // Rows are <tr> in tables and <article> in card grids. The confirm
+  // modal also quotes the marker, so never scan the whole body.
   await waitFor(
     page,
     (marker) =>
@@ -366,9 +341,8 @@ export async function waitUntilSubstring(page, selector, substring, timeout = 50
 }
 
 /**
- * Wait until the URL's path is `expectedPath`. A boosted navigation
- * swaps the body and then pushes the URL, so a check right after the
- * click would race it.
+ * Wait until the URL's path is `expectedPath`. A boosted navigation swaps
+ * the body before pushing the URL, so checking right after a click races.
  */
 export async function waitForPath(page, expectedPath, timeout = 5000) {
   const deadline = Date.now() + timeout;
@@ -385,11 +359,10 @@ export async function waitForPath(page, expectedPath, timeout = 5000) {
 }
 
 /**
- * Click the app sidebar's link for `href` and wait for the URL's path
- * to become `expectedPath`. At drawer widths (900px and below) the
- * sidebar is closed until the top bar's menu button opens it, so that
- * click comes first. `href` also matches an entry that adds a query
- * to it: '/downloads' finds Queue (`/downloads?tab=queue`).
+ * Click the sidebar link for `href` and wait for `expectedPath`. At drawer
+ * widths (900px and below) the menu button opens the sidebar first.
+ * `href` also matches a link that adds a query ('/downloads' finds
+ * `/downloads?tab=queue`).
  */
 export async function clickSidebarLink(page, href, expectedPath) {
   const toggle = page.locator('[data-sidebar-toggle]').first();
@@ -406,8 +379,8 @@ export async function clickSidebarLink(page, href, expectedPath) {
   await withMessage(link.waitFor({ state: 'attached', timeout: 5000 }), `sidebar link ${href}`);
   await withMessage(link.click(), `click ${href}`);
   await waitForPath(page, expectedPath, 5000);
-  // A link to another tab of the page already open changes the query
-  // and not the path, so the wait above returned at once.
+  // A link to another tab of the open page changes only the query, so
+  // the path wait above returned at once.
   if (href.includes('?')) {
     await waitForJsTruthy(page, `location.pathname + location.search === ${JSON.stringify(href)}`, 5000);
   }
@@ -421,7 +394,7 @@ export async function waitForJsTruthy(page, expr, timeout = 5000) {
     try {
       truthy = await page.evaluate((e) => !!new Function(`return (${e});`)(), expr);
     } catch (e) {
-      // A navigation can tear the page down mid-evaluate; the next
+      // A navigation can tear the page down mid-evaluate. The next
       // round sees the new document.
       if (!/context was destroyed|navigation/i.test(String(e))) {
         throw new Error(`execute ${JSON.stringify(expr)}: ${e}`);
@@ -439,8 +412,7 @@ export async function waitForJsTruthy(page, expr, timeout = 5000) {
 
 /**
  * Click the submit button of the `<form>` whose `data-ryokan-confirm-body`
- * (or surrounding row's text) contains the marker. Finds the row by
- * what it says, never by its position.
+ * or row text contains the marker (by content, never by position).
  */
 export async function clickDeleteFor(page, uniqueMarker) {
   await page.evaluate((marker) => {

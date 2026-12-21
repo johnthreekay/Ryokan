@@ -1,17 +1,7 @@
-//! Pack-file sibling-series detection + transitive-relation graft.
-//!
-//! When a multi-series pack lands (Monogatari split saga, JoJo P3/P4 box,
-//! Rebuild of Evangelion 1.0/2.0/3.0), Ryokan needs to route each file to
-//! the correct AniList entry. This module owns:
-//!
-//! - [`detect_sibling_entries_in_pack`] — the sibling detector
-//! - [`compute_sibling_episode_offset`] — absolute-vs-relative numbering math
-//! - [`transitive_relation_graft`] + [`expand_parent_with_transitive_relations`]
-//!   — extends the direct relation graph by one hop to catch split sagas
-//!   AniList doesn't link directly (Monogatari — Owari 2nd Season).
-//! - [`is_transitive_walk_source`] / [`is_pack_candidate_relation`]
-//!   — relation-type classifiers driving the walk + filter.
-//! - [`SiblingMatch`] / [`TRANSITIVE_WALK_MAX_FETCHES`] — types + limits.
+//! Sibling-series detection in multi-series packs (Monogatari split saga,
+//! JoJo P3/P4 box), so each file routes to its own AniList entry, plus a
+//! one-hop relation graft for sagas AniList doesn't link directly
+//! (Owarimonogatari and its 2nd Season).
 
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
 use crate::services::media;
@@ -29,58 +19,30 @@ pub struct SiblingMatch {
     pub status: String,
     pub episodes: Option<i32>,
     pub season_year: Option<i32>,
-    /// The subtitle that produced the match (e.g. "Stardust
-    /// Crusaders"). Logged at grab time so the operator can see *why*
-    /// a sibling was picked up.
+    /// What produced the match (e.g. the subtitle "Stardust Crusaders"),
+    /// logged at grab time.
     pub matched_subtitle: String,
-    /// Indices into the torrent's file list of files that belong to
-    /// this sibling. Each file index is unique across the full return
-    /// value — [`detect_sibling_entries_in_pack`] resolves overlaps by
-    /// longest-subtitle-wins.
+    /// Indices into the torrent's file list. Each index appears in one
+    /// sibling only.
     pub file_indices: Vec<usize>,
-    /// How many episodes to subtract from each file's parsed episode
-    /// number before treating it as an episode of this sibling.
+    /// How many episodes to subtract from each file's parsed number to
+    /// get this sibling's own episode.
     ///
-    /// Set to `min_ep - 1` (where `min_ep` is the smallest parsed
-    /// episode number in this sibling's files) when the sibling uses
-    /// numbering continuous with the parent — e.g. a 20-ep
-    /// Owarimonogatari batch with `S07E14 - Owarimonogatari Second
-    /// Season` resolves E14 to local ep 1 via offset 13. Set to 0
-    /// when the sibling's files use their own arc-local numbering
-    /// (e.g. an Egypt-hen pack with `Stardust Crusaders S03E01`
-    /// filenames already starting at 1).
-    ///
-    /// Detection rule: if `min(sibling_file_ep_nums) > parent_cap`,
-    /// offset = `min_ep - 1`; otherwise offset = 0. Using `min_ep - 1`
-    /// rather than `parent_cap` is what makes BD-split cases work,
-    /// where the release partitioned the parent into more files than
-    /// AL's episode count (merged long-runtime episodes get split,
-    /// pushing the sibling's first episode past `parent_cap + 1`).
-    /// Computed per-sibling regardless of whether the match came from
-    /// the subtitle path or the episode-range fallback.
+    /// For subtitle and filename matches: `min_ep - 1` when the
+    /// sibling's smallest file number is past the parent's last episode
+    /// (numbering continuous with the parent: `S07E14 - Owarimonogatari
+    /// Second Season` is its episode 1), else 0 (arc-local numbering).
+    /// `min_ep - 1` rather than the parent's count, because a BD can split
+    /// a merged long episode and push the sibling past `parent_cap + 1`.
+    /// For the numeric packing: the start of the sibling's range.
     pub episode_offset: i32,
 }
 
-/// Relation types we'll consider in-pack candidates when scanning an
-/// AniList relation graph for siblings. Excludes:
-///
-/// - **Source material** (`ADAPTATION`, `SOURCE`, `COMPILATION`,
-///   `CONTAINS`) — these point at manga / LN / book entries that
-///   will never appear in an anime torrent.
-/// - **Off-series tie-ins** (`CHARACTER`, `OTHER`) — `CHARACTER`
-///   links to shared-universe spinoffs that share no animation DNA
-///   with the parent (e.g. a crossover cameo), and `OTHER` is
-///   AniList's dumping ground for unusual relations (promotional
-///   videos, live-action adaptations, disambiguation links, etc.).
-///   Both are noisy enough that including them mostly pads the
-///   candidate list with entries that never match.
-///
-/// Everything else — `SEQUEL`, `PREQUEL`, `SIDE_STORY`, `PARENT`,
-/// `ALTERNATIVE`, `SPIN_OFF`, `SUMMARY` — passes through because the
-/// downstream subtitle-match + episode-count cap are already doing
-/// the real false-positive filtering. This gate is a performance
-/// filter that avoids normalizing obviously-wrong candidates against
-/// every filename.
+/// Relation types that can be in-pack siblings. Excludes source material
+/// (`ADAPTATION`, `SOURCE`, `COMPILATION`, `CONTAINS`), which never
+/// appears in an anime torrent, and the noisy `CHARACTER` / `OTHER`. A
+/// cheap pre-filter only: the subtitle match and the episode-count cap do
+/// the real false-positive filtering.
 pub(super) fn is_pack_candidate_relation(relation_type: &str) -> bool {
     !matches!(
         relation_type,
@@ -88,27 +50,14 @@ pub(super) fn is_pack_candidate_relation(relation_type: &str) -> bool {
     )
 }
 
-/// Maximum number of depth-1 AniList fetches per auto-expand grab.
-/// Bounds our AL API usage so a deeply-linked franchise doesn't blow
-/// past the background rate limits when we try to graft transitive
-/// relations onto the parent's relation list. Any franchise needing
-/// more than 10 hops out from the parent is almost certainly a
-/// signal-to-noise loss anyway.
+/// Maximum depth-1 AniList fetches per auto-expand grab, to stay inside
+/// the background rate limit on a deeply linked franchise.
 pub const TRANSITIVE_WALK_MAX_FETCHES: usize = 10;
 
-/// Which of `parent.relations`' edges warrant walking one hop
-/// further to graft their own relations onto the parent? This is a
-/// NARROWER gate than [`is_pack_candidate_relation`] because each
-/// step we take is an extra AL fetch — we only chase franchise-core
-/// links (not SUMMARY, not ALTERNATIVE / alternate retellings) to
-/// avoid pulling in genuinely unrelated entries that happen to be
-/// loosely associated.
-///
-/// Motivating case: Owarimonogatari (AL 21262) does not list
-/// Owarimonogatari 2nd Season (AL 99423) in its direct relations,
-/// but its PREQUEL Monogatari Series Second Season does reach it
-/// via the saga's shared continuation graph. Walking PREQUEL
-/// outward from the parent is what lets sibling detection find it.
+/// Relation types worth walking one hop further. Narrower than
+/// [`is_pack_candidate_relation`], since each hop is an AniList fetch:
+/// franchise-core links only. Owarimonogatari (AL 21262) does not list
+/// its 2nd Season (AL 99423), but its PREQUEL reaches it.
 pub fn is_transitive_walk_source(relation_type: &str) -> bool {
     matches!(
         relation_type,
@@ -116,26 +65,15 @@ pub fn is_transitive_walk_source(relation_type: &str) -> bool {
     )
 }
 
-/// Build the set of depth-1 transitive relations to graft onto
-/// `parent.relations`. For every direct relation whose type passes
-/// [`is_transitive_walk_source`] and which appears in
-/// `neighbor_details` (the caller is responsible for fetching the
-/// map from AL), pull in that neighbor's OWN relations — filtered
-/// through [`is_pack_candidate_relation`] and de-duplicated against
-/// the parent id plus every id already present in `parent.relations`.
+/// The depth-1 relations to graft onto `parent.relations`: for each
+/// direct relation passing [`is_transitive_walk_source`] and present in
+/// `neighbor_details` (fetched by the caller, within
+/// [`TRANSITIVE_WALK_MAX_FETCHES`]), that neighbor's own relations that
+/// pass [`is_pack_candidate_relation`] and aren't the parent or already
+/// listed.
 ///
-/// Pure function: takes a pre-fetched neighbor map so it's
-/// deterministic and testable without live AniList. The caller is
-/// responsible for honoring [`TRANSITIVE_WALK_MAX_FETCHES`] when
-/// populating the map.
-///
-/// # Why a graft (not a rewalk)
-///
-/// We don't recursively walk the graph — one hop is enough to catch
-/// the Monogatari / JoJo-style missing-edge cases without pulling in
-/// unrelated franchises. Going depth-2 would start grafting e.g.
-/// side-story side-stories that have nothing to do with the grabbed
-/// pack, and each extra hop is another AL API call per grab.
+/// One hop only: it catches the missing-edge sagas, while depth 2 would
+/// graft side stories of side stories at another fetch per hop.
 pub fn transitive_relation_graft(
     parent: &AnimeDetail,
     neighbor_details: &std::collections::HashMap<i64, AnimeDetail>,
@@ -143,9 +81,8 @@ pub fn transitive_relation_graft(
     if parent.id <= 0 {
         return Vec::new();
     }
-    // Track ids we've already accepted to avoid duplicates and
-    // cycles. Seed with the parent id and every direct-relation id
-    // so a neighbor's relation list can't re-add either.
+    // Seeded with the parent and every direct relation, so a neighbor
+    // can't re-add either.
     let mut seen: std::collections::HashSet<i64> =
         std::collections::HashSet::with_capacity(parent.relations.len() + 1);
     seen.insert(parent.id);
@@ -183,11 +120,8 @@ pub fn transitive_relation_graft(
     graft
 }
 
-/// Return a cloned `parent` whose `relations` vec has been extended
-/// by [`transitive_relation_graft`]. When the graft is empty this
-/// still returns a clone so the caller can pass a single
-/// `&AnimeDetail` into sibling detection regardless of whether the
-/// walk found anything.
+/// A clone of `parent` with [`transitive_relation_graft`] appended to its
+/// relations.
 pub fn expand_parent_with_transitive_relations(
     parent: &AnimeDetail,
     neighbor_details: &std::collections::HashMap<i64, AnimeDetail>,
@@ -206,36 +140,19 @@ pub fn expand_parent_with_transitive_relations(
     expanded
 }
 
-/// Detect sibling anime entries (sequel / prequel / side story /
-/// etc. of the parent) whose own episodes are present in a megapack
-/// release's file list.
+/// Sibling anime entries of the parent whose own episodes are in a
+/// pack's file list. Best effort.
 ///
-/// **Provenance gate:** returns an empty `Vec` when
-/// `parent_detail.id <= 0`. Negative IDs are the Jikan fallback
-/// sentinel (`-mal_id`) and non-positive IDs are not AniList entries.
-/// Jikan's relations scrape reflects MAL's graph, and MAL splits
-/// sagas that AniList merges (Stone Ocean is 3 MAL entries vs 1 AL
-/// entry), so auto-adding MAL siblings against an AL-sourced parent
-/// would duplicate library rows. When AL is down, the grab still
-/// proceeds — it just skips sibling expansion — and the background
-/// 12h metadata refresh will retroactively run detection the next
-/// time AL returns the relation list.
+/// Empty for a non-AniList parent (`id <= 0`, the MAL fallback): MAL
+/// splits sagas AniList merges (Stone Ocean is 3 MAL entries, 1 AniList
+/// entry), so MAL siblings would duplicate library rows. The grab goes on
+/// without expansion.
 ///
-/// **Overlap resolution:** when a filename matches more than one
-/// sibling subtitle (e.g. "Stardust" ⊂ "Stardust Crusaders", or a
-/// freak collision between two unrelated sibling titles), the longer
-/// normalized subtitle wins. Each file index appears in exactly one
-/// `SiblingMatch::file_indices` across the return value.
-///
-/// **Episode-count cap:** each sibling's match set is rejected if it
-/// overshoots the sibling's own AniList `episodes` count by ×1.5 + 2.
-/// Matches with `episodes: None` bypass the cap (airing series, which
-/// the downstream grab path handles anyway).
-///
-/// Callers get a best-effort list — siblings whose title has no
-/// trailing subtitle (e.g. a franchise root like "Naruto Shippuden")
-/// are silently skipped, matching the conservative behavior of
-/// `pick_wanted_file_indices`.
+/// A file matching several sibling subtitles ("Stardust" and "Stardust
+/// Crusaders") goes to the longest. A sibling whose match set overshoots
+/// its episode count (`within_episode_slack`) is dropped. A sibling whose
+/// title has no trailing subtitle goes to the episode-range fallback,
+/// which runs only when no subtitle matched.
 pub fn detect_sibling_entries_in_pack(
     filenames: &[String],
     parent_detail: &AnimeDetail,
@@ -245,10 +162,9 @@ pub fn detect_sibling_entries_in_pack(
 
 /// [`detect_sibling_entries_in_pack`] for a pack whose files number the
 /// parent's own episodes on from `parent_offset` earlier ones: a second
-/// season after twelve episodes is `13` to `25` in it, and the third
-/// begins at `26`. Read as if the second began at `1`, the files past
-/// its count were taken for the third season's: most of its own run,
-/// in a pack of it alone.
+/// season after twelve episodes is `13` to `25`, and the third begins at
+/// `26`. Read from `1`, most of the second season's own files would be
+/// taken for the third's.
 pub fn detect_siblings_numbered_from(
     filenames: &[String],
     parent_detail: &AnimeDetail,
@@ -272,9 +188,8 @@ pub fn detect_siblings_numbered_from(
         filenames.len()
     );
 
-    // Candidates: one entry per relation that produced a usable
-    // subtitle. Stored by index into `parent_detail.relations` to
-    // avoid borrowing complications during the materialize pass.
+    // One entry per relation with a usable subtitle, by index into
+    // `parent_detail.relations`.
     let mut candidates: Vec<(usize, String, String)> = Vec::new(); // (rel_idx, raw subtitle, normalized needle)
     for (rel_idx, rel) in parent_detail.relations.iter().enumerate() {
         let rel_label = if !rel.title_english.is_empty() {
@@ -341,17 +256,12 @@ pub fn detect_siblings_numbered_from(
         candidates.len()
     );
 
-    // NOTE: intentionally do NOT early-return on empty `candidates`.
-    // The subtitle path can't find siblings whose titles either lack
-    // a delimiter or use a single-word / generic-ordinal subtitle
-    // (Egypt-hen, Second Season), but the episode-range fallback
-    // below may still attribute overflow files to a relation by
-    // episode count + title prefix. Let the fallback run.
+    // No early return on empty `candidates`: the episode-range fallback
+    // below can still find siblings with no usable subtitle (Egypt-hen,
+    // Second Season).
 
-    // First pass: for each media file, pick the candidate with the
-    // LONGEST normalized needle that substring-matches the filename.
-    // Longest-wins handles the Stardust ⊂ Stardust Crusaders case
-    // without ever double-counting a file.
+    // Each media file goes to the candidate with the longest matching
+    // needle (Stardust inside Stardust Crusaders).
     let mut winner_by_file: std::collections::HashMap<usize, (usize, usize)> =
         std::collections::HashMap::new(); // file_idx → (candidate_idx, needle_len)
     for (file_idx, name) in filenames.iter().enumerate() {
@@ -383,8 +293,7 @@ pub fn detect_siblings_numbered_from(
         list.sort_unstable();
     }
 
-    // Materialize results. Drop candidates with no files and enforce
-    // the per-sibling episode-count sanity cap.
+    // Drop candidates with no files or past their episode-count cap.
     let mut out: Vec<SiblingMatch> = Vec::new();
     for (cand_idx, (rel_idx, subtitle, _)) in candidates.into_iter().enumerate() {
         let file_indices = std::mem::take(&mut per_candidate[cand_idx]);
@@ -408,22 +317,14 @@ pub fn detect_siblings_numbered_from(
             season_year: rel.season_year,
             matched_subtitle: subtitle,
             file_indices,
-            // Populated in the offset pass below after fallback runs.
+            // Set by the offset pass below.
             episode_offset: 0,
         });
     }
 
-    // Episode-range fallback: if the subtitle path came up empty
-    // (e.g. a pack whose filenames carry plain episode numbers with
-    // no arc name, so `trailing_subtitle_of` + substring matching
-    // cannot find siblings), try to attribute episode-number overflow
-    // (files whose ep > parent's episode count) to a sibling whose own
-    // episode count makes the range fit.
-    //
-    // Only runs when `out.is_empty()` — i.e. the primary subtitle path
-    // produced zero matches. If even one sibling was subtitle-matched,
-    // we defer to that path and accept the known limitation that this
-    // fallback can't supplement partial matches.
+    // Episode-range fallback, only when no subtitle matched (it can't
+    // supplement partial matches): attribute files numbered past the
+    // parent's count to siblings whose episode counts fit the range.
     if out.is_empty() {
         out.extend(detect_sibling_via_episode_range(
             filenames,
@@ -432,14 +333,8 @@ pub fn detect_siblings_numbered_from(
         ));
     }
 
-    // Episode-offset pass: for every detected sibling (regardless of
-    // code path), compute `episode_offset` from its own matched file
-    // ep_nums. If the sibling's smallest parsed ep exceeds the parent's
-    // episode count, the filenames are continuous-numbered across the
-    // parent/sibling boundary and need `offset = parent_cap` applied
-    // downstream (e.g. smol Owari: E14 is Owari S2 episode 1). If the
-    // smallest ep is ≤ parent_cap, the filenames use arc-local numbering
-    // and no offset is needed.
+    // Offsets for the siblings that have none yet (see
+    // `SiblingMatch::episode_offset`).
     let parent_cap = parent_detail.episodes.unwrap_or(0);
     if parent_cap > 0 {
         // The numeric packing has set its siblings' offsets already.
@@ -455,20 +350,8 @@ pub fn detect_siblings_numbered_from(
     out
 }
 
-/// Per-sibling offset detection. See [`SiblingMatch::episode_offset`].
-///
-/// Returns `min_ep - 1` when the sibling's smallest parsed episode
-/// exceeds `parent_cap` — that makes the offset subtract out to a
-/// local ep 1 regardless of how the pack aligns with AL's count.
-/// Returns `0` when the sibling's episodes sit within the parent's
-/// range (arc-local numbering, no offset needed).
-///
-/// In the common case where filenames use continuous numbering
-/// starting at `parent_cap + 1`, `min_ep - 1 == parent_cap`, matching
-/// the older behavior. When the pack's partition disagrees with AL
-/// (e.g. a BD that splits a merged long-runtime episode into two
-/// halves), `min_ep - 1 > parent_cap` and the offset correctly shifts
-/// the sibling's first file to local ep 1 anyway.
+/// `min_ep - 1` when the sibling's smallest parsed episode is past
+/// `parent_cap`, else 0. See [`SiblingMatch::episode_offset`].
 fn compute_sibling_episode_offset(
     file_indices: &[usize],
     filenames: &[String],
@@ -490,42 +373,27 @@ fn compute_sibling_episode_offset(
     }
 }
 
-/// Layer 2 fallback: attribute files whose parsed episode number
-/// exceeds `parent_cap` to one or more sibling relations via an
-/// iterative sequential-packing algorithm. Each round picks the best
-/// unclaimed candidate for the next contiguous slot
-/// `[base+1..=base+sib_cap]` (starting at `base = parent_cap`) and
-/// advances `base` by `sib_cap` after consuming that slot's files.
+/// Fallback: attribute files numbered past the parent's last episode
+/// (`parent_cap`: its count plus `parent_offset`) to sibling relations,
+/// after a filename-title pre-pass. Each packing round picks the best
+/// unclaimed candidate for the next slot `[base+1..=base+sib_cap]`
+/// (starting at `base = parent_cap`), then advances `base` by `sib_cap`.
 ///
-/// A candidate is eligible for a round if it
+/// A candidate is eligible if it
 ///
-/// 1. passes the pack-candidate relation-type gate,
-/// 2. is either a direct `SEQUEL` OR has a title that prefixes the
-///    parent's title (catches continuations where AniList's listed
-///    `SEQUEL` is semantically wrong — e.g. Owarimonogatari's listed
-///    SEQUEL is Tsukimonogatari, but the same-title continuation is
+/// 1. passes [`is_pack_candidate_relation`],
+/// 2. is a `SEQUEL` or its title extends the parent's (Owarimonogatari's
+///    listed SEQUEL is Tsukimonogatari, but its continuation is
 ///    Owarimonogatari Second Season),
 /// 3. has a known episode count, and
-/// 4. has at least `ceil(sib_cap * 0.75)` (floor 1) files from the
-///    remaining overflow whose parsed `ep` falls into its expected
-///    range. Partial fit is allowed — we don't demand that every
-///    overflow file land inside the candidate's range, because real-
-///    world absolute-numbered packs often bundle tail-end siblings
-///    (e.g. a 1-episode sequel movie) that aren't in the grafted
-///    relation pool. Files outside the chosen candidate's range
-///    carry over to the next round.
+/// 4. has at least `ceil(sib_cap * 0.75)` (at least 1) remaining files in
+///    its range. Partial fit is allowed: absolute-numbered packs often
+///    bundle tail siblings (a one-episode sequel film) missing from the
+///    relation pool.
 ///
-/// Round winner is the scored candidate with the most files in its
-/// expected range. Tiebreaker order: title-prefix-matched beats
-/// non-prefix; smaller `sib_cap` beats larger (favors the tighter
-/// fit). If the top two are tied on all criteria, the round bails
-/// and the loop terminates — we'd rather return partial results
-/// than guess. A first-round bail returns an empty `Vec`; a later-
-/// round bail keeps results from previous rounds.
-///
-/// `parent_cap` is the number the parent's last episode has in the pack:
-/// its count, after the `parent_offset` episodes the pack numbers it on
-/// from.
+/// The winner has the most files in range, then a title-prefix match,
+/// then the smaller `sib_cap`. A full tie between the top two stops the
+/// loop: partial results over a guess.
 fn detect_sibling_via_episode_range(
     filenames: &[String],
     parent_detail: &AnimeDetail,
@@ -585,9 +453,8 @@ fn detect_sibling_via_episode_range(
         overflow_count
     );
 
-    // Parent title prefixes for continuation matching. Both english
-    // and romaji forms are tried because AniList releases are
-    // commonly titled in either.
+    // Parent title prefixes (English and romaji) for continuation
+    // matching.
     let parent_en = normalize_subtitle(&parent_detail.title_english);
     let parent_ro = normalize_subtitle(&parent_detail.title_romaji);
     let parent_prefixes: Vec<&str> = [parent_en.as_str(), parent_ro.as_str()]
@@ -600,9 +467,8 @@ fn detect_sibling_via_episode_range(
         parent_ro
     );
 
-    // Collect viable candidates ONCE (type/media/episode-count +
-    // prefix-or-sequel gates). Per-round range fit is decided inside
-    // the packing loop so each round can see the current `base`.
+    // Viable candidates, collected once. Range fit is decided per round,
+    // against the current `base`.
     struct RangeCandidate {
         rel_idx: usize,
         sib_cap: i32,
@@ -644,10 +510,8 @@ fn detect_sibling_via_episode_range(
             }
         };
 
-        // Title-prefix test against both english and romaji forms of
-        // the relation. A match requires the relation's normalized
-        // title to *start with* a parent prefix AND be strictly longer
-        // (exact equality would be a self-match, not a continuation).
+        // The relation's title starts with a parent prefix and is longer
+        // (equal would be a self-match, not a continuation).
         let rel_en = normalize_subtitle(&rel.title_english);
         let rel_ro = normalize_subtitle(&rel.title_romaji);
         let title_prefix_matched = parent_prefixes.iter().any(|p| {
@@ -686,12 +550,8 @@ fn detect_sibling_via_episode_range(
         return Vec::new();
     }
 
-    // Sanity check: if the overflow is wildly larger than the sum
-    // of all candidate capacities, the pack almost certainly doesn't
-    // correspond to the sibling pool we see — e.g., an absolute-
-    // numbered mega-franchise where most of the real siblings aren't
-    // in our graph at all. Refuse to attribute a tiny fraction of
-    // the overflow to one sibling in that case.
+    // An overflow far past every candidate's capacity together is a pack
+    // whose siblings mostly aren't in the graph: attribute nothing.
     let total_candidate_capacity: i32 = candidates.iter().map(|c| c.sib_cap).sum();
     if !within_episode_slack(overflow_count, total_candidate_capacity) {
         tracing::debug!(
@@ -702,54 +562,27 @@ fn detect_sibling_via_episode_range(
         return Vec::new();
     }
 
-    // Shared claim state for the filename-subtitle pre-pass and the
-    // numeric packing loop below. Filename claims go in first and
-    // the loop naturally skips anything they've already consumed.
+    // Claims shared by the filename pre-pass and the packing loop, which
+    // skips what the pre-pass took.
     let mut results: Vec<SiblingMatch> = Vec::new();
     let mut claimed_rel_idxs: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut claimed_file_idxs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     // ── Filename-subtitle pre-pass ────────────────────────────────
     //
-    // AL's `parent.episodes` can disagree with how a specific release
-    // partitions its files. The canonical example is Owarimonogatari
-    // on BD: AL reports 12 eps (the first aired episode was 48 min
-    // and AL groups it as one) but the [smol] BD release splits the
-    // 48-min ep 1 back into two ~24-min halves, so the pack has 13
-    // Owarimonogatari files (S07E01..=E13) followed by 7 Owari S2
-    // files (S07E14..=E20). Forward-aligned numeric packing anchored
-    // at `parent_cap = 12` would mis-route S07E13 (Owari 1 ep 13)
-    // into Owari S2 as "ep 1" and leave S07E20 (the real Owari S2
-    // finale) hanging under the parent.
+    // A release can split files differently from AniList's count: the
+    // [smol] Owarimonogatari BD splits AniList's 48-minute episode 1 in
+    // two, so its 13 files run S07E01-E13 and Owari S2 runs S07E14-E20.
+    // Packing from `parent_cap = 12` would send S07E13 to S2. The file
+    // names say which is which, so each overflow file is first matched
+    // against the parent's and the candidates' titles, longest wins. A
+    // candidate matched here is claimed and skipped by the packing.
     //
-    // The filenames themselves carry ground truth: `S07E13 -
-    // Owarimonogatari (...)` vs `S07E14 - Owarimonogatari Second
-    // Season (...)`. So before numeric packing runs, scan each
-    // overflow file for a substring match against the parent's or a
-    // candidate's normalized title. Longest-prefix wins (so "Owari…
-    // Second Season" beats plain "Owari…"). Parent-matched files are
-    // dropped from the overflow pool (they fall to parent by default);
-    // candidate-matched files are pre-claimed to that candidate and
-    // the candidate is marked consumed so numeric packing can't
-    // duplicate-claim it.
-    //
-    // Needles shorter than 8 chars are rejected to avoid false
-    // positives from short titles colliding with episode markers
-    // or common filename tokens (e.g. "Show 2" matching "Show - 02",
-    // or a 4-letter romaji title colliding with a group tag). 8 is
-    // a heuristic floor: it keeps the substring match cheap while
-    // still covering the vast majority of anime titles.
-    //
-    // Known tradeoff: short-title series (Bleach, Naruto, Gintama,
-    // K-On!, One Piece) have normalized-title lengths below 8 chars
-    // and bypass the filename-subtitle pre-pass entirely. Those
-    // series fall through to the numeric packing path, which handles
-    // them correctly via episode-range analysis — the filename
-    // pre-pass is only load-bearing for long-title franchises that
-    // share a numbering scheme across split sagas (Monogatari is
-    // the motivating case). If you ever need to lower this floor,
-    // add a collision check against known episode-marker shapes
-    // first, or the Bleach/Naruto falsies will come roaring back.
+    // Needles under 8 characters are skipped: short titles collide with
+    // episode markers and group tags ("Show 2" in "Show - 02"). Short
+    // titles (Bleach, Naruto) fall through to the packing, which handles
+    // them. Don't lower the floor without a check against episode-marker
+    // shapes.
     #[derive(Clone, Copy)]
     enum NeedleSource {
         Parent,
@@ -779,11 +612,9 @@ fn detect_sibling_via_episode_range(
 
     let mut filename_claimed_by_cand: std::collections::HashMap<usize, Vec<usize>> =
         std::collections::HashMap::new();
-    // Parent pre-claims are staged separately: in bare-number packs
-    // every file matches parent's root title, so unconditionally
-    // consuming them would strip the whole overflow and starve the
-    // numeric packing loop. Only apply them if at least one sibling
-    // was pre-claimed (i.e., the filenames actually distinguish arcs).
+    // Parent matches apply only when a sibling matched too: in a pack
+    // with bare numbers every file matches the parent's title, and
+    // claiming them would leave the packing nothing.
     let mut filename_claimed_parent: Vec<usize> = Vec::new();
     for (f_idx, ep) in overflow.iter() {
         let norm = normalize_subtitle(&filenames[*f_idx]);
@@ -882,7 +713,7 @@ fn detect_sibling_via_episode_range(
             season_year: rel.season_year,
             matched_subtitle: "episode-range fallback (filename subtitle match)".to_string(),
             file_indices,
-            episode_offset: 0, // populated by the offset pass in the caller
+            episode_offset: 0, // set by the caller's offset pass
         });
     }
 
@@ -890,8 +721,6 @@ fn detect_sibling_via_episode_range(
     let mut base: i32 = parent_cap;
 
     loop {
-        // Short-circuit when there are no more overflow files beyond
-        // the current base to attribute.
         let remaining_files: Vec<(usize, i32)> = overflow
             .iter()
             .filter(|(f_idx, ep)| !claimed_file_idxs.contains(f_idx) && *ep > base)
@@ -920,9 +749,8 @@ fn detect_sibling_via_episode_range(
                 .filter(|(_, ep)| *ep >= expected_min && *ep <= expected_max)
                 .map(|(idx, _)| *idx)
                 .collect();
-            // Partial-fit threshold: at least ceil(sib_cap * 0.75)
-            // files, floor 1. Keeps 1-episode movies accept-able
-            // without letting a 12-ep sibling win on 1/12 files.
+            // A one-episode film still fits; a 12-episode sibling can't
+            // win on one file.
             let threshold = ((cand.sib_cap as f32) * 0.75).ceil() as i32;
             let threshold = threshold.max(1) as usize;
             if in_range.len() < threshold {
@@ -944,8 +772,6 @@ fn detect_sibling_via_episode_range(
             break;
         }
 
-        // Sort by: file_count DESC, title_prefix DESC, sib_cap ASC.
-        // Then detect ambiguity if the top two are fully tied.
         scored.sort_by(|a, b| {
             b.file_indices
                 .len()
@@ -1026,11 +852,6 @@ fn detect_sibling_via_episode_range(
     );
     results
 }
-
-// Lowercase ASCII-alphanumeric chars and collapse non-alphanumeric
-// runs to single spaces. Used to make subtitle-vs-filename comparisons
-// robust to punctuation differences like "JoJo's" vs "JoJos",
-// "Stardust-Crusaders" vs "Stardust Crusaders", or brackets.
 
 #[cfg(test)]
 mod tests;

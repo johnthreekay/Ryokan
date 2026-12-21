@@ -1,15 +1,8 @@
 {% import "ui.html" as ui %}
-{# Modal body for the Add flow. Returned by `GET /system/notifications/add-form`
-   and also rendered server-side on initial section render so the
-   modal opens fast on first click without waiting for a fetch. The
-   HTMX target on the click handlers is `#notif-modal-body innerHTML`,
-   so this is the entire content of that div (no header, no backdrop).
-
-   Default kind is webhook (matches the dropdown's `selected` option);
-   the discord and script field groups are hidden initially. The
-   kind-flip JS in static/js/system.js toggles visibility live when the
-   user changes the kind dropdown, and for a script ticks Imported
-   alone under Events. Custom script (#288) is offered only while
+{# The Add provider dialog's body (`GET /system/notifications/add-form`, also
+   rendered with the section so the first open needs no fetch). It opens on
+   webhook; system.js shows the picked kind's field group and, for a script,
+   ticks Imported alone. Custom script is offered only while
    `RYOKAN_CUSTOM_SCRIPTS` allows scripts. #}
 <form method="post" action="/system/notifications/upsert"
       class="notif-modal-form"
@@ -37,9 +30,6 @@
             {% endcall %}
         </div>
 
-        {# Webhook field group — visible by default. The kind-flip JS
-           toggles `display: none` on this and the discord group as a
-           pair. #}
         <div data-notif-field-group="webhook">
             {% call ui::field("URL", for_id = "notif-add-webhook-url", field_hint = "Any receiver that takes a JSON POST, such as ntfy, Apprise or n8n.") %}
                 <input id="notif-add-webhook-url" type="password" name="webhook_url" autocomplete="new-password" placeholder="https://example.com/hook">
@@ -52,16 +42,13 @@
             {% endcall %}
         </div>
 
-        {# Discord field group — hidden initially; kind-flip JS shows
-           it when the user picks Discord from the dropdown. #}
         <div data-notif-field-group="discord" style="display:none">
             {% call ui::field("Discord webhook URL", for_id = "notif-add-discord-webhook-url", field_hint = "From Discord: Server Settings → Integrations → Webhooks → Copy Webhook URL.") %}
                 <input id="notif-add-discord-webhook-url" type="password" name="discord_webhook_url" autocomplete="new-password" placeholder="https://discord.com/api/webhooks/...">
             {% endcall %}
         </div>
 
-        {# Custom script — hidden initially. The path is not a secret,
-           so it is a plain field. #}
+        {# The script path is not a secret, so it is a plain field. #}
         <div data-notif-field-group="script" style="display:none">
             {% call ui::field("Path", for_id = "notif-add-script-path", field_hint = "A program Ryokan can run, such as an executable shell script. In Docker, a path inside the container. It gets the event as environment variables.") %}
                 <input id="notif-add-script-path" type="text" name="script_path" autocomplete="off" spellcheck="false" placeholder="/config/scripts/after-import.sh">
@@ -73,10 +60,7 @@
 
         <fieldset class="settings-subform">
             <legend>Events</legend>
-            {# The rows are siblings in one list, so the list's rule
-               parts them. Each used to sit in a list of its own, where
-               it was both the first and the last row: no rule between
-               events and no room around them. #}
+            {# Siblings in one list, so the list's rule parts them. #}
             <div class="setting-rows">
             {% for ev in notification_event_toggles %}
                 {%- let title_text %}{{ ev.label }}{% endlet -%}

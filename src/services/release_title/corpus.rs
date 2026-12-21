@@ -1,6 +1,5 @@
 //! The corpora as data for the parser's own tests: loaders, a snapshot of
-//! every title's reading (the long-term regression check that replaced the
-//! differential against the old parsers), and two debugging aids.
+//! every title's reading (the regression check), and debugging dumps.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -108,10 +107,10 @@ fn every_corpus_title_reads_as_snapshotted() {
 }
 
 /// Ryokan's default episode name, rendered for every corpus title's show
-/// name (an extras release's name is no show's), reads back as written,
-/// whatever the episode is called: the library scanner reads these names
-/// with no series knowledge. `2.5 Dimensional Seduction - S01E24 - 2.5
-/// Dimensional Ririsa.mkv` once read as a half episode and nothing else.
+/// name (extras releases skipped), reads back as written whatever the
+/// episode is called: the library scanner reads these names with no series
+/// knowledge (`... - S01E24 - 2.5 Dimensional Ririsa.mkv` is not a half
+/// episode).
 #[test]
 fn default_episode_names_read_back() {
     use crate::services::naming::{self, NameContext, TemplateKind};
@@ -254,10 +253,8 @@ fn animetosho(name: &str) -> Vec<Value> {
 
 /// Every reading of the AnimeTosho corpus (`tests/fixtures/animetosho-corpus`)
 /// as JSON lines in `RT_OUT`, for diffing two parser versions: one line per
-/// title, then one per file of each file list, read plainly and with its
-/// torrent title's show name as the series' name. The corpus tests in
-/// `tests/release_title_corpora.rs` hold the totals; this shows which
-/// readings a change moved.
+/// title, then one per file, read plainly and with its torrent title's show
+/// name as the series' name.
 #[test]
 #[ignore = "corpus tool: RT_OUT"]
 fn big_corpus_dump() {

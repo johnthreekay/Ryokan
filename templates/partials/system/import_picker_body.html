@@ -1,10 +1,7 @@
-{#- The inside of a row's match picker: the search box and the result
-    list under it, then "None of these" when the row has a match to
-    drop. Included twice by import_group.html, as the panel behind the
-    magnifier on a matched row and open in place on a row with no
-    match. The search box swaps the list as you type; the list starts
-    as the ranked candidates. The <noscript> form is the search
-    without script. -#}
+{#- A row's match picker: the search box, the results, then "None of these" when
+    there is a match to drop. Included as the magnifier's panel on a matched row
+    and open in place on an unmatched one. The box swaps the list as you type;
+    the <noscript> form is the search without script. -#}
 <div class="import-picker-body">
     <div class="search-bar import-picker-search">
         <label for="import-picker-q-{{ g.idx }}" class="visually-hidden">Search for a different title</label>
@@ -25,8 +22,8 @@
         </form>
     </noscript>
     <div id="import-picker-results-{{ g.idx }}" class="import-picker-results">
-        {# A search that failed says so in the row, and has no results
-           to speak of: "No results" here read as the search's answer. #}
+        {# A failed search says so in the row; "No results" would read as its
+           answer. #}
         {% if g.search_error.is_empty() || !g.picker_rows.is_empty() %}
         {% include "partials/system/import_picker_results.html" %}
         {% endif %}

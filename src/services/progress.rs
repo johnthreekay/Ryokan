@@ -1,25 +1,15 @@
-//! In-memory progress streaming for long-running user-triggered tasks
-//! (currently: manual auto-search).
+//! In-memory progress events for long-running user-triggered jobs.
 //!
-//! ## How it works
-//! - The frontend mints an opaque `progress_id` string and sends it as a
-//!   query param when triggering a long-running endpoint.
-//! - The handler calls [`ProgressRegistry::register`] to bind that id to
-//!   a fresh event buffer, then spawns the work inside an
-//!   [`EMITTER`] task-local so any code on the call stack can call
-//!   [`emit`] without threading a handle through every signature.
-//! - The frontend simultaneously polls `GET /api/progress/{id}?since={n}`
-//!   to drain newly-buffered events into a sticky toast.
-//! - When the work calls [`emit`] with `terminal: true` (or the handler
-//!   finishes), the job is marked finished and the cleanup sweep drops
-//!   it after a grace period so the next poll can still surface the
-//!   final state.
+//! The frontend mints an opaque `progress_id` and sends it with the
+//! trigger. The handler binds it with [`ProgressRegistry::register`] and
+//! runs the work inside the [`EMITTER`] task-local, so any callee can
+//! [`emit`] without a handle in its signature. The frontend polls
+//! `GET /api/progress/{id}?since={n}` into a sticky toast. A terminal event
+//! marks the job finished, and the sweep drops it after a grace period so
+//! the last poll still sees the final state.
 //!
-//! ## Why polling, not SSE
-//! SSE would need a `tokio-stream` (or futures-util) dep to bridge a
-//! broadcast receiver into an axum stream. Polling is one extra request
-//! per ~500ms of an auto-search — well under any rate that matters here,
-//! and the implementation has no extra deps.
+//! Polling rather than SSE: SSE would need an extra stream dependency, and
+//! one request per ~500ms is cheap.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -31,8 +21,7 @@ pub type JobId = String;
 
 #[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 pub struct ProgressEvent {
-    /// Stable stage identifier (e.g. `"search"`, `"score"`, `"grab"`,
-    /// `"done"`, `"error"`). Frontend can switch on this for icon swaps.
+    /// Stable stage id (`"search"`, `"score"`, `"grab"`, `"done"`, `"error"`).
     pub stage: String,
     /// Toast accent: `"info"`, `"success"`, `"warn"`, `"error"`.
     pub kind: String,
@@ -40,9 +29,7 @@ pub struct ProgressEvent {
     pub title: String,
     /// Replaces the toast body in place. `None` clears it.
     pub body: Option<String>,
-    /// Final event for this job. After consuming it, the frontend stops
-    /// polling and the toast becomes user-dismissable (or auto-dismisses
-    /// after a short delay for success cases).
+    /// Last event of the job: the frontend stops polling.
     pub terminal: bool,
 }
 
@@ -53,11 +40,9 @@ struct ProgressJob {
     last_activity: Instant,
 }
 
-/// How long an unfinished job is kept with no event. A handler that
-/// registers the client's id and then returns early on an error leaves
-/// one that never gets an event; a running job (an import, a bulk
-/// refresh, a Wanted search) emits at every file or series, so it is
-/// never swept however long it runs.
+/// How long an unfinished job is kept with no event. This drops a job
+/// whose handler registered it and then returned early. A running job emits
+/// at every file or series, so it is never swept however long it runs.
 pub const MAX_UNFINISHED: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Snapshot of a job's buffered events past the caller's cursor.
@@ -68,17 +53,14 @@ pub struct ProgressPoll {
     pub terminal: bool,
 }
 
-/// Process-wide registry of in-flight jobs. Cheap to clone — the inner
-/// state is a single `Arc<Mutex<HashMap<...>>>`.
+/// Process-wide registry of in-flight jobs. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct ProgressRegistry {
     jobs: Arc<Mutex<HashMap<JobId, ProgressJob>>>,
 }
 
-/// Cap on the size of a client-supplied `progress_id`. Long enough for a
-/// timestamp + random suffix from the JS side; short enough that an
-/// abusive client can't blow up the registry's memory footprint by
-/// minting megabyte-long ids.
+/// Cap on a client-supplied `progress_id`, so a client can't fill the
+/// registry with huge keys.
 pub const PROGRESS_ID_MAX_LEN: usize = 64;
 
 impl ProgressRegistry {
@@ -86,9 +68,8 @@ impl ProgressRegistry {
         Self::default()
     }
 
-    /// Bind `id` to a fresh event buffer and return an emit handle.
-    /// Re-registering an existing id is a no-op so a flaky client retry
-    /// can't corrupt an in-flight job's history.
+    /// Bind `id` to a fresh event buffer. Re-registering an existing id
+    /// keeps its buffer, so a client retry can't wipe a running job's events.
     pub async fn register(&self, id: JobId) -> ProgressHandle {
         let mut jobs = self.jobs.lock().await;
         jobs.entry(id.clone()).or_insert_with(|| ProgressJob {
@@ -102,9 +83,7 @@ impl ProgressRegistry {
         }
     }
 
-    /// Append `event` to `id`'s buffer. Stamps `finished_at` the first
-    /// time a terminal event arrives so the cleanup sweep can drop the
-    /// job after its grace period.
+    /// Append `event`. The first terminal event stamps `finished_at`.
     async fn emit(&self, id: &str, event: ProgressEvent) {
         let mut jobs = self.jobs.lock().await;
         if let Some(job) = jobs.get_mut(id) {
@@ -117,8 +96,8 @@ impl ProgressRegistry {
         }
     }
 
-    /// Drain events past `cursor`. Returns `None` if the job has been
-    /// swept (or was never registered) so the frontend can stop polling.
+    /// Events past `cursor`. `None` once the job is swept or was never
+    /// registered, so the frontend stops polling.
     pub async fn poll(&self, id: &str, cursor: usize) -> Option<ProgressPoll> {
         let jobs = self.jobs.lock().await;
         let job = jobs.get(id)?;
@@ -134,7 +113,6 @@ impl ProgressRegistry {
 
     /// Drop jobs whose terminal event landed more than `grace` ago, and
     /// unfinished ones with no event for [`MAX_UNFINISHED`].
-    /// Drives the background cleanup task in `main.rs`.
     pub async fn sweep(&self, grace: Duration) {
         let now = Instant::now();
         let mut jobs = self.jobs.lock().await;
@@ -145,9 +123,7 @@ impl ProgressRegistry {
     }
 }
 
-/// Per-job emit handle. The auto-search task captures one of these in
-/// its [`EMITTER`] task-local so deep callees can [`emit`] without
-/// passing the handle down.
+/// Per-job emit handle, bound into [`EMITTER`] by [`scope`].
 #[derive(Clone)]
 pub struct ProgressHandle {
     pub id: JobId,
@@ -155,8 +131,8 @@ pub struct ProgressHandle {
 }
 
 impl ProgressHandle {
-    /// Direct emit. Use this from the handler task (which doesn't have
-    /// the task-local set) before spawning the worker.
+    /// Emit directly, for code outside the [`scope`] (the handler before it
+    /// spawns the work).
     pub async fn emit(
         &self,
         stage: &str,
@@ -177,24 +153,19 @@ impl ProgressHandle {
 }
 
 tokio::task_local! {
-    /// Set by [`scope`] for the duration of a tracked task. Code outside
-    /// any tracked scope sees this as unset and [`emit`] becomes a no-op.
+    /// Set by [`scope`]. Unset outside one, where [`emit`] is a no-op.
     pub static EMITTER: ProgressHandle;
 }
 
-/// Run `fut` with `handle` bound as the current task's emitter. Sub-`spawn`s
-/// don't inherit task-locals, so the emitter only fires for code that runs
-/// directly inside this future (which is what we want — fire-and-forget
-/// post-grab work like the sibling auto-expand should not fight the
-/// user-facing toast for the final state).
+/// Run `fut` with `handle` as the task's emitter. Spawned subtasks don't
+/// inherit task-locals, which is wanted: detached post-grab work (sibling
+/// auto-expand) must not fight the toast for its final state.
 pub async fn scope<F: std::future::Future>(handle: ProgressHandle, fut: F) -> F::Output {
     EMITTER.scope(handle, fut).await
 }
 
 /// Run `fut` inside a [`scope`] when `handle` is `Some`, otherwise just
-/// await it. This is the convenience the trigger handlers reach for:
-/// progress reporting is opt-in via a frontend-supplied id, so the same
-/// code path serves both progress-tracked and untracked invocations.
+/// await it. Progress is opt-in through a frontend-supplied id.
 pub async fn run_with_progress<F: std::future::Future>(
     handle: Option<ProgressHandle>,
     fut: F,
@@ -205,9 +176,8 @@ pub async fn run_with_progress<F: std::future::Future>(
     }
 }
 
-/// Validate and trim a client-supplied progress id. Returns `None` for
-/// empty strings and rejects ids that exceed [`PROGRESS_ID_MAX_LEN`] —
-/// the registry would happily store gigabyte-long keys otherwise.
+/// Trim a client-supplied progress id. `None` when empty or longer than
+/// [`PROGRESS_ID_MAX_LEN`].
 pub fn sanitize_progress_id(id: Option<&str>) -> Option<String> {
     let id = id?.trim();
     if id.is_empty() || id.len() > PROGRESS_ID_MAX_LEN {
@@ -216,9 +186,8 @@ pub fn sanitize_progress_id(id: Option<&str>) -> Option<String> {
     Some(id.to_string())
 }
 
-/// Emit a progress event in the current task scope. No-op if no emitter
-/// is bound — every callee can safely call this without first checking
-/// whether it's running under a user-visible trigger or a background sweep.
+/// Emit in the current task's [`scope`]. A no-op when none is bound, so
+/// background sweeps can call it too.
 pub async fn emit(
     stage: &str,
     kind: &str,
@@ -257,8 +226,7 @@ mod tests {
         assert_eq!(first.next_cursor, 2);
         assert!(first.terminal);
 
-        // Subsequent poll past the cursor returns nothing new but still
-        // reports terminal so the frontend knows it's safe to stop.
+        // Past the cursor: nothing new, still terminal.
         let second = registry.poll("job-1", first.next_cursor).await.unwrap();
         assert!(second.events.is_empty());
         assert!(second.terminal);
@@ -266,10 +234,8 @@ mod tests {
 
     #[tokio::test]
     async fn emit_outside_scope_is_a_no_op() {
-        // No handle bound — must not panic, must not allocate a job.
         emit("search", "info", "no scope", None, false).await;
         let registry = ProgressRegistry::new();
-        // Polling a never-registered id returns None.
         assert!(registry.poll("ghost", 0).await.is_none());
     }
 
@@ -281,7 +247,6 @@ mod tests {
             emit("done", "success", "Done", None, true).await;
         })
         .await;
-        // Zero grace → finished job evicted immediately.
         registry.sweep(Duration::from_secs(0)).await;
         assert!(registry.poll("job-2", 0).await.is_none());
     }
@@ -315,7 +280,6 @@ mod tests {
             emit("search", "info", "first", None, false).await;
         })
         .await;
-        // Second register should not wipe the existing buffer.
         let _h2 = registry.register("job-3".into()).await;
         let poll = registry.poll("job-3", 0).await.unwrap();
         assert_eq!(poll.events.len(), 1);

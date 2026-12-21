@@ -2,14 +2,12 @@
 //! client reports, and remediate the ones that turn out to be a
 //! different series.
 //!
-//! Two halves. The **verdict** (`verdict.rs`) is pure and runs wherever
-//! a file list first shows up: the grab-time metadata wait in
-//! `auto_expand`, the post-processing import path, or the sweep below.
-//! It is stamped once on the grab row (`grabbed_torrents.verification`)
-//! and never flips on its own. **Remediation** (delete from the client,
-//! blocklist, notify, re-search) runs only from the supervised
-//! `misgrab_sweep`, the one place with `AppState` that covers all nine
-//! grab paths and survives restarts.
+//! The verdict (`verdict.rs`) is pure and runs wherever a file list first
+//! shows up. It is stamped once on the grab row
+//! (`grabbed_torrents.verification`) and never flips on its own.
+//! Remediation (delete from the client, blocklist, notify, re-search) runs
+//! only from the supervised sweep, the one place that covers every grab
+//! path and survives restarts.
 
 pub mod verdict;
 
@@ -26,8 +24,6 @@ use crate::services::{auto_search, logger, notifications};
 
 pub use verdict::{Verdict, VerdictInput, assess};
 
-/// How often the sweep looks for unverified grabs and unhandled
-/// misgrabs.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// A grab younger than this is left to its grab-time spawn.
 pub const MIN_AGE_SECS: i64 = 20;
@@ -44,7 +40,7 @@ pub struct AliasSet {
     pub own: Vec<String>,
     pub siblings: Vec<String>,
     pub expected_season: i32,
-    /// Title segments naming the franchise, not the series (issue #300).
+    /// Title segments naming the franchise, not the series.
     pub franchise_names: Vec<String>,
     /// The series' franchise, when known (see `verdict::apply_identity`).
     pub franchise: Option<std::sync::Arc<crate::services::identify::Franchise>>,
@@ -97,12 +93,11 @@ pub fn aliases_from_detail(detail: &AnimeDetail, filenames: &[String]) -> AliasS
     }
 }
 
-/// Aliases from a provider detail with what only the series' row knows
-/// folded in: its alternate titles (the names the groups use when the
-/// provider's do not match) and its numbering offset, which the
-/// franchise is loaded with. Every verdict is reached with these; the
-/// auto-expand one read the bare detail, and a pack named by an
-/// alternate title was a misgrab there and verified everywhere else.
+/// Aliases from a provider detail plus what only the series' row knows:
+/// its alternate titles (the names groups use when the provider's don't
+/// match) and its numbering offset, which the franchise is loaded with.
+/// Every verdict path uses these, so a pack named by an alternate title
+/// gets the same verdict everywhere.
 pub async fn aliases_for_detail(
     db: &SqlitePool,
     row: Option<&series::Series>,
@@ -167,10 +162,8 @@ pub async fn assess_and_stamp(
         let _ = grabbed_torrents::stamp_verification(db, grab.id, "whitelisted", &detail).await;
         return verdict;
     }
-    // Pure CPU (regex normalization and a title parse per path
-    // segment) over every file times every alias; a large pack with
-    // a wide sibling set is milliseconds of work that must not sit on
-    // a Tokio worker.
+    // Every file times every alias: milliseconds of CPU for a large pack,
+    // kept off the Tokio workers.
     let verdict = {
         let own = aliases.own.clone();
         let siblings = aliases.siblings.clone();
@@ -225,9 +218,7 @@ pub async fn assess_and_stamp(
     verdict
 }
 
-/// Resolve the aliases for a grab and judge it. Used by the sweep and
-/// the import path; the grab-time spawn already holds a detail and
-/// calls `assess_and_stamp` directly.
+/// Resolve the aliases for a grab and judge it.
 pub async fn assess_grab(db: &SqlitePool, grab: &GrabbedTorrent, filenames: &[String]) -> Verdict {
     match aliases_for_grab(db, grab, filenames).await {
         Some(aliases) => assess_and_stamp(db, grab, filenames, &aliases).await,
@@ -243,11 +234,8 @@ pub async fn assess_grab(db: &SqlitePool, grab: &GrabbedTorrent, filenames: &[St
     }
 }
 
-// ── Sweep and remediation ────────────────────────────────────────────
-
-/// `try_lock` shape: the supervised tick and any manual trigger share
-/// this so a second sweep returns "already running" instead of racing
-/// the client deletes.
+/// Taken with `try_lock`: a second sweep returns "already running"
+/// instead of racing the client deletes.
 static MISGRAB_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -287,8 +275,7 @@ pub struct MisgrabSweepSummary {
     pub remediated: usize,
 }
 
-/// Seconds since the row's `grabbed_at` (SQLite `CURRENT_TIMESTAMP`
-/// form). `None` when the timestamp does not parse.
+/// Seconds since the row's `grabbed_at`. `None` when it doesn't parse.
 fn grab_age_secs(grab: &GrabbedTorrent) -> Option<i64> {
     crate::services::datetime::sqlite_age_secs(&grab.grabbed_at)
 }
@@ -297,22 +284,19 @@ fn older_than(grab: &GrabbedTorrent, age: Duration) -> bool {
     grab_age_secs(grab).is_some_and(|s| s >= age.as_secs() as i64)
 }
 
-/// The sweep's reasons for giving up on a grab it never saw a file
-/// list for. Stored as `unverifiable` like any verdict, so the sweep
-/// stops asking, but not a judgment of the files:
-/// [`reopen_verdict_given_without_files`] takes one back.
+/// The sweep's reasons for giving up on a grab it never saw a file list
+/// for. Stored as `unverifiable` so the sweep stops asking, but not a
+/// judgment of the files: [`reopen_verdict_given_without_files`] takes one
+/// back.
 const NO_CLIENT: &str = "no download client for this grab";
 const NO_METADATA: &str = "no metadata within the grace period";
 const CLIENT_ERROR: &str = "download client error";
 
-/// A grab the sweep gave up on before it could read a file list (a
-/// magnet whose metadata was slow, a client that was down) has a
-/// stored verdict nobody reached by looking at its files. The import
-/// judges only a grab with no verdict, so such a grab was imported
-/// unjudged; these are the old, poorly seeded releases most likely to
-/// be wrong. Called by the import once the file list is in hand: the
-/// give-up is taken back, and the import's own judging stamps the
-/// verdict the files earn. Returns whether a verdict was taken back.
+/// Clears a verdict the sweep gave without a file list (slow magnet
+/// metadata, a client that was down), so the import, which judges only a
+/// grab with no verdict, judges the files it now has. Those old, poorly
+/// seeded releases are the likeliest to be wrong. Returns whether a
+/// verdict was taken back.
 pub async fn reopen_verdict_given_without_files(db: &SqlitePool, grab_id: i64) -> bool {
     if grabbed_torrents::get_verification(db, grab_id)
         .await
@@ -344,8 +328,8 @@ async fn stamp_unverifiable(
 }
 
 /// Ask the client for the grab's file list and judge it. `None` means
-/// "not yet": metadata is still on its way, or the client is having a
-/// moment, and the next tick tries again until the grace period ends.
+/// "not yet" (metadata still coming, or a client error): the next tick
+/// tries again until the grace period ends.
 pub async fn verify_pending_grab(state: &AppState, grab: &GrabbedTorrent) -> Option<Verdict> {
     let Some(client) = state
         .resolve_grab_client(grab.download_client_id, &grab.hash)
@@ -404,13 +388,11 @@ pub async fn remove_and_blocklist(
     state: &AppState,
     grab: &GrabbedTorrent,
 ) -> Result<MisgrabAction, String> {
-    // The blocklist entry is written before the torrent leaves the
-    // client. In the other order, a reconcile that looked in between
-    // (the series page's poll, post-processing) saw a pending grab
-    // whose torrent was gone and marked it removed, after which this
-    // write, which only touches a live row, changed nothing: the
-    // misgrab was off the blocklist and free to be grabbed again. A
-    // failed write also returns before anything is deleted.
+    // Blocklist before deleting from the client. In the other order a
+    // reconcile in between sees a pending grab with no torrent and marks it
+    // removed, and this write (live rows only) then changes nothing,
+    // leaving the misgrab off the blocklist. A failed write also returns
+    // before anything is deleted.
     grabbed_torrents::mark_failed_by_hash_with_reason(&state.db, &grab.hash, "misgrab")
         .await
         .map_err(|e| format!("blocklist misgrab: {e}"))?;
@@ -461,8 +443,8 @@ pub async fn remove_and_blocklist(
             action = MisgrabAction::RemovedNoDelete;
         }
     }
-    // For every series the grab fed: a pack's sibling series read as
-    // downloading for good otherwise.
+    // Every series the grab fed, or a pack's siblings read as downloading
+    // for good.
     let _ = episode_tags::end_rows_of_grab(
         &state.db,
         grab.id,
@@ -532,10 +514,9 @@ pub async fn remediate(
     Ok(action)
 }
 
-/// Kick off the search that fills the slot the misgrab vacated. The
-/// blocklist snapshot in the collector keeps the same release from
-/// winning again; the loop breaker keeps a hopeless series from
-/// searching forever.
+/// Start the search that fills the slot the misgrab vacated. The
+/// blocklist keeps the same release from winning again; the daily cap
+/// keeps a hopeless series from searching forever.
 async fn schedule_research(state: &AppState, grab: &GrabbedTorrent) {
     if !research_allowed(&state.db, grab.series_id).await {
         logger::warn(
@@ -553,15 +534,13 @@ async fn schedule_research(state: &AppState, grab: &GrabbedTorrent) {
     crate::services::redownload::search_replacement(state, grab, "misgrab").await;
 }
 
-/// A misgrab held in its client (auto-remove off) whose torrent the
-/// user then deleted there, which says what Dismiss says: it was wrong.
-/// It ends as Dismiss ends it, on the blocklist. Nothing looked at a
-/// held misgrab again before, so its row stayed `pending` for good, its
-/// episode read as downloading, and a later grab of the release found
-/// the row in the way and was never recorded.
+/// A held misgrab (auto-remove off) whose torrent the user deleted in the
+/// client: that says what Dismiss says, so it ends on the blocklist the
+/// same way. Otherwise its row stays `pending` for good and blocks a later
+/// grab of the release.
 ///
-/// Only a client that answered can say a torrent is gone, and only the
-/// one the grab was sent to. Nothing is deleted from it here.
+/// Only the grab's own client, answering, can say a torrent is gone.
+/// Nothing is deleted from it here.
 async fn settle_held_misgrabs_that_left(state: &AppState) {
     let held = grabbed_torrents::list_held_misgrabs(&state.db)
         .await
@@ -625,8 +604,7 @@ async fn settle_held_misgrabs_that_left(state: &AppState) {
 }
 
 /// One tick: verify what has not been checked, remediate what has been
-/// detected, settle what was held and has left its client. Split from the interval loop so tests can drive a single
-/// tick against a seeded database.
+/// detected, settle what was held and has left its client.
 pub async fn sweep_once(state: &AppState) -> Result<MisgrabSweepSummary, String> {
     sweep_once_with(state, true).await
 }
@@ -675,11 +653,8 @@ pub async fn sweep_once_with(
 mod tests {
     use super::*;
 
-    /// The sweep takes the process-wide [`MISGRAB_LOCK`] with
-    /// `try_lock` and errors when it is held. Tests that share a
-    /// process (plain `cargo test`; nextest gives each its own) would
-    /// overlap, so this wrapper, which shadows the real function for
-    /// this module, runs one sweep at a time.
+    /// Shadows the real sweep so tests sharing a process (plain `cargo
+    /// test`) run one at a time instead of failing on [`MISGRAB_LOCK`].
     async fn sweep_once_with(
         state: &AppState,
         research: bool,
@@ -829,8 +804,6 @@ mod tests {
             Some("whitelisted")
         );
     }
-
-    // ── Sweep and remediation ────────────────────────────────────────
 
     use crate::services::download_client::{
         AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
@@ -1102,12 +1075,8 @@ mod tests {
         assert_eq!(logged, 1);
     }
 
-    /// The torrent used to leave the client first and the grab fail
-    /// second. A reconcile that looked in between (the series page's
-    /// poll, post-processing) found a pending grab with no torrent and
-    /// marked it removed, and the failing write, which only touches a
-    /// live row, then changed nothing: the misgrab was never on the
-    /// blocklist.
+    /// The grab is failed before the client deletes, so a reconcile in
+    /// between can't mark it removed and keep it off the blocklist.
     #[tokio::test]
     async fn a_misgrab_is_on_the_blocklist_before_its_torrent_leaves_the_client() {
         let db = pool().await;
@@ -1213,10 +1182,8 @@ mod tests {
         );
     }
 
-    /// Auto-remove off: the misgrab is held. The user deletes the
-    /// torrent in the client instead of pressing Dismiss. Its row used
-    /// to stay `pending` for good, its episode `grabbed`, and a later
-    /// grab of the release was never recorded.
+    /// Auto-remove off: the user deletes the held misgrab in the client
+    /// instead of pressing Dismiss. It ends on the blocklist.
     #[tokio::test]
     async fn a_held_misgrab_deleted_in_the_client_is_over() {
         let db = pool().await;
@@ -1285,10 +1252,7 @@ mod tests {
         assert!(again.is_some_and(|new| new != id), "{again:?}");
     }
 
-    /// A torrent the client has only just been given can be missing
-    /// from its list for a moment. A held misgrab that young is not
-    /// judged gone, which would blocklist a release the user may yet
-    /// restore, with nothing having left the client.
+    /// A held misgrab too young to be listed yet is not judged gone.
     #[tokio::test]
     async fn a_held_misgrab_just_flagged_is_not_judged_gone() {
         let db = pool().await;
@@ -1326,10 +1290,8 @@ mod tests {
         assert_eq!(row().await.state, "failed");
     }
 
-    /// A misgrabbed pack that routes files to a second series wrote
-    /// `grabbed` rows for both. Removing it failed the rows of the
-    /// series it was grabbed for only, and the other series' episodes
-    /// read as downloading for good.
+    /// A misgrabbed pack routed to a second series fails both series'
+    /// `grabbed` rows.
     #[tokio::test]
     async fn a_removed_misgrab_fails_the_rows_it_wrote_for_a_sibling_series() {
         let db = pool().await;

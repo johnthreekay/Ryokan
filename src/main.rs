@@ -1,6 +1,5 @@
-// Module tree lives in `src/lib.rs` so integration tests under `tests/`
-// can exercise handlers without spawning a binary. `main.rs` is just
-// the boot entry point — everything else rides the library crate.
+// Boot entry point only. The module tree lives in `src/lib.rs` so
+// integration tests can use it as a library.
 use ryokan::{AppState, handlers, models, services};
 
 use axum::http::{HeaderValue, header};
@@ -82,7 +81,7 @@ use services::{
         handlers::settings::api_health,
         handlers::settings::jellyfin_test,
         handlers::settings::jellyfin_refresh,
-        // Settings — Custom Formats
+        // Settings: Custom Formats
         handlers::settings::custom_formats::settings_custom_formats_upsert,
         handlers::settings::custom_formats::settings_custom_formats_delete,
         handlers::settings::custom_formats::settings_custom_formats_import,
@@ -91,10 +90,10 @@ use services::{
         handlers::settings::custom_formats::settings_custom_formats_reset_defaults,
         handlers::settings::custom_formats::settings_custom_formats_export,
         handlers::settings::custom_formats::settings_custom_formats_test,
-        // Settings — Indexers (issue #28)
+        // Settings: indexers
         handlers::settings::indexers::settings_indexers_upsert,
         handlers::settings::indexers::settings_indexers_delete,
-        // Settings — Download clients (multi-client refactor)
+        // Settings: download clients
         handlers::settings::download_clients::settings_download_clients_upsert,
         handlers::settings::download_clients::settings_download_clients_delete,
         handlers::settings::download_clients::settings_download_clients_set_default,
@@ -105,9 +104,9 @@ use services::{
         handlers::settings::download_clients::settings_download_clients_status,
         handlers::settings::indexers::settings_indexers_nyaa_form,
         handlers::settings::indexers::settings_indexers_nyaa_save,
-        // Settings — autobrr API key rotation (issue #28)
+        // Settings: autobrr key
         handlers::settings::autobrr_key::settings_autobrr_regenerate_key,
-        // Webhooks (issue #28)
+        // Webhooks
         handlers::webhook::autobrr::webhook_autobrr,
         handlers::system::api_logs_poll,
         handlers::system::api_logs_clear,
@@ -126,14 +125,14 @@ use services::{
         handlers::system::api_rebuild_cached_metadata,
         handlers::system::api_anibridge_reload,
         handlers::system::api_system_tasks,
-        // Grab (issue #83 interactive file picker)
+        // Grab: interactive file picker
         handlers::grab::grab_preview,
         handlers::grab::grab_preview_status,
         handlers::grab::grab_heartbeat,
         handlers::grab::grab_selection,
         handlers::grab::grab_confirm,
         handlers::grab::grab_cancel,
-        // Library bulk actions + recycle bin (#123)
+        // Library bulk actions and recycle bin
         handlers::library::bulk::bulk_delete,
         handlers::library::bulk::bulk_refresh,
         handlers::library::bulk::bulk_monitor,
@@ -153,23 +152,23 @@ use services::{
         handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_upsert,
         handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_delete,
         handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_test,
-        // Settings: naming preview (#124)
+        // Settings: naming preview
         handlers::settings::naming::naming_preview,
         // Settings: watch-list sync exclusions
         handlers::settings::sync_exclusion_delete,
-        // Scoped API keys (#114)
+        // Scoped API keys
         handlers::api_keys::list,
         handlers::api_keys::create,
         handlers::api_keys::toggle,
         handlers::api_keys::delete,
         handlers::api_keys::reveal,
-        // Calendar feed (#116)
+        // Calendar feed
         handlers::calendar::ical_feed,
         // Wanted page search
         handlers::wanted::search,
-        // Notifications (#118)
+        // Notifications
         handlers::notifications::test_provider,
-        // Backup / restore (#126)
+        // Backup and restore
         handlers::system::backup::api_backup_download,
         handlers::system::backup::api_backup_run,
         handlers::system::backup::api_backup_file,
@@ -243,33 +242,16 @@ use services::{
 )]
 struct ApiDoc;
 
-/// The OpenAPI document with the version stamped from `Cargo.toml`.
-/// utoipa's `info(version = ...)` only takes a literal, and a hardcoded
-/// string drifted to `0.1.0` while the crate sat at 1.x.
+/// The OpenAPI document with the version stamped from `Cargo.toml`
+/// (utoipa's `info(version = ...)` only takes a literal).
 fn api_doc() -> utoipa::openapi::OpenApi {
     let mut doc = ApiDoc::openapi();
     doc.info.version = env!("CARGO_PKG_VERSION").to_string();
     doc
 }
 
-/// Run a supervising loop around a background tick future.
-///
-/// `make_fut` is called once per respawn. The returned future is run on
-/// its own nested `tokio::spawn`, so if the inner task panics tokio
-/// catches the unwind at the task boundary and surfaces it as a
-/// `JoinError` — we log it, sleep briefly, and respawn. Without this
-/// supervising layer a stray `.unwrap()` or overflow inside any one
-/// background task would silently kill the task for the rest of the
-/// process lifetime, leaving the operator with a "task X stopped firing
-/// three days ago" mystery bug.
-///
-/// `name` is used purely in the log line so the operator can tell which
-/// task misbehaved.
-/// Build a `Router` that registers the same handler at multiple
-/// path aliases. Used by the Sonarr/Radarr compat router setup to
-/// collapse case-variant doublings (`qualityprofile` vs
-/// `qualityProfile`, etc. — Seerr ships both spellings depending on
-/// version) into one logical line per endpoint.
+/// One handler at several paths, for the shims' case variants
+/// (`qualityprofile` / `qualityProfile`: Seerr versions differ).
 fn aliased(paths: &[&str], handler: axum::routing::MethodRouter<AppState>) -> Router<AppState> {
     let mut router = Router::new();
     for path in paths {
@@ -278,6 +260,9 @@ fn aliased(paths: &[&str], handler: axum::routing::MethodRouter<AppState>) -> Ro
     router
 }
 
+/// Run a background task forever. Each run of `make_fut()` gets its own
+/// `tokio::spawn`, so a panic ends that run, not the task: it is logged
+/// and the task restarts after a backoff.
 async fn supervise<F, Fut>(
     registry: &services::task_registry::TaskRegistry,
     name: &'static str,
@@ -287,19 +272,12 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    // Exponential backoff for crash loops. A task that exits in <60s
-    // before its next restart is considered "unhealthy" — double the
-    // backoff (capped at MAX) so a stuck-on-startup task can't spam
-    // logs at 12 restarts/minute. A task that runs for ≥60s before
-    // exiting resets the backoff to MIN, so a one-off transient
-    // failure doesn't punish the next restart.
+    // A run shorter than HEALTHY_RUNTIME doubles the backoff (capped), so
+    // a task failing at startup can't spam the log. A longer run resets it.
     const MIN_BACKOFF: Duration = Duration::from_secs(5);
     const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
     const HEALTHY_RUNTIME: Duration = Duration::from_secs(60);
 
-    // Register once and hold the per-task `Arc<TaskState>` for the
-    // life of the loop. Status mutations are atomics on the shared
-    // state — `/api/system/tasks` snapshot reads don't contend.
     let task_state = registry.register(name).await;
 
     let mut backoff = MIN_BACKOFF;
@@ -334,8 +312,6 @@ where
     }
 }
 
-/// Wall-clock unix-seconds reader. Cheap; called once per supervise
-/// transition (start / exit).
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -343,24 +319,13 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// `--sanitize-db-for-debug` entrypoint. Copies the live DB to a
-/// sibling file with all tokens / passwords / session cookies / user
-/// password hashes blanked, then prints the destination path. Used
-/// by users preparing a DB dump for a bug report so they don't leak
-/// live credentials.
-///
-/// Operates on the live database (`services::paths::live_db_path`:
-/// `DATABASE_URL` when it is a plain file path, else
-/// `<data dir>/ryokan.db`) and writes `ryokan-sanitized.db` to the CWD.
-/// Bugged-DB sharing only makes sense for the local file case.
+/// `--sanitize-db-for-debug`: copy the live database
+/// (`services::paths::live_db_path`) with every secret blanked, for a bug
+/// report, and print a summary.
 async fn run_sanitize_cli() {
     let live = resolve_live_db_path();
-    // Output lands in the CWD, not next to the live DB. If a user
-    // configured `DATABASE_URL=/etc/ryokan/db.sqlite`, dropping the
-    // sanitized copy at `/etc/ryokan/db-sanitized.sqlite` puts it
-    // squarely in path of any system backup rotation that scans
-    // `/etc`. CWD is where `cargo run` and `docker exec` land by
-    // default — predictable and user-controlled.
+    // Written to the current directory, not beside the live database,
+    // which may sit somewhere a system backup sweeps.
     let stem = live
         .file_stem()
         .and_then(|s| s.to_str())
@@ -396,10 +361,9 @@ fn main() {
 }
 
 /// Tokio workers when `TOKIO_WORKER_THREADS` doesn't say: one per CPU, at
-/// most this many. Under glibc every thread that allocates gets an arena
-/// of its own, and an arena keeps its peak; one worker per CPU (16 here)
-/// left eight concurrent clients' peaks in 16 arenas, and spent 107 ms of
-/// CPU per brotli One Piece view among them against 69 ms with four.
+/// most this many. Under glibc each allocating thread gets an arena that
+/// keeps its peak, so more workers held more memory, and on 16 cores they
+/// were also slower (107 ms of CPU per large compressed page against 69).
 const MAX_DEFAULT_WORKERS: usize = 4;
 
 /// What `RYOKAN_RESET_AUTH` asks for.
@@ -407,8 +371,7 @@ const MAX_DEFAULT_WORKERS: usize = 4;
 enum ResetAuthFlag {
     On,
     Off,
-    /// Set to something that is neither, which gets a warning: it took
-    /// only `1` and `true`, and `yes` was silently no reset at all.
+    /// Neither: warned about, so a typo isn't silently no reset.
     Unreadable,
 }
 
@@ -438,13 +401,12 @@ fn worker_threads(env: Option<&str>, cpus: Option<usize>) -> usize {
 
 /// Fixed glibc malloc thresholds, set before any other thread exists; a
 /// value the environment sets is left alone. A block of 1 MiB or more gets
-/// its own mmap, so it goes back to the OS when freed: brotli's window for
-/// each compressed response, a large JSON body. By default that threshold
-/// rises to the largest such block freed so far (up to 32 MiB), and from
-/// then on those buffers came out of the arenas and stayed there. Fixing it
-/// also stops glibc raising the trim threshold with it, and at its 128 KiB
-/// start every request shrank and regrew its arena (8% more CPU over the
-/// endpoint soak), hence 8 MiB; `release_free_memory` hands back the rest.
+/// its own mmap and goes back to the OS when freed (brotli's window, a
+/// large JSON body). glibc's default threshold rises to the largest such
+/// block freed so far, after which those buffers stay in the arenas. Fixing
+/// it also fixes the trim threshold, and at glibc's 128 KiB every request
+/// shrank and regrew its arena (8% more CPU), hence 8 MiB.
+/// `release_free_memory` hands back the rest.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn tune_malloc() {
     use nix::libc::{M_MMAP_THRESHOLD, M_TRIM_THRESHOLD, mallopt};
@@ -474,10 +436,10 @@ fn tune_malloc() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn tune_malloc() {}
 
-/// Hands the memory glibc holds free in its arenas back to the OS. An
-/// arena keeps its peak otherwise: the anibridge parse at boot left about
-/// 170 MB of it, and every burst of requests its own. The first call after
-/// boot takes 15 to 35 ms, hence the blocking thread.
+/// Hands the memory glibc holds free in its arenas back to the OS; an
+/// arena keeps its peak otherwise (the anibridge parse at boot leaves
+/// about 170 MB). The first call takes 15 to 35 ms, hence the blocking
+/// thread.
 async fn release_free_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let _ = tokio::task::spawn_blocking(|| {
@@ -488,13 +450,11 @@ async fn release_free_memory() {
 }
 
 async fn async_main() {
-    // One-shot CLI modes run BEFORE tracing init so their output isn't
-    // interleaved with startup log lines. Each mode exits the process
-    // on completion; falling through means "boot the server normally."
+    // One-shot CLI modes run before tracing init so their output isn't
+    // mixed with log lines. Each exits the process.
     if std::env::args().any(|a| a == "--healthcheck") {
-        // The container's HEALTHCHECK: ask the Ryokan that is already
-        // running for `/login` and say so with the exit code. Nothing
-        // else in the image can make the request since curl left it.
+        // The container's HEALTHCHECK: ask the running Ryokan for
+        // `/login` and answer with the exit code.
         let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8978".to_string());
         match services::healthcheck::run(&addr) {
             Ok(()) => std::process::exit(0),
@@ -509,7 +469,6 @@ async fn async_main() {
         std::process::exit(0);
     }
 
-    // Initialize tracing.
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -518,43 +477,23 @@ async fn async_main() {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    // #3b — write-side floor for the DB-backed `logs` table. Separate
-    // from RUST_LOG (which controls what reaches the console). Default
-    // Info keeps existing behavior; raise to `warn` or `error` to
-    // shrink the System → Logs table; lower to `debug`/`trace` when
-    // diagnosing. Read once at startup; no runtime toggle.
+    // Write-side floor for the `logs` table, separate from RUST_LOG.
     if let Ok(raw) = std::env::var("RYOKAN_DB_LOG_LEVEL") {
         let level = models::log::LogLevel::from_str(raw.trim());
         services::logger::set_min_db_log_level(level);
         tracing::info!(min_db_log_level = level.as_str(), "DB log floor set");
     }
 
-    // Database setup. `DATABASE_URL` wins when set; otherwise the
-    // database is `<data dir>/ryokan.db` (#259), where the data dir is
-    // `RYOKAN_DATA_DIR` (the Docker image sets `/data`) or the
-    // project-local `./data` under `cargo run`.
+    // `DATABASE_URL` wins when set; otherwise `<data dir>/ryokan.db`.
     let database_url = services::paths::database_url();
     if database_url.is_none() {
         let _ = std::fs::create_dir_all(services::paths::data_dir());
     }
 
-    // WAL mode lets readers run concurrently with a writer, which matters a
-    // lot here: every supervised background task (grep `supervise(&` for the
-    // canonical names — currently 11) shares this pool with the request
-    // path. In the default DELETE
-    // journal mode every writer takes a whole-database lock and stalls the
-    // next page load behind whatever scheduled_tasks row update or log insert
-    // happens to be running. `synchronous=NORMAL` is safe under WAL (durable
-    // across application crashes; the usual caveat is only crash-safe across
-    // OS power loss, which matches what Sonarr/Radarr ship). The pragmas
-    // below give each connection an 8 MB page cache and no mmap (each
-    // connection's mapping counted the file in RSS once more); the six
-    // connections stay open, so no request pays to reopen one.
-    // Issue #126: a restore staged from System → Backup is applied
-    // here, before the pool opens, by swapping the staged files into
-    // place. The previous database stays beside the restored one as
-    // `ryokan.db.pre-restore-<ts>`. A failure leaves the staged
-    // directory for inspection and boots the current data.
+    // A restore staged from System > Backup is applied here, before the
+    // pool opens, by swapping the staged files into place. The previous
+    // database stays beside it as `ryokan.db.pre-restore-<ts>`. A failure
+    // leaves the staged directory for inspection and boots the current data.
     let backup_paths = services::backup::BackupPaths::from_env();
     let restore_applied = match services::backup::apply_pending_restore(&backup_paths) {
         Ok(applied) => applied,
@@ -605,9 +544,15 @@ async fn async_main() {
         services::paths::opening_creates_db(database_url.as_deref()),
     );
 
-    // The default path goes in through `filename` rather than a
-    // formatted URL: sqlx percent-decodes a URL's path, so a data dir
-    // containing `%` would open the wrong file.
+    // WAL lets the request path read while a background task writes; in
+    // DELETE mode every write locks the whole database. `synchronous=NORMAL`
+    // is safe under WAL except across OS power loss, as in Sonarr. No mmap:
+    // each connection's mapping counted the file in RSS again. The six
+    // connections stay open, so no request pays to reopen one.
+    //
+    // The default path goes in through `filename`, not a formatted URL:
+    // sqlx percent-decodes a URL's path, so a data dir containing `%`
+    // would open the wrong file.
     let connect_opts = match &database_url {
         Some(url) => SqliteConnectOptions::from_str(url).expect("Invalid DATABASE_URL"),
         None => SqliteConnectOptions::new()
@@ -619,7 +564,7 @@ async fn async_main() {
     .busy_timeout(Duration::from_secs(5))
     .pragma("cache_size", "-8192") // ~8MB page cache per connection (negative = KB)
     .pragma("temp_store", "MEMORY")
-    .pragma("mmap_size", "0"); // no memory-mapped reads (SQLite's default)
+    .pragma("mmap_size", "0");
 
     let db = SqlitePoolOptions::new()
         .max_connections(6)
@@ -630,7 +575,6 @@ async fn async_main() {
         .await
         .expect("Failed to connect to database");
 
-    // Run migrations.
     models::migrate(&db)
         .await
         .expect("Failed to run migrations");
@@ -659,22 +603,14 @@ async fn async_main() {
         }
     }
 
-    // #62 — one-shot genre backfill from existing
-    // series_metadata_cache rows so the library filter dropdown
-    // lights up immediately on first boot after upgrade. Idempotent
-    // via the `schema_migrations` ledger; subsequent boots are a
-    // single COUNT(*) probe and return.
+    // One-shot genre backfill from the metadata cache, recorded in
+    // `schema_migrations`.
     if let Err(e) = models::series_genres::backfill_from_metadata_cache_once(&db).await {
         tracing::warn!("series_genres backfill failed (filter dropdown may be empty): {e}");
     }
 
-    // Boot-time recovery: any `scheduled_task_runs` row left at
-    // last_status='running' is necessarily stranded — the task that
-    // wrote it lived in a prior process incarnation that has since
-    // gone away. Mark them as 'error' with a user-facing detail so
-    // the System → Scheduled Tasks UI doesn't keep showing them as
-    // in-flight forever. See `recover_stuck_running` for the full
-    // backstory.
+    // A `scheduled_task_runs` row still 'running' belongs to a previous
+    // process: mark it failed so the System page stops showing it running.
     match models::scheduled_tasks::recover_stuck_running(&db).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(
@@ -687,22 +623,11 @@ async fn async_main() {
         ),
     }
 
-    // Password-recovery boot path (#22). When RYOKAN_RESET_AUTH=1 or
-    // --reset-auth is passed AND a `.reset-auth` sentinel file sits next
-    // to the database (`<data dir>/.reset-auth`, so `/data/.reset-auth`
-    // in Docker), wipe users + sessions before the router mounts.
-    // `has_users()` then returns false and `/setup` re-renders, letting
-    // the locked-out user re-create the admin account.
-    //
-    // The sentinel file is the footgun guard: without it, a stuck-on
-    // env var in a compose file would wipe auth on every boot. It is
-    // consumed by a successful wipe, so the reset is one-shot even if
-    // the env var stays set. Config (Jellyfin / qBit / media_root) is
-    // NOT touched — only the admin account needs to be reset.
-    //
-    // Before #259 the sentinel was CWD-relative `data/.reset-auth`,
-    // which the Docker image (WORKDIR /app) resolved to
-    // `/app/data/.reset-auth`, not the data volume the docs pointed at.
+    // Password recovery: with RYOKAN_RESET_AUTH (or --reset-auth) AND a
+    // `.reset-auth` sentinel beside the database, wipe users and sessions
+    // so `/setup` opens again. Config is not touched. The sentinel guards
+    // against a variable left set in a compose file, and a successful wipe
+    // deletes it, so the reset happens once.
     let reset_auth_env = std::env::var("RYOKAN_RESET_AUTH").ok();
     let reset_auth_flag = reset_auth_flag(reset_auth_env.as_deref());
     if reset_auth_flag == ResetAuthFlag::Unreadable {
@@ -745,23 +670,13 @@ async fn async_main() {
         }
     }
 
-    // Warm the bcrypt dummy-hash LazyLock so the first failed-username login
-    // probe doesn't pay a cold-start ~50ms extra on top of the normal bcrypt
-    // cost — that extra delay on the very first probe would itself be a
-    // timing side channel distinguishing "cold process" from "warm process".
-    // Run it in a blocking task so the ~50ms bcrypt::hash doesn't stall the
-    // runtime worker during startup.
+    // Warm the bcrypt dummy hash: a first unknown-username login paying an
+    // extra ~50 ms would be a timing side channel.
     let _ = tokio::task::spawn_blocking(models::user::warm_timing_equalizer).await;
 
-    // Warm the AEAD encryption-key LazyLock (issue #62). Same
-    // pattern as `warm_timing_equalizer`: pays the cold-start cost
-    // (env-var parse, file read, possible first-run key generation
-    // with a 0600 chmod) at boot rather than during the user's first
-    // OAuth `/submit`. Wrapped in `spawn_blocking` because the
-    // first-run path may write to disk. A key that can't be loaded or
-    // created (malformed `RYOKAN_ENCRYPTION_KEY`, unreadable key file)
-    // stops the boot here: the panic used to end only the blocking task,
-    // and Ryokan ran on with every OAuth link and token read failing.
+    // Load (or on first run create) the encryption key at boot. A key that
+    // can't be loaded stops the boot: the panic would otherwise end only
+    // the blocking task, and every OAuth token read would fail.
     if tokio::task::spawn_blocking(services::crypto::warm_key)
         .await
         .is_err()
@@ -770,35 +685,22 @@ async fn async_main() {
         std::process::exit(1);
     }
 
-    // Warm the Custom Formats cache from disk. Parse failures are logged
-    // inside `load_compiled_cfs` and skipped — startup never aborts over
-    // a bad CF row, so a corrupted import can't take the server down.
+    // A CF row that fails to parse is logged and skipped, never fatal.
     let cf_cache: CompiledCfCache = Arc::new(RwLock::new(Arc::new(
         custom_formats::load_compiled_cfs(&db).await,
     )));
 
-    // Warm the SeaDex lookup cache from SQLite so a restart doesn't
-    // re-hit releases.moe for every series in the library on the next
-    // RSS sweep. Failures are logged and ignored — a cold cache just
-    // means the first lookup per series pays the round-trip again.
+    // So a restart doesn't ask releases.moe about every library series.
     services::auto_search::seadex_warm_cache_from_db(&db).await;
 
-    // The theme every page's shell is drawn in, from the saved setting.
     services::theme::load(&db).await;
 
-    // Prime the `users_exist` cache at startup so a running instance with
-    // an existing admin account never pays the `SELECT COUNT(*) FROM users`
-    // cost on the auth hot path.
     let users_exist_initial = models::user::has_users(&db).await.unwrap_or(false);
     let users_exist = Arc::new(std::sync::atomic::AtomicBool::new(users_exist_initial));
 
-    // PR #107 review fix #4: build the indexer cache at startup.
-    // Failed instantiations (empty URL, reqwest build) are logged
-    // and dropped via `services::indexers::rebuild_cache` so the
-    // surviving rows still fan out.
+    // An indexer that fails to build is logged and dropped; the rest work.
     let indexers = services::indexers::rebuild_cache(&db).await;
 
-    // Build shared state.
     let download_clients: ryokan::DownloadClientsCache =
         Arc::new(RwLock::new(Arc::new(ryokan::DownloadClientPool::default())));
     let state = AppState {
@@ -818,34 +720,18 @@ async fn async_main() {
         import_sessions: services::manual_import::session::new_store(),
     };
 
-    // Initialize the multi-client pool from `download_clients` rows.
-    // Pre-multi-client installs ran their migration's seed-default
-    // backfill at startup (above), so by the time this runs there
-    // should be either zero rows (fresh install — pool stays empty
-    // until the user adds a row in Settings → Connections →
-    // Downloads) or one row with `is_default = 1` mirroring the
-    // legacy `active_client` choice.
     services::download_client::rebuild_clients_cache(&state.download_clients, &db).await;
-    // Issue #119 — initialize the notification providers snapshot
-    // from the `notification_providers` table. Empty until the user
-    // adds a row in Settings → Notifications; the dispatcher's
-    // `is_empty()` early-return makes every hook a no-op until then.
-    // #288: read `RYOKAN_CUSTOM_SCRIPTS` here, so the line it logs (off,
-    // or a value that is not a yes or no) is with the rest of startup
-    // and not at the first save of a script.
+    // Read `RYOKAN_CUSTOM_SCRIPTS` now so its warning, if any, logs with
+    // the rest of startup.
     let _ = services::notifications::script::enabled();
     services::notifications::rebuild_notification_providers_cache(
         &state.notification_providers,
         &db,
     )
     .await;
-    // Pre-warm the DC status cache in the background so the first
-    // visit to Settings → Connections renders the probed pills
-    // server-side instead of flashing through the "Probing…"
-    // placeholder. Spawned because a slow probe (SAB on a
-    // tarpitting tracker, an unreachable seedbox) shouldn't delay
-    // the listener bind by ~5s. Subsequent visits within
-    // DC_STATUS_CACHE_TTL pick up the warmed entries.
+    // Probe the download clients in the background, so the first visit to
+    // Settings > Connections shows their status at once. Not awaited: an
+    // unreachable client would delay the bind by ~5 s.
     {
         let prewarm_state = state.clone();
         tokio::spawn(async move {
@@ -858,34 +744,28 @@ async fn async_main() {
         *state.jellyfin.write().await = Some(client);
     }
 
-    // Routes that don't require auth. The CSRF layer applies to POSTs here
-    // so a drive-by cross-origin /setup or /login submission is rejected
-    // before touching the handler — the GET paths skip the check because
-    // safe methods return Ok(()) from verify_same_origin.
+    // No auth. `csrf_public` still refuses a cross-origin POST to /login
+    // or /setup; safe methods pass it.
     let public_routes = Router::new()
         .route(
             "/login",
             get(handlers::auth::login_page).post(handlers::auth::login_submit),
         )
-        // A theme of the person's own, out of the data folder's
-        // `themes/`. With no session, because the sign-in page is
-        // drawn in the theme too.
+        // A custom theme from `<data dir>/themes`, public because the
+        // sign-in page uses it too.
         .route("/themes/{file}", get(handlers::themes::custom_css))
         .route(
             "/setup",
             get(handlers::auth::setup_page).post(handlers::auth::setup_submit),
         )
-        // #39 — Account recovery page. Linked from /login's "Forgot
-        // password?" so a locked-out user can read the recipe without
-        // needing to authenticate first. Dedicated template so they
-        // don't see the authed navigation / Logout link they can't use.
+        // The recovery recipe, readable by a locked-out user.
         .route(
             "/forgot-password",
             get(handlers::auth::forgot_password_page),
         )
         .layer(middleware::from_fn(handlers::auth::csrf_public));
 
-    // Routes that require auth.
+    // Cookie auth.
     let protected_routes = Router::new()
         .route("/", get(handlers::library::pages::index))
         .route(
@@ -897,14 +777,13 @@ async fn async_main() {
         // the top bar search box's dropdown (an HTML fragment).
         .route("/library/add", get(handlers::library::shell::add_page))
         .route("/shell/search", get(handlers::library::shell::search))
-        // #122 manual import wizard. Form-POST + server render; the
-        // per-group override controls swap a single card via HTMX.
+        // Manual import wizard. Form posts and server render; a group's
+        // controls swap its one card via htmx.
         .route(
             "/library/import",
             get(handlers::system::manual_import::page).post(handlers::system::manual_import::start),
         )
-        // The wizard's address before it moved under Library: old
-        // bookmarks and history entries go on to the new one.
+        // The wizard's old address, redirected for bookmarks.
         .route(
             "/system/import",
             get(handlers::system::manual_import::moved),
@@ -919,8 +798,6 @@ async fn async_main() {
             "/library/import-folders/{id}/delete",
             post(handlers::system::manual_import::forget_folder),
         )
-        // The review's bar: select all or none, the monitor choice of
-        // the selected series, how files reach the media root.
         .route(
             "/library/import/{session_id}/bulk",
             post(handlers::system::manual_import::bulk_action),
@@ -967,8 +844,7 @@ async fn async_main() {
             get(handlers::library::search::anilist_search),
         )
         // These three also answer a scoped API key
-        // (`scoped_auth::KEYED_ROUTES`), so a script can read the
-        // library and add to it without a login session.
+        // (`scoped_auth::KEYED_ROUTES`).
         .route("/api/library", get(handlers::library::crud::library_list))
         .route(
             "/api/library/add",
@@ -1042,10 +918,7 @@ async fn async_main() {
             "/api/library/bulk/refresh",
             post(handlers::library::bulk::bulk_refresh),
         )
-        // Issue #114 — scoped API keys CRUD. All endpoints are
-        // cookie-auth gated (the `protected_routes` group's
-        // require_auth middleware wraps them). The plaintext is
-        // surfaced exactly once on `create` and never again.
+        // Scoped API keys, managed with a session only.
         .route(
             "/api/api-keys",
             get(handlers::api_keys::list).post(handlers::api_keys::create),
@@ -1134,9 +1007,7 @@ async fn async_main() {
             get(handlers::library::crud::list_folders),
         )
         .route("/api/grab", post(handlers::search::grab_release))
-        // Issue #83 interactive file picker — new endpoints.
-        // `/api/grab/preview` deliberately uses a different path than
-        // the legacy `/api/grab` so existing clients keep working.
+        // Interactive file picker.
         .route("/api/grab/preview", post(handlers::grab::grab_preview))
         .route(
             "/api/grab/preview/{preview_id}",
@@ -1154,11 +1025,11 @@ async fn async_main() {
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
         // Answers a key with the `search` scope too.
         .route("/api/search/page", get(handlers::search::search_page_api))
-        // The download queue as JSON, for other callers; the Activity
-        // page draws its own rows (`/downloads/queue` below).
+        // The download queue as JSON; the Activity page uses
+        // `/downloads/queue`.
         .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
-        // The queue's rows again, for the page's five-second poll.
+        // The queue's rows, for the page's five-second poll.
         .route(
             "/downloads/queue",
             get(handlers::downloads::downloads_queue),
@@ -1191,31 +1062,27 @@ async fn async_main() {
             "/settings",
             get(handlers::settings::settings_page).post(handlers::settings::settings_submit),
         )
-        // Issue #129 completion — per-tab subform handlers.
-        // Each tab POSTs only its own fields to its dedicated route;
-        // the legacy `/settings` POST above is the no-UI fallback for
-        // any external bookmark or script still hitting the bulk
-        // endpoint.
         // First-run library step; `/setup` sends a new account here.
         .route(
             "/setup/library",
             get(handlers::settings::setup_library::setup_library_page)
                 .post(handlers::settings::setup_library::setup_library_submit),
         )
+        // Each Settings tab posts only its own fields to its own route.
+        // The `/settings` POST above is the old all-fields endpoint.
         .route(
             "/settings/general",
             post(handlers::settings::settings_general_submit),
         )
-        // Issue #124: live preview for the naming templates on the
-        // General tab. JSON in, JSON out, saves nothing.
+        // Naming template preview. Saves nothing.
         .route(
             "/api/settings/naming-preview",
             post(handlers::settings::naming::naming_preview),
         )
-        // Issue #126: backup / restore. Cookie-auth only (protected
-        // group): a backup carries the encryption key and every stored
-        // password. The upload is a raw gzip body streamed to disk, so
-        // the default 2 MB body limit is lifted for that one route.
+        // Backup and restore: session only, never a key, because a backup
+        // holds the encryption key and every stored password. The upload
+        // is a raw gzip body streamed to disk, so that one route lifts the
+        // 2 MB body limit.
         .route(
             "/api/backup/download",
             get(handlers::system::backup::api_backup_download),
@@ -1258,10 +1125,8 @@ async fn async_main() {
             "/settings/integrations",
             post(handlers::settings::settings_integrations_submit),
         )
-        // Issue #62: AL + MAL OAuth endpoints. `start` GETs
-        // redirect the user to the provider; `submit` POSTs accept
-        // the pasted token/code, validate, and persist via
-        // `external_accounts::link`. `unlink` drops the current row.
+        // AniList and MAL linking: `start` sends the user to the
+        // provider, `submit` takes the pasted token or code.
         .route(
             "/settings/oauth/anilist/start",
             get(handlers::oauth::anilist_start),
@@ -1361,20 +1226,14 @@ async fn async_main() {
             "/api/download-clients/test",
             post(handlers::settings::download_clients::settings_download_clients_test),
         )
-        // Issue #119 — webhook provider test endpoint. Synthesizes a
-        // Health event and POSTs to the targeted provider, returning
-        // the receiver's HTTP status + body inline so users can debug
-        // from the Settings UI without opening browser devtools.
-        // Future per-provider CRUD endpoints land alongside this in
-        // `handlers::notifications`.
+        // Sends a test event to one provider and returns the receiver's
+        // status and body.
         .route(
             "/api/notifications/{id}/test",
             post(handlers::notifications::test_provider),
         )
-        // Issue gh-121 — notification provider CRUD via form-POST.
-        // System → Notifications tab; cache rebuild happens inside
-        // the upsert / delete handlers so the very next dispatch
-        // sees the new shape.
+        // Notification providers. Upsert and delete rebuild the provider
+        // cache themselves.
         .route(
             "/system/notifications/upsert",
             post(handlers::system::notifications::notifications_upsert),
@@ -1387,9 +1246,6 @@ async fn async_main() {
             "/system/notifications/{id}/edit-form",
             get(handlers::system::notifications::notifications_edit_form),
         )
-        // gh-121 card+modal frontend — section refresh + add-form body
-        // routes serve the HTMX swap targets used by the upsert/delete
-        // post-save fragment-render and the add-modal click handler.
         .route(
             "/system/notifications/section",
             get(handlers::system::notifications::notifications_section),
@@ -1418,11 +1274,9 @@ async fn async_main() {
             "/settings/autobrr/regenerate-key",
             post(handlers::settings::autobrr_key::settings_autobrr_regenerate_key),
         )
-        // 256 KiB is generous for TRaSH-Guides anime CF JSON (the
-        // entire vendored set is ~70 KiB) but well below axum's 2 MiB
-        // default — keeps the hidden-field re-echo on the collision
-        // review page bounded so a pasted multi-MiB payload doesn't
-        // render a multi-MiB hidden form field.
+        // 256 KiB is plenty for CF JSON (the whole TRaSH anime set is
+        // ~70 KiB) and bounds the payload the collision review page echoes
+        // back in a hidden field.
         .route(
             "/settings/custom-formats/import",
             post(handlers::settings::custom_formats::settings_custom_formats_import)
@@ -1504,13 +1358,7 @@ async fn async_main() {
             post(handlers::system::api_anibridge_reload),
         )
         .route("/api/system/tasks", get(handlers::system::api_system_tasks))
-        // Issue #116 — in-app calendar page. Cookie-auth gated
-        // (rest of protected_routes); the iCal feed at
-        // /api/calendar.ics is the parallel scoped-key surface
-        // wired via `calendar_routes` further down. The same
-        // handler serves full-page renders and HTMX partial
-        // swaps (it branches on HxRequest), so there's no
-        // separate JSON route.
+        // The calendar page; the iCal feed is in `calendar_routes`.
         .route("/calendar", get(handlers::calendar::page))
         .route("/wanted", get(handlers::wanted::page))
         .route("/wanted/search-menu", get(handlers::wanted::search_menu))
@@ -1534,26 +1382,15 @@ async fn async_main() {
         // any site could log the user out with a link (SameSite=Lax sends
         // the cookie on top-level navigations).
         .route("/logout", post(handlers::auth::logout))
-        // SwaggerUI/OpenAPI live behind the auth wall: the OpenAPI doc
-        // describes the entire route surface and form schemas, including
-        // the rate-limited /login and /setup shapes. Exposing it
-        // unauthenticated would hand a passing scanner a complete map of
-        // the application before any auth check fires.
+        // Behind auth: the OpenAPI document is a complete map of the
+        // application for any scanner.
         .merge(SwaggerUi::new("/api-docs").url("/api-docs/openapi.json", api_doc()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::auth::require_auth,
         ));
 
-    // Sonarr v3 API compatibility layer for Seerr integration.
-    // Authenticated via ?apikey= query parameter, not cookies.
-    //
-    // `aliased` collapses the Sonarr-API case-variant doublings (Seerr
-    // sometimes sends `qualityprofile`, sometimes `qualityProfile`,
-    // similarly for rootfolder/rootFolder and languageprofile/
-    // languageProfile) into one line per logical endpoint. Adding a
-    // third alias is a string change, not another `.route(...)` line
-    // that future-me has to remember to keep in sync with the first.
+    // Sonarr v3 shim for Seerr, authenticated by API key, not cookie.
     let sonarr_routes = Router::new()
         .route(
             "/api/v3/system/status",
@@ -1597,15 +1434,15 @@ async fn async_main() {
             "/api/v3/command",
             post(handlers::sonarr_compat::execute_command),
         )
-        // #325: Seerr's download-sync job reads this every minute.
+        // Seerr's download-sync job reads this every minute.
         .route("/api/v3/queue", get(handlers::sonarr_compat::queue))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::sonarr_compat::require_api_key,
         ));
 
-    // Radarr v3 API compatibility layer for Seerr integration (anime movies).
-    // Mounted under /radarr/ prefix — Seerr uses URL Base "/radarr" to route here.
+    // Radarr v3 shim for anime movies, under the URL base `/radarr` that
+    // Seerr is configured with.
     let radarr_routes = Router::new()
         .route(
             "/radarr/api/v3/system/status",
@@ -1657,13 +1494,8 @@ async fn async_main() {
             handlers::radarr_compat::require_api_key,
         ));
 
-    // Issue #28 — autobrr push webhook. Lives outside the
-    // cookie-auth layer because autobrr authenticates via the
-    // Ryokan-issued API key in `X-Api-Key` (or `?apikey=`).
-    // Unlike the arr-compat shims, autobrr's check is inside the
-    // handler itself rather than a middleware layer — the handler
-    // also reads the body to make grab decisions, so the auth +
-    // grab dispatch live in the same function.
+    // autobrr webhook, outside cookie auth: the handler checks its own key
+    // (`X-Api-Key` or `?apikey=`) rather than a middleware.
     let webhook_routes = Router::new()
         .route(
             "/api/webhook/autobrr",
@@ -1671,11 +1503,8 @@ async fn async_main() {
         )
         .with_state(state.clone());
 
-    // Issue #115 — iCal calendar feed. Lives in its own router
-    // group so it can carry the `require_calendar_scope`
-    // middleware (scoped-API-key auth from #114) instead of
-    // cookie-auth — calendar subscribers (Google Calendar / Apple
-    // Calendar / Thunderbird) can't carry cookies.
+    // iCal feed, authenticated by a scoped key: calendar apps can't carry
+    // cookies.
     let calendar_routes = Router::new()
         .route("/api/calendar.ics", get(handlers::calendar::ical_feed))
         .layer(middleware::from_fn_with_state(
@@ -1684,24 +1513,19 @@ async fn async_main() {
         ))
         .with_state(state.clone());
 
-    // Brotli/gzip compression; the level and what is skipped are in
-    // `handlers::response_layers::compression`.
     let compression = handlers::response_layers::compression();
 
-    // Cache-Control on /static/* (`response_layers::static_cache_control`):
-    // a year, immutable, for a URL carrying this process's `?v=` stamp,
-    // an hour for anything else. Without an explicit header the browser
-    // falls back to heuristic freshness and tends to fire a conditional
-    // GET on every navigation. The favicon keeps the hour.
+    // An hour, for the favicon. `/static` gets a year (immutable) for a
+    // URL with this process's `?v=` stamp and an hour otherwise
+    // (`apply_static_cache_control`). With no header, browsers revalidate
+    // on every navigation.
     let static_cache_control = SetResponseHeaderLayer::if_not_present(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),
     );
     let static_service = handlers::response_layers::static_files("static");
-    // The tab icon at the site root. Every page links its own icons
-    // under `/static/icons/`, but a dashboard or a bookmark tool asks
-    // for `/favicon.ico` without reading a page. No session, like
-    // `/static`: the sign-in page has an icon too.
+    // For dashboards and bookmark tools that ask for `/favicon.ico`
+    // without reading a page. No session, like `/static`.
     let favicon_service = ServeFile::new("static/icons/favicon.ico");
 
     let mut browser_routes = Router::new()
@@ -1721,10 +1545,9 @@ async fn async_main() {
                 ))
                 .service(static_service),
         );
-    // Opt-in DNS-rebinding defense (`handlers::host_check`), off unless
-    // `RYOKAN_HOST_CHECK` / `RYOKAN_ALLOWED_HOSTS` is set. Browser
-    // routes only: the API-key routes merged below are called by other
-    // services by name and carry a key a rebinding page doesn't have.
+    // Opt-in DNS-rebinding defense (`handlers::host_check`). Browser
+    // routes only: the API-key routes below are called by other services
+    // by name and carry a key a rebinding page doesn't have.
     if let Some(check) = handlers::host_check::HostCheck::from_env() {
         browser_routes = browser_routes.layer(axum::middleware::from_fn_with_state(
             check,
@@ -1738,8 +1561,6 @@ async fn async_main() {
         .merge(radarr_routes)
         .merge(calendar_routes)
         .merge(webhook_routes)
-        // An address no route has: a page saying so for a browser, the
-        // bare 404 for everything else.
         .fallback(handlers::responses::not_found)
         .layer(compression)
         .layer(axum::middleware::from_fn_with_state(
@@ -1757,15 +1578,14 @@ async fn async_main() {
 
     tracing::info!("Ryokan listening on {}", addr);
 
-    // Orderly stop (`services::shutdown`): SIGTERM from `docker stop` or
-    // systemd, Ctrl+C in a terminal. Installed here, before anything
-    // long-running starts, and failing loudly: with the handlers half
-    // installed a stop signal would be swallowed and do nothing.
+    // Orderly stop (`services::shutdown`). Installed before anything
+    // long-running starts, and fatal on failure: half-installed handlers
+    // would swallow a stop signal.
     let stop_signals = StopSignals::install().expect("Failed to listen for stop signals");
     tokio::spawn(stop_signals.watch());
     let shutdown_db = state.db.clone();
 
-    // Register background task definitions for the System > Scheduled Tasks tab.
+    // Task definitions for the System page's Scheduled Tasks.
     let _ = models::scheduled_tasks::touch_definition(
         &db,
         "rss_sync",
@@ -1782,10 +1602,8 @@ async fn async_main() {
         true,
     )
     .await;
-    // Manual full rebuild is a distinct operation from the periodic
-    // refresh — keep them on separate keys so a manual rebuild doesn't
-    // clobber the refresh's audit trail (and vice versa) when the
-    // two overlap.
+    // Its own key, so a manual rebuild doesn't overwrite the periodic
+    // refresh's history.
     let _ = models::scheduled_tasks::touch_definition(
         &db,
         "metadata_rebuild",
@@ -1844,11 +1662,11 @@ async fn async_main() {
     )
     .await;
 
-    // Pre-load anibridge mappings so the first Seerr request doesn't block on download.
-    // #303 — Once they are in, store the split offset of any library
-    // series that continues its MAL entry (a cache-only pass).
-    // Until they are in, a library file's later-season tag is unclear
-    // (`services::own_season`), which is said before any task starts.
+    // Load the anibridge mappings now, so the first Seerr request doesn't
+    // wait for the download; then store the split offset of any library
+    // series that continues its MAL entry (cache only). `expect_mappings`
+    // runs before any task, so `services::own_season` treats the tables
+    // as unknown, not empty, until they arrive.
     services::anibridge::expect_mappings();
     {
         let db = db.clone();
@@ -1860,7 +1678,6 @@ async fn async_main() {
         });
     }
 
-    // Log startup to the database.
     services::logger::info(
         &db,
         models::log::LogCategory::System,
@@ -1869,9 +1686,7 @@ async fn async_main() {
     )
     .await;
 
-    // Background task: RSS auto-sync. Wrapped in `supervise` so a panic
-    // inside sync_once is logged and the loop restarts rather than going
-    // silent for the rest of the process lifetime.
+    // RSS sync.
     {
         let rss_state = state.clone();
         tokio::spawn(async move {
@@ -1880,14 +1695,8 @@ async fn async_main() {
                 let inner_state = rss_state.clone();
                 async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                    // Seed `minutes_since_last` from the persisted
-                    // `scheduled_task_runs.last_finished_at` row so a
-                    // restart doesn't force an immediate re-run. If RSS
-                    // synced 3 minutes ago in a prior process and the
-                    // configured interval is 10 minutes, we should wait
-                    // 7 more minutes, not 0. `None` means "never run" —
-                    // fall back to the old 10_000 sentinel so first-time
-                    // setups still fire on the first tick.
+                    // From the last recorded run, so a restart doesn't sync
+                    // at once. Never run: fire on the first tick.
                     let mut minutes_since_last: i64 =
                         models::scheduled_tasks::minutes_since_last_finished(
                             &inner_state.db,
@@ -1918,7 +1727,7 @@ async fn async_main() {
                         }
 
                         let every = (cfg.rss_interval_minutes as i64).clamp(1, 60);
-                        // Exponential backoff on consecutive errors: skip 2^errors extra intervals (capped at 32)
+                        // After consecutive errors, wait 2^errors intervals (at most 32).
                         let backoff = if consecutive_errors > 0 {
                             every * (1i64 << consecutive_errors.min(5))
                         } else {
@@ -1927,7 +1736,7 @@ async fn async_main() {
                         if minutes_since_last < backoff {
                             continue;
                         }
-                        // A Sync now is going, and stands for this one.
+                        // A manual Sync now is running and stands for this one.
                         if services::rss::is_running() {
                             minutes_since_last = 0;
                             continue;
@@ -1979,12 +1788,9 @@ async fn async_main() {
         });
     }
 
-    // Background task: refresh cached series metadata every 12 hours.
-    // The startup delay is computed from `scheduled_task_runs.last_finished_at`
-    // so a restart mid-window doesn't re-fire the sweep — the whole
-    // point of a 12h cadence is that it's expensive. Previously the
-    // bare `interval.tick()` fired on the first call and kicked off a
-    // fresh sweep on every `cargo run`.
+    // Metadata refresh, every 12 hours. The first run waits out the rest
+    // of the window since the last recorded run, so a restart doesn't
+    // repeat an expensive sweep.
     {
         let metadata_db = db.clone();
         let metadata_state = state.clone();
@@ -2032,9 +1838,8 @@ async fn async_main() {
                                 &detail,
                             )
                             .await;
-                            // The relation caches were just read
-                            // again: add what the Future Seasons
-                            // series are waiting for.
+                            // The relation caches are fresh: add what
+                            // Future Seasons series are waiting for.
                             services::future_seasons::check_all(&state).await;
                             tokio::time::sleep(period).await;
                         }
@@ -2045,16 +1850,8 @@ async fn async_main() {
         });
     }
 
-    // Background task: refresh stamped episode air dates every 12
-    // hours so the calendar reads from a freshly-warmed local table
-    // instead of round-tripping to AniList per-request. Mirrors
-    // Sonarr's `Episode.AirDateUtc` shape — one stamp at refresh
-    // time, then the calendar's hot path is a plain SQL range scan
-    // against `idx_episode_airings_at`. The refresh service holds
-    // its own lock so a manual-trigger handler can't race the
-    // scheduled tick. Startup delay is computed from
-    // `scheduled_task_runs.last_finished_at` so a process restart
-    // mid-window doesn't re-fire the sweep.
+    // Episode air dates for the calendar (`models::episode_airings`).
+    // The first run waits out the window since the last recorded run.
     {
         let airing_db = db.clone();
         let task_registry_airing = state.tasks.clone();
@@ -2071,9 +1868,7 @@ async fn async_main() {
                     .await;
                     tokio::time::sleep(delay).await;
                     loop {
-                        // Hold the process-wide lock for the duration
-                        // of the run so a manual-trigger doesn't
-                        // double up.
+                        // Shared with the manual trigger.
                         let _guard = services::airing_refresh::AIRING_REFRESH_LOCK.lock().await;
                         let _ = models::scheduled_tasks::mark_started(
                             &db,
@@ -2115,12 +1910,10 @@ async fn async_main() {
         });
     }
 
-    // Background task: clean up logs and old RSS decisions older than 30 days every hour.
-    // Issue #126: scheduled backups. Hourly tick; a run happens when
-    // the newest scheduled backup in the folder is older than the
-    // configured cadence, so a restart never triggers an extra one and
-    // a missed day is caught up on the next tick. The folder is the
-    // state; nothing about "last backup" is stored in the DB.
+    // Scheduled backups. Hourly tick; a run happens when the newest
+    // scheduled backup in the folder is older than the cadence, so a
+    // restart never adds one and a missed day is caught up. The folder is
+    // the state; nothing about the last backup is stored in the database.
     {
         let backup_db = db.clone();
         let task_registry_backup = state.tasks.clone();
@@ -2158,11 +1951,9 @@ async fn async_main() {
                         {
                             let paths = services::backup::BackupPaths::from_env();
                             let dir = paths.backup_dir(&cfg.backup_directory);
-                            // Not while a backup is running ("Back up
-                            // now", a pre-restore backup): marking this
+                            // Not while another backup runs: marking this
                             // one started and then failing on the lock
-                            // wrote an error over that run's row. The
-                            // folder is still due at the next tick.
+                            // would write an error over that run's row.
                             if services::backup::is_due(&dir, interval)
                                 && !services::backup::is_running()
                             {
@@ -2196,8 +1987,8 @@ async fn async_main() {
                                         )
                                         .await;
                                     }
-                                    // Lost the lock to a backup that
-                                    // started in between: its row.
+                                    // Lost the lock to a backup that started
+                                    // in between; that run owns the row.
                                     Err(services::backup::BackupError::Busy) => {}
                                     Err(e) => {
                                         let msg = e.to_string();
@@ -2224,6 +2015,8 @@ async fn async_main() {
         });
     }
 
+    // Hourly cleanup: logs, RSS decisions, caches, sessions, artwork,
+    // recycle bin, leftover temp files.
     {
         let cleanup_db = db.clone();
         let task_registry_cleanup = state.tasks.clone();
@@ -2232,11 +2025,6 @@ async fn async_main() {
                 let cleanup_db = cleanup_db.clone();
                 async move {
                     let period = std::time::Duration::from_secs(3600);
-                    // Honors persisted last-run so a restart 10 minutes after
-                    // the previous sweep waits 50 more, not a fresh hour. Each
-                    // pass is cheap (indexed DELETEs) but the consistency with
-                    // the other scheduled tasks is worth more than the tiny
-                    // CPU savings.
                     let delay = models::scheduled_tasks::duration_until_next_run(
                         &cleanup_db,
                         "cleanup",
@@ -2262,7 +2050,7 @@ async fn async_main() {
                             }
                             _ => {}
                         }
-                        // Prune old RSS decisions (keep grabbed forever, prune skipped/rejected after 30 days).
+                        // Grabbed decisions are kept forever.
                         match models::rss::cleanup_old_decisions(&cleanup_db, 30).await {
                             Ok(deleted) if deleted > 0 => {
                                 tracing::debug!("Cleaned up {} old RSS decisions", deleted);
@@ -2273,11 +2061,8 @@ async fn async_main() {
                             }
                             _ => {}
                         }
-                        // Prune cold Nyaa description cache rows. `cached_at` is only
-                        // refreshed on cache miss (live fetch), not on cache hits, so
-                        // this evicts rows that haven't triggered a network fetch in
-                        // 90 days. Consequence is a forced re-fetch the next time the
-                        // row is needed, not lost data.
+                        // `cached_at` moves only on a live fetch, so this drops rows
+                        // not fetched in 90 days; a later need fetches again.
                         match models::nyaa_description_cache::cleanup(&cleanup_db, 90).await {
                             Ok(deleted) if deleted > 0 => {
                                 tracing::debug!(
@@ -2291,11 +2076,8 @@ async fn async_main() {
                             }
                             _ => {}
                         }
-                        // Prune stale media probe cache rows. These are keyed by
-                        // filesystem path, so deleted / renamed files leave rows
-                        // that nothing will ever re-touch — the hourly sweep is the
-                        // only eviction path. Consequence for still-live files is a
-                        // single re-probe after the TTL expires.
+                        // Keyed by path, so a deleted or renamed file's row is only
+                        // ever dropped here. A live file is probed again.
                         match models::media_probe_cache::cleanup(&cleanup_db, 90).await {
                             Ok(deleted) if deleted > 0 => {
                                 tracing::debug!(
@@ -2309,11 +2091,6 @@ async fn async_main() {
                             }
                             _ => {}
                         }
-                        // Prune orphan artwork (image_refs whose parent series
-                        // is gone, and image_blobs/files no ref references after
-                        // 7 days). Without this the cache only ever grows —
-                        // every removed series leaves rows pointing at on-disk
-                        // blob files that nothing will ever touch again.
                         match models::artwork_cache::cleanup_orphans(&cleanup_db, 7).await {
                             Ok((refs, blobs)) if refs > 0 || blobs > 0 => {
                                 tracing::debug!(
@@ -2328,10 +2105,8 @@ async fn async_main() {
                             }
                             _ => {}
                         }
-                        // Prune expired session rows. `validate_session` already
-                        // rejects rows older than 7 days, but without this sweep
-                        // the sessions table grows unbounded — every login leaves
-                        // a permanent row. 7 days matches the cookie Max-Age.
+                        // 7 days, the cookie's Max-Age; validation already refuses
+                        // older rows, this only keeps the table bounded.
                         match models::session::cleanup(&cleanup_db, 7).await {
                             Ok(deleted) if deleted > 0 => {
                                 tracing::debug!("Cleaned up {} expired session rows", deleted);
@@ -2347,19 +2122,14 @@ async fn async_main() {
                             cleanup_errors.push(format!("login devices: {}", e));
                             tracing::error!("Login device cleanup failed: {}", e);
                         }
-                        // Prune idle LOGIN_FAILURES entries. The per-request sweep
-                        // in `login_attempt` only touches keys actively being hit,
-                        // so IPs / usernames that failed once and then went quiet
-                        // would linger until the process restarts. Hourly global
-                        // sweep keeps the map bounded.
+                        // A login only prunes the keys it touches; this drops the
+                        // idle ones.
                         handlers::auth::sweep_login_failures();
                         let cleanup_cfg = models::config::get_config(&cleanup_db)
                             .await
                             .ok()
                             .flatten();
-                        // Recycle-bin purge (#123). Date buckets older than
-                        // `recycle_bin_age_days` are dropped; 0 disables the
-                        // sweep and an empty path means no bin at all.
+                        // Date folders older than `recycle_bin_age_days` (0: never).
                         if let Some(cfg) = cleanup_cfg
                             .as_ref()
                             .filter(|c| !c.recycle_bin_path.trim().is_empty())
@@ -2396,12 +2166,9 @@ async fn async_main() {
                                 _ => {}
                             }
                         }
-                        // Orphaned temp-file sweep (#205). An import that
-                        // died mid-copy leaves `<dest>.ryokan-tmp` or
-                        // `.<name>.ryokan-new` in the season folder; nothing
-                        // else ever looks at those again. The sweep removes
-                        // only under both import locks and skips the hour
-                        // when an import is running.
+                        // An import that died mid-copy leaves `<dest>.ryokan-tmp`
+                        // or `.<name>.ryokan-new` behind. The sweep runs under both
+                        // import locks and skips the hour when an import is running.
                         if let Some(cfg) = cleanup_cfg
                             .as_ref()
                             .filter(|c| !c.media_root.trim().is_empty())
@@ -2428,10 +2195,8 @@ async fn async_main() {
                                             .take(10)
                                             .map(|p| p.display().to_string())
                                             .collect();
-                                        // `bytes` is what was freed: a file moved
-                                        // to the bin still occupies the disk there,
-                                        // so an all-recycled pass reports the move
-                                        // and no size.
+                                        // `bytes` is space freed; a file moved to
+                                        // the bin frees none.
                                         let mut notes = Vec::new();
                                         if report.bytes > 0 {
                                             notes.push(format!(
@@ -2526,7 +2291,7 @@ async fn async_main() {
         });
     }
 
-    // Background task: post-processing — move/rename completed downloads every minute.
+    // Post-processing, every minute.
     {
         let pp_state = state.clone();
         tokio::spawn(async move {
@@ -2551,12 +2316,8 @@ async fn async_main() {
                             enabled,
                         )
                         .await;
-                        // Call run_once unconditionally so the #14 lightweight
-                        // `advance_state_without_import` sweep can fire when
-                        // post-processing is disabled. run_once internally
-                        // branches on cfg.post_processing_enabled to choose
-                        // between the full import flow and the state-only
-                        // advance.
+                        // Runs even when post-processing is off: `run_once` then
+                        // only advances grab states, without importing.
                         let _ = models::scheduled_tasks::mark_started(
                             &pp_state.db,
                             "post_processing",
@@ -2564,9 +2325,8 @@ async fn async_main() {
                         )
                         .await;
                         services::post_processing::run_once(&pp_state).await;
-                        // Issue #228: remove imported torrents whose
-                        // client reports seeding finished (throttled to
-                        // every 5 minutes inside).
+                        // Removes imported downloads done seeding (throttled
+                        // to every 5 minutes inside).
                         services::post_processing::sweep_finished_seeds(&pp_state).await;
                         let _ = models::scheduled_tasks::mark_finished(
                             &pp_state.db,
@@ -2582,18 +2342,9 @@ async fn async_main() {
         });
     }
 
-    // Background task: library classify sweep every 6 hours. Re-runs the
-    // classifier against any on-disk files that are still tagged empty or
-    // "unknown" so the library self-heals when earlier low-confidence
-    // filename-only results can now be resolved with ffprobe. The 6-hour
-    // cadence is slow enough that ffprobe cost stays trivial and fast
-    // enough that a new unknown row upgrades the same day.
-    //
-    // The initial delay honors the persisted `last_finished_at` so a
-    // restart mid-window resumes the prior schedule instead of always
-    // waiting a fresh 6 hours. Previously the skip-tick pattern meant
-    // a process that restarts every 5 hours would never actually
-    // classify anything.
+    // Library classify sweep, every 6 hours: classifies files still
+    // tagged empty or unknown again, now with ffprobe. The first run
+    // follows the last recorded one, so frequent restarts can't starve it.
     {
         let classify_state = state.clone();
         tokio::spawn(async move {
@@ -2602,12 +2353,8 @@ async fn async_main() {
                 let classify_state = classify_state.clone();
                 async move {
                     let period = std::time::Duration::from_secs(6 * 60 * 60);
-                    // Even when the persisted timer says we're overdue,
-                    // nudge a minimum startup delay so a big ffprobe sweep
-                    // doesn't race the rest of initialization on a cold
-                    // boot. Five minutes gives the rest of main.rs time
-                    // to settle and the user time to see the library
-                    // index render before we start hammering the disk.
+                    // Even when overdue, wait a little after boot before a
+                    // disk-heavy ffprobe sweep.
                     const MIN_STARTUP_DELAY: std::time::Duration =
                         std::time::Duration::from_secs(5 * 60);
                     let delay = models::scheduled_tasks::duration_until_next_run(
@@ -2633,10 +2380,8 @@ async fn async_main() {
                             "Re-classifying unknown / unclassified files",
                         )
                         .await;
-                        // Hold the process-wide lock so a Run-now
-                        // click during this 6h tick blocks instead
-                        // of interleaving and flipping the row's
-                        // status between two concurrent writes.
+                        // Shared with Run now, so two sweeps never
+                        // interleave their status writes.
                         let _guard = services::post_processing::LIBRARY_CLASSIFY_LOCK
                             .lock()
                             .await;
@@ -2660,9 +2405,8 @@ async fn async_main() {
         });
     }
 
-    // Background task: quality upgrade search every 24 hours (when enabled).
-    // Honors the persisted last-run time so a restart doesn't re-kick a
-    // potentially-30-minute sweep that just finished an hour ago.
+    // Quality upgrade search, every 24 hours when enabled. The first run
+    // follows the last recorded one.
     {
         let upgrade_state = state.clone();
         tokio::spawn(async move {
@@ -2696,10 +2440,8 @@ async fn async_main() {
                         if enabled {
                             services::upgrade::run_scheduled(&upgrade_state).await;
                         }
-                        // Always sleep the full period before re-checking,
-                        // whether or not the task ran this iteration. When
-                        // the toggle is off we still wake every 24h to
-                        // touch the definition row and pick up a flip.
+                        // Off still wakes each period to update the
+                        // definition row and see the switch.
                         tokio::time::sleep(period).await;
                     }
                 }
@@ -2708,12 +2450,8 @@ async fn async_main() {
         });
     }
 
-    // Background task: Anibridge mappings refresh (every 24 hours).
-    // Honors the persisted last-run time so a restart 2h after a
-    // successful refresh waits 22h, not a fresh 24h. Combined with
-    // the on-disk mappings cache in `services::anibridge`, startup
-    // consistently avoids re-pulling the ~20MB mappings JSON from
-    // GitHub when a recent copy exists.
+    // anibridge mappings refresh, every 24 hours, following the last
+    // recorded run.
     {
         let anibridge_db = db.clone();
         let task_registry_anibridge_refresh = state.tasks.clone();
@@ -2724,9 +2462,7 @@ async fn async_main() {
                 move || {
                     let anibridge_db = anibridge_db.clone();
                     async move {
-                        // Share the interval with the on-disk cache TTL in
-                        // `services::anibridge` so the bg task cadence and
-                        // startup freshness check can't drift apart.
+                        // The same constant as the disk cache's TTL.
                         let period = services::anibridge::REFRESH_INTERVAL;
                         let delay = models::scheduled_tasks::duration_until_next_run(
                             &anibridge_db,
@@ -2768,13 +2504,9 @@ async fn async_main() {
         });
     }
 
-    // Background task: sweep finished progress jobs out of the in-memory
-    // registry. Jobs are kept for 60s past their terminal event so a
-    // frontend that's mid-poll still sees the final state on its next
-    // tick, then dropped. The sweep itself is cheap (one mutex acquire,
-    // a HashMap retain) so a 30s tick is fine. The same tick drops stale
-    // interactive-search lists and idle Library Import sessions, then
-    // hands memory freed since the last one back to the OS.
+    // Every 30 s: drop progress jobs 60 s after they end (a poll in flight
+    // still sees the end), stale interactive-search lists and idle Library
+    // Import sessions, then hand freed memory back to the OS.
     {
         let progress_state = state.clone();
         tokio::spawn(async move {
@@ -2798,13 +2530,9 @@ async fn async_main() {
         });
     }
 
-    // Background task: auto-commit or evict stale `pending_grabs`
-    // rows (issue #83, plan decision #3). A walkaway tab's torrent
-    // is still a user-intended download — the sweep marks every
-    // file wanted and resumes the torrent. See
-    // `services::grab_sweep` module docstring for the full
-    // per-row flow, including the error-row and no-metadata
-    // branches that skip auto-commit but still delete the row.
+    // Stale `pending_grabs` rows: a tab walked away from still meant the
+    // download, so the sweep takes every file and resumes it
+    // (`services::grab_sweep`).
     {
         let grab_sweep_state = state.clone();
         tokio::spawn(async move {
@@ -2829,9 +2557,8 @@ async fn async_main() {
         });
     }
 
-    // Misgrab guardrails: verify unchecked grabs against their file
-    // list and remediate detected misgrabs (delete, blocklist, notify,
-    // re-search). Same one-tick-per-call shape as grab_sweep.
+    // Misgrab guardrails: check unchecked grabs against their file list
+    // and remediate (`services::misgrab`).
     {
         let misgrab_state = state.clone();
         tokio::spawn(async move {
@@ -2869,17 +2596,9 @@ async fn async_main() {
         });
     }
 
-    // Issue #62 — watch-list sync. One of the supervised tasks.
-    // Same minute-tick + minutes_since_last cadence pattern as
-    // rss_sync (so a process restart respects the persisted
-    // last-finished timestamp instead of forcing an immediate
-    // re-run). The interval is user-configurable on Settings →
-    // Integrations and is clamped on read so a hand-edited DB row
-    // can't push the cadence outside 15..=10080 minutes.
-    //
-    // The actual fetch + merge is a no-op stub at this commit;
-    // subsequent commits build the AL `MediaListCollection` query,
-    // MAL animelist + token-refresh, and the staging-table merge.
+    // Watch-list sync. Minute tick like rss_sync, counted from the last
+    // recorded run; the interval is clamped to 15..=10080 minutes on read
+    // too, against a hand-edited row.
     {
         let ext_sync_state = state.clone();
         tokio::spawn(async move {
@@ -2902,14 +2621,9 @@ async fn async_main() {
 
                         let every = (cfg.external_sync_interval_minutes as i64).clamp(15, 10080);
 
-                        // Reflect link status in the task row so the
-                        // System → Scheduled Tasks UI shows "disabled"
-                        // when no account is connected. The supervised
-                        // loop still runs (so a fresh link picks up on
-                        // the next minute tick) but the row's enabled
-                        // flag is the right signal that this task is
-                        // dormant by design rather than off due to a
-                        // user toggle.
+                        // With no linked account the task shows disabled,
+                        // but the loop keeps ticking so a new link is
+                        // picked up within a minute.
                         let has_linked =
                             services::external_sync::has_linked_account(&state.db).await;
                         let _ = models::scheduled_tasks::touch_definition(
@@ -2921,14 +2635,9 @@ async fn async_main() {
                         )
                         .await;
 
-                        // Exponential backoff on consecutive errors:
-                        // skip 2^errors extra intervals (errors capped
-                        // at 5 → max 32x multiplier). Outer ceiling
-                        // caps the wait at max(every, 24h) so a 7-day
-                        // cadence with five errors doesn't push the
-                        // next retry seven months out — `.max(every)`
-                        // prevents the ceiling from retrying SOONER
-                        // than the configured cadence.
+                        // After consecutive errors, wait 2^errors intervals
+                        // (at most 32x), but never more than max(every, 24h):
+                        // a 7-day cadence would otherwise retry months out.
                         const SUPERVISED_BACKOFF_CEILING_MIN: i64 = 24 * 60;
                         let backoff = if consecutive_errors > 0 {
                             (every.saturating_mul(1i64 << consecutive_errors.min(5)))
@@ -2940,16 +2649,9 @@ async fn async_main() {
                             continue;
                         }
 
-                        // No linked account → don't churn
-                        // scheduled_task_runs with one "no account"
-                        // row per cadence interval. Leave the counter
-                        // alone so the next 1-minute tick re-checks
-                        // `has_linked_account` immediately (mins is
-                        // already past `backoff` here). Resetting to
-                        // 0 would force a fresh `every`-minute wait
-                        // after the user actually links — bad UX,
-                        // and the comment that used to be here lied
-                        // about it.
+                        // No account: write no run row, and leave the
+                        // counter so a new link syncs on the next tick
+                        // instead of a full interval later.
                         if !has_linked {
                             continue;
                         }
@@ -3001,11 +2703,9 @@ async fn async_main() {
         });
     }
 
-    // Use `into_make_service_with_connect_info::<SocketAddr>()` so the auth
-    // handler can pull the true client socket address via
-    // `ConnectInfo<SocketAddr>`. This is the ground-truth IP the rate limiter
-    // uses whenever RYOKAN_TRUSTED_PROXY is unset — without it, the only
-    // source of an IP is the (spoofable) X-Forwarded-For / X-Real-IP headers.
+    // `ConnectInfo<SocketAddr>` gives the login throttle the real peer IP,
+    // its only source unless RYOKAN_TRUSTED_PROXY is set; the forwarding
+    // headers can be spoofed.
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -3034,15 +2734,12 @@ async fn async_main() {
 /// How long requests in flight get to finish once a stop is asked for.
 const HTTP_DRAIN: Duration = Duration::from_secs(5);
 
-/// The listener with TCP_NODELAY and TCP keepalive set on every accepted
-/// connection. Without TCP_NODELAY a body written after its headers
-/// (every `/static` file) waited for the browser's delayed ACK, about
-/// 40 ms per file on a reused connection. Without keepalive a client that
-/// vanished with no FIN (a laptop asleep, a phone that changed networks)
-/// held its socket and buffers for good; [`TCP_KEEPALIVE`] closes it about
-/// two minutes after it went silent. The concrete type, not
-/// `impl Listener`, keeps `ConnectInfo<SocketAddr>` (the login throttle's
-/// peer IP) working.
+/// The listener with TCP_NODELAY and keepalive on every accepted
+/// connection. Without TCP_NODELAY a body written after its headers (every
+/// `/static` file) waits for the browser's delayed ACK, about 40 ms a file.
+/// Without keepalive a client that vanished with no FIN (a laptop asleep)
+/// holds its socket and buffers for good. The concrete return type, not
+/// `impl Listener`, keeps `ConnectInfo<SocketAddr>` working.
 fn no_delay(
     listener: tokio::net::TcpListener,
 ) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
@@ -3065,10 +2762,9 @@ const TCP_KEEPALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
     .with_interval(Duration::from_secs(10))
     .with_retries(6);
 
-/// SIGTERM and SIGINT, as streams. Having a handler at all is what lets
-/// either signal reach Ryokan when it is a container's first process:
-/// Linux does not deliver a signal to PID 1 that it has no handler for,
-/// which is why `docker stop` used to wait out its grace period.
+/// SIGTERM and SIGINT, as streams. A handler is also what lets either
+/// signal reach Ryokan as a container's PID 1: Linux drops a signal to
+/// PID 1 that has no handler, and `docker stop` waits out its grace period.
 struct StopSignals {
     terminate: tokio::signal::unix::Signal,
     interrupt: tokio::signal::unix::Signal,
@@ -3090,8 +2786,7 @@ impl StopSignals {
         }
     }
 
-    /// The first signal asks for an orderly stop; a second one is
-    /// someone who does not want to wait for it.
+    /// The first signal asks for an orderly stop; a second exits at once.
     async fn watch(mut self) {
         let signal = self.next().await;
         tracing::info!("{signal} received, shutting down. A second signal exits at once.");
@@ -3166,9 +2861,8 @@ async fn shutdown_gently(db: &sqlx::SqlitePool) -> ! {
     {
         tracing::warn!("The database was still in use after 5s; exiting anyway");
     }
-    // A backup or a backup download cut by the stop: its snapshot, or
-    // its archive with the encryption key, is not left for the next
-    // start to clear.
+    // Don't leave a cut backup's snapshot, or an archive holding the
+    // encryption key, for the next start to clear.
     services::backup::clear_backup_work_dir(&services::backup::BackupPaths::from_env());
     tracing::info!("Ryokan stopped");
     std::process::exit(0);
@@ -3178,9 +2872,8 @@ async fn shutdown_gently(db: &sqlx::SqlitePool) -> ! {
 mod reset_auth_flag_tests {
     use super::{ResetAuthFlag, reset_auth_flag};
 
-    /// o18: the other boolean variables take 1 / true / yes / on. This
-    /// one took 1 and true, and with `yes` a locked-out owner who had
-    /// made the sentinel got no reset and no log line saying why.
+    /// Read like the other boolean variables, so `yes` is not silently
+    /// no reset.
     #[test]
     fn the_flag_reads_like_the_other_boolean_variables() {
         for on in ["1", "true", "TRUE", "yes", "On", " on "] {
@@ -3255,8 +2948,8 @@ mod mmap_threshold_tests {
             return;
         }
         super::tune_malloc();
-        // Freeing an mmapped 8 MiB block is what raised glibc's threshold
-        // past 8 MiB, so a 2 MiB block came from an arena next.
+        // With glibc's sliding threshold, freeing an mmapped 8 MiB block
+        // raises it, and a 2 MiB block then comes from an arena.
         assert!(mmapped(8 << 20));
         assert!(mmapped(2 << 20));
         assert!(!mmapped(64 << 10));

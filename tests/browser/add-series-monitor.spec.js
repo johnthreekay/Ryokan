@@ -1,18 +1,8 @@
-// The Add New page's "Monitor Episodes" dialog.
-//
-// A result's poster opens the dialog and sends nothing. The series is
-// added by the dialog's own Add button, in one request that carries the
-// chosen mode, and the page stays where it is, with a toast that
-// offers the new series' page, so several can be added in a row. It
-// used to be the other way round: the result was added at once and
-// read "Added" before any choice was made, the dialog could not be
-// left without the series staying in the library in a mode nobody
-// chose, and every add ended on the library page.
-//
-// The handler tests cover what a choice does to the series. Only a
-// browser shows the order of things: that opening the dialog sends
-// nothing, that every way out of it sends nothing, which rows it
-// offers, and what it sends for the one that was picked.
+// The Add New page's "Monitor Episodes" dialog. A poster opens it and
+// sends nothing; the dialog's Add sends one request with the chosen mode,
+// and the page stays put with a toast linking the new series, so several
+// can be added in a row. Handler tests cover what a mode does; this covers
+// the order of things and every way out sending nothing.
 
 import { test, expect, exec, assertHtmxLoaded, withMessage, clickSidebarLink } from './harness.js';
 
@@ -29,9 +19,8 @@ const ENTRY = {
   season_year: 2023,
 };
 
-// The page with one search result on it, and every add request the
-// page sends recorded and answered here: the real handler starts a
-// metadata fetch, which a test must not send.
+// Add requests are recorded and answered here: the real handler starts a
+// metadata fetch.
 async function openAddPage(page, answer) {
   const sent = [];
   await page.route('**/api/library/add', async (route) => {
@@ -44,11 +33,9 @@ async function openAddPage(page, answer) {
   return sent;
 }
 
-// One result card, in the markup the search partial renders
-// (`partials/library/anilist_search_results.html`): the entry is on
-// the card, the card is a `.series-card` like the library's (that
-// class is what the library's select mode listens for), and its poster
-// is the button that adds it (a card has no other control).
+// One result card in the markup of
+// `partials/library/anilist_search_results.html`. It is a `.series-card`,
+// the class the library's select mode listens for.
 async function putResultOnPage(page) {
   // add_series.js is deferred.
   await expect
@@ -115,8 +102,7 @@ test('add_opens_the_dialog_and_adds_only_when_it_is_confirmed', async ({ page })
     'data-mode',
     'all',
   );
-  // No account is linked here, so the sync row is listed, cannot be
-  // picked, and says what is missing.
+  // No linked account: the sync row is listed but disabled, saying why.
   const sync = page.locator('#monitor-options .monitor-option-btn[data-mode="sync"]');
   await expect(sync).toBeDisabled();
   await expect(sync.locator('.monitor-option-desc')).toContainText('Link an AniList');
@@ -151,8 +137,6 @@ test('add_opens_the_dialog_and_adds_only_when_it_is_confirmed', async ({ page })
   await page.locator('#monitor-options .monitor-option-btn[data-mode="future_seasons"]').click();
   await expect(page.locator('#monitor-options .monitor-option-btn.active')).toHaveCount(1);
   await page.locator('#monitor-confirm-btn').click();
-  // The dialog goes, the page stays, and a toast says what happened
-  // and offers the new series' page.
   await expect(dialog).toBeHidden();
   const toast = page.locator('.ryokan-toast', { hasText: 'Added to library' });
   await expect(toast).toBeVisible();
@@ -193,8 +177,7 @@ test('a_failed_add_keeps_the_dialog_and_the_choice', async ({ page }) => {
   await page.locator('#monitor-options .monitor-option-btn[data-mode="missing"]').click();
   await confirm.click();
 
-  // The server's own words reach the user, and the dialog is as it
-  // was, so Add can be pressed again.
+  // The server's words reach the user, and Add can be pressed again.
   const toast = page.locator('.ryokan-toast', { hasText: 'Series not added' });
   await expect(toast).toBeVisible();
   await expect(toast).toContainText('database is locked');
@@ -237,8 +220,7 @@ test('a_search_is_kept_in_the_address_so_a_refresh_repeats_it', async ({ page })
   const mal = page.locator('.search-source-toggle [data-source="mal"]');
   expect(address()).toBe('/library/add');
 
-  // Typing a search writes it into the address once the search goes
-  // out, without adding a history entry for it.
+  // The search goes into the address (replaceState, no history entry).
   const entries = await page.evaluate(() => history.length);
   await box.pressSequentially('frieren');
   await expect.poll(address, { timeout: 5000 }).toBe('/library/add?q=frieren');
@@ -251,8 +233,8 @@ test('a_search_is_kept_in_the_address_so_a_refresh_repeats_it', async ({ page })
   await expect.poll(address).toBe('/library/add?q=frieren&source=mal');
   await expect.poll(() => searches.at(-1)).toEqual({ q: 'frieren', source: 'mal' });
 
-  // A refresh comes back with the box filled, MAL chosen from the
-  // first paint, and that search sent again.
+  // A reload restores the box and MAL from the first paint and searches
+  // again.
   searches.length = 0;
   await page.reload();
   await withMessage(assertHtmxLoaded(page), 'htmx loaded after the reload');
@@ -274,11 +256,9 @@ test('a_search_is_kept_in_the_address_so_a_refresh_repeats_it', async ({ page })
 });
 
 
-// The library's select mode listens on the whole document for a click
-// on a `.series-card`, and stays switched on when the library is left
-// with it on. Add New's results are such cards, with no id, so every
-// click on a poster was swallowed there: nothing could be added until
-// the page was reloaded.
+// The library's select mode listens document-wide for `.series-card`
+// clicks and survives a boosted move. Add New's cards must not be
+// swallowed by it.
 test('select_mode_left_on_in_the_library_does_not_swallow_the_posters', async ({ app, page }) => {
   await app.seed('series', { anilist_id: 21, title: 'One Piece' });
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -295,8 +275,8 @@ test('select_mode_left_on_in_the_library_does_not_swallow_the_posters', async ({
   await expect(page.locator('#monitor-series-title')).toHaveText(ENTRY.title_english);
 });
 
-// An emptied box used to be searched for all the same: the provider was
-// asked for nothing, and the page said "No results found." under it.
+// An emptied box sends no search and clears the results instead of
+// showing "No results found."
 test('an_emptied_search_box_asks_nothing_and_clears_the_results', async ({ page }) => {
   const asked = [];
   let hold = null;

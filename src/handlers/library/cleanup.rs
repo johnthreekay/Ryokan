@@ -1,68 +1,37 @@
-//! Shared per-series file/torrent cleanup. Both the per-row Remove
-//! handler ([`crud::remove_series`]) and the bulk delete handler
-//! ([`bulk::delete_one_series`]) call into [`cleanup_series_files`] so
-//! the security-critical canonicalize-and-`starts_with` guard, the PT
-//! seed-rule honor (issue #28), the SAB stamped-source-path
-//! cleanup, and the Jellyfin refresh nudge all stay in lockstep.
-//!
-//! Before this lived in one place, the bulk path silently bypassed the
-//! traversal guard and the seed-rule check — issue surfaced in PR #164
-//! review. Whenever one path changes, the other has to change too;
-//! keeping them in one helper is the only way that doesn't drift.
+//! Per-series file and download cleanup, shared by the per-row Remove
+//! ([`crud::remove_series`]) and bulk delete so the path-traversal guard,
+//! the seed rules, the SAB source-path cleanup and the media-server
+//! refresh can't drift apart. Don't give either caller its own copy.
 //!
 //! [`crud::remove_series`]: super::crud::remove_series
-//! [`bulk::delete_one_series`]: super::bulk
 
 use crate::AppState;
 use crate::models::{grabbed_torrents, series};
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 
-/// Outcome of a single series's filesystem + torrent cleanup pass. Each
-/// field tracks one substage so callers can compose their own UX:
-/// `crud::remove_series` serializes the whole report into its JSON
-/// response, while `bulk::delete_one_series` checks
-/// [`SeriesCleanupReport::is_clean`] to decide whether to count the
-/// series as `succeeded` or fold the partial-failure signal into a
-/// `BulkFailure.reason`.
+/// Outcome of one series' cleanup, a field per step.
 #[derive(Debug)]
 pub struct SeriesCleanupReport {
-    /// Count of grabs whose torrent client accepted the delete (or
-    /// whose seed rules say to keep seeding — counted as "handled" so
-    /// the user sees the grab was processed even though the file
-    /// stays on the seedbox).
+    /// Grabs handled: the client took the delete, or seed rules kept the
+    /// torrent seeding.
     pub torrents_removed: u64,
-    /// Per-grab error strings: `"Download client not configured"`,
-    /// `"<hash>: <client error>"`, or `"clear grabbed_torrents: <db
-    /// error>"`. Empty when every grab was handled cleanly.
+    /// Per-grab errors, empty when every grab was handled.
     pub torrent_failures: Vec<String>,
-    /// One of `"skipped"` (delete_files=false or empty media_root /
-    /// folder_name), `"recycled"` (moved into the recycle bin, #123),
-    /// `"removed"`, `"missing"` (canonicalize-NotFound;
-    /// folder already gone), `"refused"` (canonicalized series dir
-    /// resolves outside media_root — traversal guard tripped),
-    /// `"shared"` (another series row has the same folder name, so the
-    /// folder and its files are kept), or `"error"` (canonicalize /
-    /// remove_dir_all error).
+    /// `"skipped"` (no media root or folder name), `"recycled"`,
+    /// `"removed"`, `"missing"` (already gone), `"refused"` (resolves
+    /// outside the media root, or a bad name), `"shared"` (another series
+    /// names the same folder, so it is kept) or `"error"`.
     pub folder_status: &'static str,
-    /// Detail for `folder_status`: the canonical removed path, the
-    /// outside-root resolution string, the other series' title for
-    /// `"shared"`, the error message, etc.
+    /// Detail for `folder_status`: the path, the other series' title for
+    /// `"shared"`, or the error.
     pub folder_detail: String,
-    /// `"skipped"` (no Jellyfin client configured), `"refreshed"`, or
-    /// `"error"`. Refresh runs whenever the cleanup actually does
-    /// work (delete_files=true); `"skipped"` is the no-Jellyfin
-    /// posture, distinct from "we didn't ask."
+    /// `"skipped"` (no media server), `"refreshed"` or `"error"`.
     pub jellyfin_status: &'static str,
 }
 
 impl SeriesCleanupReport {
-    /// `true` when the cleanup completed without any partial-failure
-    /// signal — every torrent client accepted the delete and the
-    /// folder either removed cleanly, was already missing, or was
-    /// skipped (delete_files=false). Used by the bulk path to decide
-    /// whether to count the series as `succeeded` or fold the partial
-    /// signal into `BulkFailure.reason`. The per-row path doesn't use
-    /// this — its JSON response always reports the full breakdown.
+    /// Every client took its delete and the folder is gone (or was
+    /// skipped).
     pub fn is_clean(&self) -> bool {
         self.torrent_failures.is_empty()
             && matches!(
@@ -71,15 +40,9 @@ impl SeriesCleanupReport {
             )
     }
 
-    /// One-line summary for the bulk failure-modal copy. Only called
-    /// when `is_clean()` is false; assembles the partial-failure
-    /// reason out of the substage signals so the user sees what
-    /// didn't get cleaned. The reason rides back to the frontend as
-    /// JSON via [`BulkOutcome`](super::bulk::BulkOutcome) — no
-    /// HX-Trigger involvement — so any UTF-8 the filesystem can
-    /// produce in `folder_detail` is fine to interpolate as-is.
-    ///
-    /// [`BulkOutcome`]: super::bulk::BulkOutcome
+    /// One line saying what was left behind, for when `is_clean()` is
+    /// false. It travels as JSON, not in an `HX-Trigger` header, so any
+    /// UTF-8 in `folder_detail` is fine.
     pub fn partial_failure_reason(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         match self.folder_status {
@@ -107,47 +70,23 @@ impl SeriesCleanupReport {
 pub const IMPORT_RUNNING: &str =
     "A download of this series is being imported right now. Try again when it has finished.";
 
-/// Per-series cleanup pass shared by [`crud::remove_series`] and
-/// [`bulk::delete_one_series`]. Runs whenever the user asked for
-/// `delete_files=true`; callers that don't want filesystem cleanup
-/// shouldn't call this at all.
+/// Delete a series' downloads and folder, for a removal with
+/// `delete_files`. In order:
 ///
-/// Order of operations matters and is the same as the original per-row
-/// implementation:
+/// 1. Delete each grab's download from its client, except one under seed
+///    rules or another series' download. Then unlink a SAB job's stamped
+///    source paths (the client's own delete is unreliable for those),
+///    each only when `episodes::sources_to_unlink` shows it still holds a
+///    file of the series folder.
+/// 2. Drop the series' `grabbed_torrents` rows.
+/// 3. Canonicalize the media root and the series folder and require the
+///    folder strictly inside the root before `services::recycle::recycle`.
+///    This guard is security-critical: a corrupted `folder_name`
+///    (`"../escape"`) would otherwise delete any directory.
+/// 4. Ask the media server to rescan (best effort).
 ///
-/// 1. List grabs for the series; for each non-empty hash that doesn't
-///    respect a still-active PT seed rule, resolve its download client
-///    and call `client.delete(hash, with_files=true)`. After the client
-///    delete, unlink the import-time-stamped source paths of a usenet
-///    job whose `storage` field is the parent complete-dir (the client's
-///    own delete is unreliable for those), each only when
-///    `episodes::sources_to_unlink` can show it still holds a file of
-///    the series folder.
-/// 2. Drop the `grabbed_torrents` rows for the series so the table
-///    doesn't accumulate stale references to hashes the client just
-///    forgot.
-/// 3. Canonicalize `media_root`, canonicalize `media_root/<folder_name>`,
-///    assert the resolved series dir starts with the resolved media
-///    root, and only then hand it to `services::recycle::recycle`
-///    (move into the recycle bin; `remove_dir_all` only when no bin is
-///    configured, since an unwritable bin refuses the delete). The
-///    `starts_with` guard is
-///    the security-critical step — without it a corrupted `folder_name`
-///    (`"../escape"`) lets the user wipe arbitrary directories.
-///    Pinned by the `refuses_traversal_when_resolved_path_escapes_media_root`
-///    test in `crud/tests.rs` for per-row and the
-///    `bulk_delete_refuses_traversal_when_resolved_path_escapes_media_root`
-///    test in `bulk.rs` for bulk.
-/// 4. Nudge Jellyfin to rescan so the user's library doesn't show
-///    ghost entries until the next refresh tick. Best-effort; logged
-///    on failure but doesn't gate cleanup success.
-///
-/// The DB cascade (`series::remove`) is **not** part of this helper —
-/// callers run it after this returns, ordered last because it's the
-/// irreversible step.
-///
-/// [`crud::remove_series`]: super::crud::remove_series
-/// [`bulk::delete_one_series`]: super::bulk
+/// The row is not removed here: callers do that last
+/// ([`remove_series_row`]), since it is the irreversible step.
 pub async fn cleanup_series_files(
     state: &AppState,
     series_id: i64,
@@ -168,12 +107,9 @@ pub async fn cleanup_series_files(
     .await
 }
 
-/// The same cleanup for a series that stays in the library (the bulk
-/// delete's "Delete files" without "Remove from Ryokan"): its downloads
-/// and its folder go, its grab rows are kept and marked `removed`
-/// (`grabbed_torrents::mark_live_removed_for_series`), so the series
-/// keeps its history and its blocklist. The caller clears the episode
-/// tags afterwards.
+/// The same cleanup for a series that stays in the library: its grab
+/// rows are kept, the live ones marked `removed`, so its history and
+/// blocklist survive. The caller clears the episode tags afterwards.
 pub async fn cleanup_series_files_keeping_series(
     state: &AppState,
     series_id: i64,
@@ -194,24 +130,15 @@ pub async fn cleanup_series_files_keeping_series(
     .await
 }
 
-/// The removal's last step, after [`cleanup_series_files`] when the
-/// files go too: the series' row, through
-/// `series::remove_listing_live_grabs`, and what the row's cascade
-/// would otherwise leave behind in a download client.
+/// The removal's last step: the series' row
+/// (`series::remove_listing_live_grabs`), plus what its cascade would
+/// leave behind in a download client. Use this, never `series::remove`.
 ///
-/// * A grab recorded after the cleanup listed the series' downloads (a
-///   search that was still running, a click in another tab) is live at
-///   this point. With `downloads_too` it is taken out of its client by
-///   the cleanup's own rules (seed rules honored, a hash another series
-///   downloads left alone). Without, the downloads were the user's to
-///   keep, and they stay.
-/// * An open file picker for the series (`pending_grabs`) is closed the
-///   way its own cancel closes it: the paused torrent goes when the
-///   preview added it and it is not a recorded grab, and the row is
-///   dropped. Left open, its Confirm resumed the torrent, could not
-///   record a grab for a series that was gone, and answered OK.
-///
-/// Callers use this in place of `series::remove`.
+/// * A grab recorded after the cleanup listed the downloads (a search
+///   still running, another tab) is live now. With `downloads_too` it is
+///   removed by the cleanup's rules; without, it stays.
+/// * An open file picker for the series is cancelled as its own cancel
+///   would, or its Confirm resumes a torrent for a series that is gone.
 pub async fn remove_series_row(
     state: &AppState,
     series_id: i64,
@@ -283,11 +210,9 @@ async fn close_open_pickers(state: &AppState, series_id: i64) {
 /// rows once their downloads are out of the client.
 #[derive(Clone, Copy)]
 enum GrabRows {
-    /// The series is being removed: drop them, nothing is left to own
-    /// them.
+    /// The series is being removed: drop them.
     Delete,
-    /// The series stays: keep them as history, the live ones marked
-    /// `removed`.
+    /// The series stays: keep them, the live ones marked `removed`.
     MarkRemoved,
 }
 
@@ -308,26 +233,19 @@ async fn cleanup_files(
         jellyfin_status: "skipped",
     };
 
-    // An import under way files into the folder this would take from
-    // under it, and none begins until this is done.
+    // Refused while an import files into this folder; no import begins
+    // until this is done.
     let _deleting = crate::services::post_processing::deletes_files_of(series_id)
         .ok_or_else(|| IMPORT_RUNNING.to_string())?;
 
-    // 1. Per-grab download client cleanup. List-grabs failure is the
-    //    one preflight DB error that bubbles to the caller; everything
-    //    after this point folds errors into the report. Per-row's
-    //    handler turns the bubble into a 500 + log row; bulk turns it
-    //    into a BulkFailure entry. Letting one failed-DB-list silently
-    //    skip cleanup would leave the user wondering why "Delete with
-    //    files" left their on-disk folder intact.
+    // 1. Downloads. Failing to list the grabs is the one error returned
+    //    to the caller; every later error goes into the report.
     let hashes = grabbed_torrents::get_all_for_series(&state.db, series_id)
         .await
         .map_err(|e| format!("list_grabbed_torrents: {e}"))?;
 
-    // What each grab imported from, and the files now in the series
-    // folder, read before the folder goes: a stamped source path is
-    // unlinked only when `sources_to_unlink` can show it still holds
-    // one of those files.
+    // Read before the folder goes: a stamped source path is unlinked
+    // only when it still holds one of the folder's files.
     let sources = grabbed_torrents::import_sources_for_series(&state.db, series_id)
         .await
         .unwrap_or_default();
@@ -346,19 +264,13 @@ async fn cleanup_files(
         if hash.is_empty() {
             continue;
         }
-        // Issue #28 — preserve PT seed rules across removal. A
-        // user wiping a series typically wants ratio policies
-        // honored; the `grabbed_torrents` row gets dropped below
-        // either way (delete_all_for_series), so the upgrade sweep
-        // can't re-grab the same hash.
+        // Seed rules outlive the removal: the torrent keeps seeding.
         if grabbed_torrents::respects_seed_rules(&state.db, hash).await {
             report.torrents_removed += 1;
             continue;
         }
-        // Every hash the series ever had used to be deleted with its
-        // data, including one another series now downloads (a cancelled
-        // grab here, re-grabbed there) or a batch that also feeds a
-        // sibling. That download is the other series' to remove.
+        // A download another series now uses (re-grabbed there, or a
+        // pack that feeds a sibling) is that series' to remove.
         if grabbed_torrents::hash_in_use_elsewhere(&state.db, hash, series_id, grab_id).await {
             tracing::info!(
                 grab_id,
@@ -377,12 +289,8 @@ async fn cleanup_files(
             Err(err) => report.torrent_failures.push(format!("{}: {}", hash, err)),
         }
 
-        // SAB stamped-source-path cleanup. Same rationale as
-        // `delete_episode_file`: the client's delete is unreliable
-        // for SAB jobs whose history `storage` field is the parent
-        // complete dir. Every stamped path of every grab the series
-        // ever had used to be unlinked here, a torrent's and a long
-        // removed grab's included, whatever the path held by then.
+        // SAB: the client's delete is unreliable when the job's `storage`
+        // is the parent complete dir. Only this grab's stamped paths.
         if let Some(stamped) = sources.iter().find(|s| s.grab_id == grab_id) {
             let safe = super::episodes::sources_to_unlink(state, stamped, &library).await;
             if !safe.is_empty() {
@@ -391,12 +299,9 @@ async fn cleanup_files(
         }
     }
 
-    // 2. Drop grabbed_torrents rows so they don't dangle, or, for a
-    //    series that stays, mark the live ones removed. A pack that
-    //    also feeds a sibling series was left in the client above; its
-    //    row goes to the sibling first, or the sibling's share of the
-    //    pack would have nothing left to import it. When that fails
-    //    the rows are left as they are.
+    // 2. Drop the rows, or mark the live ones removed. A pack that also
+    //    feeds a sibling hands its row to the sibling first, or nothing
+    //    would import the sibling's share. If that fails the rows stay.
     let cleared = match grabbed_torrents::hand_shared_grabs_to_siblings(&state.db, series_id).await
     {
         Ok(_) => match grab_rows {
@@ -413,16 +318,9 @@ async fn cleanup_files(
             .push(format!("clear grabbed_torrents: {}", err));
     }
 
-    // 3. Canonicalize+starts_with-gated folder removal. media_root is
-    //    None when the caller decided to skip filesystem cleanup
-    //    (config not loadable, or empty media_root). folder_name
-    //    being empty also short-circuits — we have no folder to
-    //    delete.
-    //
-    //    A folder another series row also names is kept: new rows get
-    //    their own folder, but two rows written before that rule can
-    //    share one, and recycling it would take the other series'
-    //    episodes. A failed lookup keeps it too.
+    // 3. The folder, behind the traversal guard. Skipped with no media
+    //    root or folder name. A folder another series also names (old
+    //    rows can share one) is kept, and so is one whose lookup failed.
     let other_owner: Result<Option<String>, String> = if folder_name.trim().is_empty() {
         Ok(None)
     } else {
@@ -461,17 +359,14 @@ async fn cleanup_files(
         let series_dir = std::path::Path::new(root).join(folder_name);
         match tokio::fs::canonicalize(root).await {
             Ok(media_root_canon) => match tokio::fs::canonicalize(&series_dir).await {
-                // Strictly inside the media root: a folder that resolves
-                // to the root itself (a `.` folder name, a symlink to the
-                // root) would take every series with it.
+                // Strictly inside: a folder resolving to the root itself
+                // would take every series with it.
                 Ok(series_canon)
                     if series_canon.starts_with(&media_root_canon)
                         && series_canon != media_root_canon =>
                 {
-                    // Recycle bin (#123): the folder moves into the bin
-                    // when one is configured; with no bin `recycle` does
-                    // the permanent `remove_dir_all` this branch used to
-                    // call directly, and an unwritable bin refuses (Err).
+                    // Into the bin when one is set; a permanent delete
+                    // when not. An unwritable bin refuses (Err).
                     match recycle::recycle(
                         &state.db,
                         recycle_bin_path,
@@ -525,7 +420,7 @@ async fn cleanup_files(
         }
     }
 
-    // 4. Nudge Jellyfin. Best-effort.
+    // 4. Media server rescan, best effort.
     let jellyfin_opt = state.jellyfin.read().await.clone();
     if let Some(jelly) = jellyfin_opt {
         report.jellyfin_status = match jelly.refresh_library().await {
@@ -651,10 +546,8 @@ mod tests {
         }
     }
 
-    /// A pack grabbed for series A that auto-expand also routes to
-    /// sibling B. Removing A deleted the one grab row, which was A's,
-    /// and B's route with it: the pack stayed in the client (B uses
-    /// it) with nothing left to import it for B.
+    /// A pack grabbed for A that auto-expand also routes to sibling B.
+    /// Removing A hands the grab row to B, so B's share still imports.
     #[tokio::test]
     async fn removing_a_packs_parent_series_keeps_the_siblings_share() {
         for delete_files in [true, false] {
@@ -713,10 +606,9 @@ mod tests {
         }
     }
 
-    /// Mark failed with its blocklist box unticked leaves the grab
-    /// `removed` and its torrent in the client. Removing the series with
-    /// its files asks for the downloads that can still be there, and
-    /// took `removed` for gone.
+    /// A grab marked failed without blocklisting is `removed` with its
+    /// torrent still in the client: removing the series with its files
+    /// deletes that download too.
     #[tokio::test]
     async fn a_download_given_up_with_mark_failed_goes_with_the_series() {
         let db = in_memory_pool().await;
@@ -732,8 +624,8 @@ mod tests {
                 .unwrap();
         };
         given_up("hash-given-up", 1).await;
-        // This one was grabbed again and cancelled, which took the
-        // download out: what has the hash by now is not Ryokan's.
+        // Grabbed again and cancelled since: whatever holds the hash now
+        // is not Ryokan's.
         given_up("hash-cancelled-since", 2).await;
         let again =
             seed_grabbed_torrent(&db, series, "hash-cancelled-since", "[G] Again", &[2]).await;
@@ -747,9 +639,8 @@ mod tests {
         assert_eq!(client.deletes(), vec!["hash-given-up".to_string()]);
     }
 
-    /// The other half of the hand-over: the files that were the
-    /// removed series' are nobody's now, and the import must not file
-    /// them under the sibling.
+    /// After the hand-over, the removed series' files are nobody's: the
+    /// import must not file them under the sibling.
     #[tokio::test]
     async fn a_handed_over_grab_says_its_unrouted_files_are_nobodys() {
         let db = in_memory_pool().await;
@@ -771,11 +662,8 @@ mod tests {
         assert!(!grabbed_torrents::imports_routed_files_only(&db, plain).await);
     }
 
-    /// A grab between its row and its client's answer when the series
-    /// is removed with its files. The removal listed the series'
-    /// downloads, deleted its rows, and the release then arrived in
-    /// the client with no row and no series: never imported, never
-    /// cleaned up.
+    /// A grab still waiting on its client when the series is removed with
+    /// its files must not land in the client with no row and no series.
     #[tokio::test]
     async fn a_grab_being_sent_while_its_series_is_removed_is_not_left_in_the_client() {
         let db = in_memory_pool().await;
@@ -820,10 +708,8 @@ mod tests {
         );
     }
 
-    /// The picker was open for a release of the series (a paused
-    /// preview torrent, a `pending_grabs` row). The removal knew
-    /// neither; Confirm then resumed the torrent, could not record the
-    /// grab, and answered OK.
+    /// A picker open for the series (a paused preview torrent and its
+    /// `pending_grabs` row) is closed by the removal.
     #[tokio::test]
     async fn removing_a_series_closes_its_open_file_picker() {
         for delete_files in [true, false] {

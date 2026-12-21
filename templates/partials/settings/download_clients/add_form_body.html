@@ -1,16 +1,12 @@
 {% import "ui.html" as ui %}
-{# The dialog's body for adding a download client. Returned by `GET
-   /api/download-clients/add-form`, and rendered with the section so
-   the dialog opens without a request; it is the whole content of
-   `#dc-modal-body`.
+{# The Add download client dialog's body (`GET /api/download-clients/add-form`,
+   also rendered with the section so the dialog opens without a request).
 
-   A row a setting (`dialog-rows`, forms.css). What differs by the
-   client's type (the URL's example, whether there is a username, what
-   the secret and the category are called, the line under each) is
-   rendered for qBittorrent, the type the list opens on, and rewritten
-   from the picked `<option>` when the type changes (`applyDcKindCopy`,
-   settings.js). Its one copy is `copy_for_kind` in the handler. Keep
-   in step with edit_form_body.html. #}
+   What differs by client type (URL example, username, the secret's and
+   category's names, hints) is rendered for qBittorrent, the type the list opens
+   on, and rewritten from the picked `<option>` on change (`applyDcKindCopy`,
+   settings.js). The copy lives in `copy_for_kind`. Keep in step with
+   edit_form_body.html. #}
 {% let copy = crate::handlers::settings::download_clients::copy_for_kind("qbittorrent") %}
 <form method="post" action="/settings/download-clients/upsert"
       class="dc-modal-form"
@@ -24,8 +20,8 @@
         </div>
         <div class="form-group">
             <label for="dc-add-kind">Type</label>
-            {# `data-dc-kind-select` is how settings.js finds the list
-               in either form. #}
+            {# `data-dc-kind-select` is how settings.js finds the list in either
+               form. #}
             <select id="dc-add-kind" name="kind" data-dc-kind-select>
                 {%- let dc_selected_kind = "qbittorrent" %}
                 {% include "partials/settings/download_clients/kind_options.html" %}
@@ -36,9 +32,8 @@
             <input id="dc-add-url" type="url" name="url" required placeholder="{{ copy.url_placeholder }}" data-dc-url-input>
             <span class="form-hint" data-dc-url-hint>{{ copy.url_hint }}</span>
         </div>
-        {# Not every client has a username: Deluge signs in by password
-           alone and SABnzbd by its API key, which the password field
-           then holds. #}
+        {# Deluge signs in by password alone and SABnzbd by its API key, which
+           the password field then holds. #}
         <div class="form-group" data-dc-username-group{% if !copy.username_visible %} style="display:none"{% endif %}>
             <label for="dc-add-username">Username</label>
             <input id="dc-add-username" type="text" name="username" autocomplete="off">
@@ -46,9 +41,9 @@
         </div>
         <div class="form-group">
             <label for="dc-add-password" data-dc-password-label>{{ copy.password_label }}</label>
-            {# Write-only (`handlers::secret_field`): the saved value
-               never reaches the page. Blank keeps it while the URL
-               keeps its host; Clear posts the clear sentinel. #}
+            {# Write-only (`handlers::secret_field`): blank keeps the saved
+               value while the URL keeps its host; Clear posts the clear
+               sentinel. #}
             <input id="dc-add-password" type="{{ copy.password_type }}" name="password" autocomplete="new-password" data-dc-password-input>
             <span class="form-hint" data-dc-password-hint>{{ copy.password_hint }}</span>
         </div>
@@ -66,10 +61,9 @@
             {% call ui::setting_row("Enabled", "Off, nothing is sent to it and its downloads are not imported.") %}
                 <input type="checkbox" name="enabled" checked>
             {% endcall %}
-            {# Ticked when no client of the protocol is the default
-               yet: the torrent side here, since the form opens on
-               qBittorrent, and again when the type changes
-               (settings.js). #}
+            {# Ticked when the protocol has no default client yet: torrent here,
+               since the form opens on qBittorrent, and checked again on a type
+               change (settings.js). #}
             {% call ui::setting_row("Default client", "Takes grabs from indexers with no client of their own. Torrent and usenet each have one.") %}
                 <input type="checkbox" name="is_default"
                        {% if first_torrent_client %}checked{% endif %}
@@ -77,9 +71,8 @@
                        data-first-torrent="{% if first_torrent_client %}1{% else %}0{% endif %}"
                        data-first-usenet="{% if first_usenet_client %}1{% else %}0{% endif %}">
             {% endcall %}
-            {# Usenet only: no torrent client reports a download as
-               failed, so the box does nothing there. Hidden, it is
-               still sent, and keeps what was saved. Not the last
+            {# Usenet only: no torrent client reports a download as failed.
+               Hidden, it still posts and keeps what was saved. Not the last
                row: the last one has no room under it. #}
             <div data-dc-remove-failed style="display:none">
             {% call ui::setting_row("Remove failed downloads", "Removes a download the client reports as failed, files included. The release is blocklisted either way.") %}
@@ -92,8 +85,7 @@
         </div>
     </div>
     <div class="modal-footer">
-        {# Test answers with no body: an `HX-Trigger` header raises
-           the toast. #}
+        {# Test answers with no body; an `HX-Trigger` header raises the toast. #}
         <button type="button" class="btn btn-secondary"
                 hx-post="/api/download-clients/test"
                 hx-include="closest form"

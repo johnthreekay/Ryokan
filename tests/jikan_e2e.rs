@@ -1,23 +1,6 @@
-//! Wiremock coverage for `services::jikan`. Inline tests already pin
-//! the small pure helpers (URL parsing, label normalization, etc.); a
-//! handful of network-bound endpoints make up the rest of the surface.
-//! This file fills them in via a wiremock server pointed at by
-//! `JIKAN_API_BASE`.
-//!
-//! Same env-var serializer pattern as `tests/external_sync_e2e.rs` and
-//! `tests/metadata_sync_e2e.rs` — each integration test crate is its
-//! own process, so cross-binary races are impossible; within-binary
-//! tests share an `ENV_LOCK` mutex so the env-var write doesn't race.
-//!
-//! What's covered:
-//!   * `search_anime(query)` — happy 200 + a mapped `AnimeEntry`,
-//!     score round-trip from MAL's 0-10 scale to AL's 0-100.
-//!   * `search_anime` empty-query short-circuit (no HTTP call).
-//!   * `search_anime` 429 → cooldown set + Err.
-//!   * `get_anime_detail(mal_id)` — `/anime/{id}/full` happy path.
-//!   * `get_anime_detail` 5xx → Err.
-//!   * `get_anime_detail_cached` cache hit short-circuits a second
-//!     network request.
+//! Wiremock coverage for the network-bound parts of `services::jikan`,
+//! pointed at by `JIKAN_API_BASE`. Tests hold `ENV_LOCK` while they set
+//! the variable.
 
 use ryokan::services::jikan;
 use serde_json::json;
@@ -28,8 +11,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-/// Minimal Jikan v4 search response — only the fields the parser
-/// reads. Matches `services::jikan::AnimeSearchItem` shape.
+/// Minimal Jikan v4 search response: only the fields the parser reads.
 fn search_response(mal_id: i64, title: &str, score: f64) -> serde_json::Value {
     json!({
         "data": [{
@@ -141,22 +123,16 @@ async fn search_anime_returns_mapped_entries_on_200() {
         .expect("search should succeed");
     assert_eq!(results.len(), 1);
     let entry = &results[0];
-    // MAL id is stored as a NEGATIVE id_anilist sentinel for
-    // Jikan-fallback entries — guards against the AL-keyed query
-    // paths accidentally pulling them in. CLAUDE.md: "When a series
-    // is added via the Jikan fallback ... `series.anilist_id =
-    // -mal_id`."
+    // A MAL-sourced entry's id is `-mal_id`, so AniList-keyed paths
+    // (which filter `id > 0`) skip it.
     assert_eq!(entry.id, -20);
     assert_eq!(entry.id_mal, Some(20));
     assert_eq!(entry.title_english, "Naruto");
     assert_eq!(entry.format, "TV");
-    // 7.95 × 10 → round → 80 (AL's 0-100 scale).
+    // 7.95 on MAL's 0-10 scale is 80 on AniList's 0-100.
     assert_eq!(entry.average_score, Some(80));
-    // Source label distinguishes Jikan-sourced rows in callers.
     assert_eq!(entry.source, "mal");
-    // The year a search result carries reaches the entry: the Add New
-    // page names the series folder from it (`{series.year}`, and the
-    // year that tells two same-titled series apart).
+    // The Add New page names the series folder from the year.
     assert_eq!(entry.season_year, Some(2020));
 
     unsafe {
@@ -167,10 +143,7 @@ async fn search_anime_returns_mapped_entries_on_200() {
 
 #[tokio::test]
 async fn search_anime_empty_query_returns_empty_without_http_call() {
-    // No mock; if the handler tried to make a request it would
-    // resolve to whatever JIKAN_API_BASE is set to (could leak from
-    // another test) and probably fail. The `if query.is_empty()`
-    // guard at the top must short-circuit before the URL is built.
+    // No mock: an empty query returns before any request is built.
     let _gate = ENV_LOCK.lock().await;
     jikan::reset_state_for_tests().await;
 
@@ -182,10 +155,8 @@ async fn search_anime_empty_query_returns_empty_without_http_call() {
 
 #[tokio::test]
 async fn search_anime_429_sets_cooldown_and_subsequent_call_short_circuits() {
-    // Pin the rate-limit cascade guard: after a 429, the next call
-    // must not re-hit Jikan. CLAUDE.md: "Prevents the 'AL 429 →
-    // Jikan 429' cascade that drains Jikan's budget whenever
-    // AniList enters its cooldown window."
+    // After a 429 the next call must not hit Jikan again until the
+    // cooldown ends.
     let _gate = ENV_LOCK.lock().await;
     jikan::reset_state_for_tests().await;
 
@@ -242,10 +213,8 @@ async fn get_anime_detail_returns_animedetail_on_200() {
     assert_eq!(detail.title_english, "Detail Show");
     assert_eq!(detail.format, "TV");
     assert_eq!(detail.episodes, Some(12));
-    // 8.5 → round → 9 (AL's 0-100 column on `AnimeDetail` stores
-    // the rounded MAL score, distinct from search_anime's ×10
-    // mapping). The struct's `score_is_ten_point` flag flips true
-    // so renderers downstream pick the right divisor.
+    // A detail keeps MAL's 0-10 score, rounded (unlike `search_anime`'s
+    // ×10), and `score_is_ten_point` tells renderers which scale it is.
     assert_eq!(detail.average_score, Some(9));
     assert!(detail.score_is_ten_point);
     assert_eq!(detail.season, "SPRING");
@@ -284,10 +253,8 @@ async fn get_anime_detail_returns_err_on_5xx() {
 
 #[tokio::test]
 async fn get_anime_detail_cached_short_circuits_second_call() {
-    // Pin the in-memory cache: the second get_anime_detail_cached
-    // call must hit the cache and not the wiremock. We assert this
-    // by `expect(1)` on the mock — wiremock fails the test if a
-    // second request lands.
+    // The second call is served from memory: `expect(1)` fails the test
+    // on a second request.
     let _gate = ENV_LOCK.lock().await;
     jikan::reset_state_for_tests().await;
 
@@ -305,7 +272,6 @@ async fn get_anime_detail_cached_short_circuits_second_call() {
     let first = jikan::get_anime_detail_cached(777).await.expect("first");
     assert_eq!(first.title_english, "Cached");
     let second = jikan::get_anime_detail_cached(777).await.expect("second");
-    // Same payload — proves the cache served it.
     assert_eq!(second.id_mal, Some(777));
 
     unsafe {
@@ -314,7 +280,7 @@ async fn get_anime_detail_cached_short_circuits_second_call() {
     jikan::reset_state_for_tests().await;
 }
 
-// ── episode cache: failures are not negative-cached (#235) ────────
+// ── episode cache: failures are not negative-cached ───────────────
 
 use ryokan::test_support::in_memory_pool;
 
@@ -328,10 +294,9 @@ async fn episode_cache_rows(db: &sqlx::SqlitePool, mal_id: i64) -> Vec<(i32, Str
 
 #[tokio::test]
 async fn fetch_episode_titles_does_not_cache_a_failed_fetch() {
-    // A 5xx used to be cached as the 7-day `__RYOKAN_EMPTY__` sentinel,
-    // which handed the series to the Kitsu title fallback until the
-    // TTL lapsed (#235). The failure must leave no row so the next
-    // call asks again.
+    // A 5xx leaves no row (not the 7-day `__RYOKAN_EMPTY__` sentinel,
+    // which would hand the series to the Kitsu fallback for a week), so
+    // the next call asks again.
     let _gate = ENV_LOCK.lock().await;
     jikan::reset_state_for_tests().await;
     let mock = MockServer::start().await;
@@ -390,8 +355,8 @@ async fn fetch_episode_titles_does_not_cache_a_failed_fetch() {
 
 #[tokio::test]
 async fn fetch_episode_titles_still_negative_caches_a_real_empty_list() {
-    // The sentinel keeps its job for the case it was built for: MAL
-    // has no episode list. One request, then the cache answers.
+    // The sentinel is for MAL having no episode list: one request, then
+    // the cache answers.
     let _gate = ENV_LOCK.lock().await;
     jikan::reset_state_for_tests().await;
     let mock = MockServer::start().await;
@@ -452,8 +417,7 @@ async fn fetch_episode_titles_skips_the_request_during_cooldown_without_caching(
     assert!(jikan::fetch_episode_titles(&db, 125).await.is_empty());
     assert!(episode_cache_rows(&db, 125).await.is_empty());
     // The cooldown skip stays off System → Logs: the 429 that armed it
-    // was the event, one line per series for the rest of the window is
-    // noise.
+    // was the event, and a line per series after it is noise.
     let jikan_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE category = 'jikan'")
         .fetch_one(&db)
         .await
@@ -468,7 +432,7 @@ async fn fetch_episode_titles_skips_the_request_during_cooldown_without_caching(
 
 #[tokio::test]
 async fn get_anime_titles_makes_one_request_and_no_relation_fetches() {
-    // #303's weekly title refresh for a split MAL entry: one `/anime/{id}`
+    // The weekly title refresh for a split MAL entry: one `/anime/{id}`
     // request, never `/full` (whose relations cost up to eight more
     // requests 500 ms apart). `expect` fails the test on any other call.
     let _gate = ENV_LOCK.lock().await;
@@ -600,9 +564,9 @@ async fn seed_episode_cache(db: &sqlx::SqlitePool, mal_id: i64, count: i32) {
 
 #[tokio::test]
 async fn a_finished_entry_with_a_short_cached_list_sends_no_request() {
-    // MAL lists 14 episodes of Haruhi 2009 where AniList counts 28. The
-    // count check failed on every visit, so each metadata sweep fetched
-    // the list again and walked the sequel chain, for the same 14.
+    // MAL lists 14 episodes of Haruhi 2009 where AniList counts 28. A
+    // finished entry's short list is its list: checking the count would
+    // refetch it (and walk the sequel chain) on every sweep.
     let _gate = ENV_LOCK.lock().await;
     jikan::reset_state_for_tests().await;
     let mock = MockServer::start().await;

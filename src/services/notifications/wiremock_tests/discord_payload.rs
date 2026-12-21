@@ -1,11 +1,5 @@
-//! Discord wire-path payload assertions. Verifies that the JSON
-//! body received by the receiver matches the documented Discord
-//! embed schema. Payload-shape unit tests in `discord.rs::tests`
-//! cover the pure-function `build_payload` shape; this layer
-//! catches regressions in the actual POST round-trip — e.g., a
-//! reqwest version that started re-serializing JSON in a way that
-//! altered key order, or a future `WEBHOOK_HTTP_CLIENT` setting
-//! that accidentally added a body-modifying interceptor.
+//! The Discord body as the receiver gets it, checked against Discord's
+//! embed schema. `discord.rs`'s own tests cover `build_payload`.
 
 use crate::services::notifications::NotificationProvider;
 use crate::services::notifications::discord::DiscordProvider;
@@ -71,9 +65,6 @@ async fn payload_carries_username_and_embed_envelope() {
 
 #[tokio::test]
 async fn allowed_mentions_parse_is_empty_array_on_the_wire() {
-    // Belt-and-braces: the unit test pins this in build_payload,
-    // and this wire-level test pins that the post round-trip
-    // doesn't introduce a transformation that strips it.
     let server = MockServer::start().await;
     let provider = make_provider(&server).await;
     let body = capture_body(&server, &provider).await;
@@ -88,8 +79,7 @@ async fn allowed_mentions_parse_is_empty_array_on_the_wire() {
 
 #[tokio::test]
 async fn release_title_with_at_everyone_does_not_change_allowed_mentions_on_wire() {
-    // Parametrized regression check: malicious release-title
-    // content must not affect the wire-level allowed_mentions.
+    // A release title can't widen `allowed_mentions`.
     let cases = [
         "@everyone get this",
         "@here grab this",

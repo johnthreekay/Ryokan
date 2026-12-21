@@ -1,10 +1,5 @@
-//! Pure-helper coverage for the Sonarr shim — `ratings_from_score`
-//! and `map_status` are tiny but load-bearing. Both feed every series
-//! payload Seerr sees. A wrong rating denominator (Sonarr expects
-//! 0-10, AL is 0-100) flashes an obviously-broken score in the
-//! Seerr UI; a wrong `map_status` value silently corrupts Seerr's
-//! "show ended" detection so finished anime never get marked as
-//! such on its dashboard.
+//! `ratings_from_score` and `map_status`, which feed every series payload
+//! Seerr sees. A wrong `map_status` breaks Seerr's "ended" detection.
 
 use crate::handlers::sonarr_compat::helpers::{map_status, ratings_from_score};
 
@@ -12,8 +7,7 @@ use crate::handlers::sonarr_compat::helpers::{map_status, ratings_from_score};
 
 #[test]
 fn ratings_from_score_none_renders_zeroed() {
-    // The "metadata never refreshed" shape — Sonarr itself emits
-    // this for new entries, so Seerr handles it cleanly.
+    // Sonarr sends this shape for new entries.
     let r = ratings_from_score(None);
     assert_eq!(r.votes, 0);
     assert_eq!(r.value, 0.0);
@@ -21,20 +15,15 @@ fn ratings_from_score_none_renders_zeroed() {
 
 #[test]
 fn ratings_from_score_zero_or_negative_renders_zeroed() {
-    // AL emits `averageScore: null` as Some(0) after our parser's
-    // `unwrap_or(0)` fallback. Treat both 0 and the (theoretically
-    // impossible) negative case as "no rating" rather than letting
-    // a 0.0 value rendered in Seerr suggest a real bottom-of-scale
-    // score.
+    // 0 (AniList's null after the parser's default) and negatives read as
+    // no rating, not a real bottom score.
     assert_eq!(ratings_from_score(Some(0)).value, 0.0);
     assert_eq!(ratings_from_score(Some(-5)).value, 0.0);
 }
 
 #[test]
 fn ratings_from_score_divides_by_ten_for_zero_to_ten_scale() {
-    // AL: 0-100 integer. Sonarr/Seerr: 0-10 float. Pin the
-    // denominator at 10 — a regression that drops the divisor would
-    // produce visibly broken 8500-style ratings in Seerr.
+    // AniList 0-100 to Sonarr 0-10.
     assert_eq!(ratings_from_score(Some(85)).value, 8.5);
     assert_eq!(ratings_from_score(Some(100)).value, 10.0);
     assert_eq!(ratings_from_score(Some(1)).value, 0.1);
@@ -42,9 +31,7 @@ fn ratings_from_score_divides_by_ten_for_zero_to_ten_scale() {
 
 #[test]
 fn ratings_from_score_votes_always_zero() {
-    // We don't have a vote count from AL/MAL that maps cleanly to
-    // Sonarr's notion. 0-with-a-non-zero-value is the shape Sonarr
-    // itself emits for unrated newer entries, so Seerr handles it.
+    // Neither provider has a vote count that maps onto Sonarr's.
     for s in [None, Some(0), Some(50), Some(100)] {
         assert_eq!(ratings_from_score(s).votes, 0, "score {:?}", s);
     }
@@ -54,19 +41,14 @@ fn ratings_from_score_votes_always_zero() {
 
 #[test]
 fn map_status_releasing_to_continuing() {
-    // AL's "RELEASING" + "NOT_YET_RELEASED" both map to Sonarr's
-    // "continuing" — the show is still emitting episodes from
-    // Sonarr's POV.
+    // Still airing or not started: "continuing" to Sonarr.
     assert_eq!(map_status("RELEASING"), "continuing");
     assert_eq!(map_status("NOT_YET_RELEASED"), "continuing");
 }
 
 #[test]
 fn map_status_finished_to_ended() {
-    // AL's "FINISHED" / "FINISHED_AIRING" / "CANCELLED" all map to
-    // Sonarr's "ended". Cancelled is bundled with finished because
-    // Sonarr has no separate concept for canceled-mid-air; both
-    // mean "no more episodes coming."
+    // Sonarr has no "cancelled", so it is "ended" like finished.
     assert_eq!(map_status("FINISHED"), "ended");
     assert_eq!(map_status("FINISHED_AIRING"), "ended");
     assert_eq!(map_status("CANCELLED"), "ended");
@@ -74,19 +56,15 @@ fn map_status_finished_to_ended() {
 
 #[test]
 fn map_status_is_case_insensitive() {
-    // The AL parser sometimes lower-cases the status field on
-    // negative-id (Jikan-fallback) rows. Pin the case-insensitivity
-    // so a parser tweak doesn't silently break the mapping.
+    // Statuses are matched case-insensitively.
     assert_eq!(map_status("releasing"), "continuing");
     assert_eq!(map_status("Finished"), "ended");
 }
 
 #[test]
 fn map_status_unknown_defaults_to_continuing() {
-    // Defensive default — better to mark an unknown status as
-    // "continuing" (Sonarr keeps watching) than as "ended" (Sonarr
-    // stops monitoring entirely). New AL status variants get a
-    // safe landing without a code change.
+    // Unknown statuses read as "continuing": "ended" would stop Sonarr
+    // clients from expecting episodes.
     assert_eq!(map_status("HIATUS"), "continuing");
     assert_eq!(map_status(""), "continuing");
 }
@@ -106,11 +84,8 @@ mod stub_series {
 
     #[test]
     fn stub_path_falls_back_to_media_unknown_when_root_empty() {
-        // Stub is the fallback we hand back to Seerr when anibridge
-        // can't resolve a TVDB id; the path must still look plausible
-        // so Seerr's add-step doesn't bail. Empty media_root falls
-        // back to "/media/Unknown" rather than producing an
-        // empty-string path.
+        // The stub must look plausible so Seerr's add step goes on; an
+        // empty media root gives "/media/Unknown", not an empty path.
         let s = build_stub_series(12345, &cfg(""));
         assert_eq!(s.path, "/media/Unknown");
         assert_eq!(s.tvdb_id, 12345);
@@ -211,8 +186,7 @@ mod from_tracked {
     async fn build_from_tracked_uses_romaji_when_title_blank() {
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 1, "Show Title").await;
-        // Force `title` blank so the fallback branch fires; seed_series
-        // wrote it non-empty by default.
+        // A blank title, so the fallback branch runs.
         sqlx::query("UPDATE series SET title = '' WHERE id = ?")
             .bind(series_id)
             .execute(&db)
@@ -232,7 +206,6 @@ mod from_tracked {
         assert_eq!(out.tmdb_id, 7777, "the TMDB id has its own field");
         assert!(out.monitored);
         assert_eq!(out.seasons.len(), 1);
-        // No detail provided ⇒ rating zero.
         assert_eq!(out.ratings.value, 0.0);
         // Empty media_root falls back to "/media/<folder>".
         assert!(out.path.starts_with("/media/"));
@@ -251,16 +224,14 @@ mod from_tracked {
             tmdb_id: 0,
         };
         let out = build_sonarr_series_from_tracked(&db, &row, Some(&detail), ids, &cfg).await;
-        // 0-100 ÷ 10 = 9.0 (Sonarr's 0-10 scale).
         assert_eq!(out.ratings.value, 9.0);
     }
 
     #[tokio::test]
     async fn the_file_count_is_the_series_own_episodes() {
-        // f25: 14 files of 12 episodes, 116.67 percent: a merged
-        // `Season 02`, a second file for an episode and an `S01E13` OVA
-        // all counted. Seerr compares the two numbers to call a season
-        // available.
+        // 14 files of 12 episodes (a merged `Season 02`, a second file for
+        // an episode, an `S01E13` OVA) must count 12, not 14: Seerr compares
+        // the two numbers to call a season available.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 4, "Show").await;
         // Refreshed, with nothing before it: a first season.
@@ -331,8 +302,8 @@ mod from_tracked {
 
     #[tokio::test]
     async fn build_from_tracked_unmonitored_when_monitor_mode_is_none() {
-        // monitor_mode = "none" must propagate into the SonarrSeries
-        // root + season `monitored` flags so Seerr's UI mirrors it.
+        // monitor_mode "none" reaches the series and season `monitored`
+        // flags.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 3, "Show").await;
         sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE id = ?")
@@ -380,9 +351,8 @@ mod from_search {
 
     #[tokio::test]
     async fn build_from_search_with_no_db_series_uses_zero_id_and_monitored_default() {
-        // Lookup path before the user adds the show: id=0, default
-        // monitored=true, no on-disk file count. Title slug encodes
-        // the AL id so it survives renames.
+        // Before an add: id 0, monitored, no file count. The title slug
+        // carries the AniList id so it survives renames.
         let db = crate::test_support::in_memory_pool().await;
         let cfg = Config::default();
         let ids = crate::handlers::sonarr_compat::helpers::ShimIds {
@@ -400,16 +370,13 @@ mod from_search {
         assert_eq!(out.tvdb_id, 9001);
         assert_eq!(out.year, 2023);
         assert_eq!(out.ratings.value, 7.5);
-        // Empty media_root → /media/<sanitized-folder>.
         assert!(out.path.starts_with("/media/"));
     }
 
     #[tokio::test]
     async fn build_from_search_clean_title_strips_non_alphanumeric() {
-        // `clean_title` is a normalized search key — punctuation and
-        // spaces drop out, case folds to lowercase. Pin so a future
-        // tweak to the regex doesn't accidentally start carrying
-        // diacritics through.
+        // `clean_title` is a search key: punctuation and spaces dropped,
+        // lowercased.
         let db = crate::test_support::in_memory_pool().await;
         let cfg = Config::default();
         let ids = crate::handlers::sonarr_compat::helpers::ShimIds {
@@ -433,15 +400,11 @@ mod lookup {
 
     #[tokio::test]
     async fn lookup_returns_stub_when_anibridge_has_no_mapping_for_tvdb_id() {
-        // Empty anibridge cache (tests don't load the real mappings)
-        // guarantees the no-mapping branch fires. Sonarr/Seerr gets
-        // the `TVDB:<id>` stub series back so the connection-test +
-        // add-step flow can still proceed; the real resolution
-        // happens later via title-search.
+        // Tests load no mappings, so the stub comes back and Seerr's add
+        // step can go on to the title search.
         let state = build_test_app_state(in_memory_pool().await, None);
         let cfg = Config::default();
-        // 0 is a deliberately-impossible TVDB id; even the seeded
-        // mappings (if any) won't match it.
+        // 0 is never a TVDB id.
         let result = lookup_by_external_id(&state, &cfg, 0).await.expect("Ok");
         let body = result.0;
         assert_eq!(body.len(), 1);

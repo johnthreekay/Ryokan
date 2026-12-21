@@ -1,13 +1,6 @@
-//! First-run gate coverage — the `/setup` page and `login_page`'s
-//! redirect-to-setup behavior before any user exists. Runs against
-//! the actual handlers through `handler_router` so the middleware
-//! ordering (setup-vs-login redirect chain) is exercised end-to-end.
-//!
-//! Design invariant: Ryokan never deletes the admin account. Once
-//! `users_exist` flips true the login page renders the form; until
-//! then every authed path redirects to `/setup` and `/login` itself
-//! forwards to `/setup` so a clean-install browser lands on the
-//! account-creation form instead of a login form it can't submit.
+//! The first-run gate through `handler_router`: until an account exists,
+//! protected paths and `/login` redirect to `/setup`; after, `/setup`
+//! redirects to `/login`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,11 +13,7 @@ use crate::test_support::{
     build_test_app_state, handler_router, in_memory_pool, logged_in_session,
 };
 
-/// Override the `users_exist` cache to false so the test reflects a
-/// fresh-install state. The production cache flips true on the first
-/// successful `has_users()` read; tests need to force it back to
-/// false after calling `build_test_app_state` (which defaults it to
-/// true so most tests don't have to invent an authenticated session).
+/// A fresh install: `build_test_app_state` starts `users_exist` true.
 fn fresh_install_state(db: sqlx::SqlitePool) -> crate::AppState {
     let mut state = build_test_app_state(db, None);
     state.users_exist = Arc::new(AtomicBool::new(false));
@@ -139,14 +128,11 @@ async fn login_page_renders_when_users_exist() {
 
 #[tokio::test]
 async fn users_exist_atomic_promotes_on_first_protected_request() {
-    // Fresh-install (users_exist=false) state, but seed a user
-    // behind the cache so has_users() returns true when the
-    // middleware consults the DB. The middleware should promote the
-    // cache to true so subsequent calls skip the SELECT.
+    // A stale `users_exist = false` with a user in the table: the
+    // middleware promotes the cache.
     let db = in_memory_pool().await;
     let state = fresh_install_state(db.clone());
-    // Pre-create a user (bypassing `logged_in_session` because we
-    // want the cache in its stale=false state and no cookie).
+    // Not `logged_in_session`: no cookie wanted.
     crate::models::user::create_user(&db, "cache-test", "hunter2-cache-test")
         .await
         .unwrap();
@@ -155,10 +141,7 @@ async fn users_exist_atomic_promotes_on_first_protected_request() {
         "cache should start false"
     );
 
-    // Hit a protected endpoint. The middleware sees users_exist=false,
-    // falls through to the DB query which reports true, promotes the
-    // cache, then falls through to the session check which redirects
-    // the unauthenticated caller to /login (not /setup).
+    // Promoted, then the session check sends it to /login, not /setup.
     let app = handler_router(state.clone());
     let response = app
         .oneshot(
@@ -182,25 +165,14 @@ async fn users_exist_atomic_promotes_on_first_protected_request() {
     );
 }
 
-/// Regression: `/setup` POST must seed a default `config` row so the
-/// per-tab subform handlers (settings_general_submit /
-/// settings_quality_submit / settings_integrations_submit) don't bail
-/// with "No config row found — run /setup first." the very first time
-/// the user opens Settings → Connections after creating their account.
-///
-/// The pre-fix shape created the user + session and called it done;
-/// the user landed on Settings → Connections, edited Jellyfin, hit
-/// Save, and got an error message that contradicted the action they
-/// had just completed. The seed runs from `setup_submit` directly
-/// after `create_user` and writes only when no row exists, so a
-/// re-run after an auth reset can't clobber an already-saved config
-/// (`setup_after_an_auth_reset_keeps_the_settings`).
+/// `/setup` seeds a default `config` row: the per-tab Settings saves
+/// refuse to run without one.
 #[tokio::test]
 async fn setup_submit_seeds_default_config_row() {
     let db = in_memory_pool().await;
     let state = fresh_install_state(db.clone());
 
-    // Sanity check: no config row exists pre-setup.
+    // No row before setup.
     let pre = crate::models::config::get_config(&db).await.unwrap();
     assert!(
         pre.is_none(),
@@ -236,10 +208,7 @@ async fn setup_submit_seeds_default_config_row() {
         "a new account goes on to the library step"
     );
 
-    // Post-condition: the config row exists. We don't pin specific
-    // field values — `Config::default()` is the contract; this test
-    // is the gate that enforces "row exists at all" so the subform
-    // handlers can read it.
+    // That a row exists, not its values.
     let post = crate::models::config::get_config(&db).await.unwrap();
     assert!(
         post.is_some(),
@@ -247,10 +216,8 @@ async fn setup_submit_seeds_default_config_row() {
     );
 }
 
-/// Regression: after `RYOKAN_RESET_AUTH` wipes the account, `/setup`
-/// runs again with the settings still in place. The seed was an upsert
-/// of `Config::default()`, so setting up the new account reset every
-/// setting.
+/// After `RYOKAN_RESET_AUTH` wipes the account, `/setup` runs again with
+/// the settings in place, and must not reset them to defaults.
 #[tokio::test]
 async fn setup_after_an_auth_reset_keeps_the_settings() {
     let db = in_memory_pool().await;
@@ -288,12 +255,9 @@ async fn setup_after_an_auth_reset_keeps_the_settings() {
 
 // ─── concurrent /setup submissions ───────────────────────────────
 
-/// Regression: two `/setup` POSTs in flight at once used to both pass
-/// the `has_users` gate during the bcrypt hash and both insert, so a
-/// second admin with a different username slipped in next to the
-/// first. `create_first_user` makes the emptiness check part of the
-/// insert; exactly one submission wins and the other is sent to
-/// `/login`, whichever way the two interleave.
+/// Two `/setup` POSTs in flight both pass the `has_users` gate during the
+/// bcrypt hash. Exactly one account results, whichever way they
+/// interleave; the other is sent to `/login`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_setup_posts_create_exactly_one_account() {
     let db = in_memory_pool().await;
@@ -347,9 +311,8 @@ async fn concurrent_setup_posts_create_exactly_one_account() {
 
 #[tokio::test]
 async fn setup_refuses_a_username_that_is_huge_or_holds_control_characters() {
-    // Dogfood a1: a 1.5 MB username was stored, written to the log
-    // unsanitized (ESC and BEL included), and sent back with every
-    // System page.
+    // A huge or control-laden name would be stored, logged and shown on
+    // every System page.
     let long = "A".repeat(101);
     for username in [long.as_str(), "admin%1B%5B31m", "ad%07min"] {
         let db = in_memory_pool().await;

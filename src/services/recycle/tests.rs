@@ -1,7 +1,5 @@
-//! Recycle-bin service tests (#123). Everything runs against a
-//! `tempfile::TempDir`; the cross-filesystem path is exercised through the
-//! `force_copy` seam on `recycle_blocking` / `move_path` because a second
-//! filesystem isn't available in CI.
+//! Recycle-bin tests against a `TempDir`. The cross-filesystem path runs
+//! through the `force_copy` seam, since CI has no second filesystem.
 
 use super::helpers::{companions, is_valid_entry_id, move_path, verify_size, verify_tree_size};
 use super::*;
@@ -17,8 +15,7 @@ fn write(path: &Path, bytes: &[u8]) {
 }
 
 /// A series folder with one episode plus companions, and a sibling
-/// episode whose stem is a prefix-extension of the first (`E07` vs
-/// `E070`) so the companion sweep has something to get wrong.
+/// episode whose stem extends the first (`E07`, `E070`).
 fn seed_series(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let season = root.join("media").join("Show (2020)").join("Season 01");
     let video = season.join("Show - S01E07.mkv");
@@ -201,17 +198,14 @@ fn size_verification_catches_short_copies() {
     assert!(verify_tree_size(&s, &d).is_err());
 }
 
-/// Note: `RECYCLE_UNWRITABLE` is process-global, so the flag assertions
-/// here rely on nextest's process-per-test isolation (`cargo t`). Under
-/// plain `cargo test` another recycle test can race them; see
-/// tests/AGENTS.md on the runner difference.
+/// `RECYCLE_UNWRITABLE` is process-global, so the flag assertions rely on
+/// nextest's process per test. Plain `cargo test` can race them.
 #[tokio::test]
 async fn unwritable_bin_refuses_delete_sets_flag_and_next_success_clears_it() {
     let db = test_support::in_memory_pool().await;
     let tmp = tempfile::tempdir().unwrap();
     let (_season, video) = seed_series(tmp.path());
-    // A bin whose parent is a regular file can't be created by anyone,
-    // root included, so this stays deterministic in CI.
+    // A bin whose parent is a regular file can't be created, even by root.
     let blocker = tmp.path().join("blocker");
     write(&blocker, b"not a dir");
     let bad_bin = blocker.join("recycle");
@@ -268,7 +262,7 @@ fn forced_copy_path_leaves_no_tmp_and_moves_bytes() {
         .collect();
     assert_eq!(leftovers, vec!["file.mkv".to_string()]);
 
-    // Directory flavor: recursive copy through a tmp dir, then rename.
+    // Directory: recursive copy through a tmp dir, then rename.
     let sdir = tmp.path().join("series");
     write(&sdir.join("Season 01").join("ep.mkv"), b"ep");
     write(&sdir.join("poster.jpg"), b"p");
@@ -288,8 +282,7 @@ fn forced_copy_failure_leaves_nothing_at_destination() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("file.mkv");
     write(&src, b"payload");
-    // Destination parent is a file: the copy to `<dst>.ryokan-tmp` fails
-    // and the source must survive untouched.
+    // Destination parent is a file: the copy fails, the source survives.
     let blocker = tmp.path().join("blocker");
     write(&blocker, b"x");
     let dst = blocker.join("file.mkv");
@@ -405,7 +398,7 @@ async fn restore_conflict_and_missing_location_outcomes() {
         panic!("expected Recycled");
     };
 
-    // User re-grabbed: something is back at the original path.
+    // Something is back at the original path.
     write(&video, b"new grab");
     assert_eq!(
         restore(bin_s, &entry_id, media_root.to_str().unwrap())
@@ -420,7 +413,6 @@ async fn restore_conflict_and_missing_location_outcomes() {
         "entry must survive a refused restore"
     );
 
-    // Series root gone entirely.
     fs::remove_dir_all(tmp.path().join("media").join("Show (2020)")).unwrap();
     assert_eq!(
         restore(bin_s, &entry_id, media_root.to_str().unwrap())
@@ -449,9 +441,7 @@ async fn restore_series_folder_round_trips() {
     let media_root = tmp.path().join("media");
     let (_season, video) = seed_series(tmp.path());
     let series_root = tmp.path().join("media").join("Show (2020)");
-    // What Ryokan wrote for the media server goes with the folder and
-    // comes back with it: the series NFO, and Plex's file, whose name
-    // starts with a dot.
+    // The series NFO and Plex's dot-file go and come back with the folder.
     write(&series_root.join("tvshow.nfo"), b"<tvshow/>");
     write(&series_root.join(".plexmatch"), b"tmdbid: 1\n");
     let bin = tmp.path().join("recycle");
@@ -594,7 +584,7 @@ async fn list_entries_orders_newest_first_and_skips_broken_manifests() {
     let bin_s = bin.to_str().unwrap();
     seed_entry(bin, "2026-01-01", "aaaaaaaa", 1);
     seed_entry(bin, "2026-02-01", "bbbbbbbb", 1);
-    // Bump recycled_at on the second so ordering is by timestamp.
+    // Ordering is by recycled_at, not by name.
     let dir = bin.join("2026-02-01").join("bbbbbbbb");
     let mut m: RecycleManifest =
         serde_json::from_slice(&fs::read(dir.join(MANIFEST_FILE)).unwrap()).unwrap();
@@ -677,8 +667,7 @@ async fn restore_refuses_paths_outside_the_media_root() {
 
 #[tokio::test]
 async fn restore_refuses_a_manifest_naming_files_outside_the_entry() {
-    // The manifest is a file in the bin; only `original_path` used to be
-    // checked, so a planted `files` entry moved anything into the library.
+    // A planted `files` entry must not move anything into the library.
     let db = test_support::in_memory_pool().await;
     let tmp = tempfile::tempdir().unwrap();
     let (_season, video) = seed_series(tmp.path());
@@ -712,9 +701,8 @@ async fn restore_refuses_a_manifest_naming_files_outside_the_entry() {
 #[cfg(unix)]
 #[tokio::test]
 async fn restore_refuses_a_link_planted_in_the_entry() {
-    // A cross-filesystem restore copies with `fs::copy`, which follows a
-    // link: a recycled file swapped for a link to the key put the key's
-    // bytes into the library.
+    // A cross-filesystem restore's `fs::copy` follows a link, so a recycled
+    // file swapped for a link to the key would copy the key into the library.
     let db = test_support::in_memory_pool().await;
     let tmp = tempfile::tempdir().unwrap();
     let (_season, video) = seed_series(tmp.path());
@@ -753,11 +741,8 @@ async fn restore_refuses_a_link_planted_in_the_entry() {
 #[cfg(unix)]
 #[tokio::test]
 async fn restore_works_when_the_media_root_is_reached_through_a_link() {
-    // The delete handlers recycle the resolved path, so the manifest
-    // names the real folder, while the configured media root was the
-    // link (`/data/anime` -> a pool path). Restore compared the two as
-    // text and refused every entry as "outside the media root": no
-    // Undo, no Restore.
+    // The manifest names the resolved folder while the configured media
+    // root is the link: compared as text, every entry was outside the root.
     let db = test_support::in_memory_pool().await;
     let tmp = tempfile::tempdir().unwrap();
     let (_season, video) = seed_series(tmp.path());
@@ -789,10 +774,8 @@ async fn restore_works_when_the_media_root_is_reached_through_a_link() {
 
 #[test]
 fn another_video_is_never_a_companion() {
-    // Everything named `<stem>.` or `<stem>-` went with the episode,
-    // videos included: deleting episode 6 of a library kept under plain
-    // names took the `06.5` recap with it, and `S01E05` took the
-    // `S01E05-E06` file.
+    // Under plain names, episode 6 must not take the `06.5` recap, nor
+    // `S01E05` the `S01E05-E06` file.
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     for name in [
@@ -820,10 +803,9 @@ fn another_video_is_never_a_companion() {
 
 #[tokio::test]
 async fn restore_never_recreates_a_series_folder_that_is_gone() {
-    // An episode that sat directly in its series folder (no season
-    // folder). The "season folder was pruned" allowance looked one
-    // level up, found the media root, and made the folder of a series
-    // that was removed.
+    // An episode directly in its series folder: the pruned-season
+    // allowance must not find the media root one level up and recreate the
+    // removed series' folder.
     let db = test_support::in_memory_pool().await;
     let tmp = tempfile::tempdir().unwrap();
     let media_root = tmp.path().join("media");

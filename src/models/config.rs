@@ -3,89 +3,67 @@ use sqlx::{FromRow, SqlitePool};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Legacy single-client discriminator. Pre-multi-client routing
-    /// this picked which concrete `DownloadClient` impl `AppState`
-    /// initialized at startup. Today the multi-client pool reads from
-    /// the `download_clients` table instead (see `main.rs:529` and
-    /// `services::download_client::rebuild_clients_cache`); this field
-    /// is kept persisted only so the legacy Settings → Connections form
-    /// can round-trip a value during the migration window. Accepts
-    /// `"qbittorrent" | "deluge" | "transmission" | "rtorrent" | "sabnzbd"`;
-    /// unknown strings coerce to `qbittorrent` on save.
+    /// Legacy single-client choice. The client pool reads the
+    /// `download_clients` table instead; this only seeds that table's
+    /// default row on upgrade. One of `qbittorrent`, `deluge`,
+    /// `transmission`, `rtorrent`, `sabnzbd`; anything else is saved as
+    /// `qbittorrent`.
     pub active_client: String,
     pub qbit_url: String,
     pub qbit_user: String,
     pub qbit_pass: String,
     pub qbit_category: String,
-    /// Where Ryokan reads qBit's completed files from its own
-    /// filesystem. Overrides whatever qBit itself reports as
-    /// `save_path` — needed when qBit runs in a container (it sees
-    /// `/downloads`, Ryokan-on-host sees e.g. `/home/user/downloads`)
-    /// or on a seedbox (Ryokan reads via SSHFS/NFS mount).
+    /// Where Ryokan finds qBit's completed files on its own filesystem,
+    /// overriding qBit's `save_path` (qBit in a container, or a seedbox
+    /// mounted over SSHFS / NFS). The other clients' `*_download_path`
+    /// fields work the same way.
     pub qbit_download_path: String,
-    /// Deluge Web UI base URL (e.g. `http://host:8112`). The
-    /// DelugeClient impl appends `/json` internally.
+    /// Deluge Web UI base URL (`http://host:8112`); the client appends
+    /// `/json`.
     pub deluge_url: String,
     pub deluge_password: String,
-    /// Scoping label set on every Ryokan-owned torrent in Deluge.
-    /// Defaults to `"ryokan"`; users can override if running multiple
-    /// Ryokan instances against one Deluge.
+    /// Label on every Ryokan torrent in Deluge, so several Ryokan
+    /// instances can share one daemon. Same for Transmission and rtorrent.
     pub deluge_label: String,
-    /// Per-client counterpart to `qbit_download_path` — where Ryokan
-    /// reads Deluge's completed files from its own filesystem.
-    /// Shape mirrors qbit_download_path exactly.
     pub deluge_download_path: String,
-    /// Transmission RPC base URL (e.g. `http://host:9091`). The
-    /// TransmissionClient impl appends `/transmission/rpc` internally.
+    /// Transmission RPC base URL (`http://host:9091`); the client
+    /// appends `/transmission/rpc`.
     pub transmission_url: String,
     pub transmission_user: String,
     pub transmission_password: String,
-    /// Scoping label set on every Ryokan-owned torrent in Transmission.
-    /// Defaults to `"ryokan"`; users can override if running multiple
-    /// Ryokan instances against one daemon.
     pub transmission_label: String,
-    /// Per-client counterpart to `qbit_download_path`. Same shape.
     pub transmission_download_path: String,
-    /// rtorrent XML-RPC endpoint URL (e.g.
-    /// `http://seedbox.example.com/RPC2`). Taken verbatim — deployment
-    /// shape varies too much (standalone rtorrent-xmlrpc-bin, ruTorrent
-    /// bundled nginx, seedbox reverse-proxy) to infer a default path,
-    /// so no auto-appended suffix the way DelugeClient appends `/json`.
+    /// rtorrent XML-RPC endpoint (`http://seedbox.example.com/RPC2`),
+    /// taken verbatim: deployments vary too much to append a path.
     pub rtorrent_url: String,
     pub rtorrent_user: String,
     pub rtorrent_password: String,
-    /// Scoping label stored in rtorrent's `custom1` field (ruTorrent's
-    /// convention). Defaults to `"ryokan"`.
+    /// Stored in rtorrent's `custom1` field (ruTorrent's convention).
     pub rtorrent_label: String,
-    /// Per-client counterpart to `qbit_download_path`. Same shape.
     pub rtorrent_download_path: String,
     pub jellyfin_url: String,
     pub jellyfin_api_key: String,
-    /// #315: which server `jellyfin_url` / `jellyfin_api_key` belong to
+    /// Which server `jellyfin_url` / `jellyfin_api_key` belong to
     /// (`jellyfin`, `emby`, `plex`; `services::jellyfin::MediaServerKind`).
     pub media_server_kind: String,
-    /// The Media Server card's "Write NFO files" (on by default): the
-    /// files Ryokan writes into the library for the media server to
-    /// read, which [`MetadataFiles`](crate::services::jellyfin::MetadataFiles)
-    /// picks by `media_server_kind`: `tvshow.nfo`, `season.nfo` and the
-    /// episode NFOs, or a `.plexmatch` for Plex. Off writes neither and
-    /// leaves the files already there alone. Artwork is not part of it.
+    /// "Write NFO files": the metadata files for the media server, which
+    /// [`MetadataFiles`](crate::services::jellyfin::MetadataFiles) picks
+    /// by `media_server_kind` (NFOs, or a `.plexmatch` for Plex). Off
+    /// writes neither and leaves existing files alone. Artwork is separate.
     pub write_nfo_files: bool,
     pub preferred_groups: String,
     pub blocked_groups: String,
-    /// #330 — "Only grab from preferred groups": the Preferred Group
-    /// list becomes a filter for every automatic grab (RSS, auto-search,
-    /// upgrades, batches, autobrr) instead of a score bonus only. A
-    /// series' own `only_groups` list replaces it for that series. Read
-    /// through `services::group_filter::GroupFilter`.
+    /// "Only grab from preferred groups": the preferred list becomes a
+    /// filter for every automatic grab, not only a score bonus. A series'
+    /// own `only_groups` replaces it. Read through
+    /// `services::group_filter::GroupFilter`.
     pub strict_preferred_groups: bool,
     pub preferred_resolution: String,
     pub preferred_source: String,
     pub cutoff_source: String,
     pub cutoff_resolution: String,
-    /// Legacy combined preferred-quality field. Kept one release for
-    /// rollback; read paths should prefer `preferred_source` +
-    /// `preferred_resolution`.
+    /// Legacy combined preferred quality. Read `preferred_source` and
+    /// `preferred_resolution` instead.
     pub quality_profile: String,
     /// Legacy combined cutoff field. See `quality_profile`.
     pub quality_cutoff: String,
@@ -95,54 +73,38 @@ pub struct Config {
     pub force_mal_fallback: bool,
     pub rss_enabled: bool,
     pub rss_interval_minutes: i32,
-    /// multi-rss commit E — master kill switch for the whole RSS
-    /// sync loop. Off = no fetches at all (Nyaa + indexer-RSS +
-    /// direct feeds), regardless of the per-source flags. Default
-    /// `true`; existing installs keep their behavior. Distinct
-    /// from `rss_enabled`, which retains its v1 semantics
-    /// (Nyaa-only flag) — see plan decision #8.
+    /// Master switch for the scheduled RSS sync: off fetches nothing
+    /// (Nyaa, indexer feeds, direct feeds) whatever the per-source flags
+    /// say. `rss_enabled` is only the Nyaa card's own feed box.
     pub rss_master_enabled: bool,
-    /// opt-out for Nyaa-specific RSS polling without
-    /// disabling indexer-RSS (torznab/newznab) feeds. The user has
-    /// other indexers configured and only wants those polled —
-    /// before this flag, the only way to skip Nyaa was to disable
-    /// `rss_enabled` entirely, which also killed the legacy v1 path
-    /// the user might still want for non-Nyaa work. Default `false`
-    /// so existing installs keep polling Nyaa.
+    /// Skip Nyaa's feed while still polling the others. The Nyaa card
+    /// writes it as the inverse of `rss_enabled`; both are read by
+    /// `services::rss::nyaa_rss_enabled`.
     pub disable_nyaa_rss: bool,
     pub force_kitsu_fallback: bool,
     pub post_processing_enabled: bool,
     pub post_processing_mode: String,
     pub auto_grab_on_add: bool,
-    /// v1.3.0 UX pass — when true, any update to a series's
-    /// monitoring mode triggers an auto-search over the newly-
-    /// monitored-and-airable episodes. Default off to preserve
-    /// existing behavior.
+    /// Changing a series' monitoring mode searches the newly monitored,
+    /// aired episodes.
     pub search_on_monitoring_change: bool,
     pub prefer_subs: bool,
     pub allow_non_english: bool,
-    /// The Nyaa card's "Skip Japanese, Chinese and Korean titles in
-    /// automatic searches": the automatic paths send no
-    /// `auto_search::native_script_query` to Nyaa's English-translated
-    /// category, unless the series has such an alternate title.
-    /// Interactive searches send every query. Default off.
+    /// "Skip Japanese, Chinese and Korean titles in automatic searches":
+    /// automatic paths send no `auto_search::native_script_query` to
+    /// Nyaa's English-translated category, unless the series has such an
+    /// alternate title. Interactive searches send every query.
     pub skip_native_script_queries: bool,
     pub sonarr_enabled: bool,
     pub sonarr_api_key: String,
     pub radarr_enabled: bool,
     pub radarr_api_key: String,
-    /// Issue #28 — API key for the autobrr push webhook at
-    /// `POST /api/webhook/autobrr`. Empty string disables the
-    /// webhook entirely (the route returns 503 + Retry-After).
-    /// Generated via the Settings → Connections → autobrr panel
-    /// when the user clicks "Generate key"; the user pastes the
-    /// key into autobrr's Webhook action config.
+    /// Key for the autobrr webhook, `POST /api/webhook/autobrr`. Empty
+    /// disables it (503).
     pub autobrr_api_key: String,
     pub upgrade_search_enabled: bool,
-    /// Floor applied to `total_cf_score` after Custom Formats evaluation.
-    /// `i32::MIN` (the default) means no floor. Raised by the user via
-    /// the Custom Formats settings page to reject candidates whose
-    /// summed CF score falls below the threshold.
+    /// Candidates whose summed CF score is below this are rejected.
+    /// `i32::MIN` (the default) means no floor.
     pub custom_format_minimum_score: i32,
     /// Sonarr's "Propers and Repacks": `prefer_and_upgrade` (default),
     /// `do_not_upgrade`, `do_not_prefer`. Read through
@@ -163,90 +125,58 @@ pub struct Config {
     pub import_extra_files: bool,
     /// Comma list of extensions `import_extra_files` looks for.
     pub extra_file_extensions: String,
-    /// Apply the hardcoded SeaDex "best release" score boost
-    /// (`SEADEX_SCORE_BOOST = 10_000`) at scoring time. Off by default.
-    /// Suppressed automatically when the user has any
-    /// `Ryokan.SeaDexBestSpecification` Custom Format installed — that
-    /// CF replaces the hardcoded boost with a user-controlled score.
+    /// Apply the fixed SeaDex "best release" boost (`SEADEX_SCORE_BOOST`).
+    /// Ignored while any Custom Format uses `SeaDexBest`, which scores it
+    /// instead.
     pub seadex_enabled: bool,
-    /// #23 — Global default extra tokens appended to every Nyaa query
-    /// (e.g. `bd 1080p`). Per-series override on `series` takes
-    /// precedence when set. Empty means no tokens.
+    /// Extra tokens appended to every Nyaa query (`bd 1080p`). A series'
+    /// own value wins.
     pub default_custom_query_tokens: String,
-    /// #23 — Global default Nyaa **uploader** restriction. When
-    /// non-empty, Ryokan sets `?u=<name>` on every Nyaa search so only
-    /// that account's uploads come back. Much tighter than a
-    /// `[Group]` title-contains filter: no third-party re-uploads,
-    /// no filename-token false matches. Trade-off is that the name
-    /// must match an actual Nyaa account — groups without a dedicated
-    /// account (HorribleSubs, etc.) will return zero results and the
-    /// user has to clear the field. Per-series override takes
-    /// precedence. Empty means no restriction.
+    /// Nyaa uploader restriction: sets `?u=<name>` on every Nyaa search
+    /// so only that account's uploads come back. The name must be a real
+    /// Nyaa account, or every search comes back empty. A series' own value
+    /// wins. Empty means no restriction.
     pub default_restrict_to_uploader: String,
-    /// Interactive file-picker trigger policy (issue #83). One of
-    /// `"batches_only"` (default — multi-file torrents open the modal,
-    /// single-file skip it) or `"never"` (no modal ever, legacy 1.3.0
-    /// behavior). `"always"` is deliberately not a valid value per
-    /// plan decision — single-file releases have nothing to pick. Any
-    /// other string coerces to `batches_only` on save.
+    /// When a grab opens the file picker: `batches_only` (multi-file
+    /// torrents) or `never`. No `always`: a single file has nothing to
+    /// pick. Anything else is saved as `batches_only`.
     pub grab_preview_mode: String,
-    /// Issue #62 — watch-list sync cadence in minutes. Default
-    /// 30 (decision #5). Valid range 15..=10080 (15 min .. 7 days);
-    /// the supervised task clamps on read so a hand-edited DB row
-    /// can't push the cadence into "rate-limit-pressure" or
-    /// "effectively-disabled" territory. The settings save handler
-    /// also enforces the range on input. No-op when no external
-    /// account is linked, regardless of the value.
+    /// Watch-list sync interval in minutes, 15..=10080. Clamped on save
+    /// and again by the task, so a hand-edited row can't go outside it.
     pub external_sync_interval_minutes: i32,
-    /// Multi-client routing — id of the `download_clients` row to
-    /// route built-in Nyaa search hits through. `None` falls back
-    /// to whichever row holds `is_default = 1`. Surfaced as a
-    /// dropdown on the Indexers tab; stored alongside the row's
-    /// `download_client_id` pin to preserve the same shape.
+    /// The `download_clients` row built-in Nyaa grabs go to, like an
+    /// indexer's pin. `None` uses the default torrent client.
     pub nyaa_download_client_id: Option<i64>,
-    /// Manual search page → grab. When ON, a grab from the search
-    /// page that doesn't match an existing library series triggers
-    /// a title parse → AL search → series auto-add path
-    /// (`services::library_link::resolve_or_add_series_for_grab`).
-    /// When OFF, a no-match grab succeeds in the download client
-    /// but no library row is created (legacy 1.0–1.6 behavior).
-    /// Default `true` so the search-page Grab button "just works"
-    /// without a manual library-add round-trip.
+    /// A Search page grab that matches no library series adds one
+    /// (`services::library_link::resolve_or_add_series_for_grab`). Off,
+    /// the grab goes to the client with no library row.
     pub manual_search_auto_add: bool,
     /// Misgrab guardrails: when the files inside a grab clearly name a
     /// different series, remove the download from the client, blocklist
     /// the release, notify, and search again. Off keeps the download in
     /// the client and only flags it on System > Misgrabs.
     pub misgrab_auto_remove: bool,
-    /// Import robustness (#205): hours a grab may sit "complete" in the
-    /// download client without post-processing finding an importable
-    /// video before it is marked failed. Measured from
-    /// `grabbed_torrents.completed_seen_at`, not from the grab. `0`
-    /// keeps the pre-#205 behavior (retry forever). Default 24.
+    /// Hours a grab may sit complete in the client with no importable
+    /// video before it is marked failed, counted from
+    /// `grabbed_torrents.completed_seen_at`. `0` retries forever.
     pub import_stall_hours: i64,
-    /// Built-in Nyaa search on or off (Settings → Indexers, the Nyaa
-    /// card). Off skips Nyaa in every automatic path and the RSS
-    /// feed; the manual Search page keeps working. Default on.
+    /// The built-in Nyaa card's switch. Off skips Nyaa in every automatic
+    /// path and RSS; the Search page still uses it.
     pub nyaa_enabled: bool,
-    /// Recycle bin root (#123). Empty = recycle disabled, every library
-    /// delete is a permanent unlink. When set, episode / series-folder
-    /// deletes and upgrade-replaced files move to
-    /// `<recycle_bin_path>/<YYYY-MM-DD>/<entry_id>/` instead (see
-    /// `services::recycle`). Same filesystem as `media_root` makes the
-    /// move an instant rename; cross-filesystem degrades to copy+unlink.
+    /// Recycle bin root; empty makes every library delete permanent. See
+    /// `services::recycle`. On the same filesystem as `media_root` a
+    /// recycle is a rename, elsewhere a copy and unlink.
     pub recycle_bin_path: String,
-    /// Days a recycled entry survives before the hourly `cleanup` task
-    /// purges its date bucket. `0` disables auto-purge (forever-recycle,
-    /// manual "Empty recycle bin" only). Default 14.
+    /// Days before the `cleanup` task purges a recycled entry's date
+    /// folder. `0` keeps entries until the bin is emptied by hand.
     pub recycle_bin_age_days: i64,
-    /// Naming templates (#124). See `services::naming` for the token
-    /// language. The series-folder template applies once, at add time
-    /// (`series::upsert`); the other two on every import. Empty is
-    /// treated as the default at every read site.
+    /// Naming templates (`services::naming`). The series-folder one
+    /// applies once, at add time; the other two on every import. Empty
+    /// means the default.
     pub series_folder_format: String,
     pub season_folder_format: String,
     pub episode_file_format: String,
-    /// Scheduled backups (#126): `disabled` / `daily` / `weekly`.
+    /// `disabled`, `daily` or `weekly`.
     pub backup_schedule: String,
     /// Empty = `<data dir>/backups`.
     pub backup_directory: String,
@@ -428,13 +358,9 @@ struct ConfigRow {
     backup_include_artwork: i64,
 }
 
-/// Cheap title-language lookup with a safe default. Used by every page
-/// template whose `base.html`-extending render needs to bake the user's
-/// preference into the pre-paint FOUC guard. Returns `"english"` on any
-/// error (DB transient failure, no config row yet during first-run setup,
-/// pre-auth pages where no config exists) so the inline script's
-/// `data-title-language` attribute always has a non-empty value — the
-/// CSS title-switcher selector is keyed off it.
+/// The title language for page rendering, `"english"` on any error or
+/// with no config row yet, so `data-title-language` (which the CSS title
+/// switch keys on) is never empty.
 pub async fn get_title_language(db: &SqlitePool) -> String {
     sqlx::query_scalar::<_, String>("SELECT title_language FROM config WHERE id = 1")
         .fetch_optional(db)
@@ -445,10 +371,9 @@ pub async fn get_title_language(db: &SqlitePool) -> String {
 }
 
 /// The Search page's order when its address names none: a
-/// `handlers::search::SearchSort` slug, `score` until the owner picks
-/// another on the built-in Nyaa card. It is outside the [`Config`]
-/// struct on purpose, like the write of `nyaa_download_client_id`: one
-/// reader and one writer, so no tab form has to carry it along.
+/// `handlers::search::SearchSort` slug, `score` by default. Kept outside
+/// [`Config`] on purpose: one reader and one writer, so no tab form has
+/// to carry it along. The same goes for the theme below.
 pub async fn get_search_default_sort(db: &SqlitePool) -> String {
     sqlx::query_scalar::<_, String>("SELECT search_default_sort FROM config WHERE id = 1")
         .fetch_optional(db)
@@ -469,10 +394,8 @@ pub async fn set_search_default_sort(db: &SqlitePool, slug: &str) -> Result<(), 
         .map(|_| ())
 }
 
-/// The id of the theme the interface is drawn in
-/// (`services::theme`); `default` with no row yet or an empty value. Not a
-/// field of [`Config`], like the Search page's default order above: one
-/// reader and one writer, so no Settings form has to carry it.
+/// The id of the theme the interface is drawn in (`services::theme`), or
+/// the default theme with no row yet or an empty value.
 pub async fn get_theme(db: &SqlitePool) -> String {
     sqlx::query_scalar::<_, String>("SELECT theme FROM config WHERE id = 1")
         .fetch_optional(db)
@@ -493,11 +416,9 @@ pub async fn set_theme(db: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
         .map(|_| ())
 }
 
-/// Get the singleton config row.
 /// The two config values the series-folder template needs at add time.
-/// `series::upsert` reads this itself so its fifteen call sites don't
-/// have to thread a `Config` through. Defaults on any error (no row yet
-/// during first-run, transient failure) so an add never fails on naming.
+/// `series::upsert` reads this itself so its callers needn't pass a
+/// `Config`. Defaults on any error, so an add never fails on naming.
 #[derive(Clone, Debug)]
 pub struct NamingPrefs {
     pub title_language: String,

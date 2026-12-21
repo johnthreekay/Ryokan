@@ -1,45 +1,30 @@
-// Series-level configuration controls: manual classification override,
-// allow-upgrades, allow-pt-upgrades, per-series search overrides. Each
-// is a thin helper that builds the `hx-vals` payload for a declarative
-// `hx-post` on the corresponding `/api/library/...` endpoint.
-//
-// Issue #166 — `setMonitoring` was here too; the monitoring mode is now
-// the toolbar's Episode monitoring menu in `templates/series.html`, each
-// row a declarative `hx-post`. The handler answers with the
-// `ryokan-monitoring-changed` event, which `applyMonitoringState`
-// (series_episode_actions.js) applies without a reload.
+// Series-level configuration: the manual classification override, the
+// Edit series dialog, and the Table options dialog. The monitoring menu
+// is declarative in series.html (see `applyMonitoringState` in
+// series_episode_actions.js).
 
 var overrideTargetEpisode = null;
 
-// Composite dropdown key ↔ backend quartet. Each entry maps the <select>'s
-// value to the {source, is_remux, is_bdmv, web_kind} payload that the
-// /api/library/manual-override handler expects. Centralising the mapping
-// here means the HTML options and the POST body can't drift apart.
+// Dropdown key to the {source, is_remux, is_bdmv, web_kind} payload the
+// manual-override handler expects, kept in one place so the options and
+// the POST body can't drift. Copied in needs_review.js.
 var OVERRIDE_SOURCE_MAP = {
     bluray_bdmv: { source: 'BluRay', is_remux: false, is_bdmv: true,  web_kind: '' },
     bluray_remux:{ source: 'BluRay', is_remux: true,  is_bdmv: false, web_kind: '' },
     bluray:      { source: 'BluRay', is_remux: false, is_bdmv: false, web_kind: '' },
-    // Issue #48: WebDl and bare WEB collapse into a single user-
-    // selectable option. The backend still tracks `web_kind` for CF
-    // matching, but the manual override picker only offers WEB vs
-    // WEBRip — if the user wants to pin a classification, they
-    // shouldn't have to reason about the WebDl distinction.
+    // WebDl and bare WEB are one option: the picker offers only WEB vs
+    // WEBRip, though the backend still tracks `web_kind` for CFs.
     web:         { source: 'Web',    is_remux: false, is_bdmv: false, web_kind: '' },
     webrip:      { source: 'Web',    is_remux: false, is_bdmv: false, web_kind: 'WEBRip' },
     dvd:         { source: 'DVD',    is_remux: false, is_bdmv: false, web_kind: '' },
     hdtv:        { source: 'HDTV',   is_remux: false, is_bdmv: false, web_kind: '' },
     tv:          { source: 'TV',     is_remux: false, is_bdmv: false, web_kind: '' },
-    // Note: no `unknown` entry. The <select> no longer offers Unknown
-    // (the handler rejects Source::Unknown with 400), so a map entry
-    // for it would be dead state — and worse, a footgun for any
-    // `map[key] || map.unknown` fallback that outlives the dropdown
-    // change. Fallbacks elsewhere now route to `map.bluray`.
+    // No `unknown`: the handler rejects Source::Unknown with 400, so
+    // fallbacks go to `bluray`.
 };
 
-// Reverse lookup: given the current classification quartet on the episode,
-// pick the dropdown key that best represents it. Falls back to 'bluray' so
-// a freshly-opened modal has a sensible default even when the tag is
-// missing or unrecognized.
+// The dropdown key for an episode's current classification, 'bluray'
+// when the tag is missing or unrecognized.
 function overrideKeyFromClassification(source, isRemux, isBdmv, webKind) {
     const src = (source || '').toLowerCase();
     if (src === 'bluray' || src === 'blu-ray') {
@@ -48,8 +33,8 @@ function overrideKeyFromClassification(source, isRemux, isBdmv, webKind) {
         return 'bluray';
     }
     if (src === 'web') {
-        // WebRip gets its own key; everything else (bare WEB, WebDl,
-        // Unknown sub-kind) maps to the unified 'web' key.
+        // WEBRip has its own key; WEB, WebDl and unknown sub-kinds share
+        // 'web'.
         const wk = (webKind || '').toLowerCase();
         if (wk === 'webrip') return 'webrip';
         return 'web';
@@ -57,13 +42,8 @@ function overrideKeyFromClassification(source, isRemux, isBdmv, webKind) {
     if (src === 'dvd') return 'dvd';
     if (src === 'hdtv') return 'hdtv';
     if (src === 'tv') return 'tv';
-    // Unknown-verdict rows fall back to 'bluray' as the pre-fill
-    // default, matching reviewKeyFromClassification in
-    // needs_review.html. Don't return 'unknown' — the dropdown no
-    // longer offers that option (the handler rejects Source::Unknown
-    // with 400), so `srcSelect.value = 'unknown'` would silently fail
-    // and the <select> would render its first option (BD-RAW) as the
-    // effective pre-fill for every Unknown-verdict episode.
+    // Not 'unknown': the dropdown has no such option, so setting it
+    // would fail silently and show the first option (BD-RAW).
     return 'bluray';
 }
 
@@ -74,16 +54,13 @@ function openManualOverride(epNumber, currentSource, currentResolution, isRemux,
     const srcSelect = document.getElementById('override-source');
     const resSelect = document.getElementById('override-resolution');
     const status = document.getElementById('override-status');
-    // ASCII separator: house style bans em dashes in user-facing text.
     if (title) title.textContent = `Override classification: Episode ${epNumber}`;
     if (srcSelect) {
         const key = overrideKeyFromClassification(currentSource, isRemux, isBdmv, webKind);
         srcSelect.value = OVERRIDE_SOURCE_MAP[key] ? key : 'bluray';
     }
-    // Guard against currentResolution='Unknown': the dropdown no longer
-    // offers that option, so a direct `.value = 'Unknown'` would fail
-    // silently and the <select> would render its first option (2160p).
-    // Fall through to 1080p, matching the default we use elsewhere.
+    // 'Unknown' isn't an option either: setting it would show the first
+    // option (2160p), so use 1080p.
     if (resSelect) {
         const resCandidate = currentResolution || '1080p';
         resSelect.value = resCandidate.toLowerCase() === 'unknown' ? '1080p' : resCandidate;
@@ -92,27 +69,13 @@ function openManualOverride(epNumber, currentSource, currentResolution, isRemux,
     window.ryokanModal.open(modal);
 }
 
-// Issue #166 — applyManualOverride / clearManualOverride / reclassifyEpisode
-// moved to declarative `hx-post` on the modal-footer buttons in
-// `templates/series.html`. The three helpers below build the form-
-// values payload at click time via `hx-vals='js:'`. The composite
-// dropdown key (`bluray_remux`, etc.) is unpacked here via
-// OVERRIDE_SOURCE_MAP rather than server-side so the existing source-
-// map (which doubles as the dropdown ↔ wire-shape mapping) doesn't
-// need a parallel Rust port.
-//
-// `overrideTargetEpisode` is set when the modal opens via
-// `openManualOverride` above. The helpers read it from module scope —
-// the modal closes before the request lands, so a stale value can't
-// race a fresh open: each open assigns the new value before the new
-// click could fire.
+// The modal's footer buttons are declarative `hx-post`s; these build
+// their `hx-vals='js:'` payloads at click time. The composite key is
+// unpacked here so the map needs no Rust twin. `overrideTargetEpisode`
+// is set by each open before any click can fire.
 function manualOverrideApplyVals() {
     const key = document.getElementById('override-source').value;
-    // Defensive fallback: the dropdown can only produce keys that
-    // exist in OVERRIDE_SOURCE_MAP, but a future refactor could pass
-    // a stale/garbage key through. Use `bluray` (matches the dropdown
-    // default that actually exists) instead of `unknown` — the latter
-    // would build `{source: 'Unknown'}` which the handler 400s on.
+    // A stray key falls back to `bluray`; `unknown` would be a 400.
     const mapped = OVERRIDE_SOURCE_MAP[key] || OVERRIDE_SOURCE_MAP.bluray;
     return {
         series_id: parseInt(SD.dbId),
@@ -144,30 +107,24 @@ function manualOverrideReclassifyVals() {
     };
 }
 
-// ── Edit series dialog (#series-edit-modal in templates/series.html):
-// the two upgrade boxes and the search settings, one form that posts
-// to `/api/library/search-overrides` when Save is pressed (`hx-post`
-// in the template). The answer is `partials/series/save_status_pill.html`
-// in `#series-search-overrides-status`, beside Save. Opened by the
-// toolbar's Edit button; closing is the dialog controller's (base.js).
+// ── Edit series dialog (#series-edit-modal): the upgrade boxes and search
+// settings, one form that `hx-post`s to `/api/library/search-overrides`
+// on Save. The answer (`partials/series/save_status_pill.html`) lands in
+// `#series-search-overrides-status`.
 function openSeriesEdit() {
-    // A refusal from the last visit says nothing about this one.
+    // Clear the last visit's refusal.
     const status = document.getElementById('series-search-overrides-status');
     if (status) status.replaceChildren();
-    // Back to what is saved: what was typed or ticked and then
-    // abandoned with Cancel must not sit there looking like the
-    // stored values.
+    // Back to what is saved: values abandoned with Cancel must not look
+    // stored.
     const form = document.getElementById('series-edit-form');
     if (form) form.reset();
     window.ryokanModal.open('series-edit-modal');
 }
 
-// The Edit dialog's form came back from a save. One that went through
-// closes the dialog and says so in a toast, as every other save does;
-// what the controls hold now is what `reset()` goes back to (it
-// restores each control's default, which is otherwise the value the
-// page was rendered with). A refusal stays beside Save to be read,
-// and the dialog stays open with what was typed.
+// After a save: success closes the dialog with a toast and makes the
+// current values the form's defaults (what `reset()` goes back to). A
+// refusal stays beside Save with the dialog open.
 function seriesOverridesSaved(form) {
     const status = document.getElementById('series-search-overrides-status');
     if (!status || !status.querySelector('.save-status-pill-ok')) return;
@@ -185,20 +142,16 @@ function seriesOverridesSaved(form) {
     window.ryokanToast({ kind: 'success', category: 'library', title: 'Series settings saved' });
 }
 
-// A monitoring mode chosen from the toolbar's menu could not be saved.
-// The menu has closed and nothing on the page changed, so without this
-// there was no sign the choice did not take.
+// A toolbar monitoring choice failed to save. The menu has closed and
+// nothing changed, so say so.
 function monitorModeFailed() {
     window.ryokanToast({ kind: 'error', category: 'library', title: 'Monitoring not changed', body: 'The mode could not be saved.', log: true });
 }
 
-// ── Table options dialog (#table-options-modal): which columns the
-// episodes table shows and in which order. The choice itself, its
-// defaults, the `<html data-ep-hide>` attribute the stylesheet reads
-// and the moving of the table's cells all belong to
-// `window.ryokanEpisodeColumns` (templates/base.html); this is only the
-// dialog. Every change is saved as it is made, so the table behind the
-// dialog follows along.
+// ── Table options dialog (#table-options-modal): which episode columns
+// show, in which order. The state, its defaults, and applying it to the
+// table belong to `window.ryokanEpisodeColumns` (templates/base.html);
+// this is only the dialog. Every change saves at once.
 
 // Put the dialog's rows in the saved order and tick the shown ones.
 function syncTableOptions() {
@@ -230,16 +183,13 @@ function announceColumnMove(list, item) {
     live.textContent = item.dataset.colName + ' moved to position ' + (items.indexOf(item) + 1) + ' of ' + items.length + '.';
 }
 
-// Dragging a row by its grip. The row does not float under the
-// pointer: it steps into each slot as the pointer crosses that slot's
-// middle, so the list always shows the order a release would leave.
-// Pointer events with capture, so it works the same for a mouse, a
-// pen and a finger, and a release outside the dialog still ends it.
+// Drag a row by its grip. The row steps into each slot as the pointer
+// crosses that slot's middle. Pointer capture makes mouse, pen and
+// finger work alike, and a release outside the dialog still ends it.
 //
-// The dragged row itself is never moved in the document: the other
-// rows are moved around it. Re-inserting an element releases its
-// pointer capture, and the release event then goes to whatever is
-// under the pointer, so a drag that moved its own row never ended.
+// The dragged row itself is never moved, only the others around it:
+// re-inserting an element releases its pointer capture, the release
+// event goes elsewhere, and the drag never ends.
 function startColumnDrag(ev) {
     const grip = ev.target.closest('.col-grip');
     if (!grip || ev.button !== 0) return;
@@ -254,8 +204,7 @@ function startColumnDrag(ev) {
 
     function onMove(e) {
         const others = Array.from(list.children).filter(function (el) { return el !== item; });
-        // The slot the pointer is in: one past every other row whose
-        // middle is above it.
+        // The slot: one past every other row whose middle is above.
         let slot = 0;
         others.forEach(function (other) {
             const box = other.getBoundingClientRect();
@@ -283,9 +232,8 @@ function startColumnDrag(ev) {
     grip.addEventListener('pointercancel', onEnd);
 }
 
-// The same move from the keyboard: Up and Down while a grip has focus.
-// The neighbor steps over the row, for the same reason as above: the
-// grip keeps its focus because it is not the element that moved.
+// Up and Down on a focused grip. The neighbor moves, not the row, so the
+// grip keeps focus.
 function moveColumnWithKeys(ev) {
     const grip = ev.target.closest('.col-grip');
     if (!grip || (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown')) return;
@@ -304,8 +252,7 @@ function openTableOptions() {
     const modal = document.getElementById('table-options-modal');
     if (!modal) return;
     const list = document.getElementById('table-options-list');
-    // A boosted navigation brings a new list element, so the listeners
-    // are bound per element and not once per page load.
+    // Bound per element: a boosted navigation brings a new list.
     if (list && !list.dataset.bound) {
         list.dataset.bound = '1';
         list.addEventListener('pointerdown', startColumnDrag);

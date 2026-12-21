@@ -1,5 +1,4 @@
-//! /series/lookup, /series, /series/{id}, /command — the real Sonarr
-//! resource surface.
+//! `/series/lookup`, `/series`, `/series/{id}` and `/command`.
 
 use axum::{
     Json,
@@ -31,7 +30,6 @@ pub async fn series_lookup(
         .unwrap_or_default();
 
     if let Some(tvdb_id_str) = params.term.strip_prefix("tvdb:") {
-        // TVDB ID lookup through the anibridge TVDB index.
         let tvdb_id: i64 = tvdb_id_str
             .trim()
             .parse()
@@ -40,14 +38,13 @@ pub async fn series_lookup(
         return lookup_by_external_id(&state, &cfg, tvdb_id).await;
     }
 
-    // Title search — search AniList and return results in Sonarr format.
+    // Title search on AniList.
     let results = anilist::search_anime(&params.term)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
 
-    // One batched DB read keyed on every AL id we got back, instead of
-    // N sequential round-trips per result. Seerr polls this endpoint
-    // every connection-test and every search submission.
+    // One DB read for every result's AniList id: Seerr calls this on every
+    // connection test and search.
     let result_ids: Vec<i64> = results.iter().map(|r| r.id).collect();
     let db_by_id = series::get_by_anilist_ids(&state.db, &result_ids)
         .await
@@ -76,16 +73,16 @@ pub async fn series_lookup(
     Ok(Json(sonarr_results))
 }
 
-/// GET /api/v3/series — list all tracked series.
-/// `GET /api/v3/series` query. Sonarr filters by `tvdbId`; Seerr asks
-/// with it before resetting a request whose series it didn't see in a
-/// scan, so a list that ignored it read as "not in Sonarr".
+/// `GET /api/v3/series` query. Sonarr filters by `tvdbId`; Seerr asks with
+/// it before resetting a request whose series its scan didn't see, so the
+/// filter must be honored.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct SeriesListQuery {
     #[serde(rename = "tvdbId")]
     pub tvdb_id: Option<i64>,
 }
 
+/// GET /api/v3/series: every library series.
 pub async fn list_series(
     State(state): State<AppState>,
     Query(query): Query<SeriesListQuery>,
@@ -115,7 +112,7 @@ pub async fn list_series(
     Ok(Json(results))
 }
 
-/// GET /api/v3/series/{id} — get a single tracked series by Ryokan's internal ID.
+/// GET /api/v3/series/{id}, by Ryokan's internal id.
 pub async fn get_series(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -140,11 +137,10 @@ pub async fn get_series(
 }
 
 /// The entries an add that names no season resolves to: every regular
-/// season's, without the Specials (season 0). Sonarr's own "all" leaves
-/// specials unmonitored, and here each one is a series of its own that
-/// would be added monitored and searched. A show the mappings file only
-/// under Specials still resolves to those entries rather than to a
-/// title guess.
+/// season's, without the Specials. Sonarr's "all" leaves specials
+/// unmonitored, and here each would be its own series, added monitored and
+/// searched. A show the mappings file only under Specials still resolves to
+/// those entries rather than to a title guess.
 async fn whole_show_entries(tvdb_id: i64) -> Vec<anibridge::AnimeIds> {
     let mut entries: Vec<anibridge::AnimeIds> = Vec::new();
     for (season, ids) in anibridge::lookup_tvdb_seasons(tvdb_id).await {
@@ -161,25 +157,19 @@ async fn whole_show_entries(tvdb_id: i64) -> Vec<anibridge::AnimeIds> {
     entries
 }
 
-/// POST /api/v3/series — add a new series.
-///
-/// Seerr sends tvdbId which is a real TVDB ID. We map it to AniList/MAL via
-/// anibridge, add the series to Ryokan's library, and return a Sonarr-format response.
+/// POST /api/v3/series: add a series. Seerr's `tvdbId` is a real TVDB id,
+/// mapped to AniList / MAL through anibridge.
 pub async fn add_series(
     State(state): State<AppState>,
     Json(body): Json<AddSeriesBody>,
 ) -> Result<Json<SonarrSeries>, (StatusCode, String)> {
     let tvdb_id = body.tvdb_id.unwrap_or(0);
 
-    // The seasons Seerr is requesting. One POST carries the whole
-    // request, every season of it marked monitored (Seerr 3.5's
-    // `MediaRequestSubscriber`), so a request for seasons 1 to 3 names
-    // three. This read "the highest one" once, and seasons 1 and 2 were
-    // never added.
-    // Season 0 is the show's Specials: it never stands beside a real
-    // season, but a request that monitors it alone is a request for
-    // the Specials. Read as "no season", that request added every
-    // entry of the show, monitored.
+    // The seasons Seerr requests: one POST carries the whole request with
+    // every requested season marked monitored (Seerr 3.5's
+    // `MediaRequestSubscriber`), and each one is added. Season 0 (Specials)
+    // never stands beside a real season, but a request that monitors it
+    // alone is a request for the Specials, not for the whole show.
     let requested_seasons: Vec<i32> = body
         .seasons
         .as_ref()
@@ -206,16 +196,14 @@ pub async fn add_series(
         body.seasons,
     );
 
-    // Resolve TVDB + season → AniList/MAL IDs via anibridge. Without
-    // the mappings the id is not "unmapped", it is unknown: 503, never
-    // the title-search fallback below.
+    // Without the mappings the id is unknown, not unmapped: 503, never the
+    // title-search fallback below.
     anibridge::require_loaded().await?;
-    // No TMDB fallback: Seerr sends real TVDB ids, and one that equals
-    // some anime's TMDB id would add the wrong show. An unmapped id goes
-    // to the title search below.
+    // No TMDB fallback: one that equals some anime's TMDB id would add the
+    // wrong show. An unmapped id goes to the title search below.
     //
-    // Each entry keeps the season it was found under, the lowest when
-    // one entry spans several (a long-runner TVDB cuts into seasons).
+    // Each entry keeps the season it was found under, the lowest when one
+    // entry spans several (TVDB cuts long runners into seasons).
     let mut anime_ids: Vec<anibridge::AnimeIds> = Vec::new();
     let mut season_of: Vec<Option<i32>> = Vec::new();
     if requested_seasons.is_empty() {
@@ -239,10 +227,9 @@ pub async fn add_series(
                 }
             }
         }
-        // A season the mappings lack is left out of a request whose
-        // other seasons resolved, with a line to find: Seerr goes on
-        // showing it as requested. (When none resolved, the title
-        // search below stands in, as for any unmapped show.)
+        // A season the mappings lack is skipped when others resolved, with
+        // a log line, since Seerr keeps showing it as requested. When none
+        // resolved, the title search below stands in.
         if !anime_ids.is_empty() && !unmapped.is_empty() {
             logger::warn(
                 &state.db,
@@ -261,13 +248,10 @@ pub async fn add_series(
         }
     }
 
-    // #26 — TMDB often models multi-cour anime as one flat season
-    // (JJK, Bleach TYBW, Demon Slayer) so Seerr requests "season 1"
-    // even when it covers 2–3 AL entries. Sort by AL ID ascending so
-    // the earliest-aired cour is the "primary" we return to Seerr —
-    // AL IDs are assigned chronologically at entry-creation time, so
-    // this picks the right cour as the face of the request even though
-    // all siblings get added below.
+    // TMDB often keeps several cours as one season (JJK, Bleach TYBW), so
+    // "season 1" can cover several AniList entries. Sorted by AniList id
+    // (assigned in creation order) so the earliest cour is the one returned
+    // to Seerr; every sibling is still added.
     let mut paired: Vec<(anibridge::AnimeIds, Option<i32>)> =
         anime_ids.into_iter().zip(season_of).collect();
     paired.sort_by_key(|(a, _)| a.anilist_id.unwrap_or(i64::MAX));
@@ -282,19 +266,12 @@ pub async fn add_series(
         anime_ids,
     );
 
-    // #26 — Squashed-merge detection. >1 AL entry means TMDB collapsed
-    // multiple cours into a single season; we fan out one Ryokan series
-    // per AL entry so a single Seerr request seeds all the relevant
-    // cours at once. Single-entry adds skip the fan-out path and behave
-    // exactly as before.
+    // More than one entry: one Ryokan series per entry, all from this one
+    // request.
     let is_squashed_merge = anime_ids.len() > 1;
 
-    // Squashed-merge regrab shortcut: if every AL entry the anibridge
-    // mapping returned is already present in Ryokan's DB, skip all
-    // AL/Jikan detail fetches — the user has already added this
-    // franchise once, Seerr is just re-asking. We still re-apply
-    // monitoring and re-trigger auto-search below so a regrab from the
-    // Seerr UI actually does something.
+    // Every entry already in the library: Seerr is asking again, so skip
+    // the detail fetches but still re-apply monitoring and search.
     let existing_siblings: Vec<Option<series::Series>> = {
         let mut v = Vec::with_capacity(anime_ids.len());
         for ids in &anime_ids {
@@ -315,22 +292,18 @@ pub async fn add_series(
     };
     let all_exist = !anime_ids.is_empty() && existing_siblings.iter().all(|o| o.is_some());
 
-    // Gather the series rows we ultimately apply monitoring + auto-search
-    // to. For the regrab path this is populated from `existing_siblings`
-    // directly. For the fresh (or partial-fresh) path each missing entry
-    // takes the AL/Jikan fetch + upsert branch below.
+    // The rows monitoring and search apply to: the existing siblings, or
+    // each missing entry fetched and upserted below.
     let mut processed: Vec<series::Series> = Vec::new();
     // The season each processed row was requested under, by row id.
     let mut row_season: std::collections::HashMap<i64, i32> = std::collections::HashMap::new();
     // The rows this request created. Only these take the request's
     // monitoring as it stands and get the post-add setup.
     let mut created_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    // Used purely for the "Added via Seerr: <title>" log line so a regrab
-    // doesn't claim to have "added" anything.
+    // Only for the "Added via Seerr" log line.
     let mut newly_added = 0_usize;
-    // A row the title search below landed on that was already in the
-    // library: the search is a guess, so it never gets this request's
-    // TVDB ids.
+    // An existing row the title search landed on: a guess, so it never gets
+    // this request's TVDB ids.
     let mut found_by_title: Option<i64> = None;
 
     if all_exist {
@@ -374,11 +347,9 @@ pub async fn add_series(
             .await;
         }
 
-        // Pre-batch every still-missing AniList id into one
-        // `Page(media(id_in:[]))` call so the per-entry loop below
-        // hits DETAIL_CACHE instead of issuing N sequential GraphQL
-        // queries. A 7-entry fan-out becomes 1 round-trip + 7 cache
-        // hits instead of 7 throttled-serial round-trips.
+        // One batched `Page(media(id_in:[]))` call for every missing id, so
+        // the loop below reads DETAIL_CACHE instead of making a throttled
+        // request per entry.
         let prefetch_ids: Vec<i64> = anime_ids
             .iter()
             .zip(existing_siblings.iter())
@@ -397,9 +368,7 @@ pub async fn add_series(
         }
 
         for ((ids, existing), season) in anime_ids.iter().zip(existing_siblings).zip(&season_of) {
-            // Skip entries that already exist — regrab-within-fresh case.
-            // A partial fan-out (user added JJK S1 manually last month, now
-            // Seerr adds JJK) shouldn't re-fetch S1's detail.
+            // Already in the library (a partial fan-out): no fetch.
             if let Some(row) = existing {
                 if let Some(season) = season {
                     row_season.insert(row.id, *season);
@@ -428,11 +397,9 @@ pub async fn add_series(
             let detail = match detail_result {
                 Ok(d) => d,
                 Err(e) => {
-                    // In a squashed fan-out, a single sibling's detail
-                    // fetch failing shouldn't nuke the whole add — log
-                    // it and keep going. For a single-entry add this
-                    // leaves `processed` empty and we fall through to
-                    // the error return below.
+                    // One sibling failing doesn't fail a fan-out. For a
+                    // single-entry add, `processed` stays empty and the
+                    // error return below fires.
                     logger::warn(
                         &state.db,
                         LogCategory::Library,
@@ -447,8 +414,8 @@ pub async fn add_series(
             };
 
             // AniList unreachable, MAL data in hand: the MAL entry may be
-            // one AniList split (#292), and `upsert` would hand back the
-            // sibling's row for this request.
+            // one AniList split, and `upsert` would return the sibling's
+            // row.
             if let (Some(al_id), Some(mal_id), true) =
                 (ids.anilist_id, detail.id_mal, detail.id <= 0)
                 && let Some(sibling) =
@@ -511,8 +478,7 @@ pub async fn add_series(
             newly_added += 1;
         }
     } else {
-        // No anibridge mapping — fall back to AniList title search.
-        // Single-path only: we have nothing to fan out over.
+        // No mapping: AniList title search, one entry only.
         let search_title = body.title.as_deref().unwrap_or("");
         if search_title.is_empty() {
             return Err((
@@ -587,15 +553,12 @@ pub async fn add_series(
         ));
     }
 
-    // Remember the TVDB show Seerr knows these series by, so the shim
-    // reports it even for a show the mappings don't have (the title
-    // search above). The season is the one the entry was requested
-    // under, else the one requested when there is only one (the title
-    // search), else the mappings' season for the entry (0 for
-    // Specials), else 1. A pair already stored is kept
-    // (`set_tvdb_ids_if_unset`): a season 2 request the mappings don't
-    // know yet could otherwise title-search its way onto the season 1
-    // row and move it to season 2 for good.
+    // Store the TVDB show Seerr knows these series by, so the shim reports
+    // it even for a show the mappings lack. The season is the entry's
+    // requested season, else the only requested one (title search), else
+    // the mappings' season (0 for Specials), else 1. A stored pair is kept
+    // (`set_tvdb_ids_if_unset`): otherwise an unmapped season 2 request
+    // could title-search onto the season 1 row and move it to season 2.
     if tvdb_id > 0 {
         let only_requested = match requested_seasons.as_slice() {
             [season] => Some(*season),
@@ -614,10 +577,9 @@ pub async fn add_series(
         }
     }
 
-    // Set monitoring based on what Seerr requested, on every series of
-    // the request: each requested season, and each cour of a season
-    // TMDB keeps as one. A series that was here before the request
-    // keeps the mode and the episodes its owner set
+    // Monitoring from the request, on every series of it: each requested
+    // season, and each cour of a season TMDB keeps as one. A series here
+    // before the request keeps its mode and episodes
     // (`monitoring::apply_request`).
     let should_monitor = if requested_seasons.is_empty() {
         body.monitored.unwrap_or(true)
@@ -635,15 +597,11 @@ pub async fn add_series(
         .await;
     }
 
-    // What an add from the Add New page starts: the metadata fetch, the
-    // air dates and the classify scan. Without it a requested series
-    // had no cached detail (so RSS matched it by its bare titles), no
-    // episode list and no place on the calendar until the 12-hour
-    // sweeps reached it. After the monitoring: the metadata task gives
-    // the episodes it brings their rows once the count and air dates
-    // are in.
-    // The new series of one request are hydrated as a group: one
-    // question for their air dates, and one franchise walk they share.
+    // What an Add New add starts (metadata, air dates, classify scan), so a
+    // requested series has its detail, episodes and calendar place without
+    // waiting for the 12-hour sweeps. Runs after the monitoring, so the
+    // episodes the metadata brings get their rows. A request's new series
+    // hydrate as a group: one air-date query, one shared franchise walk.
     let created: Vec<series::Series> = processed
         .iter()
         .filter(|s| created_ids.contains(&s.id))
@@ -681,11 +639,7 @@ pub async fn add_series(
         .await;
     }
 
-    // Auto-search if requested. Each sibling in a fan-out gets its own
-    // spawned auto-search — the grab-time hydration hook inside
-    // `auto_search_series` will lazily walk each series' PREQUEL chain
-    // and set `cumulative_prior_episodes` on first run so absolute-
-    // numbered releases route to the right cour.
+    // Search if requested, each series on its own.
     if body
         .add_options
         .as_ref()
@@ -724,11 +678,8 @@ pub async fn add_series(
         .flatten()
         .unwrap_or_default();
 
-    // Return the primary (earliest AL ID) as the Sonarr payload. Seerr
-    // keys off tvdb_id, not the Ryokan series id, so a single response
-    // representing the whole request is what it expects — the sibling
-    // cours exist in Ryokan's DB but don't need to be reflected in the
-    // Sonarr response shape.
+    // Return the primary (earliest AniList id): Seerr keys on the TVDB id
+    // and expects one series per request.
     let primary = &processed[0];
     let detail = cached_detail_for(&state.db, primary.id).await;
     let stored = series::tvdb_ids(&state.db, primary.id).await.ok().flatten();
@@ -738,7 +689,7 @@ pub async fn add_series(
     ))
 }
 
-/// PUT /api/v3/series — update an existing series.
+/// PUT /api/v3/series: update an existing series.
 pub async fn update_series(
     State(state): State<AppState>,
     Json(body): Json<UpdateSeriesBody>,
@@ -749,9 +700,9 @@ pub async fn update_series(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "Series not found".to_string()))?;
 
-    // Update monitoring. A series that already monitors its own
-    // episodes is "monitored" to Seerr whatever its mode, and stays as
-    // it is (`monitoring::apply_request`).
+    // A series that already monitors its own episodes is "monitored" to
+    // Seerr whatever its mode, and stays as it is
+    // (`monitoring::apply_request`).
     if let Some(monitored) = body.monitored {
         let _ = monitoring_service::apply_request(&state.db, s.id, false, monitored, true).await;
     }
@@ -778,7 +729,7 @@ pub async fn update_series(
     ))
 }
 
-/// POST /api/v3/command — execute a command. Seerr sends SeriesSearch.
+/// POST /api/v3/command. Seerr sends SeriesSearch.
 pub async fn execute_command(
     State(state): State<AppState>,
     Json(body): Json<CommandBody>,

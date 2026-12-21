@@ -24,45 +24,37 @@
 //!
 //! The rules, each from what Plex 1.43.6 did with a library of 46 shows:
 //!
-//! - **All or nothing.** A file with no line is read by its own name,
+//! - All or nothing. A file with no line is read by its own name,
 //!   `S01Exx`, which in a sequel's show is the first season's episode.
 //!   So when one of the series' files cannot be placed, no file gets a
 //!   line and the show is not named either.
-//! - **A series that cannot be placed gives its year and nothing else.**
-//!   Plex then goes by the folder's name, as with no file, but takes no
-//!   show that began more than two years from that year: a late sequel
-//!   or a film is no longer filed over the first season's episodes (as
-//!   second copies of them, where the first season is in the library
-//!   too) and stays unmatched under its own name. It is the one hint
-//!   found that keeps Plex from a wrong match, and it does not always:
-//!   a sequel a year or two after its first season still lands on it.
-//!   Over some 30 shows it stopped five wrong matches, moved two to a
-//!   live-action series of the same name, and made none where there had
-//!   been no match. An id TMDB does not have, a `local://` or `none://`
-//!   guid and `tmdbid: 0` changed nothing, and a title made two new
-//!   wrong matches (The Wind Rises became a Chinese series of 2012). A
-//!   show Plex has matched already keeps its match whatever the year:
-//!   that one is the user's to unmatch.
-//! - **No file is placed among a show's specials.** The mappings put
-//!   some entries in TMDB's season 0, and of five such placements one
-//!   was the special TMDB has under that number: an OVA TMDB keeps as a
-//!   show of its own lost its titles, and a film became an unrelated
-//!   recap. A series with such a file is one that cannot be placed.
-//! - **Written whole from what is on disk** ([`sync`]), after everything
+//! - A series that cannot be placed gives its year and nothing else.
+//!   Plex then goes by the folder's name but takes no show that began
+//!   more than two years from that year, so a late sequel or a film
+//!   stays unmatched instead of landing on the first season's episodes.
+//!   A sequel a year or two later still lands on it. This was the only
+//!   hint that helped: an unknown id, a `local://` or `none://` guid and
+//!   `tmdbid: 0` changed nothing, and a title made new wrong matches. A
+//!   show Plex matched already keeps its match; that is the user's to
+//!   unmatch.
+//! - No file is placed among a show's specials. The mappings' TMDB
+//!   season 0 placements were mostly wrong (one in five named the right
+//!   special). A series with such a file is one that cannot be placed.
+//! - Written whole from what is on disk ([`sync`]), after everything
 //!   that changes the series' episode files, and only the series' own
 //!   files (`own_season`): another season's file kept in the folder is
 //!   numbered as TMDB numbers it already. Files under `Specials/` have
 //!   no line, since Ryokan does not know which special each one is.
-//! - **A line holds one episode for Plex.** The format has a range
+//! - A line holds one episode for Plex. The format has a range
 //!   (`S01E01-E02`), and Plex files such a line under its first episode
 //!   alone, while it reads both off a file's own name. So a file of
 //!   several episodes whose name already says its place gets no line.
-//! - **Only Ryokan's own file is written over.** The first line marks it
+//! - Only Ryokan's own file is written over. The first line marks it
 //!   (the format's comment, which Plex skips). A `.plexmatch` without it
 //!   is somebody's own and is left as it is, as is a link or a folder of
 //!   that name. Ryokan's is never deleted: when it has nothing to say any
 //!   more it is cut down to the marker, which reads as no file.
-//! - **Nothing is said while the mappings are not loaded**: the file
+//! - Nothing is said while the mappings are not loaded: the file
 //!   stays as it is until they are.
 //!
 //! Best effort, like the NFOs: a failure is one warning in the log and

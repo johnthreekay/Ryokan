@@ -50,9 +50,8 @@ async fn hash_of(fx: &ImportFixture, id: i64) -> String {
         .hash
 }
 
-/// The client lists the torrent under its file's name, so the title is
-/// not found in it. The grab was marked removed after a minute and the
-/// download was never imported.
+/// The client lists the torrent under its file's name, not the title. The
+/// grab must not be marked removed while the download may be it.
 #[tokio::test]
 async fn a_grab_with_no_hash_is_not_removed_while_a_download_may_be_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -72,8 +71,8 @@ async fn a_grab_with_no_hash_is_not_removed_while_a_download_may_be_it() {
     assert_eq!(said, 1, "the log says why it is not imported");
 }
 
-/// A download in the client that no live grab holds, of another
-/// release: one Ryokan left there itself, after an import it refused.
+/// A download in the client that no live grab holds, of another release
+/// (one Ryokan left after refusing its import).
 async fn a_refused_grabs_download(fx: &ImportFixture) -> DownloadItem {
     let refused = grabbed_torrents::record_grab(
         &fx.db,
@@ -96,11 +95,8 @@ async fn a_refused_grabs_download(fx: &ImportFixture) -> DownloadItem {
     item(fx, "ffff", "[G] Show Title - 02")
 }
 
-/// Nothing ended that wait. The grab's own download was gone (deleted
-/// in the client, or never added), the client still listed a download
-/// that is no live grab's, and the grab stayed "may be there" on every
-/// pass: never imported, never given up on, the episode downloading for
-/// good. Past the stall window it ends like a download that is gone:
+/// The grab's own download is gone but the client lists one no live grab
+/// holds. Past the stall window the wait ends like a download that is gone:
 /// nothing is deleted in the client and nothing is blocklisted.
 #[tokio::test]
 async fn a_grab_with_no_hash_that_is_never_told_apart_ends_after_the_stall_window() {
@@ -202,9 +198,8 @@ async fn a_grab_with_no_hash_is_removed_when_every_download_is_another_grabs() {
     assert_eq!(grab_state(&fx, other).await, "pending");
 }
 
-/// The same release is another series' grab, with its hash. By name
-/// alone that download was this grab's too, and its file was imported
-/// here.
+/// The same release is another series' grab, with its hash: that download
+/// is not this grab's, whatever its name.
 #[tokio::test]
 async fn a_grab_with_no_hash_never_takes_another_grabs_download() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -297,9 +292,8 @@ async fn a_grab_with_no_hash_is_found_by_the_torrent_its_link_serves() {
     assert_eq!(landed(&fx).len(), 1);
 }
 
-/// The release again after its first grab was imported: the row that
-/// holds the hash is over, as it is when a grab with a hash is recorded
-/// a second time.
+/// The release again after its first grab was imported: adopting the hash
+/// ends the old row, as recording a grab with a hash a second time does.
 #[tokio::test]
 async fn a_second_grab_found_by_its_link_takes_the_hash_over() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

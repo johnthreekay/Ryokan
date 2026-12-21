@@ -1,6 +1,5 @@
-//! `torrent-add` — including Transmission's `torrent-duplicate`
-//! envelope disambiguation (on a `result: "success"` response,
-//! not an error).
+//! `torrent-add`, including the `torrent-duplicate` reply, which comes on a
+//! `result: "success"` response rather than as an error.
 
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -34,11 +33,8 @@ async fn happy_path_returns_added_on_torrent_added_envelope() {
 
 #[tokio::test]
 async fn torrent_duplicate_envelope_returns_already_present() {
-    // The key Transmission quirk: duplicate adds arrive as
-    // `result: "success"` with a `torrent-duplicate` key instead
-    // of `torrent-added`. Error-path disambiguation (like Deluge
-    // uses) would miss this because the top-level result is still
-    // "success."
+    // A duplicate is `result: "success"` with `torrent-duplicate` in place of
+    // `torrent-added`, so checking the error path (as Deluge does) misses it.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -58,9 +54,7 @@ async fn torrent_duplicate_envelope_returns_already_present() {
 
 #[tokio::test]
 async fn add_torrent_sends_filename_labels_and_paused_flag() {
-    // Pin the full arguments shape. `filename` is the URL/magnet
-    // input key; `labels` is the Transmission-native tagging; and
-    // `paused: false` on the non-paused entry point.
+    // `filename` carries the URL or magnet; `labels` is the scoping tag.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
@@ -86,17 +80,12 @@ async fn add_torrent_sends_filename_labels_and_paused_flag() {
 
 #[tokio::test]
 async fn add_torrent_paused_adds_running_then_marks_all_unwanted_and_stops() {
-    // Regression for the paused-add metadata quirk: Transmission's
-    // `paused: true` on `torrent-add` stops the peer handshake,
-    // which blocks libtorrent's metadata-exchange extension from
-    // running, so the modal's `get_files` poll hangs on an empty
-    // array forever. The impl works around this by adding running,
-    // waiting for the `files` array to populate, marking every
-    // index unwanted via `torrent-set` (the Transmission 4.x shape),
-    // then issuing `torrent-stop` — this test pins the sequence.
+    // `paused: true` on `torrent-add` stops peer connections, so a magnet
+    // never fetches its metadata and the picker's `get_files` poll waits on an
+    // empty list forever. The impl adds running, waits for `files`, marks every
+    // index unwanted, then stops. This pins that sequence.
     let (server, client) = new_fixture().await;
 
-    // torrent-add must use paused=false so metadata exchange runs.
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
         .and(header("x-transmission-session-id", TEST_SESSION_ID))
@@ -113,8 +102,7 @@ async fn add_torrent_paused_adds_running_then_marks_all_unwanted_and_stops() {
         .mount(&server)
         .await;
 
-    // Metadata poll: return a 2-file torrent so the loop exits on
-    // the first iteration.
+    // Two files on the first poll, so the wait loop exits at once.
     install_rpc(
         &server,
         "torrent-get",
@@ -134,8 +122,7 @@ async fn add_torrent_paused_adds_running_then_marks_all_unwanted_and_stops() {
     )
     .await;
 
-    // Mark every index unwanted. Transmission takes an array of
-    // indices, not a parallel boolean array.
+    // Transmission takes a list of indices, not a parallel boolean array.
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
         .and(header("x-transmission-session-id", TEST_SESSION_ID))
@@ -155,7 +142,6 @@ async fn add_torrent_paused_adds_running_then_marks_all_unwanted_and_stops() {
         .mount(&server)
         .await;
 
-    // torrent-stop after unwanted flags are set.
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
         .and(header("x-transmission-session-id", TEST_SESSION_ID))
@@ -180,8 +166,6 @@ async fn add_torrent_paused_adds_running_then_marks_all_unwanted_and_stops() {
 
 #[tokio::test]
 async fn add_error_result_string_propagates_to_caller() {
-    // Any non-"success" result string is surfaced verbatim by the
-    // impl so the operator sees the real daemon-side reason.
     let (server, client) = new_fixture().await;
     super::fixture::install_rpc_error(&server, "torrent-add", "invalid or corrupt torrent file")
         .await;
@@ -194,9 +178,9 @@ async fn add_error_result_string_propagates_to_caller() {
 
 #[tokio::test]
 async fn duplicate_add_also_sends_torrent_set_labels_to_adopt_existing_torrent() {
-    // Duplicate-add doesn't re-apply labels — the impl explicitly
-    // calls `torrent-set` with our scoping label so a user-added-
-    // then-re-grabbed torrent becomes visible to `list_scoped`.
+    // A duplicate add doesn't apply labels, so the impl sets the scoping label
+    // itself: a torrent the user added by hand then becomes visible to
+    // `list_scoped`.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -210,8 +194,6 @@ async fn duplicate_add_also_sends_torrent_set_labels_to_adopt_existing_torrent()
         }),
     )
     .await;
-    // torrent-set with labels: must fire exactly once after the
-    // duplicate-add resolves.
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
         .and(header("x-transmission-session-id", TEST_SESSION_ID))

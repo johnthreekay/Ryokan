@@ -322,8 +322,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
     };
     out.group = leading_group(&mut ctx);
     out.revision = revision(title);
-    // The highest the title names (`(720p + 1080p)`), as the feed and
-    // torznab readers took it.
+    // The highest the title names (`(720p + 1080p)`).
     out.resolution = (0..ctx.toks.len())
         .filter(|&i| !ctx.skip[i])
         .filter_map(|i| match ctx.class[i] {
@@ -434,8 +433,8 @@ fn revision(title: &str) -> super::ReleaseRevision {
 fn leading_group(ctx: &mut Ctx) -> Option<String> {
     // `[BDMV][Mob Psycho 100 II][...][1080p][Vol.1-Vol.6 Fin][U2娘@Share]`:
     // a title that is all brackets and opens with a metadata one has no
-    // leading group. The first bracket that is not metadata is the
-    // show's name there, and it was taken for the group.
+    // leading group: the first bracket that is not metadata is the show's
+    // name there.
     let bracket_only = ctx
         .toks
         .iter()
@@ -1285,13 +1284,12 @@ fn half_episode(ctx: &Ctx) -> bool {
                 Kind::Open(_) | Kind::Close(_) | Kind::SegDash
             ) || matches!(ctx.class[n], Class::Special | Class::End)
         });
-        // `- S01E05 - Chapter 7.5`: past a marked episode a decimal is
-        // the episode title's or metadata's, even in a dash's or
-        // `Episode`'s slot (`- S01E24 - 2.5 Dimensional Ririsa`, Ryokan's
-        // own file names; `- S00E17 - ... Episode 10.5`; `- 23 [1080p
+        // `- S01E05 - Chapter 7.5`: past a marked episode a decimal is the
+        // episode title's or metadata's, even in a dash's or `Episode`'s
+        // slot (`- S01E24 - 2.5 Dimensional Ririsa`, `- 23 [1080p
         // VMAF-93.5]`). Only a claim before the slot counts: `Fairy Tail -
-        // 100 Years Quest - 13.5` is still a half episode. A tag anywhere
-        // is the episode, so a decimal before it is the name's
+        // 100 Years Quest - 13.5` is still a half episode. A tag anywhere is
+        // the episode, so a decimal before it is the name's
         // (`2.5-jigen no Ririsa - 2.5 Dimensional Seduction - S01E05`).
         let marked_before = (0..i).any(|j| !ctx.skip[j] && ctx.marks_episode(j));
         let tag_anywhere =
@@ -1400,9 +1398,8 @@ fn extra(ctx: &Ctx) -> bool {
                 )
             });
             let in_phrase = start < i && !qualified;
-            // `Show - S01E05 - Preview.mkv`: Ryokan's own name for an
-            // episode titled with the word alone. After a tag, a segment
-            // that is only the word is the episode's title.
+            // `Show - S01E05 - Preview.mkv` (Ryokan's own naming): after a
+            // tag, a segment that is only the word is the episode's title.
             if start == i
                 && ctx
                     .prev(i)
@@ -2101,17 +2098,15 @@ fn bare_resolution(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<u32> {
 
 // ── Title ──────────────────────────────────────────────────────────────
 
-/// Depth-0 text up to the first structural or metadata token.
 /// Everything the title says about which show it is, up to the episode or
 /// the metadata: season and part markers, ` - ` subtitles and ` / `
 /// alternates kept (`Mob Psycho 100 II`, `Kimetsu no Yaiba - Yuukaku-hen`,
 /// `FX战士久留美 / FX Senshi Kurumi-chan`), round-bracket notes and a bare
 /// number ending the zone left out (`Mob Psycho 100 (BD)` is `Mob
-/// Psycho`, as anitomy read it). A title written only in brackets
+/// Psycho`). A title written only in brackets
 /// (`[Airota][Yuru Camp Season 3][01]`) is read from the first bracket
 /// holding a title word, and the number it ends in stays when the episode
-/// has a bracket of its own (`[Mob Psycho 100][07]`). The readers that
-/// took anitomy's `AnimeTitle` read this.
+/// has a bracket of its own (`[Mob Psycho 100][07]`).
 fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
     let top: Vec<usize> = (0..ctx.toks.len())
         .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
@@ -2127,7 +2122,7 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
     // Bracket-only: the title brackets before the first bracket that is
     // not one (`[2019]`, `[01]`, `[1080P]`); the first with Latin letters
     // when several (`[GM-Team][国漫][Anime Title]`, `[SweetSub][冰之城墙][Koori
-    // no Jouheki]`), as anitomy read them.
+    // no Jouheki]`).
     let mut titles: Vec<String> = Vec::new();
     for g in ctx.groups {
         let content: Vec<usize> = ctx

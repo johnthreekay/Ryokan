@@ -1,12 +1,8 @@
-// A hidden tab does not poll. The Queue page's poll asks every
-// download client on each tick, and System's Logs in Live mode polls
-// every three seconds; a tab left open in the background used to keep
-// both going all day. Each poller stops while `document.hidden` and,
-// when the tab is shown again, polls once at once and resumes.
-//
-// The page is made hidden by overriding `document.hidden` and
-// `document.visibilityState` and dispatching `visibilitychange`, the
-// same event a browser sends when a tab goes to the background.
+// A hidden tab does not poll (the Queue asks every download client per
+// tick; Live logs poll every 3 s). Each poller stops while
+// `document.hidden`, then polls once and resumes when shown. Hidden is
+// faked by overriding `document.hidden` / `visibilityState` and
+// dispatching `visibilitychange`.
 
 import {
   test,
@@ -28,7 +24,6 @@ async function setHidden(page, hidden) {
   }, hidden);
 }
 
-// Counts the requests whose path is `pathname`.
 function countRequests(page, pathname) {
   const counter = { n: 0 };
   page.on('request', (req) => {
@@ -66,10 +61,8 @@ test.describe('queue', () => {
     );
   });
 
-  // Each boosted visit runs downloads.js again. A listener left from an
-  // earlier visit would refresh a second time on the same event (the
-  // second call is queued behind the first, so it shows as a second
-  // request).
+  // Each boosted visit reruns downloads.js; a listener left from an
+  // earlier visit would show as a second request on the same event.
   test('visibility_listener_does_not_pile_up_across_boosted_visits', async ({ page }) => {
     await page.setViewportSize({ width: 480, height: 800 });
     await page.goto('/downloads');

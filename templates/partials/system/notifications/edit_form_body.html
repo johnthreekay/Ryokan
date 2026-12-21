@@ -1,17 +1,9 @@
 {% import "ui.html" as ui %}
-{# Modal body for the Edit flow. Returned by
-   `GET /system/notifications/{id}/edit-form` and swapped into
-   `#notif-modal-body` (innerHTML) when the user clicks a card.
-   Same shape as add_form_body.html but pre-filled and carries a
-   hidden `id` so the upsert path runs as UPDATE not INSERT.
-
-   The kind-aware field-group visibility is server-rendered for
-   `row.kind` so the form opens with the correct shape on first
-   paint. The JS kind-flip in static/js/settings.js handles live
-   toggles after the modal is open. Sensitive fields render masked;
-   empty submit preserves the stored value, and the Clear button
-   submits the `__CLEAR__` sentinel so the user can wipe a stored
-   value explicitly. Mirror in add_form_body.html. #}
+{# The Edit provider dialog's body (`GET /system/notifications/{id}/edit-form`):
+   add_form_body.html pre-filled, with a hidden `id`. The field group for
+   `row.kind` is server-rendered; system.js handles later kind changes. Secrets
+   are write-only: blank keeps the stored value, and Clear posts the `__CLEAR__`
+   sentinel. Keep in step with add_form_body.html. #}
 <form method="post" action="/system/notifications/upsert"
       class="notif-modal-form"
       hx-post="/system/notifications/upsert"
@@ -110,10 +102,7 @@
 
         <fieldset class="settings-subform">
             <legend>Events</legend>
-            {# The rows are siblings in one list, so the list's rule
-               parts them. Each used to sit in a list of its own, where
-               it was both the first and the last row: no rule between
-               events and no room around them. #}
+            {# Siblings in one list, so the list's rule parts them. #}
             <div class="setting-rows">
             {% for ev in notification_event_toggles %}
                 {%- let title_text %}{{ ev.label }}{% endlet -%}

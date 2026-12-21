@@ -1,7 +1,6 @@
-//! Payload + always-set-headers shape. Receivers depend on the
-//! `Content-Type: application/json; charset=utf-8` and the
-//! `X-Ryokan-{Delivery,Timestamp,Event}` envelope being present on
-//! every send, signed or not.
+//! The body shape and the headers every send carries, signed or not:
+//! `Content-Type: application/json; charset=utf-8` and
+//! `X-Ryokan-{Delivery,Timestamp,Event}`.
 
 use super::fixture::{make_provider, sample_event};
 use crate::services::notifications::NotificationProvider;
@@ -28,13 +27,8 @@ async fn happy_path_posts_canonical_event_json() {
 
 #[tokio::test]
 async fn body_is_externally_tagged_event_json() {
-    // Receivers (n8n, Apprise, ad-hoc shell scripts) parse against
-    // the `{"kind": "...", "data": {...}}` shape from issue #118.
-    // Pinned because a downstream serde feature flag flip
-    // (internally tagged, untagged) would silently break every
-    // configured receiver — pre-1.0 we eat the cost of a stable wire
-    // contract test rather than a "why did all my Discord embeds
-    // suddenly stop coloring correctly" bug report later.
+    // The `{"kind": "...", "data": {...}}` wire contract receivers
+    // parse; a serde tagging change would break every one.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))
@@ -57,11 +51,7 @@ async fn body_is_externally_tagged_event_json() {
 
 #[tokio::test]
 async fn no_signature_header_when_secret_is_unset() {
-    // Pinned because a regression that always emitted an empty
-    // signature header would let receivers think they were getting
-    // signed deliveries (and skip verification on the unsigned
-    // path). The header must be absent entirely when no secret is
-    // configured.
+    // No secret: no signature header at all, not an empty one.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))
@@ -82,10 +72,7 @@ async fn no_signature_header_when_secret_is_unset() {
 
 #[tokio::test]
 async fn delivery_id_is_unique_per_send() {
-    // Receiver-side dedup relies on a fresh delivery id every send.
-    // Pinned because the obvious "use creation_id as a salt" or
-    // "memoize once per provider" foot-gun would defeat dedup on
-    // every retry.
+    // Receiver-side dedup needs a fresh delivery id on every send.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))

@@ -1,15 +1,7 @@
-// The episode dialog's Cancel download and Mark failed, on a real
-// series page.
-//
-// Cancel download used to show only for a row drawn as queued, which a
-// row with a file never is: an upgrade downloading for an episode that
-// is on disk could not be cancelled from its dialog. The button now
-// follows the progress poll, which is what knows a download is under
-// way.
-//
-// A download can hold more than the episode it is cancelled from. The
-// dialog asks the server what the cancel would remove before it asks
-// the person, and names a pack whole.
+// The episode dialog's Cancel download and Mark failed. Cancel follows the
+// progress poll, not the row's drawn state, so an upgrade downloading for
+// an episode on disk can be cancelled. Before confirming, the dialog asks
+// the server what the cancel would remove and names a pack whole.
 
 import { test, expect } from './harness.js';
 
@@ -25,8 +17,7 @@ function row(page, episode) {
   });
 }
 
-// What the download client holds for the series, as the progress poll
-// reports it: one download under way for `episode`.
+// The progress poll's answer: one download under way for `episode`.
 async function downloading(page, episode) {
   await page.route('**/api/series/*/download-progress', (route) =>
     route.fulfill({
@@ -118,9 +109,8 @@ test('cancel_names_a_pack_before_it_removes_it', async ({ app, page }) => {
   expect(errors).toEqual([]);
 });
 
-// The answer of a cancel whose download client would not delete the
-// download lists it in `torrent_failures`. The page said "Episode 2
-// canceled" and nothing about the download that carried on.
+// A client that refused the delete is listed in `torrent_failures`, and
+// the page must say the download carried on, not just "canceled".
 test('a_cancel_the_client_refused_says_the_download_is_still_there', async ({ app, page }) => {
   const seriesId = await app.seed('episode_series', { anilist_id: 7203, title: 'Refused Rows', episodes: 3 });
   await app.sql(
@@ -160,8 +150,7 @@ test('a_cancel_the_client_refused_says_the_download_is_still_there', async ({ ap
   await expect(page.locator('.ryokan-toast-success')).toHaveCount(0);
 });
 
-// With neither of its buttons showing, the dialog's footer was an empty
-// strip under it.
+// With neither button showing, the footer is hidden, not an empty strip.
 test('the_footer_is_there_only_for_its_buttons', async ({ app, page }) => {
   const seriesId = await app.seed('episode_series', { anilist_id: 7204, title: 'Footer Rows', episodes: 3 });
   await app.sql(

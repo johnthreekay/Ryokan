@@ -24,9 +24,6 @@ const SEARCH_BODY: &str = r#"<?xml version="1.0"?>
 
 #[tokio::test]
 async fn search_sends_tvsearch_with_anime_category_default() {
-    // When the caller doesn't specify categories, the client
-    // defaults to 5070 (anime) per protocol research. Pin both
-    // the t=tvsearch function name and the cat=5070 default.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -41,7 +38,7 @@ async fn search_sends_tvsearch_with_anime_category_default() {
 
     let query = SearchQuery {
         q: "Test Show".to_string(),
-        categories: Vec::new(), // default → 5070
+        categories: Vec::new(), // defaults to 5070
         limit: None,
         offset: None,
     };
@@ -61,14 +58,8 @@ async fn search_sends_tvsearch_with_anime_category_default() {
 
 #[tokio::test]
 async fn newznab_search_stamps_indexer_name() {
-    // Newznab indexers (Usenet) reuse the same wire format and
-    // parser; their kind column just changes from "torznab" to
-    // "newznab" so the protocol-mismatch guard at the indexer-pin
-    // save path can route torznab → torrent client and newznab →
-    // SAB. The "Indexer" column on interactive search must
-    // attribute usenet hits identically to torrent hits — the
-    // user can't tell which row of `download_clients` to pin a
-    // grab to without it.
+    // Usenet hits carry the indexer's name for the interactive list's
+    // Indexer column, as torrent hits do.
     let (server, client) = new_fixture_newznab().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -99,9 +90,7 @@ async fn newznab_search_stamps_indexer_name() {
 
 #[tokio::test]
 async fn search_uses_csv_for_multiple_categories() {
-    // Multiple cats join with `,` per torznab spec. Pin the wire
-    // shape so a future refactor can't accidentally split into
-    // multiple cat= params.
+    // One `cat=` joined with `,`, as the spec has it.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -149,9 +138,7 @@ async fn search_passes_limit_and_offset_when_set() {
 
 #[tokio::test]
 async fn search_empty_q_omits_q_param() {
-    // An empty query string means "indexer's recent items feed"
-    // — the protocol allows omitting `q`. Pin the wire behavior:
-    // empty `q` results in NO `q=` param, not `q=`.
+    // An empty query (the recent-items feed) sends no `q=` at all.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -216,9 +203,7 @@ async fn caps_without_the_requested_category_fall_back_to_what_the_indexer_has()
     client.search(&query).await.expect("search must succeed");
 }
 
-/// Newznab rows go through the same client, so the override and the
-/// caps fallback apply to usenet indexers unchanged. Pinned separately
-/// so a future newznab-specific branch cannot drop them.
+/// The override and the caps fallback apply to newznab rows too.
 #[tokio::test]
 async fn newznab_rows_get_the_same_category_override_and_fallback() {
     use super::fixture::new_fixture_with_row;

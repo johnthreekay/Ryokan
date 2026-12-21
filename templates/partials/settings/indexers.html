@@ -1,5 +1,4 @@
 {% import "ui.html" as ui %}
-    {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="Indexers" hidden>{{ msg }}</div>
     {% endif %}
@@ -7,29 +6,19 @@
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Indexers">{{ err }}</div>
     {% endif %}
 
-    {# General's RSS switch covers every feed on this page. While it is
-       off the RSS settings here do nothing, and nothing here said so:
-       a source still read "RSS" on its card. #}
+    {# General's RSS switch covers every feed on this page; say so while it is
+       off. #}
     {% if !config.rss_master_enabled %}
     <div class="alert alert-warn" role="status">RSS sync is off, so no feed on this page is polled. <a href="/settings?tab=general#rss_master_enabled">Turn it on in General.</a></div>
     {% endif %}
 
-    {# Indexers fieldset — owned by the section partial so a
-       successful HTMX upsert/delete can re-render the whole thing
-       (catalog grid + existing-indexer cards + modal) in one swap.
-       The previous URL-driven `?edit_id=N` / `?template=slug` inline-
-       form flow has been replaced by a click-to-modal flow that
-       mirrors the Download Clients section — see
-       static/js/settings.js#openIndexerEditModal +
-       openIndexerAddModal. #}
+    {# The indexer section is its own partial so a save or delete re-renders it,
+       modal included, in one swap. #}
 {%~ include "partials/settings/indexers/list.html" ~%}
 
-    {# Multi-RSS — user-supplied direct RSS feeds (e.g.
-       SubsPlease's per-quality feeds). Distinct from the per-indexer
-       RSS toggle above: those poll torznab/newznab indexers via
-       their RSS endpoint and route through their indexer-level
-       seed rules; direct feeds are arbitrary URLs that bypass the
-       indexer registry entirely. #}
+    {# Direct RSS feeds: arbitrary URLs (e.g. SubsPlease), outside the indexer
+       registry and its seed rules. Not the same as an indexer's own RSS switch
+       above. #}
     <div class="cf-section settings-form">
         <h3>Direct RSS feeds</h3>
         <p class="cf-section-desc">Feeds Ryokan reads directly, such as SubsPlease's.</p>
@@ -114,19 +103,12 @@
         </form>
     </div>
 
-    {# Push receivers — webhook-driven release sources. autobrr's
-       Webhook action POSTs releases at Ryokan's /api/webhook/autobrr
-       endpoint; the API key here gates that endpoint. Lives on the
-       Indexers tab (rather than Connections) because conceptually
-       it's just another way releases reach Ryokan, alongside the
-       torznab / newznab indexer rows above. #}
-    {# `class="settings-form"` on the fieldset (not the form, since
-       there's no form to wrap with — the regen-button binds to the
-       external `autobrr-regen-form` sibling) makes the
-       `.settings-form .form-group { margin-bottom: 16px }` rule
-       apply, giving the stacked form-groups the same vertical
-       rhythm as everywhere else. Without this hook the form-groups
-       sit flush against each other. #}
+    {# autobrr push webhook: autobrr POSTs releases to `/api/webhook/autobrr`,
+       gated by this key. On the Indexers tab because it is another release
+       source. #}
+    {# `settings-form` on this wrapper (there is no form here; the regen button
+       uses the external `autobrr-regen-form`) gives the form groups the usual
+       spacing. #}
     <div class="cf-section settings-form">
         <h3>autobrr push webhook</h3>
         <p class="cf-section-desc">Takes announces from <a href="https://autobrr.com/" target="_blank" rel="noopener noreferrer">autobrr</a>'s Webhook action. Name an indexer here as autobrr does (its identifier, such as <code>animebytes</code>) to use that indexer's download client and seed rules. A Usenet push needs one.</p>
@@ -140,10 +122,8 @@
                         onclick="toggleApiKeyVisibility('autobrr_api_key_display', this)">Show</button>
                 <button type="button" class="btn btn-secondary"
                         onclick="copyApiKey('autobrr_api_key_display', this)">Copy</button>
-                {# The actual <form> element lives at page level in
-                   settings.html — see the autobrr-regen-form block.
-                   Bind the button to the external form via the
-                   `form` attribute. #}
+                {# The form is in settings.html (`autobrr-regen-form`), outside
+                   the tab's form, since forms can't nest. #}
                 <button type="submit" form="autobrr-regen-form"
                         class="btn btn-secondary">
                     {% if config.autobrr_api_key.is_empty() %}Generate{% else %}Regenerate{% endif %}
@@ -152,14 +132,9 @@
         {% endcall %}
         {% call ui::field("Webhook URL path", field_hint = "Put the address autobrr reaches Ryokan at in front, such as <code>http://ryokan:8978</code>.") %}
             <div class="field-with-actions">
-                {# Path only — Ryokan can't autofill the host because
-                   the host is whatever autobrr can resolve, and that
-                   depends entirely on how autobrr reaches Ryokan.
-                   The browser's origin is what *the user* uses (e.g.
-                   localhost:8978) and is wrong for autobrr-in-Docker
-                   (which can't resolve localhost to the host). The
-                   hint below names the common cases; the user fills
-                   the host themselves. #}
+                {# Path only: the host is whatever autobrr reaches Ryokan by,
+                   and the browser's origin is often wrong for it (autobrr in
+                   Docker can't use localhost). #}
                 <input type="text" id="autobrr_webhook_url"
                        value="/api/webhook/autobrr"
                        readonly style="font-family: var(--font-mono);">

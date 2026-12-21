@@ -1,14 +1,9 @@
 {% import "ui.html" as ui %}
-{#- The Connections form's "Sync exclusions" field. Included by the
-    form, and what "Allow again" answers with
-    (`settings::sync_exclusion_delete`): the button swaps this field
-    alone. It used to swap the whole Connections region with the saved
-    settings, which threw away every unsaved edit on the page without
-    a word, and its error ("That exclusion no longer exists") was read
-    by `settings.js` as a refused save, leaving Save marked unsaved
-    for good. What it has to say is a toast (the hidden
-    `data-ryokan-toast` element, which `base.js` shows when a swap
-    brings one). -#}
+{#- The Connections form's Sync exclusions field, included by the form and
+    returned alone by "Allow again" (`settings::sync_exclusion_delete`), so the
+    button can't replace the region and throw away unsaved edits. Its message is
+    a toast (the hidden `data-ryokan-toast` element, which base.js shows when a
+    swap brings one). -#}
 {% if show_sync_exclusions %}
 {% call ui::field("Sync exclusions") %}
     {% if !exclusion_notice.is_empty() %}<span data-ryokan-toast="{{ exclusion_notice_kind }}" data-ryokan-toast-title="Connections" hidden>{{ exclusion_notice }}</span>{% endif %}
@@ -18,10 +13,9 @@
     <span class="form-hint" id="sync-exclusions">Removed series that a sync will not add back.</span>
     <ul class="sync-exclusions">
         {% for x in sync_exclusions %}
-        {# A button, not a form: this field sits inside the Connections
-           <form>, and a nested form would be dropped by the parser and
-           its submit re-owned by the outer one (the autobrr regen
-           button has the same story). #}
+        {# A button, not a form: this field sits inside the Connections <form>,
+           and the parser drops a nested form and gives its submit to the outer
+           one. #}
         <li class="sync-exclusion-row">
             <span class="sync-exclusion-title">{{ x.title }}</span>
             <button type="button" class="btn btn-ghost btn-sm"

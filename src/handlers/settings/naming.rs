@@ -1,9 +1,6 @@
-//! Live preview for Settings → General → File naming (issue #124).
-//!
-//! The page sends all three templates as typed (debounced) and gets
-//! back a per-field verdict plus the combined sample path, rendered by
-//! the same `services::naming` functions the save handler validates
-//! with. Server-rendered on purpose: one resolver, no JS twin to drift.
+//! Live preview for Settings → General → File naming. Rendered by the
+//! same `services::naming` functions the save validates with, so there is
+//! no JS copy of the rules to drift.
 
 use axum::{Json, extract::State};
 use serde::Deserialize;

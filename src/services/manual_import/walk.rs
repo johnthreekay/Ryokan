@@ -1,40 +1,31 @@
-//! Recursive media walk for the manual-import wizard (#122).
+//! Recursive media walk for the manual-import wizard: every library file
+//! under an arbitrary folder, with its size and root-relative path.
 //!
-//! Walks an arbitrary user directory (not a Ryokan-managed series
-//! folder, so `media::scan_series_folder` doesn't apply) and returns
-//! every video file with its size and root-relative path. Everything
-//! about the walk is a preview-time decision the user can see and
-//! change: hidden entries are skipped unless asked for, symlinks are
-//! not followed unless asked for (arr-stack libraries commonly have
-//! media-side symlinks pointing at downloads-side originals; following
-//! them would import the same bytes twice), and Ryokan's own media root
-//! and recycle bin are always excluded so a walk over `/mnt/anime` that
-//! happens to contain `/mnt/anime/ryokan` doesn't try to re-import
-//! files Ryokan already tracks.
+//! Hidden entries are skipped and symlinks not followed unless asked for
+//! (*arr libraries often link media-side files to download-side originals,
+//! and following both imports the same bytes twice). Ryokan's media root
+//! and recycle bin are always excluded, so a walk over a folder holding
+//! them doesn't re-import tracked files.
 //!
-//! Permission and IO errors are per-entry: the entry is counted and
-//! skipped, the walk continues. The one fatal case is a root that
-//! doesn't exist or isn't a directory.
+//! IO and permission errors are counted per entry and skipped. Only a
+//! root that doesn't exist or isn't a directory fails the walk.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-/// `Anime/<Show>/<Season>/<file>` is depth 3 from a library root;
-/// 8 covers a couple of extra grouping levels (`Anime/By Year/2024/...`)
-/// without letting a mounted `/` walk the whole disk.
+/// `Anime/<Show>/<Season>/<file>` is depth 3; 8 allows extra grouping
+/// levels without letting a mounted `/` walk the whole disk.
 pub const DEFAULT_MAX_DEPTH: usize = 8;
 
-/// Hard cap on candidate files per preview. A 2 TB library is a few
-/// thousand episodes; 50k is well past any real collection and keeps
-/// the in-memory session bounded if someone points the wizard at a
-/// root with a huge non-anime tree beneath it.
+/// Most files per preview: far past any real collection, and it bounds the
+/// in-memory session when the root holds a huge unrelated tree.
 pub const MAX_FILES: usize = 50_000;
 
-/// Directory names that are never media, regardless of the hidden
-/// toggle (some aren't dot-prefixed). NAS sidecar dirs, OS trash, and
-/// Ryokan's own cross-fs copy staging name.
+/// Directory names that are never media, whatever the hidden toggle says
+/// (some aren't dot-prefixed): NAS sidecars, OS trash, Ryokan's copy
+/// staging name.
 const JUNK_DIRS: &[&str] = &[
     ".thumbnails",
     ".AppleDouble",
@@ -49,16 +40,15 @@ const JUNK_DIRS: &[&str] = &[
 #[derive(Clone, Debug)]
 pub struct WalkOptions {
     pub root: PathBuf,
-    /// Follow symlinked files and directories. Off by default; see the
-    /// module docs for why.
+    /// Follow symlinked files and directories (off by default, see the
+    /// module docs).
     pub follow_symlinks: bool,
     pub max_depth: usize,
     /// Descend into dot-prefixed directories and include dot-prefixed
     /// files. Off by default.
     pub include_hidden: bool,
-    /// Subtrees to skip entirely. The job passes Ryokan's `media_root`
-    /// and `recycle_bin_path`; each is canonicalized here when it
-    /// exists so a symlinked root still matches.
+    /// Subtrees to skip (the media root and recycle bin), canonicalized
+    /// when they exist so a symlinked root still matches.
     pub excludes: Vec<PathBuf>,
 }
 
@@ -115,10 +105,8 @@ pub struct WalkOutput {
     pub stats: WalkStats,
 }
 
-/// True for the files Ryokan imports: the container extensions the
-/// post-processing import uses, so a file this walk lists is one the
-/// import step can handle, plus `.strm` stubs (issue #287), which the
-/// library scan counts as the episode's file.
+/// True for the files Ryokan imports: post-processing's video extensions,
+/// plus `.strm` stubs, which the library scan counts as the episode's file.
 pub fn is_library_file(name: &str) -> bool {
     crate::services::post_processing::is_video_file(name)
         || crate::services::media::is_stream_stub(name)
@@ -133,9 +121,8 @@ fn is_junk_dir(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|s| JUNK_DIRS.iter().any(|j| s.eq_ignore_ascii_case(j)))
 }
 
-/// Skip counters shared between `filter_entry` (which decides whether
-/// to descend) and the main loop. `Cell` because both closures need
-/// mutation through a shared borrow.
+/// Skip counters shared by `filter_entry` and the main loop (`Cell`: both
+/// closures mutate through a shared borrow).
 #[derive(Default)]
 struct Skips {
     hidden: Cell<usize>,
@@ -169,8 +156,8 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
             v
         })
         .collect();
-    // A root that IS an excluded subtree walks nothing; the handler
-    // rejects this earlier with a clearer message, this is the backstop.
+    // A root that is an excluded subtree walks nothing. The handler refuses
+    // it first with a clearer message; this is the backstop.
     if excludes.iter().any(|ex| root.starts_with(ex)) {
         return Err(format!(
             "{} is inside Ryokan's own media root or recycle bin",
@@ -296,8 +283,7 @@ mod tests {
 
     #[test]
     fn lists_strm_stubs_beside_videos() {
-        // Issue #287: a `.strm` left where an episode's video was is an
-        // episode file to the library scan, so the import lists it too.
+        // A `.strm` is an episode file to the library scan, so it is listed.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         touch(&root.join("Frieren/Sousou no Frieren - 05.mkv"));

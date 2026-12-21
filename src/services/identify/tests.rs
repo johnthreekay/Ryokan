@@ -231,7 +231,6 @@ fn jojo() -> FranchiseGraph {
 
 #[test]
 fn names_fully_the_franchise_title_is_the_first_entrys() {
-    // #300.
     assert_rival(
         verdict(&jojo(), 3, "[RH] JoJo no Kimyou na Bouken - 01-03 [1080p]"),
         1,
@@ -630,9 +629,8 @@ fn a_year_the_rival_fails_still_rules_it_out() {
 
 #[test]
 fn a_sequel_named_exactly_takes_a_title_tagged_with_the_first_season() {
-    // One letter apart, which `NameForm` drops; the group tags every
-    // entry `S01`. The automatic search grabbed this for Railgun's
-    // episode 5: the tag fits the first series and fails Railgun T, so
+    // One letter apart, which `NameForm` drops, and the group tags every
+    // entry `S01`: the tag fits the first series and fails Railgun T, so
     // only the whole name tells them apart.
     let g = graph(
         &[
@@ -785,10 +783,9 @@ fn a_name_that_runs_on_decides_only_by_words_that_name_an_entry() {
 #[test]
 fn a_title_that_is_the_sequels_name_exactly_is_not_the_first_seasons_by_its_marker() {
     // A disc set titled in brackets: the Roman numeral is no season
-    // there (`release_title` reads one at top level only), so every name
-    // of the second season carried a marker the title did not state and
-    // the first season, which has none, took it. The name is the second
-    // season's, word for word.
+    // there (`release_title` reads one at top level only), but the name
+    // is the second season's word for word, so the marker tier must not
+    // hand it to the first.
     let g = graph(
         &[
             tv(21507, "Mob Psycho 100", "Mob Psycho 100", 12, 2016),

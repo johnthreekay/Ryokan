@@ -1,9 +1,5 @@
-{# Per-tab subform for Settings → Quality. Companion to general_form.html;
-   issue #129 completion item #2. Same shape as the General
-   subform — wraps the existing `quality.html` body in a form that
-   posts only Quality fields to `/settings/quality`, HTMX-swaps the
-   form region in place on save, falls back to a full SettingsTemplate
-   render for non-HTMX clients. #}
+{# Settings, Quality: the same shape as general_form.html, posting only Quality
+   fields to `/settings/quality`. #}
 <div id="settings-quality-region">
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="Quality &amp; Releases" hidden>{{ msg }}</div>

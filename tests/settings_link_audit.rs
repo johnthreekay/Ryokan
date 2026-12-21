@@ -1,17 +1,10 @@
 //! Links that name one setting: `/settings?tab=<section>#<id>`.
 //!
-//! A page can point at a single setting and not only at its section:
-//! the fragment is the id of the setting's control, and `base.js`
-//! ("Jump to what a link names") scrolls that setting's row into view
-//! and tints it on arrival. So a hint says "Set the media root path" as
-//! a link, and does not spell out the way there.
-//!
-//! Nothing checks such a link when it is written: a renamed field or a
-//! setting moved to another section leaves it pointing at an id that is
-//! no longer on that page, and the link then opens the section's top
-//! with no word that anything is wrong. This test reads every link of
-//! that shape in the templates and the scripts and fails when its
-//! section does not exist or holds no element with that id.
+//! The fragment is the id of the setting's control, and `base.js` scrolls
+//! that row into view on arrival. A renamed or moved setting would leave
+//! the link opening the section's top with no sign of error, so this test
+//! fails when a link's section does not exist or holds no element with
+//! that id. It reads every such link in the templates and the scripts.
 
 use std::path::{Path, PathBuf};
 

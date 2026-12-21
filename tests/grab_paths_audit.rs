@@ -1,20 +1,13 @@
-//! Every grab path ends on the same step.
-//!
-//! Once a download client has taken a release and its `grabbed_torrents`
-//! row is written, the source indexer's seed rules go to the client and
-//! the row is stamped with the indexer and the "the client stops this
-//! one itself" flag: `download_client::stamp_seed_rules`. That used to
-//! be two calls written out at two of the grab paths (the automatic
-//! search and the autobrr webhook). RSS, the interactive grabs, the
-//! file picker, the upgrade search and misgrab Restore had neither, so
-//! a ratio set on a private tracker's indexer held or did not depending
-//! on which path happened to grab the release.
+//! Every grab path ends on `download_client::stamp_seed_rules`: once a
+//! client has taken a release and its `grabbed_torrents` row is written,
+//! the source indexer's seed rules go to the client and the row is
+//! stamped with the indexer and the "client stops this one itself" flag.
+//! A path that skips it ignores a private tracker's ratio.
 //!
 //! This reads the source and fails on:
 //!
 //! - a file that writes a grab's row (`AheadGrab::write`, or
-//!   `grabbed_torrents::record_grab`) and never calls
-//!   `stamp_seed_rules`;
+//!   `grabbed_torrents::record_grab`) and never calls `stamp_seed_rules`;
 //! - the two steps called on their own anywhere but where the one
 //!   function is defined.
 //!
@@ -53,8 +46,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Each production source file with its text up to the first test
-/// module, as (path relative to the repository, text).
+/// Each production source file up to its first test module, as
+/// (repo-relative path, text).
 fn production_sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
     rust_files(&repo().join("src"), &mut files);
@@ -93,8 +86,8 @@ fn every_grab_path_stamps_seed_rules() {
         })
         .map(|(rel, _)| rel.as_str())
         .collect();
-    // The paths this was written for are all still found, so a rename
-    // of either function does not turn the check into a pass.
+    // Known writers must still be found, so a rename of either function
+    // can't turn the check into a pass.
     for known in [
         "src/services/rss/mod.rs",
         "src/services/upgrade.rs",
@@ -136,11 +129,9 @@ fn every_grab_path_stamps_seed_rules() {
     }
 }
 
-/// A grab's row is written ahead of the send (`AheadGrab::write`), and
-/// the write says when the series was removed meanwhile
-/// (`series_gone`): a search outlives the removal of its series by
-/// seconds, and a release sent then sat in the client with no row and
-/// no series. Every site that writes ahead asks before it sends.
+/// Every `AheadGrab::write` site asks `series_gone()` before it sends: a
+/// search can outlive its series' removal, and a release sent then sits
+/// in the client with no row and no series.
 #[test]
 fn every_grab_written_ahead_asks_whether_its_series_is_gone() {
     let mut missing = Vec::new();

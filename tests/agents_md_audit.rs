@@ -1,11 +1,9 @@
 //! The `AGENTS.md` files have to stay small enough to be read.
 //!
 //! Claude Code loads the root file into every session in full, so its
-//! size is paid on every task; it reached 167,000 characters (about
-//! 42,000 tokens) before it was split. A nested file is loaded on
-//! demand, when an agent reads or edits a file under its folder, and a
-//! session with a 200K context window is given only the first 40,000
-//! characters of one: the rest is silently not in context. So:
+//! size is paid on every task. A nested file loads when an agent reads or
+//! edits a file under its folder, and a session with a 200K context window
+//! gets only its first 40,000 characters. So:
 //!
 //! - every nested `AGENTS.md` stays under 40,000 characters,
 //! - the root one stays under its budget,
@@ -23,8 +21,8 @@ use std::path::{Path, PathBuf};
 /// demand, in a session with a 200K context window.
 const NESTED_LIMIT: usize = 40_000;
 
-/// The root file is loaded whole whatever its size. This is a budget,
-/// set with room above the 65,000 characters the split left it at.
+/// The root file is loaded whole whatever its size, so this is a budget,
+/// not a hard limit.
 const ROOT_BUDGET: usize = 80_000;
 
 /// Folders that hold no project notes: build output, dependencies,
@@ -138,9 +136,8 @@ fn every_agents_file_has_a_claude_symlink() {
     );
 }
 
-/// A `path/to/AGENTS.md` written in backticks is a pointer a reader
-/// follows. The files point at each other a great deal since the root
-/// was split, and a moved or renamed file should not leave one behind.
+/// A `path/to/AGENTS.md` in backticks is a pointer a reader follows; a
+/// moved or renamed file must not leave one dangling.
 #[test]
 fn pointers_between_agents_files_resolve() {
     let mut dangling = Vec::new();

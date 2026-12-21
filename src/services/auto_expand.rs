@@ -1,25 +1,14 @@
 //! Sibling auto-expansion for multi-series batch releases.
 //!
-//! Given a batch torrent's file list and its parent's AniList detail,
-//! detect sibling anime entries in the pack (sequels, prequels, side
-//! stories whose own episodes are present), upsert each into the
-//! tracked series table, and write `grabbed_torrent_series` route rows
-//! so post-processing can move each file into the correct sibling's
-//! folder.
+//! From a batch's file list and its parent's AniList detail, detect sibling
+//! entries in the pack (sequels, prequels, side stories whose episodes are
+//! present), add each to the library, and write `grabbed_torrent_series`
+//! route rows so post-processing moves each file to the right series.
 //!
-//! Callers:
-//! - `handlers::library::search::auto_expand_library_from_pack` — runs
-//!   at grab time after qBit returns the torrent's file list.
-//! - `services::post_processing` — runs at import time as a fallback
-//!   when the grab-time path bailed (e.g. qBit metadata wait timed
-//!   out on a slow tracker). Post-processing always has the file list
-//!   because it's about to move files, so this is the safety net that
-//!   guarantees siblings land correctly even when grab-time expansion
-//!   failed.
-//!
-//! Pure async fn — takes a pre-fetched file list so handler tests can
-//! exercise the sibling detection, series upsert, and route-writing
-//! logic without spinning up qBittorrent.
+//! Runs at grab time once the client has the file list, and again at import
+//! time as the fallback when the grab-time pass never ran (a metadata wait
+//! that timed out). Takes the file list as an argument, so no client is
+//! needed.
 
 use sqlx::SqlitePool;
 
@@ -31,22 +20,16 @@ use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
 use crate::services::{anilist, auto_search, logger, media, metadata_sync};
 
-/// Grab-time context threaded through the auto-expand path so each
-/// detected sibling gets its own `episode_quality_tags` +
-/// `episode_grab_history` rows alongside its route record. Without
-/// these, the sibling's series page shows UNKNOWN with no progress bar
-/// until post-processing runs and backfills the tags.
+/// What each sibling's `episode_quality_tags` / `episode_grab_history` rows
+/// are written with, so its page shows the download before the import.
 pub struct AutoExpandGrabContext {
     pub classification: ClassificationResult,
     pub release_group: String,
     pub size_bytes: i64,
 }
 
-/// Returns the number of siblings *newly added* to the library
-/// (upserts that hit an existing row don't count). Route rows are
-/// written regardless — a re-grab of a pack whose siblings are already
-/// in the library should still get per-file routing so post-processing
-/// can move files to each sibling's folder.
+/// Returns the number of siblings newly added to the library. Route rows are
+/// written for siblings already there too.
 #[allow(clippy::too_many_arguments)]
 pub async fn expand_from_files(
     db: &SqlitePool,
@@ -72,18 +55,14 @@ pub async fn expand_from_files(
     .await
 }
 
-/// [`expand_from_files`] for the import's retry, when the download is
-/// finished and its files are about to be placed.
-/// `parent_episode_numbers` is the grab's own list here too. The import
-/// used to pass the series' whole episode range, which was then written
-/// back as what the grab covers: a pack of episodes 3 to 6 came out of
-/// its import claiming every episode of the series, and an upgrade of
-/// any of them removed the pack from the client.
+/// [`expand_from_files`] for the import's retry. `parent_episode_numbers` is
+/// the grab's own list, never the series' whole range: that is written back as
+/// the grab's coverage, and an upgrade of any covered episode removes the pack
+/// from the client.
 ///
-/// No `grabbed` tag row is written for the grab's own series: the
-/// import writes each landed file's row itself a moment later, and a
-/// row written here would replace the one describing a file already on
-/// disk with an unclassified one.
+/// No `grabbed` tag row is written for the grab's own series: the import
+/// writes each landed file's row, and a row here would replace one that
+/// describes a file already on disk.
 #[allow(clippy::too_many_arguments)]
 pub async fn expand_from_files_at_import(
     db: &SqlitePool,
@@ -109,11 +88,10 @@ pub async fn expand_from_files_at_import(
     .await
 }
 
-/// How many earlier episodes a pack's files count the parent's own on
-/// from: the parent's offset when every number in them is past it, with
-/// no season tag to count within (`Mob Psycho 100 - 13` to `- 37` for
-/// the second season, after twelve episodes), else 0. A split part
-/// (#303) is numbered on whatever else the pack holds.
+/// How many earlier episodes a pack's files count the parent's own on from:
+/// the parent's offset when every number is past it and no file has a season
+/// tag (`Mob Psycho 100 - 13` to `- 37` for the second season), else 0. A
+/// split part counts on whatever else the pack holds.
 fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAnchors) -> i32 {
     if numbering.offset <= 0 || numbering.reading == Reading::Relative {
         return 0;
@@ -157,16 +135,13 @@ async fn expand(
     grab_ctx: &AutoExpandGrabContext,
     when: When,
 ) -> usize {
-    // Misgrab guardrails: judge the file list before anything is
-    // written. A detected misgrab must not upsert siblings, write
-    // routes, or widen the grab's episode coverage; the unclaimed-files
-    // fallback below would otherwise route every wrong file to the
-    // parent and legitimize the grab.
+    // Judge the file list before anything is written. A misgrab must not
+    // add siblings, write routes or widen the grab's coverage: the
+    // unclaimed-files fallback below would route every wrong file to the
+    // parent and legitimize it.
     //
-    // The verdict may already be stamped: the grab-time waiter polls
-    // the client for minutes, and the sweep can read the file list,
-    // condemn the grab, and remove the torrent in between two polls.
-    // A stamped misgrab is final whoever stamped it; only an unjudged
+    // A stamped verdict is final whoever stamped it (the sweep can condemn
+    // the grab between two of the grab-time waiter's polls). Only an unjudged
     // grab is assessed here.
     let already_misgrab = match grabbed_torrents::get_verification(db, grab_id)
         .await
@@ -240,17 +215,11 @@ async fn expand(
     )
     .await;
 
-    // Depth-1 transitive relation walk: AniList's relation graph has
-    // missing direct edges across split sagas (Monogatari is the
-    // motivating case — Owarimonogatari 21262 does not list
-    // Owarimonogatari 2nd Season 99423 as a direct neighbor, but
-    // reaches it via the shared saga graph). Before running sibling
-    // detection we fetch each walkable direct neighbor's AL detail,
-    // then graft its OWN relations onto the parent so
-    // `detect_sibling_entries_in_pack` sees a broader candidate pool.
-    // Fetches are capped by `auto_search::TRANSITIVE_WALK_MAX_FETCHES`.
-    // Failures are soft — any neighbor we can't fetch is silently
-    // skipped and detection falls back to the parent's direct relations.
+    // Depth-1 transitive walk: AniList misses direct edges across split
+    // sagas (Owarimonogatari doesn't list Owarimonogatari 2nd Season), so
+    // each walkable neighbor's own relations are grafted onto the parent
+    // before detection. Capped by `TRANSITIVE_WALK_MAX_FETCHES`. A neighbor
+    // that can't be fetched is skipped.
     let mut walk_ids: Vec<i64> = Vec::new();
     let mut walk_id_to_type: std::collections::HashMap<i64, String> =
         std::collections::HashMap::new();
@@ -281,10 +250,8 @@ async fn expand(
                         "auto-expand: transitive neighbor batch fetch failed err={}",
                         e
                     );
-                    // Recover partial results from DETAIL_CACHE: chunks
-                    // that completed before the failure already wrote
-                    // their entries (the batch helper aborts on Err but
-                    // the writes survive).
+                    // Chunks that finished before the failure are in
+                    // DETAIL_CACHE.
                     let mut partial = std::collections::HashMap::new();
                     for rel_id in &walk_ids {
                         if let Some(detail) = anilist::cached_anime_detail(*rel_id).await {
@@ -313,11 +280,9 @@ async fn expand(
     }
     let expanded_parent =
         auto_search::expand_parent_with_transitive_relations(parent_detail, &neighbor_details);
-    // A number the parent's own name holds is never a file's episode,
-    // and an absolute-numbered file lands in its relative slot, the
-    // numbering `parent_episode_numbers` and the import both use. The
-    // names are the import's own (`series_anchors`: the row's title and
-    // alternate titles too), so both read a file alike.
+    // A number in the parent's own name is never a file's episode, and an
+    // absolute-numbered file lands in its relative slot. The anchors are the
+    // import's own (`series_anchors`), so both read a file alike.
     let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
     let parent_numbering = parent_row
         .as_ref()
@@ -334,14 +299,10 @@ async fn expand(
         counts_on_from(filenames, parent_numbering, &parent_anchors),
     );
 
-    // No early bail when `siblings.is_empty()` — the parent-file walk
-    // below still needs to run so the grab row's `episode_numbers` +
-    // `is_batch` get corrected from the discovered file shape. A
-    // single-series BD batch (no siblings) is the common case for the
-    // Houseki no Kuni / Land of the Lustrous bug: title carries no
-    // batch keyword + no episode range, `record_grab` registered
-    // `[1]` + `is_batch=false`, post-processing's `grab_claims_episode`
-    // guard then rejects every file beyond ep 1.
+    // No early return without siblings: the parent-file walk below still
+    // corrects the grab's `episode_numbers` / `is_batch` from the files. A
+    // single-series BD batch whose title names no range is recorded as `[1]`,
+    // and the import would then refuse every file past episode 1.
     if siblings.is_empty() {
         logger::info(
             db,
@@ -372,10 +333,9 @@ async fn expand(
             sibling.title_romaji.clone()
         };
 
-        // Upsert finds the sibling by AniList id (or promotes its
-        // MAL-fallback row), so a sibling already in the library
-        // updates in place instead of duplicating. A sibling sharing
-        // the parent's MAL id stays its own series (#292).
+        // Found by AniList id (or its MAL-fallback row promoted), so a
+        // sibling already in the library updates in place. A sibling sharing
+        // the parent's MAL id stays its own series.
         let upsert_result = series::upsert(
             db,
             series::SeriesCore {
@@ -390,8 +350,7 @@ async fn expand(
                 status: &sibling.status,
                 episodes: sibling.episodes,
                 season_year: sibling.season_year,
-                // Relation cards don't carry end_year — the background
-                // metadata refresh populates it.
+                // Relation cards carry no end year. The refresh fills it.
                 end_year: None,
             },
         )
@@ -428,10 +387,7 @@ async fn expand(
             )
             .await;
 
-            // Kick off a background metadata refresh so the full
-            // detail (description, artwork, end_year, etc.) gets
-            // hydrated for the UI. Fire-and-forget — the route is
-            // already recorded below either way.
+            // Fill in the full detail in the background.
             let db_clone = db.clone();
             tokio::spawn(async move {
                 if let Ok(Some(tracked)) = series::get_by_id(&db_clone, sibling_id).await {
@@ -448,13 +404,8 @@ async fn expand(
             });
         }
 
-        // Derive episode numbers per sibling so find_imported_for_episode
-        // can locate this route when an upgrade later targets one of
-        // the sibling's episodes.
-        //
-        // The stored ep_nums are *effective* (post-offset) numbers so
-        // an upgrade searching by episode 1 of Owari S2 finds a route
-        // whose files were originally numbered E14 on disk.
+        // The sibling's episodes, relative (offset removed), so
+        // `find_imported_for_episode` finds this route for a later upgrade.
         let mut ep_nums: Vec<i32> = Vec::new();
         let sibling_anchors = SeriesAnchors::new(&[
             sibling.title_romaji.as_str(),
@@ -466,7 +417,7 @@ async fn expand(
             if let Some(name) = filenames.get(file_idx)
                 && let Some(span) = media::parse_file_path_for(name, &sibling_anchors)
             {
-                // Every episode a multi-episode file holds (issue #246).
+                // Every episode a multi-episode file holds.
                 for raw in span.episodes() {
                     let effective = raw - sibling.episode_offset;
                     if effective > 0 {
@@ -482,11 +433,8 @@ async fn expand(
             claimed.insert(i);
         }
 
-        // Write per-episode grab history + quality tag rows for this
-        // sibling so its episode list shows `state=grabbed` in the UI
-        // (progress bar + "came from X GB batch" tooltip). Every
-        // auto-expand firing is a batch by definition, so
-        // `is_batch=true` is always correct here.
+        // Grabbed rows so the sibling's page shows the download. Always a
+        // batch.
         for &local_ep in &ep_nums {
             if let Err(e) = episode_tags::record_grab(
                 db,
@@ -523,8 +471,7 @@ async fn expand(
         });
     }
 
-    // Parent route: every media file not claimed by a sibling routes
-    // to the parent series.
+    // Every media file no sibling claimed goes to the parent.
     let parent_file_indices: Vec<usize> = (0..filenames.len())
         .filter(|i| {
             filenames
@@ -535,26 +482,10 @@ async fn expand(
         })
         .collect();
 
-    // Backfill grab-tag rows for parent files whose parsed episode
-    // number exceeds what the caller's `parent_episode_numbers` covered.
-    // Motivating case: the [smol] Owarimonogatari BD splits the 48-min
-    // aired ep 1 into two files, so S1 has files for eps 1..=13 on
-    // disk even though AL reports 12 eps. `batch_episode_numbers` only
-    // produced 1..=12 at grab time; without this pass the S1 ep 13
-    // row never renders in the UI until post-processing imports the
-    // file. Write the overflow tag rows now so the user sees a
-    // "downloading" row for ep 13 the moment the pack is queued.
-    //
-    // While walking parent files, also accumulate the full set of
-    // episode numbers actually present so we can correct the grab
-    // row's `episode_numbers` + `is_batch` once we know the true
-    // file shape. Without that correction, post-processing's
-    // `grab_claims_episode` guard rejects every parent file beyond
-    // what the grab originally registered (BD batches with no
-    // episode-range or batch keyword in the title — like
-    // "[Arid] Land of the Lustrous [BDRip 1080p Hi10 FLAC]" —
-    // come in as `episode_numbers=[1], is_batch=0` and post-
-    // processing only imports ep 1).
+    // Write grabbed rows for parent files past `parent_episode_numbers` (a
+    // BD can split a double-length episode, giving 13 files for AniList's
+    // 12), so they show as downloading at once. Also collect every episode
+    // present, to correct the grab's coverage below.
     let parent_eps_covered: std::collections::HashSet<i32> =
         parent_episode_numbers.iter().copied().collect();
     let mut all_parent_eps: std::collections::BTreeSet<i32> =
@@ -566,13 +497,12 @@ async fn expand(
         let Some(span) = media::parse_file_path_for(name, &parent_anchors) else {
             continue;
         };
-        // A TV series' special (`OVA 01`) is filed under Specials, no
-        // episode slot: tagging its number would mark a regular episode
-        // grabbed, and the specials cleanup would then delete that row.
+        // A TV series' special goes to Specials with no slot: tagging its
+        // number would mark a regular episode grabbed, and the specials
+        // cleanup would then delete that row.
         if span.special && !parent_anchors.specials_are_episodes() {
             continue;
         }
-        // Every episode a multi-episode file holds (issue #246).
         for raw_ep in crate::services::grab_commit::file_slot_episodes(span, parent_numbering) {
             if raw_ep <= 0 {
                 continue;
@@ -607,15 +537,9 @@ async fn expand(
         }
     }
 
-    // Correct the grab row's `episode_numbers` + `is_batch` if the
-    // discovered file set goes beyond what `record_grab` originally
-    // wrote. Drives post-processing's `grab_claims_episode` guard so
-    // every parent file imports correctly even when title-based batch
-    // detection missed (no `[BD]` / `Batch` / `Complete` / episode-
-    // range token, common with BD release groups like Arid / Legion).
-    //
-    // Filter on `> 1` so a single-episode grab whose file count is 1
-    // doesn't get falsely flagged as `is_batch=true`.
+    // Widen the grab's coverage to the files found, which the import's
+    // `grab_claims_episode` reads, for a title that names no batch or
+    // range. Only above one episode, so a single grab never becomes a batch.
     let parent_ep_vec: Vec<i32> = all_parent_eps.iter().copied().collect();
     if parent_ep_vec.len() > 1
         && let Err(e) =
@@ -661,12 +585,10 @@ async fn expand(
             file_indices: parent_file_indices,
             episode_numbers: parent_episode_numbers.to_vec(),
             matched_subtitle: String::new(),
-            // Parent-route files use their own arc-local numbering, no
-            // offset, unless they are numbered on from the earlier
-            // seasons; a split part's always are (#303). The import
-            // reads a split part's own route with its numbering, not
-            // this offset, so a tag counts the way the coverage above
-            // was read (`route_offset_for`).
+            // No offset unless the files count on from earlier seasons; a
+            // split part's always do. The import reads a split part's own
+            // route with its numbering, not this offset
+            // (`route_offset_for`), so a tag counts as the coverage above.
             episode_offset: match parent_numbering.reading {
                 Reading::Absolute => parent_numbering.offset,
                 _ => counts_on_from(&parent_files, parent_numbering, &parent_anchors),
@@ -763,18 +685,9 @@ mod tests {
         }
     }
 
-    /// Issue #45 follow-up: simulate the post-processing retry path.
-    /// Grab-time auto-expand failed (metadata wait timed out on a slow
-    /// tracker), so there's a parent series row + a grab row but no
-    /// route rows. post_processing::import_torrent calls
-    /// `expand_from_files` at import time with the file list qBit
-    /// finally returned. Verify that:
-    ///   1. the sibling (Egypt-hen) gets auto-added,
-    ///   2. sibling + parent routes get written,
-    ///   3. sibling route has offset=24 mapping E25..=E48 to local 1..=24.
-    ///
-    /// This is the path that would have rescued the
-    /// HorribleSubs JoJo P3 48-ep grab the user reported.
+    /// The grab-time pass never ran, so the grab has no routes. A later
+    /// call adds the sibling (Egypt-hen) and writes both routes, the
+    /// sibling's at offset 24 so E25 to E48 are its 1 to 24.
     #[tokio::test]
     async fn expand_from_files_rescues_grab_when_called_at_post_processing_time() {
         let db = SqlitePool::connect("sqlite::memory:")
@@ -802,8 +715,6 @@ mod tests {
         .await
         .expect("parent upsert");
 
-        // A grab row exists (the user did grab the pack) but no routes
-        // were written because grab-time auto-expand timed out.
         let grab_id = grabbed_torrents::record_grab(
             &db,
             "slowtrackerhash000000000000000000000000000",
@@ -916,8 +827,7 @@ mod tests {
     /// `37` on the third, which is in the library, as its 1 to 12.
     #[tokio::test]
     async fn a_numbered_through_pack_is_split_between_its_two_seasons() {
-        // The neighbors' details are asked for on the way; nothing here
-        // reaches the network.
+        // The neighbor fetch goes to a dead address.
         unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let second = crate::test_support::seed_series(&db, 101338, "Mob Psycho 100 II").await;
@@ -977,12 +887,8 @@ mod tests {
         assert_eq!(grab.episode_numbers, (1..=13).collect::<Vec<_>>());
     }
 
-    /// Issue #45 follow-up: auto-expand must backfill a grab-tag row
-    /// for parent-side episodes whose parsed number exceeds the
-    /// caller's `parent_episode_numbers` set (AL-overflow case). Without
-    /// this, the [smol] Owari BD's E13 never renders in the UI until
-    /// post-processing imports it — the user sees 12 rows during the
-    /// download with no indication that a 13th is coming.
+    /// A parent file past `parent_episode_numbers` (the BD's E13 of
+    /// AniList's 12) gets a grabbed row at once.
     #[tokio::test]
     async fn expand_writes_grab_tag_for_parent_al_overflow_episodes() {
         let db = SqlitePool::connect("sqlite::memory:")
@@ -1029,9 +935,7 @@ mod tests {
             Some(7),
         ));
 
-        // 13 parent files + 7 sibling files. Parent caller passes
-        // 1..=12 (AL's count), so E13 is the overflow case we want to
-        // backfill.
+        // 13 parent files and 7 sibling files; the caller passes 1..=12.
         let mut filenames: Vec<String> = Vec::new();
         for n in 1..=13 {
             filenames.push(format!(
@@ -1065,9 +969,6 @@ mod tests {
         )
         .await;
 
-        // The parent should now have a quality_tag row for E13 even
-        // though it wasn't in parent_episode_numbers. The caller's
-        // grab handler writes 1..=12; expand_from_files fills the gap.
         let tags = episode_tags::get_for_series(&db, parent_id)
             .await
             .expect("get_for_series");
@@ -1083,26 +984,9 @@ mod tests {
         );
     }
 
-    /// Regression for the Land of the Lustrous (Houseki no Kuni) case:
-    /// Seerr-driven add → auto_search picked the [Arid] BD batch
-    /// release. The release title carries no episode-range token and
-    /// no "[BD]"/"Batch"/"Complete" keyword, so:
-    ///   - `parse_release_numbers` returned empty,
-    ///   - `batch_episode_numbers` fell back to `[1]`,
-    ///   - `detect_batch_from_title` returned false
-    ///
-    /// (the title readers of the time, since replaced by `release_title`).
-    ///
-    /// The grab row lands as `episode_numbers=[1], is_batch=0`, and
-    /// post-processing's `grab_claims_episode` guard rejects every
-    /// file beyond ep 1 — eps 2..=12 land on disk via the auto-expand
-    /// overflow path but their history rows stay stuck at `grabbed`
-    /// because post-processing never imports their files.
-    ///
-    /// `expand_from_files` should observe the actual file shape
-    /// (12 episode files for the parent series) and overwrite the
-    /// grab row's `episode_numbers` + `is_batch` so the post-
-    /// processing guard sees the full picture when the torrent lands.
+    /// A BD batch whose title names no range or batch marker is recorded as
+    /// `[1]`, not a batch. Its twelve files widen the grab to 1..=12 and
+    /// make it a batch, or the import refuses every file past episode 1.
     #[tokio::test]
     async fn expand_corrects_grab_row_when_title_misses_batch_indicators() {
         let db = SqlitePool::connect("sqlite::memory:")
@@ -1130,8 +1014,6 @@ mod tests {
         .await
         .expect("parent upsert");
 
-        // record_grab simulates the title-only registration: episode_numbers=[1]
-        // (the auto_search target ep) and is_batch=false (title-detect missed).
         let torrent_title =
             "[Arid] Land of the Lustrous [Dual-Audio][BDRip 1080p Hi10 FLAC] | Houseki no Kuni";
         let grab_id = grabbed_torrents::record_grab(
@@ -1155,7 +1037,7 @@ mod tests {
                 )
             })
             .collect();
-        let parent_episode_numbers: Vec<i32> = vec![1]; // mirrors batch_episode_numbers' fallback
+        let parent_episode_numbers: Vec<i32> = vec![1];
 
         let ctx = AutoExpandGrabContext {
             classification: ClassificationResult::unknown(),
@@ -1175,8 +1057,6 @@ mod tests {
         )
         .await;
 
-        // The grab row's episode_numbers should now cover 1..=12 (the
-        // discovered set) and is_batch should be true.
         let row: (String, i64) =
             sqlx::query_as("SELECT episode_numbers, is_batch FROM grabbed_torrents WHERE id = ?")
                 .bind(grab_id)
@@ -1195,11 +1075,9 @@ mod tests {
 
     #[tokio::test]
     async fn expand_from_files_ignores_files_the_client_was_told_to_skip() {
-        // A partial pick from the file picker: the client holds the
-        // whole pack but downloads one file. The import-time pass gets
-        // the skipped files as empty names (index-aligned with the
-        // client's list) and must neither widen the grab to the pack
-        // nor mark the skipped episodes as downloading.
+        // A file-picker pick of one file: skipped files arrive as empty
+        // names (index-aligned with the client's list) and must neither
+        // widen the grab nor show as downloading.
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let (parent_id, _) = series::upsert(
@@ -1280,10 +1158,8 @@ mod tests {
         );
     }
 
-    /// The import's retry adds what the files hold to the grab's own
-    /// list and writes no `grabbed` row for the grab's series: the
-    /// import tags each file as it lands, and a row written here would
-    /// replace the one that describes a file already on disk.
+    /// The import's retry adds what the files hold to the grab's own list
+    /// and writes no `grabbed` row for the grab's series.
     #[tokio::test]
     async fn the_import_time_retry_adds_only_what_the_files_hold() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -1358,11 +1234,9 @@ mod tests {
 
     #[tokio::test]
     async fn expand_from_files_honors_a_verdict_the_sweep_already_stamped() {
-        // The grab-time waiter can lose the race to the sweep: by the
-        // time the client hands back the file list, the sweep has
-        // condemned the grab, removed the torrent, and blocklisted it.
-        // A stamped misgrab is final, even for a file list that would
-        // verify on its own; nothing may be written for it.
+        // The sweep condemned and removed the grab before the grab-time
+        // waiter got the file list. A stamped misgrab is final, even for
+        // files that would verify on their own.
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let (parent_id, _) = series::upsert(
@@ -1462,9 +1336,7 @@ mod tests {
         .unwrap();
         assert_eq!(logged, 1);
 
-        // A stamp in the other direction is honored too: a verified
-        // grab is not judged again (no second verdict log) and the
-        // call proceeds.
+        // A stamped verified grab is not judged again either.
         let ok_id = grabbed_torrents::record_grab(
             &db,
             "0123456789012345678901234567890123456789",
@@ -1501,10 +1373,8 @@ mod tests {
 
     #[tokio::test]
     async fn expand_from_files_writes_nothing_for_a_misgrab() {
-        // Misgrab guardrails: the unclaimed-files fallback used to route
-        // every wrong file to the parent and widen the grab's episode
-        // coverage. The verdict now runs first and a misgrab returns
-        // before any write.
+        // A misgrab returns before any write; otherwise the unclaimed-files
+        // fallback routes every wrong file to the parent.
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let (parent_id, _) = series::upsert(
@@ -1590,8 +1460,7 @@ mod tests {
         .unwrap();
         assert_eq!(history, 0, "no AL-overflow backfill for a misgrab");
 
-        // The legitimate release still expands as before (nothing to add
-        // here, but the verdict is verified and the call proceeds).
+        // The right release is verified and proceeds.
         let good_id = grabbed_torrents::record_grab(
             &db,
             "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
@@ -1629,11 +1498,8 @@ mod tests {
     }
     #[tokio::test]
     async fn the_verdict_knows_the_series_alternate_titles() {
-        // A pack named by the series' alternate title, the name the
-        // groups use when AniList's titles do not match. The verdict
-        // here read the bare provider detail, so the pack was a
-        // misgrab, while a single file of the same name was verified by
-        // the import path, which folds the alternates in.
+        // A pack named by the series' alternate title verifies here as a
+        // single file does on the import path.
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let (parent_id, _) = series::upsert(

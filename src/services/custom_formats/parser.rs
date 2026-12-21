@@ -1,39 +1,20 @@
-//! Sonarr CF JSON → compiled form.
+//! Sonarr Custom Format JSON to the compiled form. Regexes compile once
+//! here, never on the scoring path.
 //!
-//! This module owns `compile_from_json` and its local helpers. Regex
-//! compilation happens once per CF at startup (or on CF edit) and the
-//! compiled `fancy_regex::Regex` lives on `CompiledSpec` for the rest
-//! of the process lifetime — the scoring hot path never re-compiles.
-//!
-//! Cross-compat quirks kept faithful:
-//! - Both array-form (`[{"name": "x", "value": …}]`) and object-form
-//!   (`{"x": …}`) `fields` shapes are accepted — the Sonarr UI / API
-//!   export emits the array form; trash-guides JSON ships the object
-//!   form. Both round-trip.
-//! - .NET regex idioms that fancy-regex rejects are rewritten by
-//!   `sonarr_to_rust_regex` (currently: literal `[` inside a char
-//!   class). See that function's docs.
-//! - `Ryokan.SeaDexBestSpecification` and the bare `SeaDexBestSpecification`
-//!   are both accepted. The namespaced form is the canonical export
-//!   shape so Sonarr-safe exporters can detect and strip it.
+//! - `fields` is accepted in both shapes: an array of `{name, value}`
+//!   (Sonarr's UI and API) and an object (TRaSH-Guides JSON).
+//! - .NET regex idioms fancy-regex rejects are rewritten by
+//!   `sonarr_to_rust_regex`.
+//! - `Ryokan.SeaDexBestSpecification` and the bare
+//!   `SeaDexBestSpecification` are both accepted.
 
 use super::{CompiledCustomFormat, CompiledSpec, Resolution, SpecKind};
 
-/// Compile a single Sonarr-shape CF JSON blob into an evaluator-ready
-/// [`CompiledCustomFormat`].
-///
-/// Rejects, with an explanatory error, any CF whose intent cannot be
-/// faithfully represented in Ryokan:
-/// - All of the original specs were of unsupported types (e.g. a
-///   TRaSH `BR-DISK` CF with only a `QualityModifierSpecification`).
-///   Silently collapsing would leave `specs=[]`, which under the §5.7.2
-///   vacuous-truth rule would match every release.
-/// - A `required=true` spec was dropped for being unsupported. Dropping
-///   a required spec would change the DidMatch gate for its group.
-///
-/// All regex compilation happens here once, not per-candidate: a 1000-
-/// candidate search over 10 CFs with one regex each would otherwise
-/// compile 10k regexes.
+/// Compile one Custom Format's JSON. Unsupported specs are dropped, but
+/// the format is refused when that would change its meaning:
+/// - every spec was unsupported (TRaSH's `BR-DISK`, only a
+///   `QualityModifierSpecification`): no specs would match everything.
+/// - a `required` spec was unsupported: its group's rule would change.
 pub fn compile_from_json(raw: &str, score: i32, id: i64) -> Result<CompiledCustomFormat, String> {
     let v: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("CF JSON parse: {e}"))?;
@@ -66,26 +47,15 @@ pub fn compile_from_json(raw: &str, score: i32, id: i64) -> Result<CompiledCusto
             .get("required")
             .and_then(|b| b.as_bool())
             .unwrap_or(false);
-        // Sonarr's CF JSON ships `fields` in two shapes depending on
-        // where the dump came from:
-        //   - Sonarr UI / API export: array of `{"name": …, "value": …}`
-        //   - trash-guides repo JSON: object map like `{"value": …}`
-        // `field_str` / `field_i64` / `field_f64` accept either shape via
-        // `field_value`; we hand them the raw `fields` node and let them
-        // do the work. An absent `fields` becomes `Value::Null`, which
-        // both lookups treat as "no such field".
+        // Either `fields` shape (see `field_value`). Absent is `Null`,
+        // which reads as "no such field".
         let null_fields = serde_json::Value::Null;
         let fields: &serde_json::Value = spec_v.get("fields").unwrap_or(&null_fields);
 
         let kind: SpecKind = match implementation {
             "ReleaseTitleSpecification" => {
                 let value = field_str(fields, "value")?;
-                // Sonarr regexes are case-insensitive by convention;
-                // prepend `(?i)` so every imported CF matches regardless
-                // of how the user authored it. `sonarr_to_rust_regex`
-                // rewrites .NET-isms (literal `[` inside a char class)
-                // into forms fancy-regex accepts. See that function's
-                // docs for the exact transforms.
+                // Sonarr matches case-insensitively.
                 let rewritten = sonarr_to_rust_regex(&value);
                 let re = fancy_regex::Regex::new(&format!("(?i){rewritten}"))
                     .map_err(|e| format!("ReleaseTitle regex: {e}"))?;
@@ -99,9 +69,7 @@ pub fn compile_from_json(raw: &str, score: i32, id: i64) -> Result<CompiledCusto
                 SpecKind::ReleaseGroup { regex: re }
             }
             "SizeSpecification" => {
-                // Sonarr ships size bounds as GB floats. Field names
-                // are literally `min` and `max` (verified against
-                // Sonarr's SizeSpecification.cs).
+                // `min` / `max` in GB, as in Sonarr's SizeSpecification.
                 let min = field_f64(fields, "min").unwrap_or(0.0);
                 let max = field_f64(fields, "max").unwrap_or(f64::INFINITY);
                 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -122,9 +90,8 @@ pub fn compile_from_json(raw: &str, score: i32, id: i64) -> Result<CompiledCusto
             }
             "SourceSpecification" => {
                 let value = field_i64(fields, "value")?;
-                // Reject TelevisionRaw (2) — no anime mapping. Also
-                // reject anything out of range. Treat like an unknown
-                // implementation so the drop/required logic below fires.
+                // TelevisionRaw (2) has no anime mapping. Dropped like an
+                // unknown implementation, so the required rule applies.
                 if value == 2 || !(0..=7).contains(&value) {
                     tracing::warn!(
                         "custom_formats: skipping SourceSpecification(value={value}) on CF `{name}`"
@@ -138,9 +105,8 @@ pub fn compile_from_json(raw: &str, score: i32, id: i64) -> Result<CompiledCusto
                     sonarr_value: value as u8,
                 }
             }
-            // Ryokan-only spec: accept both the namespaced form (new
-            // default, see plan §5.7.5) and the bare form for backwards
-            // compatibility with older Ryokan exports.
+            // The namespaced form is what export writes; the bare form
+            // is from older Ryokan exports.
             "Ryokan.SeaDexBestSpecification" | "SeaDexBestSpecification" => SpecKind::SeaDexBest,
             other => {
                 tracing::warn!(
@@ -160,9 +126,7 @@ pub fn compile_from_json(raw: &str, score: i32, id: i64) -> Result<CompiledCusto
         });
     }
 
-    // Cross-compat safety: a CF whose intent cannot be preserved must
-    // not silently become a match-everything vacuous-truth CF. See
-    // plan §5.7.2 for why.
+    // No specs left would match every release.
     if original_spec_count > 0 && specs.is_empty() {
         return Err(format!(
             "all {original_spec_count} specifications unsupported — CF `{name}` cannot be \
@@ -184,35 +148,20 @@ pub fn compile_from_json(raw: &str, score: i32, id: i64) -> Result<CompiledCusto
     })
 }
 
-/// Rewrite a .NET/Sonarr-flavored regex into something fancy-regex
-/// accepts, preserving match semantics. The transforms performed:
-///
-/// 1. **Literal `[` inside a character class is escaped.** .NET regex
-///    treats `[` as a literal when it appears inside `[...]`, so
-///    trash-guides patterns like `[([]dual[])]` are valid .NET but
-///    reject in regex-syntax (the parser errors on a "nested" class).
-///    We walk the pattern tracking char-class state and emit `\[`
-///    whenever a bare `[` appears inside a class.
-///
-/// The char-class-leading-`]` rule (`[])]` = class containing `]`, `)`)
-/// is already handled by regex-syntax natively, so this pass leaves it
-/// alone.
-///
-/// Backslash escapes are copied through without interpretation — this
-/// is a syntactic fixup, not a semantic one.
+/// Rewrite a .NET regex into one fancy-regex accepts, with the same
+/// meaning: a bare `[` inside a character class is a literal in .NET
+/// (TRaSH's `[([]dual[])]`) but a nested class to regex-syntax, so it is
+/// escaped. A `]` leading a class is already a literal to both. Escapes
+/// are copied through untouched.
 fn sonarr_to_rust_regex(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len() + 4);
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
-    // `just_opened` is true immediately after `[` (and after an
-    // optional leading `^`), so a `]` in that position is treated as
-    // a literal rather than closing the class.
+    // True right after `[` (or `[^`), where a `]` is a literal.
     let mut just_opened = false;
 
     while let Some(c) = chars.next() {
         if c == '\\' {
-            // Escape sequence: copy both the backslash and the next
-            // char verbatim regardless of class state.
             out.push(c);
             if let Some(n) = chars.next() {
                 out.push(n);
@@ -228,14 +177,11 @@ fn sonarr_to_rust_regex(pattern: &str) -> String {
                 just_opened = true;
             }
         } else if c == '^' && just_opened {
-            // Negated class marker; still at the "leading position"
-            // after the `^`.
             out.push(c);
         } else if c == ']' && !just_opened {
             out.push(c);
             in_class = false;
         } else if c == '[' {
-            // Literal `[` inside a class — escape for regex-syntax.
             out.push('\\');
             out.push('[');
             just_opened = false;
@@ -248,17 +194,9 @@ fn sonarr_to_rust_regex(pattern: &str) -> String {
     out
 }
 
-/// Look up a named field in a Sonarr CF spec regardless of which of
-/// the two `fields` shapes the exporter used:
-///
-/// - **Array form** (Sonarr UI / API): `[{"name": "value", "value": X}, …]`
-///   — the canonical shape Sonarr returns from `/api/v3/customformat`.
-/// - **Object form** (trash-guides repo JSON): `{"value": X, "min": Y}`
-///   — the shape trash-guides ships in `docs/json/sonarr/cf/*.json`.
-///
-/// Both shapes are valid round-trip Sonarr imports, so Ryokan accepts
-/// both. Returns `None` if `fields` is neither shape or the name is
-/// absent. Callers coerce the returned `Value` to the expected type.
+/// A named field from either `fields` shape: Sonarr's API array
+/// (`[{"name": "value", "value": X}]`) or TRaSH-Guides' object
+/// (`{"value": X, "min": Y}`).
 fn field_value<'a>(fields: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
     if let Some(arr) = fields.as_array() {
         for f in arr {
@@ -288,8 +226,7 @@ fn field_i64(fields: &serde_json::Value, name: &str) -> Result<i64, String> {
 }
 
 fn field_f64(fields: &serde_json::Value, name: &str) -> Option<f64> {
-    // Sonarr ships these as JSON numbers; accept either f64 or i64
-    // encodings for robustness (`"min": 5` vs `"min": 5.0`).
+    // `"min": 5` or `"min": 5.0`.
     field_value(fields, name).and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
 }
 
@@ -298,8 +235,6 @@ mod tests {
     use super::super::test_helpers::compile;
     use super::super::{Resolution, SpecKind};
     use super::{compile_from_json, sonarr_to_rust_regex};
-
-    // ── Parser: basic shapes and field extraction ────────────────────────
 
     #[test]
     fn parse_release_title_spec() {
@@ -390,9 +325,7 @@ mod tests {
 
     #[test]
     fn parse_source_spec_rejects_television_raw() {
-        // Sonarr's TelevisionRaw (2) has no anime mapping, so the
-        // parser drops it. In this case it's the only spec and its
-        // removal would leave a vacuous-match CF, so compilation fails.
+        // TelevisionRaw (2) is dropped, leaving no specs.
         let json = r#"{
             "name": "tv raw only",
             "specifications": [
@@ -450,8 +383,7 @@ mod tests {
 
     #[test]
     fn parse_rejects_all_unsupported() {
-        // Simulates TRaSH's `BR-DISK` CF: only a spec type Ryokan
-        // doesn't implement. Must NOT collapse to an empty specs vec.
+        // TRaSH's `BR-DISK` shape: only an unsupported spec type.
         let json = r#"{
             "name": "BR-DISK",
             "specifications": [
@@ -470,9 +402,6 @@ mod tests {
 
     #[test]
     fn parse_rejects_dropped_required_spec() {
-        // A CF with a surviving ReleaseTitle spec but a required=true
-        // LanguageSpecification (unsupported) must be rejected, because
-        // dropping the required spec would change the DidMatch gate.
         let json = r#"{
             "name": "english x265",
             "specifications": [
@@ -518,15 +447,10 @@ mod tests {
         assert!(compile_from_json(json, 0, 1).is_err());
     }
 
-    // ── Default CF library: compile-only regression ───────────────────────
-
     #[test]
     fn default_custom_formats_json_compiles_every_cf() {
-        // Plan §7.2: the bundled default CF set at
-        // `static/default_custom_formats.json` must compile through the
-        // production CF compiler. This test is the regression guard for
-        // a typo (wrong field name, bad regex, unsupported spec type)
-        // silently breaking the Install Defaults button.
+        // A typo in `static/default_custom_formats.json` would silently
+        // break the Install Defaults button.
         const DEFAULTS: &str = include_str!("../../../static/default_custom_formats.json");
         let value: serde_json::Value =
             serde_json::from_str(DEFAULTS).expect("defaults file is valid JSON");
@@ -550,15 +474,9 @@ mod tests {
         }
     }
 
-    // ── Phase 9 cross-compat §5.7.7 — reject-on-all-unsupported ───────
-
     #[test]
     fn compile_rejects_cf_with_only_unsupported_spec() {
-        // TRaSH's real-world `BR-DISK` CF uses only a
-        // `QualityModifierSpecification`, which Ryokan doesn't
-        // implement. Per plan §5.7.7 #6, the compiler must reject
-        // this rather than silently letting it through as an empty
-        // (vacuous-match) CF.
+        // TRaSH's real `BR-DISK`: only a `QualityModifierSpecification`.
         let json = r#"{
             "name": "BR-DISK",
             "specifications": [
@@ -580,9 +498,6 @@ mod tests {
 
     #[test]
     fn compile_rejects_cf_with_dropped_required_spec() {
-        // Plan §5.7.7 #6: a CF with one supported spec plus a
-        // required=true unsupported spec must be rejected — dropping
-        // the required spec would change the CF's semantics silently.
         let json = r#"{
             "name": "Multi-Audio",
             "specifications": [
@@ -609,17 +524,11 @@ mod tests {
         );
     }
 
-    // ── Phase 9 round-trip (§5.7.7 #4) ────────────────────────────────
-
     #[test]
     fn round_trip_preserves_trash_metadata() {
-        // A representative trash-guides-shaped CF with all the
-        // extension fields plan §5.7.6 wants preserved: `trash_id`,
-        // `trash_scores`, `trash_description`, plus `includeCustomFormatWhenRenaming`.
-        // The test proves that compiling the CF, re-serializing the
-        // stored JSON (which is just the verbatim input because §5.1
-        // stores raw JSON), and re-parsing gives back the same `Value`
-        // tree. This is the "round-trip faithfully" assertion from §9.
+        // TRaSH's extension fields (`trash_id`, `trash_scores`,
+        // `trash_description`, `includeCustomFormatWhenRenaming`) survive
+        // storing and exporting the raw JSON.
         let json = r#"{
             "trash_id": "ed38b0b3-1e57-47bc-b0e1-abcdef012345",
             "trash_scores": {"default": 500},
@@ -638,18 +547,11 @@ mod tests {
             ]
         }"#;
 
-        // Compile once to prove it's a valid CF from the production
-        // compiler's perspective.
         let cf = compile_from_json(json, 500, 42).expect("fixture CF must compile");
         assert_eq!(cf.name, "x265 preference");
 
-        // Round-trip path 1: raw JSON → Value → back to string →
-        // Value. Mirrors what `settings_custom_formats_export` does
-        // to every row in the database. The two Values must be equal
-        // because `serde_json::Value` is order-sensitive for arrays
-        // and order-insensitive for objects, which is exactly the
-        // "byte-level equivalence modulo whitespace/field order"
-        // semantic from plan §9.
+        // What export does to each stored row. `Value` equality ignores
+        // object key order and whitespace, not array order.
         let parsed_in: serde_json::Value = serde_json::from_str(json).unwrap();
         let reserialized = serde_json::to_string(&parsed_in).unwrap();
         let parsed_out: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
@@ -658,9 +560,6 @@ mod tests {
             "raw JSON must round-trip as equal Value trees"
         );
 
-        // Check every trash-guides extension field survived the round
-        // trip — plan §5.7.6 flags these as the ones Ryokan must NOT
-        // drop, even though the evaluator ignores them.
         assert_eq!(
             parsed_out.get("trash_id").and_then(|v| v.as_str()),
             Some("ed38b0b3-1e57-47bc-b0e1-abcdef012345")
@@ -684,11 +583,9 @@ mod tests {
         );
     }
 
-    // ── sonarr_to_rust_regex ────────────────────────────────────────────
-
     #[test]
     fn sonarr_rewrite_escapes_literal_lbracket_in_class() {
-        // The trash-guides `anime-dual-audio` regex's critical fragment.
+        // From TRaSH's `anime-dual-audio`.
         let rewritten = sonarr_to_rust_regex(r"[([]dual[])]");
         assert_eq!(rewritten, r"[(\[]dual[])]");
         assert!(fancy_regex::Regex::new(&rewritten).is_ok());
@@ -696,9 +593,7 @@ mod tests {
 
     #[test]
     fn sonarr_rewrite_passes_through_class_leading_rbracket() {
-        // Sonarr's convention: `]` immediately after `[` is literal.
-        // regex-syntax handles this natively, so the rewrite should
-        // leave it alone and the result should still compile.
+        // A `]` right after `[` is a literal to regex-syntax too.
         let rewritten = sonarr_to_rust_regex(r"[])]");
         assert_eq!(rewritten, r"[])]");
         assert!(fancy_regex::Regex::new(&rewritten).is_ok());
@@ -706,8 +601,6 @@ mod tests {
 
     #[test]
     fn sonarr_rewrite_preserves_escapes_and_negation() {
-        // Negated class `[^...]` with escaped dot inside — should
-        // pass through unchanged.
         let src = r"[^\.ab]";
         assert_eq!(sonarr_to_rust_regex(src), src);
         assert!(fancy_regex::Regex::new(src).is_ok());
@@ -715,9 +608,7 @@ mod tests {
 
     #[test]
     fn sonarr_rewrite_leaves_non_class_lbracket_alone() {
-        // A `[` outside a class (impossible per strict regex grammar
-        // but harmless here) is not rewritten — `sonarr_to_rust_regex`
-        // only touches `[` inside an already-open class.
+        // Escaped brackets outside a class pass through.
         let src = r"\[text\]";
         assert_eq!(sonarr_to_rust_regex(src), src);
     }
@@ -730,23 +621,13 @@ mod tests {
         assert!(fancy_regex::Regex::new(&rewritten).is_ok());
     }
 
-    // ── trash-guides anime fixture set (plan §9, Gap E) ──────────────────
-    //
-    // Twenty-eight real trash-guides anime CF JSON files are vendored at
-    // `tests/fixtures/trash-guides-anime/`, last synced with TRaSH-Guides
-    // `e7c97a67` (2026-09-28) from `docs/json/sonarr/cf/`. Each fixture is pulled into the
-    // binary via `include_str!` so the test needs no filesystem access
-    // and no network at build time. These are the **actual** JSON shapes
-    // trash-guides ships (object-form `fields`, `trash_id`, `trash_scores`,
-    // `trash_description`, `LanguageSpecification` used as a soft hint),
-    // so the test doubles as a round-trip regression for the object/array
-    // `fields` bug that Gap E was created to catch — if either exporter
-    // shape stops parsing, every entry in this array breaks at once.
-    //
-    // Extending the set: add a new file under `tests/fixtures/trash-guides-anime/`
-    // and a new `include_str!` line below. Any CF with a `required=true`
-    // LanguageSpecification will fail the parse guard on purpose — that is
-    // not a bug, that is Ryokan refusing to silently drop a gating spec.
+    // TRaSH-Guides anime Custom Formats, vendored in
+    // `tests/fixtures/trash-guides-anime/` (synced with TRaSH-Guides
+    // `e7c97a67`, 2026-09-28, from `docs/json/sonarr/cf/`), in the shapes
+    // TRaSH ships: object-form `fields`, `trash_*` fields,
+    // `LanguageSpecification` as a soft hint. To add one, add the file and
+    // an `include_str!` line. A `required` LanguageSpecification fails the
+    // parse on purpose: Ryokan refuses to drop a gating spec.
     const TRASH_ANIME_FIXTURES: &[(&str, &str)] = &[
         (
             "10bit",
@@ -862,18 +743,9 @@ mod tests {
         ),
     ];
 
-    /// Every vendored trash-guides anime CF must compile cleanly. A
-    /// failure here means one of three things is broken:
-    ///
-    /// 1. The object-form `fields` accessor regressed — every fixture
-    ///    would fail at once.
-    /// 2. trash-guides shipped a new spec implementation string Ryokan
-    ///    doesn't recognize, and it's `required=true` (and therefore
-    ///    correctly rejected instead of silently dropped).
-    /// 3. A regex in a vendored file became invalid against `fancy-regex`
-    ///    (unlikely but possible since Sonarr uses .NET's regex engine
-    ///    and we use `fancy-regex`, which supports look-around but not
-    ///    every PCRE feature).
+    /// A failure means the object-form `fields` reader regressed (every
+    /// fixture fails), a new unsupported spec arrived as `required`, or a
+    /// .NET regex fancy-regex can't take.
     #[test]
     fn trash_anime_fixtures_all_parse() {
         assert_eq!(
@@ -886,9 +758,6 @@ mod tests {
         for (label, raw) in TRASH_ANIME_FIXTURES {
             match compile_from_json(raw, 0, 1) {
                 Ok(cf) => {
-                    // Sanity: every fixture has at least one surviving
-                    // spec (otherwise it's either vacuous or the parser
-                    // silently dropped something we didn't expect).
                     assert!(
                         !cf.specs.is_empty(),
                         "fixture `{label}` compiled to zero specs — vacuous CF"
@@ -909,22 +778,13 @@ mod tests {
         );
     }
 
-    /// Every `specifications[].implementation` string in the fixture set
-    /// must be one Ryokan knows about (supported + handled, or
-    /// explicitly-tolerated-as-soft-hint). If trash-guides ships a new
-    /// implementation type (e.g. they add `EditionSpecification` to an
-    /// anime CF), this test fails with the exact file + unknown string
-    /// so a human can decide whether to add support or reject the CF.
+    /// Names the file and implementation when TRaSH-Guides ships a spec
+    /// type Ryokan doesn't know, so someone decides whether to support it.
     #[test]
     fn trash_anime_fixtures_use_only_known_implementations() {
-        // Strict subset of Ryokan's supported spec list. Kept in sync
-        // with the match arm in `compile_from_json`.
-        //
-        // `LanguageSpecification` is **not supported** but is soft-
-        // tolerated by the parser when `required=false` — it is silently
-        // dropped. Including it here is a claim that "we intentionally
-        // let this appear in vendored fixtures"; a `required=true`
-        // Language spec would still fail the first fixture test above.
+        // Kept in step with `compile_from_json`'s match. The unsupported
+        // `LanguageSpecification` is listed because a non-required one is
+        // dropped on purpose.
         const KNOWN: &[&str] = &[
             "ReleaseTitleSpecification",
             "ReleaseGroupSpecification",
@@ -967,21 +827,16 @@ mod tests {
         );
     }
 
-    /// Round-trip guard: parse → serialize → re-parse must produce the
-    /// same compiled CF (same spec count, same match against a known
-    /// release title). This catches upstream schema drift that would
-    /// break Ryokan-compatible re-export of a trash-guides CF.
+    /// Re-exporting a TRaSH-Guides format and parsing it again gives the
+    /// same compiled format.
     #[test]
     fn trash_anime_fixtures_roundtrip_json() {
         for (label, raw) in TRASH_ANIME_FIXTURES {
             let first = compile_from_json(raw, 0, 1)
                 .unwrap_or_else(|e| panic!("fixture `{label}` failed first parse: {e}"));
 
-            // Re-serialize the raw JSON Value (not the compiled form —
-            // the compiled form is lossy by design). This mirrors what
-            // the export handler does: it hands back the stored `json`
-            // column, which for a CF imported from trash-guides is the
-            // raw trash-guides bytes.
+            // The raw JSON, as export hands back the stored `json`
+            // column; the compiled form is lossy.
             let value: serde_json::Value = serde_json::from_str(raw)
                 .unwrap_or_else(|e| panic!("fixture `{label}` not valid JSON on re-read: {e}"));
             let reserialized = serde_json::to_string(&value)
@@ -1005,21 +860,9 @@ mod tests {
         }
     }
 
-    /// Surviving-spec diff: catches "we silently started dropping more
-    /// specs than before" across the whole fixture set, which would
-    /// indicate either a parser regression or a new unsupported spec
-    /// type appearing in trash-guides. The numbers below are the
-    /// surviving (post-drop) spec counts as of 2026-04-13 and should
-    /// be updated in lockstep with intentional parser changes.
+    /// Catches the parser silently dropping more specs across the set.
     #[test]
     fn trash_anime_fixtures_surviving_spec_counts_are_stable() {
-        // Every fixture compiles to >=1 spec (otherwise Gap E's fixture
-        // set includes a vacuous-match CF, which is meaningless). This
-        // is a weaker assertion than a hard expected-count map, but it
-        // survives trash-guides upstream edits without needing a lockstep
-        // update while still catching mass regressions. If you want to
-        // tighten this further, snapshot the `(label, spec_count)` map
-        // here.
         let mut total_surviving = 0usize;
         for (label, raw) in TRASH_ANIME_FIXTURES {
             let cf = compile_from_json(raw, 0, 1)
@@ -1030,11 +873,8 @@ mod tests {
             );
             total_surviving += cf.specs.len();
         }
-        // Sanity floor: 28 CFs × at least 1 surviving spec each = 28.
-        // Realistic floor is far higher (hundreds of ReleaseTitle/Group
-        // specs across the set) — we saw 504 at vendoring time. Use a
-        // conservative floor that allows trash-guides some churn without
-        // triggering a spurious test failure.
+        // A floor well under the 504 seen at vendoring, so upstream churn
+        // doesn't fail it but a mass drop does.
         assert!(
             total_surviving >= 200,
             "surviving-spec count dropped to {total_surviving} — expected \

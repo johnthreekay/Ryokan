@@ -1,19 +1,13 @@
-// Linking an account: what the Settings tab says to the broker page and
-// what it answers (`startExternalAccountLink` in static/js/settings.js).
+// Linking an account: the Settings tab's messages with the broker page
+// (`startExternalAccountLink` in static/js/settings.js). The hello carries
+// `receipt: true`; the receipt goes out only once the dialog has the
+// values, never to a closed dialog, a left page or a window the attempt
+// didn't open; and leaving the page ends the hellos.
 //
-// The broker page lives on GitHub Pages and the consent screen in front
-// of it is the provider's, so both are stood in for. `/start` is
-// answered with a page that moves on by script to a stub at the
-// broker's origin (a script's navigation is routed; a redirect's target
-// is not), and the stub keeps every hello and receipt it hears and
-// posts whatever the test hands it. Nothing leaves the machine, and no
-// OAuth route of the app is reached.
-//
-// What only a browser shows: the hello carries `receipt: true`, so the
-// broker knows this Ryokan answers; the answer goes out once the dialog
-// has the values and for nothing else (a dialog that was closed, a page
-// that was left, a window the attempt did not open); and leaving the
-// page ends the hello.
+// The broker (GitHub Pages) and consent screen are stood in for: `/start`
+// answers with a page that navigates by script to a stub at the broker's
+// origin (a script navigation is routed, a redirect target is not). The
+// stub records what it hears and posts what the test hands it.
 
 import { test, expect, assertHtmxLoaded, clickSidebarLink, withMessage } from './harness.js';
 
@@ -97,8 +91,8 @@ test('the_hello_promises_a_receipt_and_a_hand_off_the_dialog_took_gets_one', asy
   await expect(dialog(page).locator('[data-ext-paste-error]')).toHaveText('Stopped by the test');
   expect(submits).toEqual([{ access_token: 'tok-1', state: 'state-1' }]);
 
-  // The attempt is over: no more hellos, and a second hand-off is not
-  // answered or submitted again.
+  // The attempt is over: no more hellos, and a second hand-off is
+  // ignored.
   const heard = await popup.evaluate(() => window.hellos.length);
   await handOff(popup, TOKEN, app.baseURL);
   await page.waitForTimeout(1200);
@@ -114,8 +108,8 @@ test('a_hand_off_the_dialog_cannot_take_gets_no_receipt', async ({ app, page, co
 
   // Half a hand-off: nothing to submit, so nothing to confirm.
   await handOff(popup, { type: 'ryokan-oauth-anilist', access_token: 'tok-1' }, app.baseURL);
-  // The right message from a window this attempt did not open. The
-  // broker's origin hosts other pages too.
+  // The right message from a window this attempt didn't open (the
+  // broker's origin hosts other pages too).
   const [stranger] = await Promise.all([
     context.waitForEvent('page'),
     page.evaluate((url) => { window.open(url, '_blank'); }, `${BROKER}/Ryokan/docs/`),
@@ -147,9 +141,8 @@ test('a_closed_dialog_gives_the_attempt_up', async ({ app, page, context }) => {
   expect(submits).toEqual([]);
 });
 
-// The review's case: Connections reached by a boosted link, Link
-// pressed, then Back. The tab used to go on saying hello with the
-// dialog gone, answer the hand-off, and lose the token.
+// Connections reached by a boosted link, Link pressed, then Back: the tab
+// must stop saying hello rather than answer a hand-off and lose the token.
 test('leaving_the_page_gives_the_attempt_up', async ({ app, page, context }) => {
   const submits = await standIns(context);
   await page.goto('/settings?tab=general');

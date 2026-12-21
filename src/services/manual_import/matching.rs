@@ -1,13 +1,10 @@
-//! Series matching for the manual-import wizard (#122): turn a parsed
-//! title into a ranked list of AniList candidates.
+//! Series matching for the manual-import wizard: a parsed title to a
+//! ranked list of AniList candidates.
 //!
-//! The AL call itself is `anilist::search_anime`, which already brings
-//! the in-memory search cache, the rate-limit throttle, and the Jikan
-//! fallback. This module owns what happens around it: the query string
-//! (title plus a "season N" suffix when the files say so), the ranking
-//! that reorders AL's `SEARCH_MATCH` results with what the files know
-//! (year, file count, season), and the low-confidence flag that makes
-//! the preview say "check this one".
+//! `anilist::search_anime` does the call (cache, throttle, MAL fallback).
+//! This module builds the query (title plus "season N" when the files say
+//! so), reranks the results by what the files know (year, file count,
+//! season), and flags a weak top pick for the preview.
 
 use std::sync::LazyLock;
 
@@ -17,7 +14,7 @@ use crate::services::anilist::AnimeEntry;
 use crate::services::library_link::share_substantive_token;
 use crate::services::release_title;
 
-/// What the files told us about a group, as ranking input.
+/// What a group's files say, as ranking input.
 #[derive(Clone, Debug, Default)]
 pub struct RankInput<'a> {
     pub title: &'a str,
@@ -26,9 +23,8 @@ pub struct RankInput<'a> {
     pub file_count: usize,
 }
 
-/// Lowercase alphanumeric words joined by single spaces. Both sides of
-/// every comparison go through this so punctuation and case never
-/// count against a match.
+/// Lowercase alphanumeric words joined by single spaces, for both sides of
+/// every comparison.
 pub fn normalize_title(s: &str) -> String {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -48,9 +44,9 @@ pub fn group_key(title: &str, season: Option<i32>) -> String {
     }
 }
 
-/// The AL search string for a group. Season 2+ appends "season N";
-/// AL's search handles that phrasing well for the common
-/// "2nd Season" / "Season 2" / "II" naming.
+/// The AniList search string for a group: season 2 and later append
+/// "season N", which AniList's search matches against "2nd Season",
+/// "Season 2" and "II" titles.
 pub fn build_query(title: &str, season: Option<i32>) -> String {
     let t = title.trim();
     match season {
@@ -125,10 +121,9 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
     prev[b.len()]
 }
 
-/// 0.0..=1.0 similarity of two titles after normalization. Exact
-/// containment (one normalized title inside the other) floors at 0.85
-/// so `Frieren` vs `Sousou no Frieren` reads as a near-match rather
-/// than a 40% edit distance.
+/// 0.0..=1.0 similarity of two normalized titles. One inside the other
+/// scores at least 0.85, so `Frieren` and `Sousou no Frieren` are a near
+/// match.
 pub fn similarity(a: &str, b: &str) -> f32 {
     let na = normalize_title(a);
     let nb = normalize_title(b);
@@ -166,7 +161,7 @@ static RE_SEASON_MARK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("RE_SEASON_MARK compiles")
 });
 
-/// Season number an AL title slot advertises, if any.
+/// Season number an AniList title advertises, if any.
 pub fn season_marker(slot: &str) -> Option<i32> {
     let caps = RE_SEASON_MARK.captures(slot)?;
     for i in 1..=4 {
@@ -187,9 +182,8 @@ fn entry_season_marker(entry: &AnimeEntry) -> Option<i32> {
         .find_map(|s| season_marker(s))
 }
 
-/// Combined score for one candidate. Title similarity dominates; the
-/// file-derived signals nudge. `position` is AL's own result order and
-/// only breaks ties.
+/// Combined score for one candidate. Title similarity dominates, the file
+/// signals nudge, and `position` (AniList's order) only breaks ties.
 pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -> f32 {
     let mut score = best_slot_similarity(input.title, entry);
 
@@ -228,8 +222,7 @@ pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -
     score - 0.02 * position as f32
 }
 
-/// Reorder AL's results by [`score_entry`], best first. Stable, so
-/// equal scores keep AL's order.
+/// Reorder results by [`score_entry`], best first (stable).
 pub fn rank_entries(input: &RankInput<'_>, entries: Vec<AnimeEntry>) -> Vec<AnimeEntry> {
     let mut scored: Vec<(f32, usize, AnimeEntry)> = entries
         .into_iter()
@@ -241,8 +234,7 @@ pub fn rank_entries(input: &RankInput<'_>, entries: Vec<AnimeEntry>) -> Vec<Anim
 }
 
 /// True when the top pick deserves a "check this" flag: no substantive
-/// token in common with the parsed title (the grab resolver's own
-/// false-positive guard) or a weak best-slot similarity.
+/// token shared with the parsed title, or a weak best similarity.
 pub fn is_low_confidence(title: &str, entry: &AnimeEntry) -> bool {
     let shares = [
         &entry.title_romaji,
@@ -316,8 +308,8 @@ mod tests {
 
     #[test]
     fn year_and_format_reorder_al_results() {
-        // AL returns the 1999 series first; files say 2011 and there
-        // are many of them, so the 2011 TV entry should win.
+        // AniList returns the 1999 series first; many files dated 2011 pick
+        // the 2011 entry.
         let input = RankInput {
             title: "Hunter x Hunter",
             season: None,
@@ -435,9 +427,8 @@ mod tests {
         // Shares a token but barely resembles: still flagged.
         let e = entry(3, "Boruto: Naruto Next Generations", "", "TV", None);
         assert!(is_low_confidence("Naruto Shippuden", &e));
-        // Containment counts as plausible: a franchise entry that
-        // embeds the parsed title is a real candidate, and the
-        // ranking (file count vs movie) sorts it below the series.
+        // Containment counts as plausible; ranking puts such an entry
+        // below the series.
         let e = entry(
             4,
             "Naruto: Shippuuden Movie 4 - The Lost Tower",

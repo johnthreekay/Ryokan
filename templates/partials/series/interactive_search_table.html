@@ -1,15 +1,8 @@
-{# Interactive-search results table — shared between the per-episode and
-   batch flows on the series page. Issue #166 migration replaced the JS
-   template-literal block in `static/js/series_interactive_search.js`
-   (renderInteractiveResults / renderInteractiveBatchResults) with this
-   server-rendered partial. The full SearchResult is JSON-serialized into
-   each row's `data-result` attribute so `grabInteractiveResult` /
-   `grabInteractiveBatchResult` can read it on click without keeping a
-   `_isearchResults` JS array in lockstep with the rendered DOM. The
-   Wanted page renders the same partial with `wanted` set, which swaps
-   the inline Grab handlers for data attributes (see the Grab cell).
-   On a phone each row is a block (`table-stacks`, base.css): as a
-   table it was wider than the screen, with Grab at the far end. #}
+{# Interactive search results on the series page (per-episode and batch). Each
+   row carries the full result as JSON in `data-result`, which the grab
+   functions read on click. With `wanted` set (the Wanted page) the inline Grab
+   handlers become data attributes. On a phone each row stacks (`table-stacks`,
+   base.css). #}
 {% if rows.is_empty() %}
 <div class="isearch-empty">
     <p>{{ empty_message }}</p>
@@ -57,13 +50,13 @@
                 <span class="seed-count">{{ r.result.seeders }}</span><span class="peer-sep">/</span><span class="leech-count">{{ r.result.leechers }}</span>
             </td>
             <td class="col-grab stack-last">
-                {# `r.grab_episode` is the partial's episode in the
-                   per-episode flow and the row's own first episode in
-                   the episode-set flow; None is the batch flow. #}
+                {# `r.grab_episode` is the partial's episode in the per-episode
+                   flow, the row's first episode in the episode-set flow, and
+                   None in the batch flow. #}
                 {% if wanted %}
-                {# The Wanted page (?from=wanted): no inline handler, its
-                   wanted.js delegates on these attributes. The series
-                   page's functions read series-page globals. #}
+                {# The Wanted page: no inline handler, wanted.js delegates on
+                   these attributes. The series page's functions read
+                   series-page globals. #}
                 {% if let Some(ep) = r.grab_episode %}
                 <button class="btn btn-sm btn-secondary btn-grab" type="button" data-result="{{ r.data_result_json }}" data-wanted-grab="{{ ep }}"{% if r.unnumbered_pack %} data-unnumbered="1"{% endif %}>Grab</button>
                 {% else %}

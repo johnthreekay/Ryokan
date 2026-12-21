@@ -1,8 +1,5 @@
-//! Receiver-side outcomes — 4xx, 5xx, large body. Timeout is
-//! covered separately because wiremock's stub doesn't naturally hold
-//! a connection open past the client-side timeout; the timeout test
-//! uses a TCP listener that accepts then never reads instead of
-//! wiremock.
+//! Receiver outcomes: 4xx, 5xx, a large body, and a receiver that never
+//! answers.
 
 use super::fixture::{make_provider, sample_event};
 use crate::services::notifications::NotificationProvider;
@@ -50,9 +47,7 @@ async fn http_5xx_returns_err_with_status_in_message() {
 
 #[tokio::test]
 async fn receiver_body_is_truncated_to_response_log_cap() {
-    // Receiver returns a 1MB body on a 500. The error message must
-    // not contain the whole body — log-table blowup risk. The
-    // implementation truncates to 256 chars + ellipsis.
+    // A 1 MB error body is cut to `RESPONSE_BODY_LOG_CAP` chars.
     let server = MockServer::start().await;
     let huge = "X".repeat(1_000_000);
     Mock::given(method("POST"))
@@ -65,9 +60,7 @@ async fn receiver_body_is_truncated_to_response_log_cap() {
         .send(&sample_event())
         .await
         .expect_err("5xx must surface as Err");
-    // The implementation truncates the receiver body (not the whole
-    // error message); add a safety margin for the prefix and the
-    // trailing ellipsis.
+    // Margin for the message's prefix.
     assert!(
         err.len() < 1_000,
         "error must be truncated; got {} chars",
@@ -78,26 +71,18 @@ async fn receiver_body_is_truncated_to_response_log_cap() {
 
 #[tokio::test]
 async fn timeout_returns_err_after_deadline() {
-    // Wiremock can't easily delay-respond past a 10-second timeout
-    // without slowing the suite down by an order of magnitude.
-    // Instead, point the provider at a TCP listener that accepts
-    // and then never sends bytes — `reqwest`'s read deadline kicks
-    // in. A short artificial timeout via the real provider would
-    // require plumbing a per-test override; the body of this test
-    // is shaped so a reqwest behavior change (e.g., no longer
-    // reporting `is_timeout` for read deadlines) trips it loudly
-    // even before the 10s wall-clock concern.
+    // A listener that accepts and never answers. Waiting out the
+    // provider's 10 s timeout would slow the suite, so this uses a
+    // client with a short timeout and checks only that the send fails.
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
-    // Spawn one accept that holds the connection forever.
     tokio::spawn(async move {
         if let Ok((mut sock, _)) = listener.accept().await {
-            // Read until EOF or until the test cleans up — but never
-            // write back, so the client side hits its read deadline.
+            // Read, never write back.
             let mut buf = [0u8; 1024];
             loop {
                 match sock.read(&mut buf).await {
@@ -108,11 +93,6 @@ async fn timeout_returns_err_after_deadline() {
             }
         }
     });
-    // Use a one-off provider with a short reqwest client to keep
-    // the test fast. We can't override `WEBHOOK_REQUEST_TIMEOUT`
-    // at runtime, so this asserts the general behavior shape (an
-    // unreachable / unresponsive receiver yields Err) rather than
-    // pinning the exact 10s deadline.
     let url = format!("http://{addr}/hook");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(200))

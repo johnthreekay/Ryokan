@@ -1,15 +1,12 @@
 //! Search again after a download failed: Sonarr's
 //! `RedownloadFailedDownloadService`.
 //!
-//! Sonarr fires it from the download-failed event, which only the
-//! client's own failure report (or the user's mark-as-failed) raises;
-//! an import failure is not a failed download there and is not one
-//! here either (`import_stalled`, an all-files-failed import). The
-//! misgrab sweep has its own gate and shares only the search itself.
+//! Only the client's own failure report (or the user's mark-as-failed)
+//! counts, as in Sonarr. An import failure is not a failed download. The
+//! misgrab sweep has its own gate and shares only the search.
 //!
-//! The failed row is already the blocklist entry, so the search cannot
-//! pick the same release again; [`LOOP_BREAKER`] keeps a series whose
-//! every grab fails in the client from searching forever.
+//! The failed row is the blocklist entry, so the search can't pick the same
+//! release again. [`LOOP_BREAKER`] stops a series whose every grab fails.
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -34,8 +31,7 @@ pub enum Skip {
     LoopBreaker(i64),
 }
 
-/// The decision on its own, for tests: the setting, then the loop
-/// breaker.
+/// The setting, then the loop breaker.
 pub fn decide(enabled: bool, recent_failures: i64) -> Result<(), Skip> {
     if !enabled {
         return Err(Skip::Disabled);
@@ -46,11 +42,9 @@ pub fn decide(enabled: bool, recent_failures: i64) -> Result<(), Skip> {
     Ok(())
 }
 
-/// Search for a replacement after `grab` failed in the download
-/// client. `why` is the short cause for the log lines ("a download
-/// client error"). Honors `config.auto_redownload_failed` and the loop
-/// breaker; the caller has already failed the grab, so the blocklist
-/// holds the release.
+/// Search for a replacement after `grab` failed in the download client,
+/// when [`decide`] allows. `why` is the cause for the log lines ("a
+/// download client error"). The caller has already failed the grab.
 pub async fn after_failed_download(state: &AppState, grab: &GrabbedTorrent, why: &str) {
     // Both reads fail closed: a database hiccup must not turn into an
     // unbounded run of searches.
@@ -92,14 +86,11 @@ pub async fn after_failed_download(state: &AppState, grab: &GrabbedTorrent, why:
     }
 }
 
-/// Take a failed download out of the client, the way Sonarr's
-/// "Remove Failed" does: the grab is blocklisted and a replacement is
-/// coming, so the broken item only wastes space. Torrents under seed
-/// rules stay (`respects_seed_rules`); usenet jobs go too. Failures
-/// are logged and never block the re-search.
+/// Take a failed download out of the client, as Sonarr's "Remove Failed"
+/// does. Torrents under seed rules stay. Failures are only logged.
 pub async fn remove_failed_from_client(state: &AppState, grab: &GrabbedTorrent) {
-    // Sonarr's per-client "Remove Failed Downloads" (default on). A
-    // legacy grab with no stamped client follows the default.
+    // The per-client switch. A grab with no stamped client takes the
+    // default, on.
     let switch_on = match grab.download_client_id {
         Some(id) => crate::models::download_clients::get_by_id(&state.db, id)
             .await
@@ -156,10 +147,9 @@ pub async fn remove_failed_from_client(state: &AppState, grab: &GrabbedTorrent) 
     }
 }
 
-/// The search itself, detached: one episode gets an episode search,
-/// anything else the series' auto-search (which covers every missing
-/// monitored episode, Sonarr's season search included). Shared with the
-/// misgrab sweep, which gates it on its own counter.
+/// The search itself: an episode search for one episode, else the
+/// series' auto-search over every missing monitored episode. Shared with
+/// the misgrab sweep.
 pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &str) {
     let Some(series_row) = series::get_by_id(&state.db, grab.series_id)
         .await
@@ -168,20 +158,16 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
     else {
         return;
     };
-    // The library id, never the AniList id: both search entry points
-    // read an id as an internal one first, so an AniList id searched
-    // whichever series had that internal id (Cowboy Bebop is AniList
-    // 1) and bound what it found to this series as a fresh misgrab.
+    // The library id, never the AniList id: both search entry points read
+    // an id as internal first, so an AniList id would search another series.
     let series_id = series_row.id;
     let single_episode = if !grab.is_batch && grab.episode_numbers.len() == 1 {
         Some(grab.episode_numbers[0])
     } else {
         None
     };
-    // The episode is still on its way from another download (a `v2`
-    // beside the `v1` that failed, the rows of which the caller has
-    // failed by now): that one is the replacement. The series search
-    // leaves such an episode out itself.
+    // Another download of the episode is under way (a `v2` beside the
+    // failed `v1`): that is the replacement.
     if let Some(ep) = single_episode
         && crate::models::episode_tags::downloading_episodes(&state.db, series_id)
             .await

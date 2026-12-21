@@ -1,14 +1,9 @@
-//! Wiremock coverage for the blocklist gate inside the RSS sync loop
-//! (`services::rss::sync_once`). A release the misgrab sweep removed,
-//! or the user failed, must never be re-grabbed from a feed: by hash
-//! when the item carries one, by exact title for the same series when
-//! it does not. Drives a real direct feed through the whole loop so
-//! the gate is pinned where it sits, after matching and scoring and
-//! before the client add, rather than in isolation.
-//!
-//! No env var to coordinate: the feed URL is a table row. Nyaa's own
-//! RSS is switched off in the seeded config (it is on by default) so
-//! the only source is the wiremock feed.
+//! The blocklist gate inside the RSS sync loop (`services::rss::sync_once`).
+//! A release the misgrab sweep removed, or the user failed, is never
+//! re-grabbed from a feed: by hash when the item carries one, by exact
+//! title for the same series when it does not. A direct feed runs the whole
+//! loop, so the gate is pinned where it sits (after matching and scoring,
+//! before the client add). Nyaa's own RSS is off in the seeded config.
 
 use async_trait::async_trait;
 use ryokan::models::direct_rss_feeds::{self, DirectRssFeedForm};
@@ -22,10 +17,8 @@ use std::sync::{Arc, Mutex};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// `sync_once` takes the process-wide `RSS_SYNC_LOCK` with `try_lock`
-/// and errors when a sync is running. Tests sharing a process (plain
-/// `cargo test`; nextest gives each its own) overlapped, so each holds
-/// this while it syncs.
+/// `sync_once` takes the process-wide `RSS_SYNC_LOCK` with `try_lock`;
+/// tests sharing a process (plain `cargo test`) hold this while they sync.
 static SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const TITLE_BLOCKED: &str = "[Group] Blocklist Feed Show - 01 (1080p) [WEB].mkv";
@@ -125,8 +118,7 @@ impl DownloadClient for RecordingClient {
     }
 }
 
-/// A series whose first twelve episodes are monitored, so every feed
-/// item above is wanted.
+/// A series with episodes 1 to 12 monitored, so every feed item is wanted.
 async fn seed_monitored_series(db: &sqlx::SqlitePool) -> i64 {
     let id = seed_series(db, 9101, "Blocklist Feed Show").await;
     sqlx::query("UPDATE series SET episodes = 12, monitor_mode = 'all' WHERE id = ?")
@@ -137,8 +129,7 @@ async fn seed_monitored_series(db: &sqlx::SqlitePool) -> i64 {
     id
 }
 
-/// The blocklist is `grabbed_torrents.state = 'failed'`; the sweep and
-/// the user both write it that way.
+/// The blocklist is `grabbed_torrents.state = 'failed'`.
 async fn blocklist(db: &sqlx::SqlitePool, series_id: i64, hash: &str, title: &str) {
     let id = ryokan::test_support::seed_grabbed_torrent(db, series_id, hash, title, &[1]).await;
     sqlx::query(
@@ -252,9 +243,8 @@ async fn rss_sync_rejects_blocklisted_releases_by_hash_and_by_title() {
 #[tokio::test]
 async fn rss_sync_grabs_the_same_items_when_nothing_is_blocklisted() {
     let _serial = SYNC_SERIAL.lock().await;
-    // The control for the test above: the same feed with an empty
-    // blocklist grabs all three, which proves the fixture clears every
-    // other gate and the rejections really come from the blocklist.
+    // Control: with an empty blocklist all three are grabbed, so the
+    // rejections above come from the blocklist and no other gate.
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/feed"))

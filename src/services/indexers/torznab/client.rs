@@ -1,11 +1,6 @@
-//! `TorznabIndexer` — HTTP client + [`Indexer`] trait impl.
-//!
-//! Build a `TorznabIndexer` from a [`crate::models::indexers::Indexer`]
-//! row via [`TorznabIndexer::from_row`], then drop it into the
-//! search pipeline as `Arc<dyn Indexer>`. The client owns its
-//! reqwest::Client (built per indexer so per-row timeout knobs
-//! apply) but shares no state with other instances — concurrent
-//! fan-out is safe.
+//! `TorznabIndexer`: the HTTP client and [`Indexer`] impl. Each owns its
+//! own `reqwest::Client`, so the row's timeout applies, and shares no
+//! state with the others.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,34 +13,22 @@ use super::super::{
 use super::parser::{TorznabError, parse_caps_response, parse_search_response};
 use crate::models::indexers as model;
 
-/// Concrete [`Indexer`] for any torznab/newznab endpoint
-/// (Prowlarr, Jackett, raw indexer). Wire format is identical
-/// across providers; per-row config (URL, apikey, timeout,
-/// min_seeders) drives the HTTP shape.
+/// [`Indexer`] for any torznab / newznab endpoint (Prowlarr, Jackett, a
+/// native indexer): the wire format is the same.
 pub struct TorznabIndexer {
     id: i64,
     name: String,
-    /// Multi-RSS — protocol kind of the source row
-    /// ("torznab" / "newznab"). Surfaced via the trait's `kind()`
-    /// method so the RSS fan-out can stamp the right
-    /// `RssSource::Indexer { kind }` on each item for the
-    /// download-client protocol guard at grab time.
+    /// `torznab` or `newznab`.
     kind: String,
-    /// Opaque base URL — the user pastes Prowlarr's "Copy
-    /// Torznab Url" verbatim, ending in `/api`. Ryokan
-    /// appends `?t=...&apikey=...&...` and never tries to
-    /// parse or reconstruct the prefix.
+    /// Opaque base URL as pasted (ending in `/api`). Only `?t=...` is
+    /// appended; never parse or rebuild it.
     base_url: String,
     api_key: String,
     priority: i32,
     is_private_tracker: bool,
-    /// Pre-grab seeder filter. Releases below this threshold
-    /// are dropped before the search pipeline scores them.
-    /// `0` disables the filter.
+    /// Releases below it are dropped before scoring. `0` disables it.
     min_seeders: i32,
-    /// Multi-client routing pin — id of the row in
-    /// `download_clients` this indexer is bound to. `None` =
-    /// fall through to the default client at grab time.
+    /// The `download_clients` pin; `None` uses the default.
     download_client_id: Option<i64>,
     /// Category ids from the cached caps probe, empty until probed.
     known_categories: Vec<i32>,
@@ -55,10 +38,7 @@ pub struct TorznabIndexer {
 }
 
 impl TorznabIndexer {
-    /// Build a [`TorznabIndexer`] from a DB row. Fails if the URL
-    /// is empty or the reqwest client can't build (effectively
-    /// never under normal config — TLS provider missing would be
-    /// the only realistic case).
+    /// Fails on an empty URL or a client that can't build.
     pub fn from_row(row: &model::Indexer) -> Result<Self, String> {
         if row.url.trim().is_empty() {
             return Err(format!("indexer #{} has empty URL", row.id));
@@ -89,16 +69,11 @@ impl TorznabIndexer {
         })
     }
 
-    /// Wrap the row build into an `Arc<dyn Indexer>` for the
-    /// fan-out path, which stores indexers as trait objects.
     pub fn from_row_arc(row: &model::Indexer) -> Result<Arc<dyn Indexer>, String> {
         Self::from_row(row).map(|i| Arc::new(i) as Arc<dyn Indexer>)
     }
 
     fn build_url(&self, function: &str, query: &[(&str, String)]) -> String {
-        // Caller passes `function` like `"caps"` or `"tvsearch"`.
-        // Prowlarr/Jackett both accept `?t=<function>` after the
-        // base URL; the apikey rides in the same querystring.
         let mut url = format!("{}?t={}", self.base_url, urlencoding::encode(function));
         if !self.api_key.is_empty() {
             url.push_str(&format!("&apikey={}", urlencoding::encode(&self.api_key)));
@@ -112,15 +87,10 @@ impl TorznabIndexer {
         url
     }
 
-    /// Issue a GET, return the body string. Wraps the protocol-
-    /// level error handling described in the module doc comment:
-    /// HTTP 200 with `<error/>` body, non-200 (Prowlarr 401), 429
-    /// plus Retry-After. Doesn't try to parse — that's the caller's
-    /// job since caps and search have different schemas.
-    ///
-    /// Short-circuits at the top with the active per-id cooldown
-    /// from `super::super::cooldown` if a prior 429 stamped one;
-    /// the cooldown's lifecycle is documented there.
+    /// GET the body, read up to `cap` bytes. Refuses while the
+    /// indexer's 429 cooldown runs, stamps a new one on a 429, and turns
+    /// a non-200 into an error. `<error>` bodies on a 200 are the
+    /// parser's.
     async fn fetch(&self, url: &str, cap: usize) -> Result<String, String> {
         if let Some(remaining) = super::super::cooldown::remaining(self.id) {
             return Err(format!(
@@ -136,10 +106,7 @@ impl TorznabIndexer {
             .map_err(|e| format!("indexer request failed: {}", e.without_url()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            // Surface the upstream Retry-After so the caller can
-            // apply a cooldown. Mirroring AniList's pattern, the
-            // header value is in seconds; 0 / missing → fall back
-            // to a default cooldown.
+            // Retry-After in seconds; missing or a date gets the default.
             let retry = resp
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -155,10 +122,8 @@ impl TorznabIndexer {
             ));
         }
         if !status.is_success() {
-            // Prowlarr returns 401 on bad apikey BEFORE the
-            // torznab layer sees the request. Surface the status
-            // so the caller's error message tells the operator
-            // whether the indexer URL is reachable at all.
+            // Prowlarr answers a bad key with 401 before the torznab
+            // layer.
             let body = read_excerpt(resp).await;
             return Err(format!(
                 "Indexer returned HTTP {}: {}",
@@ -166,25 +131,18 @@ impl TorznabIndexer {
                 truncate_body(&body)
             ));
         }
-        // PR 112 review #A: Prowlarr is local-trust but a misconfigured
-        // upstream indexer behind it can still return the full
-        // historical archive on `t=tvsearch&q=`; the cap turns OOM
-        // into a clean Err the caller logs + skips.
+        // A misbehaving indexer behind Prowlarr can return its whole
+        // archive for an empty `q`: the cap makes that an error, not an
+        // OOM.
         let body = crate::services::http_body::read_capped(resp, cap)
             .await
             .map_err(|e| format!("indexer {e}"))?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
-    /// Apply pre-score filtering to a release set. Currently:
-    /// drop releases below the indexer's configured min_seeders.
-    /// Other filters (size cap, date floor) live in the search
-    /// pipeline since they're not per-indexer concerns.
-    ///
-    /// Not for a newznab row. Usenet has no seeders, so its items carry
-    /// no count and read as 0: any floor dropped every one of them, and
-    /// a blank field saves as 1. The indexer dialog no longer shows the
-    /// field for that type, so a row must not be judged by it either.
+    /// Drop releases below `min_seeders`. Never on a newznab row: Usenet
+    /// items read as 0 seeders and a blank field saves as 1, so any floor
+    /// would drop them all (the dialog hides the field for newznab).
     fn apply_min_seeders(&self, releases: Vec<Release>) -> Vec<Release> {
         if self.min_seeders <= 0 || self.kind == crate::models::indexers::KIND_NEWZNAB {
             return releases;
@@ -226,10 +184,6 @@ impl Indexer for TorznabIndexer {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String> {
-        // Build the parameter set. For anime searches we always
-        // use `t=tvsearch` with `cat=5070` per protocol research:
-        // anime trackers key on absolute episode numbers in the
-        // release title, so `season`/`ep` params don't translate.
         let mut params: Vec<(&str, String)> = Vec::new();
         if !query.q.is_empty() {
             params.push(("q", query.q.clone()));
@@ -267,8 +221,7 @@ impl Indexer for TorznabIndexer {
 
         let url = self.build_url("tvsearch", &params);
         let body = self.fetch(&url, SEARCH_BODY_CAP).await?;
-        // A full page is ~15 ms of parsing in a release build: off the
-        // runtime, like every other job past a few milliseconds.
+        // A full page is ~15 ms of parsing in a release build.
         let (id, priority, name) = (self.id, self.priority, self.name.clone());
         let parsed =
             tokio::task::spawn_blocking(move || parse_search_response(&body, id, priority, &name))
@@ -282,16 +235,7 @@ impl Indexer for TorznabIndexer {
     }
 }
 
-/// Format a [`TorznabError`] into a human-readable string.
-/// Codes per protocol:
-/// - 100/101 = bad credentials
-/// - 102 = insufficient privileges
-/// - 200 = missing required parameter
-/// - 201 = incorrect parameter
-/// - 202/203 = unsupported function
-/// - 300 = no such item
-/// - 900 = unknown failure
-/// - 910 = API disabled
+/// A [`TorznabError`] as a message, with the protocol's code class.
 fn format_torznab_error(err: &TorznabError) -> String {
     let category = match err.code {
         100 | 101 => "credentials",
@@ -350,12 +294,8 @@ fn truncate_body(s: &str) -> String {
 }
 
 fn default_timeout_from_env() -> Option<u64> {
-    // PR #107 review fix #11: clamp the env-var override into the
-    // same [1, 600] range the form-side parser enforces. Without
-    // this, a misconfigured deployment with `RYOKAN_INDEXER_DEFAULT_
-    // TIMEOUT_SECS=0` would force every search to time out
-    // immediately; a `=99999` value would block the search loop
-    // for hours per indexer.
+    // The form's range: 0 would time out every search, a huge value
+    // would hold the search loop for hours.
     std::env::var("RYOKAN_INDEXER_DEFAULT_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -421,10 +361,7 @@ mod tests {
 
     #[test]
     fn build_url_omits_apikey_when_empty() {
-        // Some indexers don't require an api key (rare but the
-        // protocol allows it). Don't append `&apikey=` when the
-        // row's value is empty — Prowlarr would 401 a request
-        // with `apikey=`.
+        // Prowlarr would 401 an empty `apikey=`.
         let mut row = sample_row();
         row.api_key = String::new();
         let idx = TorznabIndexer::from_row(&row).unwrap();
@@ -439,7 +376,6 @@ mod tests {
             "tvsearch",
             &[("q", "Show with spaces & ampersand".to_string())],
         );
-        // Spaces → `%20`, `&` → `%26`.
         assert!(
             url.contains("Show%20with%20spaces%20%26%20ampersand"),
             "url: {url}"
@@ -457,9 +393,6 @@ mod tests {
                 ("limit", "10".to_string()),
             ],
         );
-        // Verify each param is present without committing to a
-        // specific separator order beyond the function/apikey
-        // prefix.
         assert!(url.contains("&q=test"));
         assert!(url.contains("&cat=5070"));
         assert!(url.contains("&limit=10"));
@@ -554,7 +487,6 @@ mod tests {
             })
             .contains("other")
         );
-        // PR #107 review fix #15: 910 = API disabled.
         assert!(
             format_torznab_error(&TorznabError {
                 code: 910,

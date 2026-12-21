@@ -1,18 +1,14 @@
 //! System > Misgrabs actions.
 //!
-//! Restore says "that was actually right": whitelist the hash so
-//! verification never flags it again and, if the sweep removed the
-//! download, re-add it from the recorded URL (or a bare magnet built
-//! from the hash). Dismiss says "yes, that was wrong": a grab still
-//! held in the client is removed and blocklisted now, and the row
-//! leaves the tab but stays on Downloads > Blocklist.
+//! Restore ("that was right"): whitelist the hash so verification never
+//! flags it again and, if the sweep removed the download, re-add it from
+//! the recorded URL or a bare magnet. Dismiss ("that was wrong"): a grab
+//! still in the client is removed and blocklisted now, and the row moves
+//! from the tab to Downloads > Blocklist.
 //!
-//! Both answer HTMX with an empty 200 and an `HX-Trigger` payload
-//! (escaped to ASCII by `responses::hx_trigger_value`, never the
-//! torrent name, as for episode delete) so the row swap and the toast
-//! come from one response; a
-//! failure adds `HX-Reswap: none` so the row stays. Plain POSTs go
-//! through `htmx_aware_redirect`.
+//! Both answer HTMX with an empty 200 and an `HX-Trigger` payload, so the
+//! row swap and the toast come from one response; a failure adds
+//! `HX-Reswap: none` so the row stays. Plain POSTs get a redirect.
 
 use axum::{
     extract::{Path, State},
@@ -40,8 +36,8 @@ pub(crate) fn misgrab_trigger(ok: bool, id: i64, action: &str, message: &str) ->
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::OK;
-    // Escaped to ASCII for the header, so the toast gets a title as it
-    // is written (it used to get a `?` for every kana and kanji).
+    // Escaped to ASCII for the header, so kana and kanji in the toast's
+    // title survive.
     resp.headers_mut().insert(
         "HX-Trigger",
         crate::handlers::responses::hx_trigger_value(&payload),
@@ -144,11 +140,10 @@ pub async fn restore_misgrab(
         );
     }
 
-    // Removed: nothing below may whitelist the row until the client
-    // has the release back. A whitelisted row leaves the Misgrabs tab
-    // (that is the tab's filter), so whitelisting first would strand a
-    // failed re-add with no way to retry it; every early return here
-    // leaves the row exactly as it was.
+    // Removed: nothing below may whitelist the row until the client has
+    // the release back. A whitelisted row leaves the Misgrabs tab, so
+    // whitelisting first would strand a failed re-add with no retry. Every
+    // early return leaves the row as it was.
     let Some(url) = restore_url(&row) else {
         return respond(
             is_htmx,
@@ -247,9 +242,8 @@ pub async fn restore_misgrab(
             );
         }
     };
-    // The new row first, with the reason, then every row for the hash
-    // (the old one included) so a re-added torrent is never judged
-    // again.
+    // Whitelist the new row with the reason, then every row for the hash
+    // (the old one included) so a re-added torrent is never judged again.
     let detail = serde_json::to_string(&grabbed_torrents::VerificationDetail {
         reason: "restored by the user".to_string(),
         ..Default::default()
@@ -270,10 +264,8 @@ pub async fn restore_misgrab(
     }
     let _ = grabbed_torrents::unblock_by_hash(db, &row.hash, new_id, Some(row.series_id)).await;
     let _ = grabbed_torrents::set_download_client(db, new_id, row.download_client_id).await;
-    // The re-added torrent is a new one to the client: it gets the
-    // indexer's seed rules again. Carrying the old row's flag over said
-    // "the client stops this one itself" of a torrent nobody had given
-    // a limit to.
+    // A re-added torrent is new to the client, so it gets the indexer's
+    // seed rules afresh rather than the old row's flag.
     crate::services::download_client::stamp_seed_rules(
         db,
         &*client,
@@ -770,8 +762,8 @@ mod tests {
         assert!(header.is_ascii());
         assert!(header.contains("\"id\":7"));
         assert!(!header.contains("コワレモノ"));
-        // And the listener still gets the title: the header is the
-        // payload escaped, not cut down.
+        // The header escapes the payload rather than cutting it, so the
+        // listener still gets the title.
         let payload: serde_json::Value = serde_json::from_str(&header).unwrap();
         assert_eq!(
             payload["ryokan-misgrab-action"]["message"],

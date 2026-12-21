@@ -1,16 +1,7 @@
-//! HTMX migration Phase 1 tests (issue #129) — settings delete
-//! handlers must support BOTH the HTMX swap path (empty 200 lets the
-//! row form's `hx-target="closest tr" hx-swap="outerHTML"` remove
-//! the row inline) AND the legacy form-POST path (redirect with flash
-//! query params; preserves no-JS progressive enhancement).
-//!
-//! Each handler gets two test pairs: HxRequest(true) returns 200 with
-//! an empty body; HxRequest(false) returns a 303 redirect to the
-//! settings tab. Same delete operation under the hood; only the
-//! response shape differs.
-//!
-//! Calls handlers directly (not via router) — same pattern as the
-//! `protocol_guard` block in `src/handlers/settings/indexers.rs`.
+//! Settings delete handlers answer both paths: HTMX gets a swap response
+//! (an empty 200 for the row's `hx-swap="outerHTML"`, or the re-rendered
+//! section), a plain form POST gets a 303 to the settings tab with a
+//! flash message. Handlers are called directly, not through the router.
 
 use axum::extract::{Form, State};
 use axum::http::StatusCode;
@@ -101,13 +92,9 @@ async fn seed_group(db: &SqlitePool) -> &'static str {
 
 #[tokio::test]
 async fn indexers_delete_returns_section_partial_for_htmx_request() {
-    // Card-redesign follow-up — every state-changing HTMX action on
-    // the Indexers tab now returns the whole #indexer-section partial
-    // in one swap (cards re-render with the deleted row gone, the
-    // shared modal collapses back to display:none, and the empty-state
-    // CTA surfaces if the section went from 1→0). Previously this
-    // returned empty 200 + per-row outerHTML swap; both shapes are
-    // visible here so the tab body doesn't regress silently.
+    // Every state-changing HTMX action on the Indexers tab returns the
+    // whole #indexer-section partial: cards without the deleted row, the
+    // modal closed, and the empty-state CTA when none are left.
     let db = in_memory_pool().await;
     let id = seed_indexer(&db).await;
     let state = build_test_app_state(db.clone(), None);
@@ -135,7 +122,6 @@ async fn indexers_delete_returns_section_partial_for_htmx_request() {
         "empty-state CTA must render after the only row is deleted; got: {html}"
     );
 
-    // Row actually deleted (sanity check the handler did the work).
     let remaining = ryokan::models::indexers::list_all(&state.db).await.unwrap();
     assert!(
         remaining.is_empty(),
@@ -173,13 +159,9 @@ async fn indexers_delete_returns_redirect_for_non_htmx_request() {
 
 #[tokio::test]
 async fn download_clients_delete_returns_section_partial_for_htmx_request() {
-    // Phase 7 follow-up — the picker moved to its own tab and now
-    // every state-changing HTMX action returns the whole #dc-section
-    // partial in one swap (cards re-render with the deleted row
-    // gone, the "+ Add" button re-emits, and the empty-state CTA
-    // surfaces if the table went from 1→0). Previously this returned
-    // empty 200 + per-row outerHTML swap; both shapes are visible
-    // here so we don't regress the tab body silently.
+    // Every state-changing HTMX action returns the whole #dc-section
+    // partial: cards without the deleted row, the "+ Add" button, and the
+    // empty-state CTA when none are left.
     let db = in_memory_pool().await;
     let id = seed_download_client(&db).await;
     let state = build_test_app_state(db.clone(), None);
@@ -234,11 +216,9 @@ async fn download_clients_delete_returns_redirect_for_non_htmx_request() {
 
 #[tokio::test]
 async fn custom_formats_delete_returns_hx_refresh_when_table_becomes_empty() {
-    // The "Install bundled defaults" empty-state CTA only renders
-    // inside `{% if custom_formats.is_empty() %}` in the template,
-    // so per-row swap won't bring it into the DOM. When the delete
-    // empties the table, the handler responds with HX-Refresh: true
-    // so HTMX triggers a full reload that renders the empty state.
+    // The "Install bundled defaults" empty state is outside the row, so a
+    // delete that empties the table answers `HX-Refresh: true` instead of
+    // a row swap.
     let db = in_memory_pool().await;
     let id = seed_custom_format(&db).await;
     let state = build_test_app_state(db.clone(), None);
@@ -265,8 +245,7 @@ async fn custom_formats_delete_returns_hx_refresh_when_table_becomes_empty() {
 
 #[tokio::test]
 async fn custom_formats_delete_returns_empty_200_when_rows_remain() {
-    // When other CFs survive, the per-row swap is enough — no need
-    // to refresh the page since the empty-state branch isn't entered.
+    // With other CFs left, the per-row swap is enough.
     let db = in_memory_pool().await;
     let _keep = seed_custom_format(&db).await;
     let id_to_delete = cf_model::insert(&db, "Doomed", None, "{}", 0, "manual")
@@ -366,9 +345,8 @@ async fn groups_delete_returns_redirect_for_non_htmx_request() {
 
 #[tokio::test]
 async fn groups_delete_with_empty_name_returns_400_for_htmx_request() {
-    // Empty name is a "shouldn't happen" case (the row form has a
-    // hidden input). For HTMX, surface as 400 so devtools shows the
-    // bug; for non-HTMX, redirect-no-op preserves the legacy shape.
+    // An empty name is a form bug (the row has a hidden input): HTMX gets
+    // a 400 so devtools shows it, a plain POST a no-op redirect.
     let db = in_memory_pool().await;
     let state = build_test_app_state(db, None);
 
@@ -385,15 +363,10 @@ async fn groups_delete_with_empty_name_returns_400_for_htmx_request() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
-// ─── Error-path coverage (issue #129 mutation-audit follow-up) ──────
+// ─── Error paths ───────────────────────────────────────────────────
 //
-// The `Err(_) =>` arms of the delete handlers contain `if is_htmx`
-// branches that return 5xx (so `htmx:responseError` fires and the
-// row stays put). Coverage report (cargo llvm-cov) showed these
-// branches were uncovered — the happy-path tests above only exercise
-// `Ok(_)`. These tests force the error path by `pool.close()`-ing
-// the SQLite connection before invoking the handler, so the
-// underlying `delete()` returns `sqlx::Error::PoolClosed`.
+// A failed delete answers HTMX with a 5xx so the row stays put. Closing
+// the pool first makes `delete()` return `sqlx::Error::PoolClosed`.
 
 async fn closed_pool() -> SqlitePool {
     let pool = in_memory_pool().await;
@@ -414,11 +387,7 @@ async fn indexers_delete_returns_500_on_db_error_for_htmx_request() {
     .await
     .into_response();
 
-    // `delete()` returns Err → handler hits the
-    // `if is_htmx { StatusCode::INTERNAL_SERVER_ERROR }` branch.
-    // 5xx is the load-bearing signal so htmx skips the swap (per
-    // 2.x default error-response policy) and the row stays put,
-    // letting the user retry.
+    // A 5xx makes htmx skip the swap, so the row stays for a retry.
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 

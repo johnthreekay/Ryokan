@@ -10,14 +10,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, expect, assertHtmxLoaded, exec, waitForPath, withMessage } from './harness.js';
 
-// `Config::default()` saved before the browser opens, as a fresh install
-// has it, so a config row exists from the start and Skip is checked
-// against that row rather than against no row at all.
+// A fresh install's `Config::default()` row, so Skip is checked against a
+// real row.
 async function freshState(app) {
   await app.seed('config_default');
 }
 
-/** `config::get_config(&db).await.unwrap().unwrap()`, the fields these tests read. */
+/** The config row's fields these tests read. */
 async function getConfig(app) {
   const rows = await app.sql(
     'SELECT media_root, post_processing_enabled, post_processing_mode FROM config WHERE id = 1',
@@ -47,7 +46,6 @@ test('saving_the_library_step_lands_on_the_library_with_post_processing_on', asy
             `,
     );
     await page.locator("xpath=//button[normalize-space()='Test']").first().click();
-    // The Rust loop read the result up to 100 times, 100ms apart.
     await expect
       .poll(
         () =>

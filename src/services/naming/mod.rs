@@ -1,32 +1,24 @@
-//! Configurable naming templates (issue #124).
+//! Configurable naming templates.
 //!
-//! Three templates drive where an imported file lands:
+//! - `series_folder_format`, applied once, when a series is added. The
+//!   result is stored on `series.folder_name`; later template edits never
+//!   rename existing folders.
+//! - `season_folder_format`, applied on every import.
+//! - `episode_file_format`, applied on every import. Must end with `{ext}`
+//!   and carry `{episode.number}`.
 //!
-//! * `series_folder_format`, applied **once, at series-add time**. The
-//!   result is persisted on `series.folder_name`; later template edits
-//!   never rename existing folders.
-//! * `season_folder_format`, applied on every import.
-//! * `episode_file_format`, applied on every import. Must end with
-//!   `{ext}` and must carry `{episode.number}`.
-//!
-//! The defaults reproduce the pre-#124 hardcoded layout byte for byte
-//! (`<title>/Season 01/<title> - S01E07 - <episode title>.mkv`), so an
-//! existing install sees no change until it edits a template.
+//! The defaults give `<title>/Season 01/<title> - S01E07 - <episode
+//! title>.mkv`.
 //!
 //! Tokens are `{name}` or `{name:00}` (zero-pad to the spec's width),
-//! lowercase with dots, so parsing needs no case table and no
-//! whitespace-inside-braces handling. Every token value is sanitized on
-//! its own (`media::sanitize_folder_name`: path-illegal characters to
-//! `_`, leading / trailing dots and whitespace trimmed), the pieces are
-//! joined, and a structural cleanup drops what an empty value leaves
-//! behind: empty bracket pairs, doubled ` - ` separators, dangling
-//! separators at either end. The cleanup runs on the template's literal
-//! text only, never inside a value, so a title containing `...` or `[]`
-//! is left alone.
+//! lowercase with dots. Each value is sanitized on its own
+//! (`media::sanitize_folder_name`), the pieces are joined, and a cleanup
+//! drops what an empty value leaves behind (empty bracket pairs, doubled
+//! ` - `, dangling separators). The cleanup runs on the template's literal
+//! text only, so a title containing `...` or `[]` is left alone.
 //!
-//! [`render`] is pure and infallible for a template that passed
-//! [`validate`]; import paths still fall back to the default template
-//! if a stored template somehow fails, so a bad row can never stop an
+//! [`render`] can't fail for a template that passed [`validate`]; imports
+//! still fall back to the default template, so a bad row never stops an
 //! import.
 
 use std::sync::LazyLock;
@@ -52,11 +44,10 @@ pub const DEFAULT_EPISODE_FILE_FORMAT: &str =
 pub const MAX_COMPONENT_BYTES: usize = 255;
 
 /// Bytes an episode file's name leaves free under [`MAX_COMPONENT_BYTES`]
-/// for the names Ryokan derives from it: the upgrade staging name
-/// (`.` + `.ryokan-new`, 12 bytes) with the copy's temp name on top
-/// (`.ryokan-tmp`, 11), 23 together, and a subtitle's language and tags
-/// in place of the video extension (`.2.en.forced.ass` is 12 more than
-/// `.mkv`).
+/// for the names derived from it: the upgrade staging name (`.` +
+/// `.ryokan-new`, 12 bytes) plus the copy's `.ryokan-tmp` (11), or a
+/// subtitle's language and tags in place of the video extension
+/// (`.2.en.forced.ass` is 12 more than `.mkv`).
 const EPISODE_NAME_HEADROOM: usize = 24;
 /// Windows' path ceiling without the long-path opt-in. A preview-time
 /// warning only; Linux paths run to 4096 and work fine past 260.
@@ -274,8 +265,7 @@ fn parse_template(template: &str) -> Result<Vec<Piece<'_>>, String> {
 }
 
 /// The four title variants plus the premiere year, the inputs of every
-/// `series.*` token. Built from a `Series` row, an AniList search
-/// entry, or bare strings for the Sonarr / Radarr shims.
+/// `series.*` token.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SeriesNames<'a> {
     pub title: &'a str,
@@ -338,11 +328,10 @@ pub struct NameContext {
     pub season_number: i32,
     /// The first (usually only) episode the file holds.
     pub episode_number: i32,
-    /// The last episode the file holds (issue #246). Zero or equal to
-    /// `episode_number` for the ordinary one-episode file; larger for
-    /// a multi-episode file, which renders `{episode.number}` as a
-    /// range (`05-E06` after an `E`, `05-06` elsewhere) so the name
-    /// parses back to the same span.
+    /// The last episode the file holds. Zero or equal to `episode_number`
+    /// for a one-episode file; larger for a multi-episode file, which
+    /// renders `{episode.number}` as a range (`05-E06` after an `E`,
+    /// `05-06` elsewhere) so the name parses back to the same span.
     pub episode_last: i32,
     /// Absolute number of `episode_number` across the show's seasons
     /// (`series.cumulative_prior_episodes + episode_number`), Sonarr's
@@ -482,14 +471,11 @@ fn clean_literal(text: &str) -> String {
     }
 }
 
-/// `{episode.number}` for a multi-episode file (issue #246):
-/// `05-E06` when the template's literal text right before the token
-/// ends with `E` (the `S01E05-E06` shape, Sonarr's prefixed range), else
-/// `05-06` (` - 05-06`, the dash-slot range). Both are shapes
-/// `media::parse_episode_span` reads back; the bare `05-06` after an
-/// `E` would parse too, but the prefixed form is what Sonarr, Jellyfin
-/// and Plex all document. `pad` applies to both numbers; the letter
-/// copies the literal's case.
+/// `{episode.number}` for a multi-episode file: `05-E06` when the literal
+/// text right before the token ends with `E` (`S01E05-E06`, the prefixed
+/// range Sonarr, Jellyfin and Plex document), else `05-06`. Both parse
+/// back through `media::parse_episode_span`. `pad` applies to both
+/// numbers; the letter copies the literal's case.
 fn episode_range_value(pad: usize, ctx: &NameContext, preceding_literal: Option<&str>) -> String {
     let number = |n: i32| -> String {
         if pad > 0 {
@@ -511,10 +497,9 @@ fn episode_range_value(pad: usize, ctx: &NameContext, preceding_literal: Option<
     )
 }
 
-/// `{episode.absolute}` for a multi-episode file: `019-020`, both
-/// numbers padded. Sonarr repeats the token per episode in the
-/// multi-episode style; the plain range is the one shape that stays
-/// out of the episode parser's way.
+/// `{episode.absolute}` for a multi-episode file: `019-020`, both numbers
+/// padded. Unlike Sonarr's per-episode repeat, the plain range stays out
+/// of the episode parser's way.
 fn absolute_range_value(pad: usize, ctx: &NameContext, first: i32) -> String {
     let number = |n: i32| -> String {
         if pad > 0 {
@@ -651,12 +636,9 @@ pub fn render(kind: TemplateKind, template: &str, ctx: &NameContext) -> Result<R
         TemplateKind::EpisodeFile if !ctx.ext.is_empty() => format!(".{}", ctx.ext),
         _ => String::new(),
     };
-    // An episode file is not only made under its own name. A copy is
-    // written to `<name>.ryokan-tmp`, an upgrade is staged at
-    // `.<name>.ryokan-new`, and a subtitle imported with it is
-    // `<stem>.<lang>.<tags>.<ext>`. A name cut to exactly NAME_MAX left
-    // room for none of them, and each failed with "File name too long":
-    // a two-episode file's joined titles get there.
+    // Leave room under NAME_MAX for the derived names (`.ryokan-tmp`,
+    // `.<name>.ryokan-new`, `<stem>.<lang>.<tags>.<ext>`), or each fails
+    // with "File name too long".
     let reserved = match kind {
         TemplateKind::EpisodeFile => EPISODE_NAME_HEADROOM,
         _ => 0,
@@ -666,10 +648,8 @@ pub fn render(kind: TemplateKind, template: &str, ctx: &NameContext) -> Result<R
     let mut stem = render_stem(&pieces, ctx);
     let mut truncated = false;
     if stem.len() > budget {
-        // NAME_MAX: shrink the series title first (the long-string
-        // offender in practice), then the episode title, then hard-cut.
-        // Episode number and extension carry information nothing else
-        // does and are never touched.
+        // Shrink the series title first, then the episode title, then
+        // hard-cut. The episode number and extension are never touched.
         truncated = true;
         let mut shrunk = ctx.clone();
         shrunk.series_title = shrink(&ctx.series_title, stem.len() - budget);
@@ -682,9 +662,9 @@ pub fn render(kind: TemplateKind, template: &str, ctx: &NameContext) -> Result<R
             stem = sanitize_folder_name(&cut_to_bytes(&stem, budget));
         }
     }
-    // A dots-only stem is `.` or `..` as a path component: the media
-    // root or its parent. `sanitize_folder_name` can't produce one any
-    // more; this keeps any future path from doing so.
+    // A dots-only stem would be `.` or `..` as a path component: the
+    // media root or its parent. Defense in depth behind
+    // `sanitize_folder_name`.
     if stem.is_empty() || stem.chars().all(|c| c == '.') {
         return Err(format!(
             "the {} template renders to an empty name",
@@ -778,8 +758,7 @@ pub fn sample_context() -> NameContext {
         episode_number: 7,
         episode_last: 7,
         // A second-season shape (12 episodes before it), so a template
-        // that lets the absolute number win the parse-back is caught:
-        // with 7 on both the sample could not tell them apart.
+        // whose absolute number wins the parse-back is caught.
         episode_absolute: Some(19),
         episode_title: "Like a Fairy Tale".to_string(),
         quality_resolution: "1080p".to_string(),
@@ -802,9 +781,8 @@ pub fn sparse_context() -> NameContext {
     }
 }
 
-/// The sample as a two-episode file (issue #246): what the settings
-/// page shows under the multi-episode note, and what [`validate`]
-/// parses back to make sure the range survives the template.
+/// The sample as a two-episode file, which [`validate`] parses back to
+/// make sure the range survives the template.
 pub fn multi_episode_sample_context() -> NameContext {
     NameContext {
         episode_last: 8,
@@ -813,9 +791,8 @@ pub fn multi_episode_sample_context() -> NameContext {
     }
 }
 
-/// Server-side validation, the load-bearing half (the page's live
-/// preview calls the same function). Every rejection is a sentence the
-/// settings page shows next to the field.
+/// Server-side validation (the live preview calls it too). Every
+/// rejection is a sentence the settings page shows next to the field.
 pub fn validate(kind: TemplateKind, template: &str) -> Result<(), String> {
     let label = kind.label();
     if template.trim().is_empty() {
@@ -898,9 +875,8 @@ pub fn validate(kind: TemplateKind, template: &str) -> Result<(), String> {
                 ));
             }
         }
-        // A file holding two episodes must read back as both (issue
-        // #246), or the library would count the second one missing and
-        // grab it again.
+        // A file holding two episodes must read back as both, or the
+        // library would count the second missing and grab it again.
         let multi = render(kind, template, &multi_episode_sample_context())
             .map_err(|_| format!("The {label} template renders to an empty name."))?;
         let span = parse_episode_span(&multi.name.to_lowercase());

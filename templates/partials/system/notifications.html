@@ -1,8 +1,5 @@
-{# Tab body for System → Notifications (issue gh-121). Mirrors the
-   download_clients tab shape: a card grid + add tile + shared modal,
-   wrapped in the section element that re-renders in one swap on
-   every successful save / delete (closes the modal + refreshes the
-   cards atomically). #}
+{# System, Notifications. The section re-renders in one swap on every save or
+   delete, which closes the modal. #}
 <div class="notif-page">
     {%~ include "partials/system/notifications/list.html" ~%}
 </div>

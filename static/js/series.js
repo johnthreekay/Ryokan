@@ -1,14 +1,6 @@
-// Episode-row sync + download-progress polling — the always-running
-// page-lifecycle stuff for the series page. Other per-feature code
-// lives in sibling files: series_helpers.js (SD Proxy + escape /
-// format helpers), series_episode_actions.js (monitor + auto-search
-// buttons), series_episode_modal.js (detail modal + history),
-// series_interactive_search.js (per-ep + batch interactive search),
-// series_config.js (monitor mode / manual override / upgrades / search
-// overrides), series_lifecycle.js (add / remove series). All seven
-// files are loaded via separate `<script>` tags in series.html; cross-
-// file references resolve at invocation time against globals (function
-// declarations hoist), so the split is behavior-preserving.
+// Series page: episode-row sync and download-progress polling. The
+// page's other series_*.js files load as separate <script> tags and call
+// each other through globals, resolved at call time.
 
 function updateEpisodeRow(epNum, state, group) {
     const rows = document.querySelectorAll('.episode-table tbody tr');
@@ -21,59 +13,44 @@ function updateEpisodeRow(epNum, state, group) {
             row.classList.add('ep-row-queued');
             const qualityCell = row.querySelector('.ep-col-quality');
             if (qualityCell) {
-                // Show a 0% progress bar immediately; the download poller will update it
+                // A 0% bar at once; the download poller updates it.
                 if (!qualityCell.dataset.originalHtml) {
                     qualityCell.dataset.originalHtml = qualityCell.innerHTML;
                 }
                 setQualityHtml(qualityCell, DL_PROGRESS_HTML_ZERO);
             }
         } else if (state === 'deleted') {
-            // Strip both have/queued so a cancelled pending row doesn't
-            // stay visually styled as queued (grey progress-bar row)
-            // after the text content switches to "Missing". The prior
-            // version only removed `ep-row-have`, which left a cancelled
-            // pending row wearing both `ep-row-queued` and
-            // `ep-row-missing` simultaneously until the next force-
-            // refresh arrived — hence the "cancel one visually cancels
-            // all" / "stuck queued" marker.
+            // Strip both have and queued, or a cancelled pending row keeps
+            // `ep-row-queued` beside `ep-row-missing` until the next force
+            // refresh.
             row.classList.remove('ep-row-have', 'ep-row-queued');
-            // A cancelled grab on a not-yet-aired episode goes back to
-            // the neutral Unaired state, not red Missing. The row's
-            // data-unaired attribute mirrors Episode.unaired (stamped
-            // server-side and kept fresh by syncEpisodeDataset).
+            // A cancelled grab on an unaired episode goes back to Unaired,
+            // not red Missing (`data-unaired`, kept fresh by
+            // syncEpisodeDataset).
             var wasUnaired = row.dataset.unaired === 'true';
             row.classList.add(wasUnaired ? 'ep-row-unaired' : 'ep-row-missing');
             setStatusCell(row.querySelector('.ep-col-status'), wasUnaired ? 'unaired' : 'missing');
             const qualityCell = row.querySelector('.ep-col-quality');
             if (qualityCell) {
                 setQualityLabel(qualityCell, wasUnaired, '');
-                // Drop the cached `originalHtml` stash so future
-                // showings of a progress bar on this row don't restore
+                // Drop the stash so a later progress bar doesn't restore
                 // the stale queued HTML.
                 delete qualityCell.dataset.originalHtml;
             }
         }
         break;
     }
-    // Keep the modal-footer cancel + delete buttons in sync with
-    // the row's queued/have state. No-ops when the modal is closed
-    // or showing a different episode. Cover both because
-    // updateEpisodeRow is called for both 'grabbed' (cancel button
-    // matters) and 'deleted' (delete button matters) state flips.
+    // The open modal's Cancel and Delete buttons follow the row. No-ops
+    // when the modal is closed or on another episode.
     syncCancelPendingButton(epNum);
     syncDeleteFileButton(epNum);
 }
 
-// Keep the modal-footer Cancel download button in step with whether
-// something is downloading for the episode: the row is drawn as queued
-// (`ep-row-queued`), or the progress poll's last answer holds a download
-// under way for it. A row with a file is never drawn as queued, so by
-// the row alone an upgrade in flight could not be cancelled from the
-// dialog. Called from showEpisodeDetail (initial open), updateEpisodeRow,
-// refreshEpisodeRows after they change the row, and every poll. Bails
-// when the modal is closed or showing a different episode so callers
-// don't have to gate. The modal starts with `style="display:none"`,
-// opens to `flex`, closes back to `none`.
+// The modal's Cancel download button shows while something downloads for
+// the episode: the row is queued, or the last poll holds a download in
+// flight (a row with a file is never drawn queued, so an upgrade in
+// flight is only seen in the poll). No-op unless the modal is open
+// (`display: flex`) on this episode.
 function syncCancelPendingButton(epNum) {
     const modal = document.getElementById('ep-detail-modal');
     if (!modal || modal.style.display !== 'flex') return;
@@ -94,34 +71,18 @@ function syncCancelPendingButton(epNum) {
     syncEpisodeFooter();
 }
 
-// The episode dialog's footer is there for its two buttons. With
-// neither showing (nothing grabbed, a grab that failed) it was an empty
-// strip under the dialog.
+// Hide the episode dialog's footer when neither of its buttons shows.
 function syncEpisodeFooter() {
     const footer = document.getElementById('ep-detail-footer');
     if (!footer) return;
     footer.hidden = Array.from(footer.children).every(btn => btn.style.display === 'none');
 }
 
-// Keep the modal-footer Delete File button visibility (and its
-// per-episode hx-post URL + confirm-bridge body copy) in sync with
-// the episode row's `ep-row-have` class. Called from showEpisodeDetail
-// (initial open) and refreshEpisodeRows after a /api/series/<id>/episodes
-// patch lands. Bails when the modal is closed or showing a different
-// episode.
-//
-// Without this re-running on patch, an episode that finished
-// downloading while the modal was open kept the Delete File button
-// hidden — visibility was set once at modal-open from the
-// (then-stale) `dataset.onDisk`, and the file landing later didn't
-// retrigger the show. User had to close and reopen the modal to
-// see it.
-//
-// Always re-applies the hx-post URL and confirm body when on_disk
-// is true, even on subsequent re-syncs where the URL hasn't changed.
-// `htmx.process()` is idempotent on already-bound elements so the
-// re-bind is cheap and ensures the confirm-bridge attrs pick up any
-// per-episode customization (the body copy quotes the episode number).
+// The modal's Delete File button follows the row's `ep-row-have` class,
+// rerun after every row patch so a download that lands while the modal is
+// open shows the button. Its hx-post URL and confirm text are per episode,
+// so they are set and `htmx.process()`ed each time. No-op unless the modal
+// is open on this episode.
 function syncDeleteFileButton(epNum) {
     const modal = document.getElementById('ep-detail-modal');
     if (!modal || modal.style.display !== 'flex') return;
@@ -161,31 +122,16 @@ function syncDeleteFileButton(epNum) {
 }
 
 // --- Relations carousel scroll buttons ---
-// The relations list is a horizontal-scroll flexbox. The native scrollbar is
-// styled thin and is easy to miss, so we flank the cards with chevron buttons
-// when the content actually overflows. At the scroll edges a button is
-// kept in layout and only made invisible (`.is-edge`), so the cards don't
-// jump as the user crosses the first or last position. It used to be
-// given the `hidden` attribute with a rule to keep it in layout, but
-// base.css's `[hidden] { display: none !important }` beat that rule: the
-// button left the row, the track grew by its width, and every card jumped
-// 36px at each end (and a smooth scroll to the end stopped short, having
-// been aimed before the track changed size). For series whose relations
-// already fit in view, the `.no-scroll` class removes the buttons entirely
-// so short lists aren't padded with dead space.
+// The horizontal-scroll list gets chevron buttons when it overflows (the
+// native scrollbar is thin and easy to miss), and `.no-scroll` drops them
+// when the cards fit. At an edge a button is made invisible with
+// `.is-edge`, not `hidden`: base.css's `[hidden] { display: none
+// !important }` takes it out of layout, so the cards jumped 36px at each
+// end and a smooth scroll to the end stopped short.
 //
-// Mount via `ryokanRegisterPageInit` so the bind fires on htmx.onLoad
-// (after the body swap commits) rather than at script-load time. On a
-// boost-nav, dynamically-injected `<script src=...>` tags ignore `defer`
-// and execute as soon as the file finishes loading — which can race
-// ahead of htmx finishing the swap. An IIFE here would measure
-// `track.scrollWidth` before the cards are in DOM (or with zero
-// dimensions) and `.no-scroll` would stick → no arrows. F5 reload
-// fixed it because the script ran post-DOM. Lifecycle helper defers
-// the mount to the right moment.
-// `var` (not `let` / `const`) per CLAUDE.md: top-level `let` throws
-// "redeclaration" SyntaxError when the script re-executes after a
-// hx-boost body swap. Re-execution is fine; redeclaration isn't.
+// Mounted through `ryokanRegisterPageInit`, after the swap commits: an
+// injected script can run before the swap settles and measure
+// `scrollWidth` with no cards, leaving `.no-scroll` stuck.
 var initRelationsCarousel = function (section) {
     const EDGE_SLOP = 2; // pixels of tolerance for "reached the edge"
     const row = section.querySelector('.relations-row');
@@ -193,26 +139,21 @@ var initRelationsCarousel = function (section) {
     const btnLeft = section.querySelector('.relation-scroll-btn-left');
     const btnRight = section.querySelector('.relation-scroll-btn-right');
     if (!row || !track || !btnLeft || !btnRight) return;
-    // Idempotent guard: page_lifecycle.js dedupes registrations by
-    // name, but the immediate-mount path can fire a second time if
-    // htmx.onLoad has already run before this script even loaded.
-    // Re-binding click listeners on the same buttons would stack
-    // duplicate handlers → one click scrolls twice. Skip the bind
-    // when we've already wired this section up.
+    // Guard: the immediate-mount path can run again after htmx.onLoad
+    // already mounted, which would double the click listeners.
     if (section.dataset.ryokanRelationsBound === '1') return;
     section.dataset.ryokanRelationsBound = '1';
 
-    // Invisible and inert at its end of the row, but still taking its
-    // slot. `disabled` takes it out of the tab order too.
+    // Invisible and inert at its end, but keeping its slot. `disabled`
+    // takes it out of the tab order too.
     const setAtEdge = (btn, atEdge) => {
         btn.classList.toggle('is-edge', atEdge);
         btn.disabled = atEdge;
     };
 
     const updateButtons = () => {
-        // Measured against the row, which does not change width, and not
-        // the track, which is two buttons narrower once they show: cards
-        // that fit the row get no arrows, whichever state it was in.
+        // Measured against the row, which keeps its width, not the
+        // track, which narrows by two buttons once they show.
         const scrollable = track.scrollWidth > row.clientWidth + EDGE_SLOP;
         if (!scrollable) {
             row.classList.add('no-scroll');
@@ -221,9 +162,9 @@ var initRelationsCarousel = function (section) {
         row.classList.remove('no-scroll');
         const atStart = track.scrollLeft <= EDGE_SLOP;
         const atEnd = track.scrollLeft >= track.scrollWidth - track.clientWidth - EDGE_SLOP;
-        // An arrow that reaches its end while it has the focus hands
-        // it to the other one: disabling the focused button would drop
-        // a keyboard user's place to the top of the page.
+        // An arrow reaching its end while focused hands focus to the
+        // other: disabling the focused button would drop a keyboard
+        // user's place to the top of the page.
         if (atStart && document.activeElement === btnLeft && !atEnd) btnRight.focus();
         if (atEnd && document.activeElement === btnRight && !atStart) btnLeft.focus();
         setAtEdge(btnLeft, atStart);
@@ -231,8 +172,8 @@ var initRelationsCarousel = function (section) {
     };
 
     const scrollByViewport = direction => {
-        // Scroll by roughly one viewport minus a card, so the card at the
-        // current edge remains visible as an anchor.
+        // About one viewport minus a card, so the edge card stays
+        // visible as an anchor.
         const delta = Math.max(track.clientWidth - 152, 200) * direction;
         track.scrollBy({ left: delta, behavior: 'smooth' });
     };
@@ -240,14 +181,9 @@ var initRelationsCarousel = function (section) {
     btnLeft.addEventListener('click', () => scrollByViewport(-1));
     btnRight.addEventListener('click', () => scrollByViewport(1));
     track.addEventListener('scroll', updateButtons, { passive: true });
-    // Per-section resize listener used to attach to `window` here.
-    // Under body-wide hx-boost, the script re-runs on every nav-back
-    // and a fresh `window.resize` listener attached for each visit
-    // (window persists across body swaps even when the section DOM
-    // doesn't). After N visits, N closures captured stale section
-    // refs and fired on every resize. Use ResizeObserver on `track`
-    // instead — the observer is GC'd with the detached section,
-    // so no cross-visit accumulation.
+    // ResizeObserver, not a `window` resize listener: the observer goes
+    // with the detached section, while window listeners stacked up on
+    // every boosted visit.
     if (typeof ResizeObserver !== 'undefined') {
         new ResizeObserver(updateButtons).observe(track);
     }
@@ -255,12 +191,11 @@ var initRelationsCarousel = function (section) {
     updateButtons();
 };
 
-// The synopsis is cut to four lines by the stylesheet. This shows the
-// More button only when there is more to show, and measures again when
-// the column changes width, since a wider column may hold all of it.
-// Nothing here writes to an element that has an id: htmx puts such an
-// element's attributes back to the response's after a navigation from
-// one series page to another (templates/AGENTS.md).
+// The synopsis is cut to four lines by CSS: show More only when there is
+// more, and measure again when the column resizes. Never write to an
+// element with an id here: htmx restores such an element's attributes
+// from the response when navigating between series pages
+// (templates/AGENTS.md).
 var initSynopsis = function () {
     var box = document.querySelector('.detail-synopsis');
     if (!box) return;
@@ -301,30 +236,17 @@ if (typeof window.ryokanRegisterPageInit === 'function') {
             });
         },
         unmount: () => {
-            // No interval to clear; ResizeObservers are GC'd with the
-            // section DOM nodes when boost detaches them. The dataset
-            // bind-guard naturally resets because the new boost-nav
-            // brings in fresh `.relations-section` elements without
-            // the dataset attribute set.
+            // Nothing to clear: observers go with the old nodes, and the
+            // new sections arrive without the bind guard.
         },
     });
 }
 
 // --- Episode download progress polling ---
 //
-// Module-scope state for the per-series download-progress poller is
-// stashed on `window` (not bare `var`) because hx-boost re-executes
-// this script on every nav-back to a series page. A bare
-// `var dlPollTimer = null;` reassigns to null on every re-execution,
-// which would wipe the prior visit's `setInterval` handle the moment
-// the new visit's script runs — the singleton-clear at the bottom of
-// this file would then find `null`, skip its `clearInterval`, and
-// start a second poller on top of the first. After N visits, N
-// pollers each hit `/api/series/<id>/download-progress` every 5s;
-// when one self-clears on idle, it cancels the latest ID and leaves
-// the older ones firing forever. Window-scoped state survives the
-// re-execution, so the singleton-clear has the correct prior handle
-// to cancel.
+// Poller state is on `window`, not a bare `var`: this script re-executes
+// on every boosted visit, and a `var dlPollTimer = null` would lose the
+// previous visit's timer handle, stacking one more poller per visit.
 var dlPoll = (window.__ryokanSeriesDlPoll = window.__ryokanSeriesDlPoll || {
     // The waiting timer of the next poll, null once it has fired.
     timer: null,
@@ -334,30 +256,21 @@ var dlPoll = (window.__ryokanSeriesDlPoll = window.__ryokanSeriesDlPoll || {
     failures: 0,
     // The page a row refresh is on its way for, else false.
     refreshing: false,
-    // Queued-force flag: a force refresh that arrives while a
-    // non-force one is in flight would otherwise be silently dropped
-    // by the early-return guard. Remembering the force intent here
-    // lets the in-flight refresh chain a force one when it settles,
-    // so mutations like grab-success can't lose their force-path
-    // patch (rows not already showing a progress bar updating; season
-    // summary recompute).
+    // A force refresh asked for while a non-force one is in flight is
+    // chained when that one settles, so a grab's force patch isn't lost.
     queuedForce: false,
-    // Episode → item from the last /download-progress response, for
-    // the episode modal's grab history: its State column shows what
-    // the client is doing with the current grab (seeding, paused).
+    // Episode → item from the last /download-progress answer, for the
+    // modal's grab history State column (seeding, paused).
     lastItems: {},
     lastByHash: {},
 });
 
-// Status and progress markup the live row updates write; the same
-// markup series.html renders on page load. 65b545e dropped these while
-// keeping their uses, so every in-place update (an import landing, a
-// grab starting, a file deleted) threw a ReferenceError and left the
-// row on "Importing…". tests/js_constants_audit.rs now fails on an
-// all-caps name used here but defined nowhere.
-// The status cell draws its icon itself, as series.html renders it: a
-// state class picks the mask and the color in pages/series.css, and
-// the cell's title names the state. Each state: its class and title.
+// Markup the live row updates write, the same series.html renders.
+// tests/js_constants_audit.rs fails on an all-caps name used here but
+// defined nowhere (a missing one threw on every in-place update).
+//
+// The status cell's icon: a state class picks the mask and color in
+// pages/series.css, and the title names the state.
 var EP_STATUS = {
     have: ['ep-have', 'On disk'],
     downloaded: ['ep-have', 'Downloaded, not imported'],
@@ -368,20 +281,17 @@ var EP_STATUS_CLASSES = ['ep-have', 'ep-missing', 'ep-unaired'];
 var DL_PROGRESS_HTML_ZERO = '<div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:0%"></div></div><span class="dl-progress-text">0.0%</span></div>';
 var REVIEW_TAG_HTML = ' <span class="tag tag-needs-review" title="Low-confidence tag">⚠ review</span>';
 
-// Text as the browser writes it back out of `innerHTML`, so markup built
-// from it compares equal to what a cell already holds.
+// Text as the browser serializes it from `innerHTML`, so built markup
+// compares equal to what a cell holds.
 function escCellText(value) {
     return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\u00a0/g, '&nbsp;');
 }
 
-// The quality cell holds markup (a tag, a progress bar) or, with
-// neither, the label Missing or Unaired as its own text, styled by the
-// cell's class (`ep-q-missing` / `ep-q-unaired`), as series.html
-// renders it. A cell is written only where it holds something else: a
-// forced refresh runs after every grab, search and delete, and
-// rewriting 1,180 rows that had not changed cost One Piece's page over
-// 100 ms of main-thread work. `classList.toggle` with a second argument
-// changes nothing when the class is already as asked.
+// The quality cell holds markup (a tag, a progress bar) or the label
+// Missing or Unaired, styled by `ep-q-missing` / `ep-q-unaired`. A cell
+// is written only when it changes: a forced refresh runs after every
+// grab, search and delete, and rewriting 1,180 unchanged rows cost One
+// Piece's page over 100 ms of main-thread work.
 function setQualityHtml(cell, html) {
     cell.classList.toggle('ep-q-missing', false);
     cell.classList.toggle('ep-q-unaired', false);
@@ -395,15 +305,13 @@ function setQualityLabel(cell, unaired, suffix) {
     if (cell.innerHTML !== html) cell.innerHTML = html;
 }
 
-// A row's state class, one of four; the others go. Unchanged, nothing
-// is written.
+// A row's state class, one of four. Unchanged, nothing is written.
 var EP_ROW_STATES = ['ep-row-have', 'ep-row-queued', 'ep-row-unaired', 'ep-row-missing'];
 function setRowState(row, state) {
     for (const cls of EP_ROW_STATES) row.classList.toggle(cls, cls === state);
 }
 
-// The status cell in one of the `EP_STATUS` states. Like `setRowState`,
-// a class or a title already as asked is not written again.
+// The status cell in one `EP_STATUS` state, writing only what changed.
 function setStatusCell(cell, state) {
     if (!cell) return;
     const [cls, title] = EP_STATUS[state];
@@ -411,10 +319,9 @@ function setStatusCell(cell, state) {
     if (cell.getAttribute('title') !== title) cell.setAttribute('title', title);
 }
 
-// What the download client says about an item, in the words the
-// Downloads page uses. `paused` covers a torrent the client stopped at
-// its own seeding limit (`seeding_done`) as well as one paused by hand:
-// from the user's chair both are "the client is not moving this".
+// The client's state in the Downloads page's words. `paused` covers a
+// torrent stopped at the client's own seeding limit (`seeding_done`) too:
+// to the user both mean the client isn't moving it.
 function clientStateLabel(item) {
     const kind = item.state_kind || '';
     if (kind === 'errored') return { key: 'error', text: 'Error' };
@@ -426,41 +333,26 @@ function clientStateLabel(item) {
     return { key: 'downloading', text: 'Downloading' };
 }
 
-// Sync the episode table with the server's authoritative state.
+// Sync the episode table with the server's state.
 //
-// By default this only touches rows that are currently showing a progress
-// bar — the poll-path use case: when a download disappears from the
-// progress response (post-processing finished moving the file, or the grab
-// failed), we need to replace the bar with the real row state.
-//
-// Pass `{ force: true }` from mutation handlers (grab, delete, batch
-// search) to patch every row, including rows that weren't previously
-// showing a progress bar.
-//
-// The season summary (badge "5 / 12" + season-size span) is always
-// recomputed: the row patch can flip an episode from queued to on-disk
-// when post-processing imports a file mid-poll, and both surfaces
-// need to follow even on the non-force path. Skipping the recompute
-// left the count and the total-bytes display stuck at pre-import
-// values until the user reloaded the page.
+// By default only rows showing a progress bar are patched (the poll path:
+// a download left the progress answer because it imported or failed).
+// `{ force: true }`, from grab, delete and search handlers, patches every
+// row. The season summary is always recomputed, since an import can land
+// mid-poll.
 function refreshEpisodeRows(options) {
     const opts = options || {};
     const force = !!opts.force;
     if (!SD.dbId) return;
     const page = seriesPage();
     if (dlPoll.refreshing === page) {
-        // A non-force refresh is in flight. Don't pile on a duplicate
-        // fetch, but if the caller wanted force, remember to chain a
-        // force refresh once the in-flight one settles. Without this,
-        // a grab landing while the poll-path was mid-fetch would lose
-        // its force-path patch (rows not already showing a progress
-        // bar wouldn't update).
+        // One is in flight: don't duplicate it, but chain a force
+        // refresh if asked.
         if (force) dlPoll.queuedForce = true;
         return;
     }
-    // `refreshing` is the page the refresh is for. One still out for a
-    // page that was left does not hold this page's up, and its answer
-    // is dropped below.
+        // The page this refresh is for. One still out for a page that was
+        // left doesn't block this one, and its answer is dropped.
     dlPoll.refreshing = page;
     dlPoll.queuedForce = false;
     fetch(`/api/series/${SD.id}/episodes`)
@@ -469,11 +361,7 @@ function refreshEpisodeRows(options) {
             if (!episodes || seriesPage() !== page) return;
             patchEpisodeRows(episodes, force);
             updateSeasonSummary(episodes);
-            // After patching the table, the open modal's footer
-            // buttons may need to flip too — e.g. a poll detected
-            // the torrent finished, the row went from queued to
-            // have, Cancel Pending should hide and Delete File
-            // should show. No-op when the modal is closed.
+            // The open modal's footer and history follow the patched rows.
             syncDeleteFileButton(_currentEpNum);
             syncCancelPendingButton(_currentEpNum);
             syncGrabHistoryRows(_currentEpNum);
@@ -489,24 +377,18 @@ function refreshEpisodeRows(options) {
         });
 }
 
-// Sync the row's file facts (size, file name, unaired marker) with the
-// latest /api/series/<id>/episodes payload. Important because
-// `showEpisodeDetail` reads the size and the file name from the row's
-// Size and File name cells at modal-open time; without this sync, every
-// modal open after page load would use the stale values the server
-// template rendered. Symptom: episode finishes downloading mid-session,
-// user opens the modal, sees `—` for size. Runs on every patch call
-// regardless of force/showingProgress gating, and writes only what
-// changed.
+// Sync the row's file facts (unaired marker, size, file name, override
+// button) with the /episodes payload. `showEpisodeDetail` reads size and
+// file name from the row's cells, so without this a modal opened after a
+// download landed showed the stale values. Writes only what changed.
 function syncEpisodeDataset(row, ep) {
-    // Keep the row's unaired marker fresh so optimistic patches
-    // (updateEpisodeRow's 'deleted' flip) restore the right state.
+    // The unaired marker, for updateEpisodeRow's 'deleted' flip.
     if (typeof ep.unaired === 'boolean') {
         const unaired = ep.unaired ? 'true' : 'false';
         if (row.dataset.unaired !== unaired) row.dataset.unaired = unaired;
     }
-    // The optional File name and Size columns (Table options), which
-    // the dialog reads too.
+    // The optional File name and Size columns, which the dialog reads
+    // too.
     if (typeof ep.size_display === 'string') {
         const sizeCell = row.querySelector('.ep-col-size');
         if (sizeCell && sizeCell.textContent !== ep.size_display) sizeCell.textContent = ep.size_display;
@@ -515,9 +397,8 @@ function syncEpisodeDataset(row, ep) {
         const fileCell = row.querySelector('.ep-col-file');
         if (fileCell) syncFileCell(fileCell, ep.filename);
     }
-    // The override button's prefill, `data-class` as series.html renders
-    // it (absent with no tag), and its pinned mark, which an import or
-    // a classify pass can change.
+    // The override button's prefill `data-class` (absent with no tag)
+    // and its pinned mark, which an import or classify pass can change.
     const override = row.querySelector('.btn-episode-override');
     if (override && typeof ep.class_source === 'string') {
         const cls = ep.class_source
@@ -539,9 +420,8 @@ function syncEpisodeDataset(row, ep) {
     }
 }
 
-// The File name cell as series.html renders it: the name in a block
-// that carries the width limit and the ellipsis, and again as the
-// cell's tooltip; for a row with no file, empty and with no tooltip.
+// The File name cell as series.html renders it: the name in a span (width
+// limit, ellipsis) and as the cell's tooltip; empty with no file.
 function syncFileCell(cell, filename) {
     let name = cell.querySelector('.ep-file-name');
     if (filename) {
@@ -560,11 +440,9 @@ function syncFileCell(cell, filename) {
     }
 }
 
-// If the episode dialog is open on this episode, bring its facts up
-// to date, so one left open sees the import land (the file's path and
-// its size) without being closed and opened again. A pack's whole
-// size, once the history has put it there, stays: it says more about
-// a pack than one file's size does.
+// If the dialog is open on this episode, update its facts so the import
+// shows (path, size) without reopening. A pack's whole size, once the
+// history has put it there, stays.
 function maybeUpdateOpenModalSize(epNum, ep) {
     const modal = document.getElementById('ep-detail-modal');
     if (!modal || modal.style.display !== 'flex') return;
@@ -587,11 +465,8 @@ function patchEpisodeRows(episodes, force) {
         const ep = byNum[n];
         if (!ep) continue;
 
-        // Dataset + open-modal size sync run on every row regardless
-        // of the force/showingProgress gating below — the visual
-        // class/innerHTML changes are gated to avoid blowing away
-        // in-flight progress bars on the poll path, but the modal's
-        // dataset can always benefit from a fresh value.
+        // Runs for every row; only the visual changes below are gated,
+        // so in-flight progress bars aren't blown away on the poll path.
         syncEpisodeDataset(row, ep);
         maybeUpdateOpenModalSize(n, ep);
 
@@ -599,17 +474,14 @@ function patchEpisodeRows(episodes, force) {
         if (!qualityCell) continue;
 
         const showingProgress = qualityCell.querySelector('.dl-progress-wrap') !== null;
-        // Poll-path: only touch rows currently showing a progress bar.
-        // Force-path: touch everything.
+        // Poll path: only rows showing a bar. Force path: every row.
         if (!force && !showingProgress) continue;
 
         const statusCell = row.querySelector('.ep-col-status');
         // The low-confidence tag series.html draws after the quality.
         const review = ep.needs_review && !ep.manual_override ? REVIEW_TAG_HTML : '';
 
-        // Each write below skips a class or a cell that already holds
-        // what it would write (`setRowState`, `setStatusCell`,
-        // `setQualityHtml`, `setQualityLabel`).
+        // The setters below skip anything already as asked.
         if (ep.on_disk) {
             setRowState(row, 'ep-row-have');
             setStatusCell(statusCell, 'have');
@@ -617,9 +489,8 @@ function patchEpisodeRows(episodes, force) {
             setQualityHtml(qualityCell, `<span class="tag tag-quality">${escCellText(quality)}</span>` + review);
             delete qualityCell.dataset.originalHtml;
         } else if (ep.quality_state === 'grabbed') {
-            // Episode was just grabbed (or is still queued). Show a 0%
-            // progress bar — the poller will update it once the
-            // download client reports real progress.
+            // Just grabbed or still queued: a 0% bar until the poller has
+            // real progress.
             setRowState(row, 'ep-row-queued');
             if (!showingProgress) {
                 if (!qualityCell.dataset.originalHtml) {
@@ -628,39 +499,26 @@ function patchEpisodeRows(episodes, force) {
                 setQualityHtml(qualityCell, DL_PROGRESS_HTML_ZERO + review);
             }
         } else if (ep.quality_state === 'completed') {
-            // Post-processing-off: torrent finished and the lightweight
-            // sweep flipped the tag to 'completed', but the file isn't
-            // in media_root (and won't be — post-proc is off). Mirror
-            // the server template's `ep.downloaded` branch (line 357 of
-            // series.html) which renders ep-row-have + the quality tag
-            // even though on_disk is false. Without this branch, a
-            // completed row falls through to the missing fallback below
-            // and flashes back to "Missing" mid-poll.
+            // Post-processing off: the sweep flipped the tag to
+            // 'completed' but the file won't reach media_root. Mirrors
+            // series.html's `ep.downloaded` branch; without it the row
+            // falls to Missing mid-poll.
             setRowState(row, 'ep-row-have');
             setStatusCell(statusCell, 'downloaded');
             setQualityHtml(qualityCell, `<span class="tag tag-quality">${escCellText(ep.quality || 'UNKNOWN')}</span>` + review);
             delete qualityCell.dataset.originalHtml;
         } else if (ep.quality_state === 'failed') {
-            // Failed stays red even on an unaired episode — a grab
-            // existed for it, so there's something to act on.
+            // Failed stays red even when unaired: a grab existed, so
+            // there's something to act on.
             setRowState(row, 'ep-row-missing');
             setStatusCell(statusCell, 'missing');
             setQualityHtml(qualityCell, `<span class="tag tag-quality-failed">${escCellText(ep.quality || '')} ✗</span>` + review);
             delete qualityCell.dataset.originalHtml;
         } else {
-            // Neither on disk, grabbed, completed, nor failed — missing.
-            // The tag was cleared server-side (cancel-pending, the 30s
-            // stale-grab reconcile in episode_download_progress when a
-            // torrent vanished from the download client externally, or
-            // a downloads-page delete on a queued grab). Clear the
-            // progress bar HTML unconditionally — the prior `if (force)`
-            // gate left an orphaned 0% bar layered under the
-            // ep-row-missing class until the next page refresh, which
-            // is the bug the user reports as "stays at 0% after
-            // deleting in qBit / on the downloads page."
-            // Unaired-vs-missing split mirrors the server template:
-            // neutral state for episodes that haven't aired yet, red
-            // Missing for aired-but-absent.
+            // Missing: the tag was cleared server-side (cancel, the stale
+            // grab reconcile in episode_download_progress, a Downloads
+            // page delete). Always clear the bar, or a 0% bar lingers
+            // under Missing. Unaired episodes get the neutral state.
             setRowState(row, ep.unaired ? 'ep-row-unaired' : 'ep-row-missing');
             setStatusCell(statusCell, ep.unaired ? 'unaired' : 'missing');
             setQualityLabel(qualityCell, !!ep.unaired, review);
@@ -669,15 +527,9 @@ function patchEpisodeRows(episodes, force) {
     }
 }
 
-// Format a byte count to match the server's `services::media::format_size`:
-//   X.X GiB    when bytes ≥ 1 GiB
-//   N MiB      when bytes ≥ 1 MiB (rounded to int)
-//   N KiB      otherwise, at least 1
-// Empty string for zero so the season-size span renders invisibly when
-// the season has nothing on disk. Diverges from `formatBytes` in
-// series_helpers.js (different rounding) — this one is the live mirror
-// of the server output so a JS-driven update looks identical to a
-// fresh page render. Don't unify them.
+// Mirrors the server's `services::media::format_size` (X.X GiB, N MiB,
+// N KiB, at least 1) so a live update looks like a fresh render; empty
+// for zero so the span vanishes.
 function formatSeasonSize(bytes) {
     if (!bytes || bytes <= 0) return '';
     const gb = bytes / (1024 * 1024 * 1024);
@@ -687,16 +539,11 @@ function formatSeasonSize(bytes) {
     return Math.max(1, Math.round(bytes / 1024)) + ' KiB';
 }
 
-// Recompute the "N / total" season badge AND the total-size span at
-// the top of the episodes table from the server's episode list.
-// Without the size sync, a download landing mid-session updated the
-// row and the badge but left the total-bytes display stuck at the
-// page-load value until refresh.
+// Recompute the season badge ("N / total") and the total-size span from
+// the server's episode list.
 function updateSeasonSummary(episodes) {
-    // `downloaded`, as series.html counts it: on disk, or finished with
-    // post-processing off. Counted by `on_disk` alone, a season of
-    // finished downloads fell from "28 / 28" to "0 / 28" at the first
-    // refresh, under rows that kept their ticks.
+    // `downloaded` as series.html counts it: on disk, or finished with
+    // post-processing off (not `on_disk` alone).
     const onDisk = episodes.filter(ep => ep.downloaded).length;
     const total = episodes.length;
     const badge = document.querySelector('.season-header-left .season-badge');
@@ -710,9 +557,6 @@ function updateSeasonSummary(episodes) {
         }
     }
 
-    // Sum size_bytes across episodes that are on disk. Episodes with
-    // size_bytes = 0 (not on disk yet, or pre-1.6 server response) are
-    // included but contribute zero — same as on the server side.
     const sizeSpan = document.querySelector('.season-header-left .season-size');
     if (sizeSpan) {
         let totalBytes = 0;
@@ -726,12 +570,8 @@ function updateSeasonSummary(episodes) {
     }
 }
 
-// Start the download-progress poller if it isn't already running. Called
-// after any manual grab so newly-queued progress bars start ticking without
-// waiting for a page reload.
-// Nothing to start while a poll is on its way or the next one is due.
-// "Due" is `dlPoll.timer`, which is only set while a timer is waiting,
-// and a poll put off by failures is asked now: whatever called this
+// Start the poller after a grab. Nothing to do while a poll is out or one
+// is due (`dlPoll.timer`), unless failures put it off: whoever calls this
 // has just heard from the server.
 function ensureDlPollRunning() {
     if (!SD.dbId) return;
@@ -740,11 +580,9 @@ function ensureDlPollRunning() {
     pollDownloadProgress();
 }
 
-// The poller schedules itself: 5s while anything is downloading, a row
-// still needs patching, or the episode modal is open on an episode the
-// client still holds (its grab history shows the live state); it stops
-// when nothing is left. Imported episodes whose torrent is only seeding
-// don't keep it running on their own: nothing in the table shows them.
+// 5 s while anything downloads, a row needs patching, or the modal shows
+// an episode the client still holds; stops when nothing is left. Imported
+// torrents that are only seeding don't keep it running.
 function scheduleNextPoll(delay) {
     if (dlPoll.timer) clearTimeout(dlPoll.timer);
     dlPoll.timer = setTimeout(function () {
@@ -767,21 +605,20 @@ function pollDownloadProgress() {
     fetch(`/api/series/${SD.id}/download-progress`)
         .then(r => r.ok ? r.json() : [])
         .then(items => {
-            // An answer for a series that was left is not this page's.
+            // An answer for a series that was left is dropped.
             if (seriesPage() !== page) return;
             dlPoll.failures = 0;
             items = items || [];
             const epMap = {};
             for (const item of items) {
-                // A pending grab (an upgrade in flight) outranks the
-                // imported torrent still seeding for the same episode.
+                // A pending grab (an upgrade) outranks the imported
+                // torrent still seeding for the same episode.
                 const cur = epMap[item.episode];
                 if (!cur || (cur.imported && !item.imported)) epMap[item.episode] = item;
             }
             dlPoll.lastItems = epMap;
-            // Every item by hash: the modal's grab history matches its
-            // rows to the client this way, so an imported torrent still
-            // seeding shows as such even while an upgrade downloads.
+            // By hash, for the modal's grab history, so an imported
+            // torrent shows as seeding while an upgrade downloads.
             const byHash = {};
             for (const item of items) if (item.hash) byHash[item.hash.toLowerCase()] = item;
             dlPoll.lastByHash = byHash;
@@ -800,10 +637,8 @@ function pollDownloadProgress() {
                 const showingProgress = qualityCell.querySelector('.dl-progress-wrap') !== null;
 
                 if (item && item.imported) {
-                    // The file is in the library; the torrent is only
-                    // still in the client. The row shows its quality tag
-                    // as usual; if it is still showing the bar from the
-                    // download, the import landed since the last tick.
+                    // Imported, torrent still in the client. A bar still
+                    // showing means the import landed since the last tick.
                     if (showingProgress) needsRefresh = true;
                 } else if (item) {
                     if (!qualityCell.dataset.originalHtml) {
@@ -814,38 +649,30 @@ function pollDownloadProgress() {
                         || kind === 'checking-seed' || item.progress >= 1.0;
                     if (isComplete) {
                         if (window.POST_PROCESSING_ENABLED) {
-                            // Torrent finished but post-processing hasn't imported
-                            // the release into the library yet. Show a full bar with
-                            // an "Importing..." label so the user isn't staring at a
-                            // stale 0.0% until the next post-processing tick.
+                            // Finished, not yet imported: a full bar
+                            // reading "Importing…".
                             setQualityHtml(qualityCell, '<div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:100%"></div></div><span class="dl-progress-text">Importing…</span></div>');
                         } else {
-                            // Post-processing is off — there is no import step to
-                            // wait on. The lightweight post-proc sweep
-                            // (advance_state_without_import) flips the tag state
-                            // to 'completed' on the next tick; trigger a refresh
-                            // so the checkmark appears without flashing a
-                            // spurious "Importing…" that'll never advance.
+                            // Post-processing off: no import to wait for.
+                            // The sweep (advance_state_without_import)
+                            // flips the tag to 'completed'; refresh rather
+                            // than show an "Importing…" that never ends.
                             needsRefresh = true;
                         }
                     } else {
                         const pct = (item.progress * 100).toFixed(1);
-                        // A paused download keeps its bar but says so; the
-                        // bare percentage read as "still going" for as long
-                        // as the torrent sat paused in the client.
+                        // A paused download says so on its bar.
                         const paused = kind === 'paused';
                         const text = paused ? 'Paused at ' + pct + '%' : pct + '%';
                         setQualityHtml(qualityCell, `<div class="dl-progress-wrap${paused ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`);
                     }
                 } else if (showingProgress) {
-                    // Row was showing a progress bar but the download is no
-                    // longer in the response — fetch fresh episode state.
+                    // The download left the answer: fetch fresh state.
                     needsRefresh = true;
                 }
             }
 
-            // The open episode modal's grab history shows the same item,
-            // and its Cancel download button follows it.
+            // The open modal's grab history and Cancel button follow.
             const modalWatching = typeof syncGrabHistoryState === 'function' && syncGrabHistoryState(_currentEpNum);
             syncCancelPendingButton(_currentEpNum);
 
@@ -853,9 +680,8 @@ function pollDownloadProgress() {
                 refreshEpisodeRows();
             }
 
-            // Next tick: fast while anything is in flight or a row still
-            // needs patching, slow when only seeding torrents remain,
-            // and stop once everything is idle.
+            // Keep polling while anything is in flight, a row needs
+            // patching, or the modal is watching; else stop.
             const stillShowingProgress = document.querySelector('.episode-table tbody .ep-col-quality .dl-progress-wrap') !== null;
             const anyPending = items.some(i => !i.imported);
             if (anyPending || needsRefresh || stillShowingProgress || modalWatching) {
@@ -865,10 +691,8 @@ function pollDownloadProgress() {
             }
         })
         .catch(() => {
-            // No answer (the network dropped, Ryokan is restarting): ask
-            // again, each time a little later, up to a minute. The next
-            // poll used to be scheduled only from an answer, so one
-            // failure left every bar where it stood until a reload.
+            // No answer (network drop, restart): back off, up to a
+            // minute.
             if (seriesPage() !== page) return;
             dlPoll.failures = (dlPoll.failures || 0) + 1;
             scheduleNextPoll(Math.min(5000 * Math.pow(2, dlPoll.failures - 1), 60000));
@@ -878,22 +702,9 @@ function pollDownloadProgress() {
         });
 }
 
-// Start polling if the series is tracked. The 5s interval polls the
-// per-series download-progress endpoint to update the in-row queue
-// progress bars; `pollDownloadProgress` clears its own interval when
-// nothing is downloading. Wrapped in a singleton-clear pattern: hx-boost
-// body-swap re-runs this script on every nav-back to a series page,
-// and a fresh `setInterval` here without clearing the previous one
-// would stack — N visits = N parallel pollers all hitting the same
-// API every 5s. The `dlPoll` accumulator lives on `window` (see the
-// declaration above), so the prior visit's `dlPoll.timer` survives
-// the script's re-execution and the singleton-clear can cancel it
-// before starting the new poller.
-// A search that ended may have grabbed for this series: start the bars
-// and draw the rows again. The search's own request does this when it
-// answers, but a page loaded again while the search ran has no such
-// request, only its toast, restored by id: the release was grabbed and
-// the row went on saying Missing. Bound once per document.
+// A finished search may have grabbed for this series: restart the bars
+// and redraw the rows. The search's own request does this, but a page
+// reloaded mid-search only has its toast, restored by id. Bound once.
 if (!window.__ryokanSeriesProgressEnded) {
     window.__ryokanSeriesProgressEnded = true;
     document.addEventListener('ryokan:progress-ended', function (ev) {
@@ -903,7 +714,9 @@ if (!window.__ryokanSeriesProgressEnded) {
     });
 }
 
-// What the last poll said belongs to the series it asked about.
+// Each visit: forget the last series' poll results, cancel the previous
+// visit's timer (`dlPoll` lives on `window`, so the handle survives
+// re-execution), and poll once.
 dlPoll.lastItems = {};
 dlPoll.lastByHash = {};
 if (SD.dbId) {
