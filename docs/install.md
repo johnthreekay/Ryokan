@@ -20,7 +20,6 @@ services:
     environment:
       - PUID=1000
       - PGID=1000
-      - TZ=Etc/UTC
     restart: unless-stopped
 
 volumes:
@@ -52,7 +51,6 @@ services:
     environment:
       - PUID=1000
       - PGID=1000
-      - TZ=America/Chicago
     restart: unless-stopped
 
 volumes:
@@ -110,4 +108,4 @@ Your data is kept in the volume. The database is upgraded automatically on start
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-21.*

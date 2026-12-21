@@ -10,7 +10,7 @@ A dimmed setting doesn't do anything because a setting it depends on is off. Hov
 
 ### Media Library
 
-- **Media root path**: where imported episodes go, as a path inside Ryokan's container. In the quick start, `/media/anime` is `/srv/media/anime` on the host.
+- **Media root path**: where imported episodes go, as a path inside Ryokan's container. In the quick start it is `/srv/media/anime`, the same path as on the host.
 
 ### Post-Processing
 
@@ -248,4 +248,4 @@ For the requests the search and library scopes allow, see [Can I use the API dir
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-21.*

@@ -14,17 +14,12 @@ services:
 
       # --- Optional: importing finished downloads into your library ---
       #
-      # Both folders must be mounted in this container. Left side is the
-      # host path, right side is what Ryokan sees and what Settings takes.
-      #
-      # 1. Downloads, where your download client saves finished files.
-      #    If the client sees them at another path, put the right side in
-      #    the client's "Download path" (Settings → Connections).
-      # - /srv/downloads:/downloads
-      #
-      # 2. Your anime library. Set "Media root path" (Settings → General)
-      #    to the right side.
-      # - /srv/media/anime:/media/anime
+      # One folder that holds your downloads and your library, mounted at
+      # the same path here and in your download client, so Ryokan can
+      # hardlink. Set "Media root path" (Settings → General) to
+      # /srv/media/anime and have the client save into /srv/media/downloads.
+      # Two separate mounts also work, but then every import is a copy.
+      # - /srv/media:/srv/media
 
     environment:
       # The user and group Ryokan runs as. Match the owner of your
