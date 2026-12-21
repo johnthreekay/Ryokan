@@ -1,8 +1,8 @@
 # AGENTS.md
 
-This file provides guidance to coding agents (Claude Code, Codex, and friends) working with this repository. Every AGENTS.md has a sibling `CLAUDE.md` symlink pointing at it so tools that only look for `CLAUDE.md` load the same content; older references to `CLAUDE.md` paths still resolve. **It's the base layer**; deeper notes for specific subsystems live in nested AGENTS.md files (linked under "Code Layout" below) and load automatically when work touches those subtrees.
+This file provides guidance to coding agents (Claude Code, Codex, and friends) working with this repository. There is no `CLAUDE.md`: Claude Code reads `AGENTS.md` itself (2.1.277 on), and under its default `instructionFiles` a `CLAUDE.md` would turn every `AGENTS.md` off. **It's the base layer**; deeper notes for specific subsystems live in nested AGENTS.md files (linked under "Code Layout" below) and load automatically when work touches those subtrees.
 
-**Where a note goes.** This file is loaded into every session in full, so it holds only what has to be known before touching a subtree: the build, the layout, and each cross-cutting rule in a line with a pointer. The detail lives in the nested file beside the code. A nested file loads once an agent reads or edits a file under its folder (the folders above it included), and Claude Code gives a session with a 200K context window only the first 40,000 characters of one, so each nested file stays under that. `tests/agents_md_audit.rs` checks the sizes and the `CLAUDE.md` links.
+**Where a note goes.** This file is loaded into every session in full, so it holds only what has to be known before touching a subtree: the build, the layout, and each cross-cutting rule in a line with a pointer. The detail lives in the nested file beside the code. A nested file loads once an agent reads a file under its folder (the folders above it included), and Claude Code gives a session with a 200K context window only the first 40,000 characters of one, so each nested file stays under that. `tests/agents_md_audit.rs` checks the sizes and that no `CLAUDE.md` is back.
 
 ## Project Overview
 

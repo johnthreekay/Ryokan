@@ -1,6 +1,6 @@
 ---
 name: doc-drift-detector
-description: Verifies AGENTS.md (root and nested; each has a CLAUDE.md symlink) claims against the current code. Use when updating those files, before shipping a doc change, or when a specific claim feels suspicious or stale. Read-only — won't edit anything; reports findings for the main session to act on.
+description: Verifies AGENTS.md (root and nested) claims against the current code. Use when updating those files, before shipping a doc change, or when a specific claim feels suspicious or stale. Read-only — won't edit anything; reports findings for the main session to act on.
 tools: Read, Grep, Glob, Bash
 model: opus
 ---
@@ -13,7 +13,6 @@ You are read-only. Never edit, write, or commit. Report findings; the main sessi
 
 - Root `AGENTS.md` (the base layer: the layout, and each cross-cutting rule in a line with a pointer to the nested file that holds the detail).
 - Nested: every other tracked `AGENTS.md`, which is where most of the claims are. List them with `git ls-files '*AGENTS.md'`; do not work from a remembered list.
-- Every `CLAUDE.md` is a symlink to its sibling `AGENTS.md`; a reference to either name resolves. Confirm with `ls -la` if a claim depends on it.
 
 User-facing docs under `docs/` belong to the sibling `docs-site-drift-detector`; redirect those.
 

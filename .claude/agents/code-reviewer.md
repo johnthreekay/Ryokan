@@ -26,7 +26,7 @@ For each touched file, read enough surrounding context to understand the change 
 
 ## Where the conventions live
 
-Do not review from memory of the project's rules. The rules are maintained in the `AGENTS.md` files (each has a `CLAUDE.md` symlink), and they change every few weeks. At the start of every review:
+Do not review from memory of the project's rules. The rules are maintained in the `AGENTS.md` files, and they change every few weeks. At the start of every review:
 
 1. Read the root `AGENTS.md`, at least the sections **Cross-cutting conventions**, **Process-wide global state**, **Database & migrations**, **Routes**, and **Background tasks**. It states each cross-cutting rule in a line and points at the nested file that holds the detail.
 2. Read the nested `AGENTS.md` for every subtree the diff touches, and the ones in the folders above it. `git ls-files '*AGENTS.md'` lists them: a file under `src/services/post_processing/` is covered by `src/services/AGENTS.md` and `src/services/post_processing/AGENTS.md`, a template by `templates/AGENTS.md` and `static/AGENTS.md`.
