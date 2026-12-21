@@ -3,7 +3,7 @@
 [![CI](https://github.com/johnthreekay/Ryokan/actions/workflows/rust.yml/badge.svg)](https://github.com/johnthreekay/Ryokan/actions/workflows/rust.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Ryokan is a self-hosted anime PVR. It can search indexers for releases, scores them by quality, and send them to your download client. 
+Ryokan is a self-hosted anime PVR. It can search indexers for releases, score them by quality, and send them to your download client. 
 
 Supports qBittorrent, Deluge, Transmission, rTorrent, and SABnzbd.
 
