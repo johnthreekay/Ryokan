@@ -1,26 +1,14 @@
-//! 5-minute in-memory cache for interactive-search results.
+//! 5-minute in-memory cache for interactive-search results, so reopening
+//! the picker again and again doesn't hammer Nyaa.
 //!
-//! The interactive search UI on the series page hits Nyaa on every
-//! open, which turns into rapid-fire requests during UI iteration
-//! (tweak CSS, reload, click search, tweak CSS, reload, click
-//! search...). This cache lets repeat queries within a 5-minute
-//! window reuse the previous hit instead of reissuing the Nyaa
-//! request, so a developer working on picker/layout changes doesn't
-//! make Nyaa look like a user under attack.
-//!
-//! Scope deliberately narrow:
-//!   * Only the three interactive-search endpoints use it. Auto-search,
-//!     RSS, manual batch/episode grabs hit Nyaa directly.
-//!   * Keyed by the series request id and what was searched for
-//!     ([`Key`]: one episode, the batch list, an episode set).
-//!     Config changes (preferred_groups, quality profile, etc.) don't
-//!     invalidate the cache — a 5-minute staleness on scoring input is
-//!     fine for the "I'm iterating on the UI" use case.
-//!   * Bounded: at most [`MAX_ENTRIES`] entries, each kept for
-//!     [`INTERACTIVE_SEARCH_TTL`]. An insert drops stale entries and
-//!     then the oldest past the cap, and the 30 s `progress_sweep`
-//!     tick calls [`purge_expired`] so a list nobody asks for again
-//!     still goes.
+//! - Interactive searches only. Automatic searches, RSS and grabs always
+//!   hit Nyaa.
+//! - Keyed by the series request id and what was searched for ([`Key`]).
+//!   Settings changes don't invalidate it, except the series' own search
+//!   overrides ([`forget_series`]).
+//! - At most [`MAX_ENTRIES`] lists, each for [`INTERACTIVE_SEARCH_TTL`].
+//!   An insert drops stale entries, then the oldest past the cap, and
+//!   the 30 s `progress_sweep` tick calls [`purge_expired`].
 
 use std::{
     collections::HashMap,
@@ -51,19 +39,13 @@ pub fn new() -> InteractiveSearchCache {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// Return cached results when a fresh entry (inserted within
-/// [`INTERACTIVE_SEARCH_TTL`]) exists. Stale entries are evicted
-/// on the same lookup so the map can't grow unboundedly from
-/// old queries against since-deleted series.
+/// The cached results when a fresh entry exists. A stale one is evicted.
 pub fn get(cache: &InteractiveSearchCache, key: Key) -> Option<Arc<Vec<SearchResult>>> {
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((inserted_at, results)) = guard.get(&key) {
         if inserted_at.elapsed() < INTERACTIVE_SEARCH_TTL {
             return Some(results.clone());
         }
-        // Stale — evict so the map can't grow unboundedly from
-        // queries against since-deleted series. A plain miss
-        // doesn't touch the map.
         guard.remove(&key);
     }
     None
@@ -102,11 +84,10 @@ impl Key {
     }
 }
 
-/// Drop every entry for a series, under any of the ids a request may
-/// have named it by (its library id, its AniList id). The series page's
-/// search overrides call it on save: alternate titles and the episode
-/// numbering (#303) change what the gate admits, and five minutes of
-/// the old list would read as "the setting did nothing".
+/// Drop every entry for a series, under any id a request may have named
+/// it by (library id, AniList id). Called when the series' search
+/// overrides are saved: alternate titles and numbering change what the
+/// gate admits, and the old list would read as "the setting did nothing".
 pub fn forget_series(cache: &InteractiveSearchCache, request_ids: &[i64]) {
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     guard.retain(|key, _| !request_ids.contains(&key.request_id()));
@@ -149,10 +130,6 @@ mod tests {
 
     #[test]
     fn distinct_keys_dont_collide() {
-        // Episode searches and batch searches for the same series
-        // must have separate cache slots. Previously if they
-        // shared a key the first interactive batch search would
-        // pollute the per-episode cache.
         let cache = new();
         insert(&cache, Key::Episode(1, 5), sample());
         assert!(
@@ -244,9 +221,6 @@ mod tests {
 
     #[test]
     fn stale_entries_are_evicted_on_lookup() {
-        // Manually insert a stale entry by reaching past the
-        // public API, then verify get() both misses and removes
-        // the stale slot so the map doesn't grow without bound.
         let cache = new();
         let stale_time = Instant::now() - (INTERACTIVE_SEARCH_TTL + Duration::from_secs(1));
         cache

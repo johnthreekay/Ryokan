@@ -1,25 +1,21 @@
-//! Manual import for existing libraries (#122).
+//! Manual import for existing libraries.
 //!
-//! The wizard at `/library/import` points Ryokan at a folder the user
-//! already has, walks it ([`walk`]), works out which series and
-//! episode each file is ([`parse`]), matches every series to AniList
-//! ([`matching`]), and renders a per-series preview ([`preview`]) the
-//! user corrects before anything is written. Decisions live in an
-//! in-memory [`ImportSession`] ([`session`]) keyed by an opaque id in
-//! the URL.
+//! The wizard at `/library/import` walks a folder the user already has
+//! ([`walk`]), reads each file's series and episode ([`parse`]), matches
+//! every series to AniList ([`matching`]), and shows a per-series preview
+//! ([`preview`]) the user corrects before anything is written. Decisions
+//! live in an in-memory [`ImportSession`] ([`session`]).
 //!
-//! This module owns the orchestration: the background preview job that
-//! runs walk → parse → group → match → resolve-existing under a
-//! `ProgressRegistry` handle (the page polls the same id), and the
-//! smaller re-search / re-resolve steps the override controls call.
+//! This module runs the background preview job under a `ProgressRegistry`
+//! handle (the page polls the same id) and the re-search and re-pick steps
+//! the review's controls call.
 //!
-//! Matching is deliberately ID-based once AniList has answered: the
-//! parsed title only seeds the search, and "is this series already in
-//! the library" is answered by `series.anilist_id` / `series.mal_id`,
-//! never by comparing titles.
+//! Once AniList has answered, matching is by id: the parsed title only
+//! seeds the search, and a library series is found by `anilist_id` /
+//! `mal_id`, never by title.
 //!
-//! The preview side never mutates the library; [`import`] is the one
-//! place that does, and only from a `Ready` session the user confirmed.
+//! Only [`import`] changes the library, and only from a confirmed `Ready`
+//! session.
 
 pub mod browse;
 pub mod import;
@@ -47,12 +43,12 @@ use crate::services::release_title::SeriesAnchors;
 use crate::services::source::{self, ClassificationResult, WebKind};
 use crate::services::{logger, media, progress};
 
-/// AniList lookups in flight at once during matching. Each call still
-/// goes through the AL throttle; this cap only stops a 200-series
-/// library from queuing 200 requests behind the 30/min window at once.
+/// AniList lookups in flight at once during matching. Every call still
+/// goes through the AniList throttle; this only stops a large library
+/// queuing all its requests at once.
 pub const MATCH_CONCURRENCY: usize = 4;
 
-/// How many next-best AL candidates the preview offers per series.
+/// How many next-best candidates the preview offers per series.
 pub const MAX_ALTERNATIVES: usize = 4;
 
 /// The monitor choice an imported series gets unless the review says
@@ -60,8 +56,7 @@ pub const MAX_ALTERNATIVES: usize = 4;
 /// downloads for everything it is missing.
 pub const DEFAULT_MONITOR: &str = "future";
 
-/// How files reach the media root. All three map onto
-/// `post_processing::do_file_op` strategies.
+/// How files reach the media root (`post_processing::do_file_op` modes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ImportMode {
     /// Default. Seed-safe: the original stays for the client. Falls
@@ -90,8 +85,7 @@ impl ImportMode {
         }
     }
 
-    /// "hardlinked" / "copied" / "moved", for copy that describes the
-    /// finished action.
+    /// "hardlinked" / "copied" / "moved", for text about the finished action.
     pub fn past_tense(self) -> &'static str {
         match self {
             Self::Hardlink => "hardlinked",
@@ -106,8 +100,7 @@ pub enum SessionStatus {
     Scanning,
     Ready,
     Importing,
-    /// The import job finished (or was cancelled part-way); the
-    /// report is what the page shows.
+    /// The import job finished (or was cancelled part-way).
     Done(Box<ImportReport>),
     Failed(String),
 }
@@ -116,33 +109,28 @@ pub enum SessionStatus {
 #[derive(Clone, Debug)]
 pub struct CandidateFile {
     pub path: PathBuf,
-    /// Relative to the walk root, forward slashes; what the preview
-    /// shows.
+    /// Relative to the walk root, forward slashes.
     pub rel_path: String,
     pub file_name: String,
     pub size_bytes: u64,
     pub parsed_title: Option<String>,
     pub title_source: parse::TitleSource,
     pub season: Option<i32>,
-    /// The first (usually only) episode the file holds; renumbering by
-    /// the TMDB mapping or the sequel chain moves it, and the count
-    /// below rides along.
+    /// The first (usually only) episode the file holds, after any
+    /// renumbering.
     pub episode: Option<i32>,
-    /// How many episodes the file holds (issue #246): 1 for the usual
-    /// file, 2 for `S01E05-E06`.
+    /// How many episodes the file holds: 1 usually, 2 for `S01E05-E06`.
     pub episode_count: i32,
     /// See `parse::ParsedFile::special`.
     pub special: bool,
     pub year: Option<i32>,
     pub group: Option<String>,
-    /// Filename-only classification label (`BD-1080p`, `WEB-720p`,
-    /// `Unknown`). A preview projection; the import step runs the full
-    /// ffprobe pipeline the library scan uses.
+    /// Classification label from the file name alone (`BD-1080p`,
+    /// `Unknown`). The import step runs the full ffprobe pipeline.
     pub quality_label: String,
     /// Unticked in the preview means "leave this file alone".
     pub selected: bool,
-    /// The episode number as parsed, when `episode` was renumbered
-    /// into the AniList entry's numbering by the TMDB mapping.
+    /// The episode number as parsed, when `episode` was renumbered.
     pub source_episode: Option<i32>,
 }
 
@@ -150,8 +138,7 @@ pub struct CandidateFile {
 #[derive(Clone, Debug)]
 pub struct ExistingTag {
     pub quality_label: String,
-    /// The grab's release title; the revision (`v2`) of what is on
-    /// disk is read from it for the would-replace preview.
+    /// The grab's release title, read for the revision (`v2`) on disk.
     pub release_title: String,
     /// `grabbed` (download in flight) / `completed` / `failed`.
     pub state: String,
@@ -159,17 +146,15 @@ pub struct ExistingTag {
     pub classification: ClassificationResult,
 }
 
-/// The library row a group resolved to, by AL id (or MAL id for the
-/// negative-AL-id fallback rows).
+/// The library row a group resolved to.
 #[derive(Clone, Debug)]
 pub struct ExistingSeries {
     pub id: i64,
     pub anilist_id: i64,
     /// Display title in the preferred language.
     pub title: String,
-    /// The stored title variants and premiere year, so the preview's
-    /// season folder renders from the same `SeriesNames` the import
-    /// builds from the row (#124).
+    /// The stored titles and premiere year, so the preview's season folder
+    /// renders from the same `SeriesNames` the import builds.
     pub title_romaji: String,
     pub title_english: String,
     pub title_native: String,
@@ -183,19 +168,18 @@ pub struct ExistingSeries {
 pub struct SeriesGroup {
     pub key: String,
     pub parsed_title: String,
-    /// Season the files carry, when it is 2+ (season 1 and "no
-    /// season" are the same thing to AniList's naming).
+    /// Season the files carry, when 2 or more (season 1 and none are the
+    /// same to AniList's naming).
     pub season: Option<i32>,
-    /// Season the files carry in TMDB / TVDB numbering, season 1
-    /// included; what the mapping resolver keys on. `None` when the
-    /// files carry no season at all.
+    /// Season the files carry, season 1 included, for the TMDB mapping
+    /// resolver. `None` when they carry none.
     pub tmdb_season: Option<i32>,
     pub year: Option<i32>,
-    /// Current AL search string. Starts as `build_query(...)`; the
-    /// re-search box replaces it.
+    /// Current search string: `build_query(...)` until the re-search box
+    /// replaces it.
     pub query: String,
     pub files: Vec<CandidateFile>,
-    /// Ranked AL candidates, best first.
+    /// Ranked candidates, best first.
     pub candidates: Vec<AnimeEntry>,
     /// Index into `candidates`. `None` when nothing matched (or the
     /// user picked "none of these").
@@ -204,21 +188,17 @@ pub struct SeriesGroup {
     pub search_error: Option<String>,
     pub skipped: bool,
     pub existing: Option<ExistingSeries>,
-    /// Set by the TMDB-mapping and sequel-chain resolvers once one of
-    /// them shaped the group: the other must leave it alone, and a
-    /// hand pick clears it. `mapping_note` is the human-readable
-    /// trail for tests and logs, not control flow.
+    /// Set once the TMDB-mapping or sequel-chain resolver shaped the group,
+    /// so the other leaves it alone. A hand pick clears it.
     pub resolved_by_id: bool,
     /// How a resolver shaped this group (diagnostic; not rendered).
     pub mapping_note: Option<String>,
     /// Results of the picker's last live search, so a "Use" click can
     /// promote one into `candidates` without a second lookup.
     pub search_results: Vec<AnimeEntry>,
-    /// What a monitor picker would send for this series (a
-    /// `MonitorMode` slug, or `SYNC_CHOICE`): the mode a series the
-    /// import creates is given. Set per row on the review, or for
-    /// every selected row from the bar. A series already in the
-    /// library keeps its monitoring whatever this says.
+    /// The monitor choice (a `MonitorMode` slug, or `SYNC_CHOICE`) for a
+    /// series the import creates. A series already in the library keeps
+    /// its monitoring.
     pub monitor: String,
 }
 
@@ -259,15 +239,13 @@ pub struct ImportSession {
     pub status: SessionStatus,
     pub stats: walk::WalkStats,
     /// The source and the media root are on different filesystems, so
-    /// hardlink mode would silently copy. Surfaced as a preview
-    /// warning; `None` when it couldn't be determined.
+    /// hardlink mode would copy (a preview warning). `None` when unknown.
     pub cross_fs: Option<bool>,
     /// Files with no title hint from the filename or any folder.
     pub unmatched_files: Vec<CandidateFile>,
     pub groups: Vec<SeriesGroup>,
-    /// Set by the Cancel button while an import runs; the job checks
-    /// it between files. Shared with the running job through the Arc
-    /// so a session clone sees the same flag.
+    /// Set by Cancel while an import runs; the job checks it between
+    /// files. Shared through the `Arc`, so every clone sees it.
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The monitor choice the review's bar shows: what "Apply to
     /// selected" last applied, `DEFAULT_MONITOR` until then.
@@ -303,19 +281,17 @@ impl ImportSession {
     }
 }
 
-/// Register the session as `Scanning`, bind a progress handle to its
-/// id, and run the preview job in the background. The caller redirects
-/// to the wizard page, which polls `/api/progress/{id}` and reloads
-/// on the terminal event.
+/// Register the session as `Scanning`, bind a progress handle to its id,
+/// and run the preview job in the background. The wizard page polls
+/// `/api/progress/{id}`.
 pub async fn start_preview(state: &AppState, session: ImportSession) {
     let id = session.id.clone();
     session::insert(&state.import_sessions, session);
     let handle = state.progress.register(id.clone()).await;
     let state = state.clone();
     tokio::spawn(async move {
-        // Boxed + owned args: `catch_unwind` over an `async fn` that
-        // borrows trips a higher-ranked `Send` inference error; the
-        // erased `dyn Future + Send` sidesteps it.
+        // Boxed with owned args: `catch_unwind` over a borrowing `async fn`
+        // trips a higher-ranked `Send` inference error.
         let fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> =
             Box::pin(run_preview(state.clone(), id.clone()));
         let result = progress::scope(
@@ -345,8 +321,7 @@ pub async fn start_preview(state: &AppState, session: ImportSession) {
     });
 }
 
-/// The preview pipeline. Runs under the progress scope so `emit`
-/// reaches the page's toast.
+/// The preview pipeline, run under the progress scope.
 async fn run_preview(state: AppState, id: String) -> Result<(), String> {
     let state = &state;
     let id = id.as_str();
@@ -395,8 +370,7 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
     )
     .await;
 
-    // Parsing is CPU-only but a parse per file over 50k files
-    // adds up; keep it off the runtime threads.
+    // CPU-only, but 50k parses add up: keep it off the runtime threads.
     let files: Vec<CandidateFile> = tokio::task::spawn_blocking(move || {
         walked.files.into_iter().map(candidate_from_raw).collect()
     })
@@ -412,10 +386,8 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
         false,
     )
     .await;
-    // The scanning page's Cancel discards the session. Nothing told
-    // this job, so every remaining series was still searched (minutes
-    // of the shared AniList budget on a big folder), and the scan then
-    // ended in "Scan failed: preview session vanished".
+    // The scanning page's Cancel discards the session. Stop searching
+    // then, rather than spend the shared AniList budget on a dead scan.
     let discarded = || !session::exists(&state.import_sessions, id);
     match_groups(&mut groups, &discarded).await;
     if discarded() {
@@ -517,9 +489,8 @@ fn candidate_from_raw(f: walk::RawFile) -> CandidateFile {
     }
 }
 
-/// Bucket files by `(normalized title, season)`. Files with no title
-/// hint come back separately. Groups are returned alphabetically by
-/// parsed title so the preview reads like a directory listing.
+/// Bucket files by `(normalized title, season)`, groups sorted by title.
+/// Files with no title hint come back separately.
 pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<CandidateFile>) {
     let mut order: Vec<String> = Vec::new();
     let mut by_key: HashMap<String, SeriesGroup> = HashMap::new();
@@ -569,12 +540,9 @@ pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<Candidat
                 .max_by_key(|(y, c)| (*c, -*y))
                 .map(|(y, _)| y);
             // Majority parsed season, season 1 included, for the TMDB
-            // mapping; `season` above is the AniList-facing one that
-            // folds season 1 into "none". Season 0 is the specials',
-            // which share the group with the episodes and never stand
-            // for them: one `S00E01` in a folder whose episodes name no
-            // season made the folder's season 0, and every episode was
-            // sent through TMDB's Specials numbering into other series.
+            // mapping (`season` above folds 1 into none). Season 0 never
+            // counts: one `S00E01` would send every episode of a seasonless
+            // folder through TMDB's Specials numbering.
             let mut seasons: HashMap<i32, usize> = HashMap::new();
             for sn in g.files.iter().filter_map(|f| f.season).filter(|sn| *sn > 0) {
                 *seasons.entry(sn).or_default() += 1;
@@ -601,15 +569,12 @@ pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<Candidat
     (groups, unmatched)
 }
 
-/// Search + rank one group. Leaves `candidates` empty and sets
-/// `search_error` when AL (and the Jikan fallback) failed, so the
-/// preview can say why rather than showing "no match".
+/// Search and rank one group. A failed search leaves `candidates` empty
+/// and sets `search_error`, so the preview can say why.
 ///
 /// `with_fallbacks` (the automatic pass) retries an empty result with
-/// [`matching::fallback_queries`]: the bare title, then the title cut
-/// at its subtitle. A query the user typed is searched as typed.
-/// Whichever query produced the hits becomes `group.query`, so the
-/// card shows what actually matched.
+/// [`matching::fallback_queries`]; a typed query is searched as typed. The
+/// query that produced the hits becomes `group.query`.
 pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
     group.search_error = None;
     let input = matching::RankInput {
@@ -633,8 +598,8 @@ pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
                 group.query = q.clone();
                 break;
             }
-            // Empty: try the next shape. Error (throttle, outage):
-            // stop here rather than burn more of the budget.
+            // Empty: try the next shape. Error: stop, rather than spend more
+            // of the budget.
             Ok(_) => continue,
             Err(_) => break,
         }
@@ -647,9 +612,8 @@ pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
             } else {
                 Some(0)
             };
-            // Judge confidence against what was actually searched: after
-            // a user re-search the parsed title is stale by definition,
-            // and flagging their own correction would be noise.
+            // Judge confidence against what was searched: after a user
+            // re-search the parsed title is stale.
             group.low_confidence = group
                 .picked()
                 .is_some_and(|e| matching::is_low_confidence(&group.query, e));
@@ -663,14 +627,12 @@ pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
     }
 }
 
-/// Fan the AL searches out at [`MATCH_CONCURRENCY`], reporting
-/// progress per finished group. Groups move through the stream by
-/// value (a closure returning an `async` block over `&mut` trips a
-/// higher-ranked lifetime error under `buffer_unordered`) and are
-/// put back in their original order afterwards.
+/// Run the searches at [`MATCH_CONCURRENCY`], reporting progress per
+/// group. Groups move through the stream by value (an `async` block over
+/// `&mut` trips a higher-ranked lifetime error under `buffer_unordered`)
+/// and are put back in order afterwards.
 ///
-/// `canceled` is asked before each group's search; once it says yes
-/// the groups not yet started come back as they were, unsearched.
+/// Once `canceled` says yes, groups not yet started come back unsearched.
 pub async fn match_groups(groups: &mut Vec<SeriesGroup>, canceled: &(dyn Fn() -> bool + Sync)) {
     let total = groups.len();
     let owned = std::mem::take(groups);
@@ -681,10 +643,7 @@ pub async fn match_groups(groups: &mut Vec<SeriesGroup>, canceled: &(dyn Fn() ->
             }
             search_and_rank(&mut g, true).await;
             reread_with_pick(&mut g);
-            // The TMDB mapping may split a season across AniList
-            // entries, and absolute numbering may spread a folder
-            // along the sequel chain; each group comes back as one
-            // or more.
+            // The resolvers may split a group into several.
             let mut resolved = Vec::new();
             for g in mapping::apply_season_mapping(g).await {
                 resolved.extend(mapping::apply_absolute_numbering(g).await);
@@ -708,13 +667,10 @@ pub async fn match_groups(groups: &mut Vec<SeriesGroup>, canceled: &(dyn Fn() ->
     *groups = finished.into_iter().flat_map(|(_, gs)| gs).collect();
 }
 
-/// Once a group has its pick, a number the picked series' own name holds
-/// is not a file's episode (`Mob Psycho 100 (BD).mkv`), and where the
-/// name is found a bare reading is the number right after it. The
-/// reading is recomputed from each file's name for the current pick (the
-/// plain reading with none), so a hand pick, a typed re-search or "none
-/// of these" replaces the previous pick's reading. A file whose name
-/// reads nothing keeps what the parse step gave it.
+/// Read each file's episode again for the group's current pick: a number
+/// in the series' own name is no episode (`Mob Psycho 100 (BD).mkv`), and
+/// after the name a bare number is. With no pick the plain reading
+/// returns. A file whose name reads nothing keeps the parse step's number.
 fn reread_with_pick(g: &mut SeriesGroup) {
     let anchors = g.pick.and_then(|i| g.candidates.get(i)).map(|entry| {
         SeriesAnchors::new(&[
@@ -737,9 +693,8 @@ fn reread_with_pick(g: &mut SeriesGroup) {
     }
 }
 
-/// Snapshot of a tracked series's episode tags, for the merge preview.
-/// `title` follows `config.title_language`, not the frozen
-/// `series.title` column.
+/// Snapshot of a tracked series' episode tags, for the merge preview.
+/// `title` follows `config.title_language`, not `series.title`.
 async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeries {
     let pref = crate::services::library_link::title_language(db).await;
     let title = crate::services::nfo::title_for_preference(&row, &pref);
@@ -782,9 +737,9 @@ async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeri
     }
 }
 
-/// Library row for the group's current pick: AL id first, MAL id for
-/// the negative-AL-id fallback rows only, since two AniList entries can
-/// share a MAL id (#292). Title never enters into it.
+/// Library row for the group's current pick: by AniList id, and by MAL id
+/// only for MAL-fallback rows, since two AniList entries can share a MAL
+/// id. Never by title.
 pub async fn resolve_existing(db: &SqlitePool, group: &mut SeriesGroup) {
     group.existing = None;
     let Some(entry) = group.picked().cloned() else {
@@ -808,8 +763,8 @@ pub async fn resolve_existing(db: &SqlitePool, group: &mut SeriesGroup) {
     }
 }
 
-/// Batch variant for the initial preview: one `IN (...)` lookup for
-/// every picked AL id, then the MAL fallback only for the misses.
+/// Batch variant for the initial preview: one `IN (...)` lookup for every
+/// picked AniList id, then the MAL fallback for the misses.
 pub async fn resolve_existing_all(db: &SqlitePool, groups: &mut [SeriesGroup]) {
     let ids: Vec<i64> = groups
         .iter()
@@ -825,11 +780,7 @@ pub async fn resolve_existing_all(db: &SqlitePool, groups: &mut [SeriesGroup]) {
             continue;
         };
         // A lookup, not a `remove`: two groups can pick the same entry
-        // (a `Season 01` folder and a loose file of one show, or the
-        // romaji and native spellings). Taking the row out left every
-        // group after the first with no library series, so a rescan
-        // showed it as "New series" with a made-up folder and counted
-        // it among the new ones.
+        // (a `Season 01` folder and a loose file of one show).
         let row = match by_al.get(&entry.id).cloned() {
             Some(r) => Some(r),
             None => match entry.id_mal {
@@ -858,10 +809,8 @@ fn group_or_err(state: &AppState, session_id: &str, idx: usize) -> Result<Series
         .ok_or_else(|| "Unknown series in this preview".to_string())
 }
 
-/// Undo resolver renumbering on a group's files: a candidate the user
-/// picked by hand overrides whatever the TMDB mapping or the sequel
-/// chain decided, and the parsed numbers are the only ones that still
-/// mean anything for it.
+/// Undo resolver renumbering on a group's files: a hand pick overrides
+/// the resolvers, so only the parsed numbers still apply.
 fn revert_renumbering(group: &mut SeriesGroup) {
     for f in &mut group.files {
         if let Some(src) = f.source_episode.take() {
@@ -872,11 +821,10 @@ fn revert_renumbering(group: &mut SeriesGroup) {
     group.mapping_note = None;
 }
 
-/// Write a re-resolved group back into its slot, keeping the per-file
-/// ticks the slot has *now*. The actions clone a group, await a
-/// provider, and store it; a checkbox toggled in that gap must not be
-/// reverted, and only the ticks may be carried over (carrying the
-/// files wholesale would undo a renumbering revert).
+/// Write a re-resolved group back into its slot, keeping the slot's
+/// current per-file ticks: a checkbox toggled while the action awaited a
+/// provider must survive. Only the ticks carry over; copying the files
+/// whole would undo a renumbering revert.
 fn store_group(
     state: &AppState,
     session_id: &str,
@@ -898,9 +846,9 @@ fn store_group(
     .unwrap_or_else(|| Err("Preview session not found".to_string()))
 }
 
-/// The picker's live search: rank the provider hits for `query`
-/// against the group's file evidence and remember them on the group
-/// so a pick can promote one. Doesn't touch the current pick.
+/// The picker's live search: rank the hits for `query` against the group's
+/// files and remember them so a pick can promote one. The current pick is
+/// kept.
 pub async fn live_search(
     state: &AppState,
     session_id: &str,
@@ -957,9 +905,8 @@ pub async fn pick_by_id(
     store_group(state, session_id, idx, group)
 }
 
-/// Re-search one group with a user-typed query, then re-resolve the
-/// library row for the new pick. The AL call runs outside the store
-/// lock; only the swap-in is locked.
+/// Re-search one group with a typed query and re-resolve the library row.
+/// The search runs outside the store lock.
 pub async fn research_group(
     state: &AppState,
     session_id: &str,
@@ -1117,8 +1064,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_canceled_scan_searches_no_further_series() {
-        // No provider is asked for a group once the scan is canceled:
-        // each comes back exactly as it went in.
+        // Once canceled, no provider is asked and groups come back as they
+        // went in.
         let files = vec![
             cf("A/A - 01.mkv", Some("A"), None, Some(1), None),
             cf("B/B - 01.mkv", Some("B"), None, Some(1), None),
@@ -1135,13 +1082,10 @@ mod tests {
 
     #[test]
     fn a_specials_file_does_not_decide_the_folders_season() {
-        // A fansub folder with no season in its names plus one
-        // `S00E01` under `Specials/`. The special was the only file
-        // carrying a season, so the folder's season was 0 and every
-        // episode was sent through TMDB's Specials numbering: episode 1
-        // landed in the movie's series, episode 3 in an OVA's.
+        // A seasonless fansub folder plus one `S00E01` under `Specials/`:
+        // the folder's season must not become 0.
         let mut special = cf(
-            "Cowboy Bebop/Specials/[Judas] Cowboy Bebop - S00E01 - Session XX.mkv",
+            "Cowboy Bebop/Specials/[Group] Cowboy Bebop - S00E01 - Session XX.mkv",
             Some("Cowboy Bebop"),
             Some(0),
             Some(1),
@@ -1150,14 +1094,14 @@ mod tests {
         special.special = true;
         let files = vec![
             cf(
-                "Cowboy Bebop/[Judas] Cowboy Bebop - 01.mkv",
+                "Cowboy Bebop/[Group] Cowboy Bebop - 01.mkv",
                 Some("Cowboy Bebop"),
                 None,
                 Some(1),
                 None,
             ),
             cf(
-                "Cowboy Bebop/[Judas] Cowboy Bebop - 02.mkv",
+                "Cowboy Bebop/[Group] Cowboy Bebop - 02.mkv",
                 Some("Cowboy Bebop"),
                 None,
                 Some(2),
@@ -1260,8 +1204,7 @@ mod tests {
         let sid = s.id.clone();
         session::insert(&state.import_sessions, s);
 
-        // A re-resolved clone (as research/pick build it): ticks stale
-        // (both true), numbering reverted.
+        // A re-resolved clone: ticks stale (both true), numbering reverted.
         let mut clone = session::get(&state.import_sessions, &sid).unwrap().groups[0].clone();
         clone.files.iter_mut().for_each(|f| f.selected = true);
         revert_renumbering(&mut clone);

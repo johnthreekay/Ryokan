@@ -1,20 +1,13 @@
 //! The download queue both shims report (`GET /api/v3/queue` and
-//! `GET /radarr/api/v3/queue`, #325).
-//!
-//! Seerr's download-sync job runs every minute for a server with
-//! "Enable scan" on: it posts `RefreshMonitoredDownloads` to `/command`
-//! (answered since the shim existed) and then reads `/queue`. With no
-//! route it logged "Unable to get queue from Sonarr server" each minute
-//! and showed no progress on a requested title.
+//! `GET /radarr/api/v3/queue`), read by Seerr's once-a-minute
+//! download-sync job.
 //!
 //! A record is a pending grab joined by hash to its item in the download
-//! client. The grab row decides what is listed, so an imported download
-//! leaves the queue while it is still seeding, as it does in Sonarr. The
-//! client is the one post-processing would ask (`resolve_grab_client`),
-//! so the two agree about where a download lives.
-//!
-//! Nothing here is cached: the job asks once a minute, and no client is
-//! called at all while no grab is pending.
+//! client, so an imported download leaves the queue while it still
+//! seeds, as in Sonarr. The client is the one post-processing would ask
+//! (`resolve_grab_client_with_id`), so the two agree where a download
+//! lives. Nothing is cached, and no client is called while no grab is
+//! pending.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -32,16 +25,14 @@ use crate::services::download_client::{DownloadClient, DownloadItem, DownloadIte
 /// the same way (`downloads::format_eta`).
 const ETA_UNKNOWN_SECS: i64 = 8_640_000;
 
-/// Sonarr's page size when the caller names none is 10. Seerr names
-/// none and reads only `records`, so against a real Sonarr it sees ten
-/// downloads at most; here an unpaged request gets every record.
+/// Sonarr's default page size. Reported only: an unpaged request gets
+/// every record, since Seerr never pages and reads only `records`.
 const DEFAULT_PAGE_SIZE: usize = 10;
 
 /// How long one client gets to list its queue. Seerr gives the whole
-/// request 10 seconds by default, and the clients' own timeouts are 10
-/// to 30 seconds (SABnzbd makes two calls), so a client that hangs
-/// would otherwise cost Seerr the answer for every other download too,
-/// and Seerr keeps the previous minute's list when a sync fails.
+/// request 10 seconds and keeps the previous list when it fails, while
+/// the clients' own timeouts run 10 to 30 seconds: without this one hung
+/// client would freeze every download's progress.
 const CLIENT_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_PAGE_SIZE: usize = 1000;
 
@@ -118,9 +109,7 @@ async fn load_entries_within(
                 items.insert(id, Some(by_hash));
             }
             Err(e) => {
-                // The Downloads page and post-processing already log an
-                // unreachable client; a row a minute from here would
-                // only repeat them.
+                // Already logged by the Downloads page and post-processing.
                 tracing::debug!("Queue shim: download client {id} did not answer: {e}");
                 items.insert(id, None);
             }
@@ -364,13 +353,10 @@ pub(crate) fn record_id(download_id: &str, media_id: i64, episode: i32) -> i64 {
 /// then every other row of the same show, lowest id first.
 ///
 /// `show_by_row` maps a row to the id the other app knows its show by
-/// (TVDB show for Sonarr, TMDB movie for Radarr; 0 or absent when
-/// unknown, which shares with nothing). Seerr keeps one server id per
-/// title while Ryokan lists one entry per library row, and several rows
-/// can be one show there (a season or a cour each): Seerr's scan keeps
-/// the last row it read, an add answers with the earliest-aired one. A
-/// download reported under its own row alone would show in Seerr only
-/// when that row happened to be the one Seerr kept.
+/// (TVDB show for Sonarr, TMDB movie for Radarr; 0 or absent shares
+/// with nothing). Seerr keeps one server id per title, and which of
+/// several rows of one show it kept is not knowable here, so the
+/// download is reported under all of them.
 pub(crate) fn rows_sharing_show(series_id: i64, show_by_row: &BTreeMap<i64, i64>) -> Vec<i64> {
     let mut rows = vec![series_id];
     let show = show_by_row.get(&series_id).copied().unwrap_or(0);

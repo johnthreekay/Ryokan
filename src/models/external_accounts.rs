@@ -1,23 +1,13 @@
-//! AL / MAL external-account linkage (issue #62).
+//! The linked AniList or MyAnimeList account: OAuth tokens and per-list
+//! import preferences.
 //!
-//! Persists OAuth credentials + per-list import preferences for the
-//! user's linked AniList or MyAnimeList account. Tokens are
-//! AEAD-encrypted at rest via [`crate::services::crypto`]; plaintext
-//! exists only briefly in memory, in the narrow window between
-//! decryption (when building the outbound API call) and the request
-//! actually firing.
+//! Tokens are AEAD-encrypted at rest via [`crate::services::crypto`].
+//! Callers pass and receive plaintext; encryption happens inside this
+//! module so no call site can forget it.
 //!
-//! Plan decision #10: Ryokan supports at most one linked account at
-//! a time. The schema has `UNIQUE(provider)` so AL and MAL can't
-//! coexist as separate rows for the same provider, but the
-//! "one-total" invariant lives in `link` — it rejects a second
-//! provider when an account is already linked. Callers that want to
-//! switch providers must `unlink` first.
-//!
-//! The model layer deliberately works in plaintext token strings at
-//! its boundary. Callers (OAuth handlers, sync task) pass / receive
-//! raw tokens; the encrypt/decrypt round-trip happens inside this
-//! module so the call sites can't forget.
+//! At most one account is linked at a time. `UNIQUE(provider)` only
+//! covers one row per provider; the one-total rule lives in [`link`].
+//! Switching accounts means [`unlink`] first.
 
 use sqlx::SqlitePool;
 
@@ -26,15 +16,11 @@ use crate::services::crypto;
 pub const PROVIDER_ANILIST: &str = "anilist";
 pub const PROVIDER_MAL: &str = "mal";
 
-/// A linked external account, with tokens decrypted to plaintext for
-/// outbound use. The DB-at-rest shape is always encrypted; this type
-/// represents the in-memory post-decrypt view the sync task sees.
+/// A linked account with its tokens decrypted.
 ///
-/// `Debug` is hand-implemented to redact `access_token` /
-/// `refresh_token` so a stray `tracing::debug!("{acct:?}")` elsewhere
-/// in the codebase can never leak a token into the `logs` table or
-/// the tracing console. Adding new token-bearing fields requires
-/// updating the redacted Debug impl below.
+/// `Debug` is hand-written to redact the tokens, so a stray `{acct:?}`
+/// can't leak one into the logs. A new token field must be redacted
+/// there too.
 #[derive(Clone)]
 pub struct ExternalAccount {
     pub id: i64,
@@ -42,8 +28,7 @@ pub struct ExternalAccount {
     pub provider_user_id: String,
     pub username: String,
     pub access_token: String,
-    /// Empty for AL (implicit grant has no refresh token); populated
-    /// for MAL.
+    /// Empty for AL (implicit grant has no refresh token).
     pub refresh_token: String,
     pub access_token_expires_at: Option<i64>,
     pub score_format: String,
@@ -56,27 +41,17 @@ pub struct ExternalAccount {
     pub import_dropped: bool,
     pub import_completed: bool,
     pub skip_already_watched: bool,
-    /// #62 — count of entries from the most recent sync that
-    /// couldn't be mapped MAL→AL via anibridge. Always 0 for AL
-    /// accounts. Surfaces on the Settings → External Accounts card
-    /// as a banner so the user can see which subset of their MAL
-    /// list is sitting on the negated-id sentinel path.
+    /// Entries from the last sync that couldn't be mapped MAL to AL
+    /// (always 0 for AL). Shown as a banner in Settings.
     pub last_sync_deferred_count: i64,
-    /// #62 — sticky flag set when the most recent sync tick
-    /// failed with an auth-rejection error (AL 401/403, MAL
-    /// refresh-token dead). Cleared on the next successful tick.
-    /// Drives the Settings UI's "Re-link required" banner — the
-    /// only signal a user has that their otherwise-quiet sync has
-    /// stopped working because of an expired token.
+    /// Set when the last sync failed on auth (AL 401/403, MAL refresh
+    /// token dead), cleared by the next good one. Drives the "Re-link
+    /// required" banner, the only sign the quiet sync has stopped.
     pub last_sync_auth_failed: bool,
 }
 
-/// Input for [`link`] — the OAuth handler populates one of these
-/// after a successful token exchange + Viewer fetch and hands it to
-/// the model layer to persist.
-///
-/// `Debug` redacts the token fields, same rationale as
-/// [`ExternalAccount`].
+/// Input for [`link`], filled by the OAuth handler after the token
+/// exchange. `Debug` redacts the tokens, as for [`ExternalAccount`].
 #[derive(Clone)]
 pub struct LinkRequest {
     pub provider: String,
@@ -128,11 +103,9 @@ impl std::fmt::Debug for LinkRequest {
     }
 }
 
-/// Return the currently-linked account, or None if nothing is linked.
-/// Decodes tokens with `services::crypto` — a decryption failure
-/// (tampered blob, key rotation without a migration) surfaces as
-/// `Err` rather than a silent None so the UI can report "re-link
-/// required" instead of "not linked."
+/// The linked account, or `None`. Tokens that fail to decrypt (tampered
+/// blob, changed key) are `Err`, not `None`, so the UI can tell
+/// "re-link required" from "not linked".
 pub async fn get_current(db: &SqlitePool) -> Result<Option<ExternalAccount>, String> {
     current_raw(db)
         .await?
@@ -144,14 +117,8 @@ pub async fn get_current(db: &SqlitePool) -> Result<Option<ExternalAccount>, Str
 /// a query failure only, so a caller can tell it apart from tokens
 /// that no longer decrypt.
 async fn current_raw(db: &SqlitePool) -> Result<Option<ExternalAccountRaw>, String> {
-    // The one-at-a-time invariant means at most one row exists, so
-    // `ORDER BY linked_at DESC LIMIT 1` is functionally equivalent to
-    // a bare `LIMIT 1` today. The explicit ORDER BY is defensive: if
-    // both UNIQUE(provider) and the `link()` transaction guard were
-    // ever circumvented (manual DB edit, schema migration bug), the
-    // most-recently-linked account is the right row to surface to the
-    // UI. A bare LIMIT 1 would return whichever row sqlite happened
-    // to scan first — implementation-defined and brittle.
+    // At most one row exists. The ORDER BY is defensive: if a manual
+    // edit ever left two, the newest is the one to show.
     sqlx::query_as::<_, ExternalAccountRaw>(
         "SELECT id, provider, provider_user_id, username,
                 access_token_encrypted, refresh_token_encrypted,
@@ -180,16 +147,12 @@ pub async fn current_row(db: &SqlitePool) -> Result<Option<(i64, String, String)
     .map_err(|e| format!("external_accounts query failed: {e}"))
 }
 
-/// Link a new external account. Rejects when any account is already
-/// linked (one-at-a-time invariant, decision #10) — callers must
-/// `unlink` first to switch providers.
+/// Link an account. Refused while another account is linked; callers
+/// `unlink` first to switch.
 ///
-/// Re-link of the same provider is detected by `provider_user_id`
-/// matching an existing row with the same provider; tokens +
-/// score_format + username are updated in place instead of inserting
-/// a duplicate, per decision #8. The returned id is the existing
-/// row's, so callers can treat `link` as idempotent against the same
-/// provider user.
+/// Re-linking the same provider user updates tokens, `score_format` and
+/// username in place and returns the existing id, so `link` is
+/// idempotent for one user.
 pub async fn link(db: &SqlitePool, req: LinkRequest) -> Result<i64, String> {
     let now = current_unix_ts();
 
@@ -198,30 +161,10 @@ pub async fn link(db: &SqlitePool, req: LinkRequest) -> Result<i64, String> {
     let refresh_encrypted = crypto::encrypt(req.refresh_token.as_bytes())
         .map_err(|e| format!("encrypt refresh token: {e}"))?;
 
-    // Two atomic statements, no explicit transaction. Each runs under
-    // SQLite's per-statement write lock, so the read-check + write
-    // are atomic without a BEGIN IMMEDIATE wrapper that has to be
-    // hand-driven through COMMIT / ROLLBACK (and could leak an open
-    // transaction back to the pool if the future is dropped between
-    // the two).
-    //
-    // 1) UPDATE-then-RETURNING handles the re-link case. UNIQUE(provider)
-    //    means at most one row per provider, so the `WHERE provider = ?
-    //    AND provider_user_id = ?` predicate matches 0 or 1 row. A
-    //    match returns the existing id; no rows means we fall through
-    //    to step 2.
-    //
-    // 2) INSERT-WHERE-NOT-EXISTS-RETURNING handles fresh links. The
-    //    inner `WHERE NOT EXISTS (... WHERE provider != ?)` enforces
-    //    decision #10's one-at-a-time invariant against linking a
-    //    second provider. The whole INSERT statement runs atomically
-    //    under the write lock, so two concurrent links for different
-    //    providers serialize: one sees an empty external_accounts and
-    //    inserts; the second sees the first's row and inserts 0 rows.
-    //    `RETURNING id` returns `None` in the 0-rows case, which we
-    //    surface as the "already linked" error. Same-provider /
-    //    different-user-id falls into UNIQUE(provider) at INSERT time
-    //    (separate failure mode, surfaces the constraint error).
+    // No explicit transaction: each statement is atomic under SQLite's
+    // write lock, so the check and the write can't interleave with
+    // another link. First an UPDATE for a re-link of the same user,
+    // then an INSERT ... WHERE NOT EXISTS for a fresh link.
     let updated: Option<i64> = sqlx::query_scalar(
         "UPDATE external_accounts
             SET access_token_encrypted = ?,
@@ -247,26 +190,12 @@ pub async fn link(db: &SqlitePool, req: LinkRequest) -> Result<i64, String> {
         return Ok(id);
     }
 
-    // The NOT EXISTS guard rejects ANY existing row, not just
-    // different-provider ones. The earlier UPDATE step already handled
-    // the "re-link the same account" case (same provider AND same
-    // user_id) idempotently — anything reaching this INSERT either has
-    // no row yet (fresh link) or has a row that *isn't* a re-link
-    // candidate. The pre-fix narrow guard (`WHERE provider != ?`) let
-    // a same-provider-different-user link slip through to a UNIQUE(provider)
-    // constraint hit, surfacing the cryptic SQL error
-    // "external_accounts INSERT failed: UNIQUE constraint failed:
-    // external_accounts.provider" instead of the friendly
-    // "another account is already linked, unlink first" string. Widening
-    // to "any row" routes both same-provider-different-user and
-    // different-provider switches through the same friendly error.
     // An account whose tokens no longer decrypt (the key changed: a
     // restored key-less or sanitized backup, `RYOKAN_ENCRYPTION_KEY` set
-    // over a stale key file) can't be shown, used or unlinked from
-    // Settings, which renders it as "not linked". Refusing the new link
-    // because of it left no way out, so it makes way for this one. Only
-    // tokens that fail to decrypt count: a query error propagates, since
-    // reading it as "stale" unlinked a valid account on a DB hiccup.
+    // over a stale key file) can't be used, so it makes way for this
+    // link rather than blocking it forever. Only a decrypt failure
+    // counts: a query error propagates, so a DB hiccup never unlinks a
+    // valid account.
     if let Some(raw) = current_raw(db).await? {
         let id = raw.id;
         if raw.into_plaintext().is_err() {
@@ -274,6 +203,9 @@ pub async fn link(db: &SqlitePool, req: LinkRequest) -> Result<i64, String> {
         }
     }
 
+    // NOT EXISTS refuses any existing row, so a different user of the
+    // same provider gets the friendly error below instead of a raw
+    // UNIQUE(provider) failure.
     let inserted: Option<i64> = sqlx::query_scalar(
         "INSERT INTO external_accounts
             (provider, provider_user_id, username,
@@ -301,35 +233,25 @@ pub async fn link(db: &SqlitePool, req: LinkRequest) -> Result<i64, String> {
     })
 }
 
-/// Remove the linked account. Per decision #8, preserves any
-/// imported series rows but wipes the per-account state: `user_score`
-/// (which renders as "You: X" against the just-unlinked provider's
-/// `score_format`) and the FK-on-`series` `synced_from_external_
-/// account_id` (the ON DELETE SET NULL on the FK does this automatically
-/// once the account row is gone). Custom-list memberships will get
-/// the same treatment in a follow-up.
+/// Remove the linked account. Imported series stay, but the account's
+/// state goes: `user_score` on its synced series, its custom-list
+/// memberships, and (by the FK's ON DELETE SET NULL)
+/// `series.synced_from_external_account_id`.
 ///
-/// Without the user_score wipe, an unlink → re-link-different-provider
-/// flow would render every prior AL POINT_100 score as a MAL POINT_10
-/// integer (a literal `You: 85` for a series the user never rated on
-/// the new account). Per the plan doc: "user scores [are] lost" on
-/// re-link-different-account.
+/// Scores are wiped because they are read against the account's
+/// `score_format`: an AL POINT_100 score would show as `You: 85` under
+/// a later MAL link.
 pub async fn unlink(db: &SqlitePool, id: i64) -> Result<(), String> {
-    // All four steps inside one tx: a crash between them would otherwise
-    // leave the account row dangling against half-cleaned per-account
-    // state (user_score NULL'd but custom_lists still referencing the
-    // unlinked provider, etc.).
-    // `BEGIN IMMEDIATE`: the read below comes before the writes, and a
-    // deferred transaction that has read is refused the write lock at
-    // once when another connection wrote meanwhile ("database is
-    // locked"), instead of waiting its turn under the busy timeout.
+    // One transaction, so a crash can't leave half-cleaned state.
+    // `BEGIN IMMEDIATE`: the read comes before the writes, and a deferred
+    // transaction that has read is refused the write lock at once
+    // ("database is locked") if another connection wrote meanwhile,
+    // instead of waiting under the busy timeout.
     let mut tx = db
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| format!("external_accounts unlink begin: {e}"))?;
 
-    // Capture the provider before the row goes away so we can scope
-    // the custom-list wipe below.
     let provider: Option<String> =
         sqlx::query_scalar("SELECT provider FROM external_accounts WHERE id = ?")
             .bind(id)
@@ -337,24 +259,15 @@ pub async fn unlink(db: &SqlitePool, id: i64) -> Result<(), String> {
             .await
             .map_err(|e| format!("external_accounts read for provider: {e}"))?;
 
-    // Order matters: clear user_score on rows synced from THIS
-    // account BEFORE the account row goes away (the FK is set to
-    // SET NULL on cascade, so after the DELETE we'd lose the join
-    // key). Bounded to synced-from-this-account rows so a concurrent
-    // unlink-from-other-provider doesn't wipe an unrelated account's
-    // ratings.
+    // Before the DELETE: the FK's SET NULL would lose the join key.
     sqlx::query("UPDATE series SET user_score = NULL WHERE synced_from_external_account_id = ?")
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(|e| format!("user_score wipe failed: {e}"))?;
 
-    // Drop the custom-list memberships that came from this provider.
-    // Without this, the library page's "All custom lists" dropdown
-    // keeps showing the unlinked account's list names, and a
-    // re-link to a different account inherits stale memberships
-    // until each affected series gets re-synced. Today's only
-    // producer is AL, so unlinking AL effectively clears the table.
+    // Otherwise the library's list filter keeps the old account's lists
+    // and a different account inherits stale memberships.
     if let Some(provider) = provider.as_deref() {
         crate::models::series_custom_lists::clear_for_provider(&mut tx, provider)
             .await
@@ -373,8 +286,7 @@ pub async fn unlink(db: &SqlitePool, id: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// Update the plaintext tokens on an existing row (post-refresh).
-/// Encrypts on the way in so the caller keeps working in plaintext.
+/// Store refreshed tokens (plaintext in, encrypted at rest).
 pub async fn update_tokens(
     db: &SqlitePool,
     id: i64,
@@ -403,10 +315,8 @@ pub async fn update_tokens(
     Ok(())
 }
 
-/// Per-list import preferences, used by the Settings UI and the sync
-/// task. Each field maps 1:1 to a checkbox on the External Accounts
-/// card. Passed in bulk so a partial UI update doesn't produce
-/// arbitrary combinations of "old checkbox on / new checkbox off."
+/// Per-list import preferences, one per checkbox on the account card.
+/// Saved together so a partial update can't mix old and new values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportPreferences {
     pub import_watching: bool,
@@ -417,10 +327,7 @@ pub struct ImportPreferences {
     pub skip_already_watched: bool,
 }
 
-/// #62 — record the count of MAL→AL mapping failures from
-/// the most recent sync. AL syncs always pass `0`. Read by the
-/// Settings → External Accounts page handler to render the
-/// "N series couldn't be mapped to AniList" banner.
+/// Record the last sync's MAL-to-AL mapping failures (AL passes 0).
 pub async fn update_last_sync_deferred_count(
     db: &SqlitePool,
     id: i64,
@@ -435,9 +342,7 @@ pub async fn update_last_sync_deferred_count(
     Ok(())
 }
 
-/// #62 — flip the auth-failure flag. Set to `true` from the
-/// sync engine's auth-rejection branches (AL 401/403, MAL refresh
-/// dead); cleared back to `false` on the next successful tick.
+/// Set or clear [`ExternalAccount::last_sync_auth_failed`].
 pub async fn update_last_sync_auth_failed(
     db: &SqlitePool,
     id: i64,
@@ -452,12 +357,9 @@ pub async fn update_last_sync_auth_failed(
     Ok(())
 }
 
-/// Refresh the `score_format` column. Called from the AL sync path
-/// after each successful `fetch_media_list_collection` so a user
-/// changing their POINT_X preference on AL post-link takes effect on
-/// the next "You: X" badge render. No-op when `score_format` is
-/// empty (treats "AL omitted the field on this response" as "leave
-/// the known-good value alone").
+/// Store the account's current score format, so a change made on AL
+/// after linking reaches the "You: X" badge. Empty (AL omitted the
+/// field) keeps the stored value.
 pub async fn update_score_format(
     db: &SqlitePool,
     id: i64,
@@ -475,15 +377,8 @@ pub async fn update_score_format(
     Ok(())
 }
 
-/// Stamp the watch-list sync cursor(s) after a successful tick.
-/// `list_last_synced_at` is always written. `list_full_resync_at` is
-/// also written when `was_full_sync = true` — the sync engine sets
-/// this on the once-a-week backstop run so the next 6 days fall back
-/// to delta mode.
-///
-/// `now_unix_ts` is taken as a parameter rather than read inside the
-/// function so unit tests can pin a deterministic value without a
-/// clock-injection layer.
+/// Stamp the sync cursors after a successful tick: `list_last_synced_at`
+/// always, `list_full_resync_at` too after a full (weekly backstop) sync.
 pub async fn stamp_list_synced(
     db: &SqlitePool,
     id: i64,
@@ -580,11 +475,9 @@ impl ExternalAccountRaw {
     fn into_plaintext(self) -> Result<ExternalAccount, String> {
         let access_bytes = crypto::decrypt(&self.access_token_encrypted)
             .map_err(|e| format!("decrypt access token: {e}"))?;
-        // Refresh token is allowed to be empty (AL case). Encrypted
-        // empty-plaintext is still an AEAD-tagged blob, so decrypt
-        // returns `Ok(Vec::new())`. An all-zero blob — from a pre-
-        // #62 row that somehow sneaks through, say — would fail the
-        // tag check here and surface as "re-link required."
+        // AL's empty refresh token is stored as an encrypted empty
+        // string (a tagged blob that decrypts to nothing). An empty
+        // column is also read as no token.
         let refresh_bytes = if self.refresh_token_encrypted.is_empty() {
             Vec::new()
         } else {
@@ -666,10 +559,6 @@ mod tests {
         let id = link(&db, sample_mal_request()).await.unwrap();
         let got = get_current(&db).await.unwrap().expect("linked");
         assert_eq!(got.id, id);
-        // The whole point of the crypto layer: plaintext tokens
-        // round-trip cleanly, while the DB-at-rest blob is
-        // ciphertext (verified by the encryption tests in
-        // `services::crypto`).
         assert_eq!(got.access_token, "mal-access-token-xyz");
         assert_eq!(got.refresh_token, "mal-refresh-token-uvw");
         assert_eq!(got.provider, PROVIDER_MAL);
@@ -678,10 +567,6 @@ mod tests {
 
     #[tokio::test]
     async fn link_second_provider_is_rejected_while_first_exists() {
-        // Plan decision #10 — one-at-a-time. A user with AL linked
-        // must unlink before linking MAL, no exception. This
-        // protects against a settings-UI bug that fires two link
-        // calls back-to-back.
         let db = in_memory_pool().await;
         link(&db, sample_anilist_request()).await.unwrap();
         let err = link(&db, sample_mal_request()).await.unwrap_err();
@@ -693,9 +578,6 @@ mod tests {
 
     #[tokio::test]
     async fn link_same_provider_and_user_is_idempotent_and_updates_tokens() {
-        // Re-link of the same account refreshes tokens on the same
-        // row rather than tripping UNIQUE(provider). Matches
-        // decision #8's re-link-same-account idempotence.
         let db = in_memory_pool().await;
         let first_id = link(&db, sample_mal_request()).await.unwrap();
 
@@ -714,8 +596,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_account_whose_tokens_no_longer_decrypt_makes_way_for_a_new_link() {
-        // After a key change the old row can't be read, shown or
-        // unlinked; a new link used to be refused because of it.
+        // After a key change the old row can't be read, so it must not
+        // block a new link.
         let db = in_memory_pool().await;
         link(&db, sample_mal_request()).await.unwrap();
         sqlx::query("UPDATE external_accounts SET access_token_encrypted = x'00', refresh_token_encrypted = x'00'")
@@ -738,9 +620,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_read_during_a_link_leaves_the_linked_account_alone() {
-        // `get_current` errs on a query failure as well as on tokens that
-        // don't decrypt, and the link read either as "stale" and unlinked
-        // a valid account.
+        // A query error is not a decrypt failure: it must not read as
+        // "stale" and unlink a valid account.
         let db = in_memory_pool().await;
         link(&db, sample_mal_request()).await.unwrap();
         // A read failure the narrow `current_row` query doesn't hit.
@@ -761,16 +642,8 @@ mod tests {
 
     #[tokio::test]
     async fn link_same_provider_different_user_id_is_rejected() {
-        // Same-provider-different-user must reach the friendly
-        // "unlink first" error, NOT the cryptic UNIQUE(provider)
-        // constraint string. The narrow `WHERE provider != ?` guard
-        // used to let this case slip past the NOT EXISTS check and
-        // hit the schema constraint at INSERT time, surfacing
-        // "external_accounts INSERT failed: UNIQUE constraint failed"
-        // to the OAuth submit toast — a confusing error for what's
-        // actually "you already linked a different account; unlink
-        // first." The widened guard now catches both same-provider
-        // and cross-provider switches with the same message.
+        // Must reach the friendly "unlink first" error, not the raw
+        // UNIQUE(provider) constraint failure.
         let db = in_memory_pool().await;
         link(&db, sample_mal_request()).await.unwrap();
         let mut other_user = sample_mal_request();
@@ -793,8 +666,6 @@ mod tests {
         unlink(&db, id).await.unwrap();
         assert!(get_current(&db).await.unwrap().is_none());
 
-        // Slot is open — linking MAL now must succeed (one-at-a-time
-        // rule is per "currently linked," not per "ever linked").
         link(&db, sample_mal_request()).await.unwrap();
         assert_eq!(
             get_current(&db).await.unwrap().unwrap().provider,
@@ -839,10 +710,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_preferences_match_the_plan_doc() {
-        // Plan decision baseline: Watching + PTW on by default,
-        // Paused/Dropped/Completed off, skip-already-watched off.
-        // A silent change to the schema defaults would be a
-        // user-visible regression at first-link time — pin them.
+        // Pins the schema defaults a first link starts with.
         let db = in_memory_pool().await;
         link(&db, sample_anilist_request()).await.unwrap();
         let got = get_current(&db).await.unwrap().unwrap();
@@ -883,9 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn stamp_list_synced_delta_after_full_keeps_full_cursor() {
-        // Full sync at T=100, delta at T=500 → list_last_synced_at
-        // bumps to 500, but list_full_resync_at stays at 100 (the
-        // weekly-backstop window is measured from the last full).
+        // The weekly backstop is measured from the last full sync.
         let db = in_memory_pool().await;
         let id = link(&db, sample_anilist_request()).await.unwrap();
         stamp_list_synced(&db, id, 100, true).await.unwrap();
@@ -897,8 +763,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_refresh_token_roundtrips_as_empty_string() {
-        // AL has no refresh token (implicit grant). Schema stores
-        // empty blob; decrypt path short-circuits to empty string.
+        // AL has no refresh token (implicit grant).
         let db = in_memory_pool().await;
         link(&db, sample_anilist_request()).await.unwrap();
         let got = get_current(&db).await.unwrap().unwrap();

@@ -4,13 +4,8 @@
 {% block title %} - Recycle Bin{% endblock %}
 
 {% block content %}
-{# A sub-page of Library (`page` is `library_recycle`): the page toolbar
-   with the page's name and its one page-wide action, then the content
-   at the library grid's left edge (`.subpage`, topbar.css). The
-   toolbar's Empty button keeps its id for recycle.js, which disables
-   it while the bin is empty and rewrites its `.btn-label` while it
-   works. There is no "Back to Library" button: the sidebar is how to
-   get back. #}
+{# recycle.js finds Empty by its id, disables it while the bin is empty
+   and rewrites its `.btn-label` while it works. #}
 <div class="page-toolbar">
     <h2>Recycle Bin</h2>
     {% if enabled %}
@@ -67,8 +62,7 @@
     {% call ui::field("to", for_id = "recycle-filter-to") %}
         <input type="date" name="to" id="recycle-filter-to" value="{{ filter_to }}" onchange="this.form.requestSubmit()">
     {% endcall %}
-    {# Filters submit themselves on change; the button only exists for
-       keyboard users and no-JS. #}
+    {# Filters submit on change. The button is for keyboards and no-JS. #}
     <button type="submit" class="btn btn-secondary recycle-filter-apply">Apply</button>
     {% if !filter_series.is_empty() || !filter_from.is_empty() || !filter_to.is_empty() %}
     <a href="/library/recycle" class="btn btn-secondary">Clear</a>

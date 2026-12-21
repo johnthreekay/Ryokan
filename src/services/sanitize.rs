@@ -1,17 +1,6 @@
-//! `--sanitize-db-for-debug` CLI helper (issue #62).
-//!
-//! Produces a sanitized copy of the SQLite database with every token
-//! and password column blanked out so a user can safely paste their
-//! DB into a bug report. The live DB is never mutated — the copy is
-//! a sibling file; the caller is responsible for deleting it when
-//! done.
-//!
-//! Scope extends beyond the #62-specific `external_accounts` blobs
-//! to every known secret column already in the DB (qBit / Deluge /
-//! Transmission / rtorrent passwords, Jellyfin API key, Sonarr +
-//! Radarr shim API keys). A sanitized DB has to be unconditionally
-//! safe to share; leaving a legacy password plaintext would defeat
-//! the feature for users who joined before #62.
+//! `--sanitize-db-for-debug`: a copy of the database with every secret
+//! blanked, safe to attach to a bug report. The live database is never
+//! touched; the caller deletes the copy when done.
 
 use std::path::Path;
 
@@ -20,15 +9,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use crate::services::crypto::SANITIZED_SENTINEL;
 
-/// Read `live_db` and produce a sanitized copy at `output`. Returns
-/// the number of rows touched across the scrubbed tables so callers
-/// can surface "N OAuth tokens + M config passwords blanked" output.
-///
-/// Implementation: shell-out-free — copies the file, opens a
-/// read-write SqlitePool against the copy, runs UPDATE statements,
-/// closes. Runs inside `tokio::task::spawn_blocking` at the caller
-/// if sync context is inappropriate; this function is async only
-/// because sqlx's query API is.
+/// Copy `live_db` to `output` and scrub the copy. Returns the rows touched
+/// per kind for the CLI's summary.
 pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSummary, String> {
     if !live_db.exists() {
         return Err(format!(
@@ -37,24 +19,11 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
         ));
     }
 
-    // Detect a live SQLite WAL alongside the DB. Ryokan uses
-    // journal_mode=WAL, so a running server has uncommitted writes
-    // sitting in `<db>-wal` that aren't visible to a plain
-    // `fs::copy`. A sanitized copy taken mid-run could miss the
-    // most recent OAuth link, end up with a stale schema_version,
-    // or worst-case land on a torn page boundary. Refuse with a
-    // clear "stop the server first" rather than silently producing
-    // a half-stale dump. The shutdown checkpoint flushes WAL into
-    // the main DB file, so a stopped server has no `-wal` adjacent
-    // (or one of zero size) and this check passes.
-    //
-    // Path derivation: SQLite's WAL filename is the database
-    // filename with a literal `-wal` suffix appended (per the
-    // sqlite docs). `Path::with_extension` would mishandle the
-    // extensionless case (`data/ryokan` → `data/ryokan.db-wal`
-    // instead of the correct `data/ryokan-wal`). Append on the
-    // raw `OsString` so the rule matches exactly regardless of
-    // extension shape.
+    // Refuse while a non-empty `<db>-wal` exists: a running server's
+    // uncommitted writes are not in a plain file copy. A stopped server has
+    // checkpointed the WAL. SQLite names the WAL by appending `-wal` to the
+    // file name, so append to the `OsString` (`with_extension` gets an
+    // extensionless name wrong).
     let mut wal_os = live_db.as_os_str().to_owned();
     wal_os.push("-wal");
     let wal_path = std::path::PathBuf::from(wal_os);
@@ -69,9 +38,7 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
         ));
     }
 
-    // Delete any prior sanitized copy first so a repeat run doesn't
-    // silently update a stale file under a SQLite write lock from a
-    // prior aborted run.
+    // A stale copy from an aborted run is replaced, never updated in place.
     if output.exists() {
         std::fs::remove_file(output)
             .map_err(|e| format!("could not remove stale {}: {}", output.display(), e))?;
@@ -85,12 +52,9 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
         )
     })?;
 
-    // `filename` rather than a formatted URL: sqlx percent-decodes a
-    // URL's path, so a data dir holding `%` or `?` opened the wrong file.
-    // The copy is thrown away if anything fails, so it needs no journal
-    // on disk and no fsync. With both, and a commit per changed row, a
-    // database holding 30k RSS rows took minutes to scrub, with the
-    // backup lock held the whole time.
+    // `filename`, not a formatted URL: sqlx percent-decodes a URL's path. The
+    // copy is thrown away on failure, so it needs no on-disk journal and no
+    // fsync; with them a large RSS table took minutes to scrub.
     let options = SqliteConnectOptions::new()
         .filename(output)
         .journal_mode(SqliteJournalMode::Memory)
@@ -101,18 +65,13 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
         .await
         .map_err(|e| format!("open sanitized copy: {e}"))?;
 
-    // Run migrations on the copy. Pre-#62 DBs don't have the
-    // `external_accounts` table yet, but the CLI still needs to
-    // produce a valid sanitized output against them (otherwise
-    // users on an older install can't generate a safe debug dump).
-    // Migrations are idempotent; running them against the copy is
-    // a no-op when the schema is already current.
+    // Migrate the copy so an old database has every table the scrub names.
     crate::models::migrate(&pool)
         .await
         .map_err(|e| format!("migrate sanitized copy: {e}"))?;
 
     let sentinel: &[u8] = SANITIZED_SENTINEL;
-    // `external_accounts` tokens — the primary #62 concern.
+    // `external_accounts` OAuth tokens.
     let ext_rows = sqlx::query(
         "UPDATE external_accounts
             SET access_token_encrypted = ?,
@@ -125,10 +84,8 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
     .map_err(|e| format!("scrub external_accounts: {e}"))?
     .rows_affected();
 
-    // Config-row secrets — plaintext columns that predate #62. All
-    // null-safe UPDATEs: coalesce through NULL → empty so an unused
-    // column stays empty rather than reading "[REDACTED]" in a DB
-    // where it was never set.
+    // Config secrets. An empty column stays empty rather than reading
+    // "[REDACTED]" where nothing was ever set.
     let cfg_rows = sqlx::query(
         "UPDATE config
             SET qbit_pass = CASE WHEN qbit_pass = '' THEN '' ELSE '[REDACTED]' END,
@@ -146,10 +103,8 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
     .map_err(|e| format!("scrub config secrets: {e}"))?
     .rows_affected();
 
-    // Per-row secrets that live outside `config`: torznab/newznab API
-    // keys, download-client passwords, and the scoped API keys (#114).
-    // `api_keys.key` is UNIQUE, so the rowid keeps the placeholders
-    // distinct.
+    // Per-row secrets outside `config`. `api_keys.key` is UNIQUE, so the rowid
+    // keeps the placeholders distinct.
     let indexer_rows = sqlx::query(
         "UPDATE indexers SET api_key = CASE WHEN api_key = '' THEN '' ELSE '[REDACTED]' END",
     )
@@ -171,30 +126,22 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
         .map_err(|e| format!("scrub api_keys: {e}"))?
         .rows_affected();
 
-    // URLs that can carry credentials: a grab's recorded download link
-    // (`?apikey=` on every torznab/newznab release, kept so Restore can
-    // re-add it), a direct feed's address, and every link the RSS sync
-    // has seen. The passkey can sit in the path too (AnimeBytes-style
-    // `/feed/<passkey>`), so only scheme and host survive (`redact_url`).
-    // A feed's URL is UNIQUE, and two feeds on one host (two uploaders'
-    // Nyaa feeds) redact to the same value, so those keep their row id.
+    // URLs that can carry credentials: a grab's download link (`?apikey=`), a
+    // direct feed's address, and every link RSS has seen. A passkey can sit
+    // in the path too, so only scheme and host survive (`redact_url`). A
+    // feed's URL is UNIQUE and two feeds on one host redact alike, so those
+    // keep their row id.
     let mut url_rows =
         redact_url_column(&pool, "grabbed_torrents", "source_url", false, redact_url).await?
             + redact_url_column(&pool, "direct_rss_feeds", "url", true, redact_url).await?
             + redact_url_column(&pool, "rss_seen", "link", false, redact_url).await?
             + redact_item_keys(&pool).await?;
 
-    // The addresses the admin typed can carry a credential too: a
-    // torznab URL with its `?apikey=` pasted in whole (the form's own
-    // key field is scrubbed above, the URL was not), and a download
-    // client or Jellyfin address written `http://user:password@host`
-    // or with `?api_key=`. An indexer's URL is a tracker's own and can
-    // hold a key in the path like a feed's, so it gets the same
-    // scheme-and-host cut; a client or Jellyfin address keeps its path
-    // (`/sabnzbd`, `/transmission/rpc`), which is what a bug report
-    // about a wrong address needs, and loses only where a credential
-    // goes. The four legacy `config` client addresses are the same
-    // strings from before `download_clients`.
+    // Addresses the admin typed can hold a credential too (an indexer URL
+    // with `?apikey=` pasted in, `http://user:password@host`). An indexer URL
+    // gets the scheme-and-host cut. A client or Jellyfin address keeps its
+    // path (`/sabnzbd`, `/transmission/rpc`), which a bug report about a wrong
+    // address needs, and loses only where a credential goes.
     url_rows += redact_url_column(&pool, "indexers", "url", false, redact_url).await?;
     for (table, column) in [
         ("download_clients", "url"),
@@ -207,9 +154,8 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
         url_rows += redact_url_column(&pool, table, column, false, strip_url_credentials).await?;
     }
 
-    // Notification providers: the Discord webhook URL carries its token,
-    // a generic webhook its URL, HMAC secret and custom headers
-    // (`Authorization: Bearer ...`). Restored, they simply can't send.
+    // Notification providers: a Discord URL carries its token, a webhook its
+    // URL, HMAC secret and headers. Restored, they simply can't send.
     let notification_rows = sqlx::query(
         "UPDATE notification_providers SET config_json = json_replace( \
              config_json, '$.url', '[REDACTED]', '$.webhook_url', '[REDACTED]', \
@@ -235,11 +181,8 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
     // Log text: any URL or `apikey=` value in a message or detail.
     let log_rows = scrub_logs(&pool).await?;
 
-    // `sessions.token` — cookie values double as DB session keys.
-    // A sanitized DB handed to someone else shouldn't let them log
-    // in as the user. `token` is the PRIMARY KEY, so using a
-    // constant literal would UNIQUE-fail across multiple sessions;
-    // append the rowid for distinctness.
+    // Session tokens are cookies. `token` is the PRIMARY KEY, so the rowid
+    // keeps the placeholders distinct.
     let session_rows =
         sqlx::query("UPDATE sessions SET token = '[REDACTED-session-' || rowid || ']'")
             .execute(&pool)
@@ -247,19 +190,15 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
             .map_err(|e| format!("scrub sessions: {e}"))?
             .rows_affected();
 
-    // `users.password_hash` — bcrypt is computationally hard to
-    // reverse but still a non-zero information leak. A determined
-    // attacker with leaked bcrypt hashes can run offline dictionary
-    // attacks at ~10 guesses/sec per cost-10 hash.
+    // Bcrypt hashes still allow an offline dictionary attack.
     let user_rows = sqlx::query("UPDATE users SET password_hash = '[REDACTED]'")
         .execute(&pool)
         .await
         .map_err(|e| format!("scrub users: {e}"))?
         .rows_affected();
 
-    // UPDATE leaves the old values in free pages (the bundled SQLite is
-    // built without SECURE_DELETE), where anyone reading the file can
-    // still find them. VACUUM rewrites the file without the free pages.
+    // UPDATE leaves old values in free pages (the bundled SQLite has no
+    // SECURE_DELETE). VACUUM rewrites the file without them.
     sqlx::query("VACUUM")
         .execute(&pool)
         .await
@@ -373,14 +312,10 @@ pub fn redact_url(raw: &str) -> String {
     "[redacted]".to_string()
 }
 
-/// A connection address the admin typed (a download client's, the
-/// Jellyfin server's) without the places a credential can sit: the
-/// `user:password@` part, the query (`?apikey=`) and the fragment.
-/// Scheme, host, port and path stay, and an address with none of the
-/// three comes back as typed. An address written without a scheme
-/// (`nas:8096/jellyfin`, as the Jellyfin field accepts) is read as one
-/// and comes back without one; anything that still does not read as
-/// an address becomes `[redacted]`.
+/// A connection address the admin typed with the `user:password@` part,
+/// the query and the fragment removed. Scheme, host, port and path stay.
+/// An address without a scheme (`nas:8096/jellyfin`) comes back without
+/// one. Anything that does not read as an address becomes `[redacted]`.
 pub fn strip_url_credentials(raw: &str) -> String {
     /// `None` when `url` is not an http(s) address; `Some(None)` when
     /// it is one with nothing to take out.
@@ -395,8 +330,7 @@ pub fn strip_url_credentials(raw: &str) -> String {
         {
             return Some(None);
         }
-        // Both setters only fail for a URL with no host, which an
-        // http(s) URL always has.
+        // Both setters fail only for a URL with no host.
         url.set_username("").ok()?;
         url.set_password(None).ok()?;
         url.set_query(None);
@@ -423,11 +357,9 @@ pub fn strip_url_credentials(raw: &str) -> String {
     }
 }
 
-/// Run `redact` ([`redact_url`], or [`strip_url_credentials`] for an
-/// address whose path is worth keeping) over `table.column`, skipping
-/// rows already blank. A missing table or column (an old database)
-/// counts as nothing to do. A `unique` column gets [`row_tagged`]
-/// values, since two URLs on one host redact to the same string.
+/// Run `redact` over `table.column`, skipping blank rows. A missing table
+/// or column (an old database) counts as nothing to do. A `unique` column
+/// gets [`row_tagged`] values, since two URLs on one host redact alike.
 async fn redact_url_column(
     pool: &SqlitePool,
     table: &str,
@@ -445,7 +377,7 @@ async fn redact_url_column(
         Ok(rows) => rows,
         Err(_) => return Ok(0),
     };
-    // One transaction: a commit per row is most of the run's time.
+    // One transaction: a commit per row dominates the run time.
     let mut tx = pool
         .begin()
         .await
@@ -480,11 +412,9 @@ fn row_tagged(redacted: &str, rowid: i64) -> String {
     format!("{redacted}#{rowid}")
 }
 
-/// The RSS dedup keys. An item with no info-hash is keyed by its guid,
-/// else its link (`rss::feed::build_item_key`), and private trackers put
-/// the passkey in both. The key is UNIQUE, so a changed one is
-/// [`row_tagged`]. Restored, those items read as unseen, the same as
-/// any item whose link was redacted.
+/// The RSS dedup keys. Without an info-hash an item is keyed by guid, else
+/// link (`rss::feed::build_item_key`), and private trackers put the passkey
+/// in both. The key is UNIQUE, so a changed one is [`row_tagged`].
 async fn redact_item_keys(pool: &SqlitePool) -> Result<u64, String> {
     let rows: Vec<(i64, String)> = match sqlx::query_as(
         "SELECT rowid, item_key FROM rss_seen \
@@ -496,7 +426,7 @@ async fn redact_item_keys(pool: &SqlitePool) -> Result<u64, String> {
         Ok(rows) => rows,
         Err(_) => return Ok(0),
     };
-    // One transaction: a commit per row is most of the run's time.
+    // One transaction: a commit per row dominates the run time.
     let mut tx = pool
         .begin()
         .await
@@ -504,8 +434,8 @@ async fn redact_item_keys(pool: &SqlitePool) -> Result<u64, String> {
     let mut changed = 0;
     for (rowid, key) in rows {
         let (prefix, value) = key.split_at(5);
-        // A link is a URL; a guid is often an opaque id, and only a URL
-        // or `passkey=`-style text inside it is taken out.
+        // A link is a URL. A guid is often an opaque id: only a URL or
+        // `passkey=`-style text inside it is taken out.
         let redacted = if prefix == "link:" {
             redact_url(value)
         } else {
@@ -562,7 +492,7 @@ async fn scrub_logs(pool: &SqlitePool) -> Result<u64, String> {
             Ok(rows) => rows,
             Err(_) => return Ok(0),
         };
-    // One transaction: a commit per row is most of the run's time.
+    // One transaction: a commit per row dominates the run time.
     let mut tx = pool.begin().await.map_err(|e| format!("scrub logs: {e}"))?;
     let mut changed = 0;
     for (id, message, detail) in rows {
@@ -582,34 +512,27 @@ async fn scrub_logs(pool: &SqlitePool) -> Result<u64, String> {
     Ok(changed)
 }
 
-/// True for a value [`run_sanitize`] wrote in place of a secret
-/// (`[REDACTED]`, `[REDACTED-key-N]`, ...). Key checks treat it as "no
-/// key": restoring a sanitized backup used to leave `[REDACTED]` working
-/// as the Sonarr / Radarr / autobrr key.
+/// True for a placeholder [`run_sanitize`] wrote (`[REDACTED]`,
+/// `[REDACTED-key-N]`, ...). Key checks treat it as "no key", so a restored
+/// sanitized backup can't use `[REDACTED]` as a Sonarr / Radarr / autobrr key.
 pub fn is_placeholder(value: &str) -> bool {
     value.trim_start().starts_with("[REDACTED")
 }
 
-/// Take a sanitized backup's placeholders out of a database that is
-/// being restored, so none of them can act as a credential:
-/// - scoped API keys are deleted (`key` is UNIQUE, and new keys are
-///   needed anyway);
-/// - users are deleted, since their hash is gone and nobody could log
-///   in; with no user the first page load is `/setup`;
-/// - linked accounts holding the sanitize sentinel are deleted, since
-///   they can't be decrypted, shown, or unlinked;
-/// - sessions are deleted (restore does that for every archive);
+/// Take a sanitized backup's placeholders out of a database being
+/// restored, so none can act as a credential:
+/// - scoped API keys are deleted (new keys are needed anyway);
+/// - users are deleted (their hash is gone), so the first load is `/setup`;
+/// - linked accounts holding the sanitize sentinel are deleted, since they
+///   can't be decrypted, shown or unlinked;
+/// - sessions are deleted;
 /// - every other text column still holding a placeholder becomes `""`.
 ///
-/// Table and column names come from the archive, so they are quoted as
-/// identifiers, never spliced raw.
+/// Table and column names come from the archive, so they are quoted.
 pub(crate) async fn clear_placeholders(pool: &SqlitePool) -> Result<(), String> {
-    // Sessions go first. `sessions.user_id` references `users` with no
-    // ON DELETE action, and backups sanitized before every snapshot
-    // dropped its sessions still hold `[REDACTED-session-N]` rows: the
-    // users delete failed on the foreign key, the error was ignored,
-    // and the loop below emptied the hash, leaving a login page that no
-    // password opens. Each table may be missing from an old backup, but
+    // Sessions first: `sessions.user_id` references `users` with no ON DELETE
+    // action, so a leftover `[REDACTED-session-N]` row blocks the users
+    // delete and leaves a login no password opens. A missing table is fine;
     // any other failure stops the restore.
     delete_unless_table_missing(pool, "DELETE FROM sessions").await?;
     delete_unless_table_missing(pool, "DELETE FROM api_keys WHERE key LIKE '[REDACTED%'").await?;
@@ -653,10 +576,9 @@ pub(crate) async fn clear_placeholders(pool: &SqlitePool) -> Result<(), String> 
     Ok(())
 }
 
-/// Run a `DELETE`, treating a table the database doesn't have as
-/// nothing to delete. Any other error (a foreign key that blocks the
-/// delete, a damaged table) is returned: a purge that silently did
-/// nothing is how a restored database kept a login it shouldn't have.
+/// Run a `DELETE`, treating a missing table as nothing to delete. Any other
+/// error is returned: a purge that silently did nothing keeps a login it
+/// shouldn't.
 pub(crate) async fn delete_unless_table_missing(
     pool: &SqlitePool,
     sql: &'static str,
@@ -703,7 +625,7 @@ mod tests {
 
     #[test]
     fn strip_url_credentials_keeps_the_address_and_drops_what_authenticates() {
-        // Dogfood a7: these are the shapes that survived a sanitize.
+        // Shapes that once survived a sanitize.
         for (raw, clean) in [
             ("http://admin:hunter2@qbit:8080/", "http://qbit:8080/"),
             (
@@ -732,9 +654,8 @@ mod tests {
 
     #[tokio::test]
     async fn sanitize_scrubs_credentials_typed_into_connection_urls() {
-        // Dogfood a7. The password and key columns were blanked while
-        // the same secrets, pasted into the address field beside them,
-        // went out in the "safe to share" file.
+        // The secrets pasted into the address fields must go too, not only the
+        // password and key columns beside them.
         let dir = tmpdir();
         let live = dir.join("live.db");
         seed_live_db(&live).await;
@@ -854,10 +775,8 @@ mod tests {
 
     #[tokio::test]
     async fn clear_placeholders_removes_users_that_still_have_redacted_sessions() {
-        // Backups sanitized before every snapshot dropped its sessions
-        // carry the admin's session as `[REDACTED-session-N]`. Its
-        // foreign key blocked the users delete, and the user stayed with
-        // an emptied hash: a login page no password opens.
+        // An old sanitized backup's `[REDACTED-session-N]` row must not block
+        // the users delete through its foreign key.
         let pool = crate::test_support::in_memory_pool().await;
         sqlx::query("INSERT INTO users (username, password_hash) VALUES ('admin', '[REDACTED]')")
             .execute(&pool)
@@ -886,9 +805,8 @@ mod tests {
 
     #[tokio::test]
     async fn clear_placeholders_reports_a_delete_that_fails() {
-        // A table holding a foreign key into `sessions` blocks the purge.
-        // The error used to be ignored, so the restore went ahead with
-        // the session still valid.
+        // A table with a foreign key into `sessions` blocks the purge, and the
+        // restore must fail rather than keep the session.
         let pool = crate::test_support::in_memory_pool().await;
         sqlx::query("INSERT INTO users (username, password_hash) VALUES ('admin', 'h')")
             .execute(&pool)
@@ -907,10 +825,8 @@ mod tests {
 
     #[tokio::test]
     async fn sanitize_keeps_unique_columns_unique_and_scrubs_rss_keys() {
-        // Two uploaders' Nyaa feeds share a host, so both redacted to
-        // `https://nyaa.si/[redacted]` and the UNIQUE `url` failed the
-        // whole sanitize. Private trackers also put the passkey in the
-        // RSS dedup key (`link:<url>`, or a guid that is a URL).
+        // Two feeds on one host redact alike and must not fail the UNIQUE `url`.
+        // Private trackers also put the passkey in the RSS dedup key.
         let dir = tmpdir();
         let live = dir.join("live.db");
         seed_live_db(&live).await;
@@ -995,7 +911,6 @@ mod tests {
         let pool = SqlitePool::connect(&url).await.unwrap();
         crate::models::migrate(&pool).await.unwrap();
 
-        // Insert a config row with a password + API key populated.
         sqlx::query(
             "INSERT INTO config (id, qbit_pass, jellyfin_api_key)
              VALUES (1, 'topsecret-qbit', 'jf-key-abc') ON CONFLICT(id) DO NOTHING",
@@ -1004,7 +919,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Seed one user + session.
         sqlx::query("INSERT INTO users (username, password_hash) VALUES (?, ?)")
             .bind("admin")
             .bind("$2b$10$abcdefghijklmnopqrstuv")
@@ -1060,8 +974,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Seed an external_accounts row via the real model helper so
-        // the encrypted blobs match the live encrypt() output shape.
+        // Seed through the real model helper so the blobs have the live shape.
         crate::models::external_accounts::link(
             &pool,
             crate::models::external_accounts::LinkRequest {
@@ -1082,8 +995,7 @@ mod tests {
 
     #[tokio::test]
     async fn sanitize_leaves_live_db_untouched() {
-        // The live DB file must not be mutated — users running the
-        // CLI on a production install still have tokens afterward.
+        // The live DB must not be mutated.
         let dir = tmpdir();
         let live = dir.join("live.db");
         seed_live_db(&live).await;
@@ -1092,13 +1004,9 @@ mod tests {
         let out = dir.join("sanitized.db");
         run_sanitize(&live, &out).await.unwrap();
 
-        // Live DB size shouldn't change (the model is copy-before-
-        // mutate). If we ever start mutating in place, the size /
-        // mtime change would break this.
         let post_len = fs::metadata(&live).unwrap().len();
         assert_eq!(pre_len, post_len, "live DB must not be mutated");
 
-        // Verify: live DB still has the plaintext config secret.
         let url = format!("sqlite://{}?mode=ro", live.display());
         let pool = SqlitePool::connect(&url).await.unwrap();
         let qbit_pass: String = sqlx::query_scalar("SELECT qbit_pass FROM config WHERE id = 1")
@@ -1266,8 +1174,6 @@ mod tests {
             .unwrap();
         assert_eq!(hash, "[REDACTED]");
 
-        // external_accounts blobs become the SANITIZED_SENTINEL byte
-        // string. Reading them raw confirms the UPDATE landed.
         let access_blob: Vec<u8> =
             sqlx::query_scalar("SELECT access_token_encrypted FROM external_accounts LIMIT 1")
                 .fetch_one(&pool)
@@ -1287,16 +1193,12 @@ mod tests {
 
     #[tokio::test]
     async fn sanitize_skips_empty_fields_instead_of_marking_redacted() {
-        // An empty config field means the user never configured that
-        // integration. The sanitized output should keep the field
-        // empty — reading "[REDACTED]" where a field was always blank
-        // would mislead a bug reporter.
+        // A never-configured field stays empty rather than reading "[REDACTED]".
         let dir = tmpdir();
         let live = dir.join("live.db");
         let url = format!("sqlite://{}?mode=rwc", live.display());
         let pool = SqlitePool::connect(&url).await.unwrap();
         crate::models::migrate(&pool).await.unwrap();
-        // Default config row has empty strings across secret columns.
         sqlx::query("INSERT INTO config (id) VALUES (1) ON CONFLICT(id) DO NOTHING")
             .execute(&pool)
             .await
@@ -1332,16 +1234,12 @@ mod tests {
 
     #[tokio::test]
     async fn sanitize_overwrites_stale_output_on_rerun() {
-        // Running the CLI twice in a row should produce a valid
-        // sanitized output on the second run. Previously a stale
-        // output file + SQLite lock could leave the second run with
-        // a corrupted file.
+        // A second run over a stale output file must succeed.
         let dir = tmpdir();
         let live = dir.join("live.db");
         seed_live_db(&live).await;
         let out = dir.join("sanitized.db");
         run_sanitize(&live, &out).await.unwrap();
-        // Second run — must not error.
         run_sanitize(&live, &out).await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

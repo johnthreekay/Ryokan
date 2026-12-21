@@ -256,7 +256,7 @@ mod tests {
         );
         assert_eq!(
             read(
-                "[Some-Stuffs] Pocket Monsters (2023) 154 (1080p)",
+                "[Some-Stuffs] Pocket Monsters (2023) 154 (1080p) [2FA35F60]",
                 &["Pocket Monsters (2023)"]
             ),
             [154]
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(read("[EA]Oshi_no_Ko_05_[1080p]", &["[Oshi no Ko]"]), [5]);
         assert_eq!(
             read(
-                "[Some-Stuffs] Pocket Monsters (2023) 154 (1080p)",
+                "[Some-Stuffs] Pocket Monsters (2023) 154 (1080p) [2FA35F60]",
                 &["Pocket Monsters (2023)"]
             ),
             [154]

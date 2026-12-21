@@ -1,67 +1,46 @@
-# Weekly cargo-mutants regression tracker.
+# Weekly cargo-mutants regression tracker: a curated file subset,
+# diffed against last week's baseline (in the Actions cache). The report
+# goes to the step summary; an issue opens only when a mutant caught last
+# week is missed now. Too slow to gate PRs.
 #
-# Runs cargo-mutants against a curated subset of high-value files and
-# diffs the result against last week's baseline (stored in the GitHub
-# Actions cache). Posts the report to the workflow step summary on
-# every run; opens an issue ONLY when a regression is detected (a
-# previously-caught mutant is now missed).
+# Sharded because a hosted job caps at 6 hours and the subset runs at
+# about 30 mutants an hour (each is a rebuild plus the full nextest run).
+# Round-robin over 8 shards, merged before the diff. Each shard runs its
+# own unmutated baseline, so the test timeout derives from the runner's
+# real test time.
 #
-# This is the deliberate "regression-detection only" tier. The full
-# 7785-mutant audit is too slow for any cadence; per-file targeted
-# runs are what we already do during active test development. This
-# workflow's job is to catch the "someone added a function and didn't
-# pin its branches" / "someone deleted a test that was the only thing
-# pinning a mutation" failure modes between active sessions.
-#
-# Why shards: a GitHub-hosted job is capped at 6 hours, and the
-# curated subset (~960 mutants) runs at roughly 30 mutants an hour on
-# ubuntu-latest with two jobs (every mutant is an incremental rebuild
-# plus the full nextest suite). Eighteen weekly runs in a row were
-# cancelled at the cap with a third of the mutants done. The matrix
-# below splits the mutants round-robin across 8 shards (~120 each,
-# about 4 hours per shard), and a second job merges the shards'
-# `mutants.out` files before the baseline diff. Each shard runs its own
-# unmutated baseline, so the per-mutant test timeout stays auto-derived
-# from the runner's real test time rather than a guessed constant.
-#
-# `release_title/rules.rs` (about 850 mutants on its own) stays out: it
-# would push every shard past the cap, and the corpus snapshot test
-# (`release_title::corpus`) fails on any change to a title's reading.
-#
-# Per-PR mutation gating is NOT viable. Weekly cron is the right
-# cadence; manual `workflow_dispatch` is available for ad-hoc runs.
+# `release_title/rules.rs` (about 850 mutants) stays out: it would push
+# every shard past the cap, and the corpus snapshot test already fails
+# on any change to a title's reading.
 
 name: Mutation testing (weekly)
 
 on:
   schedule:
-    # Sunday 03:17 UTC — off the hour to avoid scheduler contention.
+    # Off the hour to avoid scheduler contention.
     - cron: '17 3 * * 0'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Don't queue overlapping runs. If the previous run hasn't finished
-# (rare, given weekly cadence), the new one waits.
 concurrency:
   group: mutants-weekly
   cancel-in-progress: false
 
 env:
-  # The shard count. Must match the matrix below.
+  # Must match the matrix below.
   SHARDS: 8
 
 jobs:
   shard:
     name: shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    # GH-hosted jobs cap at 6h. A shard is ~90 mutants, about 3h at
-    # the measured rate; the timeout leaves room for a slow week.
+    # Under the 6h cap, with room for a slow week.
     timeout-minutes: 350
     strategy:
-      # A shard that dies must not cancel the others: the merge job
-      # still reports what finished, it just does not save a baseline.
+      # A dead shard must not cancel the others: the report still covers
+      # what finished, it just saves no baseline.
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
@@ -74,29 +53,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Distinct cache key from rust.yml so the test profile
-          # (opt-level=1 deps) doesn't fight with verify-pass cache.
-          # Shared across shards: the first one to finish saves it.
+          # Apart from rust.yml's cache. Shared across shards.
           key: mutants-weekly
 
-      # Both binaries via prebuilt-action (avoids the ~2 min build).
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest,cargo-mutants
 
-      # The curated subset. These are the files where targeted
-      # mutation work has produced the highest catch rates and where
-      # regression detection is most useful. Skip the big network-
-      # dependent ones (rss/mod.rs at 309 mutants, auto_search/mod.rs
-      # at 300+) — those need their own session-sized runs.
+      # The large network-bound files (rss, auto_search) are left out.
       #
-      # Exit codes: 0 all caught, 2 missed mutants, 3 timeouts; those
-      # mean the run completed and the output files are the result
-      # (unviable mutants do not change the code). Anything else must
-      # fail the shard so the merge job knows not to trust the week's
-      # numbers: 1 is a usage error, 4 means the unmutated baseline
-      # tests failed and no mutant was tested, so the shard's files are
-      # empty rather than a result.
+      # Exit 0 (all caught), 2 (missed) and 3 (timeouts) are completed
+      # runs. Anything else fails the shard so its numbers aren't
+      # trusted: 1 is a usage error, 4 means the unmutated tests failed
+      # and nothing was tested.
       - name: Run cargo-mutants shard ${{ matrix.shard }}/${{ env.SHARDS }}
         run: |
           set +e
@@ -125,9 +94,7 @@ jobs:
             printf '%s: %s\n' "$f" "$(wc -l < "mutants.out/$f.txt")"
           done
 
-      # Partial output from a shard that timed out is still worth
-      # merging (the summary shows what finished); the merge job only
-      # withholds the baseline save in that case.
+      # Partial output is still merged into the summary.
       - name: Upload shard output
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -144,13 +111,12 @@ jobs:
   report:
     name: merge and report
     needs: shard
-    # Run even when a shard failed or timed out, so the summary says
-    # what happened instead of the week silently producing nothing.
+    # Also after a failed shard, so the summary says what happened.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Only this job opens issues; the shards run third-party actions
-    # (toolchain, cache, tool installs) and keep a read-only token.
+    # Only this job may open issues: the shards run third-party actions
+    # and keep a read-only token.
     permissions:
       contents: read
       issues: write
@@ -163,9 +129,7 @@ jobs:
           pattern: mutants-shard-*
           path: shards
 
-      # One `mutants.out/` from the shards, in the layout
-      # `scripts/mutants-weekly.sh` reads. Round-robin sharding makes
-      # every mutant appear in exactly one shard, so the files simply
+      # Round-robin puts each mutant in exactly one shard, so the files
       # concatenate.
       - name: Merge shard outputs
         run: |
@@ -178,10 +142,7 @@ jobs:
           done
           echo "shards present: $(ls -d shards/mutants-shard-* | wc -l) of ${SHARDS}"
 
-      # Restore last week's baseline. The save step at the bottom
-      # uses a unique key per run-id; this restore matches via prefix
-      # so the most recent saved baseline wins. First run finds
-      # nothing and the script handles the missing-baseline case.
+      # Saved under a key per run; the prefix match restores the newest.
       - name: Restore previous baseline
         id: restore-baseline
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -212,9 +173,7 @@ jobs:
             } > mutants-report.partial.md
             mv mutants-report.partial.md mutants-report.md
           fi
-          # The script writes the next baseline regardless of
-          # regression status — overwrite the input so the cache save
-          # step picks up the fresh snapshot.
+          # The cache save step saves this path.
           if [ -f mutants.baseline.next.json ]; then
             mv mutants.baseline.next.json mutants.baseline.json
           fi
@@ -233,14 +192,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Save the new baseline, but only from a complete run whose
-      # report finished (the script exits 0 or 1): a partial snapshot
-      # would make every unfinished mutant look "new" next week, and an
-      # empty run (3) or a crash leaves last week's baseline in place. Unique key per run so we never miss the save
-      # (cache@v4 doesn't overwrite on key-hit). Restoration on the
-      # next run uses the prefix `mutants-baseline-v1-` to match
-      # whichever entry is most recent. GH evicts unmatched-prefix
-      # cache entries after 7 days of no access.
+      # Only from a complete run whose report finished (exit 0 or 1): a
+      # partial snapshot would make every unfinished mutant look new next
+      # week. The key is unique per run because a cache entry is never
+      # overwritten.
       - name: Save baseline for next run
         if: needs.shard.result == 'success' && (steps.report.outputs.regression == '0' || steps.report.outputs.regression == '1')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

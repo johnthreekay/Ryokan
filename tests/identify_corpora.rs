@@ -116,12 +116,10 @@ fn vendored_franchises_are_well_formed() {
     assert!(labeled >= 24_000, "{labeled} labeled titles");
 }
 
-/// What `identify` made of one labeled title, as each entry would judge
-/// it were it the library series: the label's own entries, then the
-/// relatives on their franchises' main chains. Only entries the title
-/// names are judged: the automatic gate takes a release only when it
-/// names the series verbatim (one of its titles, normalized, inside the
-/// normalized release title), and `identify` runs after that.
+/// What `identify` made of one labeled title, judged as each entry would
+/// were it the library series: the label's entries, then the relatives
+/// on their main chains. Only entries the title names are judged, since
+/// the automatic gate requires a verbatim name before `identify` runs.
 struct Judged {
     title: String,
     label: Vec<i64>,
@@ -349,11 +347,10 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
         .join(", ")
 }
 
-/// The corpus through `identify`, held to its numbers. When a change
-/// moves one: if it improved, tighten the limit; if it is a deliberate
-/// trade, loosen it and say why in the commit. The snapshot lists every
-/// missed, wrong and tied title, grouped by what happened, so a moved
-/// number shows the titles that moved.
+/// The corpus through `identify`, held to its numbers. A change that
+/// improves one tightens the limit; a deliberate trade loosens it with
+/// the reason in the commit. The snapshot lists every missed, wrong and
+/// tied title, so a moved number shows which titles moved.
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
     const RECOGNIZED_MIN: usize = 16_144;

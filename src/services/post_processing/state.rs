@@ -1,10 +1,6 @@
-//! Lifecycle + classification-gap scanning for the post-processing loop.
-//!
-//! `grab_is_stale` drives the age-based failure sweep, `fallback_ep_offset`
-//! picks between absolute and relative episode numbering for SubsPlease-style
-//! releases (issue #30), and the `scan_*_for_unclassified` family surfaces
-//! episodes whose quality-tag row is missing so the UI can prompt a
-//! classifier re-run.
+//! Grab age checks, the absolute-or-relative episode offset for an import,
+//! and the classify scan that writes tag rows for library files missing a
+//! confident one.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -30,30 +26,21 @@ pub fn grab_is_stale(grabbed_at: &str, max_age_secs: i64) -> bool {
     sqlite_age_secs(grabbed_at).is_some_and(|elapsed| elapsed > max_age_secs)
 }
 
-/// [`fallback_ep_offset`], except when the grab's own episode list
-/// settles a number that could be read both ways. A sequel longer than
-/// everything before it makes the numbers past `cumulative_prior_episodes`
-/// ambiguous: after an 11-episode first season, `- 12` is either the
-/// sequel's own E12 or absolute 12 (its E01). Auto-search grabs it as
-/// E12 (`auto_search::episode_match` accepts the relative number), so
-/// reading it as absolute filed it over E01, recycling the real E01,
-/// and E12 stayed wanted to be grabbed again. When the grab claims the
-/// relative reading and not the absolute one, the relative one wins;
-/// with no claim, or both, the absolute rule stands as before.
+/// [`fallback_ep_offset`], except when the grab's own episode list settles
+/// a number that reads both ways. In a sequel longer than everything before
+/// it, `- 12` after an 11-episode first season is either the sequel's E12 or
+/// absolute 12 (its E01), and auto-search grabs it as E12. When the grab
+/// claims the relative number and not the absolute one, relative wins.
 ///
-/// The relative reading also has to be an episode of the series:
-/// `raw_ep_num` at most `episode_count` (0 = unknown). A grab read off
-/// a title (the Search page, an RSS or autobrr grab of a series with no
-/// count) records the title's own number, so `- 60` after 59 prior
-/// episodes is claimed as `[60]` and would otherwise land as E60 of a
-/// 12-episode sequel. An unknown count keeps the absolute rule (#30).
+/// The relative reading must also be an episode of the series (`raw_ep_num`
+/// at most `episode_count`, 0 = unknown): a grab read off a title records
+/// the title's own number, so `- 60` after 59 prior episodes is claimed as
+/// `[60]` and must not land as E60 of a 12-episode sequel. An unknown count
+/// keeps the absolute rule.
 ///
-/// That is `Reading::Either`. A series with one reading (#303) needs no
-/// claim to settle anything: a split part reads every bare number as
-/// absolute (its `- 01` comes out as episode 0, an earlier part's), and
-/// AniList numbering never subtracts. A grab row written before the
-/// reading existed (`- 06` claimed as `[6]` for a split part) is filed
-/// where the number really belongs.
+/// This applies to `Reading::Either` only. `Absolute` and `Relative` need no
+/// claim, so a stale grab list is ignored and the number filed where it
+/// belongs.
 pub(crate) fn claimed_ep_offset(
     raw_ep_num: i32,
     numbering: impl Into<Numbering>,
@@ -86,11 +73,7 @@ pub(crate) fn fallback_ep_offset(raw_ep_num: i32, cumulative_prior_episodes: i32
     }
 }
 
-/// Per-series derived state used during an import. Built once per target
-/// series_id on demand inside [`import_torrent`] so a multi-series batch
-/// grab doesn't re-fetch the same rows or re-create the same directories
-/// for every file. The single-series case fills exactly one entry; a
-
+/// Counts from one classify scan.
 #[derive(Default)]
 pub struct LibraryClassifyReport {
     pub series_scanned: usize,
@@ -100,10 +83,7 @@ pub struct LibraryClassifyReport {
 }
 
 impl LibraryClassifyReport {
-    /// The run in words, for System → Scheduled Tasks' Result column,
-    /// whether the schedule or Run now started it. The scheduled run
-    /// wrote `series=46, files_scanned=630, classified=0,
-    /// needs_review=0` there.
+    /// The run in words, for System → Scheduled Tasks' Result column.
     pub fn summary(&self) -> String {
         format!(
             "{} series checked, {} {} scanned, {} classified, {} to review",
@@ -120,20 +100,14 @@ impl LibraryClassifyReport {
     }
 }
 
-/// Which release each library file of a series came from, as far as
-/// the grab history says, for everything that classifies a file after
-/// the fact (the classify scan, Reclassify, a restore from the recycle
-/// bin, the import's own refusals).
+/// Which release each library file of a series came from, per the grab
+/// history, for everything that classifies a file after the fact.
 ///
-/// A library file carries Ryokan's name, which has no source in it, so
-/// a file from a grab is classified under the release's title. It used
-/// to be looked up by episode alone, falling back to the series'
-/// newest imported grab: a file Ryokan never grabbed took another
-/// episode's release (three hand-placed web episodes came out BD-1080p
-/// beside one BD grab), a file put back by Undo took its neighbor's,
-/// and a file that replaced the grabbed one was read under the old
-/// grab's name. The history row knows the file each import left
-/// (`FileRecord::file_name`), and that is what ties a release to a file.
+/// A library file's name carries no source, so a grabbed file is classified
+/// under the release title. The tie is the history row's
+/// `FileRecord::file_name`, never the episode number alone: matching by
+/// episode gave hand-placed files, files put back by Undo, and replacements
+/// another grab's release.
 pub(crate) struct ReleaseNames {
     records: HashMap<i32, Vec<episode_tags::FileRecord>>,
     imported_grabs: Vec<(String, Vec<i32>)>,
@@ -171,10 +145,9 @@ impl ReleaseNames {
             .find(|r| r.state == "completed" && !r.file_name.is_empty())
     }
 
-    /// A history row that names this very file (by stem: a script may
-    /// have changed its container since). Every release of an episode
-    /// lands under the same name, so a row still `completed` goes before
-    /// one whose file has been replaced or removed since.
+    /// A history row that names this file (by stem: a script may have
+    /// changed its container). Every release of an episode lands under one
+    /// name, so a `completed` row goes before a replaced or removed one.
     fn names(&self, file: &media::EpisodeFile) -> Option<&episode_tags::FileRecord> {
         let stem = stem_of(&file.filename);
         let naming = || {
@@ -187,12 +160,10 @@ impl ReleaseNames {
             .or_else(|| naming().next())
     }
 
-    /// True when the file Ryokan imported for the episode is known to
-    /// be another one than `file`: nothing in the history names
-    /// `file`, and the imported file's size, known exactly for a
-    /// single-file grab, is not this file's. A file renamed by hand
-    /// keeps its size and is still the same file; a batch's rows hold
-    /// the pack's size, which says nothing either way.
+    /// True when the file Ryokan imported for the episode is known to be
+    /// another one: nothing in the history names `file`, and the imported
+    /// size (exact only for a single-file grab) differs. A hand rename keeps
+    /// the size. A batch's rows hold the pack's size, which says nothing.
     pub(crate) fn another_file_took_its_place(&self, file: &media::EpisodeFile) -> bool {
         if self.names(file).is_some() {
             return false;
@@ -212,11 +183,9 @@ impl ReleaseNames {
     /// 2. else the release of the file Ryokan imported for the episode,
     ///    unless that is known to be another file
     ///    ([`Self::another_file_took_its_place`]);
-    /// 3. else, only for an episode with no history at all (rows from
-    ///    before the history existed), the imported grab that lists the
-    ///    episode, or the newest one that lists none (a batch recorded
-    ///    before grabs listed theirs: the series' files came from it;
-    ///    a special lists none either, and no episode came from one).
+    /// 3. else, only for an episode with no history at all, the imported
+    ///    grab that lists the episode, or the newest non-special one that
+    ///    lists none (an old batch with no episode list).
     ///
     /// Never the release of another episode's grab.
     pub(crate) fn release_of(&self, file: &media::EpisodeFile) -> Option<&str> {
@@ -243,8 +212,8 @@ impl ReleaseNames {
     }
 }
 
-/// One file queued up by the lock-held enumeration phase, carried over
-/// into the unlocked classification phase of `scan_library_for_unclassified`.
+/// One file from the locked enumeration phase, classified after the lock is
+/// released.
 struct PendingClassification {
     series_id: i64,
     series_status: String,
@@ -252,65 +221,39 @@ struct PendingClassification {
     series_end_year: Option<i32>,
     series_root: std::path::PathBuf,
     file_path: std::path::PathBuf,
-    /// Sanitized on-disk filename. Used as a fallback title for L1
-    /// classification when `original_torrent_name` is empty (externally
-    /// imported files that Ryokan never grabbed).
+    /// On-disk file name, the L1 title when `original_torrent_name` is
+    /// empty (a file Ryokan never grabbed).
     title: String,
-    /// Original torrent name from `grabbed_torrents`, if a Ryokan grab
-    /// exists for this episode. Passed to `classify_post_download` as
-    /// the L1 input when non-empty: the post-processing import step
-    /// sanitizes release tags out of filenames (e.g. "[SubsPlease] Foo
-    /// (1080p) [Batch]" becomes "Foo - S01E05 - Title.mkv"), so
-    /// classifying against the on-disk name yields `rule=empty` and
-    /// the episode shows as UNKNOWN forever. Looking up the original
-    /// grab lets us classify against the unsanitized release name.
+    /// The release title the file came from ([`ReleaseNames::release_of`]),
+    /// or empty. Preferred as the L1 input: the import renames files
+    /// without release tags, and the renamed file classifies as unknown.
     original_torrent_name: String,
-    /// The episodes of the file's span that need a row written, each
-    /// with whether an `episode_quality_tags` row already exists (the
-    /// persist step goes through `update_classification` for those and
-    /// `record_grab` + `mark_completed` otherwise). Pinned episodes and
-    /// confidently classified ones are not in the list, so the issue
-    /// #53 skip holds per episode.
+    /// The span's episodes that need a row, each with whether a tag row
+    /// exists (update it, else `record_grab` + `mark_completed`). Pinned and
+    /// confidently classified episodes are left out.
     episodes_to_write: Vec<(i32, bool)>,
 }
 
-/// Walk every tracked series and (re-)classify on-disk video files that
-/// don't yet have a confident classification row. This is the Phase 2
-/// "library scan path" — it catches files that were imported outside of
-/// Ryokan's own grab pipeline (pre-existing rips, manual drops, migrations
-/// from another PVR), AND it self-heals rows that the classifier first
-/// saw as `Unknown` (low-confidence filename-only result) now that the
-/// file is actually on disk and the full ffprobe/dir-walk pipeline can
-/// run against it.
+/// Classify every tracked series' video files that lack a confident tag
+/// row: files placed outside Ryokan's grabs, and rows first classified as
+/// unknown from the name alone, now that ffprobe can read the file.
 ///
-/// Skips files whose tag row is:
-///  - already classified with a confident non-empty, non-"unknown" source,
-///  - flagged `needs_review = 1` (user should resolve via the review
-///    queue — we don't want to race against them),
-///  - flagged `manual_override = 1` (user pinned the classification).
+/// Skips a pinned row, a confidently classified one, and an unknown one the
+/// full pipeline already tried (`classification_attempted_at`). A file put
+/// in place of an imported one is written again whatever its row says.
 ///
-/// **Locking:** the enumeration phase (config read, `scan_series_folder`,
-/// existing-tag lookup, disk-existence filter) holds `POST_PROC_LOCK` so
-/// the work list is a consistent snapshot that can't be invalidated by a
-/// parallel `run_once`. Once the list is built, the lock is released
-/// before we shell out to ffprobe via `classify_post_download` — those
-/// calls can take hundreds of ms per file and would otherwise block the
-/// 1-minute `process_completed_downloads` background loop for the full
-/// duration of a large scan. The DB writes in the second phase rely on
-/// SQLite's normal write serialization; the worst-case race (a real
-/// import landing between our classify and persist steps on the same
-/// episode) leaves a single row briefly stale and self-heals on the
-/// next scan.
+/// Locking: enumeration holds `POST_PROC_LOCK` so the work list is a
+/// consistent snapshot. The lock is released before ffprobe, which can take
+/// hundreds of ms a file and would otherwise stall the one-minute
+/// post-processing loop. An import landing between classify and persist
+/// leaves one row briefly stale, fixed by the next scan.
 pub async fn scan_library_for_unclassified(state: &AppState) -> LibraryClassifyReport {
     scan_for_unclassified(state, None).await
 }
 
-/// Issue #53: same enumeration + classify pipeline as
-/// [`scan_library_for_unclassified`] but scoped to a single series.
-/// Called from the import flow (`handlers/library/crud::add_series`) as a
-/// one-shot tokio::spawn so a freshly-imported series with pre-existing
-/// files on disk gets a classification pass within seconds instead of
-/// waiting up to six hours for the next periodic sweep.
+/// [`scan_library_for_unclassified`] for one series, so a newly added series
+/// with files on disk is classified at once instead of at the next
+/// six-hourly sweep.
 pub async fn scan_series_for_unclassified(
     state: &AppState,
     series_id: i64,
@@ -337,10 +280,7 @@ async fn scan_for_unclassified(
         }
 
         let tracked = match only_series_id {
-            // Single-series fast path used by the import hook — skip the
-            // full library enumeration when we know which series to look
-            // at. Bail silently when the id doesn't resolve (deleted
-            // between spawn and run).
+            // Deleted between spawn and run: nothing to do.
             Some(id) => match series::get_by_id(&state.db, id).await.ok().flatten() {
                 Some(row) => vec![row],
                 None => return report,
@@ -349,9 +289,8 @@ async fn scan_for_unclassified(
         };
         let mut pending = Vec::new();
 
-        // `grabbed` rows that nothing is downloading for, by series:
-        // one query for the pass, and only a series that has one is
-        // looked at for them.
+        // `grabbed` rows nothing is downloading for, by series, in one
+        // query for the pass.
         let mut with_no_download: HashMap<i64, Vec<episode_tags::GrabbedRowWithNoDownload>> =
             HashMap::new();
         for dead in episode_tags::grabbed_rows_with_no_download(&state.db, only_series_id)
@@ -372,9 +311,8 @@ async fn scan_for_unclassified(
             }
             let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
             let series_root = Path::new(&cfg.media_root).join(&row.folder_name);
-            // Whose each file is (`own_season`): what the series has on
-            // disk is its own files and those whose season is unclear,
-            // never another season's, here as in every search.
+            // The series' own files and those whose season is unclear,
+            // never another season's (`own_season`).
             let files = crate::services::own_season::read_files(
                 &state.db,
                 row.id,
@@ -392,17 +330,12 @@ async fn scan_for_unclassified(
                 continue;
             }
 
-            // One read of the series' history and imported grabs, used
-            // for every file below (it was a pair of queries per file,
-            // inside the held POST_PROC_LOCK: ~4800 round-trips per
-            // pass on a 100-series, 24-ep library).
+            // Read once per series, not per file: this runs under
+            // POST_PROC_LOCK.
             let names = ReleaseNames::load(&state.db, row.id).await;
 
-            // An imported episode whose file is no longer in the folder
-            // (deleted by hand, by the media server, with a lost disk).
-            // Its `completed` row went on counting as the file: the
-            // library card, Wanted and the calendar all read the
-            // episode as downloaded, and nothing searched for it again.
+            // An imported episode whose file is gone would otherwise keep
+            // reading as downloaded and never be searched again.
             let gone =
                 forget_files_that_are_gone(state, row, &series_root, &present, &existing, &names)
                     .await;
@@ -414,49 +347,19 @@ async fn scan_for_unclassified(
             }
             report.series_scanned += 1;
 
-            // A tag row says the episode is here, to the card, Wanted and
-            // the calendar, so another season's file writes none. The
-            // sequel's `S02E03` in a first season's folder marked episode
-            // 3 as downloaded.
+            // A tag row says the episode is here, so another season's file
+            // (`present` past `files.own`) never writes one.
             let own_files = files.own.len();
             for (at, file) in present.iter().enumerate() {
                 report.files_scanned += 1;
 
-                // Decide whether to (re-)classify this file.
-                //
-                // Skip when:
-                //  - `manual_override = 1`: the user explicitly pinned
-                //    this classification — never touch.
-                //  - a tag exists with a non-empty source that isn't
-                //    "unknown". Already confidently classified. If such
-                //    a row is *also* flagged `needs_review`, we respect
-                //    that pending user decision and leave it alone.
-                //
-                // Pick up when:
-                //  - no tag exists yet (externally-imported file).
-                //  - the source column is empty (pre-Phase-1b rows).
-                //  - the source is literally "unknown" (case-insensitive)
-                //    — the classifier couldn't decide at grab time but
-                //    the file exists now, so retry with the full
-                //    ffprobe/dir-walk pipeline. This is the background
-                //    self-healing path for rows that started as Unknown.
-                //
-                // Note: unknown rows are retried **even when
-                // `needs_review = 1`**. That used to trap stale bad
-                // classifications — a row that was classified
-                // against the sanitized post-import filename before
-                // the original-torrent-name lookup landed produces
-                // `rule=empty` and gets flagged for review, and the
-                // old guard then refused to retry it even after the
-                // bug was fixed. An unknown needs-review row carries
-                // no useful user decision to stomp on (the user
-                // resolves via `set_manual_override`, which sets
-                // `manual_override = 1` and clears `needs_review`),
-                // so retrying is safe.
-                //
-                // A multi-episode file (issue #246) is picked up when any
-                // episode it holds needs a row; each episode is judged on
-                // its own tag, and the persist step skips the pinned ones.
+                // An episode needs a row when it has none, or an empty or
+                // "unknown" source the full pipeline has not tried yet.
+                // Pinned rows are never touched. `needs_review` is not
+                // checked on purpose: an unknown row in review holds no
+                // user decision (resolving it pins the row). A
+                // multi-episode file is picked up when any episode needs a
+                // row.
                 let needs_row = |ep: i32| -> bool {
                     match existing.get(&ep) {
                         None => true,
@@ -466,24 +369,16 @@ async fn scan_for_unclassified(
                             }
                             let src = t.source.trim();
                             let is_unknown = src.is_empty() || src.eq_ignore_ascii_case("unknown");
-                            // Issue #53: an UNKNOWN row that was already attempted
-                            // by the full-pipeline classifier (ffprobe + dir +
-                            // group + temporal + filename) won't change verdict
-                            // on the same bytes. Skip it so we don't re-ffprobe
-                            // every six hours forever — the user can still force
-                            // a fresh attempt by clearing/re-applying a manual
-                            // override or running the sweep manually after
-                            // updating the source-pipeline rules.
+                            // An unknown the full pipeline already tried won't
+                            // change on the same bytes: don't re-ffprobe it
+                            // every six hours.
                             is_unknown && t.classification_attempted_at.is_none()
                         }
                     }
                 };
-                // The row describes a file that is no longer the one
-                // on disk: the imported file is gone and this one, put
-                // in by hand, holds the episode. The row is the old
-                // file's (its release, its quality), so it is written
-                // again from this file. Pinned rows are the user's and
-                // stay.
+                // The imported file is gone and this one, put in by hand,
+                // holds the episode: the row describes the old file, so it
+                // is written again from this one. Pinned rows stay.
                 let pinned = |ep: i32| existing.get(&ep).is_some_and(|t| t.manual_override);
                 let replaced_by_hand = at < own_files
                     && !file.episodes().any(pinned)
@@ -501,28 +396,17 @@ async fn scan_for_unclassified(
                     continue;
                 }
 
-                // Reconstruct the absolute path so ffprobe can read the file.
                 let file_path = series_root.join(&file.filename);
                 if !file_path.exists() {
                     continue;
                 }
 
-                // Use the sanitized on-disk filename as the fallback
-                // title. For Ryokan-grabbed files we'll override this
-                // with the original torrent name in the unlocked
-                // classify phase below so L1 sees the full release tag
-                // set instead of the tags-stripped post-import name.
                 let title = Path::new(&file.filename)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(&file.filename)
                     .to_string();
 
-                // The release this file came from, when the history
-                // says so (`ReleaseNames::release_of`): the library
-                // name has no release tags left in it. Empty for a file
-                // Ryokan did not import, which is classified by its own
-                // name, never by another episode's grab.
                 let original_torrent_name = names.release_of(file).unwrap_or_default().to_string();
 
                 if replaced_by_hand {
@@ -545,8 +429,7 @@ async fn scan_for_unclassified(
                     episodes_to_write: file
                         .episodes()
                         .filter(|ep| replaced_by_hand || needs_row(*ep))
-                        // The rows of a file replaced by hand were
-                        // cleared just above.
+                        // A hand-replaced file's rows were cleared above.
                         .map(|ep| (ep, !replaced_by_hand && existing.contains_key(&ep)))
                         .collect(),
                 });
@@ -556,14 +439,10 @@ async fn scan_for_unclassified(
         pending
     };
 
-    // Unlocked classification + persist phase. ffprobe shell-outs are the
-    // slow part; doing them here instead of under the lock lets
-    // `process_completed_downloads` keep running in parallel. Up to
-    // `source_ffprobe::parallelism()` files are classified at once
-    // (`buffered`, so results still arrive, persist and count in the
-    // list's order), each persisted as it arrives. Each classify is its
-    // own task, so one waiting its turn in the queue below still finishes
-    // and hands back its pool connection while a persist runs.
+    // Unlocked phase. Up to `source_ffprobe::parallelism()` files classify
+    // at once; `buffered` keeps results in list order. Each classify is its
+    // own task, so one waiting its turn still finishes and returns its pool
+    // connection while a persist runs.
     let mut classified = stream::iter(pending)
         .map(|item| {
             let state = state.clone();
@@ -581,18 +460,10 @@ async fn scan_for_unclassified(
         };
         let classify_title = item.classify_title();
 
-        // The row may not exist yet for externally-imported files, so
-        // we can't rely on `update_classification` alone (it's an
-        // UPDATE, not an UPSERT). Use `record_grab` with synthetic
-        // release metadata to insert-or-upsert, then flip state to
-        // 'completed' since the file is already on disk.
-        //
-        // One row per episode the file holds (issue #246): the file is
-        // classified once and every episode that needs a row gets the
-        // verdict; pinned and already-confident episodes were left out
-        // of the list at enumeration time.
-        // Best-effort single stat, only when a row is inserted; failure
-        // just leaves size at 0.
+        // One verdict per file, written to each episode in its list. A
+        // missing row is inserted through `record_grab` (an upsert) and
+        // completed, since `update_classification` only updates. The size
+        // is read only when a row is inserted (0 on failure).
         let file_size = if item.episodes_to_write.iter().any(|(_, exists)| !exists) {
             tokio::fs::metadata(&item.file_path)
                 .await
@@ -609,10 +480,6 @@ async fn scan_for_unclassified(
             .to_string();
         for (ep, row_exists) in item.episodes_to_write.iter().copied() {
             if !row_exists {
-                // Externally-imported file — we're creating both the quality
-                // tag and the grab history row from thin air. `is_batch` is
-                // looked up above from the optional matching grabbed_torrents
-                // row; falls back to false for truly external files.
                 let _ = episode_tags::record_grab(
                     &state.db,
                     item.series_id,
@@ -625,15 +492,11 @@ async fn scan_for_unclassified(
                 )
                 .await;
                 let _ = episode_tags::mark_completed(&state.db, item.series_id, &[ep]).await;
-                // Issue #53: stamp classification_attempted_at so the next
-                // sweep skips this row if `result` came back UNKNOWN. The
-                // grab-time path of `record_grab` deliberately leaves the
-                // column NULL, so we set it explicitly here for the
-                // post-classify path.
+                // `record_grab` leaves the attempt stamp NULL (grab-time
+                // rows want a retry), so stamp it: the next sweep skips an
+                // unknown verdict.
                 let _ = episode_tags::stamp_classification_attempted(&state.db, item.series_id, ep)
                     .await;
-                // Flip the fresh grab history row to 'completed' and stamp
-                // in the on-disk file basename for the episode detail modal.
                 let _ = episode_tags::mark_grab_history_completed(
                     &state.db,
                     item.series_id,
@@ -643,9 +506,7 @@ async fn scan_for_unclassified(
                 )
                 .await;
             } else {
-                // `update_classification` already sets
-                // classification_attempted_at internally — no extra stamp
-                // needed on this branch.
+                // Stamps classification_attempted_at itself.
                 let _ = episode_tags::update_classification(&state.db, item.series_id, ep, &result)
                     .await;
             }
@@ -654,12 +515,8 @@ async fn scan_for_unclassified(
         report.files_classified += 1;
         if result.needs_review {
             report.files_needing_review += 1;
-            // Issue #118 — fire `ClassifierNeedsReview` for the
-            // reclassify-sweep path (Settings → Reclassify all). Same
-            // event the post-download classifier fires; default-off
-            // in the matrix because this sweep can flip dozens of
-            // rows in one shot. Users opt in by enabling the event
-            // for a provider.
+            // Off by default in the event matrix: one sweep can flip dozens
+            // of rows.
             let verdict = result.label();
             for (ep, _) in item.episodes_to_write.iter().copied() {
                 crate::services::notifications::emit_classifier_needs_review(
@@ -720,16 +577,11 @@ pub(crate) fn folder_read_whole(dir: &Path, depth: usize) -> bool {
     true
 }
 
-/// Put right the `grabbed` rows of a series that nothing is downloading
-/// for (`episode_tags::grabbed_rows_with_no_download`). Every search,
-/// Wanted and the upgrade sweep skip an episode that reads as
-/// downloading, so such a row keeps its episode from ever being looked
-/// for again. They come from a pack that failed after writing rows for a
-/// sibling series, from an imported pack that never held an episode its
-/// grab named, and from a write that was cut between a grab's row and
-/// its episodes'. Each path that ends a grab ends its rows too; this is
-/// the check that does not depend on every one of them having done so,
-/// and it is what puts right the rows an older version left.
+/// Put right a series' `grabbed` rows that nothing is downloading for
+/// (`episode_tags::grabbed_rows_with_no_download`). Every search skips an
+/// episode that reads as downloading, so such a row would keep it from
+/// ever being searched again. Every path that ends a grab ends its rows
+/// too; this is the net that doesn't depend on all of them having done so.
 ///
 /// The folder decides, so nothing is done unless it can be read: the
 /// media root is there, and the series' folder is either absent (no
@@ -841,18 +693,12 @@ async fn settle_rows_with_no_download(
 /// Clear the `completed` rows of episodes whose imported file is no
 /// longer in the series folder, and say which they were.
 ///
-/// Only what can be shown: the row came from an import into the library
-/// (the history names the file it left; a download that finished with
-/// post-processing off has a `completed` row and no library file by
-/// design), no file of the series holds the episode under any name
-/// (`present`: its own files and those whose season is unclear, as the
-/// searches count them; a file known to be another season's is not the
-/// episode, and used to keep the row, and the episode off Wanted, for
-/// good), and the folder was read whole. A folder that is not there,
-/// or that could not be listed, says nothing (a share that is not
-/// mounted looks the same), and the rows stay. A pinned row keeps its
-/// classification and loses only its state (`clear_episode_tag`). The
-/// grab's own row is left alone: its download may still be seeding.
+/// Only when it can be shown: the history names a file the import left (a
+/// download finished with post-processing off has no library file by
+/// design), no file in `present` holds the episode, and the folder was read
+/// whole. A folder that is missing or unreadable says nothing (an unmounted
+/// share looks the same). A pinned row keeps its classification. The grab's
+/// own row is left alone: its download may still be seeding.
 async fn forget_files_that_are_gone(
     state: &AppState,
     row: &series::Series,
@@ -903,13 +749,8 @@ async fn forget_files_that_are_gone(
 }
 
 impl PendingClassification {
-    /// Prefer the original torrent name from `grabbed_torrents`
-    /// (carries full release tags like "[SubsPlease] Foo (01-12)
-    /// [BD 1080p]"), fall back to the sanitized on-disk filename
-    /// for externally-imported files that Ryokan never grabbed.
-    /// This is the difference between L1 producing useful
-    /// evidence and producing `rule=empty` on a release that
-    /// landed via post-processing's rename step.
+    /// The release title when known (it carries the release tags the
+    /// library name lost), else the on-disk name.
     fn classify_title(&self) -> &str {
         if !self.original_torrent_name.is_empty() {
             &self.original_torrent_name
@@ -953,49 +794,36 @@ async fn classify_pending(
 mod tests {
     use super::*;
 
-    // ── #30 fallback offset selection ─────────────────────────────────
+    // ── fallback offset selection ─────────────────────────────────────
 
     #[test]
     fn fallback_offset_absolute_jjk_s3_subsplease() {
-        // Motivating case: [SubsPlease] Jujutsu Kaisen - 56 → S3 E9.
-        // S1 (24) + S2 (23) = 47 prior-cour episodes. Parsed 56 > 47,
-        // so the filename is absolute-numbered and offset = 47.
+        // [SubsPlease] Jujutsu Kaisen - 56 is S3 E9: 47 prior episodes.
         assert_eq!(fallback_ep_offset(56, 47), 47);
     }
 
     #[test]
     fn fallback_offset_relative_release_within_cour() {
-        // Erai-raws / cour-specific releases number from 1: raw 9 is
-        // relative, 9 ≤ 47, offset = 0. Subtracting zero leaves E9.
+        // Cour-relative releases number from 1.
         assert_eq!(fallback_ep_offset(9, 47), 0);
     }
 
     #[test]
     fn fallback_offset_zero_for_first_season_entry() {
-        // First-season entry has no prior cours (cumulative = 0), so
-        // the legacy behavior is preserved regardless of parsed number.
         assert_eq!(fallback_ep_offset(56, 0), 0);
         assert_eq!(fallback_ep_offset(1, 0), 0);
     }
 
     #[test]
     fn fallback_offset_mis_grabbed_prior_cour_number() {
-        // Pathological: parsed 25 (S2 E1) somehow downloaded into the
-        // S3 series folder. 25 ≤ 47 → offset = 0, file lands as E25 of
-        // S3. S3 doesn't have E25 so the subsequent rename step fails
-        // — the right loud failure rather than silently translating to
-        // a plausible-looking E-22.
+        // S2's E1 (absolute 25) in S3's folder stays E25, which S3 lacks:
+        // a loud failure rather than a plausible-looking wrong episode.
         assert_eq!(fallback_ep_offset(25, 47), 0);
     }
 
     #[test]
     fn fallback_offset_equal_to_cumulative() {
-        // Boundary: raw exactly equals cumulative. That value would be
-        // ambiguous (last episode of the prior cour, or legitimate
-        // relative E47 of a show with 47+ episodes). Without more
-        // signal we keep it as relative (offset 0) — the alternative
-        // (offset = cumulative) would silently map legitimate E47
-        // releases of a 48-episode show to E0.
+        // Ambiguous. Read as relative, since absolute would make it E0.
         assert_eq!(fallback_ep_offset(47, 47), 0);
     }
 
@@ -1018,9 +846,8 @@ mod tests {
 
     #[test]
     fn claimed_offset_keeps_the_absolute_reading_past_the_series_count() {
-        // A grab read off the title records the title's own number:
-        // `- 60` after 59 prior episodes is claimed as `[60]`. The
-        // sequel has 12 episodes, so 60 can only be absolute (E01).
+        // `- 60` after 59 prior episodes, claimed as `[60]` from the
+        // title: a 12-episode sequel has no E60, so it is absolute (E01).
         assert_eq!(claimed_ep_offset(60, 59, &[60], 12), 59);
         // With no count to check against, the absolute rule stands.
         assert_eq!(claimed_ep_offset(60, 59, &[60], 0), 59);
@@ -1040,46 +867,37 @@ mod tests {
 
     #[test]
     fn grab_is_stale_true_for_age_beyond_threshold() {
-        // 5 minutes old, threshold 1 minute → stale.
         let ts = ts_secs_ago(300);
         assert!(grab_is_stale(&ts, 60));
     }
 
     #[test]
     fn grab_is_stale_false_for_age_within_threshold() {
-        // 30 seconds old, threshold 5 minutes → fresh.
         let ts = ts_secs_ago(30);
         assert!(!grab_is_stale(&ts, 300));
     }
 
     #[test]
     fn grab_is_stale_boundary_exactly_at_threshold_is_not_stale() {
-        // Strictly `>` in the impl, so `elapsed == max_age_secs` does
-        // NOT count as stale. Pin this so a future tweak of the operator
-        // can't silently change the boundary semantics.
+        // Strictly `>`. The thresholds leave slack for the clock moving
+        // during the test.
         let ts = ts_secs_ago(60);
-        // Allow ±1s slack for the inevitable wallclock advance between
-        // `ts_secs_ago(60)` and the clock read inside `grab_is_stale`.
         assert!(grab_is_stale(&ts, 58));
         assert!(!grab_is_stale(&ts, 62));
     }
 
     #[test]
     fn grab_is_stale_returns_false_on_unparseable_timestamp() {
-        // SQLite always emits "YYYY-MM-DD HH:MM:SS"; an unparseable
-        // value (corruption, manual edit, ISO-8601 with a `T`) returns
-        // false rather than panicking — staleness is an optimization,
-        // not a correctness gate.
+        // Unparseable (including ISO-8601 with a `T`) is not stale.
         assert!(!grab_is_stale("not a date", 60));
         assert!(!grab_is_stale("2026-04-25T12:00:00Z", 60));
         assert!(!grab_is_stale("", 60));
     }
 
-    // ── scan_for_unclassified — early returns and empty cases ────────
+    // ── scan_for_unclassified: early returns and empty cases ─────────
 
     #[tokio::test]
     async fn scan_for_unclassified_returns_zero_when_no_config() {
-        // Fresh DB has no `config` row → early-return with all counters at zero.
         let state = crate::test_support::build_test_app_state(
             crate::test_support::in_memory_pool().await,
             None,
@@ -1093,7 +911,6 @@ mod tests {
 
     #[tokio::test]
     async fn scan_for_unclassified_returns_zero_when_media_root_empty() {
-        // Config row exists but `media_root` is "" → second early return.
         let db = crate::test_support::in_memory_pool().await;
         sqlx::query(
             "INSERT INTO config (id, media_root, post_processing_mode) VALUES (1, '', 'hardlink')",
@@ -1109,8 +926,6 @@ mod tests {
 
     #[tokio::test]
     async fn scan_series_for_unclassified_bails_on_unknown_series_id() {
-        // Single-series fast path with an id that doesn't resolve →
-        // early return without touching the filesystem.
         let db = crate::test_support::in_memory_pool().await;
         sqlx::query("INSERT INTO config (id, media_root, post_processing_mode) VALUES (1, '/nonexistent', 'hardlink')")
             .execute(&db).await.unwrap();
@@ -1121,8 +936,6 @@ mod tests {
 
     #[tokio::test]
     async fn scan_for_unclassified_skips_series_with_empty_folder_name() {
-        // Tracked series with `folder_name = ''` is skipped without
-        // bumping any counter — the loop's first guard.
         let db = crate::test_support::in_memory_pool().await;
         let dir = tempfile::tempdir().unwrap();
         let media_root = dir.path().to_string_lossy().into_owned();
@@ -1134,8 +947,6 @@ mod tests {
         .await
         .unwrap();
         crate::test_support::seed_series(&db, 1, "Show").await;
-        // The seed helper sets a non-empty folder by default; force it
-        // to empty so we hit the guard branch deterministically.
         sqlx::query("UPDATE series SET folder_name = ''")
             .execute(&db)
             .await

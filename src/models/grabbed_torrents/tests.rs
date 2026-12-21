@@ -1,10 +1,7 @@
 use super::*;
 use crate::models::series;
 
-/// Round-trip a GrabSeriesRoute through record_grab_series_routes
-/// + get_series_routes to verify the new episode_offset column is
-/// written and read correctly. Covers Commit 3's schema plumbing
-/// (ALTER TABLE ADD COLUMN + INSERT bind + SELECT with COALESCE).
+/// Routes round-trip with their `episode_offset`.
 #[tokio::test]
 async fn grab_series_route_round_trip_preserves_episode_offset() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -55,7 +52,7 @@ async fn grab_series_route_round_trip_preserves_episode_offset() {
     let grab_id = record_grab(
         &db,
         "roundtriphash0000000000000000000000000000",
-        "[smol] Monogatari S07 (Owarimonogatari) [BD 1080p]",
+        "[Group] Monogatari S07 (Owarimonogatari) [BD 1080p]",
         parent_id,
         &[],
         true,
@@ -112,11 +109,8 @@ async fn grab_series_route_round_trip_preserves_episode_offset() {
     assert_eq!(sibling_route.file_indices.len(), 7);
 }
 
-/// Regression: find_imported_for_episode previously hard-coded
-/// `is_batch: false`, so callers (handlers/library.rs and
-/// post_processing) treated batch torrents as single-episode grabs and
-/// `delete_torrent(..., delete_files=true)` would wipe the entire pack
-/// off disk during an upgrade-replace.
+/// `find_imported_for_episode` reads the real `is_batch`: a batch read as
+/// a single episode would have its whole pack deleted on an upgrade.
 #[tokio::test]
 async fn find_imported_for_episode_preserves_is_batch() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -175,8 +169,7 @@ async fn find_imported_for_episode_preserves_is_batch() {
         .await
         .expect("mark single imported");
 
-    // Episode 5 is only covered by the batch grab — its is_batch must
-    // round-trip as true.
+    // Episode 5 is only covered by the batch grab.
     let ep5 = find_imported_for_episode(&db, series_id, 5)
         .await
         .expect("find ep5");
@@ -186,9 +179,7 @@ async fn find_imported_for_episode_preserves_is_batch() {
         "batch grab for episode 5 must report is_batch=true"
     );
 
-    // Episode 7 is covered by both grabs. The single-episode grab was
-    // recorded second so it sorts first (ORDER BY grabbed_at DESC), but
-    // both rows must report their true is_batch value.
+    // Episode 7 is covered by both; each reports its own is_batch.
     let ep7 = find_imported_for_episode(&db, series_id, 7)
         .await
         .expect("find ep7");
@@ -205,12 +196,7 @@ async fn find_imported_for_episode_preserves_is_batch() {
     assert!(batch.is_batch, "batch grab is_batch=true");
 }
 
-/// record_grab's atomic dedup uses a partial UNIQUE index on
-/// `(hash) WHERE hash != '' AND state IN ('pending', 'imported')`.
-/// A dedup hit is no longer a silent no-op — the existing row is
-/// reactivated so post-processing picks it up again (see the
-/// drift-cause story on the `record_grab` fn). This test pins both
-/// the dedup-and-reactivate behavior and the empty-hash bypass.
+/// `record_grab`'s dedup and reactivation, and the empty-hash bypass.
 #[tokio::test]
 async fn record_grab_dedups_and_reactivates_same_hash() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -238,17 +224,12 @@ async fn record_grab_dedups_and_reactivates_same_hash() {
     .await
     .expect("series upsert");
 
-    // First active grab inserts.
     let id1 = record_grab(&db, "racehash", "release a", series_id, &[1], false)
         .await
         .expect("first record_grab")
         .expect("first must insert");
 
-    // Second grab with same hash against a PENDING row dedups
-    // silently — reactivation only runs on 'imported' rows to
-    // avoid null-clobbering an in-flight import's
-    // client_content_path / imported_at. Returns Ok(None) and the
-    // existing row's fields are left alone.
+    // Against a pending row: Ok(None), the row untouched.
     let id2 = record_grab(&db, "racehash", "release b", series_id, &[2], false)
         .await
         .expect("second record_grab");
@@ -258,8 +239,6 @@ async fn record_grab_dedups_and_reactivates_same_hash() {
         id2
     );
 
-    // Confirm only one row exists and the pending fields are
-    // intact (no silent rewrite).
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents WHERE hash = 'racehash'")
             .fetch_one(&db)
@@ -281,10 +260,7 @@ async fn record_grab_dedups_and_reactivates_same_hash() {
     );
     assert_eq!(row.2, "pending", "pending row stays pending");
 
-    // The original drift case: mark the row 'imported' (as
-    // post-processing would have), then re-grab the same hash.
-    // Reactivation must flip it back to 'pending' and null out
-    // imported_at so the next post-processing tick picks it up.
+    // Against an imported row: back to pending, imported_at cleared.
     mark_imported(&db, id1).await.expect("mark imported");
     let imported_at_before: Option<String> =
         sqlx::query_scalar("SELECT imported_at FROM grabbed_torrents WHERE id = ?")
@@ -315,11 +291,8 @@ async fn record_grab_dedups_and_reactivates_same_hash() {
         "imported_at must be cleared on reactivation"
     );
 
-    // Failed grabs with the same hash are NOT covered by the
-    // partial index, so a re-grab goes through the fresh-insert
-    // path and writes a new row. This preserves blocklist
-    // semantics (user marked the grab failed on purpose — the
-    // re-grab is a genuinely new attempt, not a reactivation).
+    // A failed row is outside the index: a re-grab is a new row, and
+    // the blocklist entry stays.
     mark_failed(&db, id1).await.expect("mark failed");
     let id4 = record_grab(&db, "racehash", "release d", series_id, &[1], false)
         .await
@@ -327,8 +300,7 @@ async fn record_grab_dedups_and_reactivates_same_hash() {
         .expect("re-record after failed must insert");
     assert_ne!(id4, id1, "post-failed re-grab inserts a new row");
 
-    // Empty-hash rows aren't covered by the partial index and are
-    // never deduped.
+    // Empty hashes are never deduped.
     let id5 = record_grab(&db, "", "no hash a", series_id, &[1], false)
         .await
         .expect("empty-hash a");
@@ -339,10 +311,8 @@ async fn record_grab_dedups_and_reactivates_same_hash() {
     assert_ne!(id5, id6, "empty-hash inserts are distinct rows");
 }
 
-/// `find_pending_for_episode` backs the cancel-pending handler.
-/// It must only return 'pending' rows (not 'imported' / 'failed' /
-/// 'removed'), and must find both direct single-series grabs and
-/// grabs that reach the series via a route row.
+/// `find_pending_for_episode` returns only `pending` rows, direct and
+/// routed.
 #[tokio::test]
 async fn find_pending_filters_by_state_and_series() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -370,7 +340,7 @@ async fn find_pending_filters_by_state_and_series() {
     .await
     .expect("series upsert");
 
-    // Pending grab for ep 5 — should be found.
+    // Pending grab for ep 5: found.
     let pending_id = record_grab(
         &db,
         "pending0000000000000000000000000000000001",
@@ -383,8 +353,7 @@ async fn find_pending_filters_by_state_and_series() {
     .expect("pending grab")
     .expect("id");
 
-    // Imported grab for ep 6 — must NOT be returned for ep 6 pending
-    // lookup (different state).
+    // Imported grab for ep 6: not found.
     let imported_id = record_grab(
         &db,
         "imported000000000000000000000000000000002",
@@ -419,8 +388,7 @@ async fn find_pending_filters_by_state_and_series() {
         "imported grabs must not leak into pending lookup"
     );
 
-    // Cancel path: mark_removed flips the state; a second lookup
-    // should no longer return the row.
+    // Once removed, no longer found.
     mark_removed(&db, pending_id).await.expect("mark removed");
     let hits_after_remove = find_pending_for_episode(&db, series_id, 5)
         .await
@@ -498,8 +466,7 @@ async fn mark_replaced_flips_state_and_stamps_back_pointer() {
     assert_eq!(state, "replaced");
     assert_eq!(replaced_by, Some(new_id));
 
-    // The replacing grab's row surfaces via replaces_count in the
-    // with_series query — verify end-to-end.
+    // The replacing grab shows the count.
     let history = get_all_with_series(&db, 10, "english")
         .await
         .expect("history");
@@ -520,7 +487,7 @@ async fn mark_replaced_flips_state_and_stamps_back_pointer() {
     );
 }
 
-// ── Issue #28: indexer attribution + respect_seed_rules ────
+// ── Indexer attribution and respect_seed_rules ────
 
 async fn pr_c_seed_a_grab(db: &SqlitePool) -> (i64, String) {
     let (series_id, _) = series::upsert(
@@ -572,9 +539,7 @@ async fn set_indexer_attribution_writes_indexer_id_and_flag() {
 
 #[tokio::test]
 async fn set_indexer_attribution_with_none_clears_indexer_id() {
-    // Nyaa grabs (None) leave indexer_id NULL. The flag also
-    // takes False since there are no per-indexer rules to
-    // respect. Pin both behaviors.
+    // Nyaa (None): indexer_id NULL, flag clear.
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
     crate::models::migrate(&db).await.unwrap();
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
@@ -599,10 +564,10 @@ async fn respects_seed_rules_returns_true_when_flag_set() {
     crate::models::migrate(&db).await.unwrap();
     let (grab_id, hash) = pr_c_seed_a_grab(&db).await;
 
-    // Default: flag clear, no rules to respect.
+    // Default: flag clear.
     assert!(!respects_seed_rules(&db, &hash).await);
 
-    // After stamping: flag set, delete-path skip should fire.
+    // After stamping: flag set.
     set_indexer_attribution(&db, grab_id, Some(7), true)
         .await
         .expect("attribution");
@@ -619,14 +584,11 @@ async fn respects_seed_rules_false_for_empty_hash_or_missing_row() {
     assert!(!respects_seed_rules(&db, "no-such-hash").await);
 }
 
-// ── Multi-client refactor: download_client_id round-trip ────────
+// ── download_client_id round-trip ────────
 //
-// Pre-PR-F regression: post_processing fanning `list_scoped` over
-// a single (default) client meant pinned grabs got marked stale.
-// The fan-out fix depends on `get_all_pending` faithfully reading
-// back the stamped `download_client_id`. These tests pin that
-// round-trip so a future SELECT-list refactor can't silently drop
-// the column and re-introduce the bug.
+// Post-processing asks each grab's own client; a read that dropped the
+// column would send pinned grabs to the default client and mark them
+// stale.
 
 #[tokio::test]
 async fn set_download_client_round_trips_through_get_all_pending() {
@@ -634,12 +596,10 @@ async fn set_download_client_round_trips_through_get_all_pending() {
     crate::models::migrate(&db).await.unwrap();
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
 
-    // Pre-stamp: a fresh row reads back as None.
     let pending = get_all_pending(&db).await.expect("pending");
     let row = pending.iter().find(|g| g.id == grab_id).expect("present");
     assert_eq!(row.download_client_id, None);
 
-    // After stamp: round-trip yields the stored id.
     set_download_client(&db, grab_id, Some(42))
         .await
         .expect("stamp");
@@ -647,8 +607,6 @@ async fn set_download_client_round_trips_through_get_all_pending() {
     let row = pending.iter().find(|g| g.id == grab_id).expect("present");
     assert_eq!(row.download_client_id, Some(42));
 
-    // Clearing back to NULL works too — a deleted/disabled client
-    // unlinking would NULL the column via `download_clients::delete`.
     set_download_client(&db, grab_id, None)
         .await
         .expect("clear");
@@ -657,12 +615,8 @@ async fn set_download_client_round_trips_through_get_all_pending() {
     assert_eq!(row.download_client_id, None);
 }
 
-/// `find_pending_for_episode` must read the `download_client_id`
-/// column. Without it, the cancel-pending handler routes every
-/// SAB grab to the (torrent) default client and the SAB queue
-/// entry never gets removed — the user clicks Cancel, the row
-/// vanishes from Ryokan's UI, and the SAB job downloads to
-/// completion in the background as if nothing happened.
+/// `find_pending_for_episode` reads `download_client_id`: without it,
+/// Cancel on a SAB grab asks the torrent client and the SAB job runs on.
 #[tokio::test]
 async fn find_pending_for_episode_round_trips_download_client_id() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -684,10 +638,7 @@ async fn find_pending_for_episode_round_trips_download_client_id() {
     assert_eq!(row.download_client_id, Some(99));
 }
 
-/// Same shape for `find_imported_for_episode` — used by the
-/// delete-from-disk path. SAB grabs that completed and got
-/// imported need the per-grab client routing to clean up the
-/// SAB history entry's storage dir on user delete.
+/// The same for `find_imported_for_episode`, which the file delete uses.
 #[tokio::test]
 async fn find_imported_for_episode_round_trips_download_client_id() {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -914,9 +865,8 @@ async fn states_for_hashes_reports_what_the_search_page_marks() {
     );
     assert!(states_for_hashes(&db, &[]).await.is_empty());
 
-    // But a later removed grab does not lift a block an older row of
-    // the same release still holds: `is_blocklisted` goes on refusing
-    // it, so the page goes on saying so.
+    // But a later removed grab doesn't lift an older row's block, since
+    // `is_blocklisted` still refuses the release.
     sqlx::query(
         "INSERT INTO grabbed_torrents (hash, torrent_name, series_id, episode_numbers, state, is_batch)
          VALUES ('bbbb', '[G] Show - 02', ?, '[2]', 'removed', 0)",
@@ -968,9 +918,8 @@ async fn whitelist_by_hash_marks_all_rows_for_hash() {
 
 #[tokio::test]
 async fn unblocking_a_hash_for_one_series_keeps_another_series_misgrab_block() {
-    // The release was a misgrab for X ("not X") and failed for Z. The
-    // user unblocks it for Z in the picker. X's verdict still holds:
-    // clearing it let X's automatic searches grab the release again.
+    // A misgrab for X ("not X") and a failure for Z. Unblocking it for
+    // Z must keep X's verdict, or X's searches would grab it again.
     let db = misgrab_pool().await;
     let x = misgrab_series(&db, 1, "Show X").await;
     let z = misgrab_series(&db, 2, "Show Z").await;
@@ -1031,7 +980,7 @@ async fn unblocking_a_hash_for_one_series_keeps_another_series_misgrab_block() {
 async fn list_misgrabs_hides_reviewed_rows_and_parses_files_sample() {
     let db = misgrab_pool().await;
     let sid = misgrab_series(&db, 21521, "Kowaremono").await;
-    let id = record_grab(&db, "dddd", "[Xonline] Grisaia", sid, &[1], false)
+    let id = record_grab(&db, "dddd", "[Group] Grisaia", sid, &[1], false)
         .await
         .unwrap()
         .unwrap();
@@ -1098,7 +1047,7 @@ async fn get_all_pending_excludes_misgrab_rows_and_unverified_listing_respects_a
     );
 }
 
-// ── Import robustness (#205) ─────────────────────────────────────────
+// ── Import robustness ────────────────────────────────────────────────
 
 #[tokio::test]
 async fn completed_seen_stamp_is_first_writer_wins_and_reactivation_clears_it() {
@@ -1193,9 +1142,8 @@ async fn a_grab_cancelled_during_the_import_stays_removed() {
 
 #[tokio::test]
 async fn only_another_series_live_grab_keeps_a_hash_in_use() {
-    // Series B once grabbed this release, and it was a misgrab there.
-    // That dead row used to count as B using the hash, so removing A
-    // with files left A's own download in the client.
+    // Series B once grabbed this release as a misgrab. That dead row
+    // must not count as B using the hash.
     let db = crate::test_support::in_memory_pool().await;
     let a = crate::test_support::seed_series(&db, 1201, "Show A").await;
     let b = crate::test_support::seed_series(&db, 1202, "Show B").await;
@@ -1456,10 +1404,8 @@ async fn automatic_is_off_until_marked_and_cleared_by_a_regrab() {
 }
 
 /// An automatic grab's row carries the mark from the moment it exists,
-/// whichever way it comes to exist: written ahead of the client call,
-/// recorded only once the client answered (no hash to write ahead by),
-/// or taken over from an imported grab of the same release. A person's
-/// grab never gets it.
+/// however it is written (ahead, after the client answered, or
+/// reactivated). A person's grab never gets it.
 #[tokio::test]
 async fn an_automatic_grabs_row_says_so_however_it_is_written() {
     fn automatic<'a>(hash: &'a str, series_id: i64) -> GrabAhead<'a> {
@@ -1822,11 +1768,10 @@ async fn a_pack_that_fed_a_removed_series_keeps_to_its_other_routes() {
 
 #[tokio::test]
 async fn a_regrab_for_another_series_starts_with_no_verdict_and_no_routes() {
-    // An imported release grabbed again, for another series: the row
-    // is the same one, reactivated. It kept the verdict its files got
-    // for the first series ("file names DEATH NOTE"), so the import
-    // never judged them for the second, and the routes of the first
-    // series' pack went on sending files to its siblings.
+    // An imported release grabbed again for another series reactivates
+    // the same row. It must drop the first series' verdict, or the
+    // import never judges the files for the second, and drop the old
+    // pack routes.
     let db = crate::test_support::in_memory_pool().await;
     let first = crate::test_support::seed_series(&db, 41, "First").await;
     let second = crate::test_support::seed_series(&db, 42, "Second").await;
@@ -1870,9 +1815,8 @@ async fn a_regrab_for_another_series_starts_with_no_verdict_and_no_routes() {
 
 #[tokio::test]
 async fn a_whitelist_is_for_the_series_it_was_given_for() {
-    // Restore says "this release is series A's". A later grab of the
-    // same release for series B was stamped `whitelisted` on sight and
-    // never judged.
+    // Restore says "this release is series A's". A later grab of it for
+    // series B must still be judged.
     let db = crate::test_support::in_memory_pool().await;
     let a = crate::test_support::seed_series(&db, 51, "A").await;
     let b = crate::test_support::seed_series(&db, 52, "B").await;
@@ -1903,12 +1847,10 @@ async fn a_whitelist_is_for_the_series_it_was_given_for() {
 
 #[tokio::test]
 async fn a_series_removal_asks_only_for_downloads_that_can_still_be_there() {
-    // Every row the series ever had used to be sent to the client for
-    // deletion with its data: a grab cancelled long ago, one an upgrade
-    // replaced, one the client cleanup had already taken out. On a
-    // client that faults on an unknown hash each read as a cleanup
-    // failure, and whatever sat in the client under an old cancelled
-    // hash (a torrent the user re-added by hand) was deleted.
+    // A grab cancelled long ago, one an upgrade replaced, and one the
+    // client cleanup already took out must not be sent for deletion: a
+    // client may fault on an unknown hash, or hold a torrent the user
+    // re-added by hand under it.
     let db = crate::test_support::in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 61, "Show").await;
     for (hash, state) in [
@@ -1944,9 +1886,7 @@ async fn a_series_removal_asks_only_for_downloads_that_can_still_be_there() {
 }
 
 /// A pack RSS is already downloading, picked by hand from another
-/// episode's list. The release is the person's choice now, and lands
-/// over a file whatever its quality; the row stayed an automatic grab,
-/// which the import lets replace a file only as an upgrade.
+/// episode's list, becomes the person's grab (no longer automatic).
 #[tokio::test]
 async fn a_grab_joined_by_hand_is_no_longer_automatic() {
     let db = crate::test_support::in_memory_pool().await;

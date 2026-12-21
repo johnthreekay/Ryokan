@@ -1,30 +1,19 @@
-//! Interactive file-picker endpoints (issue #83).
+//! Interactive file-picker endpoints. The modal lifecycle is documented in
+//! `models::pending_grabs`.
 //!
-//! The five endpoints here implement the modal lifecycle documented
-//! in `models::pending_grabs` and issue #83's interactive file-picker plan.
-//!
-//! | Method | Path                               | Purpose                              |
-//! |--------|------------------------------------|--------------------------------------|
+//! | Method | Path                               | Purpose                               |
+//! |--------|------------------------------------|---------------------------------------|
 //! | POST   | `/api/grab/preview`                | Add torrent paused, return preview_id |
-//! | GET    | `/api/grab/preview/{preview_id}`   | Poll for file-list readiness         |
-//! | POST   | `/api/grab/heartbeat/{preview_id}` | Modal keepalive (~30s cadence)       |
-//! | POST   | `/api/grab/confirm`                | Apply user's selections + resume     |
-//! | POST   | `/api/grab/cancel`                 | Internal/error-path delete           |
+//! | GET    | `/api/grab/preview/{preview_id}`   | Poll for file-list readiness          |
+//! | POST   | `/api/grab/heartbeat/{preview_id}` | Modal keepalive (~30s cadence)        |
+//! | POST   | `/api/grab/selection/{preview_id}` | Record the ticked files               |
+//! | POST   | `/api/grab/confirm`                | Apply the selection and resume        |
+//! | POST   | `/api/grab/cancel`                 | Drop the preview                      |
 //!
-//! The preview POST is non-blocking: it writes the `pending_grabs` row
-//! with an empty `file_list_json` and spawns a background task that
-//! calls `add_torrent_paused` then `get_files`, writing the result
-//! back to the row via `set_file_list`. The modal sees `status:
-//! fetching_metadata` on GET until the spawned task completes, then
-//! `status: ready` with the file list. That asymmetric shape (fast
-//! POST + polled GET) avoids holding a request handler thread for
-//! the full metadata-fetch budget while keeping the API surface
-//! straightforward — no long-poll, no SSE, no WebSocket.
-//!
-//! Routes are mounted in `main.rs`'s `protected_routes` block and
-//! sit behind the cookie-auth + CSRF layer like every other
-//! browser-facing endpoint. Curl-test flow: authenticate to get a
-//! session cookie, then `curl -b cookies.txt -X POST .../api/grab/preview ...`.
+//! The preview POST adds the torrent paused, then a spawned task waits for
+//! the file list and stores it with `set_file_list`. The modal polls the
+//! GET until `status` moves from `fetching_metadata` to `ready`, so no
+//! request holds a handler for the whole metadata wait.
 
 use axum::{
     Json,
@@ -41,31 +30,21 @@ use crate::services::grab_commit;
 /// POST body for `/api/grab/preview`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct GrabPreviewForm {
-    /// Magnet URI or `http(s)://…/*.torrent` URL identifying the
-    /// release. Required — used verbatim for the underlying
-    /// `DownloadClient::add_torrent_paused` call.
+    /// Magnet URI or `.torrent` URL, passed verbatim to
+    /// `DownloadClient::add_torrent_paused`.
     pub url: String,
-    /// v1 info-hash (lowercase hex). Required for qBit-style paused-
-    /// add workarounds and for the same-hash dedup check.
+    /// v1 info-hash (40 hex characters).
     pub info_hash: String,
-    /// Target series id. Optional — present when the user triggered
-    /// Grab from a specific series-page context. Kept nullable
-    /// because a future bare-magnet grab flow may precede series
-    /// selection.
+    /// The series the grab was made from. `None` from the Search page.
     #[serde(default)]
     pub series_id: Option<i64>,
-    /// Opaque JSON blob the modal renders in the header before the
-    /// file list arrives — typically a serialized `SearchResult`
-    /// shape (title, size, seeders, group). Stored verbatim in
-    /// `pending_grabs.release_metadata_json` and echoed back on the
-    /// GET preview endpoint.
+    /// Opaque JSON (usually a serialized `SearchResult`) the modal shows
+    /// in its header. Stored verbatim and echoed back on the GET.
     #[serde(default)]
     pub release_metadata: serde_json::Value,
-    /// Multi-client routing — id of the indexer that surfaced this
-    /// release. `None` for Nyaa-direct (routes via Nyaa pin), `Some`
-    /// for torznab/newznab fan-out (routes via per-indexer pin). The
-    /// resolved `download_clients.id` is stamped on the pending row
-    /// so confirm/cancel hit the same client.
+    /// The indexer that found the release, `None` for Nyaa. Picks the
+    /// download client, whose id is stamped on the pending row so confirm
+    /// and cancel reach the same client.
     #[serde(default)]
     pub indexer_id: Option<i64>,
 }
@@ -74,8 +53,7 @@ pub struct GrabPreviewForm {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct GrabPreviewCreated {
     pub preview_id: String,
-    /// Always `"fetching_metadata"` on creation — the modal polls
-    /// the GET endpoint until the file list arrives.
+    /// `"fetching_metadata"` for a new preview.
     pub status: String,
 }
 
@@ -83,28 +61,19 @@ pub struct GrabPreviewCreated {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct GrabPreviewStatus {
     pub preview_id: String,
-    /// One of `"fetching_metadata"` (file list not yet populated),
-    /// `"ready"` (file_list is present and the user can pick), or
-    /// `"error"` (metadata fetch failed — modal should show the
-    /// retry/defaults dialog).
+    /// `"fetching_metadata"`, `"ready"` (file list present) or `"error"`.
     pub status: String,
-    /// Echoed-back release metadata so the modal can render the
-    /// header without re-querying the search endpoint.
+    /// The release metadata posted with the preview.
     pub release_metadata: serde_json::Value,
-    /// File list, only populated when `status == "ready"`. Each entry
-    /// carries the torrent-internal file path and size in bytes so
-    /// the modal can render per-file sizes and a running total.
+    /// Filled only when `status == "ready"`.
     #[serde(default)]
     pub file_list: Vec<PreviewFile>,
-    /// Human-readable error message, only populated when
-    /// `status == "error"`. Modal uses this verbatim in the
-    /// retry/defaults dialog.
+    /// Shown verbatim by the modal when `status == "error"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
-    /// True when at least one `grabbed_torrents` row for the preview's
-    /// info_hash is in `state='failed'`. Modal renders an inline
-    /// "previously blocklisted" warning + an Unblock-and-continue
-    /// button that sends `unblock: true` on confirm (plan decision #12).
+    /// The hash is blocklisted (a `grabbed_torrents` row in `failed`).
+    /// The modal then offers Unblock and continue, which confirms with
+    /// `unblock: true`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocklisted: bool,
 }
@@ -120,11 +89,9 @@ pub struct PreviewFile {
     /// grab keeps only the missing episodes.
     #[serde(default)]
     pub episodes: Vec<i32>,
-    /// Why the file is not part of the show, or empty when it is
-    /// ([`file_extra_tags`]). Filled when the list is served, like
-    /// `episodes`. The picker's Select and Deselect menus have a row for
-    /// each tag the release holds, and its first selection leaves out
-    /// every file that has a tag other than `folder`.
+    /// Why the file is not part of the show ([`file_extra_tags`]), empty
+    /// when it is. Filled when the list is served. The picker's first
+    /// selection leaves out every file with a tag other than `folder`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<String>,
 }
@@ -143,20 +110,15 @@ pub struct PreviewFile {
 ///   make it a special.
 ///
 /// None for an episode, a special, or a file that goes with one
-/// (subtitles, fonts).
-///
-/// The picker decided this itself once, with patterns of its own that
-/// had drifted from the parser's: `\bNC(OP|ED)\b` wants a word break
-/// after the letters, so `NCOP1` was neither left out of the first
-/// selection nor caught by "Uncheck NCOPs/NCEDs".
+/// (subtitles, fonts). Keep this on the parser's reading: the picker's own
+/// patterns once drifted from it and missed `NCOP1`.
 pub(crate) fn file_extra_tags(
     name: &str,
     anchors: &crate::services::release_title::SeriesAnchors,
 ) -> Vec<&'static str> {
     const NOT_MEDIA: [&str; 21] = [
         "txt", "nfo", "md", "url", "jpg", "jpeg", "png", "gif", "webp", "pdf", "htm", "html",
-        // Programs: never part of a release, and not to be ticked for a
-        // person who goes by the picker's own choice.
+        // Programs: never part of a release.
         "exe", "bat", "cmd", "com", "scr", "msi", "lnk", "ps1", "vbs",
     ];
     /// The parser's extras words that mean an opening or an ending.
@@ -194,22 +156,18 @@ pub(crate) fn file_extra_tags(
         // [1080p].mkv`). Before the number it is a title's.
         tags.push("sample");
     } else {
-        // A creditless name the parser reads as no episode without
-        // flagging it: a version or a letter glued on (`NCOP2v2`,
-        // `NCED01a`). The same for a plain opening or ending with a
-        // version (`OP1v2`), which the parser's `op<digits>` rule does
-        // not read.
+        // Credit names the parser doesn't flag: a version or letter glued
+        // on (`NCOP2v2`, `NCED01a`, `OP1v2`).
         let glued = words.iter().any(|word| {
             ["ncop", "nced"].iter().any(|mark| {
                 word.strip_prefix(mark)
                     .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
             }) || versioned_credit(word)
         });
-        // And two shapes of file name the parser, which reads release
-        // titles, has no show's name to go by or no number to split off:
-        // the label alone (`PV2.mkv`, `[Group] OP1 [1080p].mkv`), and a
-        // numbered label it knows only without the number (`Trailer2`,
-        // `PV2v2`). Not where the name carries an episode of its own.
+        // Names the release-title parser can't read: the label alone
+        // (`PV2.mkv`, `[Group] OP1 [1080p].mkv`) and a numbered label it
+        // knows only without the number (`Trailer2`, `PV2v2`). Not when
+        // the name carries an episode of its own.
         let label = lone_label(stem).or_else(|| {
             words
                 .iter()
@@ -342,10 +300,10 @@ pub(crate) fn file_episodes(name: &str, cumulative_prior_episodes: i32) -> Vec<i
     file_episodes_for(name, cumulative_prior_episodes, &Default::default())
 }
 
-/// [`file_episodes`] for a known series: a number its own name holds is
-/// never a file's episode (`Mob Psycho 100 (BD).mkv`), and a bare number
-/// reads the way the series' numbering says (#303: a split part's
-/// `- 07` is its episode 6, its `- 01` none).
+/// [`file_episodes`] for a known series: a number in the series' own name
+/// is never an episode (`Mob Psycho 100 (BD).mkv`), and a bare number
+/// reads by the series' numbering (a split part's `- 07` is its episode 6,
+/// its `- 01` none).
 pub(crate) fn file_episodes_for(
     name: &str,
     numbering: impl Into<crate::services::numbering::Numbering>,
@@ -366,21 +324,13 @@ pub(crate) fn file_episodes_for(
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct GrabConfirmForm {
     pub preview_id: String,
-    /// Indices into the preview's `file_list` the user kept checked.
-    /// Files NOT in this list will be marked `wanted=false` on the
-    /// underlying torrent; files IN this list are marked
-    /// `wanted=true` (matters on qBit where `add_torrent_paused`
-    /// leaves every file at priority 0 and confirmation is what
-    /// flips the selection back on).
+    /// Indices into the preview's `file_list` the user kept checked. The
+    /// rest are set unwanted. The kept ones are set wanted explicitly:
+    /// qBit's `add_torrent_paused` leaves every file at priority 0.
     pub wanted_indices: Vec<usize>,
-    /// `true` when the user explicitly clicked "Unblock and continue"
-    /// on the inline blocklist warning in the modal. Flips every
-    /// prior `state='failed'` row for this hash to `state='replaced'`
-    /// with a back-pointer to the new grab id. Omitted / `false`
-    /// leaves the blocklist entries alone — the new grab still goes
-    /// through (the partial UNIQUE index on `(hash) WHERE state IN
-    /// ('pending', 'imported')` doesn't exclude 'failed' rows), but
-    /// the Downloads-page blocked list keeps showing the old entry.
+    /// The user clicked Unblock and continue: every `failed` row for the
+    /// hash becomes `replaced`, pointing at the new grab. Without it the
+    /// grab still goes through, but the blocklist keeps the old entry.
     #[serde(default)]
     pub unblock: bool,
 }
@@ -388,18 +338,13 @@ pub struct GrabConfirmForm {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct GrabConfirmResult {
     pub ok: bool,
-    /// Error message for a `set_file_wanted(unwanted, false)` call
-    /// that didn't land. The grab still commits (per plan decision #10
-    /// — best-effort + surface failures); those files stay at the
-    /// client's default priority and the modal can warn the user. A
-    /// failed write of the *wanted* files is not reported here: it
-    /// fails the confirm with 502 and nothing commits.
+    /// Failure to set the unwanted files unwanted. Best effort: the grab
+    /// still commits and those files keep the client's default priority.
+    /// A failure on the wanted files fails the confirm with 502 instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_priority_errors: Vec<String>,
-    /// For a grab made with no series (the Search page's picker): how
-    /// it was linked to the library, in the direct Search-page grab's
-    /// words (`LibraryLinkOutcome::tag`: `linked`, `added`, or why it
-    /// was not). Absent for a grab made from a series.
+    /// For a grab made with no series (the Search page): how it was
+    /// linked to the library (`LibraryLinkOutcome::tag`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_status: Option<String>,
     /// The linked or added series' title, or the title of the match
@@ -453,11 +398,8 @@ pub struct GrabCancelForm {
     pub info_hash: Option<String>,
 }
 
-/// Pluck the user-visible release title out of the `release_metadata_json`
-/// blob the modal posted on preview. Handles both the expected
-/// `{"title": "..."}` shape and the defensive "metadata was garbage"
-/// case by returning `None` so the caller can fall back to the
-/// info-hash as a stand-in.
+/// The `title` from the modal's `release_metadata_json`, `None` when the
+/// blob has none.
 pub(crate) fn extract_release_title(release_metadata_json: &str) -> Option<String> {
     if release_metadata_json.trim().is_empty() {
         return None;
@@ -471,17 +413,10 @@ pub(crate) fn extract_release_title(release_metadata_json: &str) -> Option<Strin
     }
 }
 
-/// Pull the `is_batch` flag out of the modal's `release_metadata_json`
-/// blob. This is the authoritative source — it reflects the search-hit
-/// listing's batch classification, not the file count — so the post-
-/// download classifier's Layer 4 temporal inference (finished ≥ 1 year
-/// ago + batch ⇒ BluRay) gets the same signal as the non-interactive
-/// auto-search path. Using `files.len() > 1` as a proxy mis-flags a
-/// single-episode release delivered as `.mkv` + `.ass` + `.srt` (common
-/// with SubsPlease-style releases) as a batch, which would wrongly
-/// BluRay-infer on a finished-series WEB release during reclassification.
-/// Returns `None` when the modal posted a blob without the field; the
-/// caller's file-count fallback is fine for older modal payloads.
+/// The `is_batch` flag from the modal's `release_metadata_json`: the
+/// search listing's own batch reading. Prefer it to `files.len() > 1`,
+/// which counts an episode shipped with `.ass` / `.srt` beside it as a
+/// batch, and a batch of a finished series is inferred to be BluRay.
 pub(crate) fn extract_release_is_batch(release_metadata_json: &str) -> Option<bool> {
     if release_metadata_json.trim().is_empty() {
         return None;
@@ -556,14 +491,9 @@ pub async fn grab_preview(
 
     let info_hash = form.info_hash.trim().to_ascii_lowercase();
 
-    // v1 info-hash is a 40-char lowercase-hex string at the trait
-    // boundary; the `pending_grabs` row stores it verbatim and
-    // every downstream `DownloadClient` call expects that shape.
-    // Reject anything else up front so a misformatted hash (v2's
-    // 64-byte SHA-256, a URL-encoded variant, stray whitespace the
-    // trim didn't catch, or a caller's typo) fails cleanly with
-    // 400 rather than inserting an unusable row that the dedup
-    // path later trips over.
+    // Every `DownloadClient` call expects a 40-character v1 hash. Refuse
+    // anything else (a v2 hash, a URL-encoded one) with 400 rather than
+    // store a row the dedup can't use.
     if info_hash.len() != 40 || !info_hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -571,11 +501,9 @@ pub async fn grab_preview(
         ));
     }
 
-    // Whose download the release already is, before the client is asked
-    // for anything (`pending_series_for_hash`). Another series' download
-    // is not opened in a picker: Confirm writes a file selection into
-    // it. One the picker can name no series for (the Search page) is
-    // somebody's too.
+    // Another series' live download is not opened in a picker: Confirm
+    // would write a file selection into it. Checked before the client is
+    // asked anything. With no series (the Search page) any holder counts.
     if let Some(holder) =
         crate::models::grabbed_torrents::pending_series_for_hash(&state.db, &info_hash).await
         && form.series_id != Some(holder)
@@ -591,18 +519,10 @@ pub async fn grab_preview(
         ));
     }
 
-    // Pre-flight same-session dedup. Two browser tabs both hitting
-    // Grab on the same release would otherwise race through
-    // `add_torrent_paused` twice — Tab 1 creates a paused torrent
-    // with we_added_torrent=true, Tab 2 sees AlreadyPresent and
-    // stores we_added_torrent=false, and if Tab 1 then cancels its
-    // (we_added_torrent=true) delete nukes the torrent out from under
-    // Tab 2's still-open modal. Returning Tab 1's existing preview_id
-    // to Tab 2 collapses both tabs onto the same session, so whichever
-    // tab confirms first wins and the other just sees a 404 on its
-    // next poll. Plan decision #6 also wants the eventual "show
-    // current priorities" flow for releases already in the client,
-    // but that's a follow-up — this only covers the in-flight modal case.
+    // A second tab grabbing the same release joins the first's session.
+    // Two sessions would race: the first adds the torrent
+    // (we_added_torrent=true), the second sees it present (false), and
+    // the first's Cancel deletes the torrent under the second's modal.
     if let Some(existing) = pending_grabs::get_by_hash(&state.db, &info_hash)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -610,12 +530,8 @@ pub async fn grab_preview(
         return Ok(Json(in_flight_preview(existing)));
     }
 
-    // Multi-client routing — preview locks the dispatch client at
-    // add-time. Confirm + cancel read `download_client_id` back from
-    // the pending row so resume / set_file_wanted / delete hit the
-    // same client (a torrent paused on the seedbox can't be resumed
-    // via the local qBit). Pin chain: indexer_id (torznab/newznab
-    // fan-out hits) > Nyaa pin (Nyaa-direct) > default.
+    // The client is fixed here and stamped on the row: confirm and
+    // cancel must reach the client holding the paused torrent.
     let resolved = if form.indexer_id.is_some() {
         state.client_for_indexer_with_id(form.indexer_id).await
     } else {
@@ -635,18 +551,11 @@ pub async fn grab_preview(
     let client_kind = client.sonarr_impl_name().to_string();
     let metadata_json = form.release_metadata.to_string();
 
-    // Run the paused-add synchronously so we know whether the
-    // torrent was added fresh or was pre-existing. `we_added_torrent`
-    // gates the destructive delete in `grab_cancel` — we can't make
-    // that decision after the fact because AddOutcome isn't stored
-    // on the row. Blocking the HTTP handler here is acceptable
-    // because non-qBit impls return immediately (they don't wait
-    // for metadata in `add_torrent_paused`), and qBit's in-impl
-    // wait is bounded to 10s.
-    //
-    // The row is reserved before the add, in one statement, so a second
-    // click or tab during the up-to-10 s add joins this session instead
-    // of making a second row (see `pending_grabs::reserve`).
+    // The add runs inline to learn whether this preview added the
+    // torrent (`we_added_torrent`, which gates `grab_cancel`'s delete).
+    // Only qBit waits for metadata inside the add, at most 10 s. The row
+    // is reserved first (`pending_grabs::reserve`) so a click during the
+    // add joins this session.
     let preview_id = generate_preview_id();
     let reserved = pending_grabs::reserve(
         &state.db,
@@ -684,10 +593,9 @@ pub async fn grab_preview(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if !row_kept {
-        // The walkaway sweep dropped the row while the add ran (it can
-        // outlast the heartbeat TTL), so nothing would ever resume or
-        // cancel the paused torrent. Take back what this add created,
-        // unless another preview has picked the hash up since.
+        // The walkaway sweep dropped the row while the add ran, so
+        // nothing would resume or cancel the paused torrent. Take back
+        // what this add created, unless another preview has the hash now.
         let taken_over = pending_grabs::get_by_hash(&state.db, &info_hash)
             .await
             .map_or(true, |row| row.is_some());
@@ -700,12 +608,8 @@ pub async fn grab_preview(
         ));
     }
 
-    // Spawn the metadata-wait + file-list-persist. qBit already
-    // blocked up to 10s inside add_torrent_paused above and may have
-    // the file list ready immediately; Deluge/Transmission/rTorrent
-    // return before metadata arrives (add_paused=true is non-blocking
-    // by design), so wait_for_files does the cross-client bounded
-    // poll. Handler returns preview_id immediately either way.
+    // Wait for the file list in the background. qBit may have it already;
+    // the other clients return from the add before metadata arrives.
     let db = state.db.clone();
     let hash = info_hash.clone();
     let preview_id_for_task = preview_id.clone();
@@ -778,23 +682,11 @@ pub async fn grab_preview(
     }))
 }
 
-/// Cross-client metadata-fetch budget for the spawned preview task.
-/// Set to 2× qBit's in-impl 10s budget so:
-///
-/// * On qBit, the in-impl wait succeeds first (typical case), the
-///   outer poll sees a populated file list immediately, and no time
-///   is spent retrying what already succeeded.
-/// * On Deluge / Transmission / rTorrent, the outer poll owns the
-///   wait. 20s covers cold-DHT magnet bootstraps for the overwhelming
-///   majority of magnet links. Bare magnets that take longer surface
-///   as `status: error` on the next GET poll, flipping the modal to
-///   the retry/defaults dialog (plan decision #1).
-///
-/// Changing either this value or qBit's in-impl budget: they should
-/// be tuned as a pair — `OUTER ≥ qBit_inner`. If the inner budget is
-/// shortened, qBit's time-at-default-priorities window shrinks with
-/// it (issue #5 from the review), but the outer must stay larger or
-/// the cross-client poll gives up before qBit would.
+/// Metadata wait for the spawned preview task. On qBit the add's own 10 s
+/// wait usually wins first; on the other clients this poll owns the wait,
+/// and 20 s covers most cold-DHT magnets. A slower one ends as
+/// `status: error`. Keep this above qBit's inner budget, or the poll gives
+/// up before qBit would.
 const METADATA_WAIT_SECS: u64 = 20;
 
 #[utoipa::path(
@@ -829,10 +721,7 @@ pub async fn grab_preview_status(
         serde_json::from_str(&row.release_metadata_json).unwrap_or(serde_json::Value::Null)
     };
 
-    // Blocklist status is read once per poll. Cheap single-row
-    // SELECT on an indexed hash; keeps the modal's "previously
-    // blocklisted" banner accurate even if the user unblocks the
-    // release from Downloads mid-poll.
+    // Read on every poll, so an unblock from Downloads shows mid-modal.
     let blocklisted = crate::models::grabbed_torrents::is_blocklisted_for(
         &state.db,
         &row.info_hash,
@@ -841,10 +730,7 @@ pub async fn grab_preview_status(
     .await
     .unwrap_or(false);
 
-    // Error takes precedence over fetching/ready. If the spawned
-    // metadata-fetch task marked an error, surface it immediately so
-    // the modal can offer retry/defaults without waiting for the TTL
-    // sweep to drop the row.
+    // An error from the metadata task wins over fetching / ready.
     if !row.error_message.is_empty() {
         return Ok(Json(GrabPreviewStatus {
             preview_id,
@@ -884,8 +770,7 @@ pub async fn grab_preview_status(
         .as_ref()
         .map(crate::services::grab_commit::series_anchors)
         .unwrap_or_default();
-    // One or two parses per file; a BD pack has
-    // hundreds, so keep it off the async worker.
+    // One or two parses per file; a BD pack has hundreds.
     let file_list = tokio::task::spawn_blocking(move || {
         for f in &mut file_list {
             f.episodes = file_episodes_for(&f.name, numbering, &anchors);
@@ -1054,19 +939,15 @@ pub async fn grab_confirm(
     })?;
     let total = files.len();
 
-    // Multi-client routing — resume + set_file_wanted must hit the
-    // same client `add_torrent_paused` landed on at preview time.
-    // Falls back to default for legacy rows (NULL stamp).
+    // The client the preview added to; the default for a row with no
+    // stamp.
     let client = match row.download_client_id {
         Some(id) => match state.client_by_id(id).await {
             Some(c) => c,
             None => {
-                // Client got deleted or disabled mid-modal. Pre-fix
-                // this would silently fall through to the wrong
-                // default; instead surface 503 so the modal shows the
-                // error and the user can re-grab. The pending row
-                // stays for the TTL sweep — manual cleanup via cancel
-                // is the user's escape hatch.
+                // The client was deleted or disabled mid-modal. 503, not
+                // the default client, which doesn't hold the torrent.
+                // The row is left for the TTL sweep.
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!(
@@ -1078,21 +959,15 @@ pub async fn grab_confirm(
         None => require_download_client(&state).await?,
     };
 
-    // Compute the wanted / unwanted partitions. Any index outside
-    // [0, total) in `wanted_indices` is silently ignored — the modal
-    // is expected to send valid indices but we defend against a
-    // racy modal state where the file list changed mid-flight.
+    // Indices out of range are ignored.
     let wanted: Vec<usize> = form
         .wanted_indices
         .into_iter()
         .filter(|&i| i < total)
         .collect();
-    // Nothing selected is not a grab. The picker disables Confirm in
-    // that state and the walkaway sweep reads an empty selection as a
-    // cancel; here it used to skip every file and then record the
-    // title's whole episode range as grabbed (the commit falls back to
-    // the title when no selected file names an episode), so the
-    // episodes left Wanted for a torrent that downloads nothing.
+    // Nothing selected is not a grab (the walkaway sweep reads it as a
+    // cancel). Committing it would record the title's whole episode range
+    // as grabbed for a torrent that downloads nothing.
     if wanted.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1104,33 +979,22 @@ pub async fn grab_confirm(
 
     let release_title =
         extract_release_title(&row.release_metadata_json).unwrap_or_else(|| row.info_hash.clone());
-    // Prefer the search-hit's batch flag; fall back to file count for
-    // payloads from older modals that didn't forward it. The fallback
-    // is imperfect (`.mkv + subs` produces false positives) but only
-    // fires when a modal predating the fix reaches an updated server.
+    // File count only when the modal sent no batch flag
+    // (see `extract_release_is_batch`).
     let is_batch = extract_release_is_batch(&row.release_metadata_json).unwrap_or(total > 1);
-    // A grab from the Search page names no series. Its series is
-    // looked up here, as the commit would, so the answer can say what
-    // it was linked to, or that it was not.
+    // A Search-page grab names no series. It is looked up here, as the
+    // commit would, so the answer can say what it was linked to.
     let mut row = row;
     let mut link = None;
 
-    // Whose download the release is by now, before the client is asked
-    // (`pending_series_for_hash`). The preview refuses one that is
-    // another series' already, so this is a grab recorded since it
-    // opened, or this series' own.
+    // A live grab of this hash recorded since the preview opened is
+    // checked before the client is asked anything. When it is this
+    // series' own, the selection only adds to it: nothing is deselected
+    // (what the first grab chose, or a pack routes to a sibling, is not
+    // this picker's to skip) and the commit joins it. When it is another
+    // series', the grab is refused.
     //
-    // * This series' own: the selection only adds to it. The wanted
-    //   files are made wanted, nothing is deselected (the files the
-    //   first grab chose, or a pack routes to a sibling series, are not
-    //   this picker's to skip), and the commit joins the grab.
-    // * Another series': refused, with nothing asked of the client.
-    //   Confirm used to write the selection into that series' download
-    //   and answer OK with nothing recorded.
-    //
-    // A picker with no series (the Search page) has to be linked to one
-    // before that can be told, so for a release that is a download
-    // already the link is made first.
+    // A picker with no series is linked first, so it can be told which.
     let held_by =
         crate::models::grabbed_torrents::pending_series_for_hash(&state.db, &row.info_hash).await;
     if held_by.is_some() && row.series_id.is_none() && release_title != row.info_hash {
@@ -1159,14 +1023,10 @@ pub async fn grab_confirm(
     {
         file_priority_errors.push(format!("mark unwanted: {}", e));
     }
-    // The wanted write and the resume decide whether anything will
-    // download: qBittorrent's paused add leaves every file skipped, and
-    // the other clients sit paused until resumed. When either fails the
-    // grab is not recorded and the preview stays, so the user can send
-    // Confirm again from the open picker (the walkaway sweep refuses to
-    // record a grab in the same two cases). Recording it anyway left a
-    // `pending` grab and `grabbed` episodes for a torrent with nothing
-    // selected, and no picker to retry from.
+    // Without the wanted write and the resume nothing downloads (qBit's
+    // paused add skips every file; the others stay paused). When either
+    // fails nothing is recorded and the preview stays, so Confirm can be
+    // sent again. The walkaway sweep refuses the same two cases.
     if let Err(e) = client.set_file_wanted(&row.info_hash, &wanted, true).await {
         return Err((
             StatusCode::BAD_GATEWAY,
@@ -1175,9 +1035,6 @@ pub async fn grab_confirm(
             ),
         ));
     }
-    // Resume starts downloading on Deluge / Transmission / rTorrent
-    // (they were added paused). On qBit the torrent is already
-    // running — resume is idempotent.
     if let Err(e) = client.resume(&row.info_hash).await {
         return Err((
             StatusCode::BAD_GATEWAY,
@@ -1187,16 +1044,9 @@ pub async fn grab_confirm(
         ));
     }
 
-    // Library attribution. Writes the `grabbed_torrents` row
-    // and kicks off sibling auto-expand on the user-selected subset —
-    // files the user unchecked are excluded from the sibling-detection
-    // file list so a deselected sibling (user unchecked all its
-    // episodes) doesn't get a ghost library row. Decision #7.
-    //
-    // We run this BEFORE deleting the pending row so a DB panic inside
-    // commit leaves the pending row for the sweep to retry; if we
-    // deleted first, a failure mid-commit would strand the grab with
-    // no library attribution and no retry path.
+    // Sibling auto-expand sees only the selected files, so a sibling
+    // whose episodes were all unticked gets no library row. Commit before
+    // deleting the pending row: a failed commit leaves it for the sweep.
     let selected_filenames =
         grab_commit::selected_file_names(files.iter().map(|f| f.name.as_str()), &wanted);
     if row.series_id.is_none() && link.is_none() && release_title != row.info_hash {
@@ -1219,15 +1069,9 @@ pub async fn grab_confirm(
         }
     };
 
-    // Inline unblock (plan decision #12). When the user clicked
-    // "Unblock and continue" on the blocklisted-release warning,
-    // flip the old `state='failed'` rows for this hash to
-    // `state='replaced'` with a back-pointer to the fresh grab so
-    // the Downloads-page blocked list drops the stale entry. No-op
-    // when there's no new grab id (dedup hit, missing series
-    // context) — we don't want to clear the blocklist without a
-    // fresh row to point at. Both are scoped to this series: another
-    // series' misgrab row for the hash keeps blocking it there.
+    // Unblock: needs a new grab id for the `replaced` rows to point at.
+    // Scoped to this series: another series' misgrab row for the hash
+    // keeps blocking it there.
     if form.unblock
         && let Some(new_id) = new_grab_id
     {
@@ -1238,8 +1082,7 @@ pub async fn grab_confirm(
             row.series_id,
         )
         .await;
-        // Misgrab guardrails: a release the user chose to unblock is
-        // theirs to keep; verification must not flag it again.
+        // A release the user unblocked is never flagged again.
         let _ = crate::models::grabbed_torrents::whitelist_by_hash(
             &state.db,
             &row.info_hash,
@@ -1248,8 +1091,6 @@ pub async fn grab_confirm(
         .await;
     }
 
-    // Drop the pending row — the user has committed, so the sweep
-    // should never revisit this preview_id.
     pending_grabs::delete(&state.db, &form.preview_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1269,19 +1110,14 @@ pub async fn grab_confirm(
     }))
 }
 
-/// Take the torrent a preview added out of its client, for a preview
-/// that ends without a grab. Only a torrent the preview itself added,
-/// and not one that is a recorded grab by now: a confirm that committed
-/// and then failed to drop the preview's row (or the sweep committing
-/// it at the same moment) leaves that row behind a grab that is real,
-/// and the cancel the picker sends on close deleted its download,
-/// leaving the episodes marked grabbed with nothing coming.
+/// Take the torrent a preview added out of its client, for a preview that
+/// ends without a grab. Not when it is a recorded grab by now: a preview
+/// row can outlive its own commit, and deleting would leave the episodes
+/// marked grabbed with nothing coming.
 ///
-/// A grab recorded before the preview opened is not that. Its torrent
-/// had left the client, or the preview would have found it there, and
-/// one added again and left behind was nobody's: never resumed, never
-/// imported, never removed. It goes, and only its files stay, since what
-/// lies in the download folder can be what that earlier grab left there.
+/// A grab recorded before the preview opened doesn't count: its torrent
+/// had left the client, and the re-added one is nobody's. It goes, but
+/// its files stay, since they can be what that earlier grab left.
 pub(crate) async fn take_back_preview(
     db: &sqlx::SqlitePool,
     client: &dyn crate::services::download_client::DownloadClient,
@@ -1302,18 +1138,13 @@ pub(crate) async fn take_back_preview(
     client.delete(&row.info_hash, delete_files).await
 }
 
-/// The torrent a preview added is a grab's download by now (recorded
-/// while the picker was open), and the preview ends without having
-/// started it. It is still as the paused add left it: stopped, and on
-/// qBittorrent with every file skipped. The grab's own add found it
-/// there and changed nothing, so nothing would download and the grab
-/// would wait out the stall timer. It is started, and when no file is
-/// wanted at all (nobody has chosen since) every file is, as after a
-/// plain add. Files somebody chose stay as chosen.
+/// A grab was recorded while the picker was open, and its add found the
+/// preview's torrent still paused (on qBit, every file skipped). Start it,
+/// and when no file is wanted make every file wanted, as a plain add
+/// would. Files somebody chose stay as chosen.
 ///
-/// Only for a grab that is known to be under way: a table that cannot be
-/// read also reads as "grabbed since", and then the torrent is left as
-/// it is.
+/// Only for a grab known to be under way: an unreadable table also reads
+/// as "grabbed since", and then the torrent is left alone.
 async fn hand_to_its_grab(
     db: &sqlx::SqlitePool,
     client: &dyn crate::services::download_client::DownloadClient,
@@ -1353,13 +1184,10 @@ pub async fn grab_cancel(
     State(state): State<AppState>,
     Json(form): Json<GrabCancelForm>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    // By id, or by the release's hash when the page left before the
-    // preview request answered (a closed or reloaded tab: no id ever
-    // reached it, and the walkaway sweep then grabbed every file of a
-    // release nobody confirmed). A cancel that lands while the add is
-    // still running finds the reserved row with nothing added yet and
-    // drops it; `grab_preview` then sees its row gone and takes back
-    // the torrent it has just added.
+    // By hash when the page left before the preview answered with an id.
+    // Otherwise the walkaway sweep would grab every file. A cancel during
+    // the add drops the reserved row, and `grab_preview` then takes back
+    // the torrent it added.
     let by_hash = form
         .info_hash
         .as_deref()
@@ -1377,31 +1205,17 @@ pub async fn grab_cancel(
         .ok_or((StatusCode::NOT_FOUND, "preview not found".to_string()))?;
     let preview_id = row.preview_id.clone();
 
-    // Same multi-client lookup as confirm — cancel must hit the same
-    // client the preview added the torrent to. Legacy NULL stamp →
-    // fall back to default. A vanished client (deleted/disabled mid-
-    // modal) skips the destructive delete but still drops the
-    // pending row so the modal state doesn't linger; the torrent
-    // stays orphaned in the unreachable client and the user must
-    // remove it from that client's UI manually (Ryokan has no handle
-    // to it once the row is gone from `download_clients`, and
-    // `rebuild_clients_cache` only refreshes the in-memory pool — it
-    // doesn't reach into a removed client to clean up).
+    // The client the preview added to, as in confirm. A vanished client
+    // skips the delete; the torrent stays there for the user to remove.
     let client_opt: Option<std::sync::Arc<dyn crate::services::download_client::DownloadClient>> =
         match row.download_client_id {
             Some(id) => state.client_by_id(id).await,
             None => state.default_download_client().await,
         };
 
-    // Only delete the torrent if THIS preview added it fresh. If the
-    // torrent was already in the client at add time (AlreadyPresent),
-    // the user may have partial-downloaded it from a prior grab or
-    // added it manually outside Ryokan — cancelling the preview
-    // doesn't give us permission to delete data we didn't create.
-    // The pending_grabs row is still dropped either way so the modal-
-    // state doesn't linger.
-    //
-    // Nor when the download is a recorded grab (`take_back_preview`).
+    // Delete only a torrent this preview added and that is not a
+    // recorded grab (`take_back_preview`). One already in the client may
+    // be the user's own. The row is dropped either way.
     if let Some(client) = client_opt
         && let Err(e) = take_back_preview(&state.db, &*client, &row).await
     {
@@ -1430,10 +1244,7 @@ mod tests {
     use crate::test_support::{build_test_app_state, in_memory_pool};
     use async_trait::async_trait;
 
-    /// Minimal DownloadClient stub that accepts every call. Used by
-    /// caller-level tests that need `grab_confirm` to clear
-    /// `require_download_client` + `set_file_wanted` + `resume`
-    /// without actually hitting a running qBittorrent.
+    /// A `DownloadClient` that accepts every call.
     struct NoopClient;
 
     #[async_trait]
@@ -1480,17 +1291,7 @@ mod tests {
         }
     }
 
-    // Unit tests against the handler functions directly (not via a
-    // live Axum router) so we can assert on concrete response types
-    // without a full HTTP round-trip. Download client interactions
-    // are minimized — these tests mostly exercise the database and
-    // serialization paths. End-to-end client behavior gets its
-    // coverage from the `live_smoke*` tests on each
-    // `DownloadClient` impl.
-
-    // A valid 40-char lowercase-hex v1 infohash — use this whenever
-    // the test wants to clear the hex-validation gate in
-    // `grab_preview` and reach the downstream path under test.
+    // Passes `grab_preview`'s hash check.
     const VALID_HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
 
     #[tokio::test]
@@ -1677,19 +1478,15 @@ mod tests {
             }),
         )
         .await;
-        // Clears the hex-validation gate (hash is 40-char lowercase
-        // hex) and reaches `require_download_client`, which returns
-        // 400 because the fixture's `AppState` has None as the
-        // download client.
+        // Past the hash check, `require_download_client` answers 400:
+        // the fixture has no client.
         assert!(matches!(res, Err((StatusCode::BAD_REQUEST, _))));
     }
 
     #[tokio::test]
     async fn preview_rejects_non_hex_info_hash_with_400() {
-        // Regression guard on the PR 89 review fix: a v2 hash
-        // (64 hex chars), a bare title, or any non-40-char input
-        // must not reach the DB. Cheap check at the top of
-        // `grab_preview`.
+        // A v2 hash, a bare title, or any non-40-hex input never reaches
+        // the database.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         // 64-char "v2-like" input.
@@ -1707,7 +1504,7 @@ mod tests {
         .await;
         assert!(matches!(res, Err((StatusCode::BAD_REQUEST, _))));
 
-        // Garbage non-hex — 40 chars but with a "z".
+        // 40 characters, not hex.
         let bad_chars = "z".repeat(40);
         let res = grab_preview(
             State(state),
@@ -1723,13 +1520,8 @@ mod tests {
         assert!(matches!(res, Err((StatusCode::BAD_REQUEST, _))));
     }
 
-    // Pre-flight same-session dedup: when a pending_grabs row already
-    // exists for this info_hash, the handler returns the existing
-    // preview_id before touching the download client. Exercised by
-    // seeding a row and checking the response short-circuits to 200.
-    // The no-client test above proves the short-circuit is *before*
-    // `require_download_client`, which is the whole point — we don't
-    // want Tab 2 to add the torrent a second time.
+    // A live preview for the hash is returned before the client is
+    // touched: with no client configured, the call still succeeds.
     #[tokio::test]
     async fn preview_dedupes_same_hash_in_flight_modal() {
         let db = in_memory_pool().await;
@@ -1760,27 +1552,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(res.preview_id, "pid-existing");
-        // Row exists but file_list_json is empty, so modal sees
-        // "fetching_metadata" on its first status poll.
         assert_eq!(res.status, "fetching_metadata");
     }
 
     #[tokio::test]
     async fn preview_does_not_dedupe_onto_error_row_from_prior_tab() {
-        // Regression guard on the PR 89 review fix: when a prior
-        // Tab-1's metadata fetch failed and wrote `error_message`,
-        // Tab 2 opening the same release must NOT be short-circuited
-        // onto Tab 1's failure — otherwise the user sees an
-        // immediate "error" for ~2 min until the TTL sweep drops
-        // the row. Instead, `get_by_hash`'s `error_message = ''`
-        // filter makes the error row invisible to dedup; Tab 2
-        // falls through to the full add_torrent_paused path.
-        //
-        // Here we observe that fall-through via the
-        // `require_download_client` short-circuit — with no client
-        // configured, the handler reaches that check and returns
-        // BadRequest rather than reusing the errored row's
-        // preview_id.
+        // A preview whose metadata fetch failed is not joined: a new one
+        // would see that error until the TTL sweep. The fall-through
+        // shows as the no-client 400.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,
@@ -1810,9 +1589,6 @@ mod tests {
             }),
         )
         .await;
-        // Reached `require_download_client` → BadRequest. If the
-        // dedup had incorrectly returned the error row we'd have
-        // gotten `Ok(status: "error")` instead.
         assert!(
             matches!(res, Err((StatusCode::BAD_REQUEST, _))),
             "error-row dedup suppression failed; got {res:?}"
@@ -1878,8 +1654,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_preview_swept_during_a_slow_add_takes_its_torrent_back() {
-        // The torrent used to stay paused in the client with no preview
-        // row to resume or cancel it.
+        // Otherwise the torrent stays paused with no row to resume or
+        // cancel it.
         let db = in_memory_pool().await;
         let client = std::sync::Arc::new(SweptDuringAddClient {
             db: db.clone(),
@@ -1933,11 +1709,6 @@ mod tests {
 
     #[tokio::test]
     async fn extract_release_title_handles_missing_and_present_shapes() {
-        // Defensive: modal posts release_metadata with title; a
-        // browser extension or curl probe could send garbage. We
-        // never want a bad payload to take down the grab-commit
-        // helper, so extract_release_title returns Option and
-        // callers fall back to info_hash.
         assert_eq!(extract_release_title(""), None);
         assert_eq!(extract_release_title("not json at all"), None);
         assert_eq!(extract_release_title("{\"size\":\"1 GB\"}"), None);
@@ -1945,42 +1716,28 @@ mod tests {
             extract_release_title("{\"title\":\"[Group] Show - 01.mkv\"}"),
             Some("[Group] Show - 01.mkv".into())
         );
-        // Whitespace-only title falls through to None so the caller
-        // uses the info_hash stand-in rather than writing a blank
-        // `torrent_name`.
+        // A blank title would write a blank `torrent_name`.
         assert_eq!(extract_release_title("{\"title\":\"   \"}"), None);
     }
 
     #[tokio::test]
     async fn extract_release_is_batch_prefers_metadata_over_file_count() {
-        // Regression guard on the PR 90 review fix (§1): callers must
-        // not proxy `is_batch` off `files.len() > 1`, because a single-
-        // episode release shipped as `.mkv + .ass + .srt` has three
-        // files but is NOT a batch. Layer 4 reclassification would
-        // then wrongly infer BluRay on a finished-series WEB release.
-        // The authoritative source is the search-hit listing's batch
-        // flag, which the modal forwards through `release_metadata.is_batch`.
-
-        // `None` when no metadata → caller falls back to file count.
+        // `None` when absent: the caller falls back to file count.
         assert_eq!(extract_release_is_batch(""), None);
         assert_eq!(extract_release_is_batch("{\"title\":\"x\"}"), None);
 
-        // Explicit `false` → single-episode release; caller MUST NOT
-        // fall back to file-count heuristic.
+        // An explicit `false` wins over the file count.
         assert_eq!(
             extract_release_is_batch("{\"title\":\"x\",\"is_batch\":false}"),
             Some(false)
         );
 
-        // Explicit `true` → batch.
         assert_eq!(
             extract_release_is_batch("{\"title\":\"Pack\",\"is_batch\":true}"),
             Some(true)
         );
 
-        // Garbage JSON / wrong types fall through to None so the caller
-        // falls back to the file-count proxy. Better to get a possibly-
-        // wrong default than to panic on a bad payload.
+        // Bad JSON or a wrong type is `None`, never a panic.
         assert_eq!(extract_release_is_batch("not json"), None);
         assert_eq!(
             extract_release_is_batch("{\"is_batch\":\"yes\"}"),
@@ -1991,8 +1748,8 @@ mod tests {
 
     #[tokio::test]
     async fn grab_confirm_with_unblock_whitelists_the_hash() {
-        // Misgrab guardrails: a release the user consciously unblocks is
-        // never flagged by verification again.
+        // A release the user unblocks is never flagged by verification
+        // again.
         let db = in_memory_pool().await;
         let series_id = crate::test_support::seed_series(&db, 304, "Unblock Series").await;
         let hash = VALID_HASH;
@@ -2063,14 +1820,9 @@ mod tests {
 
     #[tokio::test]
     async fn grab_confirm_honors_release_metadata_is_batch_over_file_count() {
-        // Caller-level regression guard for the PR 90 bug fix. A future
-        // refactor could silently re-introduce `files.len() > 1` at the
-        // confirm call site without the `extract_release_is_batch` unit
-        // test failing (the helper would keep returning `Some(false)`,
-        // the caller would just ignore it). This test exercises the
-        // full path: 3 files posted (`.mkv + .ass + .srt`), explicit
-        // `is_batch: false` in release_metadata → asserts the written
-        // grabbed_torrents row has `is_batch = 0`, not 1.
+        // The confirm path itself must use the flag: three files
+        // (`.mkv + .ass + .srt`) with `is_batch: false` record
+        // `is_batch = 0`.
         let db = in_memory_pool().await;
         let series_id = crate::test_support::seed_series(&db, 303, "Single Episode Series").await;
         let hash = VALID_HASH;
@@ -2131,10 +1883,6 @@ mod tests {
     }
 
     // ── Confirm must not record a grab that will not download ────────
-    //
-    // Dogfood a3: an empty selection, or a client that rejects the
-    // selection, used to end in a `pending` grab row and `grabbed`
-    // episodes for a torrent with every file skipped.
 
     /// A client whose picker calls can be made to fail one at a time.
     #[derive(Default)]
@@ -2259,10 +2007,9 @@ mod tests {
 
     #[tokio::test]
     async fn confirm_links_a_search_page_pack_to_its_library_series() {
-        // The Search page's picker posts no series. The commit then
-        // wrote no grab row, so the batch downloaded and was never
-        // imported, while the same grab without the picker (`/api/grab`)
-        // matched the library series and recorded it.
+        // The Search page's picker posts no series. The commit must
+        // still match the library series and record the grab, as
+        // `/api/grab` does.
         let db = in_memory_pool().await;
         let series_id = seed_pack_preview(&db, "pid-search").await;
         sqlx::query("UPDATE pending_grabs SET series_id = NULL WHERE preview_id = 'pid-search'")
@@ -2305,14 +2052,10 @@ mod tests {
         assert_eq!(grabbed_tags, 3);
     }
 
-    /// The pack is downloading for this very series already: RSS took
-    /// it a moment ago, for episode 1. A person then picks episodes 1
-    /// and 2 of it in the file picker. The pick joins that grab, as a
-    /// pick from an interactive list does: the episodes go onto its
-    /// list and are tagged, and the release is the person's from here
-    /// on. Nothing in the download is deselected: what the first grab
-    /// wanted is not the picker's to skip. The commit used to return at
-    /// the pending row, with nothing recorded and an OK.
+    /// RSS took the pack for this series (episode 1); a person then picks
+    /// episodes 1 and 2 in the picker. The pick joins that grab: the
+    /// episodes go onto its list and are tagged, and nothing in the
+    /// download is deselected.
     #[tokio::test]
     async fn a_pack_confirmed_while_it_downloads_for_its_series_joins_that_grab() {
         let db = in_memory_pool().await;
@@ -2368,10 +2111,8 @@ mod tests {
         );
     }
 
-    /// The same, with the pack downloading for another series. Confirm
-    /// wrote the selection into that series' download, deselecting
-    /// every unticked file, and answered OK with nothing recorded. It is
-    /// refused before the client is asked for anything.
+    /// The same, with the pack downloading for another series: refused
+    /// before the client is asked for anything.
     #[tokio::test]
     async fn a_pack_confirmed_while_another_series_downloads_it_is_refused_untouched() {
         let db = in_memory_pool().await;
@@ -2414,9 +2155,8 @@ mod tests {
         assert_eq!((grabs, tags), (1, 0), "the one grab is the other series'");
     }
 
-    /// A release that is another series' download is not opened in a
-    /// picker at all, and neither is one the picker can name no series
-    /// for (the Search page's). For its own series it opens.
+    /// Another series' download doesn't open in a picker, nor in one with
+    /// no series (the Search page's). For its own series it opens.
     #[tokio::test]
     async fn a_preview_of_another_series_download_is_refused() {
         let db = in_memory_pool().await;
@@ -2577,9 +2317,8 @@ mod tests {
 
     #[tokio::test]
     async fn confirm_still_commits_when_only_the_unwanted_write_fails() {
-        // Plan decision #10 stands for the files the user unticked: the
-        // wanted ones are set and running, so the grab is real and the
-        // result carries the warning.
+        // Failing to untick files is best effort: the wanted ones are
+        // set and running, so the grab commits with a warning.
         let db = in_memory_pool().await;
         seed_pack_preview(&db, "pid-partial").await;
         let client = std::sync::Arc::new(FlakyClient::default());
@@ -2607,13 +2346,8 @@ mod tests {
 
     #[tokio::test]
     async fn preview_status_surfaces_blocklist_flag() {
-        // A prior grab of the same hash with state='failed' should
-        // flip `blocklisted: true` on the preview response so the
-        // modal can render the inline unblock banner. Plan decision
-        // #12.
         let db = in_memory_pool().await;
         let series_id = crate::test_support::seed_series(&db, 101, "Test Series").await;
-        // Seed a failed grab row on the hash we're about to preview.
         let grab_id = crate::models::grabbed_torrents::record_grab(
             &db,
             VALID_HASH,
@@ -2628,7 +2362,6 @@ mod tests {
         crate::models::grabbed_torrents::mark_failed(&db, grab_id)
             .await
             .unwrap();
-        // Open a preview on the same hash.
         pending_grabs::create(
             &db,
             "pid-blocked",
@@ -2655,9 +2388,7 @@ mod tests {
 
     #[tokio::test]
     async fn unblock_by_hash_flips_failed_to_replaced() {
-        // Direct check on the model helper — confirm path wiring
-        // covered separately. Verifies the UPDATE targets only
-        // state='failed' rows and writes the back-pointer.
+        // Only `failed` rows change, and they get the back-pointer.
         let db = in_memory_pool().await;
         let series_id = crate::test_support::seed_series(&db, 202, "Other Series").await;
         let stale = crate::models::grabbed_torrents::record_grab(
@@ -2766,11 +2497,8 @@ mod tests {
         created.preview_id
     }
 
-    /// A page that goes away before the preview request has answered
-    /// has no preview id to cancel by. It names the release instead.
-    /// Without this the reserved row stayed, nothing ever heartbeat
-    /// it, and the walkaway sweep grabbed every file of a release
-    /// nobody had confirmed.
+    /// A page that leaves before the preview answers has no id and
+    /// cancels by hash, or the walkaway sweep would grab the release.
     #[tokio::test]
     async fn cancel_by_info_hash_reaches_a_preview_that_has_no_id_yet() {
         // While the add is still running: the row is reserved and
@@ -2845,10 +2573,9 @@ mod tests {
         }
     }
 
-    /// A release imported before, whose torrent has left the client
-    /// since: the preview adds it again. Closing the picker found the
-    /// old grab and left the torrent there, paused, with nothing to
-    /// resume, import or remove it.
+    /// A release imported before whose torrent has left the client: the
+    /// preview adds it again, and closing the picker must take it back
+    /// despite the old grab.
     #[tokio::test]
     async fn cancel_takes_back_a_release_that_was_imported_before() {
         let db = in_memory_pool().await;
@@ -2907,13 +2634,9 @@ mod tests {
         assert_eq!(state_of_old, "imported", "the history is left alone");
     }
 
-    /// The preview added the torrent, paused and with every file
-    /// skipped, and an automatic grab of the same release was recorded
-    /// while the picker was open: its own add found the torrent there
-    /// and changed nothing. Closing the picker left the torrent as the
-    /// preview had it, so that grab's download never started. It is
-    /// started, with every file wanted, as that grab's add meant it.
-    /// Files somebody has chosen since are left as chosen.
+    /// An automatic grab of the release was recorded while the picker was
+    /// open, and its add found the preview's paused torrent. Closing the
+    /// picker starts it with every file wanted (`hand_to_its_grab`).
     #[tokio::test]
     async fn cancel_starts_a_torrent_that_became_a_grabs_download() {
         for chosen in [false, true] {
@@ -2960,12 +2683,8 @@ mod tests {
         }
     }
 
-    /// A preview's row can outlive its own commit (the confirm recorded
-    /// the grab and then failed to drop the row, or the sweep committed
-    /// it at the same moment). The picker's cancel on close then found
-    /// a row that said "this preview added the torrent" and deleted
-    /// the download of a grab that was real, leaving its episodes
-    /// marked grabbed with nothing coming.
+    /// A preview row that outlived its own commit: the cancel on close
+    /// must not delete the real grab's download.
     #[tokio::test]
     async fn cancel_leaves_the_download_of_a_grab_that_was_recorded() {
         let db = in_memory_pool().await;
@@ -3024,7 +2743,7 @@ mod file_episode_tests {
         let tags = |name: &str| crate::handlers::grab::file_extra_tags(name, &Default::default());
         for name in [
             "[Group] Show - NCOP1.mkv",
-            "[kikuri] Show 2nd Season - NCED1 (BD 1080p HEVC Opus).mkv",
+            "[YuushaNi] Love Live! 2nd Season - NCED01 (BD AV1 1920x1080 OPUS).mkv",
             "[Group] Show - NCOP 02.mkv",
             "[Group] Show - NCED.mkv",
             "[Group] Show - NCOP2v2 [1080p].mkv",
@@ -3080,8 +2799,8 @@ mod file_episode_tests {
 
     #[test]
     fn absolute_numbered_files_map_to_the_series_relative_slot() {
-        // JJK S3 E9 ships as `- 56` with 47 prior episodes; the Wanted
-        // page asks the picker for episode 9 and must find this file.
+        // `- 56` with 47 prior episodes is episode 9, the number the
+        // Wanted page asks the picker for.
         assert_eq!(
             file_episodes("[S] Jujutsu Kaisen - 56 (1080p).mkv", 47),
             vec![9]

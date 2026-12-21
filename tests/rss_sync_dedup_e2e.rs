@@ -1,11 +1,8 @@
-//! Wiremock coverage for the RSS sync loop's own dedup
-//! (`services::rss::sync_once`): an item grabbed by one sync must stay
-//! grabbed for as long as it sits in the feed, and a grab's recorded
-//! hash is the feed's `<nyaa:infoHash>` even when the download link is
-//! a `.torrent` URL that names none.
-//!
-//! Same shape as `rss_sync_blocklist_e2e.rs`: a direct feed row points
-//! at the mock, Nyaa's own RSS is switched off in the seeded config.
+//! The RSS sync loop's own dedup (`services::rss::sync_once`): an item
+//! grabbed by one sync stays grabbed while it sits in the feed, and a
+//! grab's recorded hash is the feed's `<nyaa:infoHash>` even when the
+//! download link is a `.torrent` URL that names none. A direct feed row
+//! points at the mock; Nyaa's own RSS is off in the seeded config.
 
 use async_trait::async_trait;
 use ryokan::models::direct_rss_feeds::{self, DirectRssFeedForm};
@@ -20,8 +17,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// `sync_once` takes the process-wide `RSS_SYNC_LOCK` with `try_lock`;
-/// tests sharing a process (plain `cargo test`) hold this while they
-/// sync, as in `rss_sync_blocklist_e2e.rs`.
+/// tests sharing a process (plain `cargo test`) hold this while they sync.
 static SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const HASHED_TITLE: &str = "[Group] Dedup Feed Show - 01 (1080p) [WEB].mkv";
@@ -85,9 +81,9 @@ impl DownloadClient for RecordingClient {
     ) -> Result<SelectiveOutcome, String> {
         Ok(SelectiveOutcome::FullDownload)
     }
-    /// Empty on purpose: the client's queue is one of the later gates
-    /// (`CanonicalHistory`), and a user whose finished torrents are
-    /// removed from the client has nothing there either.
+    /// Empty on purpose, so the client's queue (`CanonicalHistory`) can't
+    /// dedup in place of `rss_seen`. A user who removes finished torrents
+    /// has an empty queue too.
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(vec![])
     }
@@ -160,10 +156,9 @@ async fn mock_feed() -> MockServer {
     mock
 }
 
-/// A8-3. The feed keeps serving the same two items; only the first
-/// sync may grab them. The "already grabbed" skip used to overwrite
-/// the `grabbed` row with `skipped`, which took the item out of the
-/// dedup set, so syncs alternated between grabbing and skipping.
+/// The feed keeps serving the same two items; only the first sync may
+/// grab them. The "already grabbed" skip must not overwrite the `grabbed`
+/// row, or the item leaves the dedup set and the next sync grabs it again.
 #[tokio::test]
 async fn an_item_grabbed_once_is_not_grabbed_again_while_it_stays_in_the_feed() {
     let _serial = SYNC_SERIAL.lock().await;
@@ -206,10 +201,9 @@ async fn an_item_grabbed_once_is_not_grabbed_again_while_it_stays_in_the_feed() 
     assert_eq!(rows, 2, "one grab row per release");
 }
 
-/// A8-4. The grab's hash is the feed's `<nyaa:infoHash>`, not whatever
-/// the download URL happens to contain: the `.torrent` link wins over
-/// the magnet and names no hash, and a grab recorded with an empty one
-/// is invisible to every hash-keyed check after it.
+/// The grab's hash is the feed's `<nyaa:infoHash>`: the `.torrent` link
+/// wins over the magnet and names no hash, and a grab recorded with an
+/// empty one is invisible to every hash-keyed check after it.
 #[tokio::test]
 async fn a_grab_from_a_torrent_link_records_the_feeds_info_hash() {
     let _serial = SYNC_SERIAL.lock().await;

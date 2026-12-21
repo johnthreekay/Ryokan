@@ -1,25 +1,21 @@
-//! Filesystem primitives for the recycle bin: companion discovery,
-//! rename-with-cross-fs-fallback moves, sizes, entry ids. Everything in
-//! here is synchronous and expected to run inside `spawn_blocking`.
+//! Filesystem primitives for the recycle bin. All synchronous: run them
+//! inside `spawn_blocking`.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Suffix appended to an in-flight cross-filesystem copy so a partially
-/// written file can never be observed at the final name. Same convention
-/// as `post_processing::do_file_op`.
+/// Suffix of an in-flight cross-filesystem copy, so a partial file never
+/// sits at the final name. The same suffix post-processing uses.
 pub(super) const TMP_SUFFIX: &str = ".ryokan-tmp";
 
-/// 8 hex chars = 32 bits. Two recycle actions on the same day for the
-/// same series can't collide without astronomically bad luck, and the
-/// caller retries on `AlreadyExists` anyway.
+/// 8 hex chars. The caller retries on `AlreadyExists`.
 pub(super) fn new_entry_id() -> String {
     hex::encode(rand::random::<[u8; 4]>())
 }
 
-/// Entry ids come back from the browser as path segments; only the exact
-/// shape we mint is accepted so a crafted id can't walk the tree.
+/// Entry ids come back from the browser as path segments. Only the shape
+/// [`new_entry_id`] mints is accepted, so a crafted id can't walk the tree.
 pub fn is_valid_entry_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -39,18 +35,13 @@ fn is_episode_file(name: &str) -> bool {
         })
 }
 
-/// Files that travel with an episode: everything in the same directory
-/// whose name is `<stem>` followed by `.` or `-`. The separator
-/// requirement is what keeps `Show - S01E07` from sweeping up
-/// `Show - S01E070.mkv`, while still matching Jellyfin's language-tagged
-/// subtitle convention (`Show - S01E07.en.srt`) and `-thumb.jpg`. The
-/// main file itself is excluded; only regular files qualify.
+/// Files that travel with an episode: regular files in the same directory
+/// named `<stem>` followed by `.` or `-` (`Show - S01E07.en.srt`,
+/// `-thumb.jpg`), never `Show - S01E070.mkv`.
 ///
-/// A companion is a sidecar (an NFO, a subtitle, a picture), never
-/// another episode file: in a library kept under plain names
-/// `Show - 06.5.mkv` and `Show - 06-E07.mkv` both start with
-/// `Show - 06` and a separator, and went to the bin (or, with no bin,
-/// were unlinked) with episode 6. Videos and `.strm` stubs are left.
+/// A companion is a sidecar, never another episode file: under plain names
+/// `Show - 06.5.mkv` and `Show - 06-E07.mkv` both start with `Show - 06`
+/// and a separator. Videos and `.strm` stubs are left.
 pub fn companions(main: &Path) -> Vec<PathBuf> {
     let Some(parent) = main.parent() else {
         return Vec::new();
@@ -86,11 +77,9 @@ pub fn companions(main: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Move `src` to `dst`. Same-filesystem rename is the happy path (atomic,
-/// instant, hardlinks preserved). On `CrossesDevices` (or when
-/// `force_copy` is set, which tests use to exercise the fallback without
-/// a second filesystem) fall back to copy-then-unlink through a
-/// `.ryokan-tmp` sibling so an interrupted copy leaves nothing at `dst`.
+/// Move `src` to `dst` by rename. On `CrossesDevices` (or `force_copy`, for
+/// tests) copy through a `.ryokan-tmp` sibling and then unlink, so an
+/// interrupted copy leaves nothing at `dst`.
 pub(super) fn move_path(src: &Path, dst: &Path, force_copy: bool) -> io::Result<()> {
     if !force_copy {
         match fs::rename(src, dst) {
@@ -119,10 +108,8 @@ fn tmp_name(dst: &Path) -> PathBuf {
     PathBuf::from(tmp)
 }
 
-/// Sonarr-style transfer verification: a cross-filesystem copy is only
-/// trusted when the destination is exactly as long as the source. A short
-/// copy (disk full, connection dropped) is removed and reported instead of
-/// being renamed into place.
+/// A cross-filesystem copy is trusted only when the destination is exactly
+/// as long as the source (Sonarr's check). A short copy is an error.
 pub(super) fn verify_size(src: &Path, dst: &Path) -> io::Result<()> {
     let expected = fs::metadata(src)?.len();
     let actual = fs::metadata(dst)?.len();
@@ -138,8 +125,7 @@ pub(super) fn verify_size(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Tree flavor of [`verify_size`]: total bytes under both roots must match
-/// before the source tree is removed.
+/// [`verify_size`] for a tree: total bytes under both roots.
 pub(super) fn verify_tree_size(src: &Path, dst: &Path) -> io::Result<()> {
     let expected = path_size(src);
     let actual = path_size(dst);
@@ -193,16 +179,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
             fs::copy(entry.path(), &to)?;
             verify_size(&entry.path(), &to)?;
         }
-        // Symlinks are skipped on purpose: a recycled series folder
-        // pointing back into the downloads dir shouldn't drag the
-        // target along on a cross-fs move, and rename-mode moves keep
-        // the link as-is anyway.
+        // Symlinks are skipped on purpose: a link into the downloads dir
+        // must not drag its target along. A rename keeps the link anyway.
     }
     Ok(())
 }
 
-/// Bytes under `path` (file size, or recursive sum for a directory).
-/// Best-effort: unreadable entries count as zero.
+/// Bytes under `path`. Unreadable entries count as zero.
 pub(super) fn path_size(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
@@ -233,9 +216,7 @@ pub(super) fn path_size(path: &Path) -> u64 {
     total
 }
 
-/// Remove an empty directory, ignoring every failure (non-empty,
-/// permission, already gone). Used to tidy date buckets after a restore
-/// or per-entry purge empties them.
+/// Remove a directory if empty, ignoring every failure.
 pub(super) fn remove_dir_if_empty(path: &Path) {
     let _ = fs::remove_dir(path);
 }

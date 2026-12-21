@@ -1,16 +1,15 @@
 //! The `AGENTS.md` files have to stay small enough to be read.
 //!
 //! Claude Code loads the root file into every session in full, so its
-//! size is paid on every task; it reached 167,000 characters (about
-//! 42,000 tokens) before it was split. A nested file is loaded on
-//! demand, when an agent reads or edits a file under its folder, and a
-//! session with a 200K context window is given only the first 40,000
-//! characters of one: the rest is silently not in context. So:
+//! size is paid on every task. A nested file loads when an agent reads or
+//! edits a file under its folder, and a session with a 200K context window
+//! gets only its first 40,000 characters. So:
 //!
 //! - every nested `AGENTS.md` stays under 40,000 characters,
 //! - the root one stays under its budget,
-//! - every `AGENTS.md` has the sibling `CLAUDE.md` symlink that tools
-//!   looking only for that name follow,
+//! - no `CLAUDE.md` is in the tree: Claude Code reads `AGENTS.md` itself,
+//!   and under its default `instructionFiles` (`claude-md-or-agents-md`) a
+//!   `CLAUDE.md` in a folder or above it turns every `AGENTS.md` off,
 //! - and a path one of these files points at exists.
 //!
 //! When the first two fail, the fix is to move detail down a level: a
@@ -23,8 +22,8 @@ use std::path::{Path, PathBuf};
 /// demand, in a session with a 200K context window.
 const NESTED_LIMIT: usize = 40_000;
 
-/// The root file is loaded whole whatever its size. This is a budget,
-/// set with room above the 65,000 characters the split left it at.
+/// The root file is loaded whole whatever its size, so this is a budget,
+/// not a hard limit.
 const ROOT_BUDGET: usize = 80_000;
 
 /// Folders that hold no project notes: build output, dependencies,
@@ -35,7 +34,8 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
+/// Every file named `file` under `dir`, outside the `SKIP` folders.
+fn collect(dir: &Path, file: &str, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -48,9 +48,9 @@ fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
         };
         if kind.is_dir() {
             if !SKIP.contains(&name.as_ref()) && !name.starts_with(".venv") {
-                collect(&path, found);
+                collect(&path, file, found);
             }
-        } else if name == "AGENTS.md" {
+        } else if name == file {
             found.push(path);
         }
     }
@@ -59,7 +59,7 @@ fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
 /// Every `AGENTS.md` in the repository, the root one first.
 fn agents_files() -> Vec<PathBuf> {
     let mut found = Vec::new();
-    collect(&repo_root(), &mut found);
+    collect(&repo_root(), "AGENTS.md", &mut found);
     found.sort();
     assert!(
         found.contains(&repo_root().join("AGENTS.md")),
@@ -112,35 +112,26 @@ fn root_agents_file_stays_within_its_budget() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn every_agents_file_has_a_claude_symlink() {
-    let mut problems = Vec::new();
-    for agents in agents_files() {
-        let link = agents.with_file_name("CLAUDE.md");
-        match std::fs::read_link(&link) {
-            Ok(target) if target == Path::new("AGENTS.md") => {}
-            Ok(target) => problems.push(format!(
-                "{} points at {}, not AGENTS.md",
-                relative(&link),
-                target.display()
-            )),
-            Err(_) => problems.push(format!(
-                "{} is missing or is not a symlink (ln -s AGENTS.md CLAUDE.md)",
-                relative(&link)
-            )),
-        }
+fn no_claude_md_shadows_the_agents_files() {
+    let mut found = Vec::new();
+    collect(&repo_root(), "CLAUDE.md", &mut found);
+    let dot_claude = repo_root().join(".claude").join("CLAUDE.md");
+    if dot_claude.symlink_metadata().is_ok() {
+        found.push(dot_claude);
     }
+    found.sort();
+    let found: Vec<String> = found.iter().map(|p| relative(p)).collect();
     assert!(
-        problems.is_empty(),
-        "every AGENTS.md needs a sibling CLAUDE.md symlink:\n  {}",
-        problems.join("\n  ")
+        found.is_empty(),
+        "Claude Code reads AGENTS.md itself; a CLAUDE.md makes it skip every AGENTS.md under \
+         its default setting, or read both under the other. Remove:\n  {}",
+        found.join("\n  ")
     );
 }
 
-/// A `path/to/AGENTS.md` written in backticks is a pointer a reader
-/// follows. The files point at each other a great deal since the root
-/// was split, and a moved or renamed file should not leave one behind.
+/// A `path/to/AGENTS.md` in backticks is a pointer a reader follows; a
+/// moved or renamed file must not leave one dangling.
 #[test]
 fn pointers_between_agents_files_resolve() {
     let mut dangling = Vec::new();

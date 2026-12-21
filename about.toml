@@ -1,25 +1,16 @@
-# `cargo about generate` uses this to bundle every transitive dependency's
-# license text into licenses/THIRD_PARTY_LICENSES.html.
-# `.github/workflows/license-notices.yml` regenerates it and commits it
-# to `dev` whenever Cargo.lock, about.toml or about.hbs changes. The
-# accepted list below covers every SPDX identifier that appears in
-# Ryokan's full dep tree as of writing;
-# `cargo about` will fail loudly if a new dep introduces a new identifier,
-# at which point we audit and either add it here or swap the dep.
-#
-# All listed licenses are GPL-3.0-compatible (Ryokan ships GPL); MPL-2.0
-# is the special case — it's a weak per-file copyleft, GPL-compatible at
-# the combined-work level, and applies to cssparser / selectors (via the
-# HTML sanitizer's dependency tree).
+# cargo-about config for licenses/THIRD_PARTY_LICENSES.html. A dependency
+# under a license not listed fails the generate: check it is
+# GPL-3.0-compatible before adding it, or swap the dependency. MPL-2.0 is
+# file-level copyleft, compatible with GPL as a combined work.
 
 accepted = [
     "Apache-2.0",
     "BSD-3-Clause",
-    "CDLA-Permissive-2.0",   # Linux Foundation permissive data license; used by webpki-roots-style trust stores
-    "GPL-3.0-or-later",      # Ryokan itself; cargo-about checks the active package against this list too
+    "CDLA-Permissive-2.0",   # trust-store data (webpki-roots style)
+    "GPL-3.0-or-later",      # Ryokan itself, which is checked too
     "ISC",
     "MIT",
-    "MIT-0",                 # MIT-zero, no attribution required (still safe to include)
+    "MIT-0",
     "MPL-2.0",               # cssparser / dtoa-short / selectors
     "Unicode-3.0",           # ICU / Unicode tables
     "Zlib",

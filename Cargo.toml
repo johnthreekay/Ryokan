@@ -5,33 +5,24 @@ edition = "2024"
 authors = ["John K"]
 license = "GPL-3.0-or-later"
 rust-version = "1.95"
-# `cargo run` means the server. The only other binary is the browser
-# tests' fixture host, which needs a feature to build at all.
+# `cargo run` means the server. The other binary, the browser tests'
+# fixture host, needs a feature to build.
 default-run = "ryokan"
 
 [features]
-# Opt-in re-export of `crate::test_support::*` as a public module so
-# integration tests under `tests/` can drive the same in-memory pool,
-# AppState scaffolding, and seeding helpers unit tests already rely on.
-# Without the flag `test_support` stays crate-private; with it the
-# module is visible to dependents (i.e. integration test targets).
-# Not enabled by default — release binaries and Docker images compile
-# without the helpers. CI flips it on for the test step.
+# Makes `test_support` public so integration tests under `tests/` share the
+# unit tests' in-memory pool, AppState and seeding helpers. Off in release
+# builds and the Docker image.
 test-support = []
 
-# Builds what the browser tests in tests/browser need on the Rust side:
-# the fixture host binary (`ryokan-e2e-host`) and the fixture pages in
-# `test_support`. The tests themselves are Playwright Test specs in
-# JavaScript, so this feature pulls in no dependency. NOT enabled in
-# CI: the suite is a local tool. Run it with:
-#   scripts/browser-e2e.sh
+# The Rust side of the browser tests in tests/browser: the fixture host
+# binary (`ryokan-e2e-host`) and the fixture pages in `test_support`. Adds
+# no dependency (the specs are Playwright Test). Run with
+# scripts/browser-e2e.sh.
 browser-e2e = ["test-support"]
 
-# Each integration test target under `tests/` lists the `test-support`
-# feature in `required-features` so a plain `cargo test` (without the
-# flag) silently skips them instead of failing the build. This keeps
-# the crate buildable both ways: production/Docker builds stay clean,
-# and CI's `cargo test --features test-support` picks up everything.
+# Every integration test requires `test-support`, so a plain `cargo test`
+# skips them instead of failing to build.
 [[test]]
 name = "htmx_foundation"
 path = "tests/htmx_foundation.rs"
@@ -187,8 +178,8 @@ name = "auto_search_e2e"
 path = "tests/auto_search_e2e.rs"
 required-features = ["test-support"]
 
-# The browser tests' fixture host (tests/browser/host.rs). Behind the
-# feature so `cargo build`, the Docker image and CI's test run skip it.
+# Behind the feature so `cargo build`, the Docker image and CI's test run
+# skip it.
 [[bin]]
 name = "ryokan-e2e-host"
 path = "tests/browser/host.rs"
@@ -197,13 +188,11 @@ required-features = ["browser-e2e"]
 [dependencies]
 # Web framework + async runtime
 axum = { version = "0.8", features = ["macros"] }
-# HTMX request detection — provides the `HxRequest` extractor so handlers
-# can return either full pages (regular nav) or HTML fragments
-# (HTMX swap target) based on the `HX-Request: true` header. Lives at
-# `services/htmx_response.rs` for the project's helper conventions.
+# `HxRequest` extractor: handlers answer a full page or a fragment by the
+# `HX-Request` header.
 axum-htmx = "0.8"
 tokio = { version = "1", features = ["full"] }
-# TCP keepalive on accepted connections (`main.rs`'s `no_delay`); tokio's
+# TCP keepalive on accepted connections (`main.rs`'s `no_delay`): tokio's
 # `TcpStream` has no setter. Already built, with `all`, for tokio and
 # hyper-util.
 socket2 = { version = "0.6", features = ["all"] }
@@ -211,11 +200,8 @@ tower = "0.5"
 tower-http = { version = "0.7", features = ["fs", "trace", "compression-br", "compression-gzip", "set-header"] }
 
 # Templating
-# askama 0.13 merged back with the rinja fork and dropped the
-# per-framework integration crates / `with-*` features. Handlers now
-# call `template.render()` directly and wrap the result in `Html(..)`
-# themselves, which is what this codebase already does — so the axum
-# integration just vanishes on the bump.
+# Handlers call `template.render()` and wrap it in `Html(..)`, so no axum
+# integration crate is needed.
 #
 # default-features = false drops `config`, which only reads an
 # `askama.toml` (Ryokan has none) and is the sole path to `basic-toml`
@@ -225,51 +211,32 @@ tower-http = { version = "0.7", features = ["fs", "trace", "compression-br", "co
 askama = { version = "0.16", default-features = false, features = ["derive", "std", "urlencode"] }
 
 # Database
-# default-features = false drops sqlx's `any`/`migrate`/`json` defaults
-# — none of which Ryokan uses (queries are all runtime strings,
-# migrations live in models/mod.rs::migrate(), JSON goes through
-# serde_json directly). `macros` is re-added below only for the derive
-# macros (FromRow / Type); there are zero compile-time-checked
-# `sqlx::query!` invocations.
+# default-features = false: Ryokan uses none of `any`/`migrate`/`json`
+# (queries are runtime strings, migrations live in models/migrations).
+# `macros` is only for the FromRow / Type derives.
 #
-# The opt-out exists for RUSTSEC-2023-0071: sqlx-mysql can pull `rsa`
-# (the MySQL crypto crate hit by the Marvin Attack timing sidechannel).
-# With default-features off, `rsa` stays out of the lock entirely, so
-# cargo-audit stays green. NOTE (0.9): unlike 0.8, sqlx-mysql +
-# sqlx-postgres now appear as Cargo.lock entries even with this opt-out,
-# but `cargo tree -i sqlx-mysql` reports "nothing to print" — they are
-# never compiled or linked, and `rsa` is still absent. The advisory
-# prune holds at the source; do not re-enable default features.
+# Don't re-enable the defaults: they pull `rsa` (RUSTSEC-2023-0071) in
+# through sqlx-mysql and turn cargo-audit red. sqlx-mysql and
+# sqlx-postgres still appear in Cargo.lock, but `cargo tree -i sqlx-mysql`
+# shows they are never compiled, and `rsa` stays out.
 #
-# 0.9 also enforces `SqlSafeStr` on every query*() call: only
-# `&'static str` is accepted implicitly. Our dynamically-built query
-# strings in models/ (placeholder-count splicing for `IN (?, ?, ..)`
-# and `SELECT {COLS}` const interpolation — never user input) are
-# wrapped in `sqlx::AssertSqlSafe(..)` after a manual injection audit.
+# Dynamically built queries in models/ (`IN (?, ?, ..)` placeholder
+# splicing, `SELECT {COLS}`, never user input) are wrapped in
+# `sqlx::AssertSqlSafe(..)`.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
 
 # HTTP client
-# 0.13 moved `.query()` and `.form()` behind their own crate features
-# (previously they came for free with `json`), and switched the default
-# TLS backend from native-tls to rustls+aws-lc. The TLS switch is fine
-# for us (we only talk to public HTTPS endpoints) and removes the
-# OpenSSL headers dependency on Linux builds; we just have to opt back
-# into `query` + `form`.
+# `.query()` and `.form()` need their own features. TLS is the default
+# rustls + aws-lc, so no OpenSSL headers.
 reqwest = { version = "0.13", features = ["json", "cookies", "query", "form", "multipart", "gzip"] }
 
-# Async trait support. Rust's native async-fn-in-traits (stable since
-# 1.75) does not yet produce Send-bound futures by default, which is
-# required for storing `Arc<dyn DownloadClient>` in AppState alongside
-# tokio's multi-threaded runtime. async_trait's boxed-future macro
-# sidesteps that and is the idiomatic choice for object-safe async
-# traits. Added for the DownloadClient trait (#63).
+# For `DownloadClient`: native async fn in traits doesn't give the
+# Send-bound futures that `Arc<dyn DownloadClient>` on a multi-threaded
+# runtime needs.
 async-trait = "0.1"
 
-# Bounded-concurrency stream combinators (`StreamExt::buffer_unordered`)
-# used by the Nyaa search fan-out to run two queries concurrently under
-# the `NYAA_CONCURRENCY` semaphore. `futures-util` is already in the
-# transitive dep tree via reqwest/tokio; listing it directly is a ~zero-
-# size addition that keeps the import stable against transitive churn.
+# `StreamExt::buffer_unordered` for bounded fan-outs (Nyaa search, manual
+# import). Already in the tree through reqwest and tokio.
 futures-util = "0.3"
 
 # HTML scraping
@@ -277,12 +244,8 @@ scraper = "0.29"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-# `preserve_order` switches the backing type of `serde_json::Map`
-# from `BTreeMap` (alphabetical) to `indexmap::IndexMap` (insertion-
-# ordered). Webhook custom-headers persistence depends on this so
-# `Authorization: Bearer ...` doesn't get shuffled past convention-
-# prefix headers on every save. Indexmap is already a transitive
-# dep, so this is a flag flip rather than a new crate.
+# `preserve_order` keeps `serde_json::Map` in insertion order, so a
+# webhook's custom headers keep the user's order across saves.
 serde_json = { version = "1", features = ["preserve_order"] }
 
 # Auth
@@ -290,19 +253,10 @@ bcrypt = "0.19"
 rand = "0.10"
 hex = "0.4"
 subtle = "2"
-# AEAD encryption for OAuth tokens stored in `external_accounts`
-# (issue #62). Pure-Rust, no system deps, ~50 KB compiled.
-# ChaCha20-Poly1305 picked over AES-GCM because it has no hardware-
-# acceleration dependency — runs identically on a Raspberry Pi and an
-# x86_64 server, and the performance difference doesn't matter for
-# encrypting a handful of tokens per sync tick.
+# AEAD for the OAuth tokens in `external_accounts`. ChaCha20-Poly1305 over
+# AES-GCM because it is fast without hardware AES (a Raspberry Pi).
 chacha20poly1305 = "0.11"
-# Base64 encoding. Originally added as a dev-only dep for the
-# download-client smokes; promoted to a prod dep in #62 because
-# the `RYOKAN_ENCRYPTION_KEY` env var is base64-encoded and
-# `services::crypto` decodes it at startup. Kept a single declaration
-# here rather than duplicating into `[dev-dependencies]` — prod code
-# and the smokes share one version.
+# Decodes `RYOKAN_ENCRYPTION_KEY`; the download-client smokes use it too.
 base64 = "0.23"
 
 # Logging
@@ -314,19 +268,15 @@ utoipa = { version = "6.0", features = ["axum_extras"] }
 utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 
 # Misc
-# Dates and times, UTC only, through `services::datetime`. Already in
-# the build before this was a direct dependency (reqwest's cookie
-# store pulls it with the same three features), so it adds no crate.
-# It replaced chrono, which is unmaintained (RUSTSEC-2026-0543).
+# Dates and times, UTC only, through `services::datetime`. reqwest's
+# cookie store already builds it with these features. Don't bring chrono
+# back (unmaintained, RUSTSEC-2026-0543).
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 urlencoding = "2"
 regex-lite = "0.1"
-# fancy-regex is used only by the Custom Formats parser (Sonarr-v4
-# compat). Trash-guides anime CFs rely on look-around and nested
-# character classes, which regex-lite (and even the main `regex` crate)
-# do not support — fancy-regex adds PCRE-style backtracking. We keep
-# regex-lite as the default for Ryokan's own internal regexes because
-# they don't need look-around and we want the linear-time guarantee.
+# Only for Custom Formats: TRaSH-Guides CFs use look-around, which
+# regex-lite and `regex` lack. Everything else stays on regex-lite for
+# its linear-time guarantee.
 fancy-regex = "0.21"
 sha2 = "0.11"
 # SHA-1 for a .torrent's v1 infohash (its bencoded `info` dict): an
@@ -334,29 +284,19 @@ sha2 = "0.11"
 # rtorrent smoke, since `load.raw_start_verbose` returns 0 rather than
 # the hash. BitTorrent v1 mandates SHA-1, so sha2 can't stand in.
 sha1_smol = "1"
-# HMAC-SHA256 for outbound webhook signatures (issue #119). Tracks
-# the same `digest = 0.11` crate `sha2 = "0.11"` already uses — using
-# `hmac = "0.12"` would pull in the older `digest = 0.10` and produce
-# a "multiple versions of digest" type-bound error at hmac sites.
-# Project decision: don't hand-roll the
-# H(K ⊕ opad || H(K ⊕ ipad || msg)) shape — well-audited tiny crate
-# is the right tradeoff over a few dozen lines of error-prone manual code.
+# HMAC-SHA256 for outbound webhook signatures. Must use the same `digest`
+# major as sha2 (0.11), or the hmac sites fail to type-check. Don't
+# hand-roll HMAC instead.
 hmac = "0.13"
 ammonia = "4"
 
-
-# Recursive directory walk for the manual-import wizard (#122). Already
-# in the lock as a transitive dep; promoted to a direct one because the
-# import walker needs its depth cap, follow-links toggle, sorted
-# traversal, and per-entry error reporting — a hand-rolled `read_dir`
-# recursion loses all four.
+# Manual-import walk: depth cap, follow-links toggle, sorted traversal and
+# per-entry errors.
 walkdir = "3"
 
-# Backup / restore (#126). `tar` + `flate2` (miniz_oxide backend, pure
-# Rust) build and read the `.tar.gz` backups; `nix` gives a safe
-# `statvfs` for the free-disk-space precheck before a backup runs. Its
-# `signal` feature is for the custom-script provider (#288), which
-# stops a script past its time limit by its process group.
+# Backups: `tar` + `flate2` (pure-Rust miniz_oxide) for the `.tar.gz`,
+# `nix` for `statvfs` (free-space precheck). `signal` stops a custom
+# script past its time limit by its process group.
 tar = "0.4"
 flate2 = "1"
 nix = { version = "0.32", features = ["fs", "hostname", "signal"] }
@@ -372,53 +312,22 @@ brotli = "9"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-# Used only by the env-gated live_smoke tests for the DownloadClient
-# impls — each smoke creates a synthetic multi-file .torrent in a
-# tempdir (via shell-out to transmission-create) to get deterministic
-# file-list testing without depending on DHT metadata fetch landing
-# during the test window.
 tempfile = "3"
-
-# ── Test-coverage-expansion (issue-# to be filed) infrastructure ──
-#
-# wiremock: HTTP mock server that stands in for reqwest's targets. Used
-# by the upcoming auth/arr-compat/provider/download-client test waves
-# to exercise HTTP-backed paths without a live daemon and without a
-# DI refactor — the mocks run on a real tokio listener that reqwest
-# talks to normally. Sonarr's Mock<IHttpClient> pattern maps here
-# almost directly.
+# HTTP mock server on a real listener that reqwest talks to normally.
 wiremock = "0.6"
-# insta: snapshot testing with `cargo insta review` for explicit
-# updates. Target use is the Sonarr/Radarr compat JSON responses,
-# whose shape is a contract Seerr depends on and silently-drifting
-# fields are one of the most user-visible regressions the suite can
-# catch.
+# Snapshots, mainly of the Sonarr/Radarr shim JSON Seerr depends on.
 insta = { version = "1", features = ["json"] }
-# rstest: parameterized tests via #[case] attributes, flattening the
-# existing one-fn-per-case pattern in the classification pipeline
-# into tabular data. Equivalent to C#'s [TestCase].
 rstest = "0.29"
-# proptest: property-based testing. Generates randomized inputs against
-# invariant assertions. Used for fuzzing pure-function invariants like
-# scoring's sum-of-deltas property and the source classifier's
-# rank-monotonicity rules — places where hand-picked cases pin specific
-# behaviors but a fuzzed sweep is what catches the "I didn't think of
-# that input" class of bugs. Default 256 cases per `proptest!` block,
-# tunable via `PROPTEST_CASES` env var when iterating on a flake.
+# 256 cases per `proptest!` block; `PROPTEST_CASES` overrides.
 proptest = "1"
 
-# Test-runtime profile. opt-level = 1 on dependencies (not the test
-# crate itself, which stays unoptimized for fast incremental builds)
-# is the standard "make tests run fast" knob — the wiremock + sqlx +
-# regex hot paths run 2-3x faster optimized, and the dep build is paid
-# once and cached. The leading `*` glob matches every dependency; the
-# trailing `name = "ryokan"` block keeps Ryokan's own code at the
-# default test profile (opt-level = 0) so iteration cycles stay snappy.
+# Dependencies (`*` doesn't match Ryokan itself) build at opt-level 1:
+# wiremock, sqlx and regex run 2-3x faster, and Ryokan's own code stays
+# at 0 for fast incremental builds.
 [profile.test.package."*"]
 opt-level = 1
 
-# The same for `cargo run` and `cargo build`. At opt-level 0 the brotli
-# encoder alone took half a second to send a 6 MB series page, so a debug
-# server felt slow for a reason no release build shares.
+# The same for `cargo run` and `cargo build`: at opt-level 0 brotli takes
+# half a second on a 6 MB series page.
 [profile.dev.package."*"]
 opt-level = 1

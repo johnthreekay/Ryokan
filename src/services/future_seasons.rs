@@ -1,46 +1,36 @@
-//! Future Seasons (`MonitorMode::FutureSeasons`): none of the entry's
-//! own episodes are monitored, and a sequel is added to the library
-//! with Future Episodes once AniList lists one.
+//! Future Seasons (`MonitorMode::FutureSeasons`): none of the entry's own
+//! episodes are monitored, and a sequel is added with Future Episodes once
+//! AniList lists one.
 //!
-//! On AniList a season is its own entry, tied to the one before it by
-//! a SEQUEL relation, so "a new season" is "a new SEQUEL entry
-//! somewhere down the chain". The check reads the relation caches the
-//! metadata refresh keeps (`series_relations_cache` for a library
-//! series, `provider_relations_cache` for the entries around it). The
-//! new row is built from the relation edge, and the hydration started
-//! for the new series fetches the rest.
+//! An AniList season is its own entry, tied to the one before by a SEQUEL
+//! relation, so the check walks the chain through the relation caches
+//! (`series_relations_cache` for library series, `provider_relations_cache`
+//! for the rest). The new row is built from the relation edge; its hydration
+//! fetches the rest.
 //!
-//! One kind of entry it does ask AniList about (`refresh_chain`): an
-//! entry on the chain that is not in the library and is not about to
-//! be added (a season that ended and was left out, or an excluded
-//! one). Nothing else ever refreshes such an entry, so a season
-//! announced after it would never be seen. Before a check, each one
-//! whose cached copy is missing or more than a day old is fetched and
-//! its relations cached. A chain has a handful of these at most.
+//! The only AniList requests (`refresh_chain`) are for entries on the chain
+//! that are outside the library and not about to be added (a finished season
+//! left out, or an excluded one): nothing else refreshes them, so a season
+//! announced after one would never be seen. Each is fetched when its cached
+//! copy is missing or a day old.
 //!
-//! What is added, and what is not:
+//! What is added:
 //!
-//! - An entry that is **not finished** (announced or airing). A season
-//!   that already ended before anyone looked is not a future season:
-//!   the owner left it out, or it predates the choice. The walk still
-//!   goes through it, so the season after it is found.
-//! - Any anime format. A film that continues the story is a SEQUEL
-//!   entry like a TV season, and the next season hangs off the film,
-//!   so skipping films would also cut the chain.
-//! - Never an entry on the sync exclusion list (`sync_exclusions`,
-//!   what the remove dialog's "add list exclusion" writes). That is
-//!   how a sequel removed by hand stays removed.
-//! - Only AniList entries (positive ids). A series from the MAL
-//!   fallback has MAL-sourced relations and is left alone.
+//! - Only entries not finished (announced or airing). A season that ended
+//!   before anyone looked was left out on purpose, or predates the choice; the
+//!   walk still passes through it.
+//! - Any anime format: a film can be a SEQUEL with the next season hanging off
+//!   it, so skipping films would cut the chain.
+//! - Never an entry on the sync exclusion list, which is how a sequel removed
+//!   by hand stays removed.
+//! - Only AniList entries (positive ids); MAL-fallback relations are left alone.
 //!
-//! The added sequel gets `future`, pinned (`monitor_mode_manual_override`),
-//! so the watch-list sync does not change it. The chain keeps going
-//! without the sequel being Future Seasons itself: the walk starts at
-//! the series that is, and passes through every library entry after it.
+//! The added sequel gets `future`, pinned (`monitor_mode_manual_override`) so
+//! the watch-list sync leaves it. The sequel isn't Future Seasons itself: the
+//! walk starts at the series that is and passes through every library entry.
 //!
-//! It runs after the series' metadata was refreshed (the add, Refresh
-//! and scan, the 12-hour sweep and the manual rebuild) and when the
-//! mode is chosen.
+//! Runs after a series' metadata refresh (add, Refresh and scan, the 12-hour
+//! sweep, the manual rebuild) and when the mode is chosen.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::LazyLock;
@@ -55,18 +45,16 @@ use crate::models::{local_metadata, metadata_cache, series};
 use crate::services::anilist::RelatedEntry;
 use crate::services::{anilist, datetime, library_add, library_link, logger, monitoring};
 
-/// One check at a time. Two at once (the sweep's and a mode change's)
-/// would both find the same sequel; `series::upsert` would keep it to
-/// one row, but the second would log an add that did not happen.
+/// One check at a time. Two at once would find the same sequel; `upsert`
+/// keeps one row, but the second would log an add that never happened.
 static CHECK_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// How many entries one walk reads. A franchise's SEQUEL chain is a
-/// handful of entries; the bound is for a cache that loops.
+/// A SEQUEL chain is a handful of entries; the bound is for a cache that
+/// loops.
 const MAX_CHAIN_ENTRIES: usize = 48;
 
-/// Announced, airing or on hiatus (it started and will air again), in
-/// AniList's words and in the Jikan-shaped ones a fallback refresh
-/// stores. Cancelled is finished: nothing more of it is coming.
+/// Announced, airing or on hiatus, in AniList's words and the Jikan-shaped
+/// ones a fallback stores. Cancelled is finished.
 fn not_finished(status: &str) -> bool {
     crate::models::local_metadata::not_started(status)
         || matches!(
@@ -97,19 +85,16 @@ struct ChainWalk {
     /// Sequels to add: not in the library, not finished and not
     /// excluded, nearest first.
     new_sequels: Vec<RelatedEntry>,
-    /// Entries outside the library that the walk went through without
-    /// adding (finished, or excluded). What comes after one of these
-    /// is only known from its cached relations.
+    /// Entries outside the library the walk passed through without adding
+    /// (finished or excluded); only their cached relations show what follows.
     passed_through: Vec<i64>,
 }
 
-/// How old a passed-through entry's cached copy may be before a check
-/// asks AniList for it again. A day: a new season is announced rarely,
-/// and a check runs after every 12-hour sweep.
+/// Age at which a passed-through entry is fetched again. New seasons are
+/// announced rarely, and a check follows every 12-hour sweep.
 const CHAIN_REFRESH_SECS: i64 = 24 * 60 * 60;
 
-/// One chain refresh at a time, so two checks do not fetch one entry
-/// twice.
+/// One chain refresh at a time, so two checks don't fetch one entry twice.
 static CHAIN_REFRESH_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -144,12 +129,10 @@ async fn stale_chain_entries(
     stale
 }
 
-/// Ask AniList about the stale passed-through entries of each chain
-/// and cache what comes back, so the walk that follows sees a season
-/// announced after an entry nobody added. A fetch can show the next
-/// entry of the chain, so each chain is walked again until nothing
-/// new turns up. A failed fetch (AniList down or cooling off) is left
-/// for the next check.
+/// Fetches each chain's stale passed-through entries and caches them, so
+/// the walk sees a season announced after an entry nobody added. A fetch can
+/// reveal the next entry, so each chain is walked again until nothing new
+/// turns up. A failed fetch is left for the next check.
 async fn refresh_chain(state: &AppState, roots: &[series::Series]) {
     let _guard = CHAIN_REFRESH_LOCK.lock().await;
     let db = &state.db;
@@ -168,8 +151,7 @@ async fn refresh_chain(state: &AppState, roots: &[series::Series]) {
             for id in todo {
                 asked.insert(id);
                 let detail = match anilist::get_anime_detail(id).await {
-                    // A fallback provider's answer carries another id
-                    // and its own relations: not this entry's.
+                    // A fallback provider's answer is another id with its own relations.
                     Ok(detail) if detail.id == id => detail,
                     Ok(_) => continue,
                     Err(err) => {
@@ -216,11 +198,8 @@ async fn walk_chain(db: &SqlitePool, root: &series::Series, excluded: &Exclusion
                 let edges = local_metadata::get_relations_for_provider(db, id)
                     .await
                     .unwrap_or_default();
-                // No request is made here, so an entry whose relations
-                // were never cached ends the walk: a season behind it
-                // is not seen until something caches them. Said in the
-                // log, at debug, since the last entry of every chain is
-                // one of these.
+                // Nothing is fetched here, so an entry with no cached relations ends the
+                // walk. Logged at debug: the last entry of every chain is one.
                 if edges.is_empty()
                     && !matches!(
                         metadata_cache::get_by_provider_id(db, id).await,
@@ -253,9 +232,8 @@ async fn walk_chain(db: &SqlitePool, root: &series::Series, excluded: &Exclusion
                 continue;
             }
             queue.push_back(Node::Provider(edge.id));
-            // The edge's status is from when its owner was last
-            // fetched. The entry's own cached detail, when the
-            // relation tree was hydrated that far, is at least as new.
+            // The edge's status is as of its owner's last fetch; the entry's own
+            // cached detail, when present, is at least as new.
             if let Ok(Some(cached)) = metadata_cache::get_by_provider_id(db, edge.id).await
                 && !cached.detail.status.trim().is_empty()
             {
@@ -274,14 +252,12 @@ async fn walk_chain(db: &SqlitePool, root: &series::Series, excluded: &Exclusion
     walk
 }
 
-/// What runs for a sequel once its row is written. Production passes
-/// `library_add::start_hydration`; the tests pass nothing, so no
-/// metadata request leaves them.
+/// Run for a sequel once its row is written: `library_add::start_hydration`
+/// in production, nothing in tests (no metadata request).
 type AfterAdd = fn(&AppState, &series::Series);
 
-/// Add one sequel with Future Episodes. `Ok(false)` when it turned out
-/// to be in the library already (a MAL-fallback row of the same entry,
-/// which `series::upsert` takes over): its mode is the owner's.
+/// `Ok(false)` when the entry was already in the library (a MAL-fallback
+/// row `series::upsert` takes over): its mode is the owner's.
 async fn add_sequel(
     state: &AppState,
     root: &series::Series,
@@ -411,8 +387,7 @@ pub async fn check_series(state: &AppState, series_id: i64) -> usize {
     check_series_with(state, series_id, library_add::start_hydration).await
 }
 
-/// Check every Future Seasons series. Called after a metadata sweep,
-/// which is when the relation caches change.
+/// Runs after a metadata sweep, when the relation caches change.
 pub async fn check_all(state: &AppState) -> usize {
     let roots: Vec<series::Series> = series::get_all(&state.db)
         .await
@@ -534,8 +509,7 @@ mod tests {
         }
     }
 
-    /// In place of `library_add::start_hydration`, which would send a
-    /// metadata request from a test.
+    /// Stands in for `library_add::start_hydration`, which would make a request.
     fn no_hydration(_: &AppState, _: &series::Series) {}
 
     #[test]
@@ -651,11 +625,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_passed_through_entry_is_asked_about_when_its_copy_is_missing_or_a_day_old() {
-        // Season 1 (Future Seasons) -> season 2, finished and not in
-        // the library -> season 3, announced. Nothing else refreshes
-        // season 2, so it is the one the check asks AniList about.
-        // Season 3 is about to be added and is not asked about, and a
-        // library entry never is.
+        // Season 1 (Future Seasons) -> season 2, finished and not in the
+        // library -> season 3, announced. Only season 2 is asked about: season 3
+        // is about to be added, and library entries never are.
         let db = crate::test_support::in_memory_pool().await;
         let s1 = crate::test_support::seed_series(&db, 100, "Season 1").await;
         series_edge(&db, s1, sequel(200, "FINISHED")).await;

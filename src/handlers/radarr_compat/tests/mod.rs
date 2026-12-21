@@ -1,6 +1,4 @@
-//! Radarr shim tests, parallel structure to the Sonarr side.
-//! Auth + system-tier response shapes only here; the movie
-//! endpoints follow in a later PR.
+//! Radarr shim tests, laid out as the Sonarr side's.
 
 mod auth;
 mod helpers;

@@ -1,35 +1,11 @@
-//! User-configured RSS feeds (multi-rss commit A → renamed in
-//! commit E from `rss_feeds`).
+//! Direct RSS feeds: bare RSS URLs that are not torznab/newznab
+//! indexers (SubsPlease's per-quality feeds, an uploader-filtered Nyaa
+//! search). The sync loop polls each enabled feed alongside Nyaa and the
+//! indexers' RSS, sharing the `rss_seen` dedup.
 //!
-//! Custom RSS sources beyond the Nyaa-direct path live here.
-//! Each row is a `(name, url)` pair the sync loop fetches every
-//! tick and merges into the same `rss_seen` dedup pool keyed on
-//! `(source, source_id, item_key)`. Per-feed `download_client_id`
-//! lets a public-feed grab route to the local qBit while a
-//! PT-flavored feed routes to the seedbox; NULL falls through to
-//! the default at grab time.
-//!
-//! Distinct from `models::indexers`: indexers are searchable
-//! torznab/newznab APIs that *also* (with `rss_enabled = 1`)
-//! drop their `?t=tvsearch&cat=5070` endpoint into the same
-//! fan-out. `direct_rss_feeds` covers the case where the source
-//! isn't a torznab/newznab indexer at all — bare RSS URLs
-//! (SubsPlease's per-quality feeds, an uploader-filtered Nyaa
-//! search, an aggregator's curated feed).
-//!
-//! Observability columns (`last_polled_at`, `last_poll_error`,
-//! `last_item_count`) drive the inline status chips on the
-//! Settings → Indexers / Direct RSS feeds table. Updated by the
-//! sync fan-out on every poll attempt; inspected read-only by
-//! the UI.
-//!
-//! `detected_protocol` is populated by the Test button (commit
-//! G) the first time the user successfully tests a feed —
-//! `"torrent"` / `"usenet"` / empty. The pin save path enforces
-//! protocol match against this value when non-empty so a torrent-
-//! yielding feed can't be pinned to a SAB client. Empty means
-//! "not yet tested"; the pin save path permits any client until
-//! the first successful test.
+//! `detected_protocol` (`torrent`, `usenet`, or empty until a Test
+//! succeeds) gates the download-client pin: once known, a feed can only
+//! be pinned to a client of that protocol.
 
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
@@ -40,38 +16,24 @@ pub struct DirectRssFeed {
     pub name: String,
     pub url: String,
     pub enabled: bool,
-    /// Multi-client routing pin — id of the row in
-    /// `download_clients` this feed routes to. `None` means "use
-    /// the default client at grab time" (matches the indexer pin
-    /// shape).
+    /// The `download_clients` row this feed's grabs go to; `None` uses
+    /// the default client.
     pub download_client_id: Option<i64>,
-    /// Per-feed override of the default RSS request timeout.
-    /// `None` means use the global default (matches the
-    /// per-indexer override on `indexers.request_timeout_secs`).
+    /// Request timeout override; `None` uses the default.
     pub request_timeout_secs: Option<i64>,
-    /// `"torrent"` / `"usenet"` / empty. Populated by the Test
-    /// button on first successful fetch. Empty = not yet tested
-    /// (pin save permissive); non-empty = pin save enforces
-    /// protocol match.
+    /// `torrent`, `usenet`, or empty (not tested: any pin is allowed).
     pub detected_protocol: String,
-    /// Unix epoch of the last poll attempt. `None` until the
-    /// fan-out's first run against this feed.
+    /// Unix time of the last poll attempt.
     pub last_polled_at: Option<i64>,
-    /// Most recent poll error, if any. Empty when the last poll
-    /// succeeded — UI uses non-empty as the "show ✗ pill" signal.
+    /// The last poll's error; empty when it succeeded.
     pub last_poll_error: String,
-    /// Item count from the last successful poll. Used by the UI
-    /// chip ("✓ 18 items"); reset to 0 when a poll errors so the
-    /// chip doesn't lie about a stale count alongside a fresh
-    /// error.
+    /// Items in the last poll; 0 after a failed one.
     pub last_item_count: i32,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-/// Input for [`insert`] / [`update`]. Caller-supplied fields
-/// only; id + timestamps + observability columns are managed by
-/// the model.
+/// The user-editable fields, for [`insert`] and [`update`].
 #[derive(Debug, Clone)]
 pub struct DirectRssFeedForm<'a> {
     pub name: &'a str,
@@ -109,8 +71,7 @@ fn row_to_feed(row: &sqlx::sqlite::SqliteRow) -> DirectRssFeed {
     }
 }
 
-/// All feed rows ordered by id. Settings page reads this to
-/// render the management table.
+/// All feeds, by id.
 pub async fn list_all(db: &SqlitePool) -> Result<Vec<DirectRssFeed>, sqlx::Error> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SELECT_COLUMNS} FROM direct_rss_feeds ORDER BY id ASC"
@@ -120,7 +81,7 @@ pub async fn list_all(db: &SqlitePool) -> Result<Vec<DirectRssFeed>, sqlx::Error
     Ok(rows.iter().map(row_to_feed).collect())
 }
 
-/// Enabled feeds only — what the RSS sync loop iterates over.
+/// Enabled feeds, by id.
 pub async fn list_enabled(db: &SqlitePool) -> Result<Vec<DirectRssFeed>, sqlx::Error> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SELECT_COLUMNS} FROM direct_rss_feeds WHERE enabled = 1 ORDER BY id ASC"
@@ -161,19 +122,9 @@ pub async fn update(
     id: i64,
     form: DirectRssFeedForm<'_>,
 ) -> Result<(), sqlx::Error> {
-    // PR 112 review #B — clear `detected_protocol` whenever the
-    // URL changes. Without this, a user can edit URL_A (torrent
-    // feed, detected = "torrent", pinned to qBit) over to URL_B
-    // (an actual NZB feed) without re-testing — the
-    // protocol-mismatch guard then permits the qBit pin because
-    // the stored detected_protocol still matches qBit's protocol,
-    // and the next sync tick dispatches NZB items to qBit which
-    // hard-fails.
-    //
-    // Clearing forces the user to re-Test before the next pin
-    // gate runs (the Test endpoint repopulates
-    // detected_protocol on success). The pin guard's "permissive
-    // when detected_protocol is empty" branch handles the gap.
+    // A new URL clears `detected_protocol`: the old stamp would let a
+    // torrent pin stand on what is now an NZB feed, and every sync would
+    // send NZBs to the torrent client. The next Test stamps it again.
     let url_changed =
         sqlx::query_scalar::<_, String>("SELECT url FROM direct_rss_feeds WHERE id = ?")
             .bind(id)
@@ -224,11 +175,8 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Stamp the detected protocol (`"torrent"` / `"usenet"`) on a
-/// feed after a successful Test fetch. Surfaced separately from
-/// the user-editable form so a Save can't accidentally clear the
-/// detection result by re-submitting an empty value (the form
-/// doesn't carry this field).
+/// Stamp the protocol a successful Test found. Separate from the form,
+/// so a Save can't clear it.
 pub async fn set_detected_protocol(
     db: &SqlitePool,
     id: i64,
@@ -246,11 +194,9 @@ pub async fn set_detected_protocol(
     Ok(())
 }
 
-/// Record observability metrics from a sync-tick poll attempt.
-/// Called by the fan-out (commit F) after every fetch — success
-/// or failure. `error` is empty on success, populated on failure.
-/// `item_count` is reset to 0 on failure so the chip doesn't lie
-/// about a stale count alongside a fresh error.
+/// Record a poll attempt. `error` is empty on success. Callers pass
+/// `item_count` 0 with an error, so the status chip never shows a stale
+/// count beside a fresh error.
 pub async fn record_poll_metrics(
     db: &SqlitePool,
     id: i64,
@@ -314,9 +260,7 @@ mod tests {
 
     #[tokio::test]
     async fn url_uniqueness_prevents_duplicates() {
-        // Schema's UNIQUE on `url` survives the rename — a
-        // settings-form double-submit can't create two rows
-        // poll-fetching the same URL.
+        // A double submit can't create two rows polling one URL.
         let db = in_memory_pool().await;
         insert(&db, form("First", "https://example.com/rss"))
             .await
@@ -406,10 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn fk_set_null_on_download_client_delete_clears_pin() {
-        // Pin the FK behavior that lets a feed survive a download
-        // client delete: ON DELETE SET NULL transparently flips
-        // the pin to None (verified post-rename — SQLite preserves
-        // FKs across ALTER TABLE RENAME).
+        // ON DELETE SET NULL lets a feed survive its client's delete.
         let db = in_memory_pool().await;
         let dc_id = crate::models::download_clients::insert(
             &db,
@@ -455,23 +396,16 @@ mod tests {
 
     #[tokio::test]
     async fn url_change_clears_detected_protocol_on_update() {
-        // PR 112 review #B — without this clear, a user editing
-        // a feed's URL (without re-testing) leaves a stale
-        // protocol stamp that the pin-guard then trusts. Pin so
-        // a regression that drops the URL-change check fails
-        // here.
         let db = in_memory_pool().await;
         let id = insert(&db, form("Feed", "https://a.example/rss"))
             .await
             .unwrap();
         set_detected_protocol(&db, id, "torrent").await.unwrap();
-        // Sanity: detected_protocol stamped.
         assert_eq!(
             get_by_id(&db, id).await.unwrap().unwrap().detected_protocol,
             "torrent"
         );
 
-        // Edit URL — `detected_protocol` should clear.
         update(
             &db,
             id,
@@ -494,9 +428,7 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_url_preserves_detected_protocol_on_update() {
-        // Sibling case: editing other fields without changing
-        // URL must NOT clear the protocol stamp. Otherwise every
-        // Save round-trips through Test which is annoying UX.
+        // Otherwise every Save would need another Test.
         let db = in_memory_pool().await;
         let id = insert(
             &db,
@@ -512,7 +444,6 @@ mod tests {
         .unwrap();
         set_detected_protocol(&db, id, "torrent").await.unwrap();
 
-        // Edit name only.
         update(
             &db,
             id,
@@ -558,9 +489,6 @@ mod tests {
 
     #[tokio::test]
     async fn record_poll_metrics_resets_count_on_failure() {
-        // The chip mustn't lie about a stale item count alongside
-        // a fresh error — set 12 items, then record an error,
-        // assert count drops back to 0.
         let db = in_memory_pool().await;
         let id = insert(&db, form("Feed", "https://x.example/rss"))
             .await

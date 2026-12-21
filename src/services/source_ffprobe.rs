@@ -1,12 +1,9 @@
-//! Layer 5 — ffprobe container / stream analysis.
+//! Layer 5: ffprobe stream analysis, the strongest post-download signal.
 //!
-//! The strongest single post-download signal. Shells out to `ffprobe` for
-//! the stream fields the scanner reads (`SHOW_ENTRIES`), then walks the
-//! parsed JSON looking for fingerprints that only appear in one source
-//! type. A file with FLAC audio and PGS subtitles is, in practice,
-//! always a BluRay rip; a file with AAC as its only audio track is
-//! overwhelmingly a Web release; native DVD dimensions (720×480, 704×480,
-//! 720×576) are diagnostic of a DVDRip.
+//! Runs `ffprobe` for the stream fields the scanner reads (`SHOW_ENTRIES`)
+//! and looks for fingerprints of one source type: FLAC audio and PGS
+//! subtitles mean BluRay, AAC as the only audio means Web, native DVD
+//! dimensions mean DVD.
 //!
 //! | Signal                                                  | Confidence |
 //! |---------------------------------------------------------|------------|
@@ -19,19 +16,12 @@
 //! | H.264 + AAC + 8-bit fingerprint                         | 0.85       |
 //! | E-AC-3 / DD+ audio                                      | 0.80       |
 //!
-//! **Intentionally useless signals** (no evidence produced): Opus, AV1,
-//! x265/HEVC alone, AC-3 alone, stream track count. These appear in
-//! both BluRay and Web releases and would only add noise.
+//! Deliberately no evidence from Opus, AV1, HEVC alone, AC-3 alone or the
+//! track count: they appear in both BluRay and Web releases.
 //!
-//! The module exposes a pure `scan_ffprobe_json` for unit testability and
-//! an async `classify_ffprobe` wrapper that owns the ffprobe shell-out
-//! plus `(path, mtime, size)`-keyed caching. Missing `ffprobe` binary,
-//! malformed JSON, or probe failures return an empty evidence vec — the
-//! aggregator will simply fall back on the other layers.
-//!
-//! This module does NOT fold evidence into a final decision. It emits
-//! a bag of [`SourceEvidence`] plus an observed [`Resolution`] (if any)
-//! for the caller to hand to [`crate::services::source::aggregate`].
+//! Probes are cached by `(path, mtime, size)`. Any failure yields no
+//! evidence. Evidence is folded into a verdict by
+//! [`crate::services::source::aggregate`].
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -52,25 +42,13 @@ const ORIGIN: Origin = Origin::Ffprobe;
 /// Public output of Layer 5.
 #[derive(Debug, Clone, Default)]
 pub struct FfprobeClassification {
-    /// Zero or more pieces of source evidence extracted from the probe JSON.
     pub evidence: Vec<SourceEvidence>,
-    /// Observed display resolution if the probe output included a video
-    /// stream with usable dimensions. Takes precedence over filename-parsed
-    /// resolution at the orchestrator level since it's a direct observation.
+    /// Observed resolution of the video stream. Wins over the file name's.
     pub resolution: Option<Resolution>,
 }
 
-/// Run ffprobe against `path` (or return a cached result), parse the JSON,
-/// and emit Layer 5 evidence. Returns an empty classification on any error —
-/// missing binary, missing file, cache miss that then fails to spawn, probe
-/// timeout, malformed JSON — so the caller can always safely aggregate the
-/// result without null-checking.
-///
-/// Failure branches emit `tracing::warn!` with the offending path and the
-/// underlying error, so a silently missing-ffprobe install or a corrupt
-/// file is visible in the logs. Successful zero-evidence results (the
-/// "intentionally useless" fingerprints documented above) are not warned
-/// about — they're the happy path for audio-only or AV1/Opus files.
+/// Probe `path` (or read the cache) and emit Layer 5 evidence. Any failure
+/// is logged as a warn and yields an empty classification.
 pub async fn classify_ffprobe(db: &SqlitePool, path: &Path) -> FfprobeClassification {
     classify_ffprobe_with(db, path, None).await
 }
@@ -84,9 +62,8 @@ pub async fn classify_ffprobe_with(
     path: &Path,
     probed: Option<ProbeJson>,
 ) -> FfprobeClassification {
-    // A `.strm` stub (issue #287) is a text file holding a URL. There is
-    // no video to measure, and following the URL is the media server's
-    // business, never Ryokan's.
+    // A `.strm` stub is a text file holding a URL. Following it is the
+    // media server's business, never Ryokan's.
     if is_stub(path) {
         return FfprobeClassification::default();
     }
@@ -99,9 +76,7 @@ pub async fn classify_ffprobe_with(
         return FfprobeClassification::default();
     };
 
-    // Snapshot mtime + size to key the cache. An rmdir-then-recreate (same
-    // path, new file) invalidates on either mtime or size. If stat fails,
-    // treat it as "can't probe" rather than blindly going to the network.
+    // mtime and size key the cache, so a new file at the same path misses.
     let meta = match tokio::fs::metadata(path).await {
         Ok(m) => m,
         Err(err) => {
@@ -184,10 +159,9 @@ pub fn parallelism() -> usize {
 /// Fixed size, never closed.
 static FFPROBE_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(parallelism()));
 
-/// The stream fields [`scan_ffprobe_json_with_facts`] reads, and no
-/// others: about 85% less output than `-show_streams -show_format
-/// -show_chapters`, with the same keys, so rows cached under the old
-/// arguments still scan the same.
+/// The stream fields [`scan_ffprobe_json_with_facts`] reads, and no others.
+/// The keys match full `-show_streams` output, so older cached rows still
+/// scan the same.
 const SHOW_ENTRIES: &str = "stream=codec_type,codec_name,width,height,pix_fmt,bits_per_raw_sample:stream_disposition=attached_pic:stream_tags=title";
 
 /// Analyze window, in microseconds, for containers whose header carries
@@ -232,11 +206,8 @@ fn has_incomplete_video(json: &str) -> bool {
     })
 }
 
-/// Largest ffprobe stdout Ryokan keeps. A real episode's probe with the
-/// full stream, format and chapter sections was 25-70 KB; a crafted
-/// 13 MB mkv with 50k chapters and an 8 MB tag printed 25 MB, all of
-/// which used to be buffered, parsed into a `Value`, and cached. A probe
-/// over the cap is dropped.
+/// Largest ffprobe stdout kept; a probe over it is dropped. A real episode
+/// prints well under 100 KB, a crafted file can print tens of MB.
 const FFPROBE_STDOUT_CAP: usize = 4 << 20;
 /// stderr only feeds the non-zero-exit warn line.
 const FFPROBE_STDERR_CAP: usize = 64 << 10;
@@ -286,23 +257,15 @@ async fn run_ffprobe_program(program: &OsStr, path: &Path) -> Option<String> {
     run_ffprobe_once(program, path, None).await
 }
 
-/// Spawn `ffprobe` once and capture its JSON output. Returns `None` on any
-/// failure including a missing binary. We pass `-v error` to suppress
-/// ffprobe's banner so cache hits compare byte-for-byte.
-///
-/// Each failure branch emits a targeted `warn!` so the user can see
-/// *why* ffprobe didn't contribute evidence: missing binary vs. probe
-/// refusal vs. oversized or non-UTF8 output are distinct failure modes
-/// with different remediation.
+/// Spawn `ffprobe` once and capture its JSON output. `None` on any failure,
+/// each logged with its own warn.
 async fn run_ffprobe_once(
     program: &OsStr,
     path: &Path,
     analyze_us: Option<&str>,
 ) -> Option<String> {
-    // Capture stderr so the non-zero-exit branch can surface the reason.
-    // kill_on_drop ensures the child is reaped if the surrounding
-    // timeout fires (and would otherwise leave an orphan ffprobe
-    // chewing CPU forever on a corrupt container).
+    // kill_on_drop: a timeout must not leave ffprobe spinning on a corrupt
+    // container.
     let mut command = Command::new(program);
     command.arg("-v").arg("error");
     if let Some(us) = analyze_us {
@@ -340,13 +303,9 @@ async fn run_ffprobe_once(
         (out, err, child.wait().await)
     };
 
-    // Cap ffprobe at 60s. A partially-downloaded mkv with a corrupt
-    // container or a Blu-ray .m2ts with an inconsistent index will spin
-    // ffprobe forever, and the post-processing pass holds POST_PROC_LOCK
-    // for the duration — one bad file otherwise pins the entire import
-    // queue. ffprobe finishes in milliseconds for healthy files; 60s is
-    // generous enough that any non-pathological input completes well
-    // under the cap.
+    // A corrupt container or an .m2ts with a broken index can make ffprobe
+    // spin forever, and post-processing holds POST_PROC_LOCK meanwhile.
+    // Healthy files take milliseconds.
     const FFPROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     let (stdout, stderr, status) = match tokio::time::timeout(FFPROBE_TIMEOUT, probe).await {
         Ok((Ok(out), Ok(err), Ok(status))) => (out, err, status),
@@ -444,10 +403,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Thin wrapper around `scan_ffprobe_json` that adds path-aware warn
-/// logging on JSON parse failures and on the empty-video-stream branch.
-/// The pure scanner is kept free of I/O and logging so unit tests can
-/// keep calling it directly with canned fixtures.
+/// The scanner plus logging by path.
 fn scan_ffprobe_json_logged(path: &str, json: &str) -> FfprobeClassification {
     if serde_json::from_str::<Value>(json).is_err() {
         tracing::warn!(
@@ -460,9 +416,6 @@ fn scan_ffprobe_json_logged(path: &str, json: &str) -> FfprobeClassification {
     let (facts, out) = scan_ffprobe_json_with_facts(json);
     log_ffprobe_summary(path, &facts, &out);
     if out.evidence.is_empty() && out.resolution.is_none() {
-        // No video stream at all — log at debug since this is normal for
-        // audio-only files or probes of weird container formats, but
-        // still worth tracing when debugging.
         tracing::debug!(
             target: "ryokan::source::ffprobe",
             path,
@@ -472,16 +425,8 @@ fn scan_ffprobe_json_logged(path: &str, json: &str) -> FfprobeClassification {
     out
 }
 
-/// Emit a one-line debug summary of every ffprobe pass. Captures the
-/// observed dimensions / resolution, video + audio codec fingerprints,
-/// subtitle / commentary flags, and the evidence vec the rules
-/// produced. Without this the only signal a probe ran was whatever
-/// pieces of evidence happened to bubble up into `log_classification`
-/// in `services/source/mod.rs` — a probe that emitted **zero** evidence
-/// (the "intentionally useless" path for AV1/Opus, or any file that
-/// didn't fingerprint a single rule) was completely silent, and the
-/// observed resolution was never logged anywhere even when it was the
-/// signal that overrode the filename layer.
+/// One debug line per probe with the facts read and the evidence produced,
+/// so a probe that produced no evidence still shows what it saw.
 fn log_ffprobe_summary(path: &str, facts: &ProbeFacts, out: &FfprobeClassification) {
     if !facts.has_video {
         return;
@@ -520,25 +465,13 @@ fn log_ffprobe_summary(path: &str, facts: &ProbeFacts, out: &FfprobeClassificati
     );
 }
 
-/// Pure scanner: takes a ffprobe JSON document as a string and emits
-/// classification evidence. Kept free of I/O and fs access so the unit
-/// tests can feed in canned fixtures with no shell-out.
-///
-/// Production code now routes through [`scan_ffprobe_json_with_facts`]
-/// so the logged wrapper can surface the intermediate facts bag; this
-/// thin wrapper stays public for the existing test suite.
+/// Pure scanner over an ffprobe JSON document.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn scan_ffprobe_json(json: &str) -> FfprobeClassification {
     scan_ffprobe_json_with_facts(json).1
 }
 
-/// Internal variant that also returns the intermediate [`ProbeFacts`]
-/// bag. Used by `scan_ffprobe_json_logged` to emit a structured debug
-/// summary of every probe — the observed dimensions, codecs, and
-/// fingerprint flags — alongside the final evidence vec. Tests stick
-/// with the thinner [`scan_ffprobe_json`] wrapper so they don't have
-/// to spell out facts that aren't relevant to whatever rule they're
-/// exercising.
+/// [`scan_ffprobe_json`] that also returns the [`ProbeFacts`] it read.
 fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassification) {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
         return (ProbeFacts::default(), FfprobeClassification::default());
@@ -563,20 +496,9 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
 
         match codec_type.as_str() {
             "video" => {
-                // Skip attached-picture streams (cover art, album thumbnails,
-                // poster frames). ffprobe labels them `codec_type = "video"`
-                // but their dimensions are the cover image (often small and
-                // portrait — 600x900 posters, 300x400 thumbnails) rather
-                // than the actual video track. Without this guard they'd
-                // overwrite the real video stream's width/height when they
-                // sit later in the streams array, which is how an EMBER
-                // Wajutsushi release came back with the 1080p main track
-                // silently replaced by a ~150-tall thumbnail — the height
-                // dropped below the `from_dimensions` 460-pixel floor so
-                // every affected episode rendered with no resolution tag
-                // at all. Check `disposition.attached_pic` (ffprobe sets it
-                // to 1 for these streams) and treat it as "not a real video
-                // stream" — skip it entirely.
+                // Skip attached pictures (cover art): ffprobe reports them as
+                // video, and their dimensions would overwrite the real
+                // track's.
                 let attached_pic = s
                     .get("disposition")
                     .and_then(|d| d.get("attached_pic"))
@@ -590,8 +512,8 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
                 facts.video_codec = codec_name.clone();
                 facts.width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 facts.height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                // Bit depth comes from pix_fmt (yuv420p10le → 10-bit, etc.)
-                // or bits_per_raw_sample when present.
+                // Bit depth from pix_fmt (yuv420p10le is 10-bit), overridden
+                // by bits_per_raw_sample when present.
                 let pix_fmt = s
                     .get("pix_fmt")
                     .and_then(|v| v.as_str())
@@ -613,8 +535,6 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
             }
             "audio" => {
                 facts.audio_codecs.push(codec_name.clone());
-                // Detect commentary tracks via stream title metadata. Title
-                // typically lives under tags.title.
                 let title = s
                     .get("tags")
                     .and_then(|t| t.get("title"))
@@ -629,9 +549,7 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
                     facts.has_commentary = true;
                 }
             }
-            // PGS (Blu-ray) subtitles come through as "hdmv_pgs_subtitle"
-            // under codec_name. Also accept the older S_HDMV/PGS form that
-            // shows up in some mkvtoolnix-produced files.
+            // PGS (Blu-ray) subtitles: `hdmv_pgs_subtitle`.
             "subtitle" if codec_name.contains("pgs") || codec_name.contains("hdmv_pgs") => {
                 facts.has_pgs_subs = true;
             }
@@ -644,8 +562,7 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         return (facts, out);
     }
 
-    // Observed resolution — always set if we have a video stream with
-    // readable dimensions, even when no source evidence fires.
+    // Set even when no source evidence fires.
     if facts.width > 0 && facts.height > 0 {
         let res = Resolution::from_dimensions(facts.width, facts.height);
         if res != Resolution::Unknown {
@@ -653,9 +570,8 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         }
     }
 
-    // Rule: DVD-native dimensions. 720×480, 704×480 (NTSC), 720×576 (PAL).
-    // This is diagnostic regardless of codec — any file with these exact
-    // dimensions is a DVD rip.
+    // Rule: DVD-native dimensions (NTSC 720x480 / 704x480, PAL 720x576),
+    // whatever the codec.
     if matches!(
         (facts.width, facts.height),
         (720, 480) | (704, 480) | (720, 576)
@@ -668,8 +584,7 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         ));
     }
 
-    // Rule: PGS subtitles → BluRay. PGS is the bitmap subtitle format used
-    // on retail Blu-ray discs. Web releases never ship PGS.
+    // Rule: PGS subtitles, the retail Blu-ray bitmap format. Web never has it.
     if facts.has_pgs_subs {
         out.evidence.push(SourceEvidence::new(
             Source::BluRay,
@@ -679,8 +594,7 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         ));
     }
 
-    // Rule: commentary track → BluRay. Only retail BD releases ship
-    // director / cast commentary tracks.
+    // Rule: a commentary track. Only retail BD ships them.
     if facts.has_commentary {
         out.evidence.push(SourceEvidence::new(
             Source::BluRay,
@@ -690,21 +604,15 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         ));
     }
 
-    // Rule: high-fidelity audio codecs → BluRay. FLAC, TrueHD, DTS-HD MA,
-    // and PCM are the four lossless / master-audio formats that streaming
+    // Rule: lossless audio (FLAC, TrueHD, DTS-HD, PCM), which streaming
     // services don't ship.
     let has_flac = facts.audio_codecs.iter().any(|c| c == "flac");
     let has_truehd = facts.audio_codecs.iter().any(|c| c == "truehd");
-    // ffprobe reports DTS-HD MA as `dts_hd_ma` and DTS-HD HRA as
-    // `dts_hd_hra`. Match those codec IDs explicitly rather than doing a
-    // loose "contains dts && contains hd" substring scan, which could
-    // false-positive on e.g. a hypothetical "dts_hdcam" codec and misses
-    // the point of being a strict BD-exclusive signal.
+    // Exact codec ids, not a loose "dts" + "hd" substring match.
     let has_dts_hd = facts
         .audio_codecs
         .iter()
         .any(|c| c == "dts_hd_ma" || c == "dts_hd_hra");
-    // PCM on ffprobe comes through as e.g. "pcm_s16le" / "pcm_s24le".
     let has_pcm = facts.audio_codecs.iter().any(|c| c.starts_with("pcm_"));
     if has_flac || has_truehd || has_dts_hd || has_pcm {
         let codec = if has_flac {
@@ -724,9 +632,7 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         ));
     }
 
-    // Rule: E-AC-3 / DD+ → Web. Streaming services (Amazon, Netflix,
-    // Disney+) have standardized on DDP for their HD releases. Not
-    // diagnostic on its own — but good enough to lean Web.
+    // Rule: E-AC-3 / DD+, the streaming services' standard. Leans Web.
     let has_ddp = facts
         .audio_codecs
         .iter()
@@ -740,11 +646,7 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         ));
     }
 
-    // Rule: AAC as the sole audio codec → Web. AAC is uncommon on BD
-    // releases — BDs ship lossless. An AAC-only file is almost always a
-    // streaming rip. The check is "contains aac and no high-fidelity
-    // codec" rather than "only aac" because the streamable-set vs.
-    // BluRay distinction is the whole point.
+    // Rule: AAC with no lossless track, almost always a streaming rip.
     let has_aac = facts.audio_codecs.iter().any(|c| c == "aac");
     if has_aac && !has_flac && !has_truehd && !has_dts_hd && !has_pcm {
         out.evidence.push(SourceEvidence::new(
@@ -755,9 +657,7 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         ));
     }
 
-    // Combo fingerprint: H.264 + AAC + 8-bit → Web encode. Catches the
-    // typical streaming profile so files that would otherwise pull only
-    // the weaker AAC rule get a dedicated high-confidence signal.
+    // Combo: H.264 + AAC + 8-bit, the typical streaming profile.
     let is_h264 = facts.video_codec == "h264" || facts.video_codec == "avc1";
     if is_h264 && has_aac && facts.bit_depth == 8 && !has_flac && !has_truehd && !has_dts_hd {
         out.evidence.push(SourceEvidence::new(
@@ -768,8 +668,7 @@ fn scan_ffprobe_json_with_facts(json: &str) -> (ProbeFacts, FfprobeClassificatio
         ));
     }
 
-    // Combo fingerprint: HEVC + FLAC + 10-bit → BluRay encode. This is
-    // the signature of community BD re-encodes (VCB, Beatrice-Raws, etc.).
+    // Combo: HEVC + FLAC + 10-bit, the community BD re-encode profile.
     let is_hevc = facts.video_codec == "hevc" || facts.video_codec == "h265";
     if is_hevc && has_flac && facts.bit_depth == 10 {
         out.evidence.push(SourceEvidence::new(
@@ -803,8 +702,7 @@ struct ProbeFacts {
 mod tests {
     use super::*;
 
-    /// Minimal ffprobe-shaped JSON builder for tests. Composes a root with
-    /// a single video stream and an arbitrary list of audio/subtitle streams.
+    /// Minimal ffprobe-shaped JSON around `streams`.
     fn probe_json(streams: Vec<Value>) -> String {
         serde_json::to_string(&serde_json::json!({
             "streams": streams,
@@ -830,11 +728,8 @@ mod tests {
         })
     }
 
-    /// Cover-art / attached-picture stream — what ffprobe emits for the
-    /// embedded poster/thumbnail many MKV releases carry. ffprobe tags
-    /// these with `codec_type = "video"` but marks them via
-    /// `disposition.attached_pic = 1`. Used to pin down the attached-pic
-    /// regression where these streams overwrote the real video track.
+    /// An embedded cover-art stream: `codec_type = "video"` with
+    /// `disposition.attached_pic = 1`.
     fn attached_pic_stream(codec: &str, width: u32, height: u32) -> Value {
         serde_json::json!({
             "codec_type": "video",
@@ -882,12 +777,9 @@ mod tests {
         assert_eq!(out.resolution, Some(Resolution::R1080p));
     }
 
-    /// Attached-picture streams (MKV cover art) must not clobber the main
-    /// video's width/height. Regression guard for an EMBER Wajutsushi
-    /// release where a ~150-tall thumbnail sat after the real 1080p
-    /// track and dropped the reported height below
-    /// `Resolution::from_dimensions`'s 460-pixel floor — classification
-    /// for 11 of 12 episodes came back with no resolution tag at all.
+    /// Cover art after the main video must not replace its dimensions (a
+    /// short thumbnail fell below `Resolution::from_dimensions`' floor and
+    /// left episodes with no resolution).
     #[test]
     fn attached_pic_after_main_video_does_not_overwrite_resolution() {
         let out = scan_ffprobe_json(&probe_json(vec![
@@ -898,10 +790,7 @@ mod tests {
         assert_eq!(out.resolution, Some(Resolution::R1080p));
     }
 
-    /// Same bug, reversed stream order — attached_pic first (as some
-    /// containers emit), then the real video. Without the disposition
-    /// check the real video's dims would overwrite the thumbnail's and
-    /// the test would coincidentally pass, so we keep both orderings.
+    /// The same with the cover art first.
     #[test]
     fn attached_pic_before_main_video_does_not_overwrite_resolution() {
         let out = scan_ffprobe_json(&probe_json(vec![
@@ -950,7 +839,7 @@ mod tests {
             video_stream("hevc", 1920, 1080, "yuv420p10le"),
             audio_stream("flac"),
         ]));
-        // Should have both the FLAC rule AND the combo-fingerprint rule.
+        // The FLAC rule and the combo fingerprint.
         let bd_count = out
             .evidence
             .iter()
@@ -972,9 +861,9 @@ mod tests {
     fn dts_hd_ma_is_bluray() {
         let out = scan_ffprobe_json(&probe_json(vec![
             video_stream("hevc", 1920, 1080, "yuv420p"),
-            audio_stream("dts"), // fake — dts_hd_ma shows up as "dts" with a profile
+            audio_stream("dts"),
         ]));
-        // Plain DTS doesn't fire — we need "dts" + "hd" in the name.
+        // Plain DTS doesn't fire: only the `dts_hd_*` codec ids do.
         assert!(
             !out.evidence
                 .iter()
@@ -1007,8 +896,7 @@ mod tests {
 
     #[test]
     fn aac_with_flac_is_not_web() {
-        // Dual audio BDs sometimes carry both an AAC downmix and a FLAC
-        // master. FLAC wins.
+        // An AAC downmix beside a FLAC master: FLAC wins.
         let out = scan_ffprobe_json(&probe_json(vec![
             video_stream("hevc", 1920, 1080, "yuv420p10le"),
             audio_stream("aac"),
@@ -1024,7 +912,7 @@ mod tests {
             video_stream("h264", 1920, 1080, "yuv420p"),
             audio_stream("aac"),
         ]));
-        // AAC-only rule + combo fingerprint = at least 2 Web hits.
+        // The AAC rule and the combo fingerprint.
         let web_count = out
             .evidence
             .iter()
@@ -1062,7 +950,6 @@ mod tests {
 
     #[test]
     fn opus_audio_produces_no_evidence() {
-        // Opus is explicitly on the "useless signal" list.
         let out = scan_ffprobe_json(&probe_json(vec![
             video_stream("av1", 1920, 1080, "yuv420p"),
             audio_stream("opus"),
@@ -1072,8 +959,7 @@ mod tests {
 
     #[test]
     fn bare_ac3_produces_no_evidence() {
-        // AC-3 alone is too ambiguous (both BD and Web ship it for
-        // backwards-compatible tracks).
+        // Both BD and Web ship AC-3 for compatibility tracks.
         let out = scan_ffprobe_json(&probe_json(vec![
             video_stream("h264", 1920, 1080, "yuv420p"),
             audio_stream("ac3"),
@@ -1091,7 +977,7 @@ mod tests {
 
     #[test]
     fn resolution_set_even_when_no_source_evidence() {
-        // Useless-signal file — we should still know it's 1080p.
+        // No evidence, but the resolution is still known.
         let out = scan_ffprobe_json(&probe_json(vec![
             video_stream("av1", 1920, 1080, "yuv420p"),
             audio_stream("opus"),
@@ -1108,9 +994,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_strm_stub_is_never_probed() {
-        // Issue #287. A cached probe for the path would otherwise be
-        // served without running ffprobe, so one is seeded for both
-        // files: the `.mkv` reads it back and the `.strm` does not.
+        // A cached probe is seeded for both files: the `.mkv` reads it back
+        // and the `.strm` does not.
         let db = crate::test_support::in_memory_pool().await;
         let tmp = tempfile::tempdir().unwrap();
         let json = probe_json(vec![video_stream("hevc", 1920, 1080, "yuv420p10le")]);
@@ -1134,10 +1019,9 @@ mod tests {
         assert!(results[1].resolution.is_none());
     }
 
-    /// What `-show_streams -show_format -show_chapters` printed (and
-    /// what rows cached before `SHOW_ENTRIES` hold), trimmed: a BD-style
-    /// mkv with a cover-art poster after the real video and a
-    /// commentary-titled FLAC track.
+    /// Full `-show_streams -show_format -show_chapters` output (what older
+    /// cached rows hold), trimmed: a BD-style mkv with a cover-art poster
+    /// after the real video and a commentary-titled FLAC track.
     const FULL_PROBE: &str = r#"{
         "streams": [
             {"index": 0, "codec_name": "hevc", "profile": "Main 10", "codec_type": "video",
@@ -1180,8 +1064,6 @@ mod tests {
         let full = scan_ffprobe_json(FULL_PROBE);
         let slim = scan_ffprobe_json(SLIM_PROBE);
         assert_eq!(format!("{full:?}"), format!("{slim:?}"));
-        // The poster did not stand in for the video, and the track
-        // title was read.
         assert_eq!(slim.resolution, Some(Resolution::R1080p));
         let details: Vec<&str> = slim.evidence.iter().map(|e| e.detail.as_str()).collect();
         assert!(details.contains(&"commentary audio track"), "{details:?}");

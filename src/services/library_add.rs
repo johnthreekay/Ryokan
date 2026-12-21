@@ -1,20 +1,15 @@
 //! The steps that put a series into the library, shared by the Add New
-//! page (`handlers::library::crud::add_series`) and the Future Seasons
-//! check (`services::future_seasons`), which adds a sequel on its own.
-//!
-//! Two steps, so a caller can write the monitor mode in between:
+//! page and the Future Seasons check. Two steps, so a caller can write
+//! the monitor mode in between:
 //!
 //! 1. [`upsert_row`] writes the row and names its folder.
-//! 2. [`start_hydration`] starts what follows a new row and is not
-//!    waited for: the metadata fetch (relations, the episode map with
-//!    air dates, the absolute-numbering offset), the air dates for the
-//!    calendar, and a classify scan of files already in the folder.
+//! 2. [`start_hydration`] starts, without waiting, the metadata fetch
+//!    (relations, episodes with air dates, the numbering offset), the
+//!    calendar's air dates, and a classify scan of files already there.
 //!
-//! The mode goes in between because the metadata task reads it when it
-//! is done: it gives the episodes the fetch brought their monitor rows,
-//! decides the ones the request could only guess at, and for a Future
-//! Seasons series it runs the sequel check, which needs the relations
-//! the fetch cached.
+//! The metadata task reads the mode when it ends: it writes the new
+//! episodes' monitor rows, settles the guessed ones, and for Future
+//! Seasons runs the sequel check on the relations it cached.
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -58,12 +53,11 @@ pub async fn upsert_row(state: &AppState, core: series::SeriesCore<'_>) -> Resul
     Ok(Added { id, created })
 }
 
-/// The library row an id pair names, by the rule [`series::upsert`]
-/// adds by: the AniList id decides, and beside it a MAL id finds only
-/// the same series held under MAL alone (the row an add would promote).
-/// A MAL id by itself is any row of that MAL entry, the oldest when
-/// AniList split it (#292). So "is it in the library" and "would an add
-/// make a new row" are one question.
+/// The library row an id pair names, by [`series::upsert`]'s rule, so
+/// "is it in the library" and "would an add make a new row" agree. The
+/// AniList id decides; beside it a MAL id finds only the same series held
+/// under MAL alone (the row an add would promote). A MAL id alone is any
+/// row of that MAL entry, the oldest when AniList split it.
 pub async fn find_by_ids(
     db: &sqlx::SqlitePool,
     anilist_id: Option<i64>,
@@ -92,7 +86,7 @@ pub enum LookupError {
     Invalid(String),
     /// The provider has no such entry.
     NotFound(String),
-    /// A MAL id that is several AniList entries (#292). Never guessed.
+    /// A MAL id that is several AniList entries. Never guessed.
     Ambiguous(String),
     /// AniList is throttling. Nothing stands in for it then, as in the
     /// metadata refresh: MAL would only move the load.
@@ -190,12 +184,10 @@ pub async fn look_up(
                 return Ok(LookedUp::Existing(Box::new(row)));
             }
             let detail = detail_for_mal_id(mal, force_mal).await?;
-            // AniList's one entry keeps its id. Anything else is the
-            // MAL entry itself, from MAL or from Kitsu by its MAL id,
-            // and both come back under the MAL sentinel
-            // (`metadata_sync::fetch_detail_by_mal_id`); a Kitsu detail
-            // used to arrive under Kitsu's own positive id and was
-            // stored as an AniList one.
+            // AniList's one entry keeps its id. Anything else is the MAL
+            // entry (from MAL, or Kitsu by MAL id), under the MAL sentinel
+            // (`metadata_sync::fetch_detail_by_mal_id`), never Kitsu's own
+            // id, which would be stored as an AniList one.
             (if detail.id > 0 { detail.id } else { -mal }, detail)
         }
         (None, None) => {
@@ -267,9 +259,8 @@ async fn detail_for_anilist_id(
     let Some(mal) = mal else {
         unreachable!("every arm without a MAL id returned above");
     };
-    // MAL's data describes the MAL entry. When AniList split that entry
-    // and another part is in the library (#292), it cannot tell the
-    // part asked for from the one already there.
+    // MAL's data describes the MAL entry. When AniList split it and
+    // another part is in the library, it can't tell the parts apart.
     if let Some(sibling) = series::other_anilist_entry_on_mal_id(db, al, mal)
         .await
         .map_err(|e| LookupError::Unavailable(e.to_string()))?
@@ -363,12 +354,10 @@ pub fn start_hydration_tracked(
 }
 
 /// [`start_hydration_tracked`] for every series one request added (a
-/// Seerr request for a show of several seasons), as `(series id,
-/// metadata task)`. Their air dates are one question to AniList for all
-/// of them, and their metadata is fetched one series after another, so
-/// each one's relation walk reuses the entries the one before it cached.
-/// Started all at once, seven seasons asked for the same franchise seven
-/// times over.
+/// Seerr request for several seasons), as `(series id, metadata task)`.
+/// One air-date question for all, and metadata fetched one series after
+/// another so each relation walk reuses what the one before cached
+/// (started at once, seven seasons fetched one franchise seven times).
 pub fn start_hydration_group(
     state: &AppState,
     added: &[series::Series],
@@ -393,13 +382,8 @@ struct Hydration {
 
 impl Hydration {
     fn start(state: &AppState, added: &[series::Series]) -> Self {
-        // Stamp upcoming episode air dates inline so the calendar's
-        // local-DB read returns these series on the very next request
-        // rather than waiting for the next 12h `airing_refresh` tick.
-        // One question for all of them, and for the kept past only
-        // where a series can have a slot in it
-        // (`airing_refresh::refresh_for_added`). Quiet on failure; the
-        // supervised task will pick it up later.
+        // Now, so the calendar shows them before the next 12h
+        // `airing_refresh` tick, which also covers a failure.
         let db = state.db.clone();
         let ids: Vec<i64> = added.iter().map(|s| s.id).collect();
         let titles = added
@@ -470,29 +454,23 @@ async fn hydrate_metadata(
                 ),
             )
             .await;
-            // After the air dates are stamped, which say exactly how
-            // far the series has aired. Not waited for long: with
-            // AniList throttled the stamp can take minutes, and the
+            // After the air dates, which say how far it has aired. Not
+            // waited for long: throttled, that can take minutes, and the
             // cached detail's next episode is a bound of its own.
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 airings.wait_for(|done| *done),
             )
             .await;
-            // The rows the request wrote were decided from the search
-            // result's card, which knows neither the count nor the air
-            // dates. Now that both are cached, the episodes that came
-            // with them get their rows, and the rows that were a guess
-            // are decided (`monitoring::settle`). Not a rebuild, which
-            // turned back an episode set by hand while this ran. A
-            // fetch that failed changes nothing here, and the next pass
-            // that finds the metadata cached does the same (an RSS
-            // sync, the series' page, a search).
+            // The request's rows were guessed from a search card with
+            // no count or air dates. Settle them now (`monitoring::settle`),
+            // not rebuild: a rebuild would undo an episode set by hand
+            // meanwhile. After a failed fetch, the next pass that finds
+            // the metadata cached does it.
             if let Ok(Some(row)) = series::get_by_id(db, id).await {
                 let _ = monitoring::ensure_series_monitoring_rows(db, &row).await;
             }
-            // The relations are cached now, which is what the
-            // sequel check reads.
+            // The sequel check reads the relations just cached.
             let mode = series::get_by_id(db, id)
                 .await
                 .ok()
@@ -516,21 +494,13 @@ async fn hydrate_metadata(
 
 fn start_classify_scan(state: &AppState, tracked: &series::Series) {
     let id = tracked.id;
-    // Issue #53: kick off a one-shot classification scan for just this
-    // series. If the user's media root already has files for this show
-    // (pre-existing rip, manual drop, migration from another PVR), they
-    // otherwise sit as UNKNOWN until the next 6-hour `library_classify`
-    // sweep. The per-series scan reuses the same enumeration + classify
-    // pipeline as the periodic task, just scoped to the new id, and
-    // `stamp_classification_attempted` ensures a row that classifies as
-    // UNKNOWN doesn't get re-attempted on every future sweep.
+    // Classify files already in the folder now, instead of leaving them
+    // UNKNOWN until the 6-hour `library_classify` sweep.
     let scan_state = state.clone();
     let scan_title = tracked.title.clone();
     tokio::spawn(async move {
         let report = post_processing::scan_series_for_unclassified(&scan_state, id).await;
-        // Only log when the scan actually did work: a typical add (no
-        // pre-existing files) returns zeros and would just spam the
-        // log with "Scanned 0 files for X" on every add.
+        // Most adds find no files: don't log zeros.
         if report.files_scanned > 0 {
             logger::info(
                 &scan_state.db,

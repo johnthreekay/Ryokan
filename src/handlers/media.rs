@@ -13,9 +13,8 @@ pub async fn artwork(
     let (bytes, _stored_type) = artwork::load_bytes(&state.db, &cache_key)
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
-    // The type comes from the bytes, not the row: rows cached before
-    // `cache_image` sniffed hold whatever `Content-Type` the provider
-    // sent, and a blob that isn't an image is never served.
+    // The type comes from the bytes, not the row, which may hold the
+    // provider's `Content-Type`. A blob that isn't an image is never served.
     let content_type = artwork::sniff_image_type(&bytes).ok_or(StatusCode::NOT_FOUND)?;
 
     let mut resp = Response::new(Body::from(bytes));

@@ -1,14 +1,8 @@
-// Page lifecycle helper for the hx-boost rollout (Phase B).
+// Page lifecycle for per-page scripts under hx-boost.
 //
-// Why this exists: per-page scripts that started a `setInterval` at
-// module scope (downloads.js, system.js) work fine on a fresh
-// document load but leak when the user navigates AWAY via boost
-// (interval keeps firing in the background, polling for elements
-// that no longer exist) and double-leak when they navigate BACK
-// (a second interval starts on top of the first, never the same
-// reference). One `setInterval` per nav, never cleared.
-//
-// Pattern this exposes:
+// Under boost the document never unloads, so a page's timers and bindings
+// must be torn down when the user navigates away and set up again on the
+// way back; otherwise intervals leak and stack up. Usage:
 //
 //   ryokanRegisterPageInit('downloads-queue', {
 //       check: () => !!document.getElementById('queue-container'),
@@ -19,34 +13,24 @@
 //       },
 //   });
 //
-// Each registration runs `check()` on every htmx.onLoad firing
-// (initial document load + every boosted swap):
-//   - was-active && !is-active  → call unmount() (page left)
-//   - !was-active && is-active  → call mount() (page entered)
-//   - is-active && was-active   → unmount() then mount() when the page
-//                                  content was replaced meanwhile (a
-//                                  move between two pages that share
-//                                  the registration), nothing otherwise
+// `check()` runs on every htmx.onLoad (the first load and every swap):
+//   - was active, now not  -> unmount() (page left)
+//   - not active, now is   -> mount() (page entered)
+//   - active both times    -> unmount() then mount() if the page content
+//                             was replaced (e.g. series page to series
+//                             page, or Search to Wanted, which share the
+//                             file picker), else nothing. Without this the
+//                             new page's elements have no bindings.
+// "Replaced" means a new `main.content`: a boosted navigation swaps it, a
+// partial swap does not.
 //
-// The third case used to be "nothing", always. A boosted move from one
-// series page to another, from Search to Wanted (both hold the file
-// picker), or a second search on the Search page left every per-element
-// binding on the elements that had just been thrown away: the new
-// page's file picker had no Confirm handler, its Search table no sort.
-// "Replaced" is told by `main.content`, which a boosted navigation
-// swaps with the rest of the body and a partial swap leaves alone.
+// Must load after htmx (for `htmx.onLoad`) and before any per-page script
+// that calls `ryokanRegisterPageInit`.
 //
-// The boot order is important: this script must load AFTER htmx
-// (so `window.htmx.onLoad` exists) and BEFORE the per-page scripts
-// that call `ryokanRegisterPageInit`. base.html loads it between
-// htmx and `base.js`.
-//
-// This file sits in the swapped body, so it runs again on every
-// boosted navigation, and so does every script that registers. The
-// registry is therefore kept on `window`: as a closure variable it was
-// a new, empty one per run, while each earlier one stayed hooked to
-// htmx.onLoad for good, checking and mounting with the closures of a
-// page long gone.
+// This file is in the swapped body and runs again on every boosted
+// navigation, as does every registering script, so the registry lives on
+// `window`. A closure registry would be a fresh empty one per run while
+// the old ones stay hooked to htmx.onLoad with a dead page's closures.
 
 (function () {
     const registry = window.__ryokanPageRegistry || (window.__ryokanPageRegistry = []);
@@ -62,9 +46,8 @@
         }
     }
 
-    // A throwing mount or unmount must not stop its siblings, and the
-    // bookkeeping is done either way so one bad run is not retried on
-    // every pass.
+    // A throwing mount or unmount must not stop its siblings. The
+    // bookkeeping runs either way so a bad one isn't retried every pass.
     function mountReg(reg) {
         try { reg.mount(); } catch (e) { report('mount', reg, e); }
         reg.wasActive = true;
@@ -76,8 +59,8 @@
         reg.mountedRoot = null;
     }
     function isActive(reg) {
-        // A `check` that throws (a null dereference on a page it was
-        // not written for) counts as "not this page".
+        // A `check` that throws (e.g. a null deref on another page) counts
+        // as "not this page".
         try { return !!reg.check(); } catch (e) { report('check', reg, e); return false; }
     }
 
@@ -90,17 +73,12 @@
             mount: options.mount || function () {},
             unmount: options.unmount || function () {},
         };
-        // One registration per name, the newest. A script that
-        // registers runs again on every boosted navigation, and its new
-        // copy has its own closures (`session` in grab_picker.js, a
-        // timer handle): the handlers bound from here on must be the
-        // new copy's, the ones `window.openGrabPicker` and friends now
-        // belong to.
-        //
-        // The copy being replaced may still be mounted, for the page
-        // that is on its way out. It tidies up with its own closures
-        // first (its heartbeat, its interval): the new copy's
-        // `unmount` knows nothing of them.
+        // One registration per name, the newest: a re-run script has new
+        // closures (`session` in grab_picker.js, timer handles), and the
+        // handlers bound from here on must be those, the ones the new
+        // `window.*` globals belong to. A replaced copy that is still
+        // mounted unmounts first with its own closures, which the new
+        // copy's `unmount` knows nothing of.
         const existing = registry.findIndex(r => r.name === name);
         if (existing >= 0) {
             if (registry[existing].wasActive) unmountReg(registry[existing]);
@@ -108,12 +86,10 @@
         } else {
             registry.push(reg);
         }
-        // Mount now if this is the page: on a direct load htmx.onLoad
-        // has already had its first pass by the time a per-page script
-        // registers. On a boosted navigation this can run while the
-        // old page is still in place; the pass after the swap then
-        // sees `mountedRoot` is not the page any more and mounts again
-        // for the new one.
+        // Mount now if this is the page: on a direct load htmx.onLoad's
+        // first pass has already run. On a boosted navigation this may run
+        // while the old page is still in place; the pass after the swap
+        // sees a different `mountedRoot` and remounts for the new page.
         if (document.readyState !== 'loading' && isActive(reg)) mountReg(reg);
     };
 
@@ -124,8 +100,7 @@
             if (active && !reg.wasActive) {
                 mountReg(reg);
             } else if (active && reg.mountedRoot !== root) {
-                // Still this registration's page, but not the same
-                // page: its elements are new.
+                // Same kind of page, new elements.
                 unmountReg(reg);
                 mountReg(reg);
             } else if (!active && reg.wasActive) {
@@ -134,12 +109,9 @@
         }
     }
 
-    // htmx loads once a page load (base.html's `<head>`), while this
-    // file runs again with every boosted page, so htmx is hooked once
-    // and the hook calls the newest run's function. Every run used to
-    // hook the htmx that came with it, back when each boosted page
-    // brought a new one, and a burst of hooks in one tick is still one
-    // pass.
+    // htmx loads once per document (in `<head>`) while this file re-runs
+    // with every boosted page, so htmx is hooked once and the hook calls
+    // the newest run's function. A burst of onLoads in one tick is one pass.
     window.__ryokanApplyLifecycle = applyLifecycle;
     function schedule() {
         if (window.__ryokanLifecyclePending) return;
@@ -150,10 +122,8 @@
         });
     }
 
-    // Wire to htmx.onLoad when available; falls back to a single
-    // DOMContentLoaded firing for the rare case htmx never loads
-    // (vendored asset 404, etc.) so the initial page still gets
-    // its mount() call.
+    // Without htmx (asset failed to load), one DOMContentLoaded pass so
+    // the first page still mounts.
     if (window.__ryokanLifecycleHooked) return;
     window.__ryokanLifecycleHooked = true;
     if (window.htmx && typeof window.htmx.onLoad === 'function') {

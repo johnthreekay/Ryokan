@@ -1,10 +1,8 @@
 {% import "ui.html" as ui %}
-{# Modal body for the built-in Nyaa card. Returned by `GET /settings/
-   indexers/nyaa/edit-form` and swapped into `#indexer-modal-body`
-   when the user clicks the Nyaa card. Posts to `/settings/indexers/
-   nyaa`, the one writer for the Nyaa-only config columns; a
-   successful save re-renders `#indexer-section`, which closes the
-   modal the same way an indexer save does. #}
+{# The built-in Nyaa card's dialog body (`GET
+   /settings/indexers/nyaa/edit-form`). Posts to `/settings/indexers/nyaa`, the
+   one writer of the Nyaa-only config columns; a save re-renders
+   `#indexer-section`, which closes the modal. #}
 <form method="post" action="/settings/indexers/nyaa"
       class="dc-modal-form"
       hx-post="/settings/indexers/nyaa"
@@ -36,9 +34,8 @@
         {% call ui::field("Download client", for_id = "nyaa-dc") %}
             <select id="nyaa-dc" name="download_client_id">
                 <option value="">Default</option>
-                {# Torrent clients only: Nyaa items are torrents, so a
-                   usenet pin would fail at the client's add path. The
-                   handler refuses one too. #}
+                {# Torrent clients only: Nyaa items are torrents. The handler
+                   refuses a usenet client too. #}
                 {% for dc in download_clients %}
                 {% if dc.kind != "sabnzbd" %}
                 <option value="{{ dc.id }}"

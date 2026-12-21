@@ -1,7 +1,5 @@
-//! Radarr-shape response + request DTOs.
-//!
-//! Shared DTOs (QualityProfile, Tag, SystemStatus, DownloadClientEntry,
-//! TagBody, LookupQuery) live in crate::handlers::arr_shared.
+//! Radarr-shape DTOs. Those both shims share are in
+//! `crate::handlers::arr_shared`.
 
 use std::collections::HashMap;
 

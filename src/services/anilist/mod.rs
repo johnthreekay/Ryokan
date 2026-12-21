@@ -24,11 +24,8 @@ pub use rate_limit::{
 
 const ANILIST_API_DEFAULT: &str = "https://graphql.anilist.co";
 
-/// AL GraphQL endpoint, with a `RYOKAN_ANILIST_API_BASE` override
-/// the same shape as `JIKAN_API_BASE`. Re-read on every call rather
-/// than cached so tests can flip it per-fixture without process
-/// restart; the env-var lookup is sub-microsecond and dwarfed by the
-/// network round-trip that follows it.
+/// The GraphQL endpoint, overridable by `RYOKAN_ANILIST_API_BASE`. Re-read
+/// on every call so tests can flip it per fixture.
 fn anilist_api_base() -> String {
     std::env::var("RYOKAN_ANILIST_API_BASE")
         .ok()
@@ -36,20 +33,16 @@ fn anilist_api_base() -> String {
         .unwrap_or_else(|| ANILIST_API_DEFAULT.to_string())
 }
 
-/// Referer sent on every AniList request. AniList's September 2026
-/// "temporarily disabled due to severe stability issues" 403 is a
-/// Referer gate, not a shutdown: a request with no Referer (what every
-/// scripted client sends by default) is refused with that body, while a
-/// request carrying any Referer is answered with normal rate-limit
-/// headers. The project URL identifies Ryokan honestly rather than
-/// posing as anilist.co; should AniList narrow the gate to its own
-/// origin, this stops working and the MAL fallback takes over as before.
+/// Referer sent on every AniList request. AniList's "temporarily disabled
+/// due to severe stability issues" 403 is a Referer gate: a request with no
+/// Referer gets it, one with any Referer is answered normally. The project
+/// URL identifies Ryokan honestly rather than posing as anilist.co. Should
+/// AniList narrow the gate to its own origin, the MAL fallback takes over.
 pub const ANILIST_REFERER: &str = "https://github.com/johnthreekay/Ryokan";
 
-/// Every AniList GraphQL POST starts here so the identifying headers
-/// (`User-Agent`, `Referer`) cannot be missed at a new call site. A
-/// request without the Referer is a silent regression: AniList answers
-/// 403 and the caller falls back to MAL as if AL were down.
+/// Every AniList GraphQL POST starts here, so `User-Agent` and `Referer`
+/// can't be missed at a new call site. Without the Referer AniList answers
+/// 403 and the caller silently falls back to MAL.
 pub fn anilist_post(client: &reqwest::Client) -> reqwest::RequestBuilder {
     client
         .post(anilist_api_base())
@@ -57,20 +50,13 @@ pub fn anilist_post(client: &reqwest::Client) -> reqwest::RequestBuilder {
         .header(reqwest::header::REFERER, ANILIST_REFERER)
 }
 
-/// TTL for the search result cache. Short enough to stay fresh, long enough to
-/// absorb bursts of repeat queries (which is what actually hammers AniList/Jikan
-/// during testing or when a user re-searches the same title).
+/// Search cache TTL: long enough to absorb bursts of repeat queries.
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// In-memory cache TTL for anime detail responses (15 minutes).
 const DETAIL_CACHE_TTL_SECS: u64 = 15 * 60;
 
-/// Maximum number of entries in the in-memory detail cache. When exceeded,
-/// expired entries are evicted first, then the oldest until it is back
-/// at this size (`trim_detail_cache`).
 const DETAIL_CACHE_MAX_ENTRIES: usize = 500;
 
-/// In-memory cache for AniList detail responses to avoid rate limiting.
 struct CacheEntry {
     detail: AnimeDetail,
     fetched_at: Instant,
@@ -79,10 +65,8 @@ struct CacheEntry {
 static DETAIL_CACHE: LazyLock<RwLock<HashMap<i64, CacheEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Puts fetched details into the detail cache and trims it to
-/// `DETAIL_CACHE_MAX_ENTRIES`: the MAL-id lookup and the batch. (The
-/// single-id fetch keys its entry by the id it asked for, and trims the
-/// same way.)
+/// Put fetched details into the detail cache, keyed by their own id, and
+/// trim it.
 fn remember_details(
     cache: &mut HashMap<i64, CacheEntry>,
     details: impl IntoIterator<Item = AnimeDetail>,
@@ -117,21 +101,9 @@ fn trim_detail_cache(cache: &mut HashMap<i64, CacheEntry>) {
     }
 }
 
-/// Shared reqwest client. Each `reqwest::Client::new()` call previously
-/// rebuilt the TLS context and connection pool from scratch — wasteful
-/// across the search / detail / fallback paths that all hit
-/// graphql.anilist.co. Using a single Lazy client lets the pool reuse
-/// connections across calls.
-///
-/// Timeouts: 10s to establish a TCP+TLS handshake, 30s overall per
-/// request. Without an overall timeout a hung connection (e.g. half-
-/// open after a network partition) pins a pool slot until kernel TCP
-/// keepalive resolves, which on default Linux is roughly 2 hours —
-/// long enough that interactive searches feel permanently broken even
-/// after AL is healthy again. The 30s ceiling is generous relative to
-/// AL's typical sub-second response time but still bounded; cooldown /
-/// retry semantics live in the callers and are unaffected by this
-/// per-attempt cap.
+/// Shared client. The 30s overall timeout matters: without it a half-open
+/// connection pins a pool slot until TCP keepalive gives up (about two
+/// hours on Linux).
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -142,10 +114,9 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 type SearchCacheEntry = (Instant, Vec<AnimeEntry>);
 
-/// Search result cache, keyed on (provider-mode, normalized query).
-/// Provider-mode is "al" for the normal AniList-first path and "mal" for the
-/// force_mal_fallback path; we keep them separate because they return different
-/// `source` fields per entry and the frontend displays the distinction.
+/// Search result cache, keyed on mode ("al", or "mal" for
+/// `force_mal_fallback`) and normalized query. The modes stay apart because
+/// their entries carry a different `source`, which the UI shows.
 static SEARCH_CACHE: LazyLock<StdMutex<HashMap<String, SearchCacheEntry>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
@@ -171,21 +142,15 @@ fn search_cache_get(key: &str) -> Option<Vec<AnimeEntry>> {
 }
 
 fn search_cache_put(key: String, results: Vec<AnimeEntry>) {
-    // Skip caching empty results. The four call sites that feed this all
-    // produce empty Vecs under user-visible failure modes — AL in cooldown
-    // with Jikan also empty, AL network error, AL 403/429/5xx, and the
-    // "AL HTTP 200 with `data.Page.media: []`" branch which is the real
-    // foot gun: during an AniList search-index outage every query returns
-    // an empty success body. Caching it pinned the empty result for the
-    // full TTL even after AL recovered, so the next legitimate retry hit
-    // a stale 0 silently. A non-cached miss makes the user retype-loop
-    // self-healing as soon as upstream comes back.
+    // Never cache an empty result: failures produce one, and during an
+    // AniList search-index outage every query answers an empty success.
+    // Uncached, a retry works as soon as AniList recovers.
     if results.is_empty() {
         return;
     }
     if let Ok(mut cache) = SEARCH_CACHE.lock() {
-        // Bound the cache. Simple heuristic — if we're >200 entries, drop expired
-        // ones; if still too big, just clear. Search queries are long-tail anyway.
+        // Past 200 entries drop the expired ones, then everything if still
+        // too big. Queries are long-tail anyway.
         if cache.len() > 200 {
             let now = Instant::now();
             cache.retain(|_, (t, _)| now.duration_since(*t) <= SEARCH_CACHE_TTL);
@@ -211,84 +176,38 @@ pub struct AnimeEntry {
     pub episodes: Option<i32>,
     pub season_year: Option<i32>,
     pub source: String,
-    /// Average viewer score on the provider's native scale: AL is
-    /// 0-100, Jikan ingest multiplies by 10 to match. `None` for
-    /// entries with no community score yet (unaired / recently
-    /// added). Used by the Sonarr/Radarr shims to populate the
-    /// `ratings` field — Sonarr expects a 0-10 float, so the
-    /// downstream conversion divides by 10.
+    /// Average score, 0-100 (Jikan's 0-10 is multiplied by 10). `None` when
+    /// there is no community score yet.
     #[serde(default)]
     pub average_score: Option<i32>,
 }
 
-/// One entry from a user's AniList watch list, projected to the
-/// fields the watch-list sync (issue #62) cares about.
-///
-/// Every authenticated AL list query returns `MediaListCollection`
-/// grouped by status (CURRENT / PLANNING / COMPLETED / DROPPED /
-/// PAUSED / REPEATING) plus one bucket per custom list. We dedup
-/// by `media_id` and read the per-entry `customLists` Json field
-/// for membership rather than walking the custom-list buckets, so
-/// the consumer sees a flat list with custom-list names attached.
+/// One entry of a user's AniList watch list, as the watch-list sync reads
+/// it.
 #[derive(Debug, Clone)]
 pub struct AniListMediaListEntry {
-    /// AniList media id (positive). The Ryokan-internal series row's
-    /// `anilist_id` is keyed off this for non-Jikan-fallback series.
     pub media_id: i64,
-    /// Status string: `CURRENT`, `PLANNING`, `COMPLETED`, `DROPPED`,
-    /// `PAUSED`, `REPEATING`. AL's enum on the wire; the sync engine
-    /// maps it to Ryokan's monitor-mode defaults.
+    /// AniList's `MediaListStatus` (`CURRENT`, `PLANNING`, ...).
     pub status: String,
-    /// Episodes the user has marked watched (per AL).
+    /// Episodes watched.
     pub progress: i64,
-    /// User's score on AL's `scoreFormat`-relative scale. `0.0` means
-    /// unrated; never render as "You: 0".
+    /// On the user's `scoreFormat` scale. `0.0` means unrated.
     pub score: f64,
-    /// Unix epoch (seconds). The sync engine uses this for delta
-    /// filtering against `external_accounts.list_last_synced_at`.
+    /// Unix seconds, for the sync's delta filter.
     pub updated_at: i64,
     pub notes: String,
-    /// Names of custom lists this entry belongs to (empty if none).
-    /// Pulled from AL's per-entry `customLists` Json field, which
-    /// returns `{"List Name": true, ...}` — we keep names where the
-    /// value is `true`.
+    /// Custom lists the entry is on (the `true` keys of `customLists`).
     pub custom_lists: Vec<String>,
 }
 
-/// Fetch the full `MediaListCollection` for an authenticated user.
-/// Returns one entry per (mediaId, status) — duplicates from the
-/// custom-list buckets are deduped on the way out, with their custom-
-/// list memberships merged onto the primary status entry.
-///
-/// AL's `MediaListCollection` query returns the entire list in a
-/// single GraphQL response (no pagination at this layer), so this is
-/// one HTTP request per call regardless of list size. Per-user-token
-/// rate limits apply; the same `throttle_before_anilist_request` /
-/// `record_rate_limit_headers` machinery the rest of `services::anilist`
-/// uses keeps this in the existing rate-limit budget.
-///
-/// Errors classify the same way other AL calls do (rate-limited /
-/// unavailable / not-found prefixes). The watch-list sync task
-/// surfaces the message verbatim under `LogCategory::ExternalSync`.
-/// Bundle returned by [`fetch_media_list_collection`] — the watch-
-/// list entries plus the user's currently-configured `scoreFormat`.
-/// The format is fetched in the same GraphQL call (rather than only
-/// at link time) so the sync engine refreshes
-/// `external_accounts.score_format` on every tick — a user changing
-/// their POINT_X preference on AL after linking takes effect on the
-/// next sync without forcing them to unlink + re-link.
+/// The watch list plus the user's current `scoreFormat`, read on every
+/// sync so a format changed after linking takes effect without a re-link.
 #[derive(Debug, Clone)]
 pub struct MediaListCollectionFetch {
     pub entries: Vec<AniListMediaListEntry>,
     pub score_format: String,
 }
 
-/// Just the fields the sync engine reads. Each entry's `customLists`
-/// is AL's per-entry membership map; the outer `lists[].isCustomList`
-/// is the bucket flag we use to skip the custom-list duplicates.
-/// `User.mediaListOptions.scoreFormat` lets the sync refresh the
-/// local `score_format` column on every tick — that way switching
-/// POINT_X on AL post-link takes effect on the next sync.
 static MEDIA_LIST_COLLECTION_QUERY: LazyLock<String> = LazyLock::new(|| {
     compact_gql(
         r#"
@@ -318,6 +237,10 @@ static MEDIA_LIST_COLLECTION_QUERY: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Fetch a user's whole `MediaListCollection` (one request, no paging).
+/// An entry in custom-list buckets appears once, with its memberships.
+/// Errors carry the usual `AniList rate-limited` / `AniList unavailable`
+/// prefixes.
 pub async fn fetch_media_list_collection(
     token: &str,
     user_id: i64,
@@ -340,41 +263,21 @@ pub async fn fetch_media_list_collection(
     record_rate_limit_headers(resp.headers());
 
     if !status.is_success() {
-        // Same retry-after capture as the search/detail paths so
-        // subsequent ticks don't pile on while AL is asking us to
-        // back off.
         let retry_after_secs = resp
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
-        // Capture the rate-limit headers verbatim so a 429 surfaces
-        // AL's actual remaining/limit/reset alongside the body. The
-        // 2026-05-03 user report had `MediaListCollection` 429-ing
-        // while the unauthenticated search endpoint worked fine
-        // simultaneously — most likely a per-account limit that's
-        // stricter than the global 30/min, but without these
-        // headers in the log we can't distinguish that from a
-        // bad-token-misclassified-as-rate-limit case. A `Remaining: 0`
-        // confirms a real rate limit; a `Remaining: 80` confirms
-        // something else is going on (auth / per-endpoint quota /
-        // Cloudflare). Helper at the bottom of this file.
+        // This endpoint has answered 429 while search worked. The headers
+        // in the error tell a real rate limit from something else.
         let rate_limit_summary = format_rate_limit_headers_for_log(resp.headers());
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
             set_anilist_cooldown(retry_after_secs, ANILIST_COOLDOWN_DEFAULT);
         }
         let body = resp.text_capped().await.unwrap_or_default();
-        // OAuth2-shaped 400 responses with an `invalid_token` /
-        // `invalid_grant` error code mean the token is dead — same
-        // remediation as a 401/403 (user must re-link). AL's
-        // GraphQL endpoint normally returns 200+errors[] for token
-        // issues, but the upstream OAuth identity provider can
-        // surface a 400 directly when the access token is malformed
-        // or revoked at the identity layer. Without this branch the
-        // failure routes through the generic "AniList unavailable"
-        // path which is_auth_rejection treats as transient — the
-        // Settings UI's "Re-link required" banner never fires and
-        // the user keeps seeing failed-sync rows on every tick.
+        // A 400 with `invalid_token` / `invalid_grant` (from the OAuth
+        // layer) is a dead token like a 401/403: worded as a rejection so
+        // the sync asks for a re-link instead of treating it as transient.
         let body_lower = body.to_ascii_lowercase();
         let is_oauth_token_400 = status == reqwest::StatusCode::BAD_REQUEST
             && (body_lower.contains("invalid_token") || body_lower.contains("invalid_grant"));
@@ -411,17 +314,8 @@ pub async fn fetch_media_list_collection(
         .map_err(|e| format!("AniList MediaListCollection parse failed: {e}"))?;
 
     if let Some(err_msg) = extract_graphql_error(&json) {
-        // GraphQL `errors[]` for an authenticated MediaListCollection
-        // call typically means an expired or revoked token (AL replies
-        // 200 with `errors[]`, not 401, when the bearer token is
-        // invalid). Match the message-prefix taxonomy the rest of
-        // services::anilist uses so downstream callers (sync task)
-        // can react appropriately:
-        //   * `AniList rate-limited` → next tick defers, stays linked
-        //   * `AniList not found` / generic → surface as `unavailable`
-        //   * Authorization-shaped messages stay as `unavailable` for
-        //     now; the submit/refresh path will key off the literal
-        //     message and surface a "re-link required" banner.
+        // AniList answers a bad token with 200 and `errors[]`, not 401.
+        // A throttle message is rate-limited; anything else unavailable.
         let lower = err_msg.to_ascii_lowercase();
         if lower.contains("too many requests") || lower.contains("rate limit") {
             set_cooldown_until_now_plus(ANILIST_COOLDOWN_DEFAULT);
@@ -433,14 +327,8 @@ pub async fn fetch_media_list_collection(
     let lists = extract_media_list_buckets(&json)?;
     let out = parse_media_list_collection_lists(&lists);
 
-    // Sanity log: zero entries kept across all non-custom-list buckets
-    // when the response actually had buckets means either the user has
-    // an empty list (legitimate) OR a future AL schema change made
-    // every bucket `isCustomList: true` (which would silently produce
-    // empty syncs forever). Surface the latter via a tracing warn so
-    // it shows up in the operator's logs even when the sync looks
-    // "successful" with zero results. Doesn't fail the call — an
-    // empty list IS a valid state for new accounts.
+    // Buckets but every one a custom list would sync nothing forever
+    // after a schema change. Warn, but don't fail: an empty list is valid.
     if out.is_empty() && all_buckets_are_custom_lists(&lists) {
         tracing::warn!(
             "AniList MediaListCollection returned {} buckets, all isCustomList=true; sync will see zero entries until the schema is investigated",
@@ -448,10 +336,7 @@ pub async fn fetch_media_list_collection(
         );
     }
 
-    // Pull the user's current scoreFormat from the same response.
-    // Empty string fallback if AL omits the field — the sync caller
-    // treats empty as "leave the existing value alone" so we don't
-    // wipe a known-good score_format on a partial response.
+    // Empty when omitted: the sync then keeps the stored format.
     let score_format = json
         .pointer("/data/MediaListCollection/user/mediaListOptions/scoreFormat")
         .and_then(|v| v.as_str())
@@ -464,23 +349,9 @@ pub async fn fetch_media_list_collection(
     })
 }
 
-/// Pull the `lists` array out of an AL `MediaListCollection` response.
-///
-/// AL serves three legitimate response shapes here, and only the
-/// third is a real error:
-///   1. `{ data: { MediaListCollection: { lists: [...], user: {...} } } }`
-///      — normal populated response.
-///   2. `{ data: { MediaListCollection: null } }` — accounts with zero
-///      anime entries (brand-new users, or someone who cleared their
-///      list). AL omits the wrapping object entirely rather than
-///      returning an empty `lists` array.
-///   3. `data` missing entirely — malformed / partial response, the
-///      only case worth surfacing as an error.
-///
-/// Without the (2) branch, brand-new accounts (and anyone whose
-/// imported categories happen to all be empty) hit "missing
-/// data.MediaListCollection.lists" and the manual Sync now button
-/// fails instead of succeeding gracefully with 0 entries.
+/// The `lists` array of a `MediaListCollection` response. An account with
+/// no anime gets `MediaListCollection: null`, which is an empty list, not
+/// an error. Only a missing `data` is one.
 fn extract_media_list_buckets(json: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
     if json.pointer("/data").is_none() {
         return Err("AniList MediaListCollection missing data".to_string());
@@ -492,14 +363,8 @@ fn extract_media_list_buckets(json: &serde_json::Value) -> Result<Vec<serde_json
         .unwrap_or_default())
 }
 
-/// Walk only the non-custom-list buckets to avoid double-counting
-/// entries that appear under both their primary status and one or
-/// more custom-list buckets. Per-entry `customLists` Json gives us
-/// membership directly, so we don't need the bucket walk for that.
-///
-/// Pure helper extracted from `fetch_media_list_collection` so the
-/// parse logic + the all-isCustomList sanity branch are unit-testable
-/// without standing up an HTTP mock against `graphql.anilist.co`.
+/// The entries of the status buckets only: an entry also appears in each
+/// custom-list bucket it is on, and its own `customLists` names those.
 fn parse_media_list_collection_lists(lists: &[serde_json::Value]) -> Vec<AniListMediaListEntry> {
     let mut out: Vec<AniListMediaListEntry> = Vec::new();
     for list in lists {
@@ -562,10 +427,8 @@ fn parse_media_list_collection_lists(lists: &[serde_json::Value]) -> Vec<AniList
     out
 }
 
-/// True when every entry in `lists` is flagged `isCustomList: true`.
-/// Empty `lists` returns false — that's the "no buckets at all" case
-/// (a brand-new AL account with no list activity), not the "schema
-/// drift" signal the sanity warning fires for.
+/// True when every bucket is a custom list. False for no buckets (a new
+/// account), which isn't the schema-drift signal.
 fn all_buckets_are_custom_lists(lists: &[serde_json::Value]) -> bool {
     if lists.is_empty() {
         return false;
@@ -577,7 +440,7 @@ fn all_buckets_are_custom_lists(lists: &[serde_json::Value]) -> bool {
     })
 }
 
-/// Search AniList for anime by title, falling back to MAL/Jikan if AniList 403s.
+/// Search AniList by title, falling back to Jikan when AniList fails.
 pub async fn search_anime(query: &str) -> Result<Vec<AnimeEntry>, String> {
     search_anime_with_options(query, false).await
 }
@@ -620,7 +483,6 @@ pub async fn search_anime_with_options(
         return Ok(Vec::new());
     }
 
-    // 1. Cache lookup — skip all upstream work for repeat queries within the TTL.
     let cache_key = normalize_search_key(force_mal_fallback, query);
     if let Some(cached) = search_cache_get(&cache_key) {
         tracing::debug!(
@@ -637,11 +499,8 @@ pub async fn search_anime_with_options(
         return Ok(results);
     }
 
-    // 2. If AniList is known to be rate-limited, don't bother hitting it — go
-    //    straight to Jikan. This is the key fix for the "both APIs rate-limited
-    //    at once" symptom: previously every search during the 60s AL cooldown
-    //    still pinged AL, got another 429, then called Jikan, burning Jikan's
-    //    (stricter) rate-limit budget alongside.
+    // During an AniList cooldown go straight to Jikan, so a search doesn't
+    // earn another 429 and spend Jikan's budget as well.
     if anilist_cooldown_active() {
         tracing::debug!(
             "anilist search skipping AniList for {:?} (still in cooldown)",
@@ -661,9 +520,6 @@ pub async fn search_anime_with_options(
         "variables": { "search": query }
     });
 
-    // Pace via the same shared rate-limit state that fetch_anime_detail
-    // uses — search-path 429s would otherwise leave the detail-path
-    // throttle decisions working off a stale `remaining`.
     throttle_before_anilist_request().await;
 
     let client = &*HTTP_CLIENT;
@@ -685,12 +541,7 @@ pub async fn search_anime_with_options(
     let status = resp.status();
     record_rate_limit_headers(resp.headers());
 
-    // Silently fall back to Jikan/MAL on transient AniList outages:
-    //   403 — Cloudflare challenge / geo-block
-    //   429 — rate limit (30 req/min anon)
-    //   5xx — upstream outage
-    // These are the cases where the user's search should just Work via a
-    // fallback provider rather than surfacing a cryptic HTTP error.
+    // Fall back to Jikan on 403 (Cloudflare challenge), 429 and 5xx.
     if status == reqwest::StatusCode::FORBIDDEN
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
@@ -706,13 +557,8 @@ pub async fn search_anime_with_options(
             query,
             retry_after_secs
         );
-        // Start a cooldown so subsequent searches in this window skip
-        // AL entirely. 403 (Cloudflare challenge) is the most common
-        // AniList outage mode; without this branch, every request kept
-        // round-tripping through AL just to bounce on the 403 again
-        // before falling back to Jikan. Cloudflare doesn't include
-        // Retry-After, so pick a longer default — 60s rarely outlasts
-        // a real challenge — and let ANILIST_COOLDOWN_MAX cap it.
+        // A cooldown, so later searches skip AniList. A Cloudflare 403
+        // has no Retry-After and outlasts 60s, so it gets 5 minutes.
         let default_cooldown = if status == reqwest::StatusCode::FORBIDDEN {
             Duration::from_secs(300)
         } else {
@@ -734,8 +580,7 @@ pub async fn search_anime_with_options(
         return Ok(results);
     }
 
-    // Read the body as text first so a non-JSON error body (common on 4xx/5xx)
-    // produces a useful error instead of "Failed to parse AniList response".
+    // As text first, so a non-JSON error body makes a useful error.
     let body_text = resp
         .text_capped()
         .await
@@ -768,12 +613,7 @@ pub async fn search_anime_with_options(
     let media = match body["data"]["Page"]["media"].as_array() {
         Some(arr) => arr,
         None => {
-            // Schema mismatch — `data.Page.media` is missing or not an
-            // array. Don't cache the empty result here: a legitimate
-            // 0-hit search hits the Some branch with an empty arr and
-            // *does* get cached at line 317 below. Caching the
-            // schema-mismatch case would lock us out of fresh requests
-            // for SEARCH_CACHE_TTL even after AniList recovers.
+            // Schema mismatch: not cached.
             tracing::warn!(
                 target: "ryokan::anilist",
                 query = %query,
@@ -786,11 +626,7 @@ pub async fn search_anime_with_options(
     let entries: Vec<AnimeEntry> = media
         .iter()
         .filter_map(|m| {
-            // Drop entries with a missing/non-numeric id rather than
-            // collapsing them to 0. A 0-id record would slip past the
-            // `id > 0` filters elsewhere only by virtue of being equal
-            // to 0 (which is filtered out), but it can still leak into
-            // SEARCH_CACHE for SEARCH_CACHE_TTL and confuse the UI.
+            // Drop an entry with no usable id rather than keep it as 0.
             let id = m["id"].as_i64().filter(|&n| n > 0)?;
             Some(AnimeEntry {
                 id,
@@ -817,9 +653,7 @@ pub async fn search_anime_with_options(
     Ok(entries)
 }
 
-/// Shared fallback helper used when AniList is unavailable or force_mal_fallback is set.
-/// Tries Jikan (MAL-backed). If Jikan also fails, `compose_search_error` builds a
-/// user-friendly combined message for the frontend.
+/// Search Jikan. When it fails too, the error names both failures.
 async fn fallback_jikan(
     query: &str,
     anilist_reason: Option<String>,
@@ -830,11 +664,8 @@ async fn fallback_jikan(
     }
 }
 
-/// Produce a clean, human-readable error message from an AniList failure reason
-/// (optional — e.g. "AniList rate-limited (retry in 28s)") and a Jikan failure
-/// reason. Callers see something like:
-///   "Both AniList and Jikan/MAL are rate-limited right now. Try again in ~30s."
-/// instead of a raw JSON dump concatenation.
+/// A readable message from an optional AniList failure reason (e.g.
+/// "AniList rate-limited (retry in 28s)") and a Jikan one.
 fn compose_search_error(anilist_reason: Option<&str>, jikan_err: &str) -> String {
     let al_rate_limited = anilist_reason
         .map(|r| r.contains("rate-limited") || r.contains("429"))
@@ -842,7 +673,6 @@ fn compose_search_error(anilist_reason: Option<&str>, jikan_err: &str) -> String
     let jikan_rate_limited = jikan_err.contains("rate-limited") || jikan_err.contains("429");
 
     if al_rate_limited && jikan_rate_limited {
-        // Try to surface the AL retry hint if we parsed one earlier.
         let hint = anilist_reason
             .and_then(|r| {
                 let start = r.find("retry in ")?;
@@ -889,10 +719,9 @@ pub struct StreamingEpisode {
     pub site: String,
 }
 
-/// Most episodes a provider's count is believed for. The longest
-/// finite runs are under 2,000; a count past this is a broken or hostile
-/// response, and the episode table, monitoring and auto-search each
-/// build `1..=count` whole (`i32::MAX` episodes is an 8 GB vector).
+/// Most episodes a provider's count is believed for. The longest finite
+/// runs are under 2,000, and several callers build `1..=count` whole
+/// (`i32::MAX` episodes is an 8 GB vector).
 pub const MAX_PLAUSIBLE_EPISODES: i32 = 5_000;
 
 /// A provider's episode count or episode number, or `None` when it is
@@ -927,16 +756,12 @@ pub struct AnimeDetail {
     pub duration: Option<i32>,
     pub season: String,
     pub season_year: Option<i32>,
-    /// AniList `endDate.year` when the show has finished. `#[serde(default)]`
-    /// so cached JSON blobs from before this field existed deserialize
-    /// cleanly to `None`. Consumed by Layer 4 temporal inference.
+    /// AniList `endDate.year` once finished. `default` for older cached
+    /// blobs.
     #[serde(default)]
     pub end_year: Option<i32>,
     /// AniList `isAdult` (Jikan: a `rating` starting with `Rx`; Kitsu:
-    /// `nsfw`). `#[serde(default)]` so cached blobs from before the
-    /// field existed deserialize to `false`. Nyaa lists adult releases
-    /// on sukebei, which Ryokan does not search, so this mostly explains
-    /// why auto-search finds nothing for a title (issue #219).
+    /// `nsfw`). `default` for older cached blobs.
     #[serde(default)]
     pub is_adult: bool,
     pub description: String,
@@ -954,12 +779,8 @@ pub struct AnimeDetail {
 }
 
 impl AnimeDetail {
-    /// Effective episode count for rendering, episode cache building, and
-    /// monitoring. AniList reports `episodes: null` for currently-airing
-    /// series because the final count isn't known yet, so we fall back to
-    /// `nextAiringEpisode - 1` (the number of episodes that have already
-    /// aired). Without this every airing show looks like it has zero
-    /// episodes, which breaks the episode list and the monitoring UI.
+    /// The episode count, or for an airing series with no count yet
+    /// (`episodes: null`) the episodes aired so far (`nextAiringEpisode - 1`).
     pub fn effective_episode_count(&self) -> i32 {
         match self.episodes.unwrap_or(0) {
             0 => self
@@ -970,14 +791,8 @@ impl AnimeDetail {
         }
     }
 
-    /// True when the series has finished airing (or was cancelled) per any
-    /// of the three metadata providers' vocabularies. AniList uses
-    /// `FINISHED` / `CANCELLED`, Jikan normalizes "Finished Airing" →
-    /// `FINISHED_AIRING`, and Kitsu uses `FINISHED`. Without this helper
-    /// the callsites that just compared against the literal `"FINISHED"`
-    /// string silently misclassified every Jikan-fed series as "still
-    /// airing", breaking the finished-mode BD probe and the 2-year
-    /// sequel-rejection filter whenever the AniList fallback kicked in.
+    /// Finished or cancelled in any provider's words (Jikan's is
+    /// `FINISHED_AIRING`). Never compare against `"FINISHED"` alone.
     pub fn is_finished(&self) -> bool {
         matches!(
             self.status.as_str(),
@@ -1013,11 +828,8 @@ pub async fn get_anime_detail(id: i64) -> Result<AnimeDetail, String> {
     get_anime_detail_with_options(id, None, false).await
 }
 
-/// Read-only probe of the in-process detail cache. Returns the entry
-/// only if it's present AND still fresh (within `DETAIL_CACHE_TTL_SECS`).
-/// Used by callers that want to recover partial results from a batch
-/// fetch's error path (e.g. transitive relation walks where chunk 1
-/// succeeded and seeded the cache before chunk 2 hit a 429).
+/// A fresh detail from the cache, if any. Lets a caller recover the chunks
+/// a failed batch fetch completed.
 pub async fn cached_anime_detail(id: i64) -> Option<AnimeDetail> {
     let cache = DETAIL_CACHE.read().await;
     cache.get(&id).and_then(|entry| {
@@ -1084,12 +896,9 @@ async fn fetch_anime_detail(id: i64) -> Result<AnimeDetail, String> {
         .ok_or_else(|| "Anime not found".to_string())
 }
 
-/// Build the GraphQL `variables` map for the detail query. AniList's resolver treats an explicit `id: null` (or
-/// `idMal: null`) as "filter where the field equals null" and returns
-/// 404, so the unused arm of [`MediaSelector`] must be **omitted** from
-/// the variables map (sent as undefined), not sent as JSON null.
-/// Verified live 2026-04-19: `{id: 1, idMal: null}` → "Not Found";
-/// `{id: 1}` → Cowboy Bebop. Tested in `media_selector_omits_unused_var`.
+/// The detail query's `variables`. The unused selector must be omitted,
+/// not sent as null: AniList reads `idMal: null` as "where idMal is null"
+/// and answers Not Found.
 fn build_media_selector_variables(
     selector: MediaSelector,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -1160,34 +969,22 @@ static DETAIL_BY_MAL_ID_QUERY: LazyLock<String> = LazyLock::new(|| {
     ))
 });
 
-/// A GraphQL document as sent: every run of whitespace one space. The
-/// queries are written indented for reading, and the indentation was
-/// most of a request's body. None of them holds a quoted string, where
-/// whitespace would count. Each is built once, into a `LazyLock`.
+/// A GraphQL document as sent: every run of whitespace one space (the
+/// indentation was most of a request's body). Safe only because no query
+/// holds a quoted string or a `#` comment.
 pub(crate) fn compact_gql(query: &str) -> String {
     query.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>, String> {
-    // Skip the round trip entirely when a recent 429/403/5xx has tripped
-    // the global cooldown. Without this, a metadata-refresh sweep that
-    // hits AniList's per-minute cap on the first burst keeps firing
-    // request after request — each one immediately bouncing on 429 —
-    // for the full duration of the sweep, even though we already know
-    // AniList is rate-limiting us. The error string flows up through
-    // metadata_sync's fallback chain and the warn log added in PR #31
-    // surfaces the cooldown state to the operator.
+    // In a cooldown, don't send: a sweep would otherwise bounce every
+    // request off 429 for its whole length.
     if anilist_cooldown_active() {
-        // Wording note: "skipping AniList request" — only the AniList
-        // round trip is skipped here. The caller's fallback chain
-        // (jikan/MAL → kitsu) still runs and may produce the detail
-        // from a different provider.
         return Err("AniList rate-limit cooldown active; skipping AniList request".to_string());
     }
     let variables = build_media_selector_variables(selector);
     // `Media(idMal:)` answers with one entry even when AniList has split
-    // the MAL entry into several (#292), so the MAL-id shape asks a
-    // `Page` for all of them.
+    // the MAL entry, so the MAL-id shape asks a `Page` for all of them.
     let query: &str = match selector {
         MediaSelector::Id(_) => &DETAIL_BY_ID_QUERY,
         MediaSelector::IdMal(_) => &DETAIL_BY_MAL_ID_QUERY,
@@ -1197,11 +994,6 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
         "variables": variables
     });
 
-    // Pace the request based on the latest X-RateLimit-Remaining /
-    // X-RateLimit-Reset we've seen. This is the primary defense against
-    // 429s — by the time AL hands back a 429 we've already wasted the
-    // round trip; throttling proactively keeps the sweep inside AL's
-    // window and burst limits.
     throttle_before_anilist_request().await;
 
     let client = &*HTTP_CLIENT;
@@ -1212,26 +1004,16 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
         .map_err(|e| format!("AniList request failed: {}", e))?;
 
     let status = resp.status();
-    // Headers carry both the rate-limit snapshot (used by future
-    // throttles) and Retry-After / X-RateLimit-Reset for cooldown
-    // computation. Clone so we can use them after the body has been
-    // consumed.
+    // Cloned for the cooldown after the body is consumed.
     let headers = resp.headers().clone();
     record_rate_limit_headers(&headers);
 
-    // Read as text first (not .json_capped()) so a Cloudflare HTML challenge
-    // doesn't blow up at the parse step — we need the body to classify
-    // the failure correctly.
+    // As text, so a Cloudflare HTML challenge can still be classified.
     let body_text = match resp.text_capped().await {
         Ok(t) => t,
         Err(e) => {
-            // Body-read failure: the status header was already received,
-            // so preserve the rate-limit signal when the status itself
-            // told us we were throttled. Without this branch a connection
-            // reset partway through a 429 body would erase the throttle
-            // signal — `is_rate_limit_error` returns false, the caller
-            // happily MAL-falls-back, and the whole "no MAL on rate-limit"
-            // invariant collapses on a flaky network.
+            // Keep a 429's rate-limit signal when its body fails to read,
+            // or the caller would fall back to MAL on a throttle.
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 let dur = cooldown_from_headers(&headers, ANILIST_COOLDOWN_DEFAULT);
                 set_cooldown_until_now_plus(dur);
@@ -1249,15 +1031,11 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
 
     if !status.is_success() {
         let (kind, msg) = classify_anilist_failure(status, &body_text);
-        // Cooldown only on real throttling. 5xx and AL-side 403s are
-        // "AL is down" — letting them set the cooldown would convert
-        // subsequent calls into deferred-rate-limit errors and prevent
-        // the MAL fallback the caller actually wants.
+        // Cooldown only on real throttling. 5xx and AniList's own 403s
+        // mean "down", and a cooldown would block the MAL fallback.
         if kind == AniListFailureKind::RateLimited {
-            // 403 (Cloudflare) doesn't include Retry-After, so pick a
-            // longer default — 60s rarely outlasts a real challenge —
-            // and let ANILIST_COOLDOWN_MAX cap it. Only Cloudflare 403s
-            // reach this branch (non-CF 403s classify as Unavailable).
+            // A Cloudflare 403 (the only 403 classed as throttling) has
+            // no Retry-After and outlasts 60s.
             let default_cooldown = if status == reqwest::StatusCode::FORBIDDEN {
                 Duration::from_secs(300)
             } else {
@@ -1278,13 +1056,8 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
     })?;
 
     if extract_graphql_error(&body).is_some() {
-        // Run the classifier even on 2xx responses: AL has been observed
-        // to return throttle messages in the GraphQL `errors[]` array
-        // with a 200 status (no 429 at the transport layer). Without
-        // this branch we'd surface a generic "AniList detail failed"
-        // that doesn't match `is_rate_limit_error`, the caller would
-        // MAL-fall-back, and the cooldown wouldn't trigger to short-
-        // circuit the rest of the sweep.
+        // Classify a 200 too: AniList sends throttle messages in
+        // `errors[]` with a 200 status.
         let (kind, msg) = classify_anilist_failure(status, &body_text);
         if kind == AniListFailureKind::RateLimited {
             let dur = cooldown_from_headers(&headers, ANILIST_COOLDOWN_DEFAULT);
@@ -1304,13 +1077,7 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
     })
 }
 
-/// Convert a single Media node from the AniList GraphQL response into
-/// `AnimeDetail`. Used by both the single-id `fetch_media_detail` path
-/// and the batched `get_anime_details_batch` path so the field plucking
-/// logic only lives in one place. Returns `None` when the `id` field is
-/// missing or non-numeric — every downstream consumer requires `id > 0`,
-/// so a 0-id placeholder would just leak into caches and confuse later
-/// `id > 0` filters into thinking the entry is a Jikan-fallback row.
+/// One `Media` node as an `AnimeDetail`, or `None` without a positive id.
 fn parse_media_node(m: &serde_json::Value) -> Option<AnimeDetail> {
     let streaming_episodes = m["streamingEpisodes"]
         .as_array()
@@ -1407,14 +1174,10 @@ fn parse_media_node(m: &serde_json::Value) -> Option<AnimeDetail> {
     })
 }
 
-/// Every AniList entry on MAL id `mal_id`, with full detail, in one
-/// round trip. Usually one; AniList splits some MAL entries into
-/// several (#292, Steel Ball Run's stages share MAL 61469), and a
-/// caller that needs *the* entry must treat more than one as ambiguous.
-///
-/// Populates `DETAIL_CACHE` for each, so downstream
-/// `get_anime_detail(detail.id)` calls in the same TTL window
-/// (Sonarr/Radarr fan-outs, metadata_sync BFS, relation walks) hit.
+/// Every AniList entry on MAL id `mal_id`, with full detail, in one round
+/// trip. Usually one, but AniList splits some MAL entries (Steel Ball
+/// Run's stages share MAL 61469), so a caller that needs the entry must
+/// treat more than one as ambiguous. Each lands in `DETAIL_CACHE`.
 pub async fn find_anime_details_by_mal_id(mal_id: i64) -> Result<Vec<AnimeDetail>, String> {
     let found = fetch_media_detail(MediaSelector::IdMal(mal_id)).await?;
     remember_details(
@@ -1424,20 +1187,12 @@ pub async fn find_anime_details_by_mal_id(mal_id: i64) -> Result<Vec<AnimeDetail
     Ok(found)
 }
 
-/// Maximum AniList ids to ask for in a single `Page(media(id_in:[]))`
-/// batched detail request. AniList paginates `Page` at perPage=50, but
-/// the binding constraint is GraphQL complexity: each `Media` carries a
-/// `relations { edges { node {...} } }` block, and 50 × ~10 relations ×
-/// edge complexity easily exceeds the documented complexity cap.
-/// 25 keeps us comfortably under the cap with full relations included,
-/// which matters for the BFS hydrator that needs the next layer of
-/// relations on every node it processes.
+/// Ids per batched detail request. `Page` allows 50, but with each
+/// `Media`'s relations 50 exceeds AniList's query complexity cap.
 const ANILIST_BATCH_SIZE: usize = 25;
 
-/// The batch detail query. [`ANILIST_BATCH_SIZE`] is injected as the
-/// `perPage` literal so the two cannot drift apart: bumping the const
-/// used to leave the query truncating to the old value, and the extra
-/// ids just disappeared from the response.
+/// The batch detail query, with [`ANILIST_BATCH_SIZE`] as its `perPage` so
+/// the two can't drift apart (extra ids would silently go missing).
 static BATCH_QUERY: LazyLock<String> = LazyLock::new(|| {
     compact_gql(&format!(
         "query ($ids: [Int]) {{ Page(perPage: {ANILIST_BATCH_SIZE}) {{ \
@@ -1459,35 +1214,14 @@ pub async fn ids_without_fresh_detail(ids: &[i64]) -> Vec<i64> {
         .collect()
 }
 
-/// Fetch full `AnimeDetail` payloads for many AniList ids in one
-/// `Page(media(id_in:[...]))` request — replacing the historical
-/// "loop and call `get_anime_detail` per id" pattern in the metadata
-/// BFS, the relation transitive walk, and the Sonarr/Radarr
-/// compatibility shims.
+/// Full details for many AniList ids, [`ANILIST_BATCH_SIZE`] per request.
+/// Non-positive ids are dropped, and an id AniList has no entry for is
+/// absent from the map.
 ///
-/// Behavior:
-/// - Ids are deduplicated and chunked at [`ANILIST_BATCH_SIZE`]; the
-///   helper returns `ceil(N / ANILIST_BATCH_SIZE)` requests' worth of
-///   data instead of N.
-/// - Each chunk passes through the same cooldown gate, throttle, and
-///   rate-limit-header capture as `fetch_media_detail`.
-/// - Successful responses populate `DETAIL_CACHE` so subsequent
-///   single-id `get_anime_detail` calls for the same ids are cache
-///   hits.
-/// - On a chunk-level error, processing aborts and `Err(msg)` is
-///   returned. The accumulated map is dropped, but `DETAIL_CACHE`
-///   already received the per-id writes from any chunks that
-///   completed before the failure — callers that want to use those
-///   partial results on `Err` must probe `DETAIL_CACHE` per-id
-///   themselves (the `Result` shape can only carry one variant).
-///   The global cooldown will already be set (via
-///   `record_rate_limit_headers` / 429 handling) so retrying the
-///   remaining chunks would just bounce immediately anyway.
-/// - Negative-result ids (AL had no Media for them) simply don't
-///   appear in the output map — callers must check `map.get(id)`.
+/// The first failing chunk ends the call with `Err`, but the chunks done
+/// before it are already in `DETAIL_CACHE`: a caller that wants them reads
+/// [`cached_anime_detail`] per id.
 pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDetail>, String> {
-    // Dedup + drop non-positive ids (negative ids are MAL-fallback
-    // synthetic markers and should hit the Jikan path, not AniList).
     let unique_ids: Vec<i64> = ids
         .iter()
         .copied()
@@ -1562,12 +1296,6 @@ pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDe
 
         let media_arr = body["data"]["Page"]["media"].as_array();
         if let Some(media) = media_arr {
-            // Eagerly populate DETAIL_CACHE so subsequent single-id
-            // `get_anime_detail` calls for these ids hit the cache.
-            // `remember_details` trims back to the cap after each
-            // batch: a library sweep sends batch after batch well inside
-            // the TTL, and dropping one entry per batch let it grow by
-            // 24 entries a batch.
             let details: Vec<AnimeDetail> = media.iter().filter_map(parse_media_node).collect();
             remember_details(&mut *DETAIL_CACHE.write().await, details.iter().cloned());
             out.extend(details.into_iter().map(|d| (d.id, d)));
@@ -1577,18 +1305,9 @@ pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDe
     Ok(out)
 }
 
-/// Render AL's rate-limit response headers as a one-line summary
-/// suitable for inlining in error messages and System → Logs detail
-/// fields. Surfaces only the headers actually present — when AL
-/// strips a header the corresponding field is omitted rather than
-/// shown as "unknown" so a quick log read makes it obvious which
-/// headers AL chose to send.
-///
-/// Used to disambiguate "real rate limit" (Remaining: 0) from
-/// "something else returned 429" (Remaining: 80, no rate-limit
-/// headers at all, only Retry-After present, etc.). Without this,
-/// every 429 looked identical in the logs and a per-account or
-/// per-endpoint quota was indistinguishable from the global cap.
+/// AniList's rate-limit headers in one line for an error message, only
+/// those present, so a log tells a real rate limit (`remaining=0`) from a
+/// 429 of some other origin.
 fn format_rate_limit_headers_for_log(headers: &reqwest::header::HeaderMap) -> String {
     let mut parts: Vec<String> = Vec::new();
     let read = |name: &str| -> Option<String> {
@@ -1609,27 +1328,13 @@ fn format_rate_limit_headers_for_log(headers: &reqwest::header::HeaderMap) -> St
     if let Some(v) = read("retry-after") {
         parts.push(format!("retry_after={v}"));
     }
-    // `ryokan_60s` is the count of AL requests Ryokan ITSELF made
-    // in the last 60 seconds. Surfaced on every 429 so the user
-    // can attribute the budget exhaustion: when AL's `remaining=0`
-    // but `ryokan_60s` is well under 30, the missing budget was
-    // burned by something outside Ryokan on the same IP — another
-    // tab on anilist.co (each page render makes many GraphQL
-    // calls), a second Ryokan instance, an extension or helper
-    // tool. When `ryokan_60s` is >= 30, we have an internal
-    // over-firing bug to fix.
-    //
-    // Tracked separately from `parts` so the "no rate-limit
-    // headers" fallback below stays meaningful — a response with
-    // no AL rate-limit headers shouldn't get a fake `parts.len() > 0`
-    // just because the local counter has a value.
+    // Ryokan's own AniList requests in the last minute: with
+    // `remaining=0` and this well under 30, something else on the same IP
+    // spent the budget. Kept out of `parts` so "no rate-limit headers"
+    // stays meaningful.
     let ryokan_60s = format!("ryokan_60s={}", rate_limit::recent_al_request_count_60s());
     if parts.is_empty() {
-        // No rate-limit headers at all — strong signal the response
-        // came from somewhere other than AL's normal rate-limiter
-        // (Cloudflare, an upstream proxy, an auth layer that
-        // misuses 429). Still include the local count so the user
-        // can spot a runaway internal loop in this case too.
+        // Likely not AniList's rate limiter (Cloudflare, a proxy).
         format!("no rate-limit headers; {ryokan_60s}")
     } else {
         parts.push(ryokan_60s);
@@ -1643,8 +1348,6 @@ mod tests {
 
     #[test]
     fn an_implausible_episode_count_reads_as_unknown() {
-        // Every `1..=count` range is built whole: i32::MAX episodes
-        // is an 8 GB vector.
         let node = serde_json::json!({
             "id": 1,
             "title": {"romaji": "Show"},
@@ -1708,12 +1411,10 @@ mod tests {
         assert!(out.contains("limit=30"), "got: {out}");
         assert!(out.contains("remaining=0"), "got: {out}");
         assert!(out.contains("retry_after=5"), "got: {out}");
-        // `reset` was not present and must not appear as "unknown".
         assert!(
             !out.contains("reset="),
             "absent header fields must be omitted; got: {out}"
         );
-        // `ryokan_60s` is always appended for budget attribution.
         assert!(
             out.contains("ryokan_60s="),
             "local request counter must always surface so the user can tell whether Ryokan or external traffic burned the AL budget; got: {out}"
@@ -1722,14 +1423,6 @@ mod tests {
 
     #[test]
     fn format_rate_limit_headers_falls_back_when_no_headers_present() {
-        // When AL (or an intermediary) sends none of the rate-limit
-        // headers on a 429, the summary must lead with "no rate-limit
-        // headers" explicitly — that's a diagnostic hint that the
-        // 429 may have come from somewhere other than AL's normal
-        // rate-limiter (Cloudflare, an upstream proxy, an auth
-        // layer misusing 429). The local `ryokan_60s` counter still
-        // appends so a runaway internal loop hitting an upstream
-        // proxy that strips AL's headers is also visible.
         let h = reqwest::header::HeaderMap::new();
         let out = format_rate_limit_headers_for_log(&h);
         assert!(out.starts_with("no rate-limit headers"), "got: {out}");
@@ -1741,10 +1434,7 @@ mod tests {
 
     #[test]
     fn media_selector_omits_unused_var() {
-        // Regression: AniList rejects `Media(id: null, idMal: 1)` as
-        // "Not Found" because the resolver treats explicit JSON null as
-        // "filter where id equals null." The variables map must OMIT
-        // the unused arm, not send it as null. Verified live 2026-04-19.
+        // AniList answers `{id: null, idMal: 1}` with Not Found.
         let by_id = build_media_selector_variables(MediaSelector::Id(42));
         assert_eq!(by_id.get("id").and_then(|v| v.as_i64()), Some(42));
         assert!(
@@ -1760,12 +1450,10 @@ mod tests {
         );
     }
 
-    /// The queries go out without their source indentation, and the
-    /// detail queries without `streamingEpisodes`, which nothing reads.
     /// Compacting joins the lines, so a quoted string would change and a
-    /// `#` comment would swallow the rest of the query. The batch keeps
-    /// its `perPage` tied to `ANILIST_BATCH_SIZE`, and every detail shape
-    /// asks for the same fields.
+    /// `#` comment would swallow the rest of the query. The detail queries
+    /// leave out `streamingEpisodes` (unread, and a third to a half of a
+    /// response) and share one field list.
     #[test]
     fn detail_queries_are_compact_and_lean() {
         for query in [
@@ -1863,8 +1551,6 @@ mod tests {
 
     #[test]
     fn search_cache_roundtrips_and_expires_on_ttl_mismatch() {
-        // We can't sleep for 60s in tests, but we can validate that distinct
-        // keys don't collide and that a put/get returns the same Vec.
         let key = normalize_search_key(false, "test query unique 1");
         let entries = vec![AnimeEntry {
             id: 42,
@@ -1886,19 +1572,12 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].id, 42);
 
-        // A different normalized key should miss.
         let other = normalize_search_key(false, "completely different");
         assert!(search_cache_get(&other).is_none());
     }
 
-    // ── parse_media_list_collection_lists / all_buckets_are_custom_lists ─
-
     #[test]
     fn parse_media_list_collection_drops_custom_buckets_keeps_status_buckets() {
-        // Per-entry customLists membership is read from the entry, so
-        // status buckets pass through; isCustomList: true buckets are
-        // skipped entirely to avoid double-counting an entry that
-        // appears in both its status bucket and a custom one.
         let lists = serde_json::json!([
             {
                 "isCustomList": false,
@@ -1945,9 +1624,6 @@ mod tests {
 
     #[test]
     fn parse_media_list_collection_handles_missing_optional_fields() {
-        // A real AL response omits `notes` for some entries and the
-        // `customLists` object can be missing entirely. Defaults must
-        // not panic or skip the entry.
         let lists = serde_json::json!([{
             "isCustomList": false,
             "entries": [{"mediaId": 7}]
@@ -1962,9 +1638,6 @@ mod tests {
 
     #[test]
     fn parse_media_list_collection_drops_entries_without_media_id() {
-        // A defensive write-side bug at AL would emit an entry with no
-        // mediaId. Our merge step keys on it; better to drop than to
-        // produce a 0-id row that later collides with everything.
         let lists = serde_json::json!([{
             "isCustomList": false,
             "entries": [
@@ -1979,17 +1652,11 @@ mod tests {
 
     #[test]
     fn all_buckets_are_custom_lists_returns_false_on_empty() {
-        // Empty `lists` is the "no buckets at all" case, NOT the
-        // schema-drift signal. Returning true here would fire the
-        // sanity warn for legitimate brand-new accounts.
         assert!(!all_buckets_are_custom_lists(&[]));
     }
 
     #[test]
     fn all_buckets_are_custom_lists_true_when_every_bucket_is_custom() {
-        // The signal the sanity warn fires for: AL ships a schema
-        // change where every bucket is `isCustomList: true` and our
-        // walker would silently produce empty syncs forever.
         let lists = serde_json::json!([
             {"isCustomList": true, "entries": []},
             {"isCustomList": true, "entries": []}
@@ -2000,7 +1667,6 @@ mod tests {
 
     #[test]
     fn extract_media_list_buckets_succeeds_for_populated_response() {
-        // The normal shape: lists array present and non-empty.
         let json = serde_json::json!({
             "data": {
                 "MediaListCollection": {
@@ -2017,9 +1683,6 @@ mod tests {
 
     #[test]
     fn extract_media_list_buckets_returns_empty_when_collection_is_null() {
-        // The empty-account shape: AL replies with MediaListCollection
-        // = null for accounts with zero anime entries. Should succeed
-        // with an empty lists array, not error.
         let json = serde_json::json!({
             "data": {
                 "MediaListCollection": null
@@ -2034,10 +1697,6 @@ mod tests {
 
     #[test]
     fn extract_media_list_buckets_returns_empty_when_lists_field_is_missing() {
-        // Defense-in-depth: a response with the wrapper present but
-        // `lists` missing should also degrade to empty rather than
-        // erroring. The sync's downstream code handles empty inputs
-        // safely already, so being lenient here is the right move.
         let json = serde_json::json!({
             "data": {
                 "MediaListCollection": {
@@ -2051,9 +1710,6 @@ mod tests {
 
     #[test]
     fn extract_media_list_buckets_errors_when_data_field_missing() {
-        // The malformed-response shape: `data` itself missing means
-        // something is genuinely wrong upstream (rare — GraphQL errors
-        // are caught earlier via the `errors[]` branch). Surface it.
         let json = serde_json::json!({});
         let err = extract_media_list_buckets(&json).unwrap_err();
         assert!(err.contains("missing data"), "got: {err}");
@@ -2061,7 +1717,6 @@ mod tests {
 
     #[test]
     fn all_buckets_are_custom_lists_false_when_any_bucket_is_status() {
-        // Mixed shape (today's reality) → no warn.
         let lists = serde_json::json!([
             {"isCustomList": false, "entries": []},
             {"isCustomList": true, "entries": []}
@@ -2072,9 +1727,6 @@ mod tests {
 
     #[test]
     fn parse_media_node_reads_is_adult_and_defaults_false() {
-        // Issue #219 — `isAdult` rides along with the detail fetch so
-        // the series row and the auto-search log can say why Nyaa
-        // returns nothing for a sukebei-only title.
         let adult = serde_json::json!({
             "id": 21521,
             "title": { "romaji": "Kowaremono: Risa THE ANIMATION" },
@@ -2105,10 +1757,8 @@ mod tests {
 
     #[test]
     fn the_detail_cache_stays_at_its_cap_when_batches_come_faster_than_it_expires() {
-        // A library sweep sends one 25-id batch after another, all well
-        // inside the TTL. Dropping one oldest entry per batch let the
-        // cache grow by 24 entries a batch, past a thousand on a big
-        // library, each with a description and streaming episodes.
+        // A sweep sends batch after batch inside the TTL. Each must trim
+        // back to the cap, not drop one entry.
         let base = parse_media_node(&serde_json::json!({
             "id": 1,
             "title": { "romaji": "Batch Entry" },

@@ -1,17 +1,6 @@
-//! Resource-tier endpoints for the Radarr shim (`/movie`,
-//! `/movie/{id}`, `/movie/lookup`, `/command`). Mirrors the Sonarr
-//! `series.rs` test layout — auth is exercised in `auth.rs`,
-//! system-tier shapes in `system.rs`, this file covers the
-//! Seerr-add-and-update flow.
-//!
-//! The lookup-by-title path goes out to AniList; covered (or not)
-//! at the integration level. What's covered here without network:
-//!
-//! * `/movie/lookup?term=tmdb:N` — empty anibridge → stub.
-//! * `/movie` (GET) — DB-only.
-//! * `/movie/{id}` — DB-only.
-//! * `/movie` (PUT) — monitor flip, DB-only.
-//! * `/command` — fire-and-forget canned response.
+//! The Radarr shim's `/movie`, `/movie/{id}`, `/movie/lookup` and
+//! `/command`, without network (the title lookup goes to AniList and is
+//! not covered here).
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -162,8 +151,7 @@ async fn get_movie_returns_payload_for_tracked_id() {
     let body = get_json(app, &format!("/radarr/api/v3/movie/{series_id}")).await;
     assert_eq!(body["title"], "Solo Movie");
     assert_eq!(body["id"], series_id);
-    // Radarr-shape invariants: both rating slots present, isAvailable
-    // populated, titleSlug uses the ryokan-{anilist} format.
+    // Both rating slots, isAvailable, and the `ryokan-{anilist}` slug.
     assert!(body["ratings"]["imdb"]["value"].is_f64());
     assert!(body["ratings"]["tmdb"]["value"].is_f64());
     assert!(body["isAvailable"].is_boolean());
@@ -202,9 +190,7 @@ async fn update_movie_flips_monitor_mode_to_none_when_unmonitored() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // The handler captures `s` before apply_monitor_mode runs, so
-    // the response reflects the prior state. The DB column is the
-    // ground truth — pin against it.
+    // The response shows the state before the write; check the row.
     let mode: String = sqlx::query_scalar("SELECT monitor_mode FROM series WHERE id = ?")
         .bind(series_id)
         .fetch_one(&db)
@@ -268,9 +254,8 @@ async fn update_movie_returns_404_for_unknown_id() {
 
 #[tokio::test]
 async fn command_movies_search_returns_queued_envelope() {
-    // Seerr fires `MoviesSearch` (note the plural) with a `movieIds`
-    // array; the handler spawns one auto-search per id and returns
-    // the queued envelope immediately.
+    // Seerr sends `MoviesSearch` (plural) with `movieIds`; the answer
+    // comes back at once with the searches queued.
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);

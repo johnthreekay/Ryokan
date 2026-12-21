@@ -1,11 +1,8 @@
-{# The Calendar toolbar's left group: back, Today, forward, then the
-   page's name, which is the days shown. The arrows come first so they
-   stay where they are while the name changes length. Each is a link to
-   the page's own address that swaps the grid; the handler sends this
-   group again with the grid (`oob`), since its addresses are the new
-   page's. Ids let htmx put the focus back on the button that was
-   pressed. Every press is in the grid's own queue and replaces what
-   is still out there (`hx-sync`), so the last one is what is shown. #}
+{# The Calendar toolbar's left group: back, Today, forward, then the page's
+   name. The arrows come first so they don't move when the name changes length.
+   The handler resends this group with the grid (`oob`), since its links are the
+   new page's. Ids let htmx put the focus back on the pressed button. `hx-sync`
+   replaces a press still in flight, so the last one wins. #}
 <div class="calendar-nav" id="calendar-nav"{% if oob %} hx-swap-oob="true"{% endif %}
      hx-target:inherited="#calendar-grid" hx-swap:inherited="innerHTML" hx-push-url:inherited="true"
      hx-sync:inherited="#calendar-grid:replace">

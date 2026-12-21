@@ -1,23 +1,19 @@
-//! The upgrade decision: is a candidate release allowed to replace the
-//! file already on disk for an episode?
+//! The upgrade decision: may a candidate release replace the file already
+//! on disk for an episode?
 //!
-//! One function, [`judge_upgrade`], mirrors the parts of Sonarr's
-//! decision engine that look at the existing file:
-//! `UpgradableSpecification.IsUpgradable` (quality, then revision, then
-//! Custom Format score, each gated by its cutoff), the RSS-only
-//! `ProperSpecification` (no revision upgrade for a file older than a
-//! week), and `AnimeVersionUpgradeSpecification` (a revision must come
-//! from the release group that made the file on disk). Ryokan's own
-//! "no non-BDMV to BDMV crossing" rule from [`super::is_valid_upgrade`]
-//! stays on top.
+//! [`judge_upgrade`] mirrors the parts of Sonarr's decision engine that look
+//! at the existing file: `UpgradableSpecification.IsUpgradable` (quality,
+//! then revision, then Custom Format score, each gated by its cutoff), the
+//! RSS-only `ProperSpecification` (no revision upgrade for a file older
+//! than a week) and `AnimeVersionUpgradeSpecification` (a revision must
+//! come from the file's own group). Ryokan's no-BDMV-crossing rule
+//! ([`super::is_valid_upgrade`]) sits on top.
 //!
-//! Every automatic path that can replace a file goes through here: the
-//! RSS gate (`rss::episode_is_upgradeable`), the upgrade sweep
-//! (`services::upgrade`), and the manual-import preview's
-//! would-replace outcome. The import asks again for a grab Ryokan
-//! chose itself (`post_processing::automatic_replacement_refusal`):
-//! the file on disk can be a different one by the time the download
-//! finishes. A release a person picked is not judged there.
+//! Every automatic path that can replace a file asks here, and the import
+//! asks again for a grab Ryokan chose itself
+//! (`post_processing::automatic_replacement_refusal`), since the file on
+//! disk can change before the download finishes. A release a person picked
+//! is not judged.
 
 use super::{ClassificationResult, Resolution, Source};
 use crate::models::config::Config;
@@ -114,11 +110,9 @@ pub struct ExistingFile<'a> {
     /// grab), never from the renamed library file.
     pub revision: ReleaseRevision,
     pub release_group: &'a str,
-    /// Custom Format total for the release that produced the file.
-    /// `None` when there is no release record to score (a file with no
-    /// tag row): the renamed library file is not a release title, and
-    /// scoring it would make every pre-Ryokan file look like a
-    /// score-upgrade target.
+    /// Custom Format total for the release that produced the file. `None`
+    /// with no release record (no tag row): scoring the renamed library file
+    /// would make every pre-Ryokan file a score-upgrade target.
     pub cf_score: Option<i32>,
     /// Age of the file for the RSS revision window. `None` when the
     /// caller has no file date (the manual-import preview).
@@ -166,7 +160,7 @@ pub enum UpgradeRejection {
     /// The file is pinned (`manual_override`): nothing automatic
     /// replaces it.
     Pinned,
-    /// The file holds episodes the release does not cover (issue #246).
+    /// The file holds episodes the release does not cover.
     SpanNotCovered,
     /// The file is tagged with a season that may be the series' or
     /// another's (`services::own_season`), and the import leaves it

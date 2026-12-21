@@ -1,19 +1,6 @@
-//! Issue #28 — `set_seed_rules` wire shape against
-//! `/api/v2/torrents/setShareLimits`.
-//!
-//! The endpoint takes form fields:
-//!   * `hashes` — comma-separated lowercase hex
-//!   * `ratioLimit` — float (`-2` use global, `-1` no limit, value
-//!     = override)
-//!   * `seedingTimeLimit` — int minutes (same convention)
-//!   * `inactiveSeedingTimeLimit` — int minutes (`-2` use global)
-//!   * `shareLimitAction`, `shareLimitsMode` — `Default`; required by
-//!     qBittorrent 5.3 (Web API 2.16), which answers 400 without them
-//!
-//! Tests pin the `None` → `-2` (defer-to-global) translation and
-//! confirm both fields ride through the same form post. Before #228
-//! the impl sent `-1`, qBit's "no limit", which silently disabled the
-//! global limits on every dimension an indexer left unset.
+//! `set_seed_rules` through `/api/v2/torrents/setShareLimits`: a `None`
+//! limit goes as `-2` (the global limit), never `-1` (no limit), which
+//! would switch off the user's global limits.
 
 use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -31,8 +18,8 @@ fn in_session() -> ResponseTemplate {
     ))
 }
 
-/// A fixture whose qBittorrent already holds the torrent, which is what
-/// the limits are waited for before they are sent.
+/// A fixture whose qBittorrent already holds the torrent, so the limits
+/// are sent without waiting.
 async fn new_fixture() -> (MockServer, QbitClient) {
     let (server, client) = bare_fixture().await;
     Mock::given(method("GET"))
@@ -46,13 +33,8 @@ async fn new_fixture() -> (MockServer, QbitClient) {
 
 #[tokio::test]
 async fn seed_rules_with_ratio_only_passes_minus_two_for_time() {
-    // `None` translates to `-2` (use the global limit), NOT to
-    // omitted and NOT to `-1` (no limit). Pin both the path + the
-    // form contents.
     let (server, client) = new_fixture().await;
-    // Note: 2.0_f64.to_string() = "2" (no trailing decimal). qBit
-    // accepts both "2" and "2.0" — the wire shape Ryokan emits is
-    // the integer-style form when the float has no fractional part.
+    // A whole ratio goes out as "2", not "2.0".
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/setShareLimits"))
         .and(body_string_contains(format!("hashes={}", HASH)))
@@ -98,7 +80,6 @@ async fn seed_rules_with_both_fields_sends_both_to_qbit() {
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/setShareLimits"))
-        // 1.5 keeps the decimal (it's not whole).
         .and(body_string_contains("ratioLimit=1.5"))
         .and(body_string_contains("seedingTimeLimit=60"))
         .respond_with(ResponseTemplate::new(200))
@@ -138,11 +119,9 @@ async fn seed_rules_failure_status_surfaces_as_err() {
 
 #[tokio::test]
 async fn seed_rules_send_the_two_parameters_qbittorrent_5_3_requires() {
-    // Found against a real qBittorrent 5.3.0: without `shareLimitAction`
-    // and `shareLimitsMode` the call is a 400 ("Missing required
-    // parameters"), so no limit was ever set. `Default` keeps what the
-    // client is set to do; the mock here answers the way 5.3 does when
-    // either is missing.
+    // qBittorrent 5.3.0 answers 400 "Missing required parameters"
+    // without `shareLimitAction` and `shareLimitsMode`; the mock does
+    // the same.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/setShareLimits"))
@@ -176,11 +155,9 @@ async fn seed_rules_send_the_two_parameters_qbittorrent_5_3_requires() {
 #[tokio::test]
 async fn seed_rules_wait_for_the_torrent_to_be_in_the_session() {
     // `torrents/add` answers before the torrent is in the session, and
-    // `setShareLimits` for a hash the session does not hold is a 200
-    // that changes nothing: a straight grab's limits went nowhere
-    // (found against a real qBittorrent 5.3.0). The first two lookups
-    // here find nothing, as right after an add, and the limits are
-    // sent only once the third finds the torrent.
+    // `setShareLimits` for a hash the session doesn't hold is a 200 that
+    // changes nothing (qBittorrent 5.3.0). The first two lookups find
+    // nothing; the limits go only once the third finds the torrent.
     let (server, client) = bare_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
@@ -218,8 +195,7 @@ async fn seed_rules_wait_for_the_torrent_to_be_in_the_session() {
 
 #[tokio::test]
 async fn seed_rules_say_so_when_the_torrent_never_appears() {
-    // Not a silent success: the caller logs it, and nothing is sent
-    // for a torrent the session does not hold.
+    // An error the caller logs, and nothing sent.
     let (server, client) = bare_fixture().await;
     let client = client.with_session_wait(std::time::Duration::from_millis(300));
     Mock::given(method("GET"))

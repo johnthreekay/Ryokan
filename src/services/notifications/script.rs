@@ -1,50 +1,34 @@
-//! Custom script provider (#288): run a program when an event fires,
-//! the way Sonarr's Custom Script connection does.
+//! Custom script provider: run a program when an event fires, like
+//! Sonarr's Custom Script connection.
 //!
-//! ## What runs
-//!
+//! What runs:
 //! The saved path, directly: no shell, no arguments, stdin closed, the
-//! script's own folder as the working directory. The event arrives as
-//! environment variables, `ryokan_eventtype` plus one `ryokan_<field>`
-//! per field of the event (`ryokan_dest_path`, `ryokan_series_title`,
-//! ...). Lower case because Sonarr's own `Sonarr_*` names reach a
-//! script lower-cased on Linux, and a script ported from there already
-//! reads them that way.
+//! script's folder as the working directory. The event arrives as
+//! `ryokan_eventtype` plus one `ryokan_<field>` per event field. Lower
+//! case because Sonarr's `Sonarr_*` names reach a script lower-cased on
+//! Linux, so a ported script already reads them that way.
 //!
-//! ## Why a queue
+//! Why a queue:
+//! The dispatcher gives a provider five seconds and a re-encode takes
+//! minutes, so `send` only queues; one worker runs scripts one at a
+//! time, so a pack's twenty imports don't start twenty encoders. The
+//! queue is process-wide because provider objects are rebuilt on every
+//! settings save, and a queue inside one would drop its waiting runs.
 //!
-//! The dispatcher gives a provider five seconds, and a script that
-//! re-encodes a file takes minutes. `send` therefore only queues the
-//! run; one worker runs the queue one script at a time, so a pack's
-//! twenty imports do not start twenty encoders. The queue is
-//! process-wide and not owned by a provider, because the provider
-//! objects are rebuilt on every settings save and a queue inside one
-//! would drop its waiting runs with it.
-//!
-//! ## Guards
-//!
-//! Running a program as Ryokan's user is the feature, and it is on by
-//! default, as in Sonarr. What stands between a logged-in session and
-//! an arbitrary command is narrower than a switch:
-//!
-//! * `RYOKAN_CUSTOM_SCRIPTS=0` turns the whole kind off ([`enabled`]).
-//! * No arguments, so a system binary cannot be pointed at anything.
-//! * The path must be absolute, a regular file, and executable for
-//!   Ryokan's user.
-//! * Not in a system folder (Sonarr's list, [`SYSTEM_FOLDERS`]).
-//! * Not a file that came from a download, as far as Ryokan can tell:
-//!   nothing under the media root, the recycle bin, a download client's
-//!   configured download path, or the content of any grab on record.
-//!
-//! The path is checked on save and again before every run: the file can
-//! change in between. A run also reads its provider's row again, so
-//! deleting, disabling or re-pointing a provider takes effect on the
-//! runs still waiting in the queue.
+//! Guards:
+//! On by default, as in Sonarr. `RYOKAN_CUSTOM_SCRIPTS=0` turns the kind
+//! off ([`enabled`]). Otherwise the path must be absolute, a regular
+//! file executable for Ryokan's user, outside [`SYSTEM_FOLDERS`], and
+//! not from a download as far as Ryokan can tell (media root, recycle
+//! bin, a client's download path, a grab's content). It is checked on
+//! save and before every run, and a run reads its provider's row again,
+//! so deleting, disabling or re-pointing a provider reaches runs still
+//! waiting.
 //!
 //! None of this is a security boundary. The executable bit is not one
 //! (libtorrent sets it for a file its torrent marks executable), and a
-//! download folder Ryokan was never told about is not on the list. What
-//! keeps a stranger from running a program is the login, as in Sonarr.
+//! download folder Ryokan was never told about passes. What keeps a
+//! stranger out is the login, as in Sonarr.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -70,9 +54,8 @@ pub const DEFAULT_TIMEOUT_MINUTES: u64 = 30;
 /// The longest limit the form accepts: a day.
 pub const MAX_TIMEOUT_MINUTES: u64 = 24 * 60;
 
-/// The Settings Test button's own limit. A test is `ryokan_eventtype=
-/// Test` and nothing to work on, so a script that is still going after
-/// this is waiting on something.
+/// The Settings Test button's limit. A test has nothing to work on, so
+/// a script still going after this is stuck.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs waiting behind the one in progress. An import of a long series
@@ -98,9 +81,8 @@ const ENV_VALUE_MAX_BYTES: usize = 32 * 1024;
 /// keep the run open until that job ends.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
-/// Sonarr's `SystemFolders` for Linux and macOS (its Custom Script
-/// settings refuse a path equal to or under one). A script that is
-/// really `/sbin/reboot` needs no arguments to do harm.
+/// Sonarr's `SystemFolders` for Linux and macOS: no script path equal
+/// to or under one. `/sbin/reboot` needs no arguments to do harm.
 pub const SYSTEM_FOLDERS: &[&str] = &[
     "/bin",
     "/boot",
@@ -118,11 +100,8 @@ pub const SYSTEM_FOLDERS: &[&str] = &[
 
 /// `RYOKAN_CUSTOM_SCRIPTS` as (scripts allowed, startup warning).
 ///
-/// Unset or blank is on, the default. A value that is not a yes or a no
-/// turns scripts off, with a warning: someone who set the variable was
-/// reaching for the switch, and off is the reading that cannot run
-/// anything they did not mean to (`RYOKAN_HOST_CHECK` fails closed the
-/// same way).
+/// Unset or blank is on. Anything that is not a yes or a no turns
+/// scripts off with a warning: fail closed, like `RYOKAN_HOST_CHECK`.
 fn read_switch(raw: Option<&str>) -> (bool, Option<String>) {
     let value = raw.unwrap_or("").trim().to_ascii_lowercase();
     match value.as_str() {
@@ -148,9 +127,9 @@ static SWITCH: LazyLock<bool> = LazyLock::new(|| {
     on
 });
 
-/// Whether custom scripts may run in this process. Read from the
-/// environment once, so nothing in the UI can turn it back on.
-/// `main.rs` forces it at startup, which is when it logs.
+/// Whether custom scripts may run. Read from the environment once, so
+/// nothing in the UI can turn it on. `main.rs` forces it at startup,
+/// which is when it logs.
 pub fn enabled() -> bool {
     *SWITCH
 }
@@ -200,8 +179,8 @@ pub struct PathPolicy {
 }
 
 impl PathPolicy {
-    /// `Err` when the settings cannot be read. Read as "no folders",
-    /// a failed query would switch the folder rules off.
+    /// `Err` when the settings can't be read: read as "no folders", a
+    /// failed query would switch the folder rules off.
     pub async fn load(db: &SqlitePool) -> Result<Self, String> {
         let unreadable = |e: sqlx::Error| {
             format!("Ryokan couldn't read its settings to check the script path: {e}")
@@ -226,11 +205,8 @@ impl PathPolicy {
 }
 
 /// `path` resolved, when it names a program this install will run. The
-/// message is shown on the Notifications page and written to the log.
-///
-/// The folder rules are applied to the path as typed and as resolved,
-/// so a link elsewhere into `/usr/bin` or the library is refused like
-/// the file it points at.
+/// `Err` text is shown on the page. Folder rules apply to the path as
+/// typed and as resolved, so a link into `/usr/bin` is refused too.
 pub fn validate_path(path: &str, policy: &PathPolicy) -> Result<PathBuf, String> {
     let typed = path.trim();
     if typed.is_empty() {
@@ -314,10 +290,9 @@ fn io_reason(e: &std::io::Error) -> String {
     }
 }
 
-/// Everything a save, a test and a run check about the path:
-/// [`validate_path`] against the folders the settings name (off the
-/// async workers: it stats the file, which can sit on a network mount),
-/// then the grabs on record.
+/// The full path check for a save, a test and a run: [`validate_path`]
+/// (off the async workers, since it stats a file that may be on a
+/// network mount), then the grabs on record.
 pub async fn check_path(db: &SqlitePool, path: &str) -> Result<PathBuf, String> {
     let policy = PathPolicy::load(db).await?;
     let typed = path.trim().to_string();
@@ -337,10 +312,9 @@ pub async fn check_path(db: &SqlitePool, path: &str) -> Result<PathBuf, String> 
     Ok(resolved)
 }
 
-/// Whether `path` is, or is inside, the content of a grab on record
-/// (the path its client reported once it finished). This is what covers
-/// a download folder the settings do not name: the library's hardlinked
-/// twin of an imported file sits there, outside the media root.
+/// Whether `path` is, or is inside, a grab's recorded content path.
+/// This covers a download folder the settings don't name, where the
+/// hardlinked twin of a library file sits.
 async fn is_grabbed_content(db: &SqlitePool, path: &str) -> Result<bool, String> {
     sqlx::query_scalar::<_, i64>(
         "SELECT 1 FROM grabbed_torrents
@@ -360,11 +334,10 @@ async fn is_grabbed_content(db: &SqlitePool, path: &str) -> Result<bool, String>
 
 // ── Environment ────────────────────────────────────────────────────────────
 
-/// The variables a run for `event` gets: `ryokan_eventtype`, then one
-/// `ryokan_<field>` per field of the event's data. A missing value is
-/// an empty variable, never an unset one, so a script under `set -u`
-/// can read every field of its event. A list is joined with `|`, as
-/// Sonarr joins its own.
+/// `ryokan_eventtype`, then one `ryokan_<field>` per field of the
+/// event's data. A missing value is an empty variable, never unset, so a
+/// script under `set -u` can read every field. A list is joined with
+/// `|`, as in Sonarr.
 pub fn event_env(event: &NotificationEvent) -> Vec<(String, String)> {
     let mut env = vec![("ryokan_eventtype".to_string(), event.kind().to_string())];
     let data = serde_json::to_value(event)
@@ -605,12 +578,10 @@ async fn group_gone_by(group: Option<u32>, deadline: Instant) -> bool {
     }
 }
 
-/// Collect the group's exited members that are Ryokan's own children.
-/// They are only when Ryokan is the container's first process with no
-/// init above it: what a script leaves behind is then handed to Ryokan,
-/// and would stay in the process table as a zombie (and keep the group
-/// looking alive) until something waited for it. Anywhere else there
-/// is nothing to collect and this returns at once.
+/// Collect the group's exited members that are Ryokan's own children,
+/// which happens only when Ryokan is a container's PID 1 with no init:
+/// orphans are then handed to Ryokan and would stay as zombies, keeping
+/// the group looking alive. Elsewhere this returns at once.
 fn reap_orphans(pgid: i32) {
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     let group = nix::unistd::Pid::from_raw(-pgid);
@@ -674,9 +645,8 @@ impl Tail {
 
 // ── The queue ──────────────────────────────────────────────────────────────
 
-/// One queued run. It carries its own database handle so the worker
-/// logs where the event came from, and the provider's id rather than
-/// its settings: the row is read again when the run comes up.
+/// One queued run. Carries the provider's id, not its settings: the row
+/// is read again when the run comes up.
 pub struct Job {
     pub db: SqlitePool,
     pub provider_id: i64,
@@ -766,10 +736,9 @@ enum NotRun {
     Refused(String),
 }
 
-/// The provider's settings as they are now. A pack queues a run per
-/// file; deleting or disabling the provider, unticking the event or
-/// saving another path has to reach the runs still waiting, or the
-/// only way to stop a misbehaving script would be a restart.
+/// The provider's settings as they are now, so deleting, disabling,
+/// unticking or re-pointing it reaches the runs still waiting. Otherwise
+/// only a restart would stop a misbehaving script's queued runs.
 async fn current_config(job: &Job) -> Result<ScriptConfig, NotRun> {
     let row = super::store::get_provider(&job.db, job.provider_id)
         .await
@@ -883,10 +852,8 @@ pub struct ScriptProvider {
 }
 
 impl ScriptProvider {
-    /// From a `notification_providers` row. Only the config's shape is
-    /// checked here; the file itself is checked before each run, so a
-    /// script that is missing while Ryokan starts is not dropped for
-    /// good.
+    /// Checks only the config's shape. The file is checked before each
+    /// run, so a script missing at startup is not dropped for good.
     pub fn from_row(
         id: i64,
         name: String,

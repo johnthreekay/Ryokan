@@ -58,12 +58,11 @@ use Tier::{Marker, NamesFully, NamesMore, Structure};
 /// `(franchise, target AniList id, title, expected)`. Titles are from
 /// the AnimeTosho corpus unless the row's comment says otherwise.
 const CASES: &[(&str, i64, &str, Expect)] = &[
-    // #300: the franchise title alone is the 2012 series' name.
-    // (The issue's title.)
+    // The franchise title alone is the 2012 series' name. (Constructed.)
     (
         "jojo",
         210482,
-        "[RH] JoJo no Kimyou na Bouken - 01-03 [1080p]",
+        "[Group] JoJo no Kimyou na Bouken - 01-03 [1080p]",
         Rival(NamesFully, 14719),
     ),
     // TVDB's season 6 and the TVDB show's first year are Steel Ball Run's.
@@ -80,11 +79,10 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         Target,
     ),
     // The sequel's subtitle names more than the first season's name.
-    // (Constructed: SubsPlease's shape for the sequel.)
     (
         "jujutsu-kaisen",
         113415,
-        "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p) [ABCD1234].mkv",
+        "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08 [1080p CR WEB-DL AVC AAC][MultiSub][96DFDC37]",
         Rival(NamesMore, 172463),
     ),
     (
@@ -93,23 +91,23 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "JUJUTSU KAISEN S03E08 Tokyo Colony No 1-Part 2 1080p CR WEB-DL AAC2.0 H 264-VARYG (Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen, Multi-Subs)",
         Rival(Structure, 172463),
     ),
-    // The gate's old sibling-overlap cases, now identify's.
+    // Sibling-overlap cases. (Constructed.)
     (
         "jujutsu-kaisen",
         113415,
-        "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 [1080p CR WEBRip HEVC AAC].mkv",
+        "[Group] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 [1080p CR WEBRip HEVC AAC].mkv",
         Rival(NamesMore, 172463),
     ),
     (
         "jujutsu-kaisen",
         113415,
-        "[Erai-raws] Jujutsu Kaisen - 06 [1080p].mkv",
+        "[Group] Jujutsu Kaisen - 06 [1080p].mkv",
         Target,
     ),
     (
         "jujutsu-kaisen",
         172463,
-        "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 [1080p].mkv",
+        "[Group] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 [1080p].mkv",
         Target,
     ),
     // 24 + 23 episodes before it: 56 is the third season's ninth.
@@ -172,17 +170,17 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
     // The first two seasons' names differ by a question mark, and the
     // third's (`Kaguya-sama wa Kokurasetai: Ultra Romantic`) leaves the
     // fewest words unsaid, so it is the closest of the ties.
-    // (Constructed: HorribleSubs' shape.)
+    // (Constructed.)
     (
         "kaguya-sama",
         112641,
-        "[HorribleSubs] Kaguya-sama wa Kokurasetai - 05 [1080p].mkv",
+        "[Group] Kaguya-sama wa Kokurasetai - 05 [1080p].mkv",
         Ambiguous(125367),
     ),
     (
         "kaguya-sama",
         101921,
-        "[HorribleSubs] Kaguya-sama wa Kokurasetai - 05 [1080p].mkv",
+        "[Group] Kaguya-sama wa Kokurasetai - 05 [1080p].mkv",
         Ambiguous(125367),
     ),
     // Part 2 is named only by its marker, which the title doesn't state.
@@ -203,7 +201,7 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
     (
         "kaguya-sama",
         101921,
-        "[Furretar] 中台粤配 - 辉夜姬想让人告白 天才们的恋爱头脑战 (Kaguya-sama wa Kokurasetai) (Season 1-3) (Mandarin Chinese Mainland + Taiwanese + Cantonese Dub) (Matching Soft Subs)",
+        "[Furretar] 中台粤配 - 辉夜姬想让人告白 天才们的恋爱头脑战 (Kaguya-sama wa Kokurasetai) (Season 1-3) (Mandarin Chinese Mainland + Taiwanese + Cantonese Dub) (Matching Soft Subs) [國語][粵語][国语][CHS][簡字][中文配音][中配版] (輝夜姬想讓人告白～天才們的戀愛頭腦戰～) (Love is War)",
         Spans,
     ),
     (

@@ -1,7 +1,5 @@
-//! Grab handlers for interactive + batch search results. Reach into
-//! the auto-expand pipeline (`auto_expand_library_from_pack`) when a
-//! batch grab lands so per-file routing works the same as the
-//! auto-search batch path.
+//! Grab handlers for interactive episode and batch search results. A
+//! batch grab runs the same auto-expand as the auto-search batch path.
 
 use axum::{
     extract::{Path, State},
@@ -21,14 +19,10 @@ use super::auto_search::auto_expand_library_from_pack;
 /// already, asked before the client is. `Err` (409) when it is another
 /// series' download: the client is then asked for nothing.
 ///
-/// The refusal used to come after the add. Both handlers below add
-/// selectively for a series that has a part or subtitle of its own, and
-/// a selective add of a torrent that is there with every file wanted
-/// sets every file its pick leaves out to skip. So a grab answered with
-/// "already downloading for another series" had by then narrowed that
-/// series' pack to this one's files. For the series' own download the
-/// add narrows nothing either: what the first grab chose, and what a
-/// pack routes to sibling series, stays wanted.
+/// It must come before the add: a selective add of a torrent already
+/// there sets every file its pick leaves out to skip, narrowing the
+/// other series' pack. The series' own download is added plainly, so
+/// what the first grab chose stays wanted.
 ///
 /// A row written ahead (`ahead.id()`) is this request's own: no other
 /// grab holds the release.
@@ -51,14 +45,23 @@ async fn joins_own_download(
     }
 }
 
-/// Grab a specific batch release chosen from interactive batch search.
-///
-/// Mirrors `grab_interactive_result` but without an episode number —
-/// batches cover a range of episodes — the episode list is resolved
-/// from the release title via [`grab_episode_list`] at grab time
-/// so per-episode `episode_tags::record_grab` writes land immediately
-/// and the UI shows the batch's quality tier without waiting on
-/// post-processing.
+/// The URL a grab sends its client: the release's `.torrent` link when
+/// the grab narrows the release to some of its files, since the file
+/// carries its file list (a magnet waits on peers for it, and the
+/// narrowing gives up after 10 s), else the URL the page sent, which is
+/// the magnet first. Auto-search picks the same way. Every other grab
+/// keeps the magnet, which works even when the client cannot reach the
+/// download link.
+fn grab_url(url: String, torrent: &str, narrows: bool) -> String {
+    match torrent.trim() {
+        t if narrows && !t.is_empty() => t.to_string(),
+        _ => url,
+    }
+}
+
+/// Grab a batch release chosen from interactive batch search. The episode
+/// list comes from the release title ([`grab_episode_list`]), so the tag
+/// rows are written at grab time rather than at import.
 #[utoipa::path(
     post,
     path = "/api/series/{anilist_id}/grab-batch",
@@ -97,16 +100,11 @@ pub async fn grab_batch_result(
         ))?,
     };
     let size_bytes = body["size_bytes"].as_i64().unwrap_or(0);
-    // A pack the batch list offered although its title names nothing of
-    // what it holds (`data-unnumbered`; it reaches this endpoint only
-    // when the picker could not open, a result with no info-hash). Its
-    // episodes are unknown until its files are read, so none are
-    // recorded here: a lone movie file must not be filed as the series.
+    // A pack whose title names no episodes (`data-unnumbered`; it reaches
+    // this endpoint only when the picker could not open). No episodes are
+    // recorded: a lone movie file must not be filed as the series.
     let unnumbered = body["unnumbered"].as_bool().unwrap_or(false);
-    // Multi-client routing — the search-result row carries `indexer_id`
-    // (None for Nyaa-direct, Some for torznab/newznab fan-out). The
-    // frontend round-trips it on grab so the dispatch routes through
-    // the indexer's pin (or Nyaa pin for Nyaa-direct).
+    // `None` for a Nyaa result: routes to the Nyaa card's client.
     let indexer_id: Option<i64> = body["indexer_id"].as_i64();
 
     if url.is_empty() {
@@ -133,25 +131,18 @@ pub async fn grab_batch_result(
         "Download client not configured".to_string(),
     ))?;
 
-    // Same selective-file path as `grab_interactive_result`: narrow
-    // a megapack to just the target if it has its own subtitle or
-    // part number. Franchise roots (JoJo S1) deliberately fall
-    // through so the multi-series auto-expand path below can route
-    // each sibling's files into its own library entry instead.
+    // Narrow a megapack to the target when it has its own subtitle or part
+    // number. A franchise root (JoJo S1) has none and falls through to
+    // the auto-expand below, which routes each sibling's files.
     let wants_selective =
         !info_hash.is_empty() && auto_search::has_selective_discriminator(&detail);
-    // `effective_hash` is the id Ryokan persists on `grabbed_torrents.hash`
-    // and uses to reconcile the grab against the client's later state. For
-    // BT clients it equals the precomputed v1 infohash from the magnet/.torrent
-    // URL (default `add_torrent_returning_id` impl echoes it back). For SAB it
-    // becomes the `nzo_id` returned from `mode=addurl`, which is the only id
-    // SAB lets you key queue/history ops by — without this capture, SAB grabs
-    // got `hash=""` persisted, the episode-progress poller never matched them
-    // in `list_scoped`, and after 30s the reconcile loop marked them removed.
-    // The row first, then the client (`AheadGrab`): a process that dies
-    // between the two leaves a grab that is found again, not a download
-    // nobody knows about. The client call is wrapped so that every way
-    // it can fail ends in one place, where the row is taken back.
+    let url = grab_url(url, body["torrent"].as_str().unwrap_or(""), wants_selective);
+    // `effective_hash` (below) is the id stored on the grab row: the info
+    // hash for a BT client, SABnzbd's `nzo_id` (the only id its queue and
+    // history take). Without it a SAB grab is stored with an empty hash and
+    // reconciled away as removed.
+    // The row first, then the client (`AheadGrab`). Every way the client
+    // call can fail ends in one place, where the row is taken back.
     let ahead = match series_id {
         Some(sid) => {
             crate::models::grabbed_torrents::AheadGrab::write(
@@ -189,15 +180,8 @@ pub async fn grab_batch_result(
                 .add_torrent_with_file_filter(&url, &info_hash, &mut pick)
                 .await
             {
-                // Selective branch echoes the precomputed info_hash since
-                // `add_torrent_with_file_filter` doesn't return an id. SAB's
-                // file-filter impl no-ops the filter and returns FullDownload,
-                // so SAB grabs that route through here keep the v1 picker-path
-                // limitation (documented in services/download_client/sabnzbd/mod.rs).
-                // Practically rare — SAB grabs require info_hash to be empty
-                // (NZBs have no infohash), and `wants_selective` requires
-                // info_hash to be non-empty, so this branch shouldn't fire for
-                // SAB in the first place.
+                // No id comes back from a filtered add; the info hash
+                // stands. NZBs have no info hash and never take this branch.
                 Ok(crate::services::download_client::SelectiveOutcome::Filtered(kept)) => {
                     (Some(kept), info_hash.clone())
                 }
@@ -239,9 +223,7 @@ pub async fn grab_batch_result(
         }
     };
 
-    // Classify so the log line carries the actual quality tier. Pass the
-    // chosen release as a batch in NyaaContext (Layer 4 uses this for the
-    // finished-series BluRay rule).
+    // Classified as a batch: the finished-series BluRay rule reads it.
     let classification = crate::services::source::classify_release(
         &state.db,
         &title,
@@ -278,12 +260,8 @@ pub async fn grab_batch_result(
     .await;
 
     if let Some(sid) = series_id {
-        // Parse episode list from the batch title so every covered
-        // episode gets a per-episode `episode_quality_tags` row at
-        // grab time. Same reasoning as in `search_batch_releases` —
-        // without this, batch grabs leave every episode showing
-        // UNKNOWN in the UI, and with post-processing disabled the
-        // rows never get created at all.
+        // Every covered episode gets its tag row at grab time; with
+        // post-processing off nothing else would write them.
         let ep_nums = grab_episode_list(
             &title,
             &GrabSeries::load(&state.db, sid)
@@ -327,9 +305,7 @@ pub async fn grab_batch_result(
                 Some(dispatch_client_id),
             )
             .await;
-            // The source indexer's seed rules, as on every grab path:
-            // a release picked by hand is added to the same tracker's
-            // account as one grabbed automatically.
+            // The source indexer's seed rules, as on every grab path.
             crate::services::download_client::stamp_seed_rules(
                 &state.db,
                 &*qbit,
@@ -338,9 +314,7 @@ pub async fn grab_batch_result(
                 indexer_id,
             )
             .await;
-            // Issue #118 — fire `Grabbed` for the interactive batch
-            // path. Episode number is the lowest in the parsed range
-            // (matches the existing single-i32 contract on the event).
+            // The event carries one episode: the lowest of the range.
             let indexer =
                 crate::services::notifications::resolve_indexer_name(&state, indexer_id).await;
             crate::services::notifications::emit_grabbed(
@@ -367,26 +341,16 @@ pub async fn grab_batch_result(
             )
             .await;
         }
-        // Phase 2 sibling auto-expand. Skip when selective narrowing
-        // successfully applied — the user picked a specific sibling
-        // (e.g. Stardust Crusaders) out of a megapack and the other
-        // siblings' files are marked priority=0 in qBit and won't
-        // land. Creating library entries for them would leave ghost
-        // rows with no imported files. The `selective_outcome.is_none()
-        // && wants_selective` fallback (filter timed out → full
-        // download) still auto-expands because the whole pack is
-        // actually downloading.
+        // Auto-expand to sibling series, but not after a selective add
+        // narrowed the pack: the siblings' files are skipped and would
+        // leave library rows with no files. A selective add that fell
+        // back to the full pack still expands.
         let selective_narrowed = wants_selective && selective_outcome.is_some();
         if !selective_narrowed && let Some(grab_id) = grab_id {
-            // Fire-and-forget so the HTTP handler doesn't block
-            // up to ~60s on qBit metadata discovery. See the
-            // matching spawn in `run_auto_search_targets_with_upgrades`.
+            // Spawned: the metadata wait can take minutes.
             let db_task = state.db.clone();
             let qbit_task = qbit.clone();
-            // `effective_hash` (the SAB nzo_id or the BT infohash)
-            // is what `get_files` keys off in the auto-expand path
-            // — passing the original BT-shape `info_hash` would be
-            // empty for SAB grabs and miss the file list entirely.
+            // The client's id, not `info_hash`, which is empty for SAB.
             let info_hash_task = effective_hash.clone();
             let detail_task = detail.clone();
             let title_task = title.clone();
@@ -461,15 +425,10 @@ pub async fn grab_interactive_result(
         ))?,
     };
     let size_bytes = body["size_bytes"].as_i64().unwrap_or(0);
-    // Multi-client routing — the search-result row carries `indexer_id`
-    // (None for Nyaa-direct, Some for torznab/newznab fan-out). The
-    // frontend round-trips it on grab so the dispatch routes through
-    // the indexer's pin (or Nyaa pin for Nyaa-direct).
+    // `None` for a Nyaa result: routes to the Nyaa card's client.
     let indexer_id: Option<i64> = body["indexer_id"].as_i64();
-    // Misgrab guardrails: the interactive table round-trips the match
-    // provenance the search stamped on the row so the grab history and
-    // the log say how this release matched. Absent or malformed means
-    // an older page or a hand-built request; the grab still proceeds.
+    // The match provenance the search stamped on the row, for the grab
+    // history and the log. Absent or malformed, the grab still proceeds.
     let match_provenance: Option<auto_search::MatchProvenance> =
         serde_json::from_value(body["match_provenance"].clone()).ok();
 
@@ -497,22 +456,14 @@ pub async fn grab_interactive_result(
         "Download client not configured".to_string(),
     ))?;
 
-    // If the target is a multi-part entry ("Kizumonogatari II") OR a
-    // subtitled season of a franchise ("Stardust Crusaders"), try the
-    // selective-file download path so a megapack release only pulls
-    // the files the user is tracking. Franchise roots without their
-    // own subtitle return `false` here and fall through to the plain
-    // `add_torrent` path — interactive single-episode grabs don't
-    // auto-expand the library (that's `grab_batch_result`'s job).
+    // A multi-part entry ("Kizumonogatari II") or a subtitled season
+    // ("Stardust Crusaders") takes only its files from a megapack. A
+    // single-episode grab never auto-expands.
     let wants_selective =
         !info_hash.is_empty() && auto_search::has_selective_discriminator(&detail);
-    // See `grab_batch_result` above for why `add_torrent_returning_id`
-    // matters. Same SAB-nzo_id capture rationale applies to the
-    // single-episode interactive grab path.
-    // The row first, then the client (`AheadGrab`): a process that dies
-    // between the two leaves a grab that is found again, not a download
-    // nobody knows about. The client call is wrapped so that every way
-    // it can fail ends in one place, where the row is taken back.
+    let url = grab_url(url, body["torrent"].as_str().unwrap_or(""), wants_selective);
+    // The row first, then the client (`AheadGrab`), as in
+    // `grab_batch_result`.
     let ahead = match series_id {
         Some(sid) => {
             crate::models::grabbed_torrents::AheadGrab::write(
@@ -591,11 +542,8 @@ pub async fn grab_interactive_result(
         }
     };
 
-    // Interactive grab: the frontend doesn't currently round-trip the Nyaa
-    // view URL, so Layer 2 is skipped here. These grabs are user-initiated
-    // and rarely land on the ambiguous tail that Layer 2 targets anyway.
-    // Layer 4 still runs when we have a tracked series — it's a pure
-    // function with no round-trip cost.
+    // No Nyaa view URL comes with the request, so the description layer
+    // is skipped; the series layer runs for a library series.
     let series_ctx = tracked_row
         .as_ref()
         .map(|s| crate::services::source::SeriesContext {
@@ -632,12 +580,9 @@ pub async fn grab_interactive_result(
     .await;
 
     if let Some(sid) = series_id {
-        // Interactive grab: not a batch by definition, but a release whose
-        // title names a short run of episodes around the one the user
-        // clicked (`- 05-06`, issue #246) is one file holding all of them,
-        // so the grab row and the grabbed tags cover the run and every
-        // episode shows as downloading. The import writes the final rows
-        // from the file name either way.
+        // Not a batch, but a title naming a short run around the clicked
+        // episode (`- 05-06`) is one file holding all of them: the grab
+        // covers the run. The import writes the final rows from the file.
         let held = grab_episode_list(
             &title,
             &GrabSeries::load(&state.db, sid).await,
@@ -677,9 +622,7 @@ pub async fn grab_interactive_result(
                 Some(dispatch_client_id),
             )
             .await;
-            // The source indexer's seed rules, as on every grab path:
-            // a release picked by hand is added to the same tracker's
-            // account as one grabbed automatically.
+            // The source indexer's seed rules, as on every grab path.
             crate::services::download_client::stamp_seed_rules(
                 &state.db,
                 &*qbit,
@@ -688,12 +631,7 @@ pub async fn grab_interactive_result(
                 indexer_id,
             )
             .await;
-            // Issue #118 — fire `Grabbed` for the interactive
-            // single-episode path. Indexer resolved from the
-            // search-result row's `indexer_id`; score is None
-            // (interactive search runs scoring on the candidate
-            // list but the user picks the row, so the score
-            // wasn't load-bearing for the grab decision).
+            // No score: the person picked the row, not the score.
             let indexer =
                 crate::services::notifications::resolve_indexer_name(&state, indexer_id).await;
             crate::services::notifications::emit_grabbed(

@@ -1,9 +1,8 @@
 //! Reading a torrent's v1 info-hash from a magnet link or a `.torrent`
-//! file, for grabs that arrive without one (an autobrr push whose
-//! template had no `{{.InfoHash}}` to fill). Without a hash the grab
-//! can only be found in the client by name, which a single-file
-//! torrent named after its file never matches, so post-processing
-//! marked it removed while it was still downloading.
+//! file, for grabs that arrive without one (an autobrr push with no
+//! `{{.InfoHash}}`). Without a hash the grab can only be found in the
+//! client by name, which a single-file torrent named after its file never
+//! matches, so post-processing would mark it removed mid-download.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -117,8 +116,7 @@ fn bencode_end(bytes: &[u8], start: usize, depth: u32) -> Option<usize> {
     }
 }
 
-/// Fetch a `.torrent` and read its info-hash. `None` on any failure;
-/// the caller goes on without a hash, as before.
+/// Fetch a `.torrent` and read its info-hash. `None` on any failure.
 pub async fn fetch_torrent_info_hash(url: &str) -> Option<String> {
     match read_release_link(url).await {
         ReleaseLink::Torrent(hash) => Some(hash),

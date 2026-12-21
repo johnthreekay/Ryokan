@@ -1,19 +1,7 @@
-//! XML-RPC wire codec for the rtorrent client. Self-contained ~360
-//! LoC: encoder for the small subset rtorrent's API needs (string,
-//! i4/i8, boolean, array, struct), a decoder that handles the same
-//! shapes plus fault-message extraction, and a tiny pull parser.
-//!
-//! Split from `mod.rs` during the v1.5 refactor so the trait impl
-//! and the codec stay independently navigable. The codec is driven
-//! exclusively by `RtorrentClient::send` over the parent module's
-//! HTTP layer; nothing else in the codebase touches XML-RPC.
-
-// ---------------------------------------------------------------------------
-// Minimal XML-RPC wire format. Ryokan uses string, i4/i8, boolean,
-// array, and struct (decode only, for fault handling). Rolling this
-// by hand avoids pulling in dxr/xmlrpc + their four transitive
-// proc-macro crates for a narrow one-file use case.
-// ---------------------------------------------------------------------------
+//! XML-RPC codec for the rtorrent client: an encoder for the subset
+//! rtorrent needs, a decoder for the same shapes plus fault messages, and a
+//! small pull parser. Hand-rolled to avoid dxr/xmlrpc and their proc-macro
+//! crates.
 
 #[derive(Debug, Clone)]
 pub(super) enum XmlValue {
@@ -21,17 +9,8 @@ pub(super) enum XmlValue {
     Int(i64),
     Bool(bool),
     Array(Vec<XmlValue>),
-    /// Raw binary payload, encoded as XML-RPC `<base64>` on the
-    /// wire. Needed for `load.raw_start_verbose` / `load.raw_verbose`
-    /// which accept an entire `.torrent` file as a base64 blob —
-    /// these are the canonical ways to hand a tiny synthetic
-    /// `.torrent` to rtorrent without serving it over HTTP or
-    /// sharing a filesystem mount with the rtorrent container.
-    /// Test-only for now (used by `live_smoke_narrowed` and friends);
-    /// gated behind `#[cfg(test)]` both here and in the encoder
-    /// match arm so the production binary doesn't ship a speculative
-    /// feature. Promote to unconditional if a UI feature later needs
-    /// to load `.torrent` bytes directly.
+    /// `<base64>`, for handing a whole `.torrent` to
+    /// `load.raw_start_verbose` in the live smokes. Test-only.
     #[cfg(test)]
     Base64(Vec<u8>),
 }
@@ -120,11 +99,10 @@ pub(super) fn xml_text_escape(s: &str) -> String {
     out
 }
 
-/// Backslash + quote escape for values embedded inside an rtorrent
-/// inline command string like `d.custom1.set="value"`. We aren't
-/// encoding an XML attribute — we're embedding inside a param string
-/// that rtorrent's own parser then re-parses. The quoting convention
-/// rtorrent's cmd parser accepts is double-quoted + backslash-escape.
+/// Escape for a value inside an rtorrent command string such as
+/// `d.custom1.set="value"`. Despite the name this is not an XML escape:
+/// rtorrent's command parser re-parses the string and takes backslash
+/// escapes inside double quotes.
 pub(super) fn xml_attr_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -137,8 +115,7 @@ pub(super) fn xml_attr_escape(s: &str) -> String {
     out
 }
 
-/// Parse an XML-RPC response body. Returns the single `<param>` value
-/// on success, or a decoded fault string on `<fault>`.
+/// The single `<param>` value, or the fault string as `Err`.
 pub(super) fn decode_response(xml: &str) -> Result<XmlValue, String> {
     let mut p = Parser::new(xml);
     p.expect_open("methodResponse")?;
@@ -149,8 +126,7 @@ pub(super) fn decode_response(xml: &str) -> Result<XmlValue, String> {
             p.expect_open("param")?;
             let v = decode_value(&mut p)?;
             p.expect_close("param")?;
-            // Only single-param responses from rtorrent; skip any
-            // trailing params defensively.
+            // rtorrent sends one param; skip any extras.
             while p.peek_open() == Some("param") {
                 p.expect_open("param")?;
                 let _ = decode_value(&mut p)?;
@@ -165,10 +141,8 @@ pub(super) fn decode_response(xml: &str) -> Result<XmlValue, String> {
             let v = decode_value(&mut p)?;
             p.expect_close("fault")?;
             p.expect_close("methodResponse")?;
-            // Fault values are structs of {faultCode, faultString}.
-            // We decode the string out of the raw XML, since the
-            // struct decoder isn't needed elsewhere — cheap and
-            // sufficient.
+            // The fault is a {faultCode, faultString} struct; the string
+            // is read straight from the raw XML.
             let msg = fault_message(xml).unwrap_or_else(|| "(no fault message)".to_string());
             let _ = v;
             Err(format!("rtorrent fault: {msg}"))
@@ -178,7 +152,6 @@ pub(super) fn decode_response(xml: &str) -> Result<XmlValue, String> {
 }
 
 pub(super) fn fault_message(xml: &str) -> Option<String> {
-    // Find `<name>faultString</name>` then the next <string>...</string>.
     let needle = "<name>faultString</name>";
     let idx = xml.find(needle)?;
     let rest = &xml[idx + needle.len()..];
@@ -196,14 +169,8 @@ pub(super) fn xml_text_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Maximum nesting depth `decode_value` will recurse into before
-/// erroring out. rtorrent's real responses nest at most 2-3 levels
-/// (`d.multicall2` returns an array of arrays of primitives); 256
-/// is hundreds of times more than any legitimate response shape and
-/// well below the default cargo-test thread stack budget. Without
-/// this gate, a malicious proxy or buggy plugin sitting between
-/// Ryokan and rtorrent could send a deeply nested `<array>` tower
-/// and panic-abort the post-processing task on stack overflow.
+/// Recursion limit for `decode_value`. Real responses nest 2-3 levels;
+/// without a limit a deeply nested `<array>` overflows the stack.
 pub(super) const MAX_NESTING_DEPTH: usize = 256;
 
 pub(super) fn decode_value(p: &mut Parser) -> Result<XmlValue, String> {
@@ -217,8 +184,7 @@ fn decode_value_with_depth(p: &mut Parser, depth: usize) -> Result<XmlValue, Str
         ));
     }
     p.expect_open("value")?;
-    // Implicit string: `<value>bare text</value>` is legal per XML-RPC
-    // spec. rtorrent sometimes emits this for empty strings.
+    // `<value>bare text</value>` is a legal string (the `_` arm).
     let inner_tag = p.peek_open();
     let v = match inner_tag {
         Some("string") => {
@@ -256,10 +222,9 @@ fn decode_value_with_depth(p: &mut Parser, depth: usize) -> Result<XmlValue, Str
         Some("array") => {
             p.expect_open("array")?;
             let mut items = Vec::new();
-            // rtorrent 0.16 answers an empty list (`d.multicall2` with no
-            // torrents, a fresh install) with `<data/>`; requiring
-            // `<data>` made the Downloads page call the client
-            // unreachable until it held a torrent.
+            // rtorrent 0.16 answers an empty list (no torrents) with
+            // `<data/>`. Requiring `<data>` made an empty client read as
+            // unreachable.
             if !p.open_tag_or_empty("data")? {
                 while p.peek_open() == Some("value") {
                     items.push(decode_value_with_depth(p, depth + 1)?);
@@ -270,18 +235,13 @@ fn decode_value_with_depth(p: &mut Parser, depth: usize) -> Result<XmlValue, Str
             XmlValue::Array(items)
         }
         Some("struct") => {
-            // We don't use struct values anywhere except fault, and
-            // fault decoding goes through fault_message() not here.
-            // Skip through to the closing </struct>.
+            // Structs appear only in faults, which `fault_message` reads.
             p.expect_open("struct")?;
             p.skip_to_close("struct")?;
             XmlValue::String(String::new())
         }
         _ => {
-            // Implicit-string case: raw text until </value>.
-            // `read_text_until` consumes the marker, so the closing
-            // `</value>` has already been swallowed — no additional
-            // expect_close call below.
+            // `read_text_until` consumes `</value>`, hence the early return.
             let s = p.read_text_until("</value>")?;
             return Ok(XmlValue::String(xml_text_unescape(s.trim())));
         }
@@ -290,11 +250,9 @@ fn decode_value_with_depth(p: &mut Parser, depth: usize) -> Result<XmlValue, Str
     Ok(v)
 }
 
-/// Cursor-based pull parser. Just enough shape-awareness to walk
-/// well-formed XML-RPC responses. Not a general XML parser — assumes
-/// ASCII tag names, no CDATA sections, no namespaces, no processing
-/// instructions beyond the `<?xml?>` prolog. All of those hold for
-/// rtorrent 0.9.x's XML-RPC responses.
+/// Pull parser for well-formed XML-RPC responses only: ASCII tag names, no
+/// CDATA, namespaces or processing instructions beyond the `<?xml?>`
+/// prolog. rtorrent's responses fit.
 pub(super) struct Parser<'a> {
     buf: &'a str,
     pos: usize,
@@ -302,7 +260,6 @@ pub(super) struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(s: &'a str) -> Self {
-        // Skip `<?xml?>` prolog if present.
         let mut pos = 0;
         let trimmed = s.trim_start();
         pos += s.len() - trimmed.len();
@@ -333,8 +290,7 @@ impl<'a> Parser<'a> {
         }
         let end = rest.find('>')?;
         let tag_inner = &rest[1..end];
-        // Attributes not expected; take the tag name up to the first
-        // whitespace or the `/` of a self-closing `<string/>`.
+        // Tag name ends at whitespace or the `/` of a self-closing tag.
         let name_end = tag_inner
             .find(|c: char| c.is_whitespace() || c == '/')
             .unwrap_or(tag_inner.len());
@@ -417,15 +373,8 @@ impl<'a> Parser<'a> {
 
 #[cfg(test)]
 mod tests {
-    //! XML-RPC codec coverage. The decoder runs against rtorrent's
-    //! real responses (with the wiremock harness in
-    //! `wiremock_tests/`), but those are fixture-based and don't pin
-    //! the codec's individual parse branches. These tests do.
-    //!
-    //! The malformed-input battery at the bottom is fuzz-lite: a
-    //! curated corpus of inputs the parser must reject as `Err`
-    //! rather than panic. A future cargo-fuzz target for
-    //! `decode_response` would seed from this corpus.
+    //! The codec's parse branches, plus a corpus of malformed inputs that
+    //! must come back `Err`, never panic.
     use super::*;
     use rstest::rstest;
 
@@ -433,8 +382,7 @@ mod tests {
 
     #[test]
     fn an_empty_list_is_the_self_closing_data_element() {
-        // rtorrent 0.16's answer to d.multicall2 with no torrents,
-        // captured from a live instance.
+        // rtorrent 0.16's live answer to d.multicall2 with no torrents.
         let xml = r#"<?xml version="1.0"?><methodResponse><params><param><value><array><data/></array></value></param></params></methodResponse>"#;
         assert_eq!(
             decode_response(xml).unwrap().into_array().map(|a| a.len()),
@@ -458,54 +406,31 @@ mod tests {
         assert_eq!(items[1].as_string(), Some("x"));
     }
     // ── XML escape / unescape ─────────────────────────────────────────
-    //
-    // The escape and unescape paths must round-trip every legal XML
-    // entity in both text and attribute contexts. A regression here
-    // silently corrupts torrent paths containing `&` (every magnet
-    // URI carries one in `dn=…&tr=…`).
+    // Every magnet URI carries `&`, so a regression here corrupts adds.
 
     #[test]
     fn xml_text_escape_handles_three_xml_text_entities() {
-        // `xml_text_escape` only escapes the three characters that
-        // are unsafe in an XML text node (`&`, `<`, `>`); single and
-        // double quotes are LEGAL in text nodes and pass through.
-        // The unescape path still strips `&apos;`/`&quot;` for
-        // round-trip safety with sources that emit them.
+        // Only `&`, `<`, `>` are escaped; quotes are legal in a text node.
         assert_eq!(xml_text_escape("a&b<c>d"), "a&amp;b&lt;c&gt;d");
-        // Quotes pass through.
         assert_eq!(xml_text_escape(r#"'"#), "'");
         assert_eq!(xml_text_escape(r#"""#), "\"");
     }
 
     #[test]
     fn xml_text_escape_leaves_safe_chars_alone() {
-        // ASCII printables, whitespace, and a high-codepoint character
-        // — none of these need escaping for an XML text node.
         let s = "Show: 12 — résumé 漢字";
         assert_eq!(xml_text_escape(s), s);
     }
 
     #[test]
     fn xml_attr_escape_is_backslash_quote_escape() {
-        // Despite the name, this isn't an XML attribute escape —
-        // rtorrent's cmd parser re-parses the value out of a
-        // double-quoted command-string param, so we backslash-escape
-        // `"` and `\` per rtorrent's own convention. Pin the actual
-        // contract so a future "let's make this an XML escape"
-        // refactor has to update the test (and the rtorrent-side
-        // command parser, which would then break).
+        // rtorrent's command-string convention, not an XML escape.
         assert_eq!(xml_attr_escape(r#"a"b\c"#), r#"a\"b\\c"#);
-        // Other characters pass through, including `<` / `>` / `&`
-        // (the param string isn't an XML attr — those are fine here).
         assert_eq!(xml_attr_escape("a<b>c&d"), "a<b>c&d");
     }
 
     #[test]
     fn unescape_inverts_escape_on_text() {
-        // Round-trip the three xml_text_escape entities. The unescape
-        // also handles `&apos;` and `&quot;` (incoming wire form), but
-        // the escape path doesn't emit them — so the round-trip target
-        // is whatever survives `text_escape → text_unescape`.
         let original = "a&b<c>d";
         let escaped = xml_text_escape(original);
         assert_eq!(xml_text_unescape(&escaped), original);
@@ -530,8 +455,6 @@ mod tests {
 
     #[test]
     fn decode_string_unescapes_entities() {
-        // The on-the-wire form of `Show & Tell <2024>` carries entities;
-        // the decoded value must be the original.
         let xml =
             wrap_methodresponse("<value><string>Show &amp; Tell &lt;2024&gt;</string></value>");
         match decode_response(&xml).unwrap() {
@@ -542,9 +465,6 @@ mod tests {
 
     #[test]
     fn decode_implicit_string_without_explicit_type_tag() {
-        // `<value>bare text</value>` is legal per the XML-RPC spec and
-        // rtorrent emits it for empty / short strings. The decoder
-        // promotes the raw text into an `XmlValue::String`.
         let xml = wrap_methodresponse("<value>bare</value>");
         match decode_response(&xml).unwrap() {
             XmlValue::String(s) => assert_eq!(s, "bare"),
@@ -559,9 +479,7 @@ mod tests {
     #[case("<i4>-1</i4>", -1)]
     #[case("<i4>  17  </i4>", 17)] // trim whitespace per spec
     fn decode_integer_variants(#[case] inner: &str, #[case] expected: i64) {
-        // i4 / int / i8 should all decode to XmlValue::Int. rtorrent's
-        // responses mix all three (i8 for sizes/rates, i4 for state
-        // codes) so dropping any of these would break list_scoped.
+        // rtorrent mixes them: i8 for sizes and rates, i4 for state codes.
         let xml = wrap_methodresponse(&format!("<value>{inner}</value>"));
         match decode_response(&xml).unwrap() {
             XmlValue::Int(i) => assert_eq!(i, expected),
@@ -582,9 +500,7 @@ mod tests {
 
     #[test]
     fn decode_boolean_treats_anything_nonzero_as_true() {
-        // Defensive parser: any non-`0` character flips the bool. This
-        // is more lenient than the spec but matches rtorrent's actual
-        // emissions which sometimes leak literal `true`/`false`.
+        // Anything but `0` reads as true.
         let xml = wrap_methodresponse("<value><boolean>true</boolean></value>");
         match decode_response(&xml).unwrap() {
             XmlValue::Bool(true) => {}
@@ -603,8 +519,6 @@ mod tests {
 
     #[test]
     fn decode_array_of_mixed_values() {
-        // rtorrent's d.multicall2 returns arrays-of-arrays-of-mixed.
-        // Mixed primitives is the cheapest pinnable shape.
         let xml = wrap_methodresponse(
             "<value><array><data>\
              <value><string>abc</string></value>\
@@ -617,7 +531,6 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].as_string(), Some("abc"));
         assert_eq!(items[1].as_int(), Some(42));
-        // Bool's accessor isn't exposed; pattern-match.
         match &items[2] {
             XmlValue::Bool(true) => {}
             other => panic!("expected Bool(true), got {other:?}"),
@@ -626,10 +539,7 @@ mod tests {
 
     #[test]
     fn decode_nested_arrays() {
-        // d.multicall2 nests one level deep. Keep the test shallow on
-        // purpose — the recursive parser handles unbounded depth via
-        // the regular Rust call stack, so deep nesting is a separate
-        // concern (covered by the malformed-input battery below).
+        // d.multicall2's shape. Deep nesting is covered further down.
         let xml = wrap_methodresponse(
             "<value><array><data>\
              <value><array><data>\
@@ -648,11 +558,7 @@ mod tests {
 
     #[test]
     fn decode_struct_collapses_to_empty_string() {
-        // The decoder doesn't care about struct shapes anywhere except
-        // inside fault responses, which take the fault_message
-        // shortcut. Plain struct values flatten to empty string —
-        // documented contract; pin it so a future "let's actually
-        // parse structs" change has to update this test.
+        // Structs matter only in faults, read by `fault_message`.
         let xml = wrap_methodresponse(
             "<value><struct>\
              <member><name>a</name><value><string>x</string></value></member>\
@@ -668,11 +574,7 @@ mod tests {
 
     #[test]
     fn decode_fault_returns_err_with_message() {
-        // rtorrent's fault responses are the canonical path for "this
-        // method doesn't exist" / "session not connected" / etc. The
-        // caller matches on the Err string to discriminate — a regression
-        // that flipped Err → Ok would be silent until something downstream
-        // tried to use the bogus value.
+        // Callers match on the Err string, so a fault must never be Ok.
         let xml = r#"<?xml version="1.0"?><methodResponse><fault><value><struct>
             <member><name>faultCode</name><value><i4>-503</i4></value></member>
             <member><name>faultString</name><value><string>method not found</string></value></member>
@@ -684,9 +586,7 @@ mod tests {
 
     #[test]
     fn fault_message_unescapes_entities_in_message() {
-        // Real rtorrent fault strings sometimes carry the offending
-        // method name with embedded `<` / `>` (debug rendering of
-        // un-resolved typed targets). The unescape must run.
+        // Fault strings can carry `<` / `>` around a method name.
         let xml = r#"<?xml version="1.0"?><methodResponse><fault><value><struct>
             <member><name>faultCode</name><value><i4>-503</i4></value></member>
             <member><name>faultString</name><value><string>bad &lt;target&gt;</string></value></member>
@@ -696,18 +596,11 @@ mod tests {
 
     #[test]
     fn fault_message_returns_none_when_absent() {
-        // Defensive — if the fault struct doesn't carry a faultString
-        // member at all, the function returns None and the caller
-        // falls back to "(no fault message)".
         let xml = "<?xml version=\"1.0\"?><methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>";
         assert!(fault_message(xml).is_none());
     }
 
     // ── Encode round-trips ────────────────────────────────────────────
-    //
-    // The encoder is one-way from Ryokan's side, but the round-trip
-    // through (encode → wrap as response → decode) catches "encoder
-    // emits something the decoder rejects" regressions in one shot.
 
     #[test]
     fn encode_request_shape_is_well_formed() {
@@ -720,18 +613,12 @@ mod tests {
 
     #[test]
     fn encode_request_escapes_unsafe_chars_in_method_name() {
-        // Method name shouldn't ever contain unsafe chars (rtorrent's
-        // are dotted ASCII), but the escape is the right defensive
-        // shape — pin it.
         let req = encode_request("a&b", &[]);
         assert!(req.contains("<methodName>a&amp;b</methodName>"));
     }
 
     #[test]
     fn round_trip_string_via_methodresponse() {
-        // Encoder emits an inner <value>; wrap as a methodResponse
-        // and decode it back. End-to-end: a torrent name with every
-        // entity must survive the round-trip exactly.
         let original = "Show & Tell <Vol. \"1\">";
         let mut inner = String::new();
         encode_value(&XmlValue::String(original.into()), &mut inner);
@@ -761,15 +648,9 @@ mod tests {
         assert_eq!(items[2].as_int(), Some(-3));
     }
 
-    // ── Malformed input battery (fuzz-lite) ───────────────────────────
-    //
-    // Every entry in this list is a string the decoder must reject as
-    // `Err`, never panic. A future `cargo-fuzz` target for
-    // `decode_response` would seed its corpus from these — they
-    // cover the known-rough edges (truncations, wrong-tag swaps,
-    // empty inputs) without random mutation. Add new lines here when
-    // a fuzzing run finds a panic; promoting the panicking input to a
-    // pinning test is the cheapest way to lock in the fix.
+    // ── Malformed input ───────────────────────────────────────────────
+    // Each must come back `Err`, never panic. Add any input that ever
+    // panicked.
 
     #[rstest]
     #[case("")] // empty
@@ -793,23 +674,14 @@ mod tests {
     )] // unclosed array
     #[case("<methodResponse><randomtag/></methodResponse>")] // unexpected top-level
     fn malformed_input_returns_err_not_panic(#[case] xml: &str) {
-        // We don't care about the specific error message — the
-        // contract is "no panic, returns Err." A regression that
-        // collapses any of these into Ok / panic is what this test
-        // catches.
         let result = decode_response(xml);
         assert!(result.is_err(), "expected Err for {xml:?}, got {result:?}");
     }
 
     #[test]
     fn deeply_nested_array_returns_err_without_stack_overflow() {
-        // Pin the depth-limit defense. Without `MAX_NESTING_DEPTH`,
-        // recursive `decode_value` calls grow the stack ~one frame
-        // per `<array>` level; the default cargo-test thread stack
-        // (2 MiB on Linux) overflows around the 4-5k mark and
-        // panic-aborts the test process. The depth limit makes the
-        // parser refuse pathological inputs gracefully — feeds well
-        // above the cap to confirm we hit `Err`, not abort.
+        // Without `MAX_NESTING_DEPTH` this overflows the 2 MiB test
+        // thread stack and aborts the process.
         let mut xml = String::from("<?xml version=\"1.0\"?><methodResponse><params><param>");
         let depth = MAX_NESTING_DEPTH * 4;
         for _ in 0..depth {

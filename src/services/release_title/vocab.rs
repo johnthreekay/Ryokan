@@ -4,7 +4,7 @@
 //! audio, source, platform, language), structure (season, part, episode
 //! and special markers, tags like `S01E05`), and the keywords that make a
 //! release a pack. Rules read the class, never the raw text, so a keyword
-//! is recognised the same way everywhere.
+//! is recognized the same way everywhere.
 
 use super::lexer::Tok;
 

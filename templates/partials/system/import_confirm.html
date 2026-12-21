@@ -1,29 +1,16 @@
-{# The bar at the bottom of the import review (#122). Included by
-   import.html and returned out-of-band by every row action and bar
-   action, so its count and its button track the rows. `oob` marks the
-   standalone render.
-
-   One line, holding only what is said nowhere else on the page: the
-   box that ticks or unticks every series with how many are ticked,
-   what the ticked new series are monitored as, how files reach the
-   media root, and the Import button with the number and size of the
-   files it writes. Both pick lists apply as soon as one of their
-   rows is chosen (Sonarr's import footer does the same); they are the
-   app's dropdown on a <details>, as on the rows, and open upward
-   because the bar sits at the bottom of the window. The series counts, the
-   Discard button and the folder are in the summary strip at the top
-   of the page, and are not repeated here. A second line appears only
-   when there is something to say: nothing to import, or why the last
-   confirm was refused.
-   The bar's forms post to `/bulk` and swap the review's list
-   (`#import-review`); the answer brings this bar back out-of-band. #}
+{# The import review's bottom bar, returned out of band by every row and bar
+   action so its counts track the rows (`oob` marks that render). It holds only
+   what is said nowhere else: the box for every series with the ticked count,
+   the monitor choice for ticked new series, the import mode, and Import with
+   the files' count and size. Both pick lists apply as soon as a row is chosen
+   and open upward, since the bar is at the bottom of the window. A second line
+   appears only for nothing to import or a refused confirm. The bar's forms post
+   to `/bulk` and swap `#import-review`. #}
 <div class="import-confirm" id="import-confirm"{% if oob %} hx-swap-oob="true"{% endif %}>
     <div class="import-bar">
-        {# Ticked when every series is, empty when none is, and a dash
-           when only some are (`data-partial`, drawn by forms.css; the
-           box's `indeterminate` state is a property only script can
-           set, which import.js does for a screen reader). A click on
-           the dash ticks them all. #}
+        {# Ticked when every series is, empty when none is, a dash when some are
+           (`data-partial`, drawn by forms.css; import.js sets `indeterminate`
+           for screen readers). A click on the dash ticks them all. #}
         <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" class="import-inline-form import-bar-select">
             <input type="hidden" name="action" value="{% if sel.all_selected %}select_none{% else %}select_all{% endif %}">
             <label class="checkbox-row">
@@ -58,10 +45,9 @@
                 </details>
             </form>
         </div>
-        {# hx-post so the confirm bridge gates it via htmx:confirm. The
-           success reply is an HX-Redirect to the importing state; a
-           refusal comes back as this bar with the reason, which is why
-           the form targets it. #}
+        {# hx-post so the confirm bridge gates it via `htmx:confirm`. Success is
+           an HX-Redirect; a refusal comes back as this bar with the reason,
+           hence the target. #}
         <form method="post" action="/library/import/{{ session_id }}/confirm" class="import-inline-form import-bar-go"
               hx-post="/library/import/{{ session_id }}/confirm" hx-target="#import-confirm" hx-swap="outerHTML"
               data-ryokan-confirm-title="Start the import?"

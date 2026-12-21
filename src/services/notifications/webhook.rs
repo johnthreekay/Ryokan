@@ -1,24 +1,16 @@
-//! Generic webhook outbound notification provider (issue #119).
+//! Generic webhook provider: POSTs the `NotificationEvent` JSON to a
+//! user-configured URL (ntfy, Apprise, n8n, Home Assistant, ...).
 //!
-//! POSTs the canonical `NotificationEvent` JSON from #118 to a
-//! user-configured URL. Unblocks every downstream integration
-//! (ntfy, Apprise, n8n, Home Assistant, custom scripts) without
-//! per-tool support code in Ryokan.
-//!
-//! ## Wire shape
-//!
-//! - `POST <url>`
-//! - `Content-Type: application/json; charset=utf-8`
+//! Wire shape:
+//! - `POST <url>`, `Content-Type: application/json; charset=utf-8`
 //! - `X-Ryokan-Delivery: <16-byte hex>` for receiver-side dedup.
-//! - `X-Ryokan-Timestamp: <unix-seconds>` so receivers can reject
-//!   stale deliveries.
-//! - `X-Ryokan-Event: <event-kind>` so receivers can route without
-//!   parsing the body.
-//! - `X-Ryokan-Signature: sha256=<hex>` when a `secret` is
-//!   configured. HMAC is over the raw body **bytes** that go on the
-//!   wire — re-serialization would mismatch.
-//! - User-supplied custom headers added last so they can override
-//!   anything except `Content-Type` and `X-Ryokan-Signature`.
+//! - `X-Ryokan-Timestamp: <unix-seconds>`.
+//! - `X-Ryokan-Event: <event-kind>`, to route without parsing the body.
+//! - With a `secret`: `X-Ryokan-Signature: sha256=<hex>` over the body
+//!   bytes as sent, and `X-Ryokan-Signature-V2: t=<ts>,sha256=<hex>`
+//!   over `<timestamp>.<body>`.
+//! - User headers last, overriding anything except `Content-Type` and
+//!   the signatures.
 
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
@@ -30,41 +22,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{NotificationEvent, NotificationProvider, TestSendResult, truncate};
 
-/// 10s. Notifications are tiny POSTs and a slow receiver isn't worth
-/// waiting for. Distinct from the 30s RSS timeout because the request
-/// shape and budget are different — RSS pulls multi-MB responses
-/// over flaky public CDN paths; notifications POST a few KB of JSON
-/// to a user-configured endpoint we expect to be local-ish.
+/// Notifications are small POSTs, usually to a local receiver.
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Cap on the receiver's response body that gets logged. A verbose
-/// 500 from a misconfigured nginx in front of n8n can return tens
-/// of KB of HTML; without truncation a single failure could blow
-/// up the `logs` table.
+/// Chars of a receiver's response body kept for the log. An error page
+/// can be tens of KB of HTML.
 const RESPONSE_BODY_LOG_CAP: usize = 256;
 
-/// Process-wide `reqwest::Client` for outbound webhooks. Same
-/// rationale as the other shared clients in the codebase
-/// (`RSS_HTTP_CLIENT`, `nyaa::HTTP_CLIENT`, etc.) — a fresh
-/// `Client` per call throws away connection keepalive and re-
-/// handshakes TLS on every send. `pool_max_idle_per_host = 8`
-/// keeps the common case (repeat notifications to the same
-/// Discord / ntfy / Apprise endpoint) fast.
+/// Shared by the webhook and Discord senders. No cookie store.
 ///
-/// **Cookies disabled** — webhook receivers shouldn't be setting
-/// session cookies on us; cross-pollination with the RSS client's
-/// cookie store would be a weird threat surface for no benefit.
-///
-/// **A redirect is followed only on the same receiver, and no request
-/// carries a `Referer`.** The address is a secret as much as the
-/// headers are (ntfy, Gotify and Home Assistant carry their token in
-/// it, Discord in its path; `handlers::secret_field` keeps both
-/// write-only). reqwest follows ten redirects to any host by default,
-/// drops only `Authorization` and cookies on the way, and names the
-/// first address in `Referer`, so a receiver, or a proxy in front of
-/// it, that answered with a redirect was handed a custom `X-Api-Key`
-/// and the token. A redirect anywhere else is the receiver's answer,
-/// reported with its status like any other that is not a success.
+/// A redirect is followed only on the same receiver, and no request
+/// carries a `Referer`: the address is as secret as the headers (ntfy,
+/// Gotify and Home Assistant carry a token in it, Discord in its path).
+/// reqwest's default follows any host, drops only `Authorization` and
+/// cookies, and names the first address in `Referer`, which would hand
+/// a custom `X-Api-Key` and the token to wherever a redirect pointed. A
+/// redirect not followed is reported with its status like any failure.
 pub static WEBHOOK_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
@@ -102,19 +75,10 @@ fn same_receiver(first: &reqwest::Url, next: &reqwest::Url) -> bool {
     same_origin || upgrade
 }
 
-/// Persisted shape of the `notification_providers.config_json` blob
-/// for `kind = 'webhook'`. Settings handler validates `url` via
-/// [`validate_url`] before write; the rebuild path then deserializes
-/// stored rows into this struct.
+/// `notification_providers.config_json` for `kind = 'webhook'`.
 ///
-/// `headers` is stored as a tuple-list rather than a HashMap so
-/// insertion order is preserved — some receivers care about header
-/// order (e.g., `Authorization: Bearer ...` is conventionally first).
-/// `serde_json` will deserialize a flat `{"X-Foo": "bar"}` JSON
-/// object into a `Vec<(String, String)>` via a manual deserializer
-/// helper, so the user-facing settings form can keep the natural
-/// JSON object shape; the alternative (an explicit array of
-/// objects) is harder to author by hand.
+/// `headers` is written as a JSON object (`{"X-Foo": "bar"}`) and kept
+/// as a list in the object's order.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebhookConfig {
     pub url: String,
@@ -124,11 +88,7 @@ pub struct WebhookConfig {
     pub headers: Vec<(String, String)>,
 }
 
-/// Custom deserializer so `headers` can be authored as a plain
-/// JSON object. `serde_json::Map<String, String>` doesn't preserve
-/// insertion order in older serde_json versions; pulling through a
-/// `Vec<(String, String)>` via the visitor preserves the JSON
-/// document's native order on every supported version.
+/// A JSON object (or null) into a list in document order.
 fn deserialize_headers<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -168,15 +128,9 @@ where
     deserializer.deserialize_any(HeadersVisitor)
 }
 
-/// Save-time custom-header validator. Run alongside `validate_url`
-/// in the settings save path and in `from_row` so a misconfigured
-/// header (trailing space in name, invalid bytes in value) fails
-/// loudly once at config load — vs. firing a `tracing::warn` per
-/// dispatch attempt afterward, which is the previous shape.
-///
-/// Reserved header names (`Content-Type`, `X-Ryokan-Signature`)
-/// are rejected at this layer too so the user sees a save-time
-/// error rather than a silent runtime drop.
+/// Run on save and in `from_row`, so a bad header name or value, or a
+/// reserved name (`Content-Type`, `X-Ryokan-Signature*`), fails once
+/// with a message instead of being dropped on every send.
 pub fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
     for (k, v) in headers {
         let lower = k.to_ascii_lowercase();
@@ -189,9 +143,8 @@ pub fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
         if HeaderName::try_from(k.as_str()).is_err() {
             return Err(format!("invalid header name {k:?}"));
         }
-        // From the bytes, as when it is sent: a value may hold text
-        // outside ASCII, which the string conversions refuse since
-        // `http` 1.6.
+        // From the bytes, as when sent: `http` 1.6's string conversions
+        // refuse non-ASCII text, which a saved value may hold.
         if HeaderValue::from_bytes(v.as_bytes()).is_err() {
             return Err(format!("invalid header value for {k:?}"));
         }
@@ -199,23 +152,15 @@ pub fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Save-time URL validator. Settings save handler invokes this
-/// before persisting the row. **Doesn't** test connectivity —
-/// receivers behind firewalls / private networks legitimately
-/// may not respond to a probe from Ryokan's host. The Settings
-/// UI's "Test" button handles user-driven verification.
+/// Requires an `http://` or `https://` URL with a host. Does not test
+/// connectivity; that is the Test button's job.
 pub fn validate_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("URL is empty".into());
     }
-    // Require explicit `://` separator. The url crate accepts a few
-    // shapes that look ambiguous as receiver targets (`http:hook`
-    // resolves to a relative path with no host on parse but reports
-    // `cannot_be_a_base = true`); rather than chase parser-version-
-    // specific behaviors, anchor on the most familiar shape and
-    // reject anything else at the string level. Settings UI users
-    // type the scheme either way.
+    // Require a literal `://`: the url crate accepts ambiguous shapes
+    // such as `http:hook`, and their handling varies across versions.
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return Err("URL must start with http:// or https://".into());
@@ -231,9 +176,7 @@ pub fn validate_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One configured webhook destination. Constructed in
-/// `rebuild_notification_providers_cache` from the `notification_providers`
-/// row + parsed `config_json`.
+/// One configured webhook destination.
 pub struct WebhookProvider {
     id: i64,
     name: String,
@@ -245,11 +188,8 @@ impl WebhookProvider {
         Self { id, name, config }
     }
 
-    /// Construct from a raw `notification_providers` row's
-    /// `config_json` blob. Caller has already filtered by
-    /// `kind = 'webhook'`. URL validation runs again here as a
-    /// defense-in-depth check — a hand-edited DB row that bypassed
-    /// the settings handler shouldn't blow up the cache rebuild.
+    /// From a `kind = 'webhook'` row. Validates the URL and headers
+    /// again, for a hand-edited row that skipped the save checks.
     pub fn from_row(id: i64, name: String, config_json: &str) -> Result<Self, String> {
         let config: WebhookConfig = serde_json::from_str(config_json)
             .map_err(|e| format!("invalid webhook config_json: {e}"))?;
@@ -291,10 +231,6 @@ impl NotificationProvider for WebhookProvider {
         };
 
         let status = response.status();
-        // Read the response body even on success — the caller
-        // logs delivery confirmations + errors with enough detail
-        // for users to debug ("401 Unauthorized" / "418 I'm a
-        // teapot" / receiver-shaped error envelopes).
         let body = response.text().await.unwrap_or_default();
         if status.is_success() {
             Ok(())
@@ -309,23 +245,15 @@ impl NotificationProvider for WebhookProvider {
     }
 }
 
-/// Build the wire-shaped (body bytes, header map) pair for a
-/// `NotificationEvent` against a `WebhookConfig`. Centralized so the
-/// `send` / `send_test` paths stay aligned without drifting on which
-/// headers are set.
-///
-/// **HeaderMap insert semantics, not the builder's append.** A user
-/// who configures a custom `X-Ryokan-Event` value (e.g. for downstream
-/// log routing) needs the override to actually win — reqwest's
-/// `.header(K, V)` appends, leaving both values in the request, which
-/// breaks the override use case. `insert` replaces.
+/// The body bytes and headers for one delivery, shared by `send` and
+/// `send_test`. Headers go in with `HeaderMap::insert`, not the
+/// builder's appending `.header`, so a user header replaces a built-in
+/// one (`X-Ryokan-Event`) instead of sending both.
 fn build_request(
     event: &NotificationEvent,
     config: &WebhookConfig,
 ) -> Result<(Vec<u8>, HeaderMap), String> {
-    // Serialize to bytes (not String) — HMAC is over the raw bytes
-    // that go on the wire; any re-serialization would mismatch
-    // receiver-side verification.
+    // Bytes, signed exactly as sent.
     let body = serde_json::to_vec(event).map_err(|e| format!("event serialization failed: {e}"))?;
 
     let delivery_id = mint_delivery_id();
@@ -353,8 +281,7 @@ fn build_request(
         HeaderValue::from_static(event.kind()),
     );
 
-    // HMAC over raw body bytes. GitHub-shaped header so receivers
-    // can use off-the-shelf verification code.
+    // GitHub's header shape, so receivers can use stock verifiers.
     if let Some(secret) = config.secret.as_deref().filter(|s| !s.is_empty()) {
         let sig = hmac_sha256_hex(secret.as_bytes(), &body);
         let value = format!("sha256={sig}");
@@ -362,11 +289,10 @@ fn build_request(
             HeaderName::from_static("x-ryokan-signature"),
             HeaderValue::from_str(&value).expect("sha256= hex is valid header value"),
         );
-        // The body-only signature doesn't cover `X-Ryokan-Timestamp`, so
-        // a captured delivery could be replayed forever with a fresh
-        // timestamp. V2 signs `<timestamp>.<body>` (Stripe's shape); a
-        // receiver checking it and rejecting stale timestamps is
-        // replay-proof. The original header stays for existing receivers.
+        // The body-only signature doesn't cover the timestamp, so a
+        // captured delivery can be replayed. V2 signs `<timestamp>.<body>`
+        // (Stripe's shape); a receiver that checks it and rejects stale
+        // timestamps is replay-proof. V1 stays for existing receivers.
         let mut signed = timestamp.to_string().into_bytes();
         signed.push(b'.');
         signed.extend_from_slice(&body);
@@ -380,21 +306,10 @@ fn build_request(
         );
     }
 
-    // Custom headers added last via `insert` so they can override
-    // anything except the load-bearing `Content-Type` and
-    // `X-Ryokan-Signature` — those two are excluded explicitly
-    // below. `Content-Type` overrides would break receivers that
-    // expect JSON; `X-Ryokan-Signature` overrides would silently
-    // invalidate HMAC verification (the user-supplied value would
-    // overwrite our computed signature, and the receiver's HMAC
-    // check fails with no obvious cause). User-configured override
-    // attempts log a warn so a misconfigured Settings save surfaces
-    // in console rather than mysteriously breaking signed receivers.
-    //
-    // Header names are pre-validated at config-load time via
-    // `WebhookConfig::validate_headers`, so the `try_from` arms
-    // below are defense-in-depth; a hand-edited DB row that
-    // bypassed validation still won't crash the send.
+    // User headers last, never replacing `Content-Type` (receivers
+    // expect JSON) or a signature (verification would fail with no
+    // obvious cause). Names were validated on load; the `try_from` arms
+    // only guard a hand-edited row.
     for (k, v) in &config.headers {
         let lower = k.to_ascii_lowercase();
         if lower == "content-type" || lower.starts_with("x-ryokan-signature") {
@@ -418,14 +333,8 @@ fn build_request(
     Ok((body, headers))
 }
 
-/// Awaited single-provider send for the Settings UI's "Send test"
-/// button. Returns the receiver's HTTP status + (truncated) body
-/// inline so users can debug without opening browser devtools.
-/// Bypasses the per-event matrix (callers always send a synthetic
-/// `Health` event, which is default-off in the matrix).
-///
-/// Runs through this provider directly — `send_to` on the dispatcher
-/// would just round-trip to the same code path.
+/// The Settings "Send test" button: one awaited send, outside the
+/// per-event matrix, answering the receiver's status and truncated body.
 pub async fn send_test(
     provider: &WebhookProvider,
     event: &NotificationEvent,
@@ -463,12 +372,7 @@ fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
 }
 
 fn mint_delivery_id() -> String {
-    // 16 bytes hex — functionally equivalent to a UUIDv4 for
-    // collision-avoidance use (this is for receiver-side dedup,
-    // not anything cryptographic). Reuses the existing rand+hex
-    // pair already in the dependency graph for session tokens.
-    // Mirrors the shape in `models::session` and the autobrr key
-    // generator.
+    // 16 random bytes: unique enough for receiver-side dedup.
     let bytes: [u8; 16] = rand::random();
     hex::encode(bytes)
 }
@@ -485,7 +389,6 @@ mod tests {
 
     #[test]
     fn validate_url_rejects_non_http_schemes() {
-        // Foot-gun scenarios called out in the issue: file://, gopher://, etc.
         assert!(validate_url("file:///etc/passwd").is_err());
         assert!(validate_url("ftp://ftp.example.com/").is_err());
         assert!(validate_url("gopher://example.com").is_err());
@@ -495,11 +398,7 @@ mod tests {
     fn validate_url_rejects_missing_scheme_and_empty_host() {
         assert!(validate_url("").is_err());
         assert!(validate_url("not-a-url").is_err());
-        // Url::parse with no host (e.g. `http:hook` parsed as a
-        // relative path) should fail the host-emptiness check.
-        // `http:///hook` happens to be accepted by Url::parse with
-        // a non-empty host_str on some parser versions, so it's
-        // not a portable test target — skip.
+        // `http:///hook` is not tested: some url versions give it a host.
         assert!(validate_url("http:hook").is_err());
     }
 
@@ -531,9 +430,8 @@ mod tests {
 
     #[test]
     fn config_deserializes_with_null_or_missing_headers() {
-        // Setting form may submit `headers: null` from a cleared
-        // textarea; a separate save path simply omits the key. Both
-        // shapes must yield an empty Vec, not a deserialize error.
+        // A cleared field may send `null`, another save path omits the
+        // key: both are an empty list.
         let omitted: WebhookConfig =
             serde_json::from_str(r#"{"url":"https://example.com/x"}"#).unwrap();
         assert!(omitted.headers.is_empty());
@@ -575,8 +473,6 @@ mod tests {
     #[test]
     fn hmac_sha256_hex_matches_known_test_vector() {
         // RFC 4231 test case 1: key = 0x0b * 20, msg = "Hi There".
-        // Pinned so a future swap of the hmac/sha2 crates can't
-        // silently start producing a different digest.
         let key = [0x0b_u8; 20];
         let msg = b"Hi There";
         let got = hmac_sha256_hex(&key, msg);
@@ -609,9 +505,7 @@ mod tests {
 
     #[test]
     fn from_row_rejects_invalid_url_in_config() {
-        // Defense-in-depth — a hand-edited DB row that bypassed the
-        // settings handler shouldn't survive the cache rebuild with
-        // a foot-gun URL.
+        // A hand-edited row that skipped the save checks.
         let r = WebhookProvider::from_row(1, "n".into(), r#"{"url":"file:///etc/passwd"}"#);
         assert!(r.is_err());
     }
@@ -627,25 +521,20 @@ mod tests {
 
     #[test]
     fn validate_headers_rejects_invalid_name_bytes() {
-        // HTTP-spec-illegal bytes in header names — pinned so a
-        // user save with `:invalid:` as a header name fails at
-        // save time rather than at every dispatch.
         assert!(validate_headers(&[(":invalid:".into(), "ok".into())]).is_err());
         assert!(validate_headers(&[("with space".into(), "ok".into())]).is_err());
     }
 
     #[test]
     fn validate_headers_rejects_invalid_value_bytes() {
-        // Header values can't contain CR/LF (HTTP request smuggling
-        // primitive). HeaderValue rejects them.
+        // CR/LF in a value would allow request smuggling.
         assert!(validate_headers(&[("X-A".into(), "line1\r\nline2".into())]).is_err());
     }
 
     #[test]
     fn a_header_value_outside_ascii_is_accepted_and_sent_as_its_bytes() {
-        // `http` 1.6 refuses such text in its string conversions. A
-        // value saved under 1.5 has to keep validating and keep going
-        // out, so both places build it from the bytes.
+        // `http` 1.6's string conversions refuse it; a value saved
+        // under 1.5 must keep validating and going out.
         let headers = vec![("X-Source".to_string(), "旅館".to_string())];
         validate_headers(&headers).unwrap();
         let event = NotificationEvent::IndexerDown {
@@ -663,10 +552,6 @@ mod tests {
 
     #[test]
     fn validate_headers_rejects_reserved_names() {
-        // Reserved-name override attempts must fail at save time
-        // rather than getting silently dropped at runtime — the
-        // user gets immediate feedback about why their custom
-        // Content-Type isn't taking effect.
         assert!(validate_headers(&[("Content-Type".into(), "text/plain".into())]).is_err());
         assert!(validate_headers(&[("content-type".into(), "text/plain".into())]).is_err());
         assert!(validate_headers(&[("X-Ryokan-Signature".into(), "sha256=00".into())]).is_err());
@@ -692,8 +577,6 @@ mod tests {
 
     #[test]
     fn mint_delivery_id_is_collision_avoidant() {
-        // Birthday-bound guard: 1000 ids, every one unique. A bug
-        // that defaulted to a fixed value would crash this loudly.
         let ids: std::collections::HashSet<_> = (0..1000).map(|_| mint_delivery_id()).collect();
         assert_eq!(ids.len(), 1000);
     }

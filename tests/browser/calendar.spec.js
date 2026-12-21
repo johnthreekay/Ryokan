@@ -1,45 +1,17 @@
-// The Calendar: a week or a month of airings, paged with the toolbar.
+// The Calendar. The server draws every page (`handlers::calendar::page`)
+// from `view`, `date` and `monitored` in the address. The toolbar's buttons
+// swap `#calendar-grid`, and the handler sends the toolbar's two groups
+// along since their links change with the page.
 //
-// The server draws every page of it (`handlers::calendar::page`) and
-// the address says which: `view`, `date`, `monitored`. The toolbar's
-// buttons are links to such addresses that swap `#calendar-grid`, and
-// the handler sends the toolbar's own two groups with the grid, since
-// their addresses change with the page. What this file holds:
-//
-// - the days asked for are the days shown, in a week and in a month;
-// - back and forward move one page, the address and the heading follow,
-//   the press is handled in place (the toolbar is there once, the box
-//   is the same element), and Back and Forward in the browser bring
-//   whole pages back;
-// - the focus stays on the button that was pressed, so the keyboard can
-//   page on;
-// - the View menu (Week, Month) and Monitored only say their state and
-//   keep each other's, and the view in force picked again turns the
-//   grid into a list on a window of any width, and back;
-// - a day begins at the browser's midnight, west and east of Greenwich
-//   (the page learns the offset on a first visit and asks again);
-// - the series box hides the other series and holds across pages;
-// - on a phone the same days are a list, with nothing wider than the
-//   screen;
-// - a grid's rows share out the window's height, and a day with more
-//   than its row holds makes that week taller and no other;
-// - an address from before the views (`?range=`) still opens;
-// - an entry says what its episode is, by a bar in the state's color
-//   and in words in its tooltip: downloaded, downloading, missing, on
-//   air, unaired, not monitored (Sonarr's key and its order);
-// - the iCal dialog writes the feed's address from its options and the
-//   picked key, and the address answers with the events it promises.
-//
-// The dates are fixed, in March 2027, so no test depends on the day it
-// runs; the ones about today read today from the browser.
+// Dates are fixed in March 2027 so no test depends on the day it runs;
+// tests about today read it from the browser.
 
 import { test, expect, assertHtmxLoaded } from './harness.js';
 
 const at = (iso) => Math.floor(Date.parse(iso) / 1000);
 
-// Two series: one monitored and one not. Their airings in and around
-// March 2027, a month that begins on a Monday, so its grid starts on
-// Sunday February 28 and is five weeks.
+// One monitored series and one not. March 2027 begins on a Monday, so
+// its grid starts Sunday February 28 and is five weeks.
 async function seed(app) {
   const first = await app.seed('series', { anilist_id: 9101, title: 'First Light' });
   const second = await app.seed('series', { anilist_id: 9102, title: 'Second Wind' });
@@ -65,8 +37,7 @@ async function seed(app) {
 const cell = (page, date) => page.locator(`.calendar-cell[data-date="${date}"]`);
 const heading = (page) => page.locator('#calendar-title');
 
-// A row of the toolbar's View menu, and a pick of one: the menu is
-// opened by its button first, as a person would.
+// The View menu is opened by its button first, as a person would.
 const viewRow = (page, view) => page.locator(`#calendar-views .dropdown-item[data-view="${view}"]`);
 const viewMenu = (page) => page.locator('#calendar-views .dropdown-menu');
 
@@ -76,8 +47,8 @@ async function pickView(page, view) {
   await viewRow(page, view).click();
 }
 
-// Marks the page so a later check can tell a swap from a page load: a
-// load, or a boosted swap of the whole body, loses one or the other.
+// Marks the page so a later check can tell an in-place swap from a page
+// load or a whole-body boosted swap, which lose one mark or the other.
 async function mark(page) {
   await page.evaluate(() => {
     window.__calendarStayed = true;
@@ -227,8 +198,8 @@ test('the_view_menu_and_monitored_only_keep_each_others_choice', async ({ page, 
   await expect(page.locator('.calendar-entry.is-unmonitored')).toHaveCount(0);
   await expectSwappedInPlace(page);
 
-  // The other view of the same stretch, the choice kept: a month that
-  // is not today's opens at its first week.
+  // Switching view keeps Monitored; a month other than today's opens at
+  // its first week.
   await pickView(page, 'week');
   await expect(week).toHaveAttribute('aria-current', 'true');
   await expect(month).not.toHaveAttribute('aria-current', 'true');
@@ -272,8 +243,7 @@ test('the_view_in_force_picked_again_is_a_list', async ({ page, app }) => {
   await expect(viewRow(page, 'month').locator('.dropdown-item-hint')).toHaveText('Grid');
   await expect(viewRow(page, 'week').locator('.dropdown-item-hint')).toHaveCount(0);
 
-  // Picked again, the same month is a list: the days that have
-  // something, one under another, in a column a list reads at.
+  // Picked again: a list of the days with entries, one narrow column.
   await viewRow(page, 'month').click();
   await expect(page).toHaveURL(/\/calendar\?view=month&layout=list&date=2027-03-01$/);
   await expect(heading(page)).toHaveText('March 2027');
@@ -335,8 +305,7 @@ test('today_is_the_browsers_day_and_its_address_has_no_date', async ({ page, app
   await expect(page.locator('.calendar-cell.is-today')).toHaveCount(1);
   await expect(page.locator('.calendar-cell.is-today')).toHaveAttribute('data-date', today);
 
-  // From anywhere, Today comes back to it, and the address is the one
-  // that means "now".
+  // Today's address carries no date.
   await page.goto('/calendar?view=month&date=2027-03-15');
   await expect(page.locator('.calendar-cell.is-today')).toHaveCount(0);
   await expect(page.locator('#calendar-today')).toHaveAttribute('href', '/calendar?view=month');
@@ -416,8 +385,7 @@ test('on_a_phone_the_days_are_a_list', async ({ page, app }) => {
   await expect(page.locator('.calendar-cell:visible')).toHaveCount(1);
   await page.locator('#calendar-series-search').fill('');
 
-  // A page with nothing on it says so, where the grid would show its
-  // empty days.
+  // An empty list says so; the grid shows its empty days instead.
   await page.goto('/calendar?view=month&date=2027-08-15');
   await expect(page.locator('.calendar-cell:visible')).toHaveCount(0);
   await expect(page.locator('.calendar-note')).toHaveText('No episodes air this month.');
@@ -427,8 +395,7 @@ test('on_a_phone_the_days_are_a_list', async ({ page, app }) => {
   await expect(page.locator('.calendar-cell:visible')).toHaveCount(35);
 });
 
-// Where the page ends (the key's line under the grid) and how tall
-// the grid's rows are, one number per week.
+// Gap under the key line, page overflow, and each week row's height.
 async function rows(page) {
   return page.evaluate(() => {
     const days = document.querySelector('.page-key').getBoundingClientRect();
@@ -452,9 +419,8 @@ test('a_month_fills_the_window_under_the_bars', async ({ page, app }) => {
   await page.goto('/calendar?view=month&date=2027-04-15');
   await assertHtmxLoaded(page);
   const april = await rows(page);
-  // The grid, and the key's line under it, end at the page's bottom
-  // margin, the page does not scroll, and the five rows share the
-  // height out evenly.
+  // The key line ends at the 24px bottom margin, nothing scrolls, and the
+  // five rows share the height evenly.
   expect(april.heights).toHaveLength(5);
   expect(Math.abs(april.bottomGap - 24)).toBeLessThanOrEqual(1);
   expect(april.scrolls).toBeLessThanOrEqual(1);
@@ -483,8 +449,7 @@ test('a_month_fills_the_window_under_the_bars', async ({ page, app }) => {
 
 test('a_busy_day_makes_only_its_own_week_taller', async ({ page, app }) => {
   const { first } = await seed(app);
-  // Six more episodes on March 3, which had two: more than a row of a
-  // 700px window holds.
+  // Eight episodes on March 3: more than a row of a 700px window holds.
   for (let episode = 30; episode < 36; episode += 1) {
     await app.sql(
       'INSERT INTO episode_airings (series_id, episode, airing_at) VALUES (?, ?, ?)',
@@ -506,22 +471,18 @@ test('a_busy_day_makes_only_its_own_week_taller', async ({ page, app }) => {
     return last.bottom <= day.getBoundingClientRect().bottom + 1;
   });
   expect(inside, 'the last entry is inside its day').toBe(true);
-  // The other four weeks keep the share they would have had anyway.
   expect(busy).toBeGreaterThan(Math.max(...rest) + 100);
   expect(Math.max(...rest) - Math.min(...rest)).toBeLessThanOrEqual(1);
   expect(Math.max(...rest)).toBeLessThan(130);
 });
 
-// The entry of one episode, by its label.
 const entryOf = (page, label) =>
   page.locator('.calendar-entry').filter({ has: page.locator('.tag', { hasText: label }) });
 
-// What the entry's bar is drawn in, and what the token for that state is.
+// The entry bar's computed style, and the state token resolved to rgb.
 async function bar(entry, token) {
   return entry.evaluate((el, token) => {
     const before = getComputedStyle(el, '::before');
-    // The token is one color (a hex); a probe turns it into the form a
-    // computed style is written in.
     const probe = document.createElement('i');
     probe.style.color = `var(${token})`;
     document.body.append(probe);
@@ -549,16 +510,15 @@ test('an_entry_says_what_its_episode_is', async ({ page, app }) => {
       episode,
       at,
     );
-  // Around now, for the states the clock decides: aired three hours
-  // ago, five minutes into its 24, and three hours off. Each is looked
-  // for on the week of its own day, whichever that turns out to be.
+  // Clock-decided states around now: aired 3 h ago, 5 min into its 24,
+  // and 3 h ahead. Each is checked on its own day's week.
   await airing(first, 40, now - 3 * hour);
   await airing(first, 41, now - 5 * 60);
   await airing(first, 42, now + 3 * hour);
   // An unmonitored series' episode that aired is not missing.
   await airing(second, 43, now - 3 * hour);
-  // And for the states the clock does not decide, in March 2027:
-  // episode 1 has its file, 2 is downloading, 3 was unticked by hand.
+  // In March 2027: episode 1 has its file, 2 is downloading, 3 was
+  // unticked by hand.
   await app.sql(
     `INSERT INTO episode_quality_tags (series_id, episode_number, state) VALUES (?, 1, 'completed')`,
     first,
@@ -626,7 +586,7 @@ test('an_entry_says_what_its_episode_is', async ({ page, app }) => {
     'not monitored',
     '--text-dim',
   );
-  // The six states are six colors.
+  // The five signal tokens are distinct (not monitored uses --text-dim).
   const colors = await page.evaluate(() =>
     ['continuing', 'ended', 'missing', 'unmonitored', 'downloading'].map((name) =>
       getComputedStyle(document.documentElement).getPropertyValue(`--signal-${name}`).trim(),
@@ -655,8 +615,8 @@ test('the_ical_dialog_writes_the_feeds_address', async ({ page, app, baseURL }) 
       episode,
       at,
     );
-  // Inside the feed's usual days: the monitored series' episodes 1 and
-  // 12 (12 with its file), and the unmonitored series' 14.
+  // Inside the feed's default window: the monitored series' 1, 50 and 51
+  // (51 with its file), and the unmonitored series' 14.
   await airing(first, 50, now + day);
   await airing(first, 51, now - 2 * day);
   await airing(second, 14, now + day);
@@ -674,8 +634,8 @@ test('the_ical_dialog_writes_the_feeds_address', async ({ page, app, baseURL }) 
   await expect(dialog).toBeVisible();
   const url = dialog.locator('#calendar-subscribe-url');
   const feed = `${baseURL}/api/calendar.ics`;
-  // Sonarr's dialog starts with every box unticked; here that is said
-  // in the address, since this feed's own default is every series.
+  // Sonarr's dialog starts unticked; the address says so explicitly
+  // because this feed's own default is every series.
   await expect(url).toHaveValue(`${feed}?monitored=true&apikey=phone-key`);
   await expect(dialog.locator('#calendar-subscribe-copy-btn')).toBeEnabled();
   const host = new URL(baseURL).host;
@@ -686,9 +646,8 @@ test('the_ical_dialog_writes_the_feeds_address', async ({ page, app, baseURL }) 
   // One key: nothing to pick, so no picker.
   await expect(dialog.locator('#calendar-subscribe-key')).toBeHidden();
 
-  // The feed's row is split like the options over it: its name and
-  // what it is for at the left, the address and its two buttons at the
-  // right, on one line.
+  // The feed row is laid out like the option rows: label left, address
+  // and its two buttons right, on one line.
   const row = await dialog.evaluate(() => {
     const box = (el) => el.getBoundingClientRect();
     const input = document.getElementById('calendar-subscribe-url');
@@ -752,8 +711,7 @@ test('the_ical_dialog_writes_the_feeds_address', async ({ page, app, baseURL }) 
   expect(events(body)).toHaveLength(1);
   expect(body).toContain('SUMMARY:First Light - 01\r\n');
 
-  // All-day events carry the browser's offset (UTC in this file), so
-  // the day is the viewer's.
+  // All-day events carry the browser's offset (UTC here).
   await dialog.locator('#calendar-ical-allday').check();
   await expect(url).toHaveValue(`${feed}?seriesPremieresOnly=true&allDayEvents=true&tz=0&apikey=phone-key`);
   body = await fetchFeed();
@@ -780,8 +738,7 @@ test('the_ical_dialog_picks_between_keys_and_says_when_there_is_none', async ({
   await assertHtmxLoaded(page);
   await page.locator('#calendar-ical-btn').click();
   const dialog = page.locator('#calendar-subscribe-modal');
-  // No key: where to make one, and no options to tick for an address
-  // that cannot be written.
+  // No key: a pointer to where to make one, and no options.
   await expect(dialog.locator('.modal-message')).toContainText('calendar');
   await expect(dialog.locator('.modal-message a')).toHaveAttribute(
     'href',
@@ -824,8 +781,8 @@ test.describe('west of Greenwich', () => {
       first,
       at('2027-03-07T00:30:00Z'),
     );
-    // A first visit: the server has no offset yet and cuts the days in
-    // UTC; the page tells it and asks for the grid again.
+    // First visit: the server cuts days in UTC, then the page sends its
+    // offset and asks for the grid again.
     await page.goto('/calendar?view=month&date=2027-03-15');
     await assertHtmxLoaded(page);
     await expect(page.locator('.calendar-days')).toHaveAttribute('data-tz', '-360');
@@ -838,8 +795,7 @@ test.describe('west of Greenwich', () => {
     await expect(page.locator('.page-toolbar')).toHaveCount(1);
     await expect(page.locator('#calendar-nav')).toHaveCount(1);
 
-    // From then on a page arrives cut at the right hour, with no second
-    // request: the week of the 28th ends on that Saturday.
+    // Later visits arrive cut right with no second request.
     let again = 0;
     page.on('request', (r) => {
       if (new URL(r.url()).pathname === '/calendar') again += 1;

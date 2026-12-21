@@ -1,20 +1,5 @@
-//! Auto-search pipeline + auto-expand sibling-pack detection.
-//!
-//! These two flows are intertwined: `auto_expand_library_from_pack`
-//! (called when a batch grab succeeds) routes per-file downloads to
-//! sibling series, and on the way it kicks off a follow-up
-//! `run_auto_search_targets_with_upgrades` for any sibling whose
-//! cumulative-prior-episodes offset just got hydrated. The reverse
-//! direction also exists: the auto-search inner loop calls
-//! `auto_expand_library_from_pack` in a `tokio::spawn` after a
-//! batch grab lands. Splitting them across two files would require
-//! crossing the module boundary on every call edge, so they live
-//! together.
-//!
-//! This module also owns the public auto-search HTTP handlers
-//! (`auto_search_series`, `auto_search_episode`) and the per-handler
-//! progress-event helpers (`display_title_for_progress`,
-//! `emit_auto_search_terminal`).
+//! Auto-search handlers and pipeline, plus the grab-time auto-expand of a
+//! batch into sibling series (spawned from the search loop).
 
 use axum::{
     extract::{Path, Query, State},
@@ -34,16 +19,9 @@ use super::super::reconcile::{
 };
 use super::interactive::{nothing_found, search_failures};
 
-/// Issue #102 — gate the per-target loop in
-/// `run_auto_search_targets_with_upgrades` (and the parallel
-/// per-series loop in `services::upgrade::run_once`) on whether the
-/// caller's `series_id` still refers to a row in the `series` table.
-/// Returns `true` when the loop should continue; `false` when the
-/// caller should break and terminate the cascade.
-///
-/// `None` means the caller didn't bind the search to a tracked
-/// series (typical for the search-before-add flow), so there's
-/// nothing to cancel — return `true` and let the loop run.
+/// Whether a search loop may go on: `false` once the series was removed
+/// from the library mid-loop. `None` (a search with no library series)
+/// always goes on.
 pub(crate) async fn series_still_in_library(db: &SqlitePool, series_id: Option<i64>) -> bool {
     let Some(sid) = series_id else {
         return true;
@@ -75,26 +53,17 @@ fn format_episode_list(episodes: &[i32]) -> String {
     parts.join(", ")
 }
 
-// AutoExpandGrabContext + the core expansion logic live in
-// `services::auto_expand` so `services::post_processing` can call the
-// same routine as a fallback when the grab-time metadata wait here
-// timed out. Re-export locally so call sites in this file stay terse.
+// The expansion itself lives in `services::auto_expand`, so
+// post-processing can run it again when the grab-time wait times out.
 use crate::services::auto_expand::{AutoExpandGrabContext, expand_from_files};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 
-/// Grab-time outer orchestrator: wait for qBit metadata, then delegate
-/// to [`services::auto_expand::expand_from_files`]. Failure here
-/// (timeout, qBit error) is no longer load-bearing — post-processing
-/// retries the same expansion at import time via
-/// [`services::auto_expand::expand_from_files`], so a slow tracker that
-/// can't deliver metadata in 3 minutes will still get sibling detection
-/// once the torrent completes.
+/// Wait for the client's file list, then run
+/// [`crate::services::auto_expand::expand_from_files`]. A failure here is
+/// not load-bearing: post-processing runs the same expansion at import.
 ///
-/// 180s ceiling (vs the 10s used by the interactive selective-narrowing
-/// path) because this runs inside a `tokio::spawn` — blocking a few
-/// minutes in the background is fine, the HTTP handler already
-/// returned. A slow-DHT magnet or a public tracker under load can take
-/// that long to fetch metadata.
+/// The 180 s wait (the interactive picker waits 10 s) is fine because
+/// this runs in a spawned task; a slow-DHT magnet can take that long.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn auto_expand_library_from_pack(
     db: &SqlitePool,
@@ -227,25 +196,19 @@ pub(crate) struct UpgradeContext {
     pub ryokans_pick: bool,
 }
 
-/// Optional `?progress_id=<opaque>` query string the frontend appends to
-/// auto-search trigger calls. The handler binds it to a fresh job in the
-/// progress registry and the worker task emits stage events into it for
-/// the sticky toast on the page.
+/// Query of the auto-search endpoints. `progress_id` binds the search to
+/// a progress job for the page's toast.
 #[derive(Deserialize, Default)]
 pub struct AutoSearchQuery {
     pub progress_id: Option<String>,
     /// Build the upgrade targets from every episode on disk rather
     /// than the monitored ones: under the default `future` mode an
-    /// on-disk episode is never monitored. The Wanted page's cutoff
-    /// search passed this and now names its row's episodes instead
-    /// (`SearchScope::WantedCutoff`).
+    /// on-disk episode is never monitored.
     #[serde(default)]
     pub include_disk_upgrades: bool,
     /// `?by=anilist`: the path id is an AniList id (the page of a series
-    /// not in the library), never an internal one. See
-    /// `SeriesIdKind`; without it the id is read as an internal id
-    /// first, and an untracked series' search ran for whichever library
-    /// series had that internal id.
+    /// not in the library). Without it the id is read as an internal id
+    /// first.
     #[serde(default)]
     pub by: Option<String>,
 }
@@ -256,9 +219,7 @@ impl AutoSearchQuery {
     }
 }
 
-/// Pick a user-facing title for progress toasts. Prefers the English
-/// title, falling back to romaji — the same fallback the logger
-/// already uses elsewhere in this handler.
+/// Title for progress toasts: English, else romaji.
 pub(super) fn display_title_for_progress(detail: &anilist::AnimeDetail) -> &str {
     if !detail.title_english.is_empty() {
         &detail.title_english
@@ -267,12 +228,8 @@ pub(super) fn display_title_for_progress(detail: &anilist::AnimeDetail) -> &str 
     }
 }
 
-/// Emit a terminal progress event summarizing the outcome of an
-/// auto-search task. Called from inside the spawned task so the
-/// `progress::EMITTER` task-local is in scope.
-/// Issue #219 — the report's advisory notes go above the per-target
-/// lines on the terminal toast, which is the one event that stays on
-/// screen after the search ends.
+/// The report's notes above the given lines. They go on the terminal
+/// toast, the one event that stays on screen after the search ends.
 fn with_notes(report: &auto_search::AutoSearchReport, lines: Vec<String>) -> String {
     report
         .notes
@@ -283,24 +240,21 @@ fn with_notes(report: &auto_search::AutoSearchReport, lines: Vec<String>) -> Str
         .join("\n")
 }
 
+/// Emit the terminal progress event. Called inside the spawned task, where
+/// the progress task-local is in scope.
 async fn emit_auto_search_terminal(
     result: &Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)>,
 ) {
     match result {
         Ok(report) => {
-            // PR #104 review: the cascade-stop path (issue #102 fix)
-            // emits its own terminal "Auto-search canceled" toast
-            // before returning the partial report. Without this
-            // short-circuit, the wrapper would emit ANOTHER terminal
-            // event (`Nothing to search` / `Grabbed N`) that
-            // immediately overwrites the cancel message in the UI.
+            // The cancel path emitted its own terminal event; another
+            // would overwrite it.
             if report.cancelled {
                 return;
             }
             let grabbed = report.grabbed.len();
             if grabbed > 0 {
-                // Show titles for ≤3 grabs, otherwise just the count —
-                // a 50-episode batch shouldn't paste a 50-line toast.
+                // Titles for up to 3 grabs, else just the count.
                 let body = if grabbed <= 3 {
                     Some(
                         report
@@ -361,17 +315,11 @@ async fn emit_auto_search_terminal(
     }
 }
 
-/// Add the series a search is about to take a release for, when it is
-/// not in the library: the row, then the hydration an add starts
-/// (`library_add`). The series page of an entry outside the library has
-/// a search button, and its picks went to the download client with no
-/// series, no grab row and no tags behind them: they finished there and
-/// were never imported, and the page went on showing every episode
-/// Missing. The Search page's grab adds the series the same way, under
-/// the same setting (`config.manual_search_auto_add`), which the caller
-/// reads: off, the release is sent untracked, as that setting says.
+/// Add the series a search is about to take a release for when it is not
+/// in the library (the row, then the add's hydration), so the grab is
+/// recorded and imported. The caller checks `config.manual_search_auto_add`.
 /// `None` when the row could not be written; the grab then goes out
-/// untracked, as it did.
+/// untracked.
 async fn add_searched_series(
     state: &AppState,
     detail: &anilist::AnimeDetail,
@@ -456,18 +404,11 @@ async fn run_auto_search_targets_with_upgrades(
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
-    // Up-front configuration check — fail fast when nothing a search
-    // finds could be sent anywhere (`upgrade::grab_routes`: the Nyaa
-    // card's client and each indexer's). It asked for a torrent default,
-    // which refused every search of a setup with SABnzbd alone. The
-    // per-release dispatch below resolves the *correct* client (torrent
-    // vs usenet) based on `result.indexer_id` so an NZB grab from a
-    // SAB-pinned indexer dispatches to SAB, not to qBit. A
-    // function-scope binding to `default_download_client()` here would
-    // hard-route every grab through the torrent default and silently
-    // mis-route NZBs into qBit's `add_torrent` (which reports success
-    // on the URL fetch but never produces an infohash → grab row lands
-    // with `hash=""` → reconcile loop marks it removed after 30s).
+    // Fail fast when nothing a search finds could be sent anywhere (the
+    // Nyaa card's client and each indexer's; not just the torrent
+    // default, which a SABnzbd-only setup lacks). The client is resolved
+    // per release below: one function-wide default client would send
+    // NZBs to qBittorrent, which takes the URL but yields no hash.
     if crate::services::upgrade::grab_routes(state, &cfg)
         .await
         .is_empty()
@@ -486,12 +427,8 @@ async fn run_auto_search_targets_with_upgrades(
         (nyaa::Asked::Automatically, None) => Some(GrabsSeen::read(&state.db, series_id).await),
     };
     let upgrade_policy = crate::services::source::UpgradePolicy::from_config(&cfg);
-    // The private trackers' ids, for the upgrade targets of a series
-    // that does not take upgrades from them. The daily upgrade search
-    // was the only path that asked: this one (the series page's search
-    // and the Wanted page's, which reach the same on-disk episodes)
-    // replaced a file from a private tracker whatever the series said.
-    // A missing episode's first grab is not an upgrade and is not
+    // Private trackers' ids, for a series that takes no upgrades from
+    // them. A missing episode's first grab is not an upgrade and is not
     // asked about, unless the release also covers an episode on disk.
     let private_trackers = if upgrades.disk_files.is_empty() || upgrades.allow_pt_upgrades {
         std::collections::HashSet::new()
@@ -515,12 +452,9 @@ async fn run_auto_search_targets_with_upgrades(
         &format!("{} target(s), allow_batch={}", targets.len(), allow_batch),
     )
     .await;
-    // Issue #219 — every Nyaa query for an adult title comes back
-    // empty, and Phase 1.5's loosened aliases were what let an
-    // unrelated release through. Say why in the log, and carry the
-    // note on the terminal progress event: the sticky progress toast
-    // shows one event at a time, so a mid-search warning would be
-    // overwritten by the next "Searching" line before anyone saw it.
+    // Nyaa finds nothing for an adult title. Say why in the log, and on
+    // the terminal progress event: a mid-search toast would be
+    // overwritten by the next "Searching" line.
     let mut notes: Vec<String> = Vec::new();
     if detail.is_adult {
         let indexer_count = state.indexers.read().await.len();
@@ -543,9 +477,7 @@ async fn run_auto_search_targets_with_upgrades(
             );
         }
     }
-    // The built-in Nyaa card is switched off and nothing else is
-    // configured: say so, the same way, rather than reporting an
-    // empty pool as if the release did not exist.
+    // Nyaa switched off and no indexer: say so the same way.
     if !cfg.nyaa_enabled {
         let indexer_count = state.indexers.read().await.len();
         if crate::handlers::library::search_has_no_source(cfg.nyaa_enabled, indexer_count) {
@@ -575,21 +507,15 @@ async fn run_auto_search_targets_with_upgrades(
     )
     .await;
 
-    // Clone the compiled-CF Arc out from under the read lock so the
-    // scoring loop below runs without holding it.
     let cfs = state.custom_formats.read().await.clone();
 
-    // A series that is not in the library (its page's toolbar search)
-    // gets its row when this search takes a release for it
-    // ([`add_searched_series`]), and is a library series from then on.
+    // Set once `add_searched_series` adds a series outside the library.
     let mut series_id = series_id;
     let mut grabbed = Vec::new();
     let mut skipped = Vec::new();
     let total_targets = targets.len();
-    // Issue #300: the episodes a queued pack covers. A later target the
-    // pack holds is skipped; any other target is still searched, so a
-    // pack found for an episode's upgrade no longer ends the search
-    // before an episode that is missing outright.
+    // Episodes a queued pack covers: a later target the pack holds is
+    // skipped, any other target is still searched.
     let mut covered_by_pack: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut pack_covered_skips = 0usize;
     // The releases this search has sent to a client (info hash, else
@@ -609,15 +535,7 @@ async fn run_auto_search_targets_with_upgrades(
         .map(|(idx, target)| (idx, target, None::<LeftToTry>))
         .collect();
     while let Some((idx, target, left)) = queue.pop_front() {
-        // Issue #102 — auto-search of a "monitor all" series queues a
-        // per-episode loop. If the user removes the series mid-loop
-        // (typical stress-test discovery: notice the wrong show was
-        // added, delete it from the library), the loop used to keep
-        // grabbing episodes anyway because the targets vec was already
-        // materialized. Re-check existence at the top of each iteration
-        // so a removal stops the cascade promptly. Only applies when
-        // the caller bound a series_id; the search-before-add flow
-        // (series_id == None) is unaffected.
+        // A series removed mid-loop stops the search.
         if !series_still_in_library(&state.db, series_id).await {
             logger::info(
                 &state.db,
@@ -649,11 +567,9 @@ async fn run_auto_search_targets_with_upgrades(
             });
         }
         let is_upgrade = matches!(&target, auto_search::SearchTarget::Episode(n) if upgrades.classifications.contains_key(n));
-        // An upgrade target names the episode whose file it would
-        // replace, and the file is judged under that number below. The
-        // search takes the shape the entry's releases have: a film's or
-        // a one-episode special's carry no episode number, and searched
-        // as "episode 1" none of them ever passed the gate.
+        // An upgrade target is judged under its episode number, but
+        // searched in the entry's shape: a film's or one-episode special's
+        // releases carry no number and never pass an "episode 1" gate.
         let search_target = match &target {
             auto_search::SearchTarget::Episode(n) if is_upgrade => {
                 auto_search::SearchTarget::for_episode(&detail, *n)
@@ -691,9 +607,8 @@ async fn run_auto_search_targets_with_upgrades(
         let search_started = left
             .as_ref()
             .map_or_else(std::time::Instant::now, |left| left.search_started);
-        // A person's search begins here: it passes only a Nyaa cooldown
-        // already running now, and the failure read below covers
-        // whatever throttle refuses it after that.
+        // A person's search passes only a Nyaa cooldown already running
+        // now; the failure read below covers any throttle after that.
         let asked = match asked {
             nyaa::Asked::ByPerson { .. } => nyaa::Asked::ByPerson {
                 since: search_started,
@@ -703,8 +618,6 @@ async fn run_auto_search_targets_with_upgrades(
         let LeftToTry {
             ranked,
             fuzzy_only,
-            // The reason the first release was passed over, reported when
-            // none is taken.
             mut passed_over,
             refusals,
             ..
@@ -733,13 +646,10 @@ async fn run_auto_search_targets_with_upgrades(
                 }
             }
         };
-        // The best release that may be grabbed for everything it covers.
-        // The import replaces the file of every episode on the grab's
-        // list, so a pack found for one episode is judged against each
-        // on-disk episode it holds, as RSS judges a batch
-        // (`upgrade::judge_release_coverage`). A release that fails
-        // gives way to the next one, so a refused pack does not hide
-        // the single-episode release ranked behind it.
+        // The best release that may be grabbed for everything it covers:
+        // the import replaces every episode on the grab's list, so a pack
+        // is judged against each on-disk episode it holds. A refused
+        // release gives way to the next one.
         let grab_for = match &search_target {
             auto_search::SearchTarget::Episode(n) => GrabFor::Episode(*n),
             auto_search::SearchTarget::Single => GrabFor::Single,
@@ -774,16 +684,9 @@ async fn run_auto_search_targets_with_upgrades(
                 passed_over.get_or_insert_with(|| answer.clone());
                 continue;
             }
-            // Per-release client routing: the indexer the release came
-            // from carries a `download_client_id` pin in multi-client
-            // setups, and a Nyaa result goes to the Nyaa card's client
-            // (`client_for_release_with_id`), so a torznab indexer
-            // pinned to qBit dispatches to qBit and a newznab indexer
-            // pinned to SAB dispatches to SAB. A release with no client
-            // to go to (a torrent where only SABnzbd is set up) is
-            // passed over for the next one. Returns the resolved client
-            // + the persisted dispatch id so the grab row can stamp
-            // `download_client_id` for delete-routing later.
+            // Per-release routing: the indexer's client pin, or the Nyaa
+            // card's client. A release with no client to go to is passed
+            // over. The id is stamped on the grab row for later deletes.
             let Some((qbit, dispatch_client_id)) = state
                 .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
                 .await
@@ -798,8 +701,6 @@ async fn run_auto_search_targets_with_upgrades(
                 passed_over.get_or_insert("no download client for its source".to_string());
                 continue;
             };
-            // Classify up front so both upgrade-verification and log labels
-            // read the same result.
             let incoming_classification = crate::services::source::classify_release(
                 &state.db,
                 &result.title,
@@ -897,15 +798,9 @@ async fn run_auto_search_targets_with_upgrades(
                     ));
                     continue;
                 }
-                // For upgrade targets, verify the found release is
-                // actually an upgrade over what's on disk: the same
-                // decision as the daily sweep and RSS
-                // (`source::judge_upgrade` through
-                // `upgrade::judge_release_for_episode`: quality against
-                // the cutoff, a revision from the same group, a better
-                // Custom Format score). A bare rank comparison here let
-                // the Wanted page's cutoff search take a BDMV pack for
-                // a Remux file the sweep refuses.
+                // An upgrade target takes the release only if it is an
+                // upgrade by the sweep's and RSS's rule
+                // (`upgrade::judge_release_for_episode`), never by bare rank.
                 if let auto_search::SearchTarget::Episode(ep_num) = &target
                     && let Some(existing) = upgrades.classifications.get(ep_num)
                 {
@@ -961,9 +856,8 @@ async fn run_auto_search_targets_with_upgrades(
                         }
                     }
                 }
-                // For selective downloads, prefer the `.torrent` URL
-                // over the magnet: qBit can parse metadata straight
-                // from the file instead of waiting on DHT/trackers.
+                // A selective add prefers the `.torrent` URL: the client
+                // reads the file list from it without waiting on DHT.
                 let wants_selective = !result.info_hash.is_empty()
                     && auto_search::has_selective_discriminator(&detail);
                 let url = if wants_selective && !result.torrent.is_empty() {
@@ -984,35 +878,8 @@ async fn run_auto_search_targets_with_upgrades(
                     skipped.push(format!("{}: no magnet/torrent URL", label));
                     continue;
                 }
-                // Selective-file path for multi-part / multi-season
-                // packs. `pick_wanted_file_indices` narrows by part
-                // number (Kizumonogatari II in a Monogatari megapack)
-                // or positive subtitle match (Stardust Crusaders in a
-                // JoJo S1–S5 pack). The gate only runs this branch
-                // when the detail has an actual discriminator to try,
-                // so single-entry series fall through to the plain
-                // add. Franchise roots without their own subtitle
-                // (JoJo S1) also fall through — they're handled by
-                // the multi-series auto-expand path below, which
-                // downloads the full pack and routes each sibling's
-                // files to its own library entry. On filter error,
-                // fall back to a full add rather than dropping the
-                // grab entirely.
-                // `effective_hash` is the id Ryokan persists on
-                // `grabbed_torrents.hash` — same rationale as the interactive
-                // grab handler in handlers/library/search/grab.rs. BT clients
-                // echo the precomputed info_hash via `add_torrent_returning_id`'s
-                // default impl; SAB returns its `nzo_id`, which is the only
-                // id SAB lets you key queue/history ops by. Without this
-                // capture, SAB-routed grabs land with `hash=""` and the
-                // post-processing reconcile loop marks them removed after
-                // 30s when `list_scoped` can't match them.
-                // Only for a request that names an AniList entry as one
-                // (`?by=anilist`, the page of a series outside the
-                // library). A bare id with no row behind it is a library
-                // id whose series was removed, which the resolver reads
-                // as an AniList id: that is some other anime, and it is
-                // not added.
+                // Only for `?by=anilist`: a bare id with no row is a removed
+                // series' library id read as an AniList id, some other anime.
                 if series_id.is_none()
                     && by_anilist
                     && cfg.manual_search_auto_add
@@ -1026,11 +893,9 @@ async fn run_auto_search_targets_with_upgrades(
                     );
                     series_id = Some(added.id);
                 }
-                // The episodes this grab was recorded for (filled
-                // below once the grab row is written).
                 let mut queued_episodes: Vec<i32> = Vec::new();
-                // Set when the client took the release and no grab
-                // stands behind it for this series (below).
+                // The client took the release but no grab of this series
+                // stands behind it.
                 let mut unrecorded = false;
                 // The row first, then the client (`AheadGrab`): a
                 // process that dies between the two leaves a grab that
@@ -1046,12 +911,8 @@ async fn run_auto_search_targets_with_upgrades(
                                 is_batch: result.is_batch,
                                 download_client_id: Some(dispatch_client_id),
                                 source_url: &url,
-                                // A search nobody picked an episode for
-                                // is Ryokan's own pick, and the import
-                                // replaces a file with it only as an
-                                // upgrade. One episode's own search
-                                // button stays a person's; Mark failed's
-                                // replacement is Ryokan's.
+                                // Ryokan's own pick: the import replaces
+                                // a file with it only as an upgrade.
                                 automatic,
                             },
                         )
@@ -1059,11 +920,8 @@ async fn run_auto_search_targets_with_upgrades(
                     }
                     None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
                 };
-                // The check at the top of the loop (#102) runs before
-                // this target's search, which takes seconds. A series
-                // removed in that time has nothing to record the grab
-                // against, and the release, once sent, sat in the
-                // client with no row.
+                // The series may have been removed during this target's
+                // search; then nothing is sent.
                 if ahead.series_gone() {
                     logger::info(
                         &state.db,
@@ -1091,14 +949,11 @@ async fn run_auto_search_targets_with_upgrades(
                         cancelled: true,
                     });
                 }
-                // Whose download the release already is, before the
-                // client is asked (`pending_series_for_hash`; a row
-                // written ahead is this search's own). Another series':
-                // passed over here. It used to be found out after the
-                // add, and a selective add had by then set every file of
-                // that series' pack that this one does not want to skip.
-                // This series' own: the add narrows nothing, so what the
-                // first grab chose stays wanted.
+                // Whose download the release already is, asked before the
+                // client (a row written ahead is this search's own).
+                // Another series': passed over, since a selective add would
+                // skip that series' files. This series' own: added plainly,
+                // so what the first grab chose stays wanted.
                 let held_by = if ahead.id().is_none() {
                     crate::models::grabbed_torrents::pending_series_for_hash(
                         &state.db,
@@ -1127,11 +982,8 @@ async fn run_auto_search_targets_with_upgrades(
                             .add_torrent_with_file_filter(&url, &info_hash_clone, &mut pick)
                             .await
                         {
-                            // Selective branch echoes the precomputed
-                            // info_hash since `add_torrent_with_file_filter`
-                            // doesn't return an id. SAB grabs don't fire
-                            // this branch in practice (require info_hash
-                            // non-empty, which NZBs lack).
+                            // No id comes back from a filtered add; the
+                            // info hash stands (NZBs never take this branch).
                             Ok(crate::services::download_client::SelectiveOutcome::Filtered(
                                 kept,
                             )) => Ok((Some(kept), result.info_hash.clone())),
@@ -1198,16 +1050,11 @@ async fn run_auto_search_targets_with_upgrades(
                         .await;
                         // Record for post-processing and episode quality tags.
                         if let Some(sid) = series_id {
-                            // Every episode a batch or a multi-episode
-                            // release covers gets a grab tag.
                             queued_episodes = ep_nums.clone();
-                            // `record_grab` returns `None` on the
-                            // empty-hash + FK-violation anomaly path
-                            // documented on the model, or on a DB
-                            // error. The torrent is already in the
-                            // client at this point, so don't unwind —
-                            // skip the seed-rule + attribution stamp
-                            // and let the next reconcile pick it up.
+                            // `None` on a DB error or the anomaly path
+                            // documented on the model. The torrent is in
+                            // the client already: skip the stamps and let
+                            // the next reconcile pick it up.
                             let grab_id = ahead
                                 .sent(
                                     &effective_hash,
@@ -1229,11 +1076,6 @@ async fn run_auto_search_targets_with_upgrades(
                                 )
                                 .await;
                             }
-                            // Issue #28 — apply per-indexer
-                            // seed rules + stamp attribution.
-                            // Nyaa grabs (indexer_id None) take the
-                            // existing path (no seed-rule call,
-                            // respect_seed_rules stays 0).
                             if let Some(gid) = grab_id {
                                 crate::services::download_client::stamp_seed_rules(
                                     &state.db,
@@ -1243,28 +1085,14 @@ async fn run_auto_search_targets_with_upgrades(
                                     result.indexer_id,
                                 )
                                 .await;
-                                // Stamp the resolved download_client_id
-                                // on the grab row so the per-grab
-                                // routing in `delete_episode_file` /
-                                // `cancel_pending_episode` (via
-                                // `state.resolve_grab_client`) sends
-                                // the eventual delete to the SAME
-                                // client that received the add.
-                                // Mirrors the manual grab handler in
-                                // `handlers/library/search/grab.rs`.
+                                // So a later delete goes to the client
+                                // that took the add.
                                 let _ = crate::models::grabbed_torrents::set_download_client(
                                     &state.db,
                                     gid,
                                     Some(dispatch_client_id),
                                 )
                                 .await;
-                                // Issue #118 — fire `Grabbed`. The
-                                // auto_search path has full context:
-                                // matched indexer (Nyaa-direct = None),
-                                // total CF score from the scoring pass,
-                                // dispatch client kind. This is the
-                                // most-instrumented call site on the
-                                // event taxonomy.
                                 let indexer = crate::services::notifications::resolve_indexer_name(
                                     state,
                                     result.indexer_id,
@@ -1281,11 +1109,10 @@ async fn run_auto_search_targets_with_upgrades(
                                 )
                                 .await;
                             }
-                            // Tag rows only with a grab behind them:
-                            // this one's own row, or the pending grab
-                            // of this series the release already is. A
-                            // release downloading for another series
-                            // marked these episodes grabbed for good.
+                            // Tag rows only with a grab of this series
+                            // behind them (this one, or the pending grab
+                            // it joined); otherwise they stay grabbed for
+                            // good.
                             let recorded = grab_id.is_some()
                                 || crate::models::grabbed_torrents::join_pending_grab(
                                     &state.db,
@@ -1311,41 +1138,20 @@ async fn run_auto_search_targets_with_upgrades(
                                 )
                                 .await;
                             }
-                            // Phase 2 sibling auto-expand: when the
-                            // grab is a batch covering a franchise
-                            // (e.g. JoJo S1-S5), detect sibling
-                            // entries in the file list and add them
-                            // to the library so post-processing can
-                            // route each file to the correct series.
-                            // Only runs on fresh grabs (existing
-                            // grab_id skips the route-write path).
-                            //
-                            // Skip auto-expand when selective narrowing
-                            // successfully applied — the user is
-                            // explicitly targeting one sibling inside a
-                            // megapack (e.g. Stardust Crusaders in a
-                            // JoJo pack), so the other siblings' files
-                            // are marked priority=0 in qBit and will
-                            // never land. Creating ghost library rows
-                            // for them would leave dangling entries
-                            // with no imported files. The
-                            // `kept.is_none()` fallback path
-                            // (selective filter timed out → full
-                            // download) still auto-expands because the
-                            // whole pack is actually downloading.
+                            // Auto-expand a batch to sibling series found
+                            // in its file list. Not after a selective add
+                            // narrowed it: the siblings' files are skipped
+                            // and would leave library rows with no files.
+                            // A selective add that fell back to the full
+                            // pack still expands.
                             let selective_narrowed = wants_selective && kept.is_some();
                             if result.is_batch
                                 && !selective_narrowed
                                 && let Some(grab_id) = grab_id
                             {
-                                // Fire-and-forget so the HTTP handler
-                                // doesn't block up to ~60s waiting on
-                                // the client to discover metadata (see
-                                // the `wait_for_files` call inside
-                                // `auto_expand_library_from_pack`).
-                                // Failures here only affect post-
-                                // processing routing, which already
-                                // falls back to the parent series.
+                                // Spawned: the metadata wait can take
+                                // minutes, and a failure only costs the
+                                // routing, which falls back to this series.
                                 let db_task = state.db.clone();
                                 let qbit_task = qbit.clone();
                                 let info_hash_task = effective_hash.clone();
@@ -1383,12 +1189,9 @@ async fn run_auto_search_targets_with_upgrades(
                             &e,
                         )
                         .await;
-                        // With the client out of reach every add after
-                        // this one would wait out the same timeout. A
-                        // client that answered refused this release (one
-                        // qBittorrent holds under another app's category,
-                        // say), which says nothing about the next one or
-                        // about the other episodes.
+                        // An unreachable client ends the search (every add
+                        // would wait out the same timeout). A refusal says
+                        // nothing about the next release.
                         if crate::services::upgrade::client_unreachable(&e) {
                             return Err((axum::http::StatusCode::BAD_GATEWAY, e));
                         }
@@ -1427,9 +1230,8 @@ async fn run_auto_search_targets_with_upgrades(
                 });
                 if queued_batch && allow_batch {
                     if queued_episodes.is_empty() {
-                        // No episode list to go by (no series row to
-                        // record the grab against): the pack is taken
-                        // to cover the season, as before.
+                        // No episode list (no series row): the pack is
+                        // taken to cover the season.
                         logger::info(
                             &state.db,
                             LogCategory::AutoSearch,
@@ -1451,10 +1253,8 @@ async fn run_auto_search_targets_with_upgrades(
                     .await;
                     covered_by_pack.extend(queued_episodes);
                 } else if queued_episodes.len() > 1 {
-                    // One file holding several episodes (`- 01-02`,
-                    // #246) covers them like a pack. Only a batch was
-                    // counted, so the next target found the same file
-                    // and it was sent to the client again.
+                    // One file holding several episodes (`- 01-02`)
+                    // covers them like a pack.
                     covered_by_pack.extend(queued_episodes);
                 }
             }
@@ -1472,9 +1272,7 @@ async fn run_auto_search_targets_with_upgrades(
                 )
                 .await;
                 // Nothing found while Nyaa was failing is not "no
-                // release": say which, here and in the log. The
-                // collectors drop failed queries, and an outage or a
-                // rate limit used to read exactly like an empty Nyaa.
+                // release": the collectors drop failed queries, so say so.
                 let nyaa_failure =
                     crate::services::nyaa::search_failure_since_for(search_started, asked);
                 if let Some(error) = &nyaa_failure
@@ -1547,12 +1345,9 @@ async fn run_auto_search_targets_with_upgrades(
     })
 }
 
-/// The on-disk episodes an auto-search may look for upgrades of: none
-/// when the series' Upgrades switch is off (the daily sweep and RSS
-/// honor the same switch), the given `existing_eps` when the caller
-/// asks for them whatever is monitored (`include_disk_upgrades`: every
-/// file on disk, or the Wanted page's cutoff row), else the monitored
-/// ones.
+/// The on-disk episodes an auto-search may look for upgrades of: none when
+/// the series' Upgrades switch is off, `existing_eps` when
+/// `include_disk_upgrades`, else the monitored ones.
 fn upgrade_candidate_episodes<'a>(
     tracked: Option<&series::Series>,
     include_disk_upgrades: bool,
@@ -1597,10 +1392,7 @@ pub(crate) enum SearchScope {
     /// already downloading, plus the upgrade targets.
     Monitored,
     /// The Wanted page's Missing row for the series: these episodes and
-    /// nothing else. The page has already applied its own rule (the
-    /// library card's have-set, the aired bound, the tag states), and
-    /// its search used to run the whole series search instead, which
-    /// went by a different one.
+    /// nothing else (the page has already applied its own rule).
     WantedMissing(Vec<i32>),
     /// The Wanted page's cutoff row: an upgrade of each of these on-disk
     /// episodes and nothing else.
@@ -1608,12 +1400,9 @@ pub(crate) enum SearchScope {
 }
 
 /// How many of a library series' episodes a search may look for: the
-/// Wanted page's bound (`local_metadata::aired_bound`), with the
-/// detail's count standing in when the row has none. With no count and
-/// nothing to say how far the series has aired there is nothing to go
-/// by, and the search is not bounded. A series that has not started, or
-/// whose first episode is still ahead, has aired none and is not
-/// searched.
+/// aired bound, with the detail's count standing in when the row has
+/// none. Unbounded with no count and no airing data; 0 for a series that
+/// has aired nothing.
 async fn aired_bound_for_search(
     db: &SqlitePool,
     tracked: &series::Series,
@@ -1665,8 +1454,8 @@ pub(crate) async fn search_series(
     let tracked = if let Some(row) = tracked_row {
         Some(row)
     } else {
-        // AniList id first: a MAL id can name several AniList entries
-        // (#292), and only a MAL-fallback row of it is this series.
+        // AniList id first: a MAL id can name several AniList entries,
+        // and only a MAL-fallback row of it is this series.
         let by_anilist = series::get_by_anilist_id(&state.db, provider_id)
             .await
             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1694,11 +1483,9 @@ pub(crate) async fn search_series(
     let existing_eps: Vec<i32> = files.present_episodes().into_iter().collect();
 
     let monitored_eps = if let Some(ref tracked_series) = tracked {
-        // An episode that has aired since the series' rows were last
-        // looked at gets its row first, as on the Wanted page. Under
-        // Missing Episodes it has none until it airs, and a search that
-        // ran before any page or RSS pass (a Seerr request made as the
-        // episode aired) found nothing monitored.
+        // An episode aired since the rows were last written gets its row
+        // first: under Missing Episodes it has none until then (a Seerr
+        // request made as the episode aired found nothing monitored).
         let _ =
             crate::services::monitoring::ensure_series_monitoring_rows(&state.db, tracked_series)
                 .await;
@@ -1722,12 +1509,8 @@ pub(crate) async fn search_series(
         }
         None => 0,
     };
-    // Already on its way: a `grabbed` tag row, or an episode a grab
-    // under way holds whatever its tag row says
-    // (`episode_tags::downloading_episodes`). The one row names one
-    // release, so with two downloads of an episode (a `v2` beside its
-    // `v1`) the end of the one it named left the other unseen, and a
-    // third release was taken.
+    // Already on its way: a `grabbed` tag row, or held by a grab under
+    // way whatever its tag row says (a `v2` beside its `v1`).
     let downloading: std::collections::HashSet<i32> = match &tracked {
         Some(row) => {
             let mut eps = episode_tags::downloading_episodes(&state.db, row.id).await;
@@ -1747,8 +1530,7 @@ pub(crate) async fn search_series(
         }
         (SearchScope::WantedCutoff(_), _) => Vec::new(),
         (SearchScope::Monitored, Some(tracked_series)) => {
-            // Aired, and not already on its way, as the upgrade targets
-            // and the Wanted page read it.
+            // Aired and not already on its way.
             let bound = aired_bound_for_search(&state.db, tracked_series, &detail).await;
             let wanted = auto_search::searchable_episodes(&monitored_eps, bound, &downloading);
             auto_search::build_monitored_targets(&detail, &existing_eps, &wanted, known_total)
@@ -1840,9 +1622,6 @@ pub(crate) async fn search_series(
     )
     .await;
     let series_id_for_grab = tracked.as_ref().map(|s| s.id);
-    // What the search task needs to judge an upgrade: the existing
-    // classification per target, plus the tag rows and disk files the
-    // policy gate reads the revision, group, and score from.
     let upgrades = UpgradeContext {
         classifications: upgrade_targets
             .into_iter()
@@ -1859,11 +1638,8 @@ pub(crate) async fn search_series(
         grabs_seen: Some(grabs_seen),
         ryokans_pick: false,
     };
-    // Spawn as an independent task so the grab completes even if the client
-    // disconnects. The spawned future is wrapped in `progress::scope` when a
-    // progress handle was registered, so deep callees inside the search
-    // pipeline can `progress::emit` into the toast without threading the
-    // handle through every signature.
+    // Spawned so the grab completes even if the browser disconnects; the
+    // progress scope lets deep callees `progress::emit` into the toast.
     let state_clone = state.clone();
     let progress_for_task = progress_handle.clone();
     let handle = tokio::spawn(progress::run_with_progress(progress_for_task, async move {
@@ -1932,8 +1708,8 @@ pub async fn auto_search_episode(
         .await
         .map_err(|e| (resolve_error_status(&e), e))?;
 
-    // As the series search does: a season the shims' fan-out added has no
-    // offset yet, and its absolute-numbered releases match nothing.
+    // A season the shims added may have no offset yet, and its
+    // absolute-numbered releases would match nothing.
     let tracked_row = maybe_hydrate_cumulative_offset(&state.db, tracked_row, &detail).await;
 
     let series_id_for_grab: Option<i64> = tracked_row.as_ref().map(|s| s.id);
@@ -1961,15 +1737,11 @@ pub async fn auto_search_episode(
         "allow_batch=false",
     )
     .await;
-    // Collapse to Single for single-entry media so movie/OVA/special
-    // release titles (which don't carry episode numbers) aren't filtered
-    // out by the Episode(n) matching rules.
+    // Single for single-entry media: their release titles carry no
+    // episode number.
     let target = auto_search::SearchTarget::for_episode(&detail, episode_number);
 
-    // Spawn as an independent task so the grab completes even if the client
-    // disconnects. The spawn is wrapped in `progress::run_with_progress`
-    // when a progress handle was registered above so deep callees can emit
-    // into the user's sticky toast without threading the handle down.
+    // Spawned, as in `search_series`.
     let state_clone = state.clone();
     let progress_for_task = progress_handle.clone();
     let handle = tokio::spawn(progress::run_with_progress(progress_for_task, async move {
@@ -1981,8 +1753,7 @@ pub async fn auto_search_episode(
             false,
             series_id_for_grab,
             UpgradeContext::default(),
-            // One episode's button: a person waits on it, so it goes
-            // out during a Nyaa cooldown.
+            // A person waits on it: it goes out during a Nyaa cooldown.
             nyaa::Asked::by_person(),
         )
         .await;

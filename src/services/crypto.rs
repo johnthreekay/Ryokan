@@ -1,65 +1,22 @@
-//! AEAD encryption for OAuth tokens + other at-rest secrets.
+//! ChaCha20-Poly1305 encryption for at-rest secrets: the AniList / MAL
+//! OAuth tokens in `external_accounts.*_token_encrypted`. The tokens are
+//! long-lived and grant write access to the user's real list.
 //!
-//! Issue #62 groundwork. AL / MAL OAuth tokens are 1-year-TTL
-//! credentials that authorize reading + writing the user's real
-//! external account (Ryokan doesn't write back itself, but the token
-//! scope still grants write access — if one leaked, an attacker
-//! could modify the user's AL list). That's a higher stakes profile
-//! than the qBit / Jellyfin API keys Ryokan historically stored in
-//! plaintext, so tokens live in `external_accounts.*_token_encrypted`
-//! blobs encrypted with ChaCha20-Poly1305 AEAD.
+//! Key:
+//! 32 bytes, loaded once into [`static@KEY`]. First match wins:
 //!
-//! Plaintext tokens exist only briefly in memory during outbound API
-//! calls. The DB-at-rest copy is always ciphertext. A `ryokan
-//! --sanitize-db-for-debug` CLI (planned)
-//! blanks these columns before the user posts their DB in a bug
-//! report.
+//! 1. `RYOKAN_ENCRYPTION_KEY`: base64, padded or not.
+//! 2. The key file (`<data dir>/.ryokan-key`, or `RYOKAN_KEY_FILE_PATH`):
+//!    raw 32 bytes.
+//! 3. Generated on first run and written to the key file, 0600 on Unix.
 //!
-//! ## Key provisioning
+//! No rotation: a changed key invalidates every stored token.
 //!
-//! 32 raw bytes, loaded once at startup via [`static@KEY`]
-//! (`LazyLock<[u8; 32]>`, matching the existing `TRUST_PROXY_HEADERS`
-//! + `COOKIE_SECURE` pattern). Three sources, first match wins:
-//!
-//!   1. **`RYOKAN_ENCRYPTION_KEY` env var** — base64-encoded 32 bytes
-//!      (44 characters padded or 43 unpadded; both accepted). The
-//!      Docker / Kubernetes path: secrets belong in the orchestrator,
-//!      mounted as an env var at container start.
-//!   2. **`<data dir>/.ryokan-key` file** — raw 32 bytes, mode `0600`
-//!      (`RYOKAN_KEY_FILE_PATH` overrides the path). The
-//!      bare-metal install path: `cargo run` auto-generates one on
-//!      first boot and every subsequent boot reads it back. `data/`
-//!      is gitignored so the key can't accidentally get committed.
-//!   3. **Auto-generated on first run** — via `rand::rng()`. Written
-//!      to the key-file path with mode `0600` (Unix only — on other
-//!      platforms the file is created with default permissions and a
-//!      `warn` is logged).
-//!
-//! Key rotation is a later-PR concern. For now the key is stable for
-//! the process lifetime + across restarts.
-//!
-//! ## Security model
-//!
-//! If an attacker has the SQLite database *and* the key, they have
-//! the tokens. The encryption protects against three specific vectors:
-//!
-//!   - **"User pastes their DB in a bug report"** — common enough that
-//!     the `--sanitize-db-for-debug` CLI exists, and the encryption
-//!     provides defense-in-depth for the cases where a user forgets.
-//!   - **"Read-only DB exfiltration"** (stolen backup, misconfigured
-//!     share, a reverse-proxy path traversal that reaches `data/`
-//!     but not `data/.ryokan-key` by virtue of the `.` prefix) — the
-//!     ciphertext is useless without the key.
-//!   - **"Passive observer with DB access but no filesystem access"** —
-//!     e.g., a DB admin on a managed SQLite-backed service.
-//!
-//! It does NOT protect against: full filesystem compromise, process
-//! memory inspection, a running-process key extraction, or a stolen
-//! DB *and* stolen key file together.
-//!
-//! Passphrase-derived keys (user types a passphrase at startup,
-//! derived via Argon2) are deferred to a follow-up issue — the UX
-//! cost doesn't fit the "self-hosted single-user PVR" shape at v1.4.0.
+//! What it protects against:
+//! The database without the key: a DB pasted in a bug report, a stolen
+//! database file, read access to the DB but not the filesystem. Not the
+//! database and the key file together, filesystem compromise, or memory
+//! inspection.
 
 use std::fs;
 use std::path::Path;
@@ -68,29 +25,15 @@ use std::sync::LazyLock;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-// `Rng` is rand 0.10's infallible-fill trait (what used to be
-// `RngCore` in earlier rand versions). `rand::rng()` returns a
-// `ThreadRng` which is `CryptoRng`-qualified, so `fill_bytes` here
-// sources from the OS random device.
+// rand 0.10's fill trait. `rand::rng()` is a `CryptoRng` seeded from the OS.
 use rand::Rng;
 
-/// Nonce length for ChaCha20-Poly1305: 96 bits = 12 bytes.
 const NONCE_LEN: usize = 12;
 
-/// Key-file name inside the data directory (`services::paths`) when
-/// the `RYOKAN_ENCRYPTION_KEY` env var isn't set. `RYOKAN_KEY_FILE_PATH`
-/// overrides the whole path. Before #259 the default was CWD-relative
-/// `data/.ryokan-key`, which the Docker image (WORKDIR /app) resolved
-/// to an unwritable `/app/data/`, so the image had to pin the override;
-/// the image now sets `RYOKAN_DATA_DIR=/data` and the key lands next to
-/// the database on its own.
 const KEY_FILE_NAME: &str = ".ryokan-key";
 
-/// Process-lifetime AEAD key. Initialized lazily on first call to
-/// [`encrypt`] or [`decrypt`]. Panicking inside the initializer is
-/// deliberate — a key-load failure at startup is unrecoverable and
-/// should halt boot loudly rather than silently running with an
-/// empty token store or random per-process key.
+/// The panic is deliberate: a key-load failure must halt boot, never run
+/// with an empty token store or a random per-process key.
 static KEY: LazyLock<[u8; 32]> = LazyLock::new(|| match load_or_generate_key() {
     Ok(bytes) => bytes,
     Err(e) => panic!("ryokan encryption-key init failed: {e}"),
@@ -107,12 +50,8 @@ fn load_or_generate_key() -> Result<[u8; 32], String> {
     load_or_generate_key_file(&key_file_path())
 }
 
-/// The effective key-file path: `RYOKAN_KEY_FILE_PATH` when set, else
-/// `<data dir>/.ryokan-key`. Read on every key-init attempt (LazyLock
-/// fires once per process) rather than cached. Backup (#126) includes
-/// this file in the archive and restore writes it back. Not the source
-/// of truth when `RYOKAN_ENCRYPTION_KEY` is set; that key wins at load
-/// time regardless of the file.
+/// `RYOKAN_KEY_FILE_PATH` when set, else `<data dir>/.ryokan-key`. Not
+/// read for the key when `RYOKAN_ENCRYPTION_KEY` is set.
 pub fn key_file_path() -> std::path::PathBuf {
     crate::services::paths::override_or_data_path("RYOKAN_KEY_FILE_PATH", KEY_FILE_NAME)
 }
@@ -155,10 +94,6 @@ fn load_or_generate_key_file(path: &Path) -> Result<[u8; 32], String> {
 }
 
 fn generate_random_key() -> Result<[u8; 32], String> {
-    // `ThreadRng` is `CryptoRng`-qualified and sources from the OS
-    // random device; `fill_bytes` is infallible in practice, but we
-    // keep the Result return type so callers can treat key-gen as
-    // fallible alongside the other key-load paths.
     let mut buf = [0u8; 32];
     rand::rng().fill_bytes(&mut buf);
     Ok(buf)
@@ -172,16 +107,9 @@ fn write_key_file(path: &Path, key: &[u8; 32]) -> Result<(), String> {
             .map_err(|e| format!("could not create {}: {}", parent.display(), e))?;
     }
 
-    // On Unix, create with mode 0600 atomically — `fs::write` followed
-    // by `set_permissions` opens a TOCTOU window where the file briefly
-    // exists with umask-default perms (typically 0644). A local user
-    // with read access to `data/` could see the key during that window
-    // on first boot. `OpenOptions::create_new(true).mode(0o600)` makes
-    // the kernel apply 0600 at inode creation time; a concurrent reader
-    // in the gap before the write completes sees an empty file at
-    // worst. On non-Unix platforms (Windows) we fall through to plain
-    // `fs::write` and rely on the parent dir's ACL — already user-scoped
-    // on a typical install.
+    // 0600 at creation, not `fs::write` then `set_permissions`, which
+    // leaves the key readable under the umask's mode for a moment.
+    // Elsewhere the parent directory's ACL has to do.
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -202,19 +130,12 @@ fn write_key_file(path: &Path, key: &[u8; 32]) -> Result<(), String> {
     Ok(())
 }
 
-/// AEAD-encrypt `plaintext`. Output layout: `nonce || ciphertext || tag`
-/// concatenated as a single `Vec<u8>`, nonce randomized per-call.
-///
-/// Suitable for blob columns (no base64 wrapping — the DB driver
-/// handles binary transparently). If the caller needs a string
-/// representation (logs, debug dumps), base64-encode the output
-/// separately.
+/// Encrypt to `nonce || ciphertext || tag` with a random nonce, for a
+/// blob column.
 pub fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = ChaCha20Poly1305::new(&Key::from(*KEY));
-    // 96-bit random nonce, generated through the same rand 0.10 path
-    // `generate_random_key` uses (rather than chacha20poly1305's own
-    // re-export of rand_core 0.6's OsRng, which doesn't match rand
-    // 0.10's trait surface).
+    // Through rand 0.10, not chacha20poly1305's re-exported rand_core
+    // 0.6 `OsRng`, whose traits don't match.
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from(nonce_bytes);
@@ -228,11 +149,8 @@ pub fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// AEAD-decrypt the output of [`encrypt`]. Returns an error on any
-/// tampering (wrong key, modified nonce, modified ciphertext, or
-/// truncated input); the Poly1305 tag check rejects altered inputs
-/// before the ChaCha20 stream keying step, so a tampered blob never
-/// decrypts into anything — never silently corrupted plaintext.
+/// Decrypt the output of [`encrypt`]. A wrong key, any tampering or a
+/// truncated input is an error, never corrupted plaintext.
 pub fn decrypt(ciphertext_with_nonce: &[u8]) -> Result<Vec<u8>, String> {
     if ciphertext_with_nonce.len() < NONCE_LEN {
         return Err("ciphertext too short — missing nonce prefix".into());
@@ -246,19 +164,13 @@ pub fn decrypt(ciphertext_with_nonce: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("AEAD decrypt failed: {e}"))
 }
 
-/// Blank an encrypted blob for `--sanitize-db-for-debug`. Callers
-/// overwrite the DB cell with this sentinel value so a sanitized
-/// dump is distinguishable from a genuinely-empty field. Deliberately
-/// not valid ciphertext (too short for any real encrypted payload)
-/// so a regression that tries to decrypt a blanked cell fails loudly.
+/// What a sanitized database holds in place of an encrypted blob, so it
+/// differs from an empty field. Shorter than a nonce on purpose, so
+/// decrypting it fails.
 pub const SANITIZED_SENTINEL: &[u8] = b"[REDACTED]";
 
-/// Force the [`static@KEY`] LazyLock to initialize, paralleling the
-/// `warm_timing_equalizer` pattern in `models::user`. Called at
-/// startup so the first OAuth `/submit` doesn't pay the cold key-
-/// load cost (env-var parse + file read or first-run generation +
-/// 0600 chmod). Cheap to call repeatedly — `LazyLock::force` short-
-/// circuits after the first invocation.
+/// Load the key at startup, so a bad key halts boot and the first OAuth
+/// request doesn't pay for loading it.
 pub fn warm_key() {
     LazyLock::force(&KEY);
 }
@@ -268,11 +180,8 @@ mod tests {
     use super::*;
     use std::env;
 
-    /// Lock so tests that manipulate `RYOKAN_ENCRYPTION_KEY` or the
-    /// key file don't step on each other's state. The `KEY` static is
-    /// a process-wide `LazyLock` and only initializes once per test
-    /// binary, so round-trip tests that depend on a particular key
-    /// source must be serialized.
+    /// Serializes tests that set `RYOKAN_ENCRYPTION_KEY` or force `KEY`,
+    /// which initializes once per process.
     static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn example_key() -> [u8; 32] {
@@ -291,9 +200,6 @@ mod tests {
 
     #[test]
     fn decode_key_accepts_unpadded_base64() {
-        // Unpadded base64 for a 32-byte input drops at most 2 `=`.
-        // Accepting both padded and unpadded means a user pasting
-        // their key from an arbitrary tool doesn't hit format errors.
         let b64_padded = base64::engine::general_purpose::STANDARD.encode(example_key());
         let b64_unpadded = b64_padded.trim_end_matches('=').to_string();
         assert_eq!(
@@ -350,15 +256,11 @@ mod tests {
     #[test]
     fn encrypt_roundtrip() {
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        // Force a known key via env var so the test doesn't depend
-        // on whatever the LazyLock got on first call from some other
-        // test in the binary.
+        // Has effect only if no other test initialized `KEY` first.
         let b64 = base64::engine::general_purpose::STANDARD.encode(example_key());
         unsafe {
             env::set_var("RYOKAN_ENCRYPTION_KEY", b64);
         }
-        // First call initializes KEY. Subsequent tests in the same
-        // binary won't re-init it because LazyLock is one-shot.
         LazyLock::force(&KEY);
 
         let plaintext = b"hunter2 oauth token payload with special chars \0\x7f";
@@ -374,9 +276,6 @@ mod tests {
 
     #[test]
     fn encrypt_produces_unique_ciphertexts_for_identical_plaintext() {
-        // Random nonce per-call → identical plaintext encrypts to
-        // distinct ciphertexts. Verifies we're not accidentally using
-        // a fixed or monotonic nonce.
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         LazyLock::force(&KEY);
         let plaintext = b"same payload";
@@ -390,7 +289,7 @@ mod tests {
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         LazyLock::force(&KEY);
         let mut ct = encrypt(b"secret").unwrap();
-        // Flip one bit in the body (past the nonce prefix).
+        // One bit past the nonce prefix.
         let idx = NONCE_LEN + 1;
         ct[idx] ^= 0x01;
         assert!(
@@ -415,28 +314,19 @@ mod tests {
     fn decrypt_rejects_truncated_input() {
         // Too short even to hold the nonce prefix.
         assert!(decrypt(&[0u8; 4]).is_err());
-        // Nonce-only, no body — Poly1305 tag absent.
+        // Nonce only, no tag.
         assert!(decrypt(&[0u8; NONCE_LEN]).is_err());
     }
 
     #[test]
     fn decrypt_rejects_sanitized_sentinel() {
-        // The `--sanitize-db-for-debug` CLI overwrites encrypted-token
-        // blobs with `SANITIZED_SENTINEL` (b"[REDACTED]"). The sentinel
-        // is shorter than `NONCE_LEN`, so `decrypt` must fail loudly.
-        // A regression that lengthens the sentinel without checking
-        // this could let a sanitized blob silently decrypt to garbage
-        // plaintext — the sync task would then try to use that as an
-        // OAuth token and confuse the failure mode.
         assert!(
             decrypt(SANITIZED_SENTINEL).is_err(),
             "SANITIZED_SENTINEL must not be a valid AEAD ciphertext"
         );
     }
 
-    /// Minimal stand-in for the `tempfile` crate so we don't add a
-    /// dev-dep just for two tests. Returns a handle that removes the
-    /// directory on drop.
+    /// A directory removed on drop, in place of a `tempfile` dev-dependency.
     fn tempdir() -> TempDir {
         let path = std::env::temp_dir().join(format!(
             "ryokan-crypto-test-{}",

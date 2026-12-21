@@ -1,7 +1,5 @@
-//! Shared wiremock fixture: a `MockServer` + a [`TorznabIndexer`]
-//! built against its base URL. Mirrors the
-//! `services/download_client/*/wiremock_tests/fixture.rs` pattern
-//! so the test files stay focused on the behavior under test.
+//! Shared wiremock fixture: a `MockServer` and a [`TorznabIndexer`]
+//! built against it.
 
 use wiremock::MockServer;
 
@@ -10,19 +8,13 @@ use crate::services::indexers::torznab::TorznabIndexer;
 
 pub const TEST_API_KEY: &str = "wiremock-key-01234567";
 
-/// Spin up a fresh `MockServer` and return it paired with a
-/// `TorznabIndexer` configured to talk to it. The base URL points
-/// at `<server>/api` so tests register `Mock`s on `path("/api")`.
+/// A fresh `MockServer` and a client for it. The base URL is
+/// `<server>/api`, so mocks match on `path("/api")`.
 pub async fn new_fixture() -> (MockServer, TorznabIndexer) {
     new_fixture_with_kind(KIND_TORZNAB, "Wiremock").await
 }
 
-/// Newznab variant — same wire format and same `TorznabIndexer`
-/// client (newznab is a strict subset of torznab without the
-/// torrent-specific attrs), but the row's `kind` column reads
-/// "newznab". Used by the indexer-name-propagation tests so the
-/// "Indexer" column on interactive search verifiably attributes
-/// usenet-side hits the same way it attributes torrent-side ones.
+/// [`new_fixture`] with the row's `kind` set to `newznab`.
 pub async fn new_fixture_newznab() -> (MockServer, TorznabIndexer) {
     new_fixture_with_kind(KIND_NEWZNAB, "WiremockUsenet").await
 }
@@ -39,11 +31,9 @@ pub async fn new_fixture_with_row(
     (server, client)
 }
 
-/// A row id no other fixture in this process has. The 429 cooldown
-/// (`indexers::cooldown`) is a process-wide table keyed by indexer id;
-/// with one shared id, a rate-limit test's cooldown failed every other
-/// fixture's requests under plain `cargo test` (one process for all
-/// tests), where nextest's process per test had hidden it.
+/// A row id no other fixture in this process has: the 429 cooldown is a
+/// process-wide table by id, and under plain `cargo test` (one process)
+/// a shared id let one test's cooldown fail the others.
 fn next_fixture_id() -> i64 {
     use std::sync::atomic::{AtomicI64, Ordering};
     static NEXT: AtomicI64 = AtomicI64::new(7_000);

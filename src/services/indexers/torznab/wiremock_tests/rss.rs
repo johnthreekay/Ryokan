@@ -1,20 +1,6 @@
-//! Wiremock coverage for `services::indexers::fetch_indexer_rss`
-//! (the per-indexer RSS polling path). The polling URL is the same
-//! `?t=tvsearch&cat=5070` shape the
-//! search path uses, just with empty `q` — so a single XML
-//! parser handles both directions.
-//!
-//! What's pinned here:
-//!   * Fetch issues `?t=tvsearch&cat=5070&apikey=…&q=` (empty q).
-//!   * The categories the library needs reach the wire, narrowed by
-//!     the caps and replaced by the row's override like a search's.
-//!   * Each release converts to an `RssItem` with
-//!     `RssSource::Indexer { id, name, kind }` attribution.
-//!   * `Release::link` becomes the item's `torrent` URL.
-//!   * `Release::info_hash` becomes the item's `info_hash`.
-//!
-//! sync_once integration (cooldown skip, dedup scoping, etc.)
-//! lives in commit F per the plan's phasing.
+//! `services::indexers::fetch_indexer_rss`: a `t=tvsearch` search with
+//! no `q`, its categories chosen as a search's, each release turned into
+//! an `RssItem` attributed to the indexer.
 
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
@@ -23,8 +9,7 @@ use super::fixture::{TEST_API_KEY, new_fixture};
 use crate::services::indexers::{TORZNAB_CAT_ANIME, fetch_indexer_rss};
 use crate::services::rss::RssSource;
 
-/// Single-item torznab response. Same shape as the search-path
-/// fixture; the RSS path doesn't differ on the wire.
+/// A one-item torznab response.
 const RSS_BODY: &str = r#"<?xml version="1.0"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
 <channel>
@@ -43,10 +28,7 @@ const RSS_BODY: &str = r#"<?xml version="1.0"?>
 
 #[tokio::test]
 async fn fetch_indexer_rss_polls_tvsearch_with_empty_q_and_anime_cat() {
-    // Polling URL is `?t=tvsearch&cat=5070&apikey=…&q=` with
-    // empty `q`. Pin so a future endpoint refactor can't silently
-    // switch to `?t=search` (which is uncategorized and adds
-    // noise the match step has to discard).
+    // Not `t=search`, which is uncategorized.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -66,9 +48,7 @@ async fn fetch_indexer_rss_polls_tvsearch_with_empty_q_and_anime_cat() {
     assert_eq!(it.title, "[GroupX] Synthetic.Show.S01E01.1080p.WEB");
     assert_eq!(it.guid, "g-rss-1");
     assert_eq!(it.info_hash, "abcdef1234567890abcdef1234567890abcdef12");
-    // `torrent` mirrors the enclosure URL (Release::link). The
-    // grab path picks `magnet` first, then `torrent`; here the
-    // magnet field is empty so the torrent URL is what gets used.
+    // `torrent` is the enclosure URL (`Release::link`).
     assert_eq!(it.torrent, "https://server/dl/abc?apikey=KEY");
     assert_eq!(it.resolution, "1080");
     assert!(!it.is_batch);
@@ -76,13 +56,8 @@ async fn fetch_indexer_rss_polls_tvsearch_with_empty_q_and_anime_cat() {
 
 #[tokio::test]
 async fn fetch_indexer_rss_stamps_indexer_source_attribution() {
-    // Each item's `source` carries the indexer id + name + kind.
-    // Drives:
-    //   * grab-time download-client routing via the indexer's pin
-    //     (PR commit F);
-    //   * the protocol guard at grab time (kind == "torznab" →
-    //     torrent client);
-    //   * `RssSource::label()` for the `rss_seen.source` column.
+    // The id, name and kind route the grab (the indexer's client pin,
+    // the protocol check) and label `rss_seen.source`.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -96,7 +71,7 @@ async fn fetch_indexer_rss_stamps_indexer_source_attribution() {
     assert_eq!(items.len(), 1);
     match &items[0].source {
         RssSource::Indexer { id, name, kind } => {
-            assert_eq!(*id, crate::services::indexers::Indexer::id(&client)); // fixture's row id
+            assert_eq!(*id, crate::services::indexers::Indexer::id(&client));
             assert_eq!(name, "Wiremock");
             assert_eq!(kind, "torznab");
         }
@@ -106,8 +81,6 @@ async fn fetch_indexer_rss_stamps_indexer_source_attribution() {
 
 #[tokio::test]
 async fn fetch_indexer_rss_returns_empty_for_zero_items_in_response() {
-    // An empty channel is a valid quiet-period response — must
-    // not Err. Pins the contract that the fan-out can rely on.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -126,9 +99,7 @@ async fn fetch_indexer_rss_returns_empty_for_zero_items_in_response() {
 
 #[tokio::test]
 async fn fetch_indexer_rss_propagates_indexer_5xx_error() {
-    // The torznab client already maps non-2xx to Err with a
-    // status-code-tagged message. RSS fan-out folds that
-    // Err into `indexers.rss_last_poll_error` for UI display.
+    // The error lands in `indexers.rss_last_poll_error`.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))

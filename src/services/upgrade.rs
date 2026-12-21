@@ -27,12 +27,10 @@ pub struct UpgradeSummary {
     pub status: &'static str,
 }
 
-/// Whether a failed add means the client could not be reached or would
-/// not let Ryokan in, as opposed to a client that answered and refused
-/// this release. Read off the five clients' error text: reqwest's
-/// transport error (refused, DNS, timeout) behind every client's
-/// prefix, a refused login, and a gateway answering for a client that
-/// is down. Also read off `DownloadClient::test`'s answers.
+/// Whether a failed add (or `DownloadClient::test`) means the client could
+/// not be reached or would not let Ryokan in, as opposed to refusing this
+/// release. Read off the clients' error text: reqwest's transport error, a
+/// refused login, a gateway answering for a client that is down.
 pub(crate) fn client_unreachable(err: &str) -> bool {
     const SIGNS: &[&str] = &[
         "error sending request",
@@ -55,11 +53,10 @@ pub(crate) fn client_unreachable(err: &str) -> bool {
 /// How long the check before searching waits for one client.
 const CLIENT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// The clients an automatic grab can go to: the Nyaa card's (no
-/// indexer row) when Nyaa is searched, and each indexer's. Empty means
-/// nothing a search finds could be sent anywhere, which is what "no
-/// download client configured" means for a search: asking for a torrent
-/// default instead refused every search of a setup with SABnzbd alone.
+/// The clients an automatic grab can go to: the Nyaa card's when Nyaa is
+/// searched, and each indexer's. Empty means nothing a search finds could
+/// be sent anywhere. (Asking for a torrent default instead would refuse
+/// every search of a SABnzbd-only setup.)
 pub(crate) async fn grab_routes(state: &AppState, cfg: &config::Config) -> HashSet<i64> {
     let indexer_ids: Vec<i64> = state.indexers.read().await.iter().map(|i| i.id()).collect();
     let mut routes: HashSet<i64> = HashSet::new();
@@ -78,13 +75,11 @@ pub(crate) async fn grab_routes(state: &AppState, cfg: &config::Config) -> HashS
     routes
 }
 
-/// Ask each client in `routes` once (`DownloadClient::test`), all at
-/// the same time and each for at most 15 s, before anything is
-/// searched. Returns the ones whose answer says they could not be
-/// reached, with that answer. A client that is slow to answer is not
-/// counted: its adds decide. `test` is the Settings Test button's
-/// call, so each check also creates SABnzbd's category when it is
-/// missing and makes one qBittorrent login attempt.
+/// Ask each client in `routes` once (`DownloadClient::test`), in parallel
+/// and each for at most 15 s, before searching. Returns the ones that could
+/// not be reached, with the answer. A slow client is not counted: its adds
+/// decide. `test` is the Settings Test button's call, so it also creates
+/// SABnzbd's missing category and makes one qBittorrent login attempt.
 pub(crate) async fn unreachable_routes(
     state: &AppState,
     routes: &HashSet<i64>,
@@ -116,12 +111,10 @@ pub(crate) fn no_route_reachable(
     !routes.is_empty() && routes.iter().all(|id| unreachable.contains_key(id))
 }
 
-/// The upgrade decision for one on-disk episode against a found
-/// release: `source::judge_upgrade` over the tag row's release title,
-/// group, and Custom Format score, or the bare file when there is no
-/// row (no group, so no revision, and no score). Shared by the daily
-/// sweep and the Wanted page's cutoff search, so the two surfaces
-/// agree on the same file; RSS builds the same inputs from its item.
+/// The upgrade decision for one on-disk episode against a found release:
+/// `source::judge_upgrade` over the tag row's release title, group and
+/// Custom Format score, or the bare file when there is no row. Shared by
+/// the sweep and the Wanted cutoff search so both judge a file alike.
 pub fn judge_release_for_episode(
     policy: &source::UpgradePolicy,
     cfs: &[crate::services::custom_formats::CompiledCustomFormat],
@@ -132,10 +125,9 @@ pub fn judge_release_for_episode(
     result: &crate::services::nyaa::SearchResult,
 ) -> Result<source::UpgradeKind, source::UpgradeRejection> {
     let no_seadex_hashes: HashSet<String> = HashSet::new();
-    // No tag row: no group (no revision) and no score; the renamed
-    // library file is not a release title. The group is read from the
-    // stored title the way the incoming one is: a row written before
-    // `release_fields` holds another reader's group.
+    // No tag row: no group, no revision, no score (the renamed library file
+    // is not a release title). The group is re-read from the stored title
+    // like the incoming one's, since an old row's stored group may differ.
     let (existing_title, existing_group, scorable) = match tag {
         Some(t) if !t.release_title.is_empty() => (
             t.release_title.as_str(),
@@ -209,16 +201,12 @@ pub struct CoverageContext<'a> {
     pub private_tracker_blocked: bool,
 }
 
-/// Whether a release may be grabbed automatically, given every episode
-/// it covers (`covered`, the grab's own episode list). The import
-/// replaces the file of each one, so each on-disk episode has to pass
-/// what a search for that episode alone would ask: the series'
-/// Upgrades switch, the private-tracker rule, the pin, the same-episodes
-/// rule for a multi-episode file, and `judge_release_for_episode`. RSS
-/// has always asked this of a batch (`rss::evaluate_candidate`); the
-/// sweep and the series search judged a pack against the one episode
-/// they were searching for, and a pack found for episode 2 replaced a
-/// pinned Remux at episode 1.
+/// Whether a release may be grabbed automatically, given every episode it
+/// covers (`covered`, the grab's own episode list). The import replaces
+/// each one's file, so each on-disk episode must pass what a search for it
+/// alone would ask: the Upgrades switch, the private-tracker rule, the pin,
+/// the same-episodes rule, and `judge_release_for_episode`. Judging a pack
+/// only against the searched episode let it replace a pinned file beside.
 ///
 /// `judged` is the episode the caller judges itself (its upgrade
 /// target), left out here. `Err` names the lowest episode refused.
@@ -272,13 +260,11 @@ pub fn judge_release_coverage(
     Ok(())
 }
 
-/// The grabs that were under way or imported when an automatic path
-/// read a library it was about to search for, by id and state. The
-/// daily sweep, the series and Wanted searches and RSS run side by side
-/// under locks of their own, and minutes can pass between reading what
-/// an episode has and sending a release for it, so each looks again
-/// right before it sends ([`GrabsSeen::taken_since`]). Without that two
-/// of them each took an upgrade of the same episode.
+/// The grabs under way or imported when an automatic path read the library
+/// it is about to search for, by id and state. The sweep, the series and
+/// Wanted searches and RSS run side by side under their own locks, and
+/// minutes can pass before a send, so each looks again right before it
+/// sends ([`GrabsSeen::taken_since`]), or two of them grab the same episode.
 pub(crate) struct GrabsSeen {
     grabs: Option<HashSet<(i64, String)>>,
     /// What another series' pack held for a series then (auto-expand's
@@ -418,13 +404,9 @@ const ALREADY_RUNNING: &str = "Upgrade search is already running";
 
 /// The daily search with its task row, as `main.rs`'s loop runs it.
 ///
-/// It stands aside for a search that is already going (a Run now), and
-/// touches the row only for a search of its own. It used to mark the
-/// task started without asking, be refused the lock, and write `error`,
-/// "Upgrade search is already running", over the row of the search
-/// still in progress, with an error in the log for a search that was
-/// fine. The Run now handler has asked first since it did the same to
-/// this one.
+/// Stands aside for a search already going (a Run now) and touches the row
+/// only for a search of its own, so it never writes an error over the row
+/// of the search in progress.
 pub async fn run_scheduled(state: &AppState) {
     use crate::models::scheduled_tasks;
     if is_running() {
@@ -475,9 +457,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
         source::parse_cutoff_source(&cfg.cutoff_source);
     let cutoff_resolution = Resolution::from_str(&cfg.cutoff_resolution);
-    // The full upgrade decision (cutoff, revisions, Custom Format
-    // score) for the per-candidate gate below; the quality cutoff
-    // pieces above still drive the target selection.
+    // The full upgrade decision for each candidate. The quality cutoff
+    // above picks the targets.
     let policy = source::UpgradePolicy::from_config(&cfg);
     if !policy.has_quality_cutoff() {
         return Ok(UpgradeSummary {
@@ -492,9 +473,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     let mut tracked = series::get_all(&state.db)
         .await
         .map_err(|e| e.to_string())?;
-    // The least recently checked series first, so a pass the 30-minute
-    // limit cuts short is followed by one that starts where it stopped.
-    // Each series' place and its stamp before this pass.
+    // Least recently checked first, so a pass the 30-minute limit cuts
+    // short is followed by one that starts where it stopped. Each series'
+    // place and its stamp before this pass.
     let order: HashMap<i64, (usize, Option<i64>)> = series::upgrade_check_order(&state.db)
         .await
         .map_err(|e| e.to_string())?
@@ -504,11 +485,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         .collect();
     tracked.sort_by_key(|r| order.get(&r.id).map_or(usize::MAX, |(i, _)| *i));
 
-    // Multi-client routing — resolved per-result inside the loop
-    // (`client_for_release_with_id`). The clients a grab can go to:
-    // the Nyaa card's (no indexer row) and each indexer's. We bail
-    // early here only when there is none at all: asking for a torrent
-    // default skipped the whole pass for a setup with SABnzbd alone.
+    // The client is resolved per result in the loop. Bail here only when
+    // there is none at all.
     let routes = grab_routes(state, &cfg).await;
     if routes.is_empty() {
         return Ok(UpgradeSummary {
@@ -524,21 +502,16 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     let mut total_episodes_checked: usize = 0;
     let mut total_upgrades_grabbed: usize = 0;
 
-    // One compiled-CF snapshot for the whole upgrade pass. The background
-    // scheduler can't race a CF edit during this run — if the user edits
-    // a CF mid-sweep, the next scheduled run picks it up.
+    // One Custom Format snapshot for the whole pass; an edit mid-sweep
+    // applies from the next one.
     let cfs = state.custom_formats.read().await.clone();
-    // The upgrade gate scores both sides of the comparison without
-    // SeaDex: the file on disk has no hash to look up, and giving the
-    // candidate the SeaDex Custom Format alone would let a curated
-    // pick replace an identical file for score. The seed and the
-    // scoring of the search itself still consult SeaDex.
+    // The upgrade gate scores both sides without SeaDex: the file on disk
+    // has no hash to look up, and giving the candidate the SeaDex Custom
+    // Format alone would let a curated pick replace an identical file for
+    // score. The search's own scoring still consults SeaDex.
 
-    // Issue #28 — the private trackers' ids, read once a sweep. An
-    // upgrade is not taken from one unless the series allows it
-    // (`allow_pt_upgrades`); empty when none is marked private, and
-    // the rule then never fires. The series and Wanted searches and RSS
-    // ask the same list (`indexers::private_tracker_ids`).
+    // An upgrade is not taken from a private tracker unless the series
+    // allows it (`allow_pt_upgrades`).
     let pt_indexer_ids = crate::services::indexers::private_tracker_ids(&state.indexers).await;
 
     // A client whose add failed because it could not be reached is not
@@ -557,9 +530,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     )
     .await;
 
-    // Each client is asked once before anything is searched: with none
-    // reachable the pass would spend its Nyaa and SeaDex requests on
-    // releases it cannot grab.
+    // Ask each client before searching: with none reachable the pass would
+    // spend its Nyaa and SeaDex requests on releases it cannot grab.
     let down = unreachable_routes(state, &routes).await;
     if no_route_reachable(&routes, &down) {
         let why = down.into_values().collect::<Vec<_>>().join("; ");
@@ -581,11 +553,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         }
     }
 
-    // SeaDex prewarm: collapses the typical "most series don't have a
-    // SeaDex entry" tail of the per-series loop from N sequential
-    // round-trips into ceil(N/50) batched OR-filter requests. Only
-    // runs when SeaDex is actually consulted by the scoring path
-    // (config toggle OR a SeaDex-using Custom Format installed).
+    // SeaDex prewarm: most series have no entry, and batching the lookups
+    // turns N sequential requests into ceil(N/50). Only when scoring
+    // consults SeaDex at all.
     let seadex_will_be_consulted =
         cfg.seadex_enabled || crate::services::custom_formats::has_seadex_cf(&cfs);
     if seadex_will_be_consulted && stopped.is_none() {
@@ -604,27 +574,21 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     // the back of the next pass. A stop for a client or Nyaa puts the
     // stamp back: that series was not checked and keeps its turn.
     'series: for row in &tracked {
-        // The check before searching found no client to grab with.
         if stopped.is_some() {
             break;
         }
         let checked_before = order.get(&row.id).and_then(|(_, at)| *at);
         let _ = series::stamp_upgrade_checked(&state.db, row.id).await;
-        // Skip series with no folder (not set up yet).
         if row.folder_name.is_empty() {
             continue;
         }
 
-        // Phase 4: per-series upgrade opt-out. User can disable upgrades
-        // for individual series via the series detail page toggle.
         if !row.allow_upgrades {
             continue;
         }
 
-        // Issue #102 — the tracked snapshot was pulled at the top of
-        // the sweep; a series removed mid-iteration would still be
-        // checked (and any upgrade hit grabbed). Re-read the row each
-        // iteration so a removed series stops the cascade promptly.
+        // `tracked` was read at the start; a series removed since must not
+        // be searched or grabbed for.
         if !crate::handlers::library::search::series_still_in_library(&state.db, Some(row.id)).await
         {
             continue;
@@ -651,11 +615,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             .await
             .unwrap_or_default();
 
-        // Check all on-disk episodes for upgrades. The monitoring system governs
-        // what to *acquire* (missing/future), not what to *upgrade*, so we use
-        // disk presence directly rather than monitor state.
-        // Less the episodes a download is under way for, whatever their
-        // tag row says (`episode_tags::downloading_episodes`).
+        // Every on-disk episode, whatever its monitor state (monitoring
+        // governs acquiring, not upgrading), less those a download is under
+        // way for.
         let downloading = episode_tags::downloading_episodes(&state.db, row.id).await;
         let on_disk_eps: Vec<i32> = files
             .own
@@ -674,20 +636,16 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             &quality_tags,
         );
         // Targets are quality-only, as in Sonarr: a file at the quality
-        // cutoff with a Custom Format total under the format cutoff is
-        // reached through RSS, not swept. `find_best_for_target` returns
-        // one candidate and a higher-quality one is "cutoff met" for
-        // such a file, so sweeping it would burn a search per day that
-        // can never succeed.
+        // cutoff but under the Custom Format cutoff is reached through RSS.
+        // Sweeping it would burn a daily search that can never succeed.
         if upgrade_targets.is_empty() {
             continue;
         }
 
-        // We need an AnimeDetail for find_best_for_target. Use the metadata cache
-        // to avoid hitting external APIs during background tasks. The
-        // series' alternate titles ride along: the exact title gate is
-        // verbatim-only, so a show that only auto-searches through an
-        // alternate title would otherwise never upgrade.
+        // The cached detail, so a background task asks no provider. The
+        // series' alternate titles ride along: the title gate is verbatim
+        // only, so a show found only by an alternate title would otherwise
+        // never upgrade.
         let detail = match metadata_cache::get_by_series_id(&state.db, row.id).await {
             Ok(Some(cached)) => {
                 auto_search::with_alternate_titles(cached.detail, &row.alternate_titles)
@@ -730,14 +688,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         )
         .await;
 
-        // Episode numbers already covered by a batch we grabbed earlier
-        // in this series's loop. Without this, a 12-episode BD pack
-        // covering eps 1..=12 would be re-found and re-grabbed once per
-        // remaining target — 12 redundant Nyaa sweeps, 12 episode_grab_history
-        // rows for the same release, and an inflated upgrade count in
-        // the summary log. `record_grab` deduplicates the parent
-        // grabbed_torrents row by hash, but episode_tags::record_grab
-        // is unconditional INSERT, so each iteration pollutes history.
+        // Episodes a batch grabbed earlier in this series' loop covers.
+        // Without it a pack is re-found and re-grabbed once per remaining
+        // target, and `episode_tags::record_grab` inserts a history row each
+        // time.
         let mut covered_by_batch: HashSet<i32> = HashSet::new();
         // A release tried earlier in this pass is never tried again,
         // whatever numbering its list was recorded in (an unmarked
@@ -750,7 +704,6 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         let memo = auto_search::SearchMemo::default();
 
         for target in targets {
-            // Skip targets a previously-grabbed batch already covers.
             if let auto_search::SearchTarget::Episode(ep_num) = &target
                 && covered_by_batch.contains(ep_num)
             {
@@ -773,12 +726,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 break 'series;
             }
 
-            // An upgrade target names the episode whose file it would
-            // replace, and the file is judged under that number below.
-            // The search takes the shape the entry's releases have: a
-            // film's or a one-episode special's carry no episode
-            // number, and searched as "episode 1" none of them ever
-            // passed the gate, so no film was upgraded.
+            // The target names the episode whose file would be replaced,
+            // but the search takes the shape the entry's releases have: a
+            // film's or one-episode special's carry no number, and searched
+            // as "episode 1" none would pass the gate.
             let search_target = match &target {
                 auto_search::SearchTarget::Episode(n) => {
                     auto_search::SearchTarget::for_episode(&detail, *n)
@@ -817,11 +768,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 series_allows_upgrades: true,
                 private_tracker_blocked: false,
             };
-            // The best release that may be grabbed. Each check but the
-            // last ends the target, as it did when only the best release
-            // was looked at. A release that covers an episode it may not
-            // replace gives way to the next one, so a refused pack does
-            // not hide the single-episode release ranked behind it.
+            // The best release that may be grabbed. Each check but the last
+            // ends the target. A release that covers an episode it may not
+            // replace gives way to the next, so a refused pack does not hide
+            // the single-episode release ranked behind it.
             let mut picked = None;
             for result in ranked {
                 let release_key = if result.info_hash.is_empty() {
@@ -833,23 +783,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     break;
                 }
 
-                // Issue #28 — PT upgrade gate. When a user hasn't
-                // opted this series in to PT-sourced upgrades and the
-                // chosen candidate came from a private tracker, skip
-                // the upgrade. The user can still grab from PT manually
-                // (initial grab + manual search aren't gated) — this
-                // only stops the background sweep from silently
-                // re-grabbing existing episodes from a PT and racking
-                // up Hit-and-Run liability.
-                //
-                // Trade-off: skipping here means we might miss a
-                // legitimate non-PT upgrade that was ranked second
-                // behind the PT pick. Acceptable for v1.5 — the next
-                // sweep tick (24h cadence) re-runs and the non-PT
-                // candidate would then be the top pick if the PT one
-                // dropped off. If users hit this in practice, we can
-                // upgrade to candidate-pool filtering inside
-                // `find_best_for_target` later.
+                // Private-tracker gate: the sweep must not silently re-grab
+                // existing episodes from a PT and rack up hit-and-run
+                // liability. Manual grabs aren't gated. This ends the
+                // target, so a public release ranked behind the PT pick
+                // waits for a later pass.
                 if !row.allow_pt_upgrades
                     && let Some(idx_id) = result.indexer_id
                     && pt_indexer_ids.contains(&idx_id)
@@ -867,8 +805,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     break;
                 }
 
-                // Classify the incoming release once; reused for upgrade verification,
-                // grab logging, and episode tag persistence below.
+                // Classified once, for the upgrade check, the log and the tags.
                 let incoming_classification = source::classify_release(
                     &state.db,
                     &result.title,
@@ -886,10 +823,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 )
                 .await;
 
-                // Verify this is actually an upgrade via the shared policy
-                // gate (`source::judge_upgrade`: quality against the
-                // cutoff, a `v2` from the same group, or a better Custom
-                // Format score). Keeps RSS and upgrade_search consistent.
+                // The shared upgrade gate, as RSS asks it.
                 let mut upgrade = None;
                 if let auto_search::SearchTarget::Episode(ep_num) = &target
                     && let Some(existing_classification) = upgrade_classifications.get(ep_num)
@@ -926,12 +860,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     break;
                 }
 
-                // Resolve the right client per-result so a PT indexer
-                // pinned to the seedbox (and a public indexer landing on
-                // local qBit) both work in the same sweep, and a Nyaa
-                // find goes to the Nyaa card's client. A release with
-                // no client to go to (a torrent where only SABnzbd is
-                // set up) is passed over for the next one.
+                // The client per result, so indexer pins and the Nyaa card's
+                // client all hold in one sweep. A release with no client to
+                // go to is passed over for the next.
                 let Some((client, dispatch_client_id)) = state
                     .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
                     .await
@@ -1051,10 +982,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             }
             tried_this_pass.insert(release_key);
             if result.is_batch {
-                // Mark every episode this batch covers as tried so the
-                // rest of this series's loop doesn't re-find / re-try
-                // the same pack. Both sides are series-relative episode
-                // numbers.
+                // Both sides are series-relative.
                 covered_by_batch.extend(&ep_nums);
             }
 
@@ -1152,10 +1080,6 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             result.indexer_id,
                         )
                         .await;
-                        // Issue #118 — fire `Grabbed` for upgrade-sweep
-                        // grabs. Same context shape as the auto_search
-                        // path (indexer + score + client_kind) since
-                        // both run through the scoring pipeline.
                         let indexer = crate::services::notifications::resolve_indexer_name(
                             state,
                             result.indexer_id,
@@ -1259,16 +1183,12 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Arc;
 
-    /// Single test-suite serializer. The production `UPGRADE_LOCK` is
-    /// process-wide and `try_lock` early-returns on contention; without
-    /// this serializer parallel `tokio::test`s race on the lock and the
-    /// already-running test could leak state into other tests.
+    /// Serializes these tests: `UPGRADE_LOCK` is process-wide and a test
+    /// holding it makes another's `run_once` return early.
     static UPGRADE_TEST_SERIALIZER: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-    /// Stub client — `run_once` only ever calls `add_torrent_returning_id`
-    /// in the upgrade-grab path, but the tests below all early-return
-    /// before any candidate is found, so no method is actually exercised.
+    /// A client that answers everything with success.
     struct StubClient;
 
     #[async_trait]
@@ -1323,9 +1243,7 @@ mod tests {
     }
 
     async fn seed_default_config(db: &sqlx::SqlitePool) {
-        // Default cutoff: bluray/1080 — the no-cutoff early-return does
-        // not fire. media_root + post_processing_mode satisfy the NOT
-        // NULL columns expected by `config::get_config`.
+        // A cutoff, so the no-cutoff early return does not fire.
         sqlx::query(
             "INSERT INTO config (id, media_root, post_processing_mode, cutoff_source, cutoff_resolution) \
              VALUES (1, '/tmp/upgrade-test', 'hardlink', 'bluray', '1080')",
@@ -1348,9 +1266,8 @@ mod tests {
         }
     }
 
-    /// o19: Run now while the daily search was going marked the task
-    /// started, was refused the lock, and wrote `error` over the row of
-    /// the run still in progress, with a 502 and "Task failed".
+    /// Run now during a search must not write `error` over the running
+    /// search's row.
     #[tokio::test]
     async fn a_run_now_during_a_search_leaves_the_running_search_s_row_alone() {
         use crate::models::scheduled_tasks;
@@ -1388,9 +1305,7 @@ mod tests {
         );
     }
 
-    /// The other direction: the daily search coming due while a Run
-    /// now is going. It marked the task started, was refused the lock,
-    /// and wrote `error` over the running search's row.
+    /// The daily search coming due during a Run now leaves its row alone.
     #[tokio::test]
     async fn the_daily_search_leaves_a_running_search_s_row_alone() {
         use crate::models::scheduled_tasks;
@@ -1431,8 +1346,7 @@ mod tests {
             assert_eq!(errors, 0, "no failure is logged for a search that is fine");
         }
 
-        // With nothing else running the daily search is its own run,
-        // and finishes its row.
+        // With nothing else running it finishes its own row.
         run_scheduled(&state).await;
         let (status, _) = row().await;
         assert_ne!(status, "running", "its own run is marked finished");
@@ -1442,8 +1356,7 @@ mod tests {
     async fn run_once_skips_when_no_quality_cutoff_configured() {
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let db = in_memory_pool().await;
-        // Both cutoff fields blank → unknown source + unknown resolution
-        // ⇒ early return with the "no cutoff" detail message.
+        // Both cutoff fields blank: the "no cutoff" early return.
         sqlx::query(
             "INSERT INTO config (id, media_root, post_processing_mode, cutoff_source, cutoff_resolution) \
              VALUES (1, '/tmp/upgrade-test', 'hardlink', '', '')",
@@ -1469,8 +1382,7 @@ mod tests {
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let db = in_memory_pool().await;
         seed_default_config(&db).await;
-        // Build state without a default download client → the second
-        // early-return ("Download client not configured") fires.
+        // No download client: the "not configured" early return.
         let state = build_test_app_state(db, None);
         let summary = run_once(&state).await.unwrap();
         assert!(
@@ -1506,9 +1418,7 @@ mod tests {
         let db = in_memory_pool().await;
         seed_default_config(&db).await;
         seed_series(&db, 100, "Show A").await;
-        // Force the seed_series default folder_name to empty string
-        // — this hits the `if row.folder_name.is_empty()` guard so
-        // the series doesn't increment series_checked.
+        // An empty folder_name is skipped before it counts as checked.
         sqlx::query("UPDATE series SET folder_name = ''")
             .execute(&db)
             .await
@@ -1527,7 +1437,7 @@ mod tests {
         let db = in_memory_pool().await;
         seed_default_config(&db).await;
         seed_series(&db, 200, "Show B").await;
-        // Per-series upgrade opt-out (Phase 4) — flip allow_upgrades to 0.
+        // The series' upgrade opt-out.
         sqlx::query("UPDATE series SET allow_upgrades = 0")
             .execute(&db)
             .await
@@ -1543,11 +1453,7 @@ mod tests {
     async fn run_once_skips_series_with_no_disk_files() {
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let db = in_memory_pool().await;
-        // Point media_root at a real but empty tempdir so
-        // `scan_series_folder` returns an empty list and the loop
-        // short-circuits before reaching `find_best_for_target`. This
-        // pins the "no on-disk files → don't upgrade" branch without
-        // any external API calls.
+        // An empty media root: no files on disk, nothing to upgrade.
         let dir = tempfile::tempdir().unwrap();
         let media_root = dir.path().to_string_lossy().into_owned();
         sqlx::query(
@@ -1568,10 +1474,9 @@ mod tests {
         assert_eq!(summary.episodes_checked, 0);
     }
 
-    /// Stage one episode file `S01E01.mkv` inside `<tempdir>/<folder>/`
-    /// and return the tempdir handle (so it survives the test) plus the
-    /// media-root path string. The series's `folder_name` should match
-    /// `folder` so `media::scan_series_folder` walks into our directory.
+    /// Stage `<tempdir>/<folder>/S01E01.mkv` and return the tempdir (keep it
+    /// alive) and the media-root path. The series' `folder_name` must be
+    /// `folder`.
     fn stage_disk_file(folder: &str) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let series_dir = dir.path().join(folder);
@@ -1587,10 +1492,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_skips_when_existing_quality_already_at_cutoff() {
-        // disk file present + episode_quality_tags row marks it BluRay
-        // 1080p (== the configured cutoff) → build_upgrade_targets
-        // returns empty → continue without touching find_best_for_target.
-        // This pins the "no upgrade needed" branch of the upgrade loop.
+        // A file tagged at the cutoff (BluRay 1080p) is no upgrade target.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let db = in_memory_pool().await;
         let (_tempdir, media_root) = stage_disk_file("Show");
@@ -1603,9 +1505,6 @@ mod tests {
         .await
         .unwrap();
         let series_id = seed_series(&db, 12001, "Show").await;
-        // Tag the file as BluRay 1080p == cutoff. The build_upgrade_targets
-        // helper drops candidates whose existing rank >= cutoff rank, so
-        // an exact-cutoff row produces an empty target list.
         sqlx::query(
             "INSERT INTO episode_quality_tags \
              (series_id, episode_number, quality_tag, source, resolution, is_remux, is_bdmv) \
@@ -1619,20 +1518,14 @@ mod tests {
         install_default_client(&state).await;
 
         let summary = run_once(&state).await.unwrap();
-        // series_checked is incremented only after the metadata_cache
-        // lookup; but we never reach it because upgrade_targets is
-        // empty, so the loop hits `continue` first.
+        // series_checked counts only after the metadata lookup, never reached.
         assert_eq!(summary.series_checked, 0);
         assert_eq!(summary.upgrades_grabbed, 0);
     }
 
     #[tokio::test]
     async fn run_once_skips_series_without_cached_metadata() {
-        // disk file + sub-cutoff tag → build_upgrade_targets returns
-        // non-empty. But metadata_cache has no row for this series, so
-        // the metadata_cache lookup falls through to the "skipping —
-        // no cached metadata" debug log and `continue`. Pins the
-        // missing-cache fallback branch.
+        // A target, but no cached metadata: the series is skipped.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let db = in_memory_pool().await;
         let (_tempdir, media_root) = stage_disk_file("Show");
@@ -1645,8 +1538,7 @@ mod tests {
         .await
         .unwrap();
         let series_id = seed_series(&db, 12002, "Show").await;
-        // Tag at WEB-720p — strictly below BluRay-1080p cutoff, so
-        // build_upgrade_targets returns this episode as a candidate.
+        // WEB 720p, under the BluRay 1080p cutoff.
         sqlx::query(
             "INSERT INTO episode_quality_tags \
              (series_id, episode_number, quality_tag, source, resolution, is_remux, is_bdmv) \
@@ -1670,11 +1562,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_persists_pt_indexer_set_without_failure() {
-        // PT-pin gate snapshot (the `pt_indexer_ids` HashSet) is built
-        // from the indexer cache. Pin one private + one public indexer
-        // and verify run_once doesn't blow up when reading them, even
-        // though no series exists to exercise the gate further.
-        // Ensures the snapshot path is exercised at least once.
+        // Reading the private-tracker ids from one private and one public
+        // indexer, with no series to apply them to.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let db = in_memory_pool().await;
         seed_default_config(&db).await;
@@ -1698,7 +1587,7 @@ mod tests {
         let state = build_test_app_state(db, None);
         install_default_client(&state).await;
 
-        // Empty series list — exits in the "Checked 0 series" path.
+        // No series: the "Checked 0 series" path.
         let summary = run_once(&state).await.unwrap();
         assert!(summary.detail.starts_with("Checked"));
     }
@@ -1961,10 +1850,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_pack_whose_add_failed_still_covers_its_episodes() {
-        // The client answered and refused the torrent. Before, the add
-        // counted only when it succeeded: episodes 2 and 3 searched
-        // again, found the same pack and failed again (three searches,
-        // three adds; 178 failed grabs over two scratch sweeps).
+        // The client answered and refused the pack. A failed add counts as
+        // tried, so episodes 2 and 3 don't search and fail again.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let (summary, client, queries, _db) = run_against_failing_client(
             &["Retry Show"],
@@ -2007,8 +1894,7 @@ mod tests {
     async fn a_pack_is_judged_against_every_episode_it_covers() {
         // Episode 1 is a pinned Remux in one series and an unpinned Remux
         // in another; episodes 2 and 3 are under the cutoff. The 01-03
-        // pack was judged against episode 2 alone and taken, and the
-        // import replaced episode 1 with the pack's plain BD encode.
+        // pack must be judged against episode 1 too.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let fixture = failing_client_fixture(
             &["Pin Show", "Remux Show", "Web Show"],
@@ -2044,9 +1930,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_sweep_sends_a_nyaa_find_to_the_nyaa_cards_client() {
-        // Client 1 (every add fails) is the torrent default; the Nyaa
-        // card names client 2. The sweep passed no pin and sent Nyaa's
-        // releases to the default.
+        // Client 1 (every add fails) is the torrent default; the Nyaa card
+        // names client 2, which Nyaa's releases must go to.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let fixture = failing_client_fixture(
             &["Pin Show"],
@@ -2115,11 +2000,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_film_under_the_cutoff_is_searched_as_one_release_and_still_judged() {
-        // Film Show is on disk as WEB 720p and Nyaa has its BluRay. The
-        // sweep searched it as "episode 1" and the gate refused every
-        // film release for naming no episode. Low Film is WEB 1080p on
-        // disk and only a WEB 720p is on offer: searched as one release,
-        // it is still judged against the file.
+        // Film Show is on disk as WEB 720p and Nyaa has its BluRay: a film
+        // is searched as one release, not "episode 1", which the gate
+        // refuses. Low Film is WEB 1080p on disk with only a WEB 720p on
+        // offer: still judged against the file.
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, ResponseTemplate};
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
@@ -2232,9 +2116,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_unreachable_before_searching_ends_the_pass_with_no_search() {
-        // Round 1 found out at the first add, after the searches for
-        // it (about 500 Nyaa searches and 2.3 MB on the scratch
-        // library). The check asks the client first.
+        // The check asks the client before any search.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let fixture = failing_client_fixture(
             &["Reach Show", "Other Tale"],
@@ -2280,9 +2162,7 @@ mod tests {
     #[tokio::test]
     async fn a_pass_starts_with_the_series_the_last_one_did_not_reach() {
         // The last pass checked Done Show and hit the time limit before
-        // Left Show. Ordered by when they were added, the newest first,
-        // every pass started with Done Show again and never reached
-        // Left Show on a library that needs more than 30 minutes.
+        // Left Show, so this pass starts with Left Show.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let fixture = failing_client_fixture(
             &["Done Show", "Left Show", "Skip Show"],
@@ -2332,10 +2212,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_series_the_time_limit_cuts_goes_to_the_back_of_the_next_pass() {
-        // main.rs drops a pass at 30 minutes. A series stamped only when
-        // its check ended was never stamped when that check alone took
-        // longer, so every pass started with it and was cut inside it,
-        // and the series after it were never checked again.
+        // main.rs drops a pass at 30 minutes. A series is stamped as its
+        // check starts, so one whose check alone outlasts the limit still
+        // goes to the back.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let fixture = failing_client_fixture(
             &["Long Show", "Next Show"],

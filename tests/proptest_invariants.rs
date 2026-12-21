@@ -1,25 +1,9 @@
 //! Property-based tests for pure-function invariants.
 //!
-//! Hand-picked unit tests pin specific behaviors at known inputs;
-//! proptest fuzzes the input space and asserts invariants that should
-//! hold for every input the strategies generate. Default 256 cases
-//! per `proptest!` block — tunable via `PROPTEST_CASES` when iterating
-//! on a flake (e.g. `PROPTEST_CASES=10000 cargo nextest run --test
-//! proptest_invariants`).
-//!
-//! What goes here vs. inline `#[cfg(test)] mod tests`:
-//!   * Inline tests pin specific (input, expected) pairs — quick to
-//!     diagnose when one fails, fast in tight feedback loops.
-//!   * Proptest invariants assert "for all inputs X satisfying Y, the
-//!     output satisfies Z." Slower (256 cases × shrink) and surface
-//!     bugs hand-picked tests miss (off-by-one at unrepresented
-//!     boundaries, integer-overflow shapes, the input nobody thought
-//!     to write down). They sit in `tests/` so a regression in the
-//!     property is obviously a property failure, not a unit-test
-//!     failure with a clever assertion.
-//!
-//! All tests target only the public API of the `ryokan` crate so this
-//! file builds as a normal integration test.
+//! Inline tests pin (input, expected) pairs; these assert what holds for
+//! every generated input. 256 cases per `proptest!` block by default; set
+//! `PROPTEST_CASES` (e.g. `PROPTEST_CASES=10000 cargo nextest run --test
+//! proptest_invariants`) to chase a flake.
 
 use proptest::prelude::*;
 use ryokan::services::custom_formats::{compile_from_json, total_cf_score_for_release};
@@ -36,9 +20,7 @@ use std::collections::HashSet;
 
 // ─── Helpers ──────────────────────────────────────────────────────
 
-/// Minimal `SearchResult` builder. Other fields take their `Default`
-/// values, keeping the strategy bodies focused on the inputs the
-/// invariants care about.
+/// Minimal `SearchResult`; other fields take their `Default` values.
 fn search_result(seeders: i32, title: &str) -> SearchResult {
     SearchResult {
         match_provenance: None,
@@ -83,10 +65,8 @@ fn classification(source: Source, resolution: Resolution) -> ClassificationResul
     }
 }
 
-/// proptest strategy for a `Source` that's never `Unknown`. Used in
-/// monotonicity tests where `Unknown` would short-circuit the early
-/// return at line 998 of scoring.rs and break the invariant we're
-/// asserting (the special-case path returns -5 regardless of inputs).
+/// A `Source` that's never `Unknown`: `score_classification` returns a
+/// flat -5 for an unknown source and resolution, whatever the inputs.
 fn known_source() -> impl Strategy<Value = Source> {
     prop_oneof![
         Just(Source::Tv),
@@ -110,15 +90,8 @@ fn known_resolution() -> impl Strategy<Value = Resolution> {
 // ─── scoring invariants ───────────────────────────────────────────
 
 proptest! {
-    /// The breakdown's per-component deltas must sum to the returned
-    /// total. This is the load-bearing invariant for the score-
-    /// breakdown UI: if a row's components don't sum to the total,
-    /// users get a visibly wrong "why this score" tooltip.
-    ///
-    /// The existing inline test pins this for four hand-picked shapes;
-    /// proptest fuzzes the input space and is the backstop against
-    /// future code paths that mutate `total` without `parts.push` or
-    /// vice versa.
+    /// The breakdown's per-component deltas sum to the returned total,
+    /// or the score-breakdown tooltip shows wrong numbers.
     #[test]
     fn breakdown_deltas_always_sum_to_total(
         seeders in any::<i32>(),
@@ -127,9 +100,7 @@ proptest! {
         is_batch in any::<bool>(),
         is_trusted in any::<bool>(),
         prefer_subs in any::<bool>(),
-        // Bound title length and charset to keep the title parser /
-        // regex_lite work proportional. Unbounded random
-        // bytes would spend most of each case in tokenization.
+        // Bounded so each case doesn't spend its time in the title parser.
         title in "[a-zA-Z0-9 \\-\\[\\]\\(\\)\\.]{0,80}",
     ) {
         let mut r = search_result(seeders, &title);
@@ -149,11 +120,7 @@ proptest! {
         );
     }
 
-    /// Seeders score band is monotonically non-decreasing in seeder
-    /// count. More seeders should never produce a LOWER `Seeders`
-    /// component delta (with all other inputs fixed). Pins the
-    /// directional shape of the seeder ladder against the hand-picked
-    /// boundary tests' exact values.
+    /// More seeders never give a lower `Seeders` delta, all else fixed.
     #[test]
     fn seeders_band_is_monotonically_non_decreasing(
         a in 0_i32..=10_000,
@@ -189,19 +156,10 @@ proptest! {
 // ─── source classification invariants ────────────────────────────
 
 proptest! {
-    /// `aggregate` of an empty evidence vec must produce an Unknown
-    /// classification — it's the documented base case the layered
-    /// pipeline relies on for "no signal, fall through to whatever
-    /// caller wants to do next." Hand-picked test pins the empty
-    /// case; proptest catches the regression where some future code
-    /// path passes a vec of all-zero-confidence entries (which is a
-    /// different shape than empty but should arguably also produce
-    /// Unknown — at least pin the truly-empty case here).
+    /// `aggregate` of no evidence is Unknown: the layered pipeline's
+    /// "no signal" base case.
     #[test]
     fn aggregate_empty_evidence_is_always_unknown(
-        // Drop in some unrelated state (boolean noise) so the test is
-        // doing something proptest-flavored rather than a single
-        // assertion on a constant input.
         _filler in any::<bool>(),
     ) {
         let result = aggregate(&[]);
@@ -209,21 +167,14 @@ proptest! {
         prop_assert_eq!(result.resolution, Resolution::Unknown);
     }
 
-    /// `score_classification` peaks at the exact-match resolution.
-    /// At fixed source + preferences, the resolution that exactly
-    /// matches `preferred_resolution` must score >= every other
-    /// resolution.
+    /// `score_classification` peaks at the exact-match resolution: at
+    /// fixed source and preferences, `preferred_resolution` scores >=
+    /// every other resolution.
     ///
-    /// This is the correct expression of the resolution-ladder shape:
-    /// **strict monotonicity in resolution rank does NOT hold** because
-    /// the scoring function deliberately adds a `+15` exact-match
-    /// bonus at line 1010 of scoring code — so 1080p beats 2160p when
-    /// 1080p is preferred (the user said "I want 1080p, not 4K"). My
-    /// first attempt at this property asserted strict monotonicity and
-    /// proptest correctly rejected it with the minimal counterexample
-    /// `source=Tv, a=1080p, b=2160p` — preserving that finding here as
-    /// a load-bearing comment so the next person doesn't try the same
-    /// flawed property and remove the exact-match bonus to "fix it."
+    /// Score is deliberately not monotonic in resolution rank: the +15
+    /// exact-match bonus makes 1080p beat 2160p when 1080p is preferred.
+    /// Don't assert strict monotonicity, and don't drop the bonus to make
+    /// it hold.
     #[test]
     fn at_preferred_resolution_never_scores_below_other_resolutions(
         source in known_source(),
@@ -254,10 +205,8 @@ proptest! {
         );
     }
 
-    /// `needs_review` is always a non-positive contribution. A release
-    /// flagged for review must NEVER score higher than its confidently-
-    /// classified twin (everything else equal). Pins the penalty
-    /// direction.
+    /// A release flagged `needs_review` never scores higher than its
+    /// confidently classified twin.
     #[test]
     fn needs_review_never_scores_above_confident_twin(
         source in known_source(),
@@ -300,11 +249,8 @@ proptest! {
 // ─── ClassificationResult rank ladder ────────────────────────────
 
 proptest! {
-    /// `ClassificationResult.rank()` produces a tuple (resolution_rank,
-    /// source_rank, bluray_tier, web_kind_rank). The documented contract
-    /// is that resolution dominates source — a higher-resolution result
-    /// always ranks above a lower-resolution one regardless of source.
-    /// Pins that the tuple's lexicographic ordering matches.
+    /// In `ClassificationResult::rank()` resolution dominates: a higher
+    /// resolution ranks above a lower one whatever the source.
     #[test]
     fn rank_tuple_is_lexicographically_resolution_first(
         a_source in known_source(),
@@ -317,9 +263,6 @@ proptest! {
         let ra = a.rank();
         let rb = b.rank();
 
-        // The first tuple element is the resolution rank; if it
-        // differs, the rank ordering must follow it regardless of
-        // any other tuple element.
         if a_res.rank() > b_res.rank() {
             prop_assert!(ra > rb, "higher resolution must rank higher: a={ra:?} b={rb:?}");
         } else if a_res.rank() < b_res.rank() {
@@ -330,19 +273,12 @@ proptest! {
 
 // ─── parser-layer fuzz invariants ─────────────────────────────────
 //
-// `services::source_filename::classify_filename` is a pure parser that
-// takes arbitrary release-title strings off-the-wire (`release_title`'s
-// own fuzz invariants are further down). The most
-// valuable property test for each is "doesn't panic on any input"
-// — random byte sequences, trolling Unicode, deeply-nested brackets,
-// pathological lengths. Plus a few targeted invariants that the
-// parsers' doc comments imply.
+// `services::source_filename::classify_filename` takes arbitrary release
+// titles off the wire, so the main property is that no input panics.
+// `release_title`'s own fuzz invariants are further down.
 
 proptest! {
-    /// Never panics on printable ASCII. This was `#[ignore]`d while
-    /// `classify_filename` ran anitomy, whose C++ corrupted memory under
-    /// fuzzing (SIGSEGV / double free within a few thousand cases); the
-    /// crate went in phase 12e of the release-title plan.
+    /// Never panics on printable ASCII.
     #[test]
     fn classify_filename_never_panics_on_realistic_input(
         title in "[ -~]{0,200}",
@@ -350,10 +286,8 @@ proptest! {
         let _ = classify_filename(&title);
     }
 
-    /// Empty / whitespace-only titles return the documented empty
-    /// classification (`FilenameClassification::empty`). Pin that
-    /// short-circuit so a future refactor doesn't accidentally
-    /// parse whitespace and produce surprising output.
+    /// Empty or whitespace-only titles return
+    /// `FilenameClassification::empty`.
     #[test]
     fn classify_filename_empty_or_whitespace_returns_empty(
         ws in "[ \\t\\r\\n]{0,20}",
@@ -366,17 +300,13 @@ proptest! {
         prop_assert!(result.evidence.is_empty());
     }
 
-    /// `aggregate` must never panic on any combination of evidence,
-    /// confidences, or sources. Random-construct a small evidence
-    /// vec and pass through.
+    /// `aggregate` never panics on any mix of sources and confidences.
     #[test]
     fn aggregate_never_panics_on_any_evidence_combination(
         sources in proptest::collection::vec(known_source(), 0..6),
         confidences in proptest::collection::vec(0.0_f32..=1.0, 0..6),
     ) {
-        // Pair sources with confidences (truncate to the shorter of
-        // the two so the proptest's vec strategies can return
-        // independent lengths).
+        // The two vecs have independent lengths: pair up to the shorter.
         let n = sources.len().min(confidences.len());
         let evidence: Vec<SourceEvidence> = (0..n)
             .map(|i| {
@@ -391,10 +321,7 @@ proptest! {
         let _ = aggregate(&evidence);
     }
 
-    /// `aggregate(empty)` always produces Unknown source AND Unknown
-    /// resolution AND empty evidence. Already pinned by
-    /// `aggregate_empty_evidence_is_always_unknown` above for the
-    /// source/resolution dims; this widens the assertion.
+    /// `aggregate(empty)` also carries no evidence.
     #[test]
     fn aggregate_empty_produces_zero_confidence_and_empty_evidence(
         _filler in any::<bool>(),
@@ -411,35 +338,21 @@ proptest! {
 
 // ─── custom_formats evaluator + parser ────────────────────────────
 //
-// CFs ship as user-editable JSON (via Settings → Custom Formats) plus
-// the bundled TRaSH-Guides defaults. The evaluator runs untrusted
-// regex specs against arbitrary release titles. fancy-regex has its
-// own catastrophic-backtracking guards, but proptest fuzzing the
-// title input + the empty-CF base case catches the "we constructed
-// an evaluator state that fancy-regex doesn't like" failure mode and
-// any pure no-panic regression.
+// Custom formats are user-editable JSON whose regexes run against
+// arbitrary release titles, so parser and evaluator must never panic.
 
 proptest! {
-    /// `compile_from_json` is the parser side. It returns
-    /// `Result<CompiledCustomFormat, String>` — never panics on
-    /// malformed JSON, just returns Err. This proptest fuzzes
-    /// arbitrary bytes through the parser to verify that contract
-    /// holds across whatever weird input shapes proptest generates.
+    /// `compile_from_json` returns Err on malformed input, never panics.
     #[test]
     fn compile_from_json_never_panics_on_arbitrary_input(
         raw in ".{0,500}",
         score in any::<i32>(),
         id in any::<i64>(),
     ) {
-        // Returns Result<CompiledCustomFormat, String>; both branches
-        // are fine. We only care that the call doesn't panic.
         let _ = compile_from_json(&raw, score, id);
     }
 
-    /// Empty CF list always produces a zero score, regardless of the
-    /// release shape. Pins the base case for the
-    /// `breakdown.iter().sum() == total` invariant in scoring's CF
-    /// integration.
+    /// An empty CF list scores zero for any release.
     #[test]
     fn total_cf_score_for_release_with_empty_cfs_is_always_zero(
         title in "[a-zA-Z0-9 \\-\\[\\]\\(\\)\\.]{0,80}",
@@ -471,9 +384,8 @@ proptest! {
         prop_assert_eq!(total, 0);
     }
 
-    /// `total_cf_score_for_release` is deterministic for the same
-    /// inputs. Defends against accidental thread-local / once_cell
-    /// state inside the evaluator.
+    /// `total_cf_score_for_release` is deterministic: no hidden state in
+    /// the evaluator.
     #[test]
     fn total_cf_score_for_release_is_deterministic(
         title in "[a-zA-Z0-9 \\-\\[\\]\\(\\)\\.]{0,80}",
@@ -503,9 +415,8 @@ proptest! {
 // ─── quality::nyaa_categories_for_format ─────────────────────────
 
 proptest! {
-    /// Total-function contract: `nyaa_categories_for_format` takes any
-    /// (format, allow_non_english) and returns a non-empty Vec<String>.
-    /// No panic on arbitrary format strings.
+    /// `nyaa_categories_for_format` returns a non-empty list for any
+    /// input.
     #[test]
     fn nyaa_categories_for_format_total_and_non_empty(
         format in "[A-Z_]{0,16}",
@@ -515,9 +426,8 @@ proptest! {
         prop_assert!(!cats.is_empty(), "categories must always be non-empty");
     }
 
-    /// MUSIC always returns the AMV+Audio pair, independent of the
-    /// `allow_non_english` flag. Pins the `format == "MUSIC"`
-    /// short-circuit at line 56 of `services/quality.rs`.
+    /// MUSIC always returns the AMV and Audio pair, whatever
+    /// `allow_non_english` says.
     #[test]
     fn nyaa_categories_for_format_music_returns_amv_and_audio(
         allow_non_english in any::<bool>(),
@@ -528,9 +438,8 @@ proptest! {
         prop_assert!(cats.contains(&"2_0".to_string()), "MUSIC must include Audio (2_0)");
     }
 
-    /// Non-MUSIC + allow_non_english=true returns Anime All (1_0).
-    /// allow_non_english=false returns English-translated (1_2).
-    /// Pins the else-branch at lines 58-62.
+    /// Anything but MUSIC: Anime All (1_0) with `allow_non_english`,
+    /// English-translated (1_2) without.
     #[test]
     fn nyaa_categories_for_format_non_music_branches_on_allow_non_english(
         format in "(TV|MOVIE|SPECIAL|OVA|ONA)",
@@ -545,10 +454,8 @@ proptest! {
 // ─── Resolution / Source enum round-trips ────────────────────────
 
 proptest! {
-    /// `Resolution::as_str` ↔ `Resolution::from_str` round-trip on
-    /// every defined variant. Catches the silent-drop case where a
-    /// future Resolution variant is added but `from_str` isn't
-    /// updated to recognize its `as_str` form.
+    /// `Resolution::as_str` and `Resolution::from_str` round-trip on
+    /// every variant, so a new variant can't miss its `from_str` arm.
     #[test]
     fn resolution_round_trips_through_as_str(
         r in known_resolution(),
@@ -558,8 +465,7 @@ proptest! {
         prop_assert_eq!(parsed, r);
     }
 
-    /// `Source::as_str` ↔ `Source::from_str` round-trip. Same shape
-    /// as the Resolution test.
+    /// `Source::as_str` and `Source::from_str` round-trip.
     #[test]
     fn source_round_trips_through_as_str(
         s in known_source(),
@@ -569,8 +475,8 @@ proptest! {
         prop_assert_eq!(parsed, s);
     }
 
-    /// `Resolution::from_str` is a total function — no panic on
-    /// arbitrary input, falls back to Unknown for unrecognized.
+    /// `Resolution::from_str` never panics; unrecognized input is
+    /// Unknown.
     #[test]
     fn resolution_from_str_total_function(
         s in ".{0,30}",

@@ -1,11 +1,7 @@
-// What the series page says when something is refused or fails, and a
-// few states it used to draw wrong.
-//
-// A handler answers an error as plain text on a 4xx or 5xx. htmx does
-// not swap that (`noSwap`), and the page's own `fetch` calls read it
-// with `resp.json()`, which gave nothing: a refused Re-classify looked
-// like a dead button, and a failed search said "Auto search failed" and
-// no more.
+// What the series page says when something is refused or fails, plus a
+// few row states. A handler answers an error as plain text on a 4xx or
+// 5xx: htmx does not swap it (`noSwap`) and `resp.json()` can't read it,
+// so the page must show the text itself.
 
 import { test, expect } from './harness.js';
 
@@ -92,8 +88,7 @@ test('the_override_button_is_off_with_nothing_to_tag', async ({ app, page }) => 
   await expect(empty).toBeDisabled();
   await expect(row(page, 2).locator('.btn-episode-override')).toBeEnabled();
 
-  // A refresh that changes nothing writes nothing: the script's rule is
-  // the template's.
+  // A no-op refresh writes nothing: the script matches the template.
   const rendered = await page.evaluate(() => document.querySelector('.episode-table tbody').innerHTML);
   await forcedRefresh(page);
   expect(await page.evaluate(() => document.querySelector('.episode-table tbody').innerHTML)).toBe(rendered);
@@ -167,8 +162,8 @@ test('a_search_that_ends_draws_the_rows_again', async ({ app, page }) => {
   await page.waitForLoadState('networkidle');
   await expect(row(page, 1)).toHaveClass(/ep-row-missing/);
 
-  // The search grabbed episode 1 while the page had no request of its
-  // own to hear it from (it was loaded again meanwhile).
+  // The search grabbed episode 1 after the page reloaded, so no request
+  // of the page's own hears it.
   await page.route('**/api/series/*/download-progress', (route) => route.fulfill({ json: [] }));
   await tagged(app, seriesId, 1, 'grabbed');
   await page.evaluate(() =>
@@ -181,8 +176,7 @@ test('a_search_that_ends_draws_the_rows_again', async ({ app, page }) => {
 
 test('the_season_badge_counts_downloads_that_were_not_imported', async ({ app, page }) => {
   const seriesId = await app.seed('episode_series', { anilist_id: 7407, title: 'Badge Rows', episodes: 3 });
-  // Finished in the client, never moved into the library
-  // (post-processing off).
+  // Finished in the client, not imported (post-processing off).
   for (const episode of [1, 2, 3]) await tagged(app, seriesId, episode, 'completed');
   await page.goto(`/series/${seriesId}`);
   await page.waitForLoadState('networkidle');

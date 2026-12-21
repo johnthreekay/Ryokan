@@ -1,8 +1,7 @@
 //! Sonarr's queue check (`judge_queued_revision`) and the history it
 //! reads (`CanonicalHistory`): a `v2` posting while its `v1` is still
 //! downloading is judged against the queued release, since the file
-//! gate sees disk files only. Before this check the `v2` counted as a
-//! new episode and was grabbed whatever the proper policy said.
+//! gate sees disk files only.
 
 use super::super::*;
 use crate::services::source::{ProperPolicy, Resolution, Source, UpgradePolicy};
@@ -120,8 +119,7 @@ fn insert_title_matches_the_library_the_way_the_sweep_does() {
 
 #[test]
 fn a_queued_v2_keeps_its_v1_out() {
-    // Only the exact revision counted, so `- 10` was grabbed while
-    // `- 10v2` downloaded.
+    // `- 10` is not grabbed while `- 10v2` downloads.
     let v2_title = "[Group] Test Series - 05v2 (1080p)";
     let v1 = found_for("[Group] Test Series - 05 (1080p)");
     let mut history = CanonicalHistory::default();

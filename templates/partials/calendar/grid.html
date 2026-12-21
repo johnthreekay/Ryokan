@@ -1,12 +1,8 @@
-{# The Calendar's days: rows of seven, one row for a week and four to
-   six for a month, drawn by one stylesheet at two densities: a week's
-   entries are posters, a month's the title and a line under it. Where
-   the page is too narrow for seven columns the same cells are a list
-   of the days that have something (`pages/calendar.css`), and
-   `is-list`, the View menu's list, keeps this wrapper that narrow on a
-   window of any width. `data-tz` is the offset the days were cut at;
-   calendar.js compares it with the browser's and asks again when they
-   differ. #}
+{# The Calendar's days: rows of seven, one for a week and four to six for a
+   month. Where the page is too narrow for seven columns the cells become a list
+   of the days that have something (`pages/calendar.css`), and `is-list` keeps
+   that layout at any width. `data-tz` is the offset the days were cut at:
+   calendar.js asks again when the browser's differs. #}
 <div class="calendar-view is-{{ cal.layout }}">
 {% if cal.library_is_empty %}
 <p class="calendar-note">Nothing is on the calendar until the library has a series. <a class="link-accent" href="/library/add">Add one</a>.</p>
@@ -25,19 +21,16 @@
             <span class="calendar-cell-name">{{ cell.name }}</span>
         </h3>
         {% for ep in cell.episodes %}
-        {# No season in the number: each season is its own series here,
-           counted from 1, and its title already names the season. #}
-        {# The state is the entry's color (`is-downloaded`,
-           `is-missing`, ...: pages/calendar.css) and, in words, the
-           end of its tooltip, so the color is never the only way to
-           learn it. #}
+        {# No season in the number: each season is its own series, counted from
+           1, and its title names the season. #}
+        {# The state is the entry's color and, in words, the end of its tooltip,
+           so color is never the only cue. #}
         <a class="calendar-entry is-{{ ep.state }}"
            href="/series/{{ ep.series_id }}"
            data-series-name="{{ ep.search_haystack }}"
            data-state="{{ ep.state }}"
            title="{{ ep.series_title }}, episode {{ ep.episode }} ({{ ep.state_label|lower }})">
-            {# Lazy, so a layout that does not show the cover (a
-               month's grid on an ordinary window) never fetches it. #}
+            {# Lazy, so a layout that hides the cover never fetches it. #}
             {% if !ep.cover_url.is_empty() %}
             <img class="calendar-entry-cover" src="{{ ep.cover_url }}" alt="" loading="lazy">
             {% else %}

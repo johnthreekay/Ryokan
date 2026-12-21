@@ -102,13 +102,11 @@
         {% endcall %}
 
         {% call ui::card("Display") %}
-            {# The theme. The list is the four that ship and every
-               `.css` file in the data folder's `themes/`
-               (`services::theme`); saving puts the pick in force on
-               the spot (`ryokanApplyTheme`, through the hidden element
-               in general_form.html). No hint under it: what a theme
-               picker does is plain, and how to add one's own is the
-               docs' to say (docs/themes.md). #}
+            {# The four shipped themes and every `.css` file in the data
+               folder's `themes/` (`services::theme`). A save applies the pick
+               at once (`ryokanApplyTheme`, through the hidden element in
+               general_form.html). No hint: adding a theme of one's own is for
+               the docs. #}
             {% call ui::field("Theme", for_id = "theme") %}
                 <select name="theme" id="theme">
                     {% for t in theme_picker.themes %}
@@ -159,11 +157,8 @@
             <div class="form-group">
                 <span class="settings-version">Ryokan v{{ version }}</span>
             </div>
-            {# The license texts Ryokan ships with what it bundles. They
-               were linked from System → Credits, a page of prose that
-               is gone; this row is what has to stay reachable. It has
-               no control. One line for each kind of thing bundled
-               (`.license-line`, pages/settings.css): fonts, data,
-               libraries. They were one run-on sentence. #}
+            {# The license texts for what Ryokan bundles have to stay reachable,
+               and this is where. One line per kind of thing bundled
+               (`.license-line`). #}
             {% call ui::field("Licenses", field_hint = "<span class=\"license-line\">Fonts: <a href=\"/static/fonts/Murecho-OFL.txt\" target=\"_blank\" rel=\"noopener noreferrer\">Murecho</a>, <a href=\"/static/fonts/NotoSans-OFL.txt\" target=\"_blank\" rel=\"noopener noreferrer\">Noto Sans</a>, <a href=\"/static/fonts/NotoSansJP-OFL.txt\" target=\"_blank\" rel=\"noopener noreferrer\">Noto Sans JP</a>, <a href=\"/static/fonts/NotoSansMono-OFL.txt\" target=\"_blank\" rel=\"noopener noreferrer\">Noto Sans Mono</a></span><span class=\"license-line\">Bundled data: <a href=\"/static/licenses/anime-relations-LICENSE.txt\" target=\"_blank\" rel=\"noopener noreferrer\">anime-relations</a>, <a href=\"/static/licenses/anibridge-mappings-LICENSE.txt\" target=\"_blank\" rel=\"noopener noreferrer\">anibridge-mappings</a>, <a href=\"/static/licenses/trash-guides-LICENSE.txt\" target=\"_blank\" rel=\"noopener noreferrer\">TRaSH Guides</a></span><span class=\"license-line\">Libraries: <a href=\"https://github.com/johnthreekay/Ryokan/blob/main/licenses/THIRD_PARTY_LICENSES.html\" target=\"_blank\" rel=\"noopener noreferrer\">third-party notices</a></span>") %}{% endcall %}
         {% endcall %}

@@ -1,13 +1,8 @@
-//! Layer 1 — filename token parsing.
+//! Layer 1: filename token parsing.
 //!
-//! Given a torrent title or filename, extract source/resolution/remux info
-//! and emit weighted evidence records. This is the cheapest and most commonly
-//! used classification layer — every pre-download classification call runs
-//! through it first, and it's also the entry point for on-disk filename-based
-//! classification.
-//!
-//! Confidence budget per signal type (capped at 0.95 so a perfect filename
-//! match leaves room for post-download layers to correct a misnamed release):
+//! Extracts source, resolution and remux info from a release title or file
+//! name and emits weighted evidence. Confidence is capped at 0.95 so
+//! post-download layers can correct a misnamed release:
 //!
 //! | Signal                                        | Confidence |
 //! |-----------------------------------------------|------------|
@@ -17,35 +12,24 @@
 //! | BD-exclusive audio codec (FLAC, TrueHD, …)    | 0.85       |
 //! | Web-typical audio codec (AAC, DDP, E-AC-3)    | 0.75       |
 //!
-//! This module does NOT fold evidence into a final source decision — that's
-//! the job of [`crate::services::source::aggregate`]. It just emits every
-//! piece of evidence it finds so the aggregator has full context.
+//! Evidence is folded into a verdict by [`crate::services::source::aggregate`].
 
 use crate::services::source::{Origin, Resolution, Source, SourceEvidence, WebKind, contains_word};
 
 const ORIGIN: Origin = Origin::Filename;
 
-/// Output of Layer 1 classification.
-///
-/// `evidence` is NOT yet aggregated — it's handed off to
-/// `source::aggregate` together with evidence from later layers.
+/// Output of Layer 1. `evidence` is not yet aggregated.
 #[derive(Debug, Clone)]
 pub struct FilenameClassification {
     pub evidence: Vec<SourceEvidence>,
     pub resolution: Resolution,
     pub is_remux: bool,
-    /// True when the filename indicates a raw BDMV / BD-Raw release —
-    /// the actual disc structure rather than an MKV-wrapped remux. Set
-    /// when tokens like `BDMV`, `BD-RAW`, `BDRAW`, or `ISO` appear.
-    /// Distinct from `is_remux` and treated as a separate, higher tier.
+    /// A raw disc release (`BDMV`, `BD-RAW`, `BDRAW`, `BDISO`): the disc
+    /// structure, not an MKV remux. A separate, higher tier than `is_remux`.
     pub is_bdmv: bool,
-    /// Distinguishes WEB-DL vs WEBRip when the filename is specific
-    /// enough to tell them apart. Bare "WEB" tokens leave this as
-    /// `WebKind::Unknown` so the aggregator doesn't claim certainty
-    /// the filename never indicated.
+    /// WEB-DL vs WEBRip. A bare `WEB` leaves it `Unknown`.
     pub web_kind: WebKind,
-    /// Release group extracted from the title, if any. Consumed by Layer 3
-    /// (group identity table) downstream.
+    /// Release group from the title, for Layer 3.
     pub release_group: Option<String>,
 }
 
@@ -72,8 +56,8 @@ pub fn classify_filename(title: &str) -> FilenameClassification {
         return FilenameClassification::empty();
     }
 
-    // Anitomy rejects NUL bytes; strip them defensively. Real torrent titles
-    // shouldn't contain them, but a corrupted feed byte shouldn't panic us.
+    // Strip NUL bytes a corrupted feed may carry
+    // (`classify_filename_parsed` requires a title without them).
     let clean = if title.contains('\0') {
         title.replace('\0', "")
     } else {
@@ -97,9 +81,8 @@ pub fn classify_filename_parsed(
     let tokens = metadata_tokens(clean);
 
     // ── Resolution and release group ──────────────────────────────────────
-    // `release_title` reads both, as every other path does. A height
-    // between the standard ones lands in the tier below it (`540p` is
-    // the 480p tier), the same loose bounds as a `WxH` dimension.
+    // A height between the standard ones lands in the tier below it
+    // (`540p` is the 480p tier).
     result.resolution = parsed
         .resolution
         .map(|h| Resolution::from_dimensions(0, h))
@@ -116,35 +99,20 @@ pub fn classify_filename_parsed(
     let title_lower = clean.to_ascii_lowercase();
 
     // ── Remux detection ───────────────────────────────────────────────────
-    // `REMUX` sits alone or inside another token (`BDRemux`); a direct
-    // substring check catches both.
+    // Substring, so `BDRemux` counts too.
     result.is_remux = title_lower.contains("remux");
 
     // ── BDMV / BD-Raw detection ───────────────────────────────────────────
-    // BDMV releases ship the disc structure intact (folder layout or full
-    // ISO) instead of an MKV-wrapped remux. They're a distinct tier in the
-    // anime scene because of the audio-track and chapter fidelity, and
-    // because file sizes are dramatically larger. Match BDMV/BD-RAW/BDRAW
-    // and "Disc" / "Disk" only when accompanied by another BD signal — bare
-    // "Disc" is too noisy on its own.
     let bdmv_keyword = contains_word(&title_lower, "bdmv")
         || contains_word(&title_lower, "bd-raw")
         || contains_word(&title_lower, "bdraw")
         || contains_word(&title_lower, "bdiso");
     if bdmv_keyword {
         result.is_bdmv = true;
-        // BDMV implies a Remux-class container truth — the encode is the
-        // disc itself, not a re-encode. We still leave is_remux alone (the
-        // two flags are mutually exclusive at the label level), but we
-        // emit a strong BluRay evidence record so the aggregator commits
-        // to the right source even if no other BD token appears.
     }
 
     // ── WEB-DL vs WEBRip distinction ──────────────────────────────────────
-    // Sonarr's quality definitions split "WEB" into two tiers. Detect both
-    // up front so it's available regardless of which path emits the Web
-    // evidence below. Whole-word matching (with punctuation tolerance)
-    // ensures "WEBRip" inside a longer token doesn't false-match.
+    // Sonarr's quality definitions split WEB into these two tiers.
     if contains_word(&title_lower, "web-dl")
         || contains_word(&title_lower, "webdl")
         || contains_word(&title_lower, "web.dl")
@@ -158,12 +126,10 @@ pub fn classify_filename_parsed(
     }
 
     // ── Explicit source keyword ───────────────────────────────────────────
-    // The first source keyword among the title's tokens (`BD`, `BDRip`,
-    // `DVD`, `WEB-DL`, `REMUX`, `R2J`, ...; a bare `TV` is a title word
-    // too often to count), then a scan of the raw title for further
-    // source tokens. The scan also lets us pick up a SECOND source signal
-    // in the rare multi-source torrent title, which feeds the
-    // review-detection rule.
+    // The first source keyword among the title's tokens (a bare `TV` is a
+    // title word too often to count), then a raw-title scan for further
+    // source tokens, which can find a second source in a multi-source title
+    // for the aggregator's conflict rule.
     if let Some((src, conf, detail)) = token_words(&tokens)
         .filter(|w| {
             !matches!(
@@ -183,9 +149,6 @@ pub fn classify_filename_parsed(
         if !contains_word(&title_lower, token) {
             continue;
         }
-        // Skip if we've already emitted evidence for this source — avoids
-        // double-counting when the token scan and the fallback scanner both
-        // catch the same token.
         if result.evidence.iter().any(|e| e.source == *mapped_src) {
             continue;
         }
@@ -199,12 +162,7 @@ pub fn classify_filename_parsed(
                 format!("{} + {} → DVD override", token, dvd_height.as_str()),
             )
         } else {
-            // Bare "web" is a weaker signal than "web-dl"/"webrip": the
-            // latter two pin WebKind explicitly, bare "web" leaves
-            // WebKind::Unknown. Drop its confidence to 0.85 so the
-            // aggregator leaves room for post-download layers (ffprobe,
-            // group-map) to overrule when they disagree. Every other
-            // explicit source keyword stays at 0.95.
+            // A bare "web" is weaker (0.85) so later layers can overrule it.
             let conf = if *token == "web" { 0.85 } else { 0.95 };
             (*mapped_src, conf, format!("keyword: {}", token))
         };
@@ -213,8 +171,7 @@ pub fn classify_filename_parsed(
             .push(SourceEvidence::new(final_src, final_conf, ORIGIN, detail));
     }
 
-    // Remux tends to live in VideoTerm rather than Source for some releases.
-    // If we detected remux but no BD evidence has been emitted yet, add one.
+    // A remux with no BD source token still means BluRay.
     if result.is_remux && !result.evidence.iter().any(|e| e.source == Source::BluRay) {
         result.evidence.push(SourceEvidence::new(
             Source::BluRay,
@@ -224,10 +181,7 @@ pub fn classify_filename_parsed(
         ));
     }
 
-    // BDMV / BD-Raw is an even stronger BluRay signal than Remux — the
-    // release is literally the disc. Emit BluRay evidence if no source
-    // token has fired yet so the aggregator doesn't fall back to Unknown
-    // on a barebones "[group] Series Vol1 BDMV" title.
+    // Likewise a raw disc release ("[group] Series Vol1 BDMV").
     if result.is_bdmv && !result.evidence.iter().any(|e| e.source == Source::BluRay) {
         result.evidence.push(SourceEvidence::new(
             Source::BluRay,
@@ -303,14 +257,10 @@ fn glued_source(word: &str) -> &str {
     word
 }
 
-/// Map a source keyword (one title token) to our
-/// `Source` enum and a confidence score.
+/// Map one title token to a source and confidence.
 ///
-/// Applies the DVD-resolution override: a BD-class keyword combined with a
-/// 480p or 576p resolution is treated as a DVD source. NTSC/PAL DVDs have
-/// exactly those pixel heights, and "BDRip 480p" tags in the wild usually
-/// mean the package was shipped on a BD but the video was encoded from the
-/// DVD master.
+/// A BD-class keyword with a 480p or 576p height (the NTSC / PAL DVD
+/// heights) is a DVD: "BDRip 480p" usually means a DVD master shipped on BD.
 fn source_from_keyword(keyword: &str, res: Resolution) -> Option<(Source, f32, String)> {
     let normalized: String = keyword
         .chars()
@@ -340,16 +290,9 @@ fn source_from_keyword(keyword: &str, res: Resolution) -> Option<(Source, f32, S
     Some((src, 0.95, detail.to_string()))
 }
 
-/// Hierarchy of audio-based classification.
-///
-/// Lossless audio is BD-exclusive in practice (no streaming platform ships
-/// FLAC/TrueHD/DTS-HD MA), so a single lossless term is a confident BD
-/// signal. Lossy Dolby variants (DDP/E-AC-3) are streaming-native. Plain AAC
-/// is suggestive but weaker because older BD rips also used it.
-///
-/// We merge the title's tokens and a raw-title scan so that
-/// releases with codecs packed into brackets (common for mini-encode groups)
-/// still contribute evidence.
+/// Audio-based evidence. Lossless audio (FLAC, TrueHD, DTS-HD, PCM) is BD in
+/// practice. DDP / E-AC-3 and AAC lean Web. Reads the title's tokens plus a
+/// raw-title scan, for codecs packed into brackets.
 fn audio_signal(audio_terms: &[String], title_lower: &str) -> Option<(Source, f32, String)> {
     let mut lossless_hits: Vec<&'static str> = Vec::new();
     let mut web_hits: Vec<&'static str> = Vec::new();
@@ -414,26 +357,15 @@ const LOSSLESS_TOKENS: &[&str] = &["flac", "truehd", "dts-hd", "dtshd", "pcm", "
 const WEB_AUDIO_TOKENS: &[&str] = &["ddp", "eac3", "e-ac-3"];
 
 /// Raw-title fallback for source keywords the token scan leaves out or
-/// misses (a bare `WEB`, rare TV broadcast tags such as `PDTV` /
-/// `SDTV`). The scanner runs after the token scan and only contributes
-/// evidence for a source that hasn't already been emitted, so the token
-/// scan's answer takes precedence when both agree.
+/// misses (a bare `WEB`, `PDTV`, `SDTV`). Contributes only for a source not
+/// already emitted.
 const SOURCE_FALLBACK_TOKENS: &[(&str, Source)] = &[
-    // BluRay variants — BDMV/BD-RAW/BDRAW are caught by the dedicated
-    // is_bdmv detector above and emit their own evidence record, so they
-    // don't need to appear here.
+    // BDMV / BD-RAW have their own `is_bdmv` evidence.
     ("bdrip", Source::BluRay),
     ("bdremux", Source::BluRay),
     ("bluray", Source::BluRay),
     ("blu-ray", Source::BluRay),
-    // Web variants — the bare "web" entry catches space-separated
-    // forms like "(WEB 1080p AV1 EAC-3)" that the token scan leaves to
-    // this weaker 0.85 and that the hyphenated variants don't cover. The dedup check inside `classify_filename`'s
-    // fallback loop (`.any(|e| e.source == *mapped_src)`) prevents
-    // double-counting when both the specific (web-dl) and the bare
-    // (web) token are present in the same title. Bare "web" also gets
-    // a lower confidence (0.85 vs 0.95 for the hyphenated variants) —
-    // see the comment in that loop for the rationale.
+    // The bare "web" catches "(WEB 1080p AV1 EAC-3)" at the weaker 0.85.
     ("web-dl", Source::Web),
     ("webrip", Source::Web),
     ("webdl", Source::Web),
@@ -450,9 +382,8 @@ const SOURCE_FALLBACK_TOKENS: &[(&str, Source)] = &[
 
 /// Detect streaming-platform tags in a lowercased title.
 ///
-/// Each entry is checked as a whole word (bracketed/dotted/underscored
-/// boundaries), so "nf" matches "[NF]" and "NF." but not "wolf". Order
-/// matters only for logging: first match wins.
+/// Whole words only, so "nf" matches "[NF]" but not "wolf". The first match
+/// is the one logged.
 fn detect_platform_tag(title_lower: &str) -> Option<&'static str> {
     PLATFORM_TAGS
         .iter()
@@ -489,9 +420,7 @@ mod tests {
     use super::*;
     use crate::services::source::aggregate;
 
-    /// Run a title through Layer 1, then fold its evidence through the
-    /// aggregator and return the final source decision. This is the path the
-    /// production caller will take.
+    /// Layer 1 then the aggregator.
     fn classify(title: &str) -> (Source, Resolution, bool) {
         let res = classify_filename(title);
         let mut result = aggregate(&res.evidence);
@@ -504,10 +433,10 @@ mod tests {
 
     #[test]
     fn subsplease_has_no_layer1_evidence() {
-        // SubsPlease releases contain no platform tag or source keyword —
-        // Layer 1 alone should be unable to classify them. They're picked up
-        // by Layer 3 (group table).
-        let fc = classify_filename("[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCD1234].mkv");
+        // No platform tag or source keyword. Layer 3 (group table) has them.
+        let fc = classify_filename(
+            "[SubsPlease] Sora wa Akai Kawa no Hotori - 17 (1080p) [0113A1E2].mkv",
+        );
         assert_eq!(fc.resolution, Resolution::R1080p);
         assert_eq!(fc.release_group.as_deref(), Some("SubsPlease"));
         assert!(
@@ -519,9 +448,15 @@ mod tests {
 
     #[test]
     fn erai_raws_cr_tag_classifies_as_web() {
-        let (src, res, _) = classify(
-            "[Erai-raws] Sousou no Frieren - 01 [1080p][Multiple Subtitle][CR][A1B2C3D4].mkv",
+        let title = "[Erai-raws] Sousou no Frieren 2nd Season - 06 [1080p CR WEB-DL AVC AAC][MultiSub][7D1A6110]";
+        assert!(
+            classify_filename(title)
+                .evidence
+                .iter()
+                .any(|e| e.source == Source::Web && e.detail == "platform tag: cr"),
+            "expected the CR platform tag as Web evidence"
         );
+        let (src, res, _) = classify(title);
         assert_eq!(src, Source::Web);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -529,7 +464,7 @@ mod tests {
     #[test]
     fn explicit_bdrip_classifies_as_bluray() {
         let (src, res, _) =
-            classify("[Beatrice-Raws] Sousou no Frieren 01 [BDRip 1920x1080 HEVC FLAC].mkv");
+            classify("[Beatrice-Raws] Maomao no Hitorigoto 01 [BDRip 1920x1080 HEVC TrueHD].mkv");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -543,12 +478,7 @@ mod tests {
 
     #[test]
     fn bare_web_in_parens_classifies_as_web() {
-        // Regression: "[miniKaizoku] Jujutsu Kaisen Season 3 (WEB 1080p
-        // AV1 EAC-3) | The Culling Game Part 1" used to classify as
-        // Unknown source because SOURCE_FALLBACK_TOKENS didn't include
-        // bare "web" (only the hyphenated web-dl / webrip forms). The
-        // title's space-separated WEB token inside parens now matches
-        // the fallback and fires Source::Web evidence.
+        // A bare space-separated WEB inside parens is Web evidence.
         let (src, res, _) = classify(
             "[miniKaizoku] Jujutsu Kaisen Season 3 (WEB 1080p AV1 EAC-3) | The Culling Game Part 1",
         );
@@ -565,17 +495,16 @@ mod tests {
 
     #[test]
     fn vcb_studio_flac_audio_bluray() {
-        // VCB-Studio doesn't write "BDRip" in their tags — classification
-        // comes from the FLAC audio codec.
+        // No "BDRip" in VCB-Studio titles: the FLAC codec decides.
         let (src, res, _) =
-            classify("[VCB-Studio] Made in Abyss [01][Hi10p_1080p][x264_2flac].mkv");
+            classify("[VCB-Studio] Mobile Suit Gundam Seed Freedom [Ma10p_1080p][x265_flac].mkv");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
 
     #[test]
     fn bluray_keyword_with_dimensions() {
-        let (src, res, _) = classify("[Coalgirls] Made in Abyss 01 (1920x1080 Blu-ray FLAC).mkv");
+        let (src, res, _) = classify("[Coalgirls] Strike Witches 2 (1920x1080 Blu-Ray FLAC)");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -626,8 +555,7 @@ mod tests {
 
     #[test]
     fn bdrip_480p_downgrades_to_dvd() {
-        // BD keyword + 480p → DVD override. Old "BDRip 480p" tags generally
-        // mean the video master was sourced from DVD.
+        // BD keyword + 480p is the DVD override.
         let (src, res, _) = classify("[SomeGroup] Old Anime 01 [BDRip 480p AAC].mkv");
         assert_eq!(src, Source::Dvd);
         assert_eq!(res, Resolution::R480p);
@@ -657,7 +585,9 @@ mod tests {
 
     #[test]
     fn judas_bd_mini_encode() {
-        let (src, res, _) = classify("[Judas] Sousou no Frieren - S01E01 (BD 1080p HEVC Opus).mkv");
+        let (src, res, _) = classify(
+            "[Judas] Dan Da Dan (Season 1) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)",
+        );
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -665,23 +595,23 @@ mod tests {
     #[test]
     fn kawaiika_bdrip() {
         let (src, res, _) =
-            classify("[Kawaiika-Raws] Sousou no Frieren 01 [BD 1080p HEVC E-AC3].mkv");
+            classify("[Kawaiika-Raws] (2018) Steins;Gate 0 [BDRip 1920x1080 HEVC FLAC]");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
 
     #[test]
     fn sam_bdrip_flac() {
-        let (src, res, _) = classify("[sam] Made in Abyss S01E01 [BDRip 1080p HEVC FLAC].mkv");
+        let (src, res, _) =
+            classify("[sam] Hunter x Hunter (2011) - 059 [BD 1080p FLAC] [F6240800].mkv");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
 
     #[test]
     fn horriblesubs_is_unclassifiable_by_layer1() {
-        // HorribleSubs releases are WEB but the title carries no source
-        // token. Layer 1 returns no evidence — Layer 3 picks this up.
-        let fc = classify_filename("[HorribleSubs] Show - 01 [720p].mkv");
+        // No source token in the title. Layer 3 has the group.
+        let fc = classify_filename("[HorribleSubs] Chihayafuru S3 - 01 [720p].mkv");
         assert_eq!(fc.resolution, Resolution::R720p);
         assert!(fc.evidence.is_empty());
     }
@@ -733,7 +663,9 @@ mod tests {
 
     #[test]
     fn resolution_from_raw_dimensions() {
-        let fc = classify_filename("[Beatrice-Raws] Show 01 [BDRip 1920x1080 HEVC FLAC].mkv");
+        let fc = classify_filename(
+            "[Beatrice-Raws] Maomao no Hitorigoto 02 [BDRip 1920x1080 HEVC TrueHD].mkv",
+        );
         assert_eq!(fc.resolution, Resolution::R1080p);
     }
 
@@ -746,11 +678,8 @@ mod tests {
 
     #[test]
     fn aac_alone_gives_web_signal() {
-        // AAC alone contributes a single Web signal at 0.75 confidence —
-        // above MIN_TOTAL so the aggregator accepts it, but below
-        // STRONG_THRESHOLD so a stronger post-download signal (e.g. FLAC
-        // from ffprobe) can still override it. Aggregator result should be
-        // Web with a clean lead (no runner-up).
+        // AAC alone: one Web signal at 0.75, above MIN_TOTAL but below
+        // STRONG_THRESHOLD, so a post-download signal can still override it.
         let fc = classify_filename("[Group] Show 01 [720p AAC].mkv");
         assert_eq!(fc.resolution, Resolution::R720p);
         let result = aggregate(&fc.evidence);
@@ -760,7 +689,9 @@ mod tests {
 
     #[test]
     fn release_group_extracted() {
-        let fc = classify_filename("[Beatrice-Raws] Made in Abyss 01 [BDRip 1080p HEVC FLAC].mkv");
+        let fc = classify_filename(
+            "[Beatrice-Raws] Maomao no Hitorigoto 03 [BDRip 1920x1080 HEVC TrueHD].mkv",
+        );
         assert_eq!(fc.release_group.as_deref(), Some("Beatrice-Raws"));
     }
 
@@ -784,19 +715,15 @@ mod tests {
 
     #[test]
     fn conflict_between_bdrip_and_aac_resolves_to_bluray() {
-        // BDRip keyword (0.95) should dominate the weaker AAC signal (0.75).
-        // 0.95 ≥ STRONG_THRESHOLD, rule 1 short-circuits to BluRay.
+        // BDRip (0.95, at or above STRONG_THRESHOLD) beats AAC (0.75).
         let (src, _, _) = classify("[Group] Show 01 [BDRip 1080p HEVC AAC].mkv");
         assert_eq!(src, Source::BluRay);
     }
 
     #[test]
     fn two_conflicting_strong_signals_flag_for_review() {
-        // Contrived: both WEB-DL and BD keywords in the same title. In
-        // practice this would be a misnamed release. Aggregator should still
-        // pick one but the ClassificationResult's needs_review flag is set.
+        // Both signals reach the evidence, for the aggregator to flag.
         let fc = classify_filename("[Group] Show - 01 [WEB-DL 1080p] [BDRip Re-encode] [FLAC].mkv");
-        // Both signals are present in the evidence trail.
         let has_web = fc.evidence.iter().any(|e| e.source == Source::Web);
         let has_bd = fc.evidence.iter().any(|e| e.source == Source::BluRay);
         assert!(
@@ -824,9 +751,7 @@ mod tests {
 
     #[test]
     fn bare_web_keyword_leaves_kind_unknown() {
-        // A title that just says "WEB" without a -DL/-Rip qualifier should
-        // not commit to either variant. The Source::Web evidence still
-        // fires, but web_kind stays Unknown.
+        // A bare "WEB" is Web evidence with web_kind Unknown.
         let fc = classify_filename("Show.Name.S01E01.1080p.WEB.x264-XYZ.mkv");
         assert_eq!(fc.web_kind, WebKind::Unknown);
     }
@@ -835,8 +760,6 @@ mod tests {
     fn bdmv_keyword_sets_is_bdmv_and_emits_bluray() {
         let fc = classify_filename("[Group] Sousou no Frieren Vol.1 BDMV [Bluray ISO 1080p]");
         assert!(fc.is_bdmv, "BDMV token should set is_bdmv");
-        // The dedicated BDMV emitter should fire so the aggregator commits
-        // to BluRay even on a barebones disc dump.
         let result = aggregate(&fc.evidence);
         assert_eq!(result.source, Source::BluRay);
     }
@@ -849,9 +772,7 @@ mod tests {
 
     #[test]
     fn remux_does_not_set_is_bdmv() {
-        // Remux and BDMV are distinct release classes — a Remux is an
-        // MKV-wrapped extract, not the disc structure itself. Make sure
-        // the Remux detector doesn't accidentally trip the BDMV flag.
+        // A remux is not a raw disc release.
         let fc =
             classify_filename("Sousou.no.Frieren.S01.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FGT.mkv");
         assert!(fc.is_remux);

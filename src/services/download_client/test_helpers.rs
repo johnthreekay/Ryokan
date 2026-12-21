@@ -1,72 +1,33 @@
-//! Shared helpers for the per-client `live_smoke*` tests. Only
-//! compiled under `#[cfg(test)]`.
-//!
-//! The smoke tests exercise each `DownloadClient` impl against a
-//! real running daemon (qBittorrent / Deluge / Transmission /
-//! rtorrent on localhost). They use synthetic `.torrent` files
-//! built on-the-fly via shell-out to `transmission-create` rather
-//! than depending on a public magnet's DHT metadata fetch landing
-//! during the test window — magnets are flaky in containerized
-//! networks and make the tests non-deterministic. The synthetic
-//! approach gives every test run the same file layout with the same
-//! priorities-post-narrow assertions.
+//! Helpers for the `live_smoke*` tests against real clients on localhost.
+//! They build synthetic `.torrent` files with `transmission-create`
+//! rather than wait on a public magnet's DHT metadata, which is flaky in
+//! containers.
 
 use std::path::PathBuf;
 
-/// Build a synthetic multi-file `.torrent` in a tempdir via
-/// `transmission-create`. Returns `(tempdir_guard, torrent_path)` —
-/// the tempdir handle must outlive the test so the dummy files
-/// remain on disk for clients that check file-existence at add time
-/// (some clients refuse to add a torrent whose source files are
-/// missing). Returns `None` with a printed skip message if
-/// `transmission-create` isn't installed.
+/// A synthetic multi-file `.torrent` in a tempdir. Keep the guard alive:
+/// some clients refuse a torrent whose files are missing. `None` (with a
+/// skip message) without `transmission-create`.
 ///
-/// The default file layout (7 files, mirrors a typical anime batch):
-/// * `testpack/episode_1.mkv` .. `episode_5.mkv` — 8 KB each, the
-///   "wanted" subset for narrowing tests.
-/// * `testpack/sample.mkv` — 2 KB, what `pick_wanted_file_indices`
-///   classifies as likely-unwanted extras.
-/// * `testpack/readme.txt` — 512 B, explicitly unwanted sidecar.
-///
-/// Content is all-zero bytes. That's fine because the smoke tests
-/// always pause immediately after upload and verify priorities
-/// without ever attempting to actually download content (the fake
-/// tracker URL is unreachable anyway).
+/// Seven zero-filled files, like an anime batch:
+/// - `testpack/episode_1.mkv` .. `episode_5.mkv`, 8 KB each (the wanted
+///   ones)
+/// - `testpack/sample.mkv`, 2 KB
+/// - `testpack/readme.txt`, 512 B
 pub(crate) fn build_testpack_torrent() -> Option<(tempfile::TempDir, PathBuf)> {
     build_inner("testpack", false)
 }
 
-/// Like [`build_testpack_torrent`] but takes a unique name and
-/// injects it as file content so multiple calls produce *distinct*
-/// infohashes. The directory name is baked into one file
-/// (`pack_name.txt`) so two invocations with different `name`
-/// arguments produce torrents whose `info` dicts differ →
-/// different SHA-1 → different hashes.
-///
-/// Used by tests that need two or more torrents in the client at
-/// once (e.g. B2 list_scoped exclusion: one Ryokan-scoped and one
-/// non-Ryokan, both present in the client, only the first should
-/// appear in `list_scoped`).
-///
-/// File count is 8 (the canonical 7 + `pack_name.txt`), which is
-/// why this is a separate function rather than reusing
-/// [`build_testpack_torrent`]'s 7-file assertion.
+/// [`build_testpack_torrent`] plus a `pack_name.txt` holding `name`, so
+/// each name gives a distinct infohash. Eight files.
 pub(crate) fn build_named_torrent(name: &str) -> Option<(tempfile::TempDir, PathBuf)> {
     build_inner(name, true)
 }
 
-/// Upload a local `.torrent` file to qBit via the multipart
-/// `torrents/add` endpoint with `paused=true` and `stopped=true`
-/// (qBit 5.x renamed the flag — pass both to survive either
-/// version), scoped to the given category. Computes the v1 infohash
-/// up front from the `.torrent` bytes and polls for that *specific*
-/// hash to confirm registration — safe to call multiple times
-/// against the same category (unlike a first-in-category lookup,
-/// which would race).
-///
-/// Returns the confirmed hash once qBit has it. Shared between
-/// `qbittorrent::tests::live_smoke_*` and handler-level Wave 2
-/// integration tests.
+/// Upload a `.torrent` to qBit, paused, in `category`. Sends both
+/// `paused` and `stopped` (qBit 5.x renamed it). Returns the hash once qBit
+/// lists it, polling for that hash so callers sharing a category don't
+/// race.
 pub(crate) async fn upload_torrent_file_qbit(
     base_url: &str,
     user: &str,
@@ -75,8 +36,6 @@ pub(crate) async fn upload_torrent_file_qbit(
     torrent_path: &std::path::Path,
 ) -> String {
     let bytes = std::fs::read(torrent_path).expect("read .torrent");
-    // Pre-compute the expected infohash so we poll for a specific
-    // hash rather than trusting "whatever's in the category first."
     let expected = bencode_info_hash(&bytes)
         .expect("bencode_info_hash on uploaded .torrent")
         .to_ascii_lowercase();
@@ -109,9 +68,6 @@ pub(crate) async fn upload_torrent_file_qbit(
         .expect("qBit add");
     assert_eq!(resp.status(), 200, "qBit add returned {}", resp.status());
 
-    // Poll `/torrents/info?hashes=<expected>` — qBit filters by hash
-    // directly, so we don't care about category isolation. Concurrent
-    // tests sharing a category are safe.
     for _ in 0..10 {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let list_resp = client
@@ -133,15 +89,7 @@ pub(crate) async fn upload_torrent_file_qbit(
     panic!("uploaded torrent {expected} never registered in qBit");
 }
 
-/// Compute the v1 infohash of a `.torrent` (the SHA-1 of its top-level
-/// bencoded `info` dict), through `services::torrent_file`.
-///
-/// Shared between the rtorrent smoke (where `load.raw_start_verbose`
-/// returns 0 rather than echoing back the hash, so we compute it
-/// ourselves) and `upload_torrent_file_qbit` (which uses it to poll
-/// qBit's `/torrents/info` for a specific hash rather than
-/// first-in-category — makes the helper safe to call multiple times
-/// against the same category).
+/// The v1 infohash of a `.torrent` (SHA-1 of its bencoded `info` dict).
 pub(crate) fn bencode_info_hash(bytes: &[u8]) -> Option<String> {
     crate::services::torrent_file::torrent_info_hash(bytes)
 }
@@ -165,7 +113,6 @@ fn build_inner(name: &str, with_name_file: bool) -> Option<(tempfile::TempDir, P
     std::fs::write(pack_dir.join("sample.mkv"), vec![0u8; 2048]).expect("write sample");
     std::fs::write(pack_dir.join("readme.txt"), b"test readme").expect("write readme");
     if with_name_file {
-        // Name-specific content so distinct names produce distinct hashes.
         std::fs::write(pack_dir.join("pack_name.txt"), name.as_bytes()).expect("write pack_name");
     }
     let torrent_path = tmp.path().join(format!("{name}.torrent"));

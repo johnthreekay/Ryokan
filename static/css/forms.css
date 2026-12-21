@@ -1,4 +1,4 @@
-/* forms.css — auto-split from style.css. */
+/* Fields, buttons, notices and the control recipes. */
 
 @media (max-width: 640px) {
     .form-group input,
@@ -34,8 +34,7 @@
     letter-spacing: 0.5px;
 }
 
-/* A field label standing on its own above a table or a group of
-   controls (Release Groups' "Current entries"). */
+/* A label above a table or a group of controls. */
 .settings-label {
     display: block;
     margin: 20px 0 8px;
@@ -65,14 +64,10 @@
     border-color: var(--accent);
 }
 
-/* Every field takes the tap size where there is one (`--tap`,
-   base.css), whichever recipe drew it: a form's 41px field, a
-   toolbar's 32px one, a dropdown's trigger. Not a tick box or a radio,
-   which is pressed through its label, and not a textarea, which is
-   taller already. A `<summary>` is a line of text that opens what is
-   under it, and is centered in the taller box; one drawn as a label
-   (a score that opens its breakdown) keeps the label's size and is
-   pressed through a box, below. */
+/* Every field takes the tap size (`--tap`, base.css), whatever its
+   recipe. Not a checkbox or radio (pressed through its label) or a
+   textarea (already taller). A `<summary>` drawn as a label (a score)
+   keeps its size and gets a tap box instead, below. */
 input:not([type="checkbox"], [type="radio"], [type="file"], [type="hidden"], [type="range"]),
 select,
 .dropdown-trigger,
@@ -84,12 +79,10 @@ summary:not(.score-badge) {
     align-content: center;
 }
 
-/* A control that stays smaller than the tap size where it sits (the X
-   on a toast, a score that opens its breakdown) is pressed through a
-   box of the tap size centered on it. With a mouse the box is the control's own. A tick
-   box that has no label (Library Import's row and file boxes, each
-   alone in a form that posts it) has the same box as its `::before`;
-   the tick is its `::after`. */
+/* A control smaller than the tap size (a toast's X, a score) is
+   pressed through a tap-sized box centered on it. A checkbox with no
+   label (Library Import's rows) has the box as its `::before`; the
+   tick is its `::after`. */
 .ryokan-toast-close,
 .ryokan-toast-count,
 .score-details > summary {
@@ -125,15 +118,12 @@ summary:not(.score-badge) {
     line-height: 1.45;
 }
 
-/* A hint with nothing to say takes no room: a form whose copy follows
-   a choice (a download client's type) keeps the element and empties
-   it. */
+/* A hint a script emptied takes no room. */
 .form-hint:empty {
     display: none;
 }
 
-/* A hint under a field is one sentence and reads as a caption, not a
-   paragraph: cap the measure so it never runs the card's full width. */
+/* A hint is a caption: cap its measure below the card's width. */
 .form-group > .form-hint {
     max-width: 72ch;
 }
@@ -142,42 +132,31 @@ summary:not(.score-badge) {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 16px;
-    /* Match the per-form-group rhythm so vertical spacing is even
-       whether the next sibling is a row, a single form-group, or a
-       settings-subheading. Without this the row's children supply the
-       gap and adjacent-sibling margin collapse skips them, leaving
-       16+24=40px before a heading vs the 24px collapse after a plain
-       form-group. */
+    /* The row owns the form-group rhythm, so the gap before a heading
+       matches the one after a plain form-group (margins don't
+       collapse through the row's children). */
     margin-bottom: 16px;
 }
 
 .settings-form .form-group { margin-bottom: 16px; }
-/* An inline action row (Sync now / Unlink, the Test buttons) has no
-   bottom margin because it used to end its card; a group placed
-   after one keeps the same 16px rhythm the groups have among
-   themselves. */
+/* An inline action row has no bottom margin, so a group after it
+   adds the usual 16px. */
 .settings-form .settings-inline-actions + .form-group { margin-top: 16px; }
 
-/* The card's own padding already closes it; without this the last
-   field adds its 16px on top and every card sits deeper at the
-   bottom than at the top. */
+/* The card's padding closes it; the last field adds no margin. */
 .settings-form .cf-section > .form-group:last-child,
 .settings-form .cf-section > .form-row:last-child,
 .cf-section.settings-form > .form-group:last-child {
     margin-bottom: 0;
 }
 
-/* Inside a form-row, the row itself owns the bottom-margin. Zero
-   the children so the row's height is clean and consecutive rows
-   don't double-up. */
+/* Inside a form-row the row owns the bottom margin. */
 .form-row > .form-group { margin-bottom: 0; }
 
-/* One height for every variant and element. The transparent border
-   keeps `.btn-primary` (no visible border) level with the bordered
-   variants, and the explicit line-height keeps an `<a class="btn">`
-   level with a `<button>`; without them a primary sat 2px shorter
-   than its secondary neighbor and a link 3px taller. Regular = 41px,
-   `.btn-sm` = 32px. */
+/* One height for every variant and element (41px, `.btn-sm` 32px).
+   The transparent border keeps `.btn-primary` level with the bordered
+   variants; the explicit line-height keeps `<a class="btn">` level
+   with a `<button>`. */
 .btn {
     display: inline-block;
     padding: 10px 20px;
@@ -192,22 +171,17 @@ summary:not(.score-badge) {
     text-decoration: none;
     text-align: center;
     color: var(--bg);
-    /* The tap size, where there is one (`--tap`, base.css). A `<button>`
-       centers its label in the taller box by itself; `align-content`
-       does it for a link drawn as a button. */
+    /* `align-content` centers a link's label in the taller box; a
+       `<button>` does it by itself. */
     min-width: var(--tap, auto);
     min-height: var(--tap, auto);
     align-content: center;
 }
 
-/* A disabled button says so. With no rule here it kept its full color
-   and the pointer cursor: the file picker's Confirm with nothing
-   ticked looked ready to press. Same treatment as `.btn-grab`. */
+/* Otherwise a disabled button keeps its color and pointer. */
 .btn:disabled { opacity: 0.6; cursor: default; }
 
-/* A link drawn as a button has no `disabled`: while it has nowhere to
-   go it says so with `aria-disabled` and takes no press (the iCal
-   dialog's Subscribe before the feed's address is known). */
+/* A link has no `disabled`; `aria-disabled` stands in for it. */
 a.btn[aria-disabled="true"] {
     opacity: 0.6;
     cursor: default;
@@ -221,19 +195,16 @@ a.btn[aria-disabled="true"] {
 
 .btn-primary:hover { background: var(--accent-hover); }
 
-/* The fills. A button is `.btn`, one of these, and `.btn-sm` where it
-   sits in a row or a toolbar field's line. There is one definition of
-   each, here; a page file adds a hook class for its script and never
-   a size or a fill of its own.
+/* The fills. A button is `.btn`, one of these, and `.btn-sm` in a row
+   or toolbar. Each is defined once, here; a page file adds a hook
+   class for its script, never a size or fill.
      primary       the one thing the form is for
      secondary     every other action
      ghost         the way out: Cancel, Close, Back
-     danger        the last step of something destructive (the button a
-                   confirm dialog ends on; base.js puts it on the
-                   confirm dialog's Yes)
-     danger-quiet  a destructive action sitting among others, where a
-                   solid red block would shout (the episode dialog's
-                   Delete File)
+     danger        the last step of something destructive (a confirm
+                   dialog's Yes)
+     danger-quiet  a destructive action among others, where solid red
+                   would shout
      success       a state a script puts on a button that worked
      flat          a tool in a bar of tools; see below */
 .btn-secondary {
@@ -266,31 +237,20 @@ a.btn[aria-disabled="true"] {
 
 .btn-success { background: var(--green); color: var(--bg); }
 
-/* A Grab button is a small secondary button (`btn btn-sm btn-secondary
-   btn-grab`); these are the states the search scripts put on it. */
+/* States the search scripts put on a Grab button. */
 .btn-grab.btn-success { border-color: var(--green); color: var(--green); background: var(--bg-elevated); }
 
 .btn-grab.btn-error { border-color: var(--red); color: var(--red); }
 
-/* Post-grab Cancel state — search.js flips the Grab button into
-   this on a successful grab so users can immediately undo without
-   navigating to /downloads. Color matches `.btn-grab.btn-error` so
-   the destructive intent is obvious; full hover treatment too so
-   the button doesn't look stuck in a non-interactive state. */
+/* After a grab the button becomes Cancel, to undo it in place. */
 .btn-grab.btn-cancel { border-color: var(--red); color: var(--red); }
 .btn-grab.btn-cancel:hover { background: color-mix(in srgb, var(--red) 15%, transparent); }
 
-/* A notice on a page: something is off, wrong or worth knowing, and
-   stays so until it is dealt with (RSS is off, a client did not
-   answer, a save was refused). A plain box in the app's own colors,
-   a step lighter than a card so it shows inside one too, with the
-   words in the page's text color. Only the icon at its left says
-   which kind it is, in the kind's color. The whole sentence used to
-   be yellow or red on a tint of the same, which is hard to read past
-   a few words, and a tinted box was tried after that (the owner: "what
-   if you just made the warning banners normal-colored?"). The icon is
-   drawn by the rule, so a notice is still one element holding its
-   sentence, links and all. */
+/* A notice: something off, wrong or worth knowing until dealt with.
+   A plain box a step lighter than a card, text in the page's color;
+   only the icon says which kind, in the kind's color (colored text is
+   hard to read past a few words). The icon is drawn by the rule, so a
+   notice stays one element. */
 .alert {
     position: relative;
     margin-bottom: 20px;
@@ -320,8 +280,7 @@ a.btn[aria-disabled="true"] {
     color: var(--text-bright);
 }
 
-/* A link in a notice is where to fix what it says: underlined, in the
-   bright text color. */
+/* A link in a notice is where to fix it. */
 .alert a {
     color: var(--text-bright);
     text-decoration: underline;
@@ -382,16 +341,10 @@ a.btn[aria-disabled="true"] {
 .empty-state .btn { margin-top: 16px; }
 
 /* ── Icon buttons ─────────────────────────────────────────────────
-   One family for every icon-only control: dialog close buttons, the
-   episode-row actions and the monitor-all toggle on the series page,
-   the card delete crosses, the drawer's menu button. Flat, like
-   `.btn-flat`: a bare icon at rest, and a faint barely-rounded square
-   under the one being pointed at (the episodes table's corner, so a
-   row of them highlights like a cell and not like a bubble). 32px
-   regular, 28px small; `-danger` turns red under the pointer. The
-   border is transparent and stays in the box so a state variant
-   (success, error) can color it without the icon shifting; those keep
-   their own colors in their page files. */
+   Every icon-only control. Flat like `.btn-flat`: a bare icon at
+   rest, a faint square under the pointer. 32px, 28px small;
+   `-danger` turns red under the pointer. The transparent border lets
+   a state variant color it without the icon shifting. */
 .btn-icon,
 .btn-icon-danger,
 .icon-btn,
@@ -445,18 +398,11 @@ a.btn[aria-disabled="true"] {
     display: block;
 }
 
-/* The quiet variant, for a bar of tools (the page toolbar): no fill
-   and no outline at rest, so a row of them reads as labels and not as
-   a rack of chips. Pointing at one, or opening its menu, lays a faint
-   barely-rounded block under it (the episodes table's corner).
-   Keyboard focus draws a ring, since a flat button has no edge of its
-   own to light up. Not for a form's actions, where a button has to
-   look like one before it is pointed at.
-   A flat button is an icon and a label, and it lays the two out
-   itself: centered on each other, 6px apart. That used to be the page
-   toolbar's rule alone, so the file picker's bar, which is not a page
-   toolbar, drew its icons on the text baseline: 2px high and too
-   close to the label. */
+/* For a bar of tools: no fill or outline at rest, a faint block under
+   the pointer or an open menu. Keyboard focus draws a ring, since
+   there is no edge to light up. Not for a form's actions, which must
+   look like buttons before they are pointed at. It lays out its own
+   icon and label, so any bar gets them centered. */
 .btn-flat {
     display: inline-flex;
     align-items: center;
@@ -467,8 +413,7 @@ a.btn[aria-disabled="true"] {
     transition: background 0.15s, color 0.15s, opacity 0.15s;
 }
 
-/* The fill is a tint of the text color and not a surface token, so
-   it reads the same on whatever the bar is painted with. */
+/* A tint of the text color, so it reads on any bar's fill. */
 .btn-flat:hover:not(:disabled),
 .btn-flat[aria-expanded="true"] {
     background: color-mix(in srgb, var(--text-bright) 8%, transparent);
@@ -480,21 +425,16 @@ a.btn[aria-disabled="true"] {
     outline-offset: -2px;
 }
 
-/* A flat button that is a switch (Logs' Live): on, it is the accent
-   color. A state is the icon's and the label's color, never a fill,
-   as with the icon buttons. */
+/* A flat switch (Logs' Live): on is the accent color, never a fill. */
 .btn-flat[aria-pressed="true"],
 .btn-flat[aria-pressed="true"]:hover:not(:disabled) {
     color: var(--accent);
 }
 
-/* A flat button that has become the one thing to press (Settings'
-   Save while the form holds an unsaved change): the primary button's
-   fill, in the flat button's own box. It is a class beside `btn-flat`
-   and not `btn-primary` in its place, because the two are laid out
-   differently (a flat button at a bar's end is pulled into the bar's
-   padding, and keeps its narrow padding on a phone), so swapping one
-   for the other moved the button sideways as it turned. */
+/* A flat button that became the one thing to press (Settings' Save
+   with unsaved changes): the primary fill in the flat box. A class
+   beside `btn-flat`, not a swap to `btn-primary`, whose different
+   layout would move the button sideways. */
 .btn-flat.btn-flat-primary,
 .btn-flat.btn-flat-primary:hover:not(:disabled) {
     background: var(--accent);
@@ -509,9 +449,7 @@ a.btn[aria-disabled="true"] {
     outline-offset: 2px;
 }
 
-/* A flat button that destroys something (the series page's Delete,
-   Recycle Bin's Empty, the bulk bar's Delete) turns red under the
-   pointer and is plain at rest, like its neighbors. */
+/* Destructive: plain at rest, red under the pointer. */
 .btn-flat-danger:hover:not(:disabled) { color: var(--red); }
 
 @media (max-width: 640px) {
@@ -519,11 +457,9 @@ a.btn[aria-disabled="true"] {
     .form-row { grid-template-columns: 1fr; }
 }
 
-/* Anchors styled as buttons (`<a class="btn btn-primary">`). base.css
-   gives every `a:hover` the accent color at (0,1,1), which outranks
-   the (0,1,0) label color on the variants, so a hovered solid button
-   painted its label in its own fill color and the text vanished. Pin
-   the label color per variant at (0,2,1) and keep links underline-free. */
+/* base.css's `a:hover` (0,1,1) outranks a variant's label color
+   (0,1,0), so a hovered solid link-button's text would vanish into its
+   fill. Pin each variant's label color at (0,2,1). */
 a.btn:hover { text-decoration: none; }
 
 a.btn-primary:hover,
@@ -542,8 +478,7 @@ a.btn-flat-danger:hover { color: var(--red); }
     display: inline-flex;
     align-items: center;
     gap: 10px;
-    /* The label is what a finger presses, so it takes the tap size:
-       the width too, for a box with no words beside it. */
+    /* The label is what a finger presses, so it takes the tap size. */
     min-width: var(--tap, auto);
     min-height: var(--tap, auto);
     font-size: 14px;
@@ -556,18 +491,11 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 /* ─── Setting rows ────────────────────────────────────────────────
  *
- * A boolean setting is a row of plain text with its control at the
- * right end: its name, a one-line description underneath, and nothing
- * drawn around them. The description belongs to the row instead of trailing
- * the control as a footnote, so a card of five switches reads as five
- * items rather than ten alternating lines. The whole row is the label,
- * so a click anywhere on it flips the control.
- *
- * Each row used to be a box of its own (card fill, an edge, the control
- * corner) with a tick box at the far end. A box that wide with a
- * pointer over it read as a button, in a card that was already a box;
- * the control is now the one thing in the row that looks pressable.
- * Rows that follow one another are parted by a hairline. */
+ * A boolean setting: its name and a one-line description, with the
+ * control at the right end and nothing drawn around them. The whole
+ * row is the label, so a click anywhere flips the control. No box per
+ * row: a wide box under the pointer reads as a button. Rows are
+ * parted by a hairline. */
 .setting-rows {
     display: flex;
     flex-direction: column;
@@ -592,10 +520,9 @@ a.btn-flat-danger:hover { color: var(--red); }
     cursor: pointer;
 }
 
-/* A lone row keeps the rhythm of the fields around it: the padding is
-   only what parts a row from the next. Where there is a tap size the
-   row keeps its padding: it is the label a finger presses, and the
-   padding is what makes it that tall. */
+/* A lone row keeps the fields' rhythm: padding only parts rows. With
+   a tap size the row keeps it, since the padding makes the label tall
+   enough to press. */
 .setting-row:first-child {
     padding-top: min(12px, var(--tap, 0px));
 }
@@ -608,18 +535,14 @@ a.btn-flat-danger:hover { color: var(--red); }
     border-top: 1px solid var(--border);
 }
 
-/* A row whose control is off for now (the bulk delete dialog's list
-   exclusion while nothing is being removed). */
+/* A row whose control is disabled for now. */
 .setting-row:has(input:disabled) {
     opacity: 0.5;
     cursor: default;
 }
 
-/* The field-label recipe in sentence case and the text color: same
-   size, weight, and tracking as the caption over a field, so a row
-   name and a field name read as one family. Sentence case because
-   the name is a sentence; text color because, unlike a field, the
-   row has no bright control under it to carry the contrast. */
+/* The field-label recipe in sentence case and the text color (no
+   bright control under it to carry the contrast). */
 .setting-row-title {
     font-size: 13px;
     font-weight: 600;
@@ -629,8 +552,7 @@ a.btn-flat-danger:hover { color: var(--red); }
 }
 
 /* The field-label rule outranks the checkbox resets by one element
-   selector and turned every checkbox setting inside a form-group
-   uppercase and dim; pin the resets at higher specificity. */
+   selector; pin the resets higher. */
 .form-group .checkbox-row,
 .form-group .setting-row {
     font-size: 14px;
@@ -655,14 +577,10 @@ a.btn-flat-danger:hover { color: var(--red); }
     max-width: 72ch;
 }
 
-/* The control. A setting that is saved with its form's button is a
-   tick box (the shared recipe below); one that takes effect the moment
-   it is flipped is a switch. That is the line Sonarr and the design
-   guides draw (a switch promises "now"), and the script-free way to
-   tell here is the control itself: one that posts on change carries
-   `hx-post`. The switch has the look of the API key cards' own
-   (pages/settings.css), which act at once too. Round, as switches are
-   (static/AGENTS.md, "Corners"). */
+/* A setting saved with its form's button is a checkbox; one that
+   takes effect when flipped is a switch (a switch promises "now").
+   The control itself tells which: one that posts on change carries
+   `hx-post`. Round, as switches are (static/AGENTS.md, "Corners"). */
 .setting-row input[type="checkbox"] {
     flex: none;
     margin-top: 0;
@@ -696,9 +614,8 @@ a.btn-flat-danger:hover { color: var(--red); }
     border-color: var(--accent);
 }
 
-/* `top` and `left` again: the tick's rule further down is as specific
-   as the thumb's own above and comes later, so its `50%` put a switched
-   on thumb outside the track, low and to the right. */
+/* `top` and `left` again: the tick's rule below is as specific and
+   later, and its `50%` would push the thumb out of the track. */
 .setting-row input[type="checkbox"][hx-post]:checked::after {
     top: 1px;
     left: 1px;
@@ -714,8 +631,8 @@ a.btn-flat-danger:hover { color: var(--red); }
     outline-offset: 2px;
 }
 
-/* A field with the buttons that act on it beside it (a key's Show,
-   Copy and Generate). On a phone the field takes a line of its own. */
+/* A field with its buttons beside it (a key's Show, Copy, Generate).
+   On a phone the field takes its own line. */
 .field-with-actions {
     display: flex;
     align-items: center;
@@ -744,37 +661,23 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 /* ─── Setting list ────────────────────────────────────────────────
  *
- * Settings (`.setting-list` on the page's content, `settings.html`).
+ * Settings (`.setting-list`, settings.html). Every setting in a card,
+ * field or on/off, is one row shape: name and description on the
+ * left, the control on the right, a hairline between rows (Sonarr v5's
+ * `FormRow`). The rows are `ui::field` and `ui::setting_row` placed on
+ * a grid. A card under 760px inside stacks: name, control,
+ * description. A row with a small control (a checkbox, a button)
+ * never stacks; its rules are further down.
  *
- * Every setting in a card is one row of the same shape, a field and an
- * on/off alike: its name with the description under it in the left
- * half, the control in the right half, a hairline between rows. It is
- * what Sonarr's v5 forms do (`FormRow`), and it answers what was wrong
- * with the rows above: there a field was a caption over a full-width
- * control with a hint under it, and an on/off was a line of text with
- * its control at the far end, so one card held two layouts.
- *
- * The rows are the same two macros' output (`ui::field`,
- * `ui::setting_row`), placed on a grid, so no template changes for it.
- * A card with less than 760px inside stacks: the name, the control,
- * the description. Under that width the text column was a third of
- * the card and a description ran to five lines beside its field. A
- * row whose control is small (a tick box, a button) never stacks and
- * never reserves the field column: its rules are further down.
- *
- * A dialog's form is not a setting list, and the dialogs sit inside
- * the sections' markup: every rule that reaches a row is
- * `:not(.modal *)`. */
+ * Dialogs sit inside the sections' markup but aren't setting lists,
+ * so every rule reaching a row is `:not(.modal *)`. */
 .setting-list .cf-section {
     container: setting-card / inline-size;
 }
 
-/* Not a card that holds a dialog (Settings → Indexers, whose dialog
-   is rendered inside its card so the card's swap brings it along).
-   Until late 2024 browsers treated a query container as the containing
-   block of a `position: fixed` descendant, which kept such a dialog
-   and its backdrop inside the card. That card has no setting rows to
-   measure. */
+/* Not a card holding a dialog: older browsers make a query container
+   the containing block of a `position: fixed` descendant, trapping the
+   dialog in the card. */
 .setting-list .cf-section:has(.modal-backdrop) {
     container: none;
 }
@@ -790,9 +693,7 @@ a.btn-flat-danger:hover { color: var(--red); }
     margin: 0;
 }
 
-/* The control column is 380px and the text takes the rest: split in
-   halves, a description wrapped onto four lines beside a field with
-   room to spare. */
+/* The control column is 380px and the text takes the rest. */
 .setting-list .form-group:not(.modal *),
 .setting-list .setting-row:not(.modal *) {
     display: grid;
@@ -805,12 +706,9 @@ a.btn-flat-danger:hover { color: var(--red); }
     border-top: 1px solid var(--border);
 }
 
-/* A card's title is its header: a band across the top of the card in
-   the display face, on the fill the tables' heading rows have, with a
-   rule under it. As a 15px line of text over the first row it was one
-   pixel larger than a setting's name and read as another row. The
-   negative margins are the card's own padding (base.css `.cf-section`).
-   A title with something beside it (a count, a button) is a
+/* A card's title is a header band, so it doesn't read as another
+   row. The negative margins are the card's padding (base.css
+   `.cf-section`). A title with something beside it is a
    `.cf-section-header`, and that is the band. */
 .setting-list .cf-section > h3:not(.settings-subheading),
 .setting-list .cf-section > .cf-section-header {
@@ -843,11 +741,9 @@ a.btn-flat-danger:hover { color: var(--red); }
     }
 }
 
-/* The first row under the header has no rule over it (the header's
-   own is there), and the last closes on the card's own padding. "The
-   first" is a row with nothing before it but the header and things
-   that are not shown (a hidden field, a banner that is hidden for
-   now), which is what the long `:not()` says. */
+/* No rule over the first row (the header has one), and the last
+   closes on the card's padding. "First" means nothing before it but
+   the header and hidden things, which is what the long `:not()` says. */
 .setting-list .cf-section > .form-group:not(:not(h3, .cf-section-header, [hidden], input[type="hidden"]) ~ *),
 .setting-list .cf-section > .form-row:not(:not(h3, .cf-section-header, [hidden], input[type="hidden"]) ~ *) > .form-group:first-child,
 .setting-list .cf-section > .setting-rows:not(:not(h3, .cf-section-header, [hidden], input[type="hidden"]) ~ *) > .setting-row:first-child {
@@ -861,10 +757,8 @@ a.btn-flat-danger:hover { color: var(--red); }
     padding-bottom: 0;
 }
 
-/* Buttons that act on the card's settings (Test, Sync now) stand
-   between rows like a row: the row above ends 16px over them, and
-   another row after them starts 16px under. As a field's control (the
-   Link buttons) they sit on the field's line. */
+/* Buttons acting on the card (Test, Sync now) stand between rows
+   like a row. As a field's control they sit on the field's line. */
 .setting-list .cf-section > .settings-inline-actions {
     margin: 0 0 16px;
 }
@@ -877,10 +771,8 @@ a.btn-flat-danger:hover { color: var(--red); }
     margin: 0;
 }
 
-/* A name, whichever kind of row it heads, in sentence case. No
-   tracking: the caption recipe's 0.5px is for capitals, and spread a
-   mixed-case name out. 10px down, so it stands on the first line of a
-   41px control beside it. */
+/* Sentence case, no tracking (the caption's 0.5px is for capitals).
+   10px down, on the first line of a 41px control beside it. */
 .setting-list .form-group:not(.modal *) > label,
 .setting-list .setting-row:not(.modal *) .setting-row-title {
     font-size: 14px;
@@ -908,8 +800,7 @@ a.btn-flat-danger:hover { color: var(--red); }
     grid-row: 2;
 }
 
-/* The control, down the right half. One that follows another (a
-   warning under a key field) takes the next line of that half. */
+/* The control, in the right half; a second one takes the next line. */
 .setting-list .form-group:not(.modal *) > :not(label):not(.form-hint) {
     grid-column: 2;
     grid-row: 1 / span 2;
@@ -920,22 +811,17 @@ a.btn-flat-danger:hover { color: var(--red); }
     grid-row: auto;
 }
 
-/* The box stands at the card's right edge, where the fields end, on
-   the name's line. At the control column's left edge it sat in the
-   middle of the card with nothing around it. */
+/* At the card's right edge, where the fields end, on the name's line. */
 .setting-list .setting-row:not(.modal *) > input[type="checkbox"] {
     grid-column: 2;
     justify-self: end;
     margin-top: 10px;
 }
 
-/* A control too wide for the right half (a block of text to paste, a
-   table, a key with its buttons beside it) makes its row a stack: the
-   name, the control at the card's width, the description. So does a
-   group with no name at all (the About card's version line, the
-   Custom Format test box), which has no left half to fill. `.form-group`
-   twice in the two rules for the row's parts: they have to outrank the
-   control rule above, whose `:not()`s count. */
+/* A control too wide for the right half (a textarea, a table, a key
+   with its buttons) stacks its row: name, control at full width,
+   description. So does a group with no name. `.form-group` is doubled
+   in the part rules to outrank the control rule's `:not()`s. */
 .setting-list .form-group:not(.modal *):is(:has(> textarea), :has(> pre), :has(> table), :has(> .rss-table-wrap), :has(> .field-with-actions), :not(:has(> label))) {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 6px;
@@ -950,40 +836,28 @@ a.btn-flat-danger:hover { color: var(--red); }
     padding-top: 0;
 }
 
-/* A row whose control is a button (System → Debug's maintenance
-   actions): at the card's right edge, like a tick box. It is the
-   small button, the one a Scheduled Tasks row runs its task with; the
-   form size is for a button beside a field. A floor on its width, so
-   a column of one-word buttons has one left edge (they were 77px to
-   107px, each as wide as its word). The class is doubled: the control
-   rule above (`min-width: 0`, so a field can shrink) is the more
-   specific of the two otherwise. */
+/* A row whose control is a button: the small size, at the right
+   edge, with a minimum width so a column of one-word buttons shares a
+   left edge. The doubled class outranks the control rule's
+   `min-width: 0`. */
 .setting-list .form-group.form-group:not(.modal *) > .btn {
     min-width: 88px;
 }
 
-/* A phone's small button has 4px more at each side, and the longest
-   word (Reconcile) came to 95px beside 88px ones. */
+/* A phone's small button is 8px wider; fit the longest word. */
 @media (max-width: 640px) {
     .setting-list .form-group.form-group:not(.modal *) > .btn {
         min-width: 96px;
     }
 }
 
-/* A row whose control is small, a tick box or a button, has one shape
-   at every width: the control takes the room it needs at the card's
-   right edge, on the name's line, and the name and description have
-   the rest. The 380px column is for a field. A tick box in it left its
-   name 427px of a 900px card, so a long name wrapped beside 360px of
-   nothing, and under 760px a button row stacked as name, button,
-   description while the tick boxes over it stayed at the right. Each
-   came and went more than once as a window narrowed, since the card
-   widens again where the sidebar becomes a drawer.
+/* A row with a small control (a checkbox or a button) has one shape
+   at every width: the control at the right edge on the name's line,
+   the text taking the rest. The 380px column is for fields only.
 
-   A button row is a label with a button straight after it, which is
-   what `ui::field` writes around one (`:has(> label + .btn)`). Its
-   parts are placed here whatever the card's width, so these rules
-   have to outrank the narrow card's further down, and do. */
+   A button row is a label followed by a button, as `ui::field` writes
+   it (`:has(> label + .btn)`). These rules must outrank the narrow
+   card's further down, and do. */
 .setting-list .setting-row:not(.modal *),
 .setting-list .form-group:not(.modal *):has(> label + .btn) {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -999,11 +873,9 @@ a.btn-flat-danger:hover { color: var(--red); }
     grid-row: 2;
 }
 
-/* Centered on the name's line whatever its own height (32px, and 40px
-   on a phone): its top is put at the line's middle, 20px down, and it
-   is drawn half its height higher. The bottom margin gives back the
-   room that leaves under it. At the row's top it stood 4px over the
-   name. */
+/* Centered on the name's line whatever its height: top at the line's
+   middle (20px), drawn half its height higher, and the bottom margin
+   gives back the room. */
 .setting-list .form-group:not(.modal *):has(> label + .btn) > .btn {
     grid-column: 2;
     grid-row: 1 / span 2;
@@ -1012,8 +884,7 @@ a.btn-flat-danger:hover { color: var(--red); }
     translate: 0 -50%;
 }
 
-/* A group with no name is not a row among rows either: no rule over
-   it. */
+/* A group with no name gets no rule over it. */
 .setting-list .form-group.form-group:not(.modal *):not(:has(> label)) {
     border-top: 0;
     padding-top: 0;
@@ -1036,8 +907,7 @@ a.btn-flat-danger:hover { color: var(--red); }
         padding-top: 0;
     }
 
-    /* A row with a small control stays side by side (the rule further
-       up), a little closer together: 40px is the gap to a field. */
+    /* A small-control row stays side by side, a little closer. */
     .setting-list .setting-row:not(.modal *),
     .setting-list .form-group:not(.modal *):has(> label + .btn) {
         column-gap: 24px;
@@ -1051,8 +921,7 @@ a.btn-flat-danger:hover { color: var(--red); }
         margin-top: 0;
     }
 
-    /* The name's line starts at the row's top here, so its middle is
-       10px down. */
+    /* The name's line starts at the row's top here: middle 10px down. */
     .setting-list .form-group:not(.modal *):has(> label + .btn) > .btn {
         margin-block: 10px -10px;
     }
@@ -1060,23 +929,13 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 /* ─── A dialog's rows ─────────────────────────────────────────────
  *
- * A dialog that is a form with more than a field or two (a download
- * client, an indexer, a custom format, a series' settings) is the same
- * rows as a Settings card: `dialog-rows` on its `.modal-body`. The
- * name with its description under it at the left, the control at the
- * right, a hairline between rows; the rows are `ui::field` and
- * `ui::setting_row`, as there.
+ * A dialog form with more than a field or two uses the Settings row
+ * shape: `dialog-rows` on its `.modal-body`, rows from `ui::field` and
+ * `ui::setting_row`. A small dialog stays a caption over its field:
+ * `dialog-rows` is asked for, never inherited.
  *
- * These dialogs were a caption in capitals over a full-width field,
- * two of them side by side where they were short, each with a hint of
- * its own length under it, then tick box rows: three shapes in one
- * form, and the paired fields' hints ran to different depths. A small
- * dialog (a question with a field, a name to type) stays a caption
- * over its field: `dialog-rows` is asked for, never inherited.
- *
- * The control column is 340px, a little under a card's 380px: these
- * dialogs are 672px to 912px inside. A dialog narrower than 560px
- * inside (a phone's sheet) stacks. */
+ * The control column is 340px (these dialogs are 672px to 912px
+ * inside). Narrower than 560px inside (a phone's sheet), it stacks. */
 .dialog-rows {
     container: dialog-rows / inline-size;
 }
@@ -1099,12 +958,9 @@ a.btn-flat-danger:hover { color: var(--red); }
     border-top: 1px solid var(--border);
 }
 
-/* The first row has nothing over it to be parted from. It may be the
-   body's first child or the first in something that is (the form the
-   body holds, a wrapper that hides a row), two levels down at most.
-   "First" is with nothing drawn before it: a hidden input does not
-   count, nor a row that is hidden, nor the note a dialog opens on,
-   which is a box with its own room under it. */
+/* No rule over the first row: the first drawn one (hidden inputs,
+   hidden rows and the opening note don't count), up to two levels
+   down (the form, a wrapper). */
 .dialog-rows > :is(.form-group, .setting-row):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *),
 .dialog-rows > :is(form, div):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *) > :is(.form-group, .setting-row):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *),
 .dialog-rows > :is(form, div):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *) > :is(form, div):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *) > :is(.form-group, .setting-row):not(:not([hidden], input[type="hidden"], .dialog-note) ~ *) {
@@ -1147,15 +1003,13 @@ a.btn-flat-danger:hover { color: var(--red); }
     min-width: 0;
 }
 
-/* What follows the control (the folded list under an indexer's
-   categories) runs under the whole row. */
+/* What follows the control runs under the whole row. */
 .dialog-rows .form-group > :not(label):not(.form-hint) ~ :not(label):not(.form-hint) {
     grid-column: 1 / -1;
     grid-row: auto;
 }
 
-/* A tick box takes its own width at the right edge, on the name's
-   line, and its row never stacks. */
+/* A checkbox sits at the right edge on the name's line; never stacks. */
 .dialog-rows .setting-row {
     grid-template-columns: minmax(0, 1fr) auto;
 }
@@ -1166,15 +1020,13 @@ a.btn-flat-danger:hover { color: var(--red); }
     margin-top: 10px;
 }
 
-/* Text to paste or to read is as wide as the dialog: the name, the
-   box, the description. */
+/* A textarea or pre is as wide as the dialog. */
 .dialog-rows .form-group:is(:has(> textarea), :has(> pre)) {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 6px;
 }
 
-/* Each part is named, the control as the rule above names it, so
-   these outrank it (its two `:not()`s count). */
+/* Named like the control rule so these outrank its `:not()`s. */
 .dialog-rows .form-group:is(:has(> textarea), :has(> pre)) > label,
 .dialog-rows .form-group:is(:has(> textarea), :has(> pre)) > .form-hint,
 .dialog-rows .form-group:is(:has(> textarea), :has(> pre)) > :not(label):not(.form-hint) {
@@ -1186,11 +1038,8 @@ a.btn-flat-danger:hover { color: var(--red); }
     padding-top: 0;
 }
 
-/* What a dialog opens on, over its rows: what a catalog entry says
-   about itself, what a custom format's author wrote about it. A quiet
-   box in a notice's fill, with nothing else drawn on it: the two it
-   replaces each had an accent stripe down the left edge, and one a
-   caption in capitals. */
+/* A note a dialog opens on (a catalog entry's description): a quiet
+   box in a notice's fill. */
 .dialog-rows .dialog-note {
     margin: 0 0 14px;
     padding: 10px 12px;
@@ -1293,9 +1142,7 @@ a.btn-flat-danger:hover { color: var(--red); }
     transform: translate(-50%, -58%) rotate(45deg);
 }
 
-/* A setting row's box is the row's whole control, so it is a size up
-   from the boxes in lists, tables and toolbars. (A switch has its own
-   size, above.) */
+/* A setting row's checkbox is the row's whole control, so a size up. */
 .setting-row input[type="checkbox"]:not([hx-post]) {
     width: 20px;
     height: 20px;
@@ -1306,11 +1153,10 @@ a.btn-flat-danger:hover { color: var(--red); }
     height: 10px;
 }
 
-/* Part-ticked: a "select all" box when some of what it stands for is
-   ticked and some is not. Filled like a ticked box, with a dash where
-   the tick would be. The server marks it (`data-partial`), because the
-   box's own `indeterminate` state is a property only script can set
-   and the mark has to survive a swap and a page without script. */
+/* Part-checked "select all": a dash where the tick would be. The
+   server marks it with `data-partial`, since `indeterminate` is a
+   script-only property and the mark must survive a swap and work
+   without script. */
 .checkbox-row input[type="checkbox"][data-partial]:not(:checked),
 .grab-picker-tree input[type="checkbox"][data-partial]:not(:checked) {
     background: var(--accent);
@@ -1397,90 +1243,43 @@ a.btn-flat-danger:hover { color: var(--red); }
 
 /* ─── Native <select> chevron replacement ─────────────────────────────
  *
- * Firefox has a known bug where the native chevron decoration on
- * `<select>` elements disappears after a body swap (boost-nav) — the
- * select's option text and click behavior survive intact, but the
- * little down-arrow that signals "this is a dropdown" goes missing
- * until a full document reload restores the native control. The
- * chevron is part of the OS/browser's native form-widget rendering
- * pipeline; htmx 2.x's body swap doesn't tell the widget it was
- * re-attached, so the decoration just doesn't re-paint.
- *
- * Workaround: own the chevron in CSS. `appearance: none` strips the
- * native control entirely (so there's no native chevron to lose),
- * and a data-URI SVG `background-image` paints our own chevron in
- * its place. Since the chevron is CSS-rendered, it survives every
- * DOM mutation that `<select>` does — no boost-nav fragility.
- *
- * Color is `--text-dim` (URL-encoded as `%237a7a96`); dimensions and
- * padding-right=28px leave room for the chevron without overlapping
- * option text. Applies globally to every `<select>` in the app so we
- * don't have to per-class-style-update each new dropdown. The
- * existing per-element rules (`.folder-select`, `.log-filter-select`,
- * etc.) keep working — they just paint their text/border/bg, while
- * this rule paints the chevron and reserves space for it. */
+ * Firefox loses the native chevron after an htmx body swap until a
+ * full reload. `appearance: none` strips the native control and a
+ * data-URI SVG paints the chevron instead, on every `<select>`; the
+ * per-class rules paint text, border and fill. The SVG's stroke is the
+ * default theme's `--text-dim` (`%237a7a96`), since a data URI can't
+ * read a variable. */
 select {
-    /* `-moz-appearance` is the Firefox-specific knob; modern Firefox
-     * also honors the unprefixed `appearance` but older + some Linux
-     * builds still need the prefix to fully strip the native control
-     * widget. Ship both for belt-and-suspenders coverage. Without
-     * Firefox actually stripping the native control, both the native
-     * chevron AND our SVG would render side-by-side on focus (the
-     * "two chevrons" symptom from the first iteration of this fix). */
+    /* Some Firefox builds still need the prefix; without it both
+     * chevrons draw on focus. */
     -webkit-appearance: none;
     -moz-appearance: none;
     appearance: none;
-    /* `!important` on `background-image` because per-page rules like
-     * `.folder-select { background: var(--bg) }` (shorthand) reset
-     * `background-image` as part of cascade semantics. We've fixed
-     * the known offenders to use `background-color:` longhand, but
-     * any future rule that uses the shorthand on a select would
-     * silently lose the chevron without this guard. */
+    /* `!important`: a `background` shorthand on any select rule would
+     * otherwise reset the chevron. */
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237a7a96' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E") !important;
     background-repeat: no-repeat !important;
     background-position: right 10px center !important;
     background-size: 14px !important;
-    /* Room for the chevron (10px inset + 14px glyph + a gap), guarded
-     * like the image above: a per-role `padding: 6px 10px` shorthand
-     * on a select reset this to 10px and drew the chevron over the
-     * last letters of "Anime - English" and "Missing Episodes". The
-     * role rules below state their right padding explicitly too, so
-     * the numbers read honestly, but this is what holds the line. */
+    /* Room for the chevron (10px inset, 14px glyph, a gap). `!important`
+     * so a `padding` shorthand can't put the chevron over the text. */
     padding-right: 30px !important;
 }
 
 select:focus-visible {
-    /* `:focus-visible` (not `:focus`) deliberately. A native `<select>`
-     * retains focus after a mouse-click + option-pick, so a `:focus`
-     * rule keeps the chevron purple until the user clicks somewhere
-     * else — felt like a stuck UI state. `:focus-visible` only
-     * matches when focus arrived via the keyboard (Tab), which is
-     * exactly the case where an accessibility cue *is* needed.
-     * Mouse-clicked selects skip the purple state entirely; selecting
-     * an option leaves the chevron in its default gray, which feels
-     * right for the modal-style "open dropdown, pick, close" flow.
-     *
-     * Tints the chevron with --accent. Re-emit the same SVG with the
-     * focused stroke color, since CSS can't recolor a data-URI image
-     * with `filter` without affecting the rest of the select. */
+    /* `:focus-visible`, not `:focus`: a select keeps focus after a mouse
+     * pick, and the accent chevron would look stuck. The same SVG in
+     * the default theme's accent. */
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23cba6f7' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E") !important;
 }
 
-/* Firefox doesn't render `background-image` on `<select>` elements
- * unless you also strip its internal padding via `text-indent` and
- * suppress the focus dotted ring on the option text. Without this
- * the chevron would be hidden behind Firefox's own option-padding
- * region in some versions. The `0` text-indent is a no-op visually
- * but force-resets any inherited text-indent that might shove the
- * chevron offscreen. */
+/* Hide the legacy Edge / IE native arrow. */
 select::-ms-expand {
     display: none;
 }
 
 /* ── Add tiles ────────────────────────────────────────────────────
-   The dashed "add one" card in every card grid (download clients,
-   custom formats, notification providers, API keys): card fill and
-   corners, dim until hovered, a 28px plus over a 13px label. */
+   The dashed "add one" card in every card grid. */
 .dc-card-add,
 .cf-card-add,
 .notif-card-add,
@@ -1529,12 +1328,9 @@ select::-ms-expand {
 }
 
 /* ── File field ──────────────────────────────────────────────────────
-   The native <input type="file"> paints the browser's own button,
-   which matches none of the control recipes. The input is kept (it
-   owns the OS dialog and keyboard focus) but hidden visually; a
-   `.btn` label is the visible trigger and the chosen file name sits
-   beside it in caption style. Focus on the hidden input outlines the
-   label so tabbing still shows where you are. */
+   The native file input's button matches no recipe. The input stays
+   (it owns the OS dialog and focus) but is visually hidden; a `.btn`
+   label is the trigger, and focus on the input outlines the label. */
 .file-field {
     display: inline-flex;
     align-items: center;
@@ -1569,8 +1365,7 @@ select::-ms-expand {
     color: var(--text);
 }
 
-/* Settings → Integrations: series kept off the watch-list sync, one
-   row per exclusion with its "Allow again" button. */
+/* Settings → Integrations: series kept off the watch-list sync. */
 .sync-exclusions {
     list-style: none;
     margin: 8px 0 0;
@@ -1599,17 +1394,12 @@ select::-ms-expand {
 }
 
 /* ── Dropdown ────────────────────────────────────────────────────
-   Three users of one menu (`.dropdown-menu` holding `.dropdown-item`
-   rows): this server-rendered pick list, the button menus
-   (`[data-menu]`, base.js), and the list of every native <select>
-   (`.select-menu`, further down).
-   The pick list is for where a native <select> would sit apart from
-   the other controls: a 32px toolbar-field trigger (the
-   .folder-select look, chevron included) and a card-fill menu under
-   it that caps at 60vh and scrolls inside itself, so a long list
-   (every wanted episode of a long-running series) stays usable on a
-   phone. Markup: partials/wanted/isearch_menu.html; behavior (open,
-   close, pick) in the page's script, wanted.js today. */
+   One menu (`.dropdown-menu` of `.dropdown-item` rows) for three
+   uses: this server-rendered pick list, the button menus
+   (`[data-menu]`, base.js) and every native <select>'s list
+   (`.select-menu`, below). The pick list has a toolbar-field trigger
+   and a menu capped at 60vh that scrolls inside itself, so a long
+   list stays usable on a phone. */
 .dropdown {
     position: relative;
     display: inline-block;
@@ -1665,11 +1455,9 @@ select::-ms-expand {
 
 .dropdown-menu[hidden] { display: none; }
 
-/* The dropdown on a native <details>: the <summary> is the trigger
-   and the menu shows while it is open, so it opens with no script and
-   each row can be the submit button that posts its value (Library
-   Import's Monitor and Files). The page's script only closes it on a
-   click outside or Escape. */
+/* On a native <details> it opens with no script, and each row can be
+   a submit button. The page's script only closes it on an outside
+   click or Escape. */
 details.dropdown > summary {
     list-style: none;
 }
@@ -1678,19 +1466,16 @@ details.dropdown > summary::-webkit-details-marker {
     display: none;
 }
 
-/* A menu with no room under its trigger (a bar at the bottom of the
-   window) opens upward. */
+/* For a trigger with no room under it. */
 .dropdown-menu-up {
     top: auto;
     bottom: calc(100% + 4px);
 }
 
-/* The list of a native <select>, which base.js shows in place of the
-   browser's own (that one takes none of the theme). The same menu,
-   fixed to the window and placed by the script, above a dialog and
-   under the toasts. Its rows are not buttons, since the focus stays on
-   the select: the row under the pointer or the arrow keys carries
-   `is-current`, and a row that cannot be chosen `aria-disabled`. */
+/* A native <select>'s list, which base.js shows instead of the
+   browser's (which ignores the theme). Fixed and placed by the script,
+   above a dialog and under the toasts. Rows aren't buttons since focus
+   stays on the select: the current row carries `is-current`. */
 .select-menu {
     position: fixed;
     top: 0;
@@ -1728,21 +1513,15 @@ select[data-list-open] {
     border-color: var(--accent);
 }
 
-/* A menu whose trigger sits at the right edge of its row opens
-   leftward, so it stays inside the page. */
+/* Opens leftward from a trigger at the right edge. */
 .dropdown-menu-end {
     left: auto;
     right: 0;
 }
 
 /* ── Key ─────────────────────────────────────────────────────────
-   What a page's colors mean (`ui::key_footer`), at the foot of the
-   page: a small "i" button, and beside it the key, hidden until the
-   button is pressed. It opens out of the button, wiped in from its
-   side, and closes back into it. Each entry is a state as the app's
-   label (`.tag`, in the
-   state's color, which the page sets) and what it means, if the word
-   does not say it. */
+   What a page's colors mean (`ui::key_footer`): an "i" button at the
+   page's foot, and the key wiped out of it when pressed. */
 .page-key {
     display: flex;
     align-items: flex-start;
@@ -1750,8 +1529,7 @@ select[data-list-open] {
     margin-top: 16px;
 }
 
-/* The key's first line level with the button, however many lines it
-   wraps to on a narrow window. */
+/* The key's first line level with the button, however it wraps. */
 .page-key-body {
     flex: 1;
     min-width: 0;
@@ -1779,8 +1557,7 @@ select[data-list-open] {
     }
 }
 
-/* Closing plays it back: wiped into the button, then hidden
-   (`is-closing`, which base.js takes off at the animation's end). */
+/* Closing plays it back; base.js removes `is-closing` at the end. */
 .page-key-body.is-closing {
     animation: page-key-close 200ms cubic-bezier(0.5, 0, 0.8, 0.3) forwards;
 }
@@ -1805,10 +1582,8 @@ select[data-list-open] {
     }
 }
 
-/* One line when every entry fits on it, and one entry a line when
-   they do not (`is-stacked`, which base.js measures when the key opens
-   and as the window changes): wrapped, they ran into each other with
-   nothing to say where one ended. */
+/* One line when every entry fits, else one entry a line
+   (`is-stacked`, measured by base.js): wrapped entries run together. */
 .key-list {
     display: flex;
     align-items: center;
@@ -1821,8 +1596,7 @@ select[data-list-open] {
     color: var(--text);
 }
 
-/* Stacked, the labels are a column and what they mean another, so
-   the words line up whatever a label's width. */
+/* Stacked: labels in one column, meanings in another. */
 .key-list.is-stacked {
     display: grid;
     grid-template-columns: auto 1fr;
@@ -1891,8 +1665,7 @@ a.dropdown-item {
     color: var(--text-dim);
 }
 
-/* A line of plain text at the top of a menu, saying what its rows
-   act on (the series page's "12 monitored"). */
+/* What a menu's rows act on (the series page's "12 monitored"). */
 .dropdown-caption {
     padding: 6px 10px 8px;
     font-size: 11px;

@@ -1,30 +1,22 @@
-//! Backup and restore (issue #126).
+//! Backup and restore.
 //!
-//! A backup is a `tar.gz` holding `manifest.json`, a `VACUUM INTO`
-//! snapshot of the database as `ryokan.db`, the AEAD key file
-//! `.ryokan-key` when one exists (skipped for a sanitized backup), and
-//! optionally the artwork cache under `artwork/`.
+//! A backup is a `tar.gz` of `manifest.json`, a `VACUUM INTO` snapshot
+//! as `ryokan.db`, the key file `.ryokan-key` (not in a sanitized
+//! backup), and optionally the artwork cache under `artwork/`. `VACUUM
+//! INTO`, not a file copy: in WAL mode a copy misses what still sits in
+//! `ryokan.db-wal`.
 //!
-//! `VACUUM INTO` rather than `fs::copy`: the database runs in WAL mode,
-//! so a plain copy of `ryokan.db` misses everything still sitting in
-//! `ryokan.db-wal` and silently produces a stale snapshot. `VACUUM
-//! INTO` writes a consistent, WAL-free file from the live connection.
+//! Restore is stage-then-restart. [`stage_restore`] validates an upload,
+//! takes a pre-restore backup and parks the files under
+//! `<data dir>/.ryokan-restore-pending/`. [`apply_pending_restore`] swaps
+//! them in at the next boot, before the pool opens, keeping the previous
+//! database as `ryokan.db.pre-restore-<ts>`. The pending directory's
+//! existence is the lock, and cancelling is removing it.
 //!
-//! Restore is stage-then-restart. [`stage_restore`] validates an
-//! uploaded archive, takes an automatic pre-restore backup of the
-//! current state, and parks the extracted files under
-//! `<data dir>/.ryokan-restore-pending/`. [`apply_pending_restore`]
-//! runs at the next boot, **before** the connection pool opens, and
-//! swaps the files into place, keeping the previous database beside the
-//! restored one as `ryokan.db.pre-restore-<ts>`. The pending directory's
-//! existence is the lock: a second upload while one is staged is
-//! refused, and cancelling is a directory removal.
-//!
-//! A backup is high-trust: it carries the encryption key, the encrypted
-//! OAuth tokens, every stored password, and the activity log. The
-//! sanitized variant (for support shares) runs the same scrubber as
-//! `--sanitize-db-for-debug`, trims the log table, and omits the key
-//! and hostname.
+//! A full backup carries the key, the encrypted tokens and every stored
+//! password. The sanitized variant (for support) runs the same scrubber
+//! as `--sanitize-db-for-debug`, trims the logs, and omits the key and
+//! hostname.
 
 use std::fmt;
 use std::fs;
@@ -45,22 +37,19 @@ use crate::services::{artwork, crypto, paths, sanitize};
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Serializes the scheduled task, the download endpoint, and the
-/// pre-restore backup. `try_lock` so a manual download during the
-/// scheduled run gets "busy" instead of queuing.
+/// Serializes every backup. `try_lock`: a second one gets "busy" instead
+/// of queuing.
 pub static BACKUP_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Directory under the data dir whose presence means "apply at boot".
 pub const PENDING_DIR_NAME: &str = ".ryokan-restore-pending";
-/// Work dirs under the data dir. Their contents live exactly as long as
-/// one backup / one upload; [`sweep_work_dirs`] clears what a crash
-/// stranded.
+/// Work dirs under the data dir, holding one backup or one upload at a
+/// time. [`sweep_work_dirs`] clears what a crash stranded.
 pub const BACKUP_WORK_DIR_NAME: &str = ".backup-tmp";
 pub const RESTORE_WORK_DIR_NAME: &str = ".restore-staging-tmp";
-/// Hard cap on an uploaded archive. Artwork-inclusive backups of a
-/// large library run to a few gigabytes; anything past this is not a
-/// Ryokan backup.
+/// Cap on an uploaded archive. A large library's backup with artwork is
+/// a few gigabytes.
 pub const MAX_UPLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Log rows a sanitized backup keeps.
 pub const SANITIZED_LOG_ROWS: i64 = 1000;
@@ -77,12 +66,9 @@ pub fn default_backup_dir_display() -> String {
         .to_string()
 }
 
-/// Where the pieces of an install live. Built once from the
-/// environment at boot; tests construct one over a temp dir.
 #[derive(Clone, Debug)]
 pub struct BackupPaths {
-    /// Parent of the live database. Work dirs, the pending-restore dir,
-    /// and the default backup folder live under it.
+    /// Parent of the live database, so the work dirs share its filesystem.
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub key_path: PathBuf,
@@ -119,13 +105,10 @@ pub struct BackupManifest {
     pub ryokan_version: String,
     /// Unix seconds.
     pub backup_timestamp: i64,
-    /// [`migration_level`] at backup time: how many one-shot migrations
-    /// the database had recorded. Restore refuses a backup whose value
-    /// is above the running database's: a newer schema can't be read
-    /// by an older build. Monotonic, unlike the version string. The
-    /// key keeps its first name for archives already written (which
-    /// all carry 0: the ledger's ids are text, and the `MAX(id)` this
-    /// was read from never decoded).
+    /// [`migration_level`] at backup time. Restore refuses a value above
+    /// the running database's. The name is kept for existing archives,
+    /// which all carry 0 (it was once read as a `MAX(id)` that never
+    /// decoded).
     pub max_migration_id: i64,
     pub includes_artwork: bool,
     pub includes_key: bool,
@@ -204,9 +187,8 @@ pub fn backup_file_name(kind: BackupKind, timestamp: i64) -> String {
     format!("{}{}.tar.gz", kind.prefix(), timestamp)
 }
 
-/// `(kind, timestamp)` for a file name this module produced; `None` for
-/// anything else, which also makes it the allow-list for the download
-/// and delete endpoints.
+/// `(kind, timestamp)` for a file name this module produced, else `None`.
+/// The download and delete endpoints use it as their allow-list.
 pub fn parse_backup_name(name: &str) -> Option<(BackupKind, i64)> {
     for kind in [BackupKind::Scheduled, BackupKind::PreRestore] {
         if let Some(rest) = name.strip_prefix(kind.prefix())
@@ -265,9 +247,8 @@ pub fn newest_backup_timestamp(dir: &Path) -> Option<i64> {
         .max()
 }
 
-/// Delete scheduled-kind backups beyond the newest `keep`. Pre-restore
-/// backups are never touched: they are the escape hatch. Returns the
-/// names removed.
+/// Delete scheduled-kind backups beyond the newest `keep`, never a
+/// pre-restore one. Returns the names removed.
 pub fn prune_backups(dir: &Path, keep: usize) -> Result<Vec<String>, String> {
     let scheduled: Vec<BackupFile> = list_backups(dir)
         .into_iter()
@@ -338,16 +319,13 @@ fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
-/// `VACUUM INTO <path>`: a consistent, WAL-free snapshot of the live
-/// database. The path is spliced as an escaped literal: SQLite reads a
-/// bound parameter here as an empty string and quietly runs a plain
-/// `VACUUM` instead, writing nothing. The path is one this module built
-/// under the data dir, never user input.
+/// `VACUUM INTO <path>`. The path is spliced as an escaped literal: SQLite
+/// reads a bound parameter here as `""` and silently runs a plain `VACUUM`.
+/// It is a path this module built, never user input.
 ///
-/// The file is created empty and owner-only first (`VACUUM INTO` accepts
-/// an empty file): SQLite would create it with the umask's mode, 0644
-/// on most systems, for a copy of every credential the live database
-/// holds, and the archive's tar header carries that mode into a restore.
+/// The file is created empty and 0600 first (`VACUUM INTO` accepts an
+/// empty file), since SQLite would use the umask's mode for a copy of
+/// every credential, and the tar header carries that mode into a restore.
 pub(crate) async fn vacuum_into(db: &SqlitePool, path: &Path) -> Result<(), String> {
     create_private(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let literal = path.to_string_lossy().replace('\'', "''");
@@ -364,15 +342,9 @@ pub(crate) async fn vacuum_into(db: &SqlitePool, path: &Path) -> Result<(), Stri
     Ok(())
 }
 
-/// How many one-shot migrations `schema_migrations` records, 0 when
-/// the table is empty or missing. Every build marks each of its
-/// one-shot migrations on boot and none is ever taken out, so a
-/// database from a newer build counts higher.
-///
-/// The ledger's ids are names (`sessions_hashed_v1`), not numbers.
-/// This used to read `MAX(id)` as an integer, which failed to decode
-/// on every database; the error was swallowed into 0, every manifest
-/// said 0, and the restore gate comparing the two could never fire.
+/// How many one-shot migrations `schema_migrations` records (0 when
+/// missing). None is ever removed, so a newer build's database counts
+/// higher. Count, not `MAX(id)`: the ids are names, not numbers.
 pub async fn migration_level(db: &SqlitePool) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM schema_migrations")
         .fetch_one(db)
@@ -380,26 +352,18 @@ pub async fn migration_level(db: &SqlitePool) -> i64 {
         .unwrap_or(0)
 }
 
-/// Whether a backup is being written right now. A caller that keeps a
-/// task row asks before it marks a run started, so a refused run does
-/// not write over the row of the one still going.
+/// Whether a backup is being written. A caller that keeps a task row asks
+/// before marking a run started, so a refused run doesn't overwrite the
+/// running one's row.
 pub fn is_running() -> bool {
     BACKUP_LOCK.try_lock().is_err()
 }
 
-/// Write a backup of the live database to `out` (the final `.tar.gz`
-/// path; the parent is created as the backup starts). The archive is
-/// assembled at `<out>.partial` and renamed into place, so a reader
-/// never sees a half-written file.
+/// Write a backup to `out` (created via `<out>.partial` and a rename).
 ///
-/// **The backup runs in a task of its own and to its end**, whatever
-/// becomes of the caller. A request that is dropped (the page left, a
-/// proxy's timeout) drops its handler's future; awaited there, the
-/// backup's lock was released while the archive was still being
-/// written, so a second one could start beside it, and the snapshot in
-/// the work dir (the whole database, every stored credential in it)
-/// stayed until the next start. The lock and the work dir's removal
-/// both live in the task.
+/// Runs in a task of its own, to its end, whatever becomes of the caller:
+/// a dropped request must not release the lock mid-write or strand the
+/// snapshot in the work dir. The lock and the cleanup live in the task.
 pub async fn create_backup(
     db: &SqlitePool,
     paths: &BackupPaths,
@@ -433,17 +397,11 @@ pub struct DownloadArchive {
 /// Write a backup for a download, as `file_name` in a folder of its own
 /// under the work dir. Whoever holds the answer holds the folder.
 ///
-/// **The folder is the backup task's until there is an answer to hand
-/// over.** A download's request can go away at any point (the tab
-/// closed, a proxy's timeout: nothing reaches the browser until the
-/// archive is whole), and the backup runs to its end regardless. With
-/// the folder's removal in the request, a request dropped while the
-/// snapshot was being taken removed the folder, or found it not made
-/// yet, and the backup then wrote the finished archive, database and
-/// encryption key, into a folder nothing would remove before the next
-/// start. Here the guard is made in the task: an answer nobody is
-/// waiting for is dropped with it when the task ends, after the last
-/// write, and so is the folder of a backup that failed halfway.
+/// The guard is made inside the task, not in the request: the request
+/// can go away at any point, and a folder removed there before the
+/// backup finished would get the archive (key included) written into it
+/// with nothing left to remove it. An answer nobody waits for is dropped
+/// with the task, after the last write.
 pub async fn create_download(
     db: &SqlitePool,
     paths: &BackupPaths,
@@ -483,10 +441,8 @@ async fn create_backup_now(
     } else {
         0
     };
-    // The work dir briefly holds the snapshot (plus the scrubbed copy
-    // when sanitizing); the archive lands at `out`, which can sit on
-    // another filesystem (a mounted share is the point of a backup
-    // folder). Both get checked, before compression helps.
+    // The work dir holds the snapshot (and the scrubbed copy); `out` may
+    // be on another filesystem. Both are checked, ignoring compression.
     let work_needed = db_size.saturating_mul(if opts.sanitize { 3 } else { 2 });
     let out_needed = db_size.saturating_add(artwork_size);
     let out_dir = out
@@ -494,17 +450,12 @@ async fn create_backup_now(
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.data_dir.clone());
-    // Made here and nowhere later. The writer used to make it as it
-    // began the archive, minutes into a large backup: a folder its
-    // owner had removed meanwhile (an abandoned download's) came back
-    // with the archive in it.
+    // Made here and nowhere later: a folder removed meanwhile (an
+    // abandoned download's) must not come back with the archive in it.
     fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
 
-    // With the lock held nothing else is writing an archive, so a
-    // `.partial` in the folder this one goes to is what a backup cut by
-    // a stop left behind. Before the space is measured: a leftover is
-    // near full size, and on a tight disk it was the reason every later
-    // backup was refused for want of room.
+    // Before the space is measured: a leftover is near full size, and on
+    // a tight disk it would refuse every later backup.
     remove_stale_partials(&out_dir);
 
     for (dir, needed) in [(&paths.data_dir, work_needed), (&out_dir, out_needed)] {
@@ -522,18 +473,10 @@ async fn create_backup_now(
     result
 }
 
-/// Remove the half-written archives an interrupted backup left in
-/// `dir`: regular files named `<a backup's name>.partial`, and nothing
-/// else. The name has to be one this module writes
-/// ([`parse_backup_name`]), so a file of someone else's that happens to
-/// end in `.partial` stays. Only called under [`BACKUP_LOCK`]: without
-/// it, such a file may be an archive being written right now.
-///
-/// A backup is staged under `.partial` so a stop cannot leave half an
-/// archive under a backup's name, but nothing removed the half: the
-/// listing skips it (the name does not parse) and so does the pruning,
-/// and a host restarted nightly during the scheduled backup collected
-/// one near-full-size archive a night.
+/// Remove half-written archives an interrupted backup left in `dir`:
+/// regular files named `<a backup's name>.partial` and nothing else.
+/// Listing and pruning skip them, so nothing else would. Call only under
+/// [`BACKUP_LOCK`], or the file may be an archive being written now.
 fn remove_stale_partials(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -608,11 +551,9 @@ async fn build_backup(
     Ok(manifest)
 }
 
-/// Create `path` readable by its owner only (0600 on Unix). A full backup
-/// holds the encryption key and every credential, and the backup folder
-/// is user-configurable (a NAS share, a folder other containers mount),
-/// so the archive must not inherit a world-readable umask. A leftover
-/// file is removed first: the mode applies only when the file is created.
+/// Create `path` owner-only (0600 on Unix): a backup holds the key and
+/// every credential, and the folder may be a share others mount. A
+/// leftover file is removed first, since the mode applies only on create.
 fn create_private(path: &Path) -> std::io::Result<fs::File> {
     let _ = fs::remove_file(path);
     let mut options = fs::OpenOptions::new();
@@ -625,11 +566,9 @@ fn create_private(path: &Path) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
-/// A one-connection pool on a database file this module made, read-write
-/// and never created. Opened through `filename`, not a formatted
-/// `sqlite://` URL: sqlx cuts a URL at `?` and percent-decodes its path,
-/// so a data dir holding either opened the wrong file and every backup
-/// failed (#259 fixed the same thing for the main pool).
+/// A one-connection pool on a database file this module made, never
+/// created. Through `filename`, not a `sqlite://` URL: sqlx cuts a URL at
+/// `?` and percent-decodes its path, which opens the wrong file.
 async fn open_work_db(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -637,10 +576,8 @@ async fn open_work_db(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .await
 }
 
-/// Delete the snapshot's session rows. Each is a working admin cookie for
-/// up to 7 days to anyone who can read the archive, and restore deletes
-/// them anyway. `secure_delete` zeroes the freed rows, so the tokens
-/// don't linger in free pages either.
+/// Delete the snapshot's sessions: each is a working admin cookie for
+/// whoever reads the archive. `secure_delete` zeroes the freed pages.
 async fn drop_sessions(db_path: &Path) -> Result<(), String> {
     let pool = open_work_db(db_path)
         .await
@@ -655,13 +592,10 @@ async fn drop_sessions(db_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// In the snapshot, the Backup task's own row stops saying `running`.
-/// The row is marked before the snapshot is taken, so every folder
-/// backup carried its own run as still going, and a restore of it
-/// showed the Backup task as "interrupted by process restart" although
-/// that run had written the very archive being restored. The archive
-/// is the proof that it ended well. Other tasks' rows are left: one
-/// that was running when the snapshot was taken is truly cut off.
+/// Mark the Backup task's own `running` row as finished in the snapshot.
+/// The row is marked before the snapshot, so a restore would otherwise
+/// show the run that wrote this archive as interrupted. Other tasks'
+/// running rows really were cut off and are left.
 async fn settle_own_task_row(db_path: &Path) -> Result<(), String> {
     let pool = open_work_db(db_path)
         .await
@@ -758,8 +692,6 @@ fn write_archive(
     })
 }
 
-// ── Scheduled runs ──────────────────────────────────────────────────
-
 /// Interval for a `config.backup_schedule` value; `None` = disabled.
 pub fn schedule_interval(schedule: &str) -> Option<std::time::Duration> {
     match schedule {
@@ -769,10 +701,9 @@ pub fn schedule_interval(schedule: &str) -> Option<std::time::Duration> {
     }
 }
 
-/// Whether a scheduled backup is due: no scheduled backup in `dir`
-/// yet, or the newest is older than `interval` (minus a few minutes so
-/// an hourly tick landing just short of a day doesn't slip a whole
-/// tick).
+/// Whether a scheduled backup is due: none in `dir` yet, or the newest is
+/// older than `interval` less a 5-minute grace, so an hourly tick landing
+/// just short of a day doesn't slip a whole tick.
 pub fn is_due(dir: &Path, interval: std::time::Duration) -> bool {
     let grace = 5 * 60;
     match newest_backup_timestamp(dir) {
@@ -789,10 +720,8 @@ pub struct FolderRun {
     pub pruned: Vec<String>,
 }
 
-/// One scheduled-style run: a `ryokan-backup-<ts>.tar.gz` into the
-/// configured folder (artwork per `config.backup_include_artwork`),
-/// then retention pruning. Shared by the supervised task and the
-/// "Save to backup folder" / Run-now buttons.
+/// A `ryokan-backup-<ts>.tar.gz` into the configured folder, then
+/// retention pruning.
 pub async fn run_to_folder(
     db: &SqlitePool,
     paths: &BackupPaths,
@@ -819,8 +748,6 @@ pub async fn run_to_folder(
         pruned,
     })
 }
-
-// ── Restore ─────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub enum RestoreError {
@@ -861,10 +788,8 @@ pub struct StagedRestore {
     pub warnings: Vec<String>,
 }
 
-/// Validate an uploaded archive and stage it for the next boot. Takes
-/// a pre-restore backup of the current state into `backup_dir` first,
-/// so a wrong upload is always recoverable. `upload` is deleted when
-/// this returns, success or not.
+/// Validate an upload and stage it for the next boot, after a pre-restore
+/// backup into `backup_dir`. `upload` is deleted either way.
 pub async fn stage_restore(
     db: &SqlitePool,
     paths: &BackupPaths,
@@ -946,8 +871,7 @@ async fn stage_into(
         );
     }
 
-    // The escape hatch: whatever is running now, saved before anything
-    // is staged. Artwork is regenerable, so it stays out.
+    // Artwork is refetchable, so it stays out.
     let pre_name = backup_file_name(BackupKind::PreRestore, now_unix());
     create_backup(
         db,
@@ -981,9 +905,9 @@ const RESTORE_MAX_ENTRIES: usize = 500_000;
 /// Most bytes a restore unpacks: well past any real database plus
 /// artwork, short of filling a disk on a gzip bomb.
 const RESTORE_MAX_TOTAL_BYTES: u64 = 64 << 30;
-/// Most decompressed bytes a restore reads: the data cap plus room for
-/// every entry's header and padding. Counted under the tar reader, so
-/// the PAX and long-name records it consumes on its own count too.
+/// Decompressed bytes a restore reads: the data cap plus room for headers
+/// and padding. Counted under the tar reader, so PAX and long-name
+/// records count too.
 const RESTORE_MAX_READ_BYTES: u64 = RESTORE_MAX_TOTAL_BYTES + (1 << 30);
 
 /// Unpack `archive` into `into`, accepting only the entries a Ryokan
@@ -1003,9 +927,8 @@ fn extract_archive(archive: &Path, into: &Path) -> Result<(), RestoreError> {
         let mut entry =
             entry.map_err(|e| RestoreError::Invalid(format!("damaged archive ({e})")))?;
         // Regular files and directories only: `unpack_in` creates a
-        // symlink entry with any target, so a `ryokan.db` symlink to the
-        // live database had the staging checks (and the session purge)
-        // run against the live file.
+        // symlink with any target, and a `ryokan.db` link to the live
+        // database would get the staging checks run against it.
         let kind = entry.header().entry_type();
         if !(kind.is_file() || kind.is_dir()) {
             return Err(RestoreError::Invalid(
@@ -1013,11 +936,9 @@ fn extract_archive(archive: &Path, into: &Path) -> Result<(), RestoreError> {
                     .to_string(),
             ));
         }
-        // Size and count caps, so a crafted archive can't fill the
-        // filesystem the live database shares before any check runs.
-        // `entry.size()`, not the header's: a PAX `size` record replaces
-        // the ustar field, so an entry whose header said 0 unpacked
-        // whatever length its PAX record named, past both caps.
+        // Caps, so a crafted archive can't fill the database's filesystem.
+        // `entry.size()`, not the header's: a PAX `size` record overrides
+        // the ustar field.
         let size = entry.size();
         count += 1;
         total = total.saturating_add(size);
@@ -1083,17 +1004,15 @@ fn extract_archive(archive: &Path, into: &Path) -> Result<(), RestoreError> {
     if !saw_any {
         return Err(RestoreError::Invalid("the archive is empty".to_string()));
     }
-    // A key of any other length passed staging and then failed every
-    // boot (a key-load failure panics at startup by design).
+    // Any other length would panic every boot (key loading is strict).
     let key = into.join(".ryokan-key");
     if key.exists() && fs::metadata(&key).map(|m| m.len()).unwrap_or(0) != 32 {
         return Err(RestoreError::Invalid(
             "the archive's encryption key is not 32 bytes".to_string(),
         ));
     }
-    // Owner-only, whatever mode the archive's headers gave them
-    // (`unpack_in` applies it, and backups made before the snapshot was
-    // created 0600 say 0644): both wait here until the next restart.
+    // Owner-only, whatever mode the tar headers gave (`unpack_in` applies
+    // it, and older backups say 0644).
     #[cfg(unix)]
     for name in ["ryokan.db", ".ryokan-key"] {
         use std::os::unix::fs::PermissionsExt;
@@ -1129,8 +1048,7 @@ fn check_database_file(path: &Path) -> Result<(), RestoreError> {
 /// Integrity-check the staged database and drop its sessions so a
 /// leaked backup can never hand out live logins on restore.
 async fn prepare_staged_database(path: &Path, sanitized: bool) -> Result<(), RestoreError> {
-    // `filename` rather than a formatted URL: sqlx percent-decodes a
-    // URL's path, so a data dir holding `%` or `?` opened the wrong file.
+    // `filename`, not a URL: see `open_work_db`.
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(false);
@@ -1159,14 +1077,12 @@ async fn prepare_staged_database(path: &Path, sanitized: bool) -> Result<(), Res
             "ryokan.db has no config table, so it is not a Ryokan database".to_string(),
         ));
     }
-    // Ryokan's schema is plain tables and their indexes. A crafted
-    // database used anything else to survive the restore: `sessions` as
-    // a view over a hidden table with an INSTEAD OF trigger turned the
-    // purge below into a no-op and kept a planted login valid even past
-    // RYOKAN_RESET_AUTH. The stored type is read case-insensitively when
-    // the schema loads (`Trigger` is a trigger), and a virtual table and
-    // its shadow tables are stored as `table`, so both the label and
-    // what each table really is (`pragma_table_list`) are checked.
+    // Ryokan's schema is plain tables and indexes. Anything else can
+    // survive the purge below (`sessions` as a view with an INSTEAD OF
+    // trigger keeps a planted login past RYOKAN_RESET_AUTH). SQLite reads
+    // the stored type case-insensitively (`Trigger` is a trigger) and
+    // stores virtual and shadow tables as `table`, so both the label and
+    // `pragma_table_list` are checked.
     let foreign_objects: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE lower(type) NOT IN ('table', 'index')) \
               + (SELECT COUNT(*) FROM pragma_table_list WHERE schema = 'main' AND type != 'table')",
@@ -1187,9 +1103,8 @@ async fn prepare_staged_database(path: &Path, sanitized: bool) -> Result<(), Res
             "could not clear the sanitized backup's placeholders ({e})"
         )));
     }
-    // Check the result, not just the statement: a table holding a
-    // foreign key into `sessions` made the delete fail, and that failure
-    // was ignored. A very old backup predates the table.
+    // Check what is left, not just the statement: a foreign key into
+    // `sessions` can make the delete fail. A very old backup has no table.
     let purge = sanitize::delete_unless_table_missing(&pool, "DELETE FROM sessions").await;
     let left: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
         .fetch_one(&pool)
@@ -1256,21 +1171,17 @@ pub struct RestoreApplied {
     pub warnings: Vec<String>,
 }
 
-/// Boot-time half of restore. Runs before the pool opens. Validates the
-/// staged directory again (the restart window is when it could have
-/// been tampered with), then swaps in this order:
+/// Boot-time half of restore, run before the pool opens. Checks the
+/// staged directory again, then swaps in this order:
 ///
-/// 1. the key (highest value, smallest file; nothing else has moved
-///    yet if it fails, so the error is a clean "nothing applied"),
-/// 2. the database, moving the live one aside as
-///    `<db>.pre-restore-<ts>` with any `-wal` / `-shm` companions so a
-///    leftover WAL can never be replayed onto the restored file; a
-///    failure here puts the live database and the key back,
-/// 3. the artwork cache, which can only produce a warning: from here
-///    on the restore is applied and never rolled back.
+/// 1. the key (smallest, highest value; nothing else has moved if it
+///    fails),
+/// 2. the database, moving the live one aside as `<db>.pre-restore-<ts>`
+///    with its `-wal` / `-shm`, so a leftover WAL is never replayed onto
+///    the restored file. A failure puts the database and the key back.
+/// 3. the artwork cache, which can only produce a warning.
 ///
-/// `Err` therefore always means "nothing changed, the staged directory
-/// is left for inspection".
+/// `Err` always means nothing changed; the staged directory is left.
 pub fn apply_pending_restore(paths: &BackupPaths) -> Result<Option<RestoreApplied>, String> {
     let pending = paths.pending_dir();
     if !pending.is_dir() {
@@ -1364,13 +1275,8 @@ pub fn apply_pending_restore(paths: &BackupPaths) -> Result<Option<RestoreApplie
         match placed {
             Ok(()) => {
                 artwork_replaced = true;
-                // The cache this restore replaced, moved aside a moment
-                // ago by the rename above. It is a cache (whatever is
-                // missing is fetched again), nothing reads it under its
-                // new name, and it used to stay for good: the whole
-                // artwork cache again for every restore that brought
-                // one. The previous database and key are kept, since
-                // going back needs them; this is not.
+                // Unlike the previous database and key, which going back
+                // needs, the replaced cache is just refetchable bulk.
                 if art_aside.is_dir()
                     && let Err(e) = fs::remove_dir_all(&art_aside)
                 {
@@ -1400,23 +1306,17 @@ pub fn apply_pending_restore(paths: &BackupPaths) -> Result<Option<RestoreApplie
     }))
 }
 
-/// On the way out of a stop: remove what is in the backup work dir. A
-/// backup cut by the stop leaves its snapshot there, and a download cut
-/// while it was being built or sent leaves its archive, database and
-/// encryption key, with nothing to use either until the next start
-/// clears them ([`sweep_work_dirs`]), which for a container that is
-/// stopped and kept can be a long time. Called as the last thing before
-/// the process exits, so nothing that was writing there goes on to
-/// write more. The restore's staging dir is left to the next start: an
-/// upload being staged may be a moment from being renamed into place,
-/// and half of it removed would be staged as it stood.
+/// Clear the backup work dir as the last step of a stop, so a cut
+/// backup's snapshot or download's archive (key included) doesn't sit
+/// there until the next start. The restore staging dir is left to
+/// [`sweep_work_dirs`]: an upload may be a moment from being renamed into
+/// place, and half-removed it would be staged as it stood.
 pub fn clear_backup_work_dir(paths: &BackupPaths) {
     let _ = fs::remove_dir_all(paths.data_dir.join(BACKUP_WORK_DIR_NAME));
 }
 
-/// Remove whatever a crash left in the two work dirs. Their contents
-/// are only ever meaningful during one backup or one upload, both of
-/// which are over once the process restarts. Returns the dirs cleared.
+/// At boot, clear what a crash left in the two work dirs. Returns the
+/// dirs cleared.
 pub fn sweep_work_dirs(paths: &BackupPaths) -> Vec<PathBuf> {
     let mut cleared = Vec::new();
     for name in [BACKUP_WORK_DIR_NAME, RESTORE_WORK_DIR_NAME] {

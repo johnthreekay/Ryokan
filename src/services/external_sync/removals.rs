@@ -1,8 +1,5 @@
-//! Removal detection: walk the local sync-marked series and downgrade
-//! any whose AL/MAL id isn't in the latest fetch to `monitor_mode = None`.
-//! Only runs on full-resync passes — delta runs by definition only see
-//! changed entries, so a series that didn't change wouldn't appear in
-//! `fetch_ids` and would be wrongly flagged as removed.
+//! Removal detection: synced series no longer on the list stop being
+//! monitored.
 
 use sqlx::SqlitePool;
 
@@ -12,28 +9,14 @@ use crate::services::monitoring as monitoring_service;
 
 use super::types::RemovalReport;
 
-/// Find sync-marked series that aren't in the current fetch and
-/// downgrade their `monitor_mode` to `None`. Run AFTER the merge
-/// passes (so the merge's own monitor_mode writes don't fight us)
-/// and ONLY on full-resync runs (delta runs by definition only see
-/// changed entries, so a series that didn't change wouldn't appear
-/// in `fetch_ids` and would be wrongly flagged as removed).
+/// Sets `monitor_mode = none` on series synced from this account that the
+/// fetch no longer has. Run after the merge, and only on a full resync: a
+/// delta lacks every unchanged entry.
 ///
-/// `fetch_ids` is the set of `anilist_id` values from the current
-/// sync's entries — positive AL ids for AL syncs, mix of positive
-/// (anibridge-resolved) and negated (Jikan-fallback sentinel) for
-/// MAL syncs. The same value the merge wrote to `series.anilist_id`,
-/// so the comparison is straightforward.
-///
-/// `fetch_mal_ids` is the MAL ids of a MAL list's entries (empty for
-/// an AniList sync). A row of one of them stays: the merge applies a
-/// MAL entry to every library row of it, and AniList can split a MAL
-/// entry into several rows (#292) while the entry resolves to only one
-/// AniList id.
-///
-/// Series whose `monitor_mode` is already `None` are left alone —
-/// no point burning a write to set the same value, and the user
-/// might have manually downgraded for their own reasons.
+/// `fetch_ids` are the `series.anilist_id` values the merge wrote (sentinels
+/// included). `fetch_mal_ids` are a MAL list's MAL ids (empty for AniList):
+/// AniList can split one MAL entry into several rows while the entry
+/// resolves to only one AniList id, and every one of those rows stays.
 pub async fn detect_removals(
     db: &SqlitePool,
     account_id: i64,
@@ -53,12 +36,8 @@ pub async fn detect_removals(
         if s.monitor_mode == already_none {
             continue;
         }
-        // Manual override pins the user's chosen monitor_mode against
-        // both merge updates AND removal detection. The user
-        // explicitly set this mode and may want to keep grabbing the
-        // series (e.g. they took it off AL because their list was
-        // public and contained spoilers, but still want Ryokan to
-        // pick up new episodes).
+        // A pinned mode survives removal too: the user may have taken it off
+        // the list and still want it grabbed.
         if s.monitor_mode_manual_override {
             continue;
         }

@@ -1,29 +1,12 @@
-//! Multi-client fan-out tests for `run_once`. Covers
-//! PR 109 (delete-cascade NULL-out) + PR 110 (in-loop NULL-cleanup
-//! when the stamped client resolves to None) all touched the
-//! resolution path that sits between `get_all_pending` and
-//! `import_torrent`. Pre-this-test-file the only direct unit coverage
-//! was the model-layer round-trip
-//! (`set_download_client_round_trips_through_get_all_pending`),
-//! which pins the schema column but not the behavior of the
-//! per-grab fan-out.
+//! Multi-client fan-out tests for `run_once`: the resolution path between
+//! `get_all_pending` and `import_torrent`. A real `AppState` with a pool of
+//! `RecordingClient`s, `pending_grabs` rows stamped with a
+//! `download_client_id`, then which clients got `list_scoped` and what
+//! became of the row.
 //!
-//! These tests sit at the same layer as the existing
-//! `grab_sweep::tests::sweep_dispatches_to_pinned_client_not_default`
-//! one — build a real `AppState` with a multi-client pool of
-//! `RecordingClient`s, seed `pending_grabs` rows with specific
-//! `download_client_id` stamps, drive `run_once`, and assert which
-//! clients received `list_scoped` + the post-condition on the
-//! grabbed_torrents row.
-//!
-//! Caveat: `cfg.post_processing_enabled` is left at the default
-//! `false` so `run_once` early-returns into
-//! `advance_state_without_import` before any fan-out happens. To
-//! cover the fan-out path proper we set `post_processing_enabled =
-//! true` AND `media_root` non-empty, and arrange the mock client
-//! to return torrents whose `state_kind` is *not* complete — that
-//! way `run_once` reaches the per-grab match block but never calls
-//! `import_torrent`, which would touch the real filesystem.
+//! Post-processing is on with a media root, and the mock torrents are
+//! mostly `Downloading`, so `run_once` reaches the per-grab match but not
+//! `import_torrent`.
 
 use crate::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use crate::models::grabbed_torrents;
@@ -38,19 +21,13 @@ use super::POST_PROC_TEST_SERIALIZER;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Recording mock that captures `list_scoped` calls and returns a
-/// canned set of torrents per client. Mirrors the shape of
-/// `grab_sweep::tests::RecordingClient` but tuned for what
-/// `run_once` exercises (list_scoped only — the test never reaches
-/// the import path).
+/// Captures `list_scoped` calls and returns canned torrents per client.
 struct RecordingClient {
     list_calls: Mutex<u32>,
     list_fails: bool,
-    /// Every `delete(hash, _)` the sweep issued, for the failed-download
-    /// removal assertions.
+    /// Every `delete(hash, _)` issued.
     delete_calls: Mutex<Vec<String>>,
-    /// Canned response for `list_scoped`. Each entry maps to one
-    /// `DownloadItem` returned with the given hash + state.
+    /// Canned `list_scoped` answer: one `DownloadItem` per hash and state.
     canned: Vec<DownloadItem>,
 }
 
@@ -149,16 +126,9 @@ fn fake_torrent(hash: &str, state_kind: DownloadItemState) -> DownloadItem {
     }
 }
 
-/// Seed minimum config so `run_once` doesn't early-return at the
-/// disabled / empty-media-root gate. We deliberately keep
-/// `post_processing_enabled = 1` and a non-empty `media_root` so
-/// the fan-out path runs, but every mock torrent reports
-/// `state_kind = Downloading` (incomplete) — that means `run_once`
-/// hits the `if !torrent.state_kind.is_complete() { continue; }`
-/// guard for every match and never enters `import_torrent`.
-///
-/// The media root is a folder that is there: a missing one is a wait of
-/// its own, which the stall timer does not count.
+/// Config with post-processing on and a media root that exists (a missing
+/// one is a wait of its own, not counted by the stall timer). Mock torrents
+/// report `Downloading`, so `run_once` never enters `import_torrent`.
 async fn seed_config(db: &sqlx::SqlitePool) {
     sqlx::query(
         "INSERT INTO config (id, post_processing_enabled, media_root, auto_redownload_failed) \
@@ -180,11 +150,8 @@ pub(super) async fn install_pool(
 ) {
     let mut clients: std::collections::HashMap<i64, Arc<dyn DownloadClient>> =
         std::collections::HashMap::new();
-    // Tests in this module exercise torrent-side post-processing; the
-    // mock `DownloadClient` fixtures don't carry a protocol, so any
-    // `is_default = true` entry here pins the torrent default. A
-    // future usenet-flavored fixture should mint its own pool that
-    // populates `default_usenet_id` instead.
+    // The mock clients carry no protocol, so `is_default` pins the torrent
+    // default.
     let mut default_torrent_id = None;
     for (id, c, is_default) in entries {
         if is_default {
@@ -203,14 +170,11 @@ pub(super) async fn install_pool(
 #[tokio::test]
 async fn run_once_fans_out_list_scoped_per_pinned_client() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // Two pending grabs, each pinned to a different client. Both
-    // clients should receive exactly one `list_scoped` call. Pre-PR-F
-    // the loop fanned out only against the default — only one of the
-    // two clients would have been touched.
+    // Two grabs pinned to two clients: each client gets exactly one
+    // `list_scoped`.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show A").await;
-    // Grab pinned to client-id 2 (Seedbox), hash deadbeef0
     let g1 = grabbed_torrents::record_grab(&db, "deadbeef0", "rel-1", series_id, &[1], false)
         .await
         .unwrap()
@@ -218,7 +182,6 @@ async fn run_once_fans_out_list_scoped_per_pinned_client() {
     grabbed_torrents::set_download_client(&db, g1, Some(2))
         .await
         .unwrap();
-    // Grab pinned to client-id 3 (alternate), hash deadbeef1
     let g2 = grabbed_torrents::record_grab(&db, "deadbeef1", "rel-2", series_id, &[2], false)
         .await
         .unwrap()
@@ -226,7 +189,6 @@ async fn run_once_fans_out_list_scoped_per_pinned_client() {
     grabbed_torrents::set_download_client(&db, g2, Some(3))
         .await
         .unwrap();
-    // Seed download_clients rows so the pool can resolve.
     insert_dc(
         &db,
         DownloadClientForm {
@@ -298,9 +260,7 @@ async fn run_once_fans_out_list_scoped_per_pinned_client() {
 
     post_processing::run_once(&state).await;
 
-    // Only the two pinned clients should have received list_scoped —
-    // the default never sees the call because no pending grab points
-    // at it (both grabs carry explicit pins).
+    // The default isn't asked: both grabs carry pins.
     assert_eq!(
         seedbox.list_call_count(),
         1,
@@ -323,17 +283,10 @@ async fn run_once_fans_out_list_scoped_per_pinned_client() {
 #[tokio::test]
 async fn run_once_cleans_orphan_stamps_when_no_default_client_exists() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // PR 112 review #3 (4th pass) — the pre-pass orphan cleanup at
-    // post_processing/mod.rs exists specifically for the case where
-    // every pending grab points at a gone client AND there's no
-    // default to fall back to. The pre-existing
-    // `run_once_nulls_stamp_when_client_id_no_longer_in_pool` test
-    // seeds a default, which masks this code path entirely (the
-    // fan-out's `else if let Some(id) = default_id_opt` branch
-    // saves the day). Without this test, a future refactor that
-    // moves the cleanup back inside the loop would silently regress
-    // — the grab would stay orphaned forever and never reach the
-    // stale-grab pruning path.
+    // Every pending grab points at a gone client and there is no default: the
+    // pre-pass orphan cleanup must NULL the stamp, or the grab never reaches
+    // stale-grab pruning. With a default the fan-out's fallback would mask this
+    // path.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -347,8 +300,6 @@ async fn run_once_cleans_orphan_stamps_when_no_default_client_exists() {
         .unwrap();
 
     let state = build_test_app_state(db.clone(), None);
-    // Empty pool: no clients, no default. This is the genuine
-    // "all-orphans-no-default" shape the pre-pass defends.
     install_pool(&state, Vec::new()).await;
 
     post_processing::run_once(&state).await;
@@ -370,12 +321,9 @@ async fn run_once_cleans_orphan_stamps_when_no_default_client_exists() {
 #[tokio::test]
 async fn run_once_nulls_stamp_when_client_id_no_longer_in_pool() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // A grab stamped with `download_client_id = 999` (a deleted /
-    // never-existed client). The PR 110 in-loop cleanup must NULL the
-    // stamp so the next pass falls through to default and the grab
-    // can either match or hit the 60s stale path. Pre-fix the grab
-    // was orphaned forever (run_once `continue`s past the stale check
-    // on resolve-fail).
+    // A grab stamped with a client id that isn't in the pool: the stamp is
+    // NULLed so the next pass falls through to the default or the 60s stale
+    // path, instead of skipping the grab forever.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -413,8 +361,6 @@ async fn run_once_nulls_stamp_when_client_id_no_longer_in_pool() {
 
     post_processing::run_once(&state).await;
 
-    // The grab's stamp must have been NULLed so a later pass falls
-    // through to default + the stale path.
     let stamp_after: Option<i64> =
         sqlx::query_scalar("SELECT download_client_id FROM grabbed_torrents WHERE id = ?")
             .bind(g)
@@ -431,13 +377,9 @@ async fn run_once_nulls_stamp_when_client_id_no_longer_in_pool() {
 #[tokio::test]
 async fn run_once_does_not_null_stamp_on_transient_list_scoped_failure() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // Sister case to the orphan-cleanup test: when a stamped client
-    // IS in the pool but its `list_scoped` fails this pass (network
-    // glitch, transient 5xx), the stamp must stay so the next pass
-    // retries the same client. Pre-PR-110 the in-loop cleanup
-    // didn't distinguish these cases — a refactor that NULLs on every
-    // resolve-fail would silently fall back to default, which is the
-    // opposite of what we want for transient failures.
+    // A stamped client that is in the pool but whose `list_scoped` fails this
+    // pass keeps the stamp, so the next pass retries the same client rather
+    // than falling back to the default.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -495,9 +437,6 @@ async fn run_once_does_not_null_stamp_on_transient_list_scoped_failure() {
 
     post_processing::run_once(&state).await;
 
-    // The flaky client was queried (and failed), the stamp was NOT
-    // NULLed because the client is still in the pool — only the
-    // not-in-pool case clears the stamp.
     assert_eq!(flaky.list_call_count(), 1);
     let stamp_after: Option<i64> =
         sqlx::query_scalar("SELECT download_client_id FROM grabbed_torrents WHERE id = ?")
@@ -513,10 +452,8 @@ async fn run_once_does_not_null_stamp_on_transient_list_scoped_failure() {
     );
 }
 
-/// o20: "Download client unreachable" was sent only by the Settings
-/// page's status pill, so a client that stopped answering while nobody
-/// had that page open was never reported. The pass that cannot list a
-/// client holding downloads reports it.
+/// A pass that can't list a client holding downloads sends "Download client
+/// unreachable", not only the Settings page's status pill.
 #[tokio::test]
 async fn a_client_that_cannot_be_listed_is_reported() {
     use wiremock::matchers::{header, method};
@@ -552,9 +489,8 @@ async fn a_client_that_cannot_be_listed_is_reported() {
     )
     .await
     .unwrap();
-    // An id of its own: the "sent in the last hour" record is kept per
-    // client id for the whole process, and plain `cargo test` runs the
-    // tests of one binary in one process.
+    // An id of its own: the "sent in the last hour" record is per client id for
+    // the whole process, and plain `cargo test` shares one process.
     const CLIENT: i64 = 7_701;
     sqlx::query("UPDATE download_clients SET id = ?")
         .bind(CLIENT)
@@ -624,10 +560,9 @@ async fn a_client_that_cannot_be_listed_is_reported() {
     );
 }
 
-/// o19: Run now during the minute tick's import. The pass it asked for
-/// returned at once on the lock, and the handler then stamped the row
-/// `ok`, "Manual run completed", and said "Post-processing run
-/// completed", with nothing run.
+/// Run now while the scheduled pass holds the lock: the handler says a pass
+/// is running and leaves the task row alone, instead of stamping it `ok`
+/// with nothing run.
 #[tokio::test]
 async fn a_run_now_during_a_pass_says_one_is_running_and_leaves_its_row() {
     use crate::models::scheduled_tasks;
@@ -665,11 +600,8 @@ async fn a_run_now_during_a_pass_says_one_is_running_and_leaves_its_row() {
 #[tokio::test]
 async fn run_once_isolates_failures_per_client() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // Two pinned grabs on two different clients; one client's
-    // list_scoped fails, the other's succeeds. The successful
-    // client's grab must still be processed — failures don't poison
-    // the cross-client fan-out. Pre-PR-F this couldn't even happen
-    // (single client meant one failure killed the whole pass).
+    // One client's `list_scoped` fails, the other's succeeds: the failure
+    // doesn't stop the other client's grab.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -729,16 +661,11 @@ async fn run_once_isolates_failures_per_client() {
 
     post_processing::run_once(&state).await;
 
-    // Both pinned clients were queried (fan-out ran in full); the
-    // failing client's grab is left pending (stamp survives, no
-    // stale-mark since the client IS in the pool); the successful
-    // client's grab matched its torrent and reached the
-    // is_complete() guard (which short-circuits since the mock
-    // torrent is `Downloading`, never `Seeding`).
+    // Both clients were asked. The failing client's grab keeps its stamp (the
+    // client is in the pool), and the other grab matched its `Downloading`
+    // torrent.
     assert_eq!(ok_client.list_call_count(), 1, "ok client must run");
     assert_eq!(fail_client.list_call_count(), 1, "fail client must run");
-    // Both grabs survive — neither matched a complete torrent, but
-    // that's the in-flight expectation. Stamps stay.
     let ok_stamp: Option<i64> =
         sqlx::query_scalar("SELECT download_client_id FROM grabbed_torrents WHERE id = ?")
             .bind(g_ok)
@@ -765,15 +692,9 @@ async fn run_once_isolates_failures_per_client() {
 
 // ─── Disabled / empty-media-root early-return paths ──────────────
 //
-// `run_once` has two early-return gates before the per-grab fan-out
-// kicks in: `post_processing_enabled = false` and `media_root = ""`.
-// Both dispatch to `advance_state_without_import`, which still
-// fans out `list_scoped` (so the UI's "Importing…" spinner can
-// clear when the client reports complete) but never moves any
-// files. Distinguishing observable: a Downloading-state torrent in
-// disabled mode leaves the grab `pending` — the import branch
-// (which only runs when the toggle is on) is the only one that
-// could transition state on a complete torrent.
+// With post-processing off or no media root, `run_once` goes to
+// `advance_state_without_import`, which still lists the clients (so the
+// "Importing" spinner can clear) but moves no files.
 
 #[tokio::test]
 async fn run_once_with_post_processing_disabled_leaves_pending_grab_unchanged() {
@@ -807,14 +728,6 @@ async fn run_once_with_post_processing_disabled_leaves_pending_grab_unchanged() 
 
     post_processing::run_once(&state).await;
 
-    // Pin the disabled-gate dispatch by exercising the
-    // advance_state_without_import branch and asserting the grab
-    // stayed pending. A regression that flipped the gate inverted
-    // would route through the import path which (on a Downloading
-    // torrent) hits the `is_complete()` `continue` and leaves
-    // pending too — but the path itself differs, and lifting the
-    // gate test catches earlier in the chain. Coverage-wise: this
-    // is the only test exercising the disabled-mode dispatch.
     let final_state: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
         .bind(g)
         .fetch_one(&db)
@@ -826,11 +739,7 @@ async fn run_once_with_post_processing_disabled_leaves_pending_grab_unchanged() 
 #[tokio::test]
 async fn run_once_with_empty_media_root_leaves_pending_grab_unchanged() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // media_root = '' is the second arm of the gate. The handler
-    // explicitly treats it as the disabled case (mod.rs:1458-1463) —
-    // even with the toggle on, no media_root means the import path
-    // can't possibly run. Both conditions route to the same
-    // advance_state_without_import dispatch.
+    // An empty media root is the disabled case even with the toggle on.
     let db = in_memory_pool().await;
     sqlx::query("INSERT INTO config (id, post_processing_enabled, media_root) VALUES (1, 1, '')")
         .execute(&db)
@@ -871,14 +780,9 @@ async fn run_once_with_empty_media_root_leaves_pending_grab_unchanged() {
 #[tokio::test]
 async fn run_once_marks_grab_removed_when_client_loses_torrent_and_grab_is_stale() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The pre-multi-client comment at mod.rs:1717 frames this case
-    // as "user deleted ep 9 from the client and the row is still
-    // pending." After 60s with no matching torrent in any client's
-    // list_scoped response, the grab transitions to 'removed' and
-    // the per-episode tags get cleared. Pin both halves so a
-    // refactor that flipped the grace direction (`<` vs `<=`) or
-    // inverted the missing-torrent guard can't silently regress
-    // into "stuck pending forever."
+    // A pending grab missing from every client for over 60s (the user deleted
+    // it there) goes `removed` and its episode tags are cleared, never pending
+    // forever.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -886,7 +790,7 @@ async fn run_once_marks_grab_removed_when_client_loses_torrent_and_grab_is_stale
         .await
         .unwrap()
         .unwrap();
-    // Backdate grabbed_at so grab_is_stale(_, 60) returns true.
+    // Backdated so `grab_is_stale(_, 60)` is true.
     sqlx::query(
         "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes') WHERE id = ?",
     )
@@ -912,7 +816,6 @@ async fn run_once_marks_grab_removed_when_client_loses_torrent_and_grab_is_stale
     .unwrap();
 
     let state = build_test_app_state(db.clone(), None);
-    // Empty list_scoped → grab has no matching torrent.
     let default_client = Arc::new(RecordingClient::new(Vec::new()));
     install_pool(
         &state,
@@ -936,13 +839,8 @@ async fn run_once_marks_grab_removed_when_client_loses_torrent_and_grab_is_stale
 #[tokio::test]
 async fn run_once_does_not_mark_fresh_grab_removed_when_client_has_not_seen_it_yet() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The 60s grace exists for the legitimate case where the
-    // download client hasn't picked up the torrent yet (slow first
-    // poll after add_torrent). A fresh grab missing from the
-    // client's list must stay pending so the next pass can find
-    // it. Pin the grace contract — flipping the comparison would
-    // mark fresh grabs as removed and the user's just-clicked
-    // grab would silently disappear within seconds.
+    // The 60s grace covers a client that hasn't listed a fresh grab yet: it
+    // stays pending, never silently removed seconds after the click.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -950,7 +848,6 @@ async fn run_once_does_not_mark_fresh_grab_removed_when_client_has_not_seen_it_y
         .await
         .unwrap()
         .unwrap();
-    // Default `grabbed_at = CURRENT_TIMESTAMP` → grab_is_stale=false.
     insert_dc(
         &db,
         DownloadClientForm {
@@ -994,14 +891,8 @@ async fn run_once_does_not_mark_fresh_grab_removed_when_client_has_not_seen_it_y
 #[tokio::test]
 async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // A download the client reports as failed (any
-    // `state_kind.is_errored()`) → mark_failed.
-    // Pre-multi-client this branch logged a qBit-specific tag; now
-    // the message normalizes across all five clients via state_kind
-    // slug. The `is_errored()` -> `mark_failed` chain itself is
-    // covered here — a refactor that fell through to the
-    // is_complete() guard would silently leave error-state grabs
-    // pending forever.
+    // A download the client reports errored (`state_kind.is_errored()`) is
+    // marked failed, never left pending.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -1027,8 +918,7 @@ async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state()
     .unwrap();
 
     let state = build_test_app_state(db.clone(), None);
-    // The `Errored` variant is the sole `is_errored()` mapping
-    // in the normalized state_kind enum (SABnzbd's `Failed`).
+    // `Errored` (SABnzbd's `Failed`) is the only `is_errored()` state.
     let default_client = Arc::new(RecordingClient::new(vec![fake_torrent(
         "errhash",
         DownloadItemState::Errored,
@@ -1079,8 +969,8 @@ async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state()
 #[tokio::test]
 async fn run_once_keeps_a_failed_download_when_the_client_switch_is_off() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // Sonarr's per-client "Remove Failed Downloads" off: the grab still
-    // fails and blocklists, the item stays in the client for a look.
+    // The client's "Remove Failed Downloads" off: the grab still fails and
+    // blocklists, the item stays in the client.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -1142,10 +1032,8 @@ async fn run_once_keeps_a_failed_download_when_the_client_switch_is_off() {
 #[tokio::test]
 async fn run_once_falls_back_to_default_for_null_stamps() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // Legacy / unstamped grab (download_client_id IS NULL). The
-    // resolution chain must fall through to default — preserves
-    // pre-multi-client behavior for upgraders whose existing grabs
-    // never went through `set_download_client`.
+    // An unstamped grab (`download_client_id` NULL) falls through to the
+    // default client.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -1153,7 +1041,6 @@ async fn run_once_falls_back_to_default_for_null_stamps() {
         .await
         .unwrap()
         .unwrap();
-    // Deliberately do NOT call set_download_client — leave column NULL.
     insert_dc(
         &db,
         DownloadClientForm {
@@ -1184,42 +1071,21 @@ async fn run_once_falls_back_to_default_for_null_stamps() {
 
     post_processing::run_once(&state).await;
 
-    // Default client received the call (NULL stamp → default
-    // fall-through), and the grab's stamp stays NULL since the
-    // client IS in the pool (transient or fall-through, not deleted).
+    // The default was asked, and the stamp stays NULL.
     assert_eq!(default_client.list_call_count(), 1);
 }
 
-// ─── Path-traversal rejection (issue #117) ───────────────────────
+// ─── Path-traversal rejection ────────────────────────────────────
 //
-// `DownloadClient::get_files` reflects torrent metadata, which is
-// attacker-controlled. A malicious file-list entry like `/etc/passwd`
-// or `../../escape.mkv` would resolve outside the configured source
-// base via `Path::join`, and the import op (hardlink / copy / move)
-// would touch host files the user never grabbed. The validator on
-// `import_torrent`'s file loop must reject those entries before the
-// `Path::join` and the `do_file_op` call. This test drives the full
-// `run_once` → `import_torrent` chain against a mock client that
-// reports a torrent with a mixed legit-plus-malicious file list and
-// asserts:
-//   1. the legit file imports normally into media_root;
-//   2. each malicious entry produces a "Rejected suspicious file-list
-//      entry" log row in the `logs` table (so System → Logs surfaces
-//      the rejection);
-//   3. the destination season directory contains exactly one file
-//      (the legit one) — no escape attempt managed to land a hardlink
-//      that points outside source_base.
-//
-// Distinct from the unit tests on `validate_relative_path_fragment`
-// in `tests/filenames.rs` — those pin the rejection rules per-input;
-// this test pins that the rules are actually wired into the import
-// loop, that the rejection logs through `LogCategory::PostProcess`,
-// and that legitimate files in the same torrent still import.
+// `get_files` reflects torrent metadata, which an attacker controls. An
+// entry like `/etc/passwd` or `../../escape.mkv` would resolve outside the
+// source base through `Path::join`, and the file op would touch host
+// files. This drives `run_once` → `import_torrent` with a mixed file list:
+// the legit file imports, each bad entry logs "Rejected suspicious
+// file-list entry" under PostProcess, and nothing lands outside. The
+// per-input rules are pinned on `validate_relative_path_fragment`.
 
-/// Mock client tuned for the rejection-path test: returns a single
-/// canned complete torrent + a canned `get_files` payload so the test
-/// can probe how `import_torrent` handles a mixed legit + malicious
-/// file list.
+/// One complete torrent with a canned `get_files` payload.
 pub(super) struct ImportingClient {
     pub(super) torrent: DownloadItem,
     pub(super) files: Vec<DownloadFile>,
@@ -1273,23 +1139,17 @@ impl DownloadClient for ImportingClient {
 async fn run_once_rejects_malicious_filelist_entries_but_imports_legit_siblings() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
 
-    // Two tempdirs on the same filesystem so hardlink mode (the
-    // default) succeeds without an EXDEV-fallback path. media_root
-    // is the destination; source_dir is what the mock torrent reports
-    // as its `save_path` and `content_path`.
+    // Both on one filesystem so the default hardlink mode succeeds. The mock
+    // torrent's `save_path` and `content_path` are `source_dir`.
     let media_root = tempfile::TempDir::new().expect("media_root tempdir");
     let source_dir = tempfile::TempDir::new().expect("source tempdir");
     let media_root_path = media_root.path().to_string_lossy().to_string();
     let source_path = source_dir.path().to_string_lossy().to_string();
 
-    // Place a real legit file inside source_dir. The import loop will
-    // hardlink this into media_root/<folder_name>/Season 01/.
     let legit_filename = "Show Title - 01.mkv";
     std::fs::write(source_dir.path().join(legit_filename), b"legit content")
         .expect("write legit file");
 
-    // Seed config with the post-processing toggle on + the real
-    // tempdir as media_root so `run_once` reaches `import_torrent`.
     let db = in_memory_pool().await;
     sqlx::query(
         "INSERT INTO config (id, post_processing_enabled, media_root, post_processing_mode) \
@@ -1326,10 +1186,8 @@ async fn run_once_rejects_malicious_filelist_entries_but_imports_legit_siblings(
     .await
     .unwrap();
 
-    // Complete torrent (state_kind = Seeding) so the import branch in
-    // run_once actually runs. save_path / content_path point at the
-    // real source tempdir so the import loop's `source_base`
-    // resolution lands at a directory we control.
+    // Complete (`Seeding`), so the import branch runs, with paths at the real
+    // source dir.
     let torrent = DownloadItem {
         hash: "deadbeef".into(),
         name: "Show Title - 01".into(),
@@ -1345,16 +1203,10 @@ async fn run_once_rejects_malicious_filelist_entries_but_imports_legit_siblings(
         seeding_done: false,
     };
 
-    // The malicious entries — each `.mkv` so they survive the
-    // is_video_file filter and reach the validator. progress=1.0 so
-    // they pass the "complete files only" guard. Together they cover
-    // each rejection arm:
-    //   * absolute path (RootDir) — issue's headline one-shot bypass
-    //   * relative parent traversal (ParentDir at the start)
-    //   * mid-path parent traversal (ParentDir after a Normal)
-    //   * Windows-style absolute (rejected via the explicit '\' guard
-    //     since on Unix `Path::components` would otherwise treat this
-    //     as a single Normal component)
+    // Each `.mkv` and done, so it reaches the validator. One per rejection arm:
+    // absolute, leading `..`, mid-path `..`, and a Windows absolute path (on
+    // Unix `Path::components` reads it as one Normal component, so `\` has its
+    // own guard).
     let malicious_entries = [
         "/tmp/ryokan-issue-117-absolute-leak.mkv",
         "../escape-via-parent.mkv",
@@ -1390,10 +1242,7 @@ async fn run_once_rejects_malicious_filelist_entries_but_imports_legit_siblings(
 
     post_processing::run_once(&state).await;
 
-    // ── 1. Legit file landed under media_root/Show Title/Season 01/.
-    //    Folder name comes from `seed_series` (which writes the title
-    //    as the folder_name); season-dir name is "Season 01" per
-    //    `load_series_import_ctx`.
+    // ── 1. The legit file landed under media_root/Show Title/Season 01/.
     let season_dir = media_root.path().join("Show Title").join("Season 01");
     assert!(
         season_dir.is_dir(),
@@ -1418,14 +1267,8 @@ async fn run_once_rejects_malicious_filelist_entries_but_imports_legit_siblings(
         mkv_entries
     );
 
-    // ── 2. Each rejected entry produced a PostProcess warn-or-higher
-    //    log row whose message identifies the bad name. We only have
-    //    insert/timestamp on the `logs` table (no programmatic detail
-    //    matchers), so we query everything with category=PostProcess
-    //    and grep the messages for both the rejection prefix and the
-    //    offending name.
-    // `LogCategory::as_str` writes the snake_case slug (`post_process`)
-    // — query the column verbatim, not the enum-variant identifier.
+    // ── 2. Each rejected entry logged a PostProcess row naming it. The column
+    // holds the slug (`post_process`), not the variant name.
     let log_rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT level, message FROM logs WHERE category = 'post_process' ORDER BY id",
     )
@@ -1444,15 +1287,8 @@ async fn run_once_rejects_malicious_filelist_entries_but_imports_legit_siblings(
         );
     }
 
-    // ── 3. Each malicious entry's basename must NOT have leaked into
-    //    media_root or anywhere inside the source's parent. Catches a
-    //    regression where the validator accepted but the join
-    //    silently produced an in-bounds path (e.g. legit-rooted
-    //    subdir traversal that lands back inside media_root via
-    //    Path::join collapse). A `walkdir`-style check here would be
-    //    heavier; checking the season dir + the source's parent is
-    //    enough to surface the attempted leaks the malicious entries
-    //    target.
+    // ── 3. No malicious entry's basename leaked into the season dir or the
+    // source's parent.
     let source_parent = source_dir.path().parent().expect("tempdir has a parent");
     for marker in [
         "ryokan-issue-117-absolute-leak.mkv",
@@ -1472,10 +1308,7 @@ async fn run_once_rejects_malicious_filelist_entries_but_imports_legit_siblings(
         );
     }
 
-    // ── 4. Sanity: the grab itself transitioned to imported. A
-    //    failure here would mean the rejection path ate the legit
-    //    sibling too (or some unrelated guard fired) — the rejection
-    //    logic must `continue` past only the malicious entries.
+    // ── 4. The grab still imported: only the bad entries were skipped.
     let final_state: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
         .bind(g)
         .fetch_one(&db)
@@ -1488,14 +1321,12 @@ async fn run_once_rejects_malicious_filelist_entries_but_imports_legit_siblings(
     );
 }
 
-// ── Import robustness (#205): the stall timer ────────────────────────
+// ── Import robustness: the stall timer ──────────────────────────────
 //
-// A torrent the client reports complete, with an empty file list and
-// no directory Ryokan can walk, comes back `ImportOutcome::NotReady`
-// on every tick. These tests drive that shape through `run_once` and
-// pin the escalation: stamped on the first complete sighting, failed
-// only once the stamp is older than `config.import_stall_hours`,
-// never when the setting is 0.
+// A complete torrent with an empty file list and no directory Ryokan can
+// walk is `ImportOutcome::NotReady` on every tick. Stamped on the first
+// complete sighting, failed once the stamp is older than
+// `config.import_stall_hours`, never when that is 0.
 
 async fn seed_stalled_grab(db: &sqlx::SqlitePool, hash: &str) -> i64 {
     seed_config(db).await;
@@ -1545,9 +1376,9 @@ pub(super) async fn state_and_reason(
     .unwrap()
 }
 
-/// One `run_once` tick against a client that reports `hash` complete.
+/// One `run_once` tick against a client reporting `hash` complete.
 /// `build_test_app_state` pins `start_time` to 2024, so the boot grace
-/// never applies here; `run_with_complete_torrent_booted_at` opts in.
+/// never applies; `run_with_complete_torrent_booted_at` opts in.
 async fn run_with_complete_torrent(db: &sqlx::SqlitePool, hash: &str) {
     let state = build_test_app_state(db.clone(), None);
     run_tick_with_complete_torrent(&state, hash).await;
@@ -1666,9 +1497,9 @@ async fn run_once_measures_the_stall_from_completion_not_from_the_grab() {
 #[tokio::test]
 async fn run_once_holds_the_stall_timer_during_the_boot_grace() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // Ryokan was off for longer than the window with this grab already
-    // stamped: the stamp is 25h old, but this process has retried it zero
-    // times. The first tick after boot must not be the one that fails it.
+    // Ryokan was off for longer than the window: the stamp is 25h old but this
+    // process has retried it zero times. The first tick after boot must not
+    // fail it.
     let db = in_memory_pool().await;
     let g = seed_stalled_grab(&db, "stallboot").await;
     backdate_completed_seen(&db, g, 25).await;
@@ -1689,13 +1520,12 @@ async fn run_once_holds_the_stall_timer_during_the_boot_grace() {
     assert_eq!(reason, post_processing::IMPORT_STALLED_REASON);
 }
 
-// ── A complete download Ryokan cannot see (dogfood a4 #1) ────────────
+// ── A complete download Ryokan cannot see ────────────────────────────
 //
-// qBittorrent always answers `get_files`, so a download whose folder is
-// not mounted (or not mapped onto Ryokan's view) reached the file ops
-// with a full list, every one failed with ENOENT, and the grab was
-// failed and its release blocklisted on the first tick. It now waits
-// like the empty-list case above, on the same stall timer.
+// qBittorrent always answers `get_files`, so a download whose folder is not
+// mounted on Ryokan's side reaches the file ops with a full list, every one
+// ENOENT. It must wait on the stall timer like the empty-list case, not
+// fail and blocklist on the first tick.
 
 pub(super) struct ImportFixture {
     pub(super) db: sqlx::SqlitePool,
@@ -1899,11 +1729,9 @@ async fn a_stop_starts_no_import_and_leaves_the_grab_for_the_next_start() {
 
 #[tokio::test]
 async fn a_grab_that_died_before_the_client_answered_is_imported_when_the_download_is_there() {
-    // `AheadGrab` writes the row before the client is asked. If the
-    // process dies while the client answers, the row is all there is:
-    // no episode list yet, no tags, nothing after the send. The client
-    // did take the release, so the download completes, and the row has
-    // to be enough to import it.
+    // `AheadGrab` writes the row before the client is asked. If the process
+    // dies while the client answers, the row (no episode list, no tags) must be
+    // enough to import the download.
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let fx = seed_unseen_download("diedmidgrab").await;
     sqlx::query("DELETE FROM grabbed_torrents")
@@ -1942,8 +1770,8 @@ async fn a_grab_that_died_before_the_client_answered_is_imported_when_the_downlo
     assert_eq!(landed.len(), 1, "{landed:?}");
     assert!(landed[0].contains("S01E01"), "{landed:?}");
 
-    // The row had no episode list; the import writes what it landed, so
-    // a later upgrade or delete of the episode finds this grab.
+    // The import writes what it landed onto the row, so a later upgrade or
+    // delete finds this grab.
     let grab = grabbed_torrents::get_by_id(&fx.db, grab_id)
         .await
         .unwrap()
@@ -1980,12 +1808,11 @@ async fn run_once_gives_up_on_an_unseen_download_only_after_the_stall_window() {
     assert_eq!(reason, post_processing::IMPORT_STALLED_REASON);
 }
 
-// ── A failed import fails the grab's tag rows too (dogfood a4 #5) ────
+// ── A failed import fails the grab's tag rows too ────────────────────
 //
-// `AllFailed` and an import error mark the grab failed. The `grabbed`
-// tag rows it wrote at grab time stayed, so the library card read
-// "Downloading" and the episode kept the release's quality chip with
-// nothing on the way.
+// `AllFailed` and an import error fail the grab. Its grab-time `grabbed`
+// tag rows must fail too, or the card reads "Downloading" with nothing on
+// the way.
 
 impl ImportFixture {
     /// The tag and history rows the grab paths write at grab time.
@@ -2079,9 +1906,8 @@ async fn run_once_fails_the_tags_of_a_grab_whose_import_errored() {
 #[tokio::test]
 async fn run_once_leaves_another_releases_tag_alone_when_a_grab_fails() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The failed grab's rows are found by its release title. Episode 1
-    // was taken over by a later grab of another release, whose row
-    // must keep saying `grabbed`.
+    // The failed grab's rows are found by its release title. Episode 1 was
+    // taken over by another release's grab, whose row stays `grabbed`.
     let title = "[Group] Show Title - 01 (1080p)";
     let fx = seed_import_fixture("otherstag", title, &[1], false, &[UNSEEN_FILE]).await;
     fx.seed_grab_tags(title, &[1]).await;
@@ -2098,9 +1924,8 @@ async fn run_once_leaves_another_releases_tag_alone_when_a_grab_fails() {
 // ── An imported grab leaves no `grabbed` row for an episode that did
 // not land ──────────────────────────────────────────────────────────
 //
-// A partial import, or a full one whose grab named an episode its
-// download did not hold, left those episodes `grabbed` for good: Wanted
-// and the upgrade sweep read them as downloading and never searched.
+// Otherwise Wanted and the upgrade sweep read the episode as downloading
+// and never search it.
 
 /// Writes `files` into the fixture's download folder.
 pub(super) fn write_sources(fx: &ImportFixture, files: &[&str]) {
@@ -2221,9 +2046,8 @@ async fn run_once_probes_nothing_for_a_pack_it_cannot_land() {
         }
     };
 
-    // The media root is a file, so no season folder can be made: the
-    // series context does not load, nothing lands, and every tick comes
-    // back NotReady. Those ticks used to probe the whole pack each time.
+    // The media root is a file, so no season folder can be made and every tick
+    // is NotReady. Those ticks must not probe the pack.
     let blocked = fx.media_root.path().join("not-a-folder");
     std::fs::write(&blocked, b"").unwrap();
     set_media_root(blocked).await;
@@ -2237,9 +2061,8 @@ async fn run_once_probes_nothing_for_a_pack_it_cannot_land() {
         "a pass that lands nothing probes nothing"
     );
 
-    // Once the folder can be made, the pass probes each source once
-    // before landing it, and the landed files are classified from
-    // those probes rather than probed again.
+    // Once the folder can be made, each source is probed once and the landed
+    // files are classified from those probes.
     set_media_root(fx.media_root.path().to_path_buf()).await;
     with_test_program(&ffprobe, post_processing::run_once(&fx.state)).await;
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
@@ -2271,9 +2094,8 @@ async fn run_once_keeps_both_episodes_of_a_landed_multi_episode_file_completed()
 #[tokio::test]
 async fn run_once_never_fails_the_tag_of_an_episode_a_file_on_disk_holds() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // Episodes 3 and 4 are on disk in one file numbered 3; the pack
-    // that named them held only 1 and 2. Episode 4's row stays as it
-    // is although no file is numbered 4.
+    // Episodes 3 and 4 are on disk in one file numbered 3. The pack held only 1
+    // and 2. Episode 4's row stays although no file is numbered 4.
     let title = "[Group] Show Title - 01-04 (1080p)";
     let files = ["Show Title - 01.mkv", "Show Title - 02.mkv"];
     let fx = seed_import_fixture("ondisktags", title, &[1, 2, 3, 4], true, &files).await;
@@ -2297,13 +2119,11 @@ async fn run_once_never_fails_the_tag_of_an_episode_a_file_on_disk_holds() {
     );
 }
 
-// ── Multi-episode files (#246): the same-episodes rule at import ─────
+// // ── Multi-episode files: the same-episodes rule at import ───────────
 
-/// A single-episode release for an episode that a wider file on disk
-/// already holds is refused: the file stays, the grab fails (so it is
-/// blocklisted), the rows the grab wrote are failed, and the refused
-/// episode's tag is rebuilt from the file on disk rather than left
-/// describing the release that never landed.
+/// A single-episode release for an episode a wider file on disk already
+/// holds is refused: the file stays, the grab fails (blocklisted), its rows
+/// fail, and the refused episode's tag is rebuilt from the file on disk.
 #[tokio::test]
 async fn run_once_refuses_a_release_covering_fewer_episodes_than_the_file_on_disk() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -2353,9 +2173,9 @@ async fn run_once_refuses_a_release_covering_fewer_episodes_than_the_file_on_dis
         .await
         .unwrap();
 
-    // A single-episode 1080p release for episode 2 was grabbed by hand
-    // and finished downloading. The grab-time tag write replaced the
-    // completed episode-2 row, exactly as the real grab path does.
+    // A single-episode 1080p release for episode 2, grabbed by hand. The
+    // grab-time tag write replaced the completed episode-2 row, as the real
+    // grab path does.
     let incoming_title = "[Other] Show Title - 02 (1080p WEB-DL)";
     let incoming_file = "[Other] Show Title - 02 (1080p WEB-DL).mkv";
     std::fs::write(source_dir.path().join(incoming_file), b"single").expect("write incoming");
@@ -2455,9 +2275,8 @@ async fn run_once_refuses_a_release_covering_fewer_episodes_than_the_file_on_dis
     .unwrap();
     assert!(warned, "expected the same-episodes warning");
 
-    // The refused release's history row is failed; the tag for episode
-    // 2 describes the file on disk again (completed, the earlier
-    // release), not the refused 1080p release.
+    // The refused release's history row is failed, and episode 2's tag
+    // describes the file on disk again.
     let refused_history: String = sqlx::query_scalar(
         "SELECT state FROM episode_grab_history WHERE series_id = ? AND release_title = ?",
     )
@@ -2492,11 +2311,10 @@ async fn run_once_refuses_a_release_covering_fewer_episodes_than_the_file_on_dis
     assert_eq!(ep1_state, "completed");
 }
 
-/// A range file replacing two singles lands the same way in every
-/// import mode: the singles are retired, the file is named with the
-/// range, both episodes get rows, and the mode's own contract holds
-/// (hardlink shares the source's inode, copy leaves the source in
-/// place, move takes it and drops the torrent from the client).
+/// A range file replacing two singles lands the same way in every import
+/// mode: singles retired, the file named with the range, rows for both
+/// episodes, and the mode's contract (hardlink shares the inode, copy
+/// leaves the source, move takes it and drops the torrent).
 #[tokio::test]
 async fn run_once_imports_a_multi_episode_file_over_two_singles_in_every_mode() {
     use std::os::unix::fs::MetadataExt;
@@ -2682,12 +2500,10 @@ async fn run_once_imports_a_multi_episode_file_over_two_singles_in_every_mode() 
     }
 }
 
-/// A batch that refuses one file must not fail the rows of the files
-/// that land in the same pass, and a pinned episode inside the wider
-/// file keeps its row: `01`, `02`, `03` singles arrive beside an
-/// `S01E02-E03` file whose episode 2 is pinned. Episode 1 imports, 2
-/// and 3 are refused, episode 1 ends completed, 2 keeps its pin, 3 is
-/// rebuilt from the file on disk.
+/// A batch that refuses some files doesn't fail the rows of the files that
+/// land, and a pinned episode in the wider file keeps its row: singles `01`
+/// to `03` beside an `S01E02-E03` file with episode 2 pinned. 1 imports and
+/// is completed, 2 keeps its pin, 3 is rebuilt from disk.
 #[tokio::test]
 async fn run_once_batch_refusal_fails_only_the_refused_episodes_and_keeps_pins() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -2742,9 +2558,8 @@ async fn run_once_batch_refusal_fails_only_the_refused_episodes_and_keeps_pins()
     .await
     .unwrap();
 
-    // A three-file batch, complete in the client. Its grab-time tags
-    // cover the unpinned episodes, as a batch grab that knows its
-    // episode list writes them.
+    // A three-file batch, complete, with grab-time tags for the unpinned
+    // episodes.
     let title = "[Other] Show Title (01-03) (1080p WEB-DL) [Batch]";
     let names = [
         "[Other] Show Title - 01 (1080p WEB-DL).mkv",
@@ -2876,8 +2691,8 @@ async fn run_once_batch_refusal_fails_only_the_refused_episodes_and_keeps_pins()
         "episode 3 tag still names the refused batch"
     );
 
-    // History for the batch: episode 1 completed, 3 failed (the batch
-    // never wrote a row for the pinned episode 2).
+    // History: episode 1 completed, 3 failed. The batch wrote no row for pinned
+    // 2.
     let history: Vec<(i32, String)> = sqlx::query_as(
         "SELECT episode_number, state FROM episode_grab_history \
          WHERE series_id = ? AND release_title = ? ORDER BY episode_number",
@@ -2895,10 +2710,9 @@ async fn run_once_batch_refusal_fails_only_the_refused_episodes_and_keeps_pins()
 
 #[tokio::test]
 async fn run_once_files_a_tv_series_special_under_specials_instead_of_failing_the_pack() {
-    // A pack with `01` and `OVA 01` for a TV entry: before specials
-    // existed both parsed to episode 1 and the preflight failed the
-    // whole grab. Now the OVA lands in `Specials/` as S00E01 with no
-    // episode row, and `01` imports as usual.
+    // A pack with `01` and `OVA 01` for a TV entry: the OVA lands in
+    // `Specials/` as S00E01 with no episode row, and `01` imports. They must
+    // not tie on one slot and fail the grab.
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let media_root = tempfile::TempDir::new().expect("media_root tempdir");
     let source_dir = tempfile::TempDir::new().expect("source tempdir");
@@ -3087,8 +2901,8 @@ async fn run_once_imports_the_subtitle_next_to_the_video_when_enabled() {
         state_kind: DownloadItemState::Seeding,
         seeding_done: false,
     };
-    // The client lists every file of the download, subtitles included;
-    // the import reads its subtitle candidates from that list.
+    // The client lists subtitles too: the import's subtitle candidates come
+    // from that list.
     let files = vec![
         DownloadFile {
             name: video.to_string(),
@@ -3133,9 +2947,9 @@ async fn run_once_imports_the_subtitle_next_to_the_video_when_enabled() {
 #[tokio::test]
 async fn run_once_waits_out_the_boot_grace_before_failing_an_errored_grab() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The errored branch blocklists the release and removes the item
-    // with its data, so a client that came up alongside Ryokan with a
-    // stale error gets the same grace the stall timer has.
+    // The errored branch blocklists and removes the item with its data, so a
+    // client that came up with Ryokan holding a stale error gets the stall
+    // timer's boot grace.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -3187,10 +3001,9 @@ async fn run_once_waits_out_the_boot_grace_before_failing_an_errored_grab() {
 #[tokio::test]
 async fn run_once_leaves_a_warning_item_pending_without_a_stall_clock() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // qBittorrent's missingFiles, a Transmission local error, Deluge's
-    // Error: the client may recover (a mount coming back), so the grab
-    // is neither failed, which would delete the data, nor imported,
-    // and the stall clock does not start, since nothing is complete.
+    // qBittorrent's missingFiles, a Transmission local error, Deluge's Error:
+    // the client may recover, so the grab is neither failed (which deletes the
+    // data) nor imported, and the stall clock doesn't start.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
@@ -3244,12 +3057,10 @@ async fn run_once_leaves_a_warning_item_pending_without_a_stall_clock() {
 #[tokio::test]
 async fn run_once_never_imports_a_subtitle_from_outside_the_download() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The subtitle candidates come from the client's file list. A `../`
-    // entry joined onto the source base reaches outside the download,
-    // and with one video in the download the "every subtitle is its"
-    // rule would have claimed it; the same path-fragment check as the
-    // video loop drops it. An entry the client never downloaded
-    // (`wanted = false`, a narrowed batch) is no candidate either.
+    // Subtitle candidates come from the client's file list. A `../` entry would
+    // reach outside the download, and with one video the "every subtitle is
+    // its" rule would claim it: the video loop's path-fragment check drops it.
+    // An entry not downloaded (`wanted = false`) is no candidate either.
     let media_root = tempfile::TempDir::new().expect("media_root tempdir");
     let outer = tempfile::TempDir::new().expect("outer tempdir");
     let source = outer.path().join("a").join("b");
@@ -3499,11 +3310,9 @@ async fn run_once_never_imports_a_subtitle_symlinked_outside_the_download() {
 #[tokio::test]
 async fn run_once_skips_a_pack_special_inside_a_single_episode_grab() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // A `- 05` grab whose download holds a pack's OVA (the torrent was
-    // really the whole BD, or SAB's parent complete dir swept it in):
-    // the OVA is a stranger to a single-episode grab, as it was when
-    // `OVA 01` parsed to episode 1 and the ownership rule rejected it.
-    // The episode imports; nothing lands under Specials.
+    // A `- 05` grab whose download holds a pack's OVA (the whole BD, or SAB's
+    // parent complete dir): the OVA is a stranger to a single-episode grab. The
+    // episode imports, nothing lands under Specials.
     let media_root = tempfile::TempDir::new().expect("media_root tempdir");
     let source_dir = tempfile::TempDir::new().expect("source tempdir");
     let media_root_path = media_root.path().to_string_lossy().to_string();
@@ -3615,9 +3424,9 @@ async fn run_once_skips_a_pack_special_inside_a_single_episode_grab() {
 #[tokio::test]
 async fn run_once_imports_the_special_a_grab_was_for() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The other side of the rule: a special grabbed from the interactive
-    // list (the row records the clicked episode, here 3) is claimed by
-    // its own release title and lands under Specials.
+    // The other side: a special grabbed from the interactive list (the row
+    // records the clicked episode, 3) is claimed by its own release title and
+    // lands under Specials.
     let media_root = tempfile::TempDir::new().expect("media_root tempdir");
     let source_dir = tempfile::TempDir::new().expect("source tempdir");
     let media_root_path = media_root.path().to_string_lossy().to_string();
@@ -3880,10 +3689,9 @@ async fn import_second_special_over_first(second_body: &[u8]) -> SecondSpecial {
 
 #[tokio::test]
 async fn run_once_fails_a_special_the_folder_already_holds_as_a_different_file() {
-    // A special whose S00Exx name is taken by a different file never
-    // lands, and the grab used to count it as imported, which let the
-    // client cleanup delete a download that was still the only copy.
-    // Now the grab fails and the download stays in the client.
+    // A special whose S00Exx name is taken by a different file never lands. The
+    // grab fails and the download stays in the client, never counted as
+    // imported, which would let client cleanup delete the only copy.
     let second = import_second_special_over_first(b"ova-two").await;
     assert_eq!(second.state, "failed", "nothing landed, so the grab fails");
     assert!(
@@ -3898,9 +3706,8 @@ async fn run_once_fails_a_special_the_folder_already_holds_as_a_different_file()
 
 #[tokio::test]
 async fn run_once_fails_a_special_held_as_a_different_file_of_the_same_length() {
-    // `OVA` against the placed `ova`: same length, other bytes. The
-    // length-only check read it as already placed, so the grab counted
-    // as imported and client cleanup could delete the download.
+    // `OVA` against the placed `ova`: same length, other bytes. A length-only
+    // check would count it as placed.
     let second = import_second_special_over_first(b"OVA").await;
     assert_eq!(second.state, "failed", "nothing landed, so the grab fails");
     assert!(
@@ -3915,8 +3722,7 @@ async fn run_once_fails_a_special_held_as_a_different_file_of_the_same_length() 
 
 #[tokio::test]
 async fn run_once_counts_a_byte_identical_special_as_already_there() {
-    // The same bytes from another download (a second inode, so the
-    // hardlink check misses it) are the special already placed: the
+    // The same bytes from another inode are the special already placed: the
     // grab is done.
     let second = import_second_special_over_first(b"ova").await;
     assert_eq!(second.state, "imported");
@@ -4155,10 +3961,9 @@ async fn import_numbered_file_with_tags(
 
 #[tokio::test]
 async fn run_once_files_an_ambiguous_sequel_number_where_the_grab_put_it() {
-    // An 11-episode first season and a 13-episode sequel: `- 12` is
-    // either the sequel's E12 or absolute 12 (its E01). Auto-search
-    // grabbed it as E12; importing it as E01 went after the real E01
-    // and left E12 wanted, to be grabbed again.
+    // An 11-episode first season and a 13-episode sequel: `- 12` is either the
+    // sequel's E12 or absolute 12 (its E01). Auto-search grabbed it as E12, so
+    // it imports as E12 and leaves the real E01 alone.
     let (state, names, e01) = import_sequel_number(11, Some(13), 12, &[12], true).await;
     assert_eq!(state, "imported");
     assert!(
@@ -4172,12 +3977,12 @@ async fn run_once_files_an_ambiguous_sequel_number_where_the_grab_put_it() {
     );
 }
 
-/// #303: Steel Ball Run 2nd - 3rd STAGE, offset 1 from its split, ONA.
+/// Steel Ball Run 2nd - 3rd STAGE, offset 1 from its split, ONA.
 fn split_part() -> SequelShape {
     SequelShape {
         name: "Steel Ball Run",
         format: "ONA",
-        title_prefix: "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run",
+        title_prefix: "[Group] JoJo no Kimyou na Bouken: Steel Ball Run",
         offset_source: "split",
         video: None,
         title: None,
@@ -4209,10 +4014,9 @@ async fn run_once_never_files_an_earlier_part_number_into_a_split_part() {
 
 #[tokio::test]
 async fn run_once_imports_a_split_part_grab_recorded_before_its_offset() {
-    // A Search-page grab that auto-adds the series records the title's
-    // own number (`- 07` as `[7]`) before the refresh stores the split
-    // offset. The import reads the file as episode 6; the grab still owns
-    // it through its raw number.
+    // A Search-page grab that auto-adds the series records the title's own
+    // number (`- 07` as `[7]`) before the refresh stores the split. The file is
+    // episode 6, and the grab owns it through its raw number.
     let (state, names, _) = import_numbered_file(split_part(), 1, Some(11), 7, &[7], false).await;
     assert_eq!(state, "imported");
     assert!(
@@ -4223,9 +4027,9 @@ async fn run_once_imports_a_split_part_grab_recorded_before_its_offset() {
 
 #[tokio::test]
 async fn run_once_clears_the_tag_a_pre_split_grab_wrote_for_the_titles_number() {
-    // The same grab wrote a `grabbed` tag row for episode 7. The file is
-    // episode 6, so nothing fills that row; left alone it kept the real
-    // episode 7 off the Wanted page as "downloading" for good.
+    // The same grab wrote a `grabbed` tag row for episode 7. Nothing fills it,
+    // so it must be cleared, or the real episode 7 stays off Wanted as
+    // "downloading".
     let (state, names, _, still_grabbed) =
         import_numbered_file_with_tags(split_part(), 1, Some(11), 7, &[7], false, true).await;
     assert_eq!(state, "imported");
@@ -4241,12 +4045,12 @@ async fn run_once_clears_the_tag_a_pre_split_grab_wrote_for_the_titles_number() 
 
 #[tokio::test]
 async fn run_once_never_claims_a_stray_file_by_its_raw_number_under_a_split() {
-    // The grab is `- 03` for episode 2 (`[2]`, the series' own reading).
-    // A stray `- 02` beside it reads as episode 1; its raw 2 is in the
-    // list, which used to claim it and replace the real E01 with it.
+    // The grab is `- 03` for episode 2 (`[2]`, the series' reading). A stray `-
+    // 02` beside it reads as episode 1, and its raw 2 in the list must not
+    // claim it over the real E01.
     let (state, names, e01) = import_numbered_file(
         SequelShape {
-            stray: Some("[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 02 (1080p).mkv"),
+            stray: Some("[Group] JoJo no Kimyou na Bouken: Steel Ball Run - 02 (1080p).mkv"),
             ..split_part()
         },
         1,
@@ -4270,13 +4074,12 @@ async fn run_once_never_claims_a_stray_file_by_its_raw_number_under_a_split() {
 
 #[tokio::test]
 async fn run_once_reads_a_raw_list_of_a_split_part_by_its_raw_numbers_only() {
-    // A list recorded before the split was stored (`- 03` as `[3]`): the
-    // grab's own file is claimed through its raw 3 and filed as E02. The
-    // stray `- 04` beside it reads as episode 3, which is in the list
-    // too; counting both numberings claimed it and filed it as E03.
+    // A list recorded before the split was stored (`- 03` as `[3]`): the grab's
+    // own file is claimed through its raw 3 and filed as E02. The stray `- 04`
+    // reads as episode 3, also in the list, and must not be claimed.
     let (state, names, _) = import_numbered_file(
         SequelShape {
-            stray: Some("[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 04 (1080p).mkv"),
+            stray: Some("[Group] JoJo no Kimyou na Bouken: Steel Ball Run - 04 (1080p).mkv"),
             ..split_part()
         },
         1,
@@ -4405,15 +4208,15 @@ async fn run_once_reads_an_unnumbered_titles_list_in_the_series_numbering() {
 
 #[tokio::test]
 async fn run_once_reads_a_lone_unnumbered_file_by_the_claim_rule_under_either() {
-    // A TV sequel (offset 47) whose one video names no episode takes
-    // its span from the grab list; a list holding the title's absolute
-    // number (`[56]`, a grab from before the offset was stored) is still
-    // read through the claim rule: E09, not E56.
+    // A TV sequel (offset 47) whose one video names no episode takes its span
+    // from the grab list. A list holding the title's absolute number (`[56]`,
+    // from before the offset was stored) still reads through the claim rule:
+    // E09, not E56.
     let (state, names, _) = import_numbered_file(
         SequelShape {
             name: "Long Sequel",
             format: "TV",
-            title_prefix: "[SubsPlease] Long Sequel",
+            title_prefix: "[Group] Long Sequel",
             offset_source: "walk",
             video: Some("Long Sequel.mkv"),
             title: None,
@@ -4476,8 +4279,8 @@ async fn run_once_reads_a_title_claimed_number_past_the_series_as_absolute() {
 #[tokio::test]
 async fn a_regenerated_series_folder_is_never_another_series_folder() {
     // A legacy row with no folder, titled like a row that has one: the
-    // regenerated name was the other series' folder, so each one's scan
-    // read the other's files.
+    // regenerated name must not be the other series' folder, or each scan reads
+    // the other's files.
     let media_root = tempfile::TempDir::new().expect("media_root tempdir");
     let db = in_memory_pool().await;
     sqlx::query("INSERT INTO config (id, post_processing_enabled, media_root) VALUES (1, 1, ?)")

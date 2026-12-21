@@ -1,12 +1,9 @@
 //! First-run library step at `/setup/library`.
 //!
-//! `/setup` creates the account and sends the new user here. The step
-//! asks where finished episodes go and, optionally, for a Jellyfin
-//! server, and saving turns post-processing on. Post-processing is off
-//! by default, so a user who followed setup and the quick start used
-//! to get downloads that never reached the library. The step can be
-//! skipped (no media library yet); Settings → General holds the same
-//! options afterwards, and the page keeps working for a later visit.
+//! `/setup` sends the new user here to set the media root and,
+//! optionally, a media server. Saving turns post-processing on, which is
+//! off by default, so a user who follows setup gets imports. The step can
+//! be skipped, and Settings → General holds the same options later.
 
 use askama::Template;
 use axum::Form;
@@ -80,10 +77,9 @@ pub async fn setup_library_page(State(state): State<AppState>) -> Response {
     render(&cfg, None, false)
 }
 
-/// The media root must be a folder Ryokan can write to. Settings →
-/// General only warns, but here the user is following setup and a path
-/// that only exists on the host (the usual Docker mistake) would turn
-/// on post-processing that fails on every import.
+/// The media root must be a folder Ryokan can write to. Settings → General
+/// only warns, but here a path that exists only on the host (the usual
+/// Docker mistake) would turn on post-processing that fails every import.
 async fn check_media_root(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err(
@@ -106,8 +102,8 @@ async fn check_media_root(path: &str) -> Result<(), String> {
             "Ryokan can't find the folder {path}. In Docker this is a path inside the container, on a mounted volume."
         ));
     }
-    // A random name: the PID is always 1 in Docker, so a probe a crash
-    // left behind made `create_new` fail on every later attempt.
+    // A random name: the PID is always 1 in Docker, so a PID-named probe
+    // a crash left behind would fail `create_new` forever.
     let probe = root.join(format!(
         ".ryokan-write-test-{}",
         hex::encode(rand::random::<[u8; 8]>())
@@ -224,8 +220,8 @@ pub async fn setup_library_submit(
     )
     .await;
 
-    // Same media server side effect as the Integrations save: the live
-    // client is the tested one or none.
+    // Unlike the Connections save, the live client is the tested one or
+    // none: the address was just typed and the page says it failed.
     match JellyfinClient::from_config(&cfg) {
         None => *state.jellyfin.write().await = None,
         Some(client) => match client.test_connection().await {
@@ -357,8 +353,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_probe_left_by_a_crash_does_not_block_the_step() {
-        // The probe was named after the PID, which is always 1 in
-        // Docker, so a stranded one refused every later attempt.
+        // A PID-named probe (always 1 in Docker) left behind must not
+        // refuse later attempts.
         let (_db, state, cookie) = seeded().await;
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -379,8 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_settings_read_saves_nothing() {
-        // The read fell back to defaults and the save wrote them over
-        // the whole row.
+        // A failed config read must not save defaults over the row.
         let (db, state, cookie) = seeded().await;
         sqlx::query(
             "UPDATE config SET jellyfin_url = 'http://kept:8096', rss_interval_minutes = 'unreadable'",
@@ -433,7 +428,7 @@ mod tests {
         assert!(state.jellyfin.read().await.is_none(), "no untested client");
     }
 
-    /// #315: the Type select picks the server the URL and key belong to.
+    /// The Type select picks the server the URL and key belong to.
     #[tokio::test]
     async fn a_plex_server_is_saved_tested_and_shown_as_plex() {
         use wiremock::matchers::{header, method, path};

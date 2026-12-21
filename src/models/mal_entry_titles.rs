@@ -1,24 +1,17 @@
-//! #303 — The titles of a MAL entry that AniList split into several
-//! entries. Steel Ball Run's 1st STAGE (AniList 190327) and 2nd - 3rd
-//! STAGE (210482) are both MAL 61469, whose titles ("Steel Ball Run:
-//! JoJo no Kimyou na Bouken", "STEEL BALL RUN JoJo's Bizarre Adventure")
-//! neither AniList entry carries. Release groups follow the MAL entry,
-//! so these are the names their releases use.
+//! Titles of a MAL entry that AniList split into several entries. Release
+//! groups name releases after the MAL entry, whose titles no AniList part
+//! carries (Steel Ball Run's two AniList stages are both MAL 61469).
 //!
-//! One row per MAL id, shared by every part of the split. Written by
-//! the metadata refresh (`metadata_sync`) for a series that
-//! [`is_split_member`] says is one of the parts; read in one query by
-//! the RSS matcher ([`all`]).
+//! One row per MAL id, shared by every part of the split. Written by the
+//! metadata refresh for a series [`is_split_member`] accepts.
 
 use std::collections::{HashMap, HashSet};
 
 use sqlx::{Row, SqlitePool};
 
-/// Store `titles` for `mal_id`, replacing what was there and stamping
-/// `cached_at` now. Titles are trimmed; blank ones are dropped and later
-/// case-insensitive repeats are skipped, so the first spelling wins. A
-/// list with nothing left, or a non-positive MAL id, writes nothing and
-/// keeps the stored row.
+/// Replace the titles for `mal_id` and restamp `cached_at`. Titles are
+/// trimmed, blanks dropped, and the first spelling of a case-insensitive
+/// repeat wins. An empty result or a non-positive id keeps the stored row.
 pub async fn set(db: &SqlitePool, mal_id: i64, titles: &[String]) -> Result<(), sqlx::Error> {
     if mal_id <= 0 {
         return Ok(());
@@ -52,9 +45,8 @@ fn clean_titles(titles: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Every stored entry, keyed by MAL id. One query; a read error or a
-/// row whose JSON does not parse reads as nothing, since the titles
-/// only add matches.
+/// Every stored entry, keyed by MAL id. A read error or unparsable row
+/// reads as nothing, since the titles only add matches.
 pub async fn all(db: &SqlitePool) -> HashMap<i64, Vec<String>> {
     let rows = match sqlx::query("SELECT mal_id, titles_json FROM mal_entry_titles")
         .fetch_all(db)
@@ -76,9 +68,8 @@ pub async fn all(db: &SqlitePool) -> HashMap<i64, Vec<String>> {
         .collect()
 }
 
-/// Seconds since the row for `mal_id` was written; `None` when there is
-/// no row (or the read failed). A row whose stamp does not parse reads
-/// as `i64::MAX`, so it is due a refresh rather than fresh forever.
+/// Seconds since the row for `mal_id` was written, `None` with no row or
+/// a read error. An unparsable stamp reads as `i64::MAX` (due a refresh).
 pub async fn age_secs(db: &SqlitePool, mal_id: i64) -> Option<i64> {
     sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE( \
@@ -93,18 +84,14 @@ pub async fn age_secs(db: &SqlitePool, mal_id: i64) -> Option<i64> {
     .flatten()
 }
 
-/// `true` when the AniList entry `anilist_id` is one part of a MAL entry
-/// AniList split into several: its cached relations
-/// (`provider_relations_cache`, written by the metadata refresh) name
-/// another AniList entry carrying the same MAL id. Any relation type
-/// counts, since the first part sees the second as a SEQUEL and the
-/// second sees the first as a PREQUEL. A manga relation never counts:
-/// its `related_mal_id` is a MAL *manga* id, which can equal an anime id.
+/// `true` when AniList entry `anilist_id` is one part of a split MAL
+/// entry: its cached relations name another AniList entry with the same
+/// MAL id. Any relation type counts (the parts see each other as SEQUEL
+/// and PREQUEL). A manga relation never counts: its `related_mal_id` is a
+/// MAL manga id, which can equal an anime id.
 ///
-/// `false` for a MAL-fallback row (negative id: its relations are
-/// MAL's, which name no AniList entry), with no MAL id, and when the
-/// relations are not cached. A pure cache read, like
-/// `local_metadata::split_prior_episodes`.
+/// `false` for a MAL-fallback row (negative id), with no MAL id, or with
+/// no cached relations. A cache read only.
 pub async fn is_split_member(db: &SqlitePool, anilist_id: i64, mal_id: Option<i64>) -> bool {
     let Some(mal_id) = mal_id.filter(|m| *m > 0) else {
         return false;
@@ -221,10 +208,8 @@ mod tests {
         assert_eq!(all(&db).await.len(), 2);
     }
 
-    /// Steel Ball Run: 1st STAGE (190327) and 2nd - 3rd STAGE (210482)
-    /// are both MAL 61469. Each part's relations name the other with
-    /// that MAL id, as a SEQUEL from the first and a PREQUEL from the
-    /// second.
+    /// Steel Ball Run's 1st STAGE (190327) and 2nd - 3rd STAGE (210482)
+    /// are both MAL 61469.
     #[tokio::test]
     async fn both_parts_of_a_split_are_members() {
         let db = in_memory_pool().await;
@@ -241,10 +226,8 @@ mod tests {
         assert!(!is_split_member(&db, 210482, Some(0)).await);
     }
 
-    /// An ordinary sequel has its own MAL entry, so its relation carries
-    /// another MAL id. A MAL-fallback row's negative id and a MAL-sourced
-    /// relation (negative related id) never count, nor does a manga
-    /// whose MAL manga id happens to equal the anime's.
+    /// An ordinary sequel has its own MAL id. Negative ids and a manga
+    /// whose MAL manga id equals the anime's never count.
     #[tokio::test]
     async fn an_ordinary_sequel_and_a_mal_fallback_row_are_not_members() {
         let db = in_memory_pool().await;

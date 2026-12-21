@@ -1,18 +1,5 @@
-// Per-row deletes on the real `/settings` page (not a fixture).
-//
-// Each test seeds real rows, opens the tab, works the row's delete
-// form, and asserts on the DOM afterwards. This is the layer where
-// template-attribute drift, the `htmx:confirm` bridge in `base.js`,
-// and the swap itself all matter at once.
-//
-//   - Indexers: confirm-then-delete removes the row.
-//   - Indexers: cancel leaves the row alone (the "cancel silently
-//     submitted" bug fixed by the htmx:confirm bridge).
-//   - Download clients: deleting the default promotes the next row,
-//     and the badge shows it after a reload.
-//   - Custom formats: deleting the last one sends `HX-Refresh` so the
-//     empty-state call to action renders.
-//   - Groups: a direct delete with no confirm modal.
+// Per-row deletes on the real `/settings` page, where template attributes,
+// the `htmx:confirm` bridge in `base.js` and the swap all meet.
 
 import {
   test,
@@ -28,22 +15,17 @@ import {
 } from './harness.js';
 
 test('indexers_delete_confirm_removes_row', async ({ app, page }) => {
-  // Two indexers, so the test can also assert the survivor stays in
-  // the DOM. Without that, an over-broad `hx-target` (`closest div`
-  // swapping the whole grid) passes.
+  // Two indexers: the survivor catches an over-broad `hx-target`.
   await app.seed('indexer', { name: 'Phase1Test-IndexerA' });
   const survivor = await app.seed('indexer', { name: 'Phase1Test-IndexerSurvivor' });
 
   await page.goto('/settings?tab=indexers');
-  // The card grid renders the delete control as `.btn-icon-danger`.
   await page.locator('button[type="submit"].btn-icon-danger').first().waitFor({ state: 'attached' });
   await clickDeleteFor(page, 'Phase1Test-IndexerA');
   await waitForConfirmModal(page, 2000);
 
-  // The row form's `data-ryokan-confirm-*` attributes flow through
-  // `ryokanConfirmFromAttrs` in base.js into the modal's title and
-  // body. A wrong attribute name or modal element id would leave the
-  // default copy ("Confirm" / "Are you sure?") there instead.
+  // `data-ryokan-confirm-*` reaches the modal through
+  // `ryokanConfirmFromAttrs`; a typo leaves the default copy.
   await assertModalText(page, 'title', 'Delete indexer?');
   await assertModalText(page, 'body', 'Phase1Test-IndexerA');
 
@@ -53,13 +35,9 @@ test('indexers_delete_confirm_removes_row', async ({ app, page }) => {
   await assertDomContains(page, 'Phase1Test-IndexerSurvivor');
   await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=indexers`);
 
-  // The delete swapped `#indexer-section` (dialog included) by
-  // outerHTML, so the dialog on the page now is a new element. Nothing
-  // is bound to a dialog element: the controller in base.js listens on
-  // `document`, so the new one must close like the one it replaced
-  // (this used to need a re-bind from `htmx:after:swap`). Open the
-  // survivor's edit dialog, click the backdrop outside the box with a
-  // real pointer click, expect it to close.
+  // The delete replaced `#indexer-section`, dialog included. The dialog
+  // controller in base.js listens on `document`, so the new dialog must
+  // still close on a backdrop click.
   await page.locator(`[data-indexer-id="${survivor}"]`).first().click();
   await page.locator('#indexer-modal-body input[name="name"]').first().waitFor({ state: 'attached', timeout: 5000 });
   await page.locator('#indexer-modal').click({ position: { x: 5, y: 5 } });
@@ -77,15 +55,12 @@ test('indexers_delete_confirm_removes_row', async ({ app, page }) => {
 });
 
 test('indexers_delete_cancel_keeps_row', async ({ app, page }) => {
-  // The "cancel modal silently submitted" bug: htmx's submit listener
-  // fired before base.js's, so the request was already in flight when
-  // `preventDefault()` ran. Fixed by the `htmx:confirm` event bridge.
+  // Cancel must send nothing. A plain submit listener runs after htmx's
+  // and is too late to stop the request; the `htmx:confirm` bridge isn't.
   await app.seed('indexer', { name: 'Phase1Test-IndexerB' });
 
   await page.goto('/settings?tab=indexers');
-  // htmx has to be loaded before the cancel path means anything:
-  // without it there is no modal to cancel and the form submits
-  // natively, deleting the row.
+  // Without htmx there is no modal and the form submits natively.
   await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=indexers`);
 
   await clickDeleteFor(page, 'Phase1Test-IndexerB');
@@ -119,14 +94,10 @@ test('download_clients_delete_default_auto_promotes_next', async ({ app, page })
   await assertDomContains(page, 'Phase1Test-DcB');
   await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=downloads`);
 
-  // Reload to re-render the default badges: the card swap alone does
-  // not repaint sibling cards, so the promotion shows in the DOM only
-  // after a fresh page load.
+  // The card swap doesn't repaint sibling cards; reload to see the badge.
   await page.goto('/settings?tab=downloads');
 
-  // The DB check below confirms B's `is_default = 1`, but a template
-  // that stopped rendering the badge would pass it and still break the
-  // UI. The picker is `<article class="dc-card">`.
+  // The database check alone would pass a template that lost the badge.
   const badgeOnSurvivor = await exec(
     page,
     `const card = Array.from(document.querySelectorAll('article.dc-card'))
@@ -148,22 +119,19 @@ test('download_clients_delete_default_auto_promotes_next', async ({ app, page })
 });
 
 test('custom_formats_delete_last_triggers_hx_refresh', async ({ app, page }) => {
-  // Deleting the only Custom Format should send `HX-Refresh: true` so
-  // the empty-state call to action ("Install bundled defaults")
-  // renders. A per-row swap would leave an empty <tbody> with none.
+  // Deleting the last Custom Format sends `HX-Refresh: true` so the
+  // empty state ("Install bundled defaults") renders, not an empty tbody.
   await app.seed('custom_format', { name: 'Phase1Test-CfSolo' });
 
   await page.goto('/settings?tab=custom_formats');
-  // HX-Refresh navigates on purpose, so the stay-in-place URL check
-  // does not apply; just check htmx is loaded.
+  // HX-Refresh navigates, so only check htmx loaded.
   await assertHtmxLoaded(page);
 
   await clickDeleteFor(page, 'Phase1Test-CfSolo');
   await waitForConfirmModal(page, 2000);
 
-  // The per-CF delete form once used `data-ryokan-confirm-label`,
-  // which `ryokanConfirmFromAttrs` ignores in favor of
-  // `data-ryokan-confirm-yes`, so the button read the default "Yes".
+  // The yes label comes from `data-ryokan-confirm-yes`; any other name
+  // leaves the default "Yes".
   await assertModalText(page, 'yes', 'Delete');
 
   await page.locator('#ryokan-confirm-yes').click();
@@ -188,9 +156,7 @@ test('custom_formats_delete_last_triggers_hx_refresh', async ({ app, page }) => 
 });
 
 test('groups_delete_removes_row_directly', async ({ app, page }) => {
-  // Groups have no confirm modal on the row's delete form on purpose
-  // (the row is cheap to recreate). Click, htmx posts, the row swap
-  // removes the row.
+  // No confirm modal on purpose: a group is cheap to recreate.
   await app.seed('group', { name: 'Phase1Test-GroupDoomed' });
   await app.seed('group', { name: 'Phase1Test-GroupSurvivor' });
 

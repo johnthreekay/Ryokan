@@ -1,33 +1,22 @@
-//! TMDB-season resolution for the manual-import matcher (#122).
+//! Which entry of a franchise a season's files belong to, and their
+//! numbers in that entry's numbering, for the manual-import matcher.
 //!
-//! The AniList title search finds a franchise; this module decides
-//! which entry of it a season's files belong to, and what those files'
-//! episode numbers are in that entry's own numbering. It reads the
-//! anibridge mappings (`services::anibridge`, ID-only) which link every
-//! AniList entry to a TMDB show + season with episode ranges. That is
-//! the numbering a `Season 3` folder in a Jellyfin / Plex library uses,
-//! so `Show/Season 3/Show - 18.mkv` resolves by id rather than by how
-//! AniList happens to name the sequel (`II`, `3rd Season`, `San no
-//! Shou`).
+//! The anibridge mappings tie every AniList entry to a TMDB show, season
+//! and episode range, which is how a `Season 3` folder in a Jellyfin or
+//! Plex library numbers it. So `Show/Season 3/Show - 18.mkv` resolves by
+//! id, whatever AniList calls the sequel. The ranges also handle a TMDB
+//! season AniList splits in two (episodes 13 to 24 go to the second entry
+//! as 1 to 12) and an AniList entry TMDB splits across seasons (`S02E05`
+//! as its E17). Files no span covers keep their numbers and the search's
+//! pick.
 //!
-//! The ranges also fix a correctness gap the title-only path has: a
-//! TMDB season that AniList lists as two entries (split cours) sends
-//! episodes 13 to 24 to the second entry as its 1 to 12, and an AniList
-//! entry that TMDB splits across seasons takes `S02E05` as its E17.
-//! Files no span covers keep their parsed numbers and stay with the
-//! search's pick.
+//! [`apply_absolute_numbering`] handles a folder with no season and
+//! absolute numbers (`Jujutsu Kaisen - 55.mkv`): when the numbers run past
+//! the matched entry's count, it follows the TV `SEQUEL` chain and routes
+//! each file to the entry whose cumulative range holds it, renumbered.
 //!
-//! [`apply_absolute_numbering`] covers the other common library shape:
-//! a folder with no season at all and absolute episode numbers
-//! (`Jujutsu Kaisen - 55.mkv`). The title search lands on the first
-//! entry; when file numbers run past its episode count, the walk
-//! follows the TV `SEQUEL` chain from that entry (the same relation
-//! chain #30's `cumulative_prior_episodes` is built from, in the other
-//! direction) and routes each file to the entry whose cumulative range
-//! holds it, renumbered relative to that entry.
-//!
-//! Both run on the automatic pass only. A candidate the user picked, or
-//! a title they typed, is taken as given.
+//! Both run on the automatic pass only. A candidate the user picked, or a
+//! title they typed, is taken as given.
 
 use std::collections::BTreeMap;
 
@@ -66,11 +55,10 @@ async fn tmdb_show_for(group: &SeriesGroup) -> Option<i64> {
     None
 }
 
-/// Resolve `group` through the TMDB mapping. Returns the group(s) that
-/// replace it, in order: one per AniList entry the season's files map
-/// to (split cours make two), then the files no span covered under
-/// the search's original pick. A group the mapping can't help
-/// (no season, show unknown, nothing covered) comes back as it was.
+/// Resolve `group` through the TMDB mapping into the groups that replace
+/// it: one per AniList entry its files map to, then the uncovered files
+/// under the search's pick. A group the mapping can't help (no season,
+/// show unknown, nothing covered) comes back as it was.
 pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
     let Some(season) = group.tmdb_season else {
         return vec![group];
@@ -94,10 +82,9 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
     let mut mapped: BTreeMap<usize, Vec<CandidateFile>> = BTreeMap::new();
     let mut unmapped: Vec<CandidateFile> = Vec::new();
     for f in &group.files {
-        // Only a file of the group's own season is numbered in it. A
-        // special, or a file naming another season, shares the group
-        // (season 0, 1 and none are one key) and not the numbering: a
-        // special's `13` is no episode 13 of the season.
+        // Only a file of the group's own season takes its numbering. A
+        // special or another season's file shares the group key (season 0,
+        // 1 and none are one key) but a special's `13` is no episode 13.
         let of_this_season = !f.special && f.season.is_none_or(|s| s == season);
         match f
             .episode
@@ -118,10 +105,9 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
         return vec![group];
     }
 
-    // Every mapped entry needs a candidate to pick. Fetch the ones the
-    // title search left out; if AniList can't answer, keep the group
-    // as the search left it rather than renumber against the wrong
-    // entry.
+    // Fetch the mapped entries the title search left out. If AniList can't
+    // answer, keep the group as it was rather than renumber against the
+    // wrong entry.
     let mut candidates = group.candidates.clone();
     for idx in mapped.keys() {
         let al = order[*idx];
@@ -314,8 +300,7 @@ mod tests {
     async fn a_file_of_another_season_is_not_mapped_through_the_groups() {
         let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
         // TMDB s2: 1-12 are AniList 55, 13-24 are AniList 56. A special
-        // numbered 13 beside the season's files is no episode 13 of the
-        // season: it used to be renumbered into the second entry.
+        // numbered 13 stays out of the second entry.
         seed_tmdb_episode_spans_for_tests(&[(9, 2, 1, 12, 55, 1), (9, 2, 13, 24, 56, 1)]).await;
         let mut special = file(Some(13));
         special.season = Some(0);
@@ -415,15 +400,12 @@ mod tests {
     }
 }
 
-/// Longest sequel chain the absolute walk follows. Long-running
-/// franchises (Gintama, JoJo) are cut into a handful of AniList
-/// entries; eight hops covers every one with a plausible single
-/// absolute numbering.
+/// Longest sequel chain the absolute walk follows; enough for any
+/// franchise with a plausible single absolute numbering.
 pub const MAX_SEQUEL_HOPS: usize = 8;
 
-/// Forward chain from `start_id`: the entry itself, then each TV
-/// `SEQUEL` in turn, until an entry has none, a fetch fails, or the
-/// hop cap. Detail fetches memoize in AniList's `DETAIL_CACHE`.
+/// Forward chain from `start_id`: the entry, then each TV `SEQUEL`, until
+/// one has none, a fetch fails, or the hop cap.
 async fn sequel_chain(start_id: i64) -> Vec<AnimeEntry> {
     let mut chain: Vec<AnimeEntry> = Vec::new();
     let mut next = Some(start_id);
@@ -453,13 +435,12 @@ async fn sequel_chain(start_id: i64) -> Vec<AnimeEntry> {
     chain
 }
 
-/// Route absolute-numbered files along `chain` (first entry first).
-/// Returns `(chain index, files)` buckets in chain order, each file
-/// renumbered relative to its entry (`source_episode` keeps the
-/// absolute number when it changed), plus the files no entry holds:
-/// unnumbered ones and numbers past the chain's end. An entry with an
-/// unknown episode count (still airing) is open-ended and takes every
-/// remaining number.
+/// Route absolute-numbered files along `chain`. Returns `(chain index,
+/// files)` buckets in chain order, each file renumbered relative to its
+/// entry (`source_episode` keeps the absolute number when it changed),
+/// plus the files no entry holds (unnumbered, or past the chain's end).
+/// An entry with no known count is open-ended and takes every remaining
+/// number.
 pub fn route_absolute(
     files: &[CandidateFile],
     chain: &[AnimeEntry],
@@ -503,10 +484,9 @@ pub fn route_absolute(
     (buckets.into_iter().collect(), leftovers)
 }
 
-/// Resolve absolute numbering for a group with no season whose file
-/// numbers run past the matched entry's episode count. Groups the
-/// TMDB mapping already shaped, groups with a season, and groups
-/// whose numbers fit the entry come back unchanged.
+/// Resolve absolute numbering for a seasonless group whose numbers run
+/// past the matched entry's count. Groups the TMDB mapping shaped, groups
+/// with a season, and groups that fit come back unchanged.
 pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
     if group.tmdb_season.is_some() || group.resolved_by_id {
         return vec![group];
@@ -617,7 +597,7 @@ mod absolute_tests {
 
     #[test]
     fn routes_absolute_numbers_along_the_chain() {
-        // JJK: S1 24, S2 23, S3 24 (the motivating case for #30).
+        // JJK: S1 24, S2 23, S3 24.
         let chain = vec![entry(1, Some(24)), entry(2, Some(23)), entry(3, Some(24))];
         let files = vec![
             file(Some(10)),
@@ -684,8 +664,7 @@ mod absolute_tests {
             search_results: Vec::new(),
             monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         };
-        // Fits: no fetch, no change (a fetch here would hit the
-        // network, so this doubles as a guard on the trigger).
+        // Fits: no change, and no fetch (which would hit the network).
         let out = apply_absolute_numbering(g.clone()).await;
         assert_eq!(out.len(), 1);
         assert!(out[0].mapping_note.is_none());

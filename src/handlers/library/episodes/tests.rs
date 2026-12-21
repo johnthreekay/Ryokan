@@ -5,54 +5,40 @@ use crate::services::download_client::test_helpers;
 use crate::test_support;
 use std::sync::Arc;
 
-/// `remove_hardlinks_with_inode` finds a hardlink anywhere under
-/// `root` (depth-limited) and removes it. Verifies the actual
-/// SAB-source-cleanup path: in hardlink import mode the
-/// media-side and SAB-side files share an inode, so given the
-/// inode of one we can locate and remove the other under SAB's
-/// content_path even when SAB's reported `storage` field is
-/// the parent complete dir (the user's reproducible bug).
+/// In hardlink mode the library and SABnzbd files share an inode, so the
+/// source is found under the job's folder whatever SAB's `storage` says.
 #[cfg(unix)]
 #[tokio::test]
 async fn remove_hardlinks_with_inode_finds_link_in_subdirectory() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
-    // Simulate SAB's complete dir + per-job subfolder shape that
-    // SAB's `del_files=1` guard refuses to descend into.
-    let job_dir = root.join("[Erai-raws].One.Piece-1159.HEVC");
+    // SAB's complete dir with a per-job subfolder.
+    let job_dir = root.join("[Group].One.Piece-1159.HEVC");
     std::fs::create_dir(&job_dir).unwrap();
-    let source = job_dir.join("[Erai-raws].One.Piece-1159.HEVC.mkv");
+    let source = job_dir.join("[Group].One.Piece-1159.HEVC.mkv");
     std::fs::write(&source, b"fake mkv contents").unwrap();
-    // Media-side hardlink — same inode. Lives outside `root` so
-    // it's not in scope for the cleanup pass.
+    // The library hardlink, outside `root`.
     let media_dir = tmp.path().join("media");
     std::fs::create_dir(&media_dir).unwrap();
     let media = media_dir.join("ONE PIECE - S01E1159.mkv");
     std::fs::hard_link(&source, &media).unwrap();
 
-    // Capture the shared inode via the media side (the realistic
-    // call shape — caller has the media file's inode pre-deletion).
+    // Production order: take the inode, delete the library file, then walk.
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(&media).unwrap();
     let inode = (meta.dev(), meta.ino());
-    // Remove the media side first (mirrors the production order:
-    // delete media file, then walk SAB content_path for the
-    // surviving hardlink).
     std::fs::remove_file(&media).unwrap();
 
     let removed = remove_hardlinks_with_inode(root, inode).await;
     assert_eq!(removed.len(), 1, "expected one source hardlink removed");
     assert_eq!(removed[0], source);
     assert!(!source.exists(), "source file must be gone");
-    // Job subdir cleaned up (became empty after file removal).
     assert!(!job_dir.exists(), "empty job dir must be cleaned");
-    // Root preserved — never rmdir the user's complete dir.
+    // Never rmdir the complete dir itself.
     assert!(root.exists(), "root must not be touched");
 }
 
-/// Inode mismatch (copy-mode imports — different inodes) means
-/// the helper finds nothing and removes nothing. The client's
-/// own `delete(hash, true)` is the cleanup path for copy-mode.
+/// A copy import has different inodes: nothing is found or removed.
 #[cfg(unix)]
 #[tokio::test]
 async fn remove_hardlinks_with_inode_skips_when_inode_does_not_match() {
@@ -61,8 +47,6 @@ async fn remove_hardlinks_with_inode_skips_when_inode_does_not_match() {
     let source = root.join("show.mkv");
     std::fs::write(&source, b"contents").unwrap();
 
-    // Pick an inode that very likely doesn't match anything in
-    // tmp (max u64 sentinel — real inodes are never this).
     let removed = remove_hardlinks_with_inode(root, (u64::MAX, u64::MAX)).await;
     assert!(removed.is_empty());
     assert!(source.exists(), "non-matching files must survive");
@@ -79,11 +63,8 @@ async fn remove_hardlinks_with_inode_skips_when_inode_does_not_match() {
     );
 }
 
-/// `remove_stamped_source_paths` removes the exact paths recorded
-/// at import time and prunes the immediate parent dir (the SAB
-/// job folder) if it became empty. Mode-agnostic — works for
-/// hardlink, copy, or move imports (move's source already gone,
-/// paths just no-op).
+/// Removes the stamped paths and prunes their parent (the job folder) once
+/// empty.
 #[tokio::test]
 async fn remove_stamped_source_paths_removes_files_and_immediate_parent() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -99,21 +80,15 @@ async fn remove_stamped_source_paths_removes_files_and_immediate_parent() {
     assert_eq!(removed.len(), 2);
     assert!(!f1.exists());
     assert!(!f2.exists());
-    // Job folder (immediate parent of the removed files) cleaned.
     assert!(!job_dir.exists(), "empty job dir should be pruned");
-    // Tempdir itself (the would-be `complete/` root) preserved.
     assert!(tmp.path().exists(), "tempdir root must NOT be pruned");
 }
 
-/// **Regression guard for the "deletes the whole complete dir"
-/// bug.** When the SAB complete dir contains exactly one job and
-/// we remove that job, the prune logic must NOT ascend into
-/// removing the complete dir itself. Earlier versions walked up
-/// unbounded and trashed the whole download tree.
+/// With one job in the complete dir, pruning stops at the job folder and
+/// never removes the complete dir.
 #[tokio::test]
 async fn remove_stamped_source_paths_does_not_ascend_above_one_level() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    // Mirror the user-reported shape:
     // <tmp>/complete/[job-folder]/file.mkv
     let complete = tmp.path().join("complete");
     let job = complete.join("[job-folder]");
@@ -126,17 +101,13 @@ async fn remove_stamped_source_paths_does_not_ascend_above_one_level() {
     assert_eq!(removed.len(), 1);
     assert!(!f.exists(), "stamped file removed");
     assert!(!job.exists(), "empty job folder cleaned (one level up)");
-    // CRITICAL: the configured complete dir survives even though
-    // it's now empty. Earlier unbounded walk would rmdir this.
     assert!(
         complete.exists(),
         "complete dir must NOT be rmdir'd just because the only job inside it was cleared"
     );
 }
 
-/// Missing source files (move-mode imports — source already
-/// renamed away) don't error out. The helper just records nothing
-/// removed and the caller continues.
+/// A move import's sources are already gone: nothing removed, no error.
 #[tokio::test]
 async fn remove_stamped_source_paths_silently_skips_missing_files() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -145,9 +116,7 @@ async fn remove_stamped_source_paths_silently_skips_missing_files() {
     assert!(removed.is_empty());
 }
 
-/// Non-empty parent dir is preserved — we only prune dirs that
-/// became empty as a result of OUR removal. Other unrelated files
-/// in a shared dir aren't touched.
+/// A parent dir with other files in it is kept.
 #[tokio::test]
 async fn remove_stamped_source_paths_preserves_non_empty_parent() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -166,21 +135,8 @@ async fn remove_stamped_source_paths_preserves_non_empty_parent() {
     assert!(dir.exists(), "non-empty parent must not be pruned");
 }
 
-/// D2+D3 live integration test: cancelling a pending grab for an
-/// episode must delete the torrent from the active download
-/// client AND clear the grab state in the DB. Covers both the
-/// blocklist (D2) and episode-removal (D3) call paths — they
-/// share this same "delete in-flight grab and clean up state"
-/// trait surface. The blocklist-specific path (`mark_episode_failed`)
-/// additionally kicks off an auto-search re-run which requires
-/// live AniList + Nyaa and is outside the scope of this trait-
-/// boundary test.
-///
-/// Flow:
-/// 1. Seed DB: series + pending grab_torrents row for episode 1.
-/// 2. Upload synthetic torrent to qBit with matching hash.
-/// 3. Call `cancel_pending_episode(anilist_id, 1)`.
-/// 4. Assert torrent deleted from qBit.
+/// Live: cancelling a pending grab deletes the torrent from qBittorrent.
+/// Mark failed's search needs AniList and Nyaa and is not covered.
 #[tokio::test]
 #[ignore = "requires live qBit + transmission-create"]
 async fn d2_d3_cancel_pending_deletes_from_client() {
@@ -203,10 +159,7 @@ async fn d2_d3_cancel_pending_deletes_from_client() {
         Arc::new(QbitClient::new(base_url, "admin", &pass, category));
     let state = test_support::build_test_app_state(pool.clone(), Some(qbit.clone()));
 
-    // Seed: series + pending grab for episode 1. The
-    // `seed_grabbed_torrent` helper writes state='pending' and
-    // episode_numbers='[1]' by default — matches what the
-    // handler looks up.
+    // `seed_grabbed_torrent` writes a `pending` row for episode 1.
     let anilist_id: i64 = 54321;
     let series_id = test_support::seed_series(&pool, anilist_id, "D2/D3 Test Series").await;
     crate::test_support::seed_grabbed_torrent(&pool, series_id, &hash, "d2-d3-test.torrent", &[1])
@@ -217,7 +170,6 @@ async fn d2_d3_cancel_pending_deletes_from_client() {
         "precondition: 1 grab seeded"
     );
 
-    // Exercise: cancel the pending grab for episode 1.
     let (status, body) = cancel_pending_episode(
         axum::extract::State(state.clone()),
         axum::extract::Path((anilist_id, 1)),
@@ -231,7 +183,6 @@ async fn d2_d3_cancel_pending_deletes_from_client() {
         body.0
     );
 
-    // Assert: torrent deleted from qBit.
     let check_client = QbitClient::new(base_url, "admin", &pass, category);
     let list = check_client
         .list_scoped()
@@ -244,14 +195,7 @@ async fn d2_d3_cancel_pending_deletes_from_client() {
     eprintln!("D2/D3 integration verified");
 }
 
-// ─── CI-gated episode-handler coverage ────────────────
-//
-// Directly-called handler tests that don't need a live
-// download client. Complements the env-gated d1/d2/d3 tests
-// above; those prove the client-backed paths, these prove the
-// DB-only paths that run whenever the client isn't involved
-// (404 on unknown series, grab-history pass-through,
-// resolve_tracked_series lookup semantics).
+// Handler tests that need no download client: the DB-only paths.
 mod episodes_ci {
     use super::super::*;
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
@@ -259,7 +203,7 @@ mod episodes_ci {
     use axum::http::StatusCode;
     use axum::response::Json as AxumJson;
 
-    // ─── get_episode_grab_history ────────────────────────────
+    // get_episode_grab_history
 
     #[tokio::test]
     async fn get_episode_grab_history_returns_empty_for_series_without_grabs() {
@@ -275,10 +219,8 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn get_episode_grab_history_rejects_untracked_series_with_400() {
-        // Series not in library → 400, not a silent empty list.
-        // Caller expects a clear "you asked about a series I
-        // don't track" signal rather than a success-with-zero-
-        // rows that might be mistaken for "no grabs yet."
+        // An untracked series is a 400, not an empty list that reads as
+        // "no grabs yet".
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let err = get_episode_grab_history(State(state), Path((99_999, 1)))
@@ -290,20 +232,12 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn get_episode_grab_history_accepts_internal_id_and_anilist_id_equivalently() {
-        // The path parameter can be either an AniList id or an
-        // internal series id — resolve_tracked_series handles
-        // both. Pin dual-lookup PARITY by seeding a real grab
-        // row and asserting that both paths return it. Without
-        // the seed, an empty-history-for-both result would only
-        // prove the internal-id branch doesn't reject — it
-        // wouldn't catch a regression that routed the two ids
-        // to different series.
+        // The id may be AniList or internal. A seeded row proves both
+        // resolve to the same series, not merely that neither rejects.
         let db = in_memory_pool().await;
         let anilist_id: i64 = 101;
         let series_id = seed_series(&db, anilist_id, "Show").await;
-        // Raw SQL insert — bypasses episode_tags::record_grab's
-        // ClassificationResult plumbing since we only care that
-        // the row round-trips through the handler's resolver.
+        // Raw insert: only the round trip through the resolver matters.
         sqlx::query(
             "INSERT INTO episode_grab_history \
              (series_id, episode_number, quality_tag, release_title, release_group) \
@@ -333,8 +267,6 @@ mod episodes_ci {
             1,
             "internal-id lookup must return the seeded grab"
         );
-        // Parity: both paths resolve to the same series, so they
-        // return the same row (same release_title + quality_tag).
         assert_eq!(via_al[0].release_title, via_internal[0].release_title);
         assert_eq!(via_al[0].quality_tag, via_internal[0].quality_tag);
         assert_eq!(
@@ -343,25 +275,14 @@ mod episodes_ci {
         );
     }
 
-    // ─── delete_episode_file (no-client path) ─────────────────
+    // delete_episode_file, no client
 
     #[tokio::test]
     async fn delete_episode_file_on_unknown_series_returns_error_status() {
-        // `delete_episode_file` returns `Response` (the htmx-aware
-        // body shape: htmx path emits empty body + `HX-Trigger`,
-        // non-htmx path emits the JSON `{ok, message}` shape). The
-        // specific status depends on the resolve path: in an
-        // offline test env, `resolve_series_context` fails before
-        // reaching the "series not in library" branch (AniList
-        // unreachable → 502). Either way, the handler must emit a
-        // 4xx/5xx with a structured body so the UI can show the
-        // reason; silently succeeding on an unknown id would delete
-        // phantom files.
-        //
-        // We exercise the non-htmx path here because it preserves a
-        // JSON body we can parse for the structured-error contract;
-        // the htmx path is empty-body-by-design and is covered by
-        // the trigger-payload assertions below.
+        // Offline, `resolve_series_context` fails before the "not in
+        // library" branch (502). Either way the answer must be an error
+        // with a structured body: success on an unknown id would be a
+        // phantom delete. The non-htmx path gives JSON to check.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let resp = delete_episode_file(State(state), HxRequest(false), Path((99_999, 1))).await;
@@ -380,14 +301,8 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn delete_episode_file_htmx_path_emits_empty_body_with_trigger() {
-        // Companion to the assertion above: the htmx path
-        // (`HxRequest(true)`) replaces the JSON body with an
-        // `HX-Trigger` header carrying the structured payload
-        // (`ryokan-episode-deleted` event with `ok`, `episode_number`,
-        // `message`). The frontend listener in `static/js/series.js`
-        // keys off this event for the toast + row update. Empty body
-        // is load-bearing — the modal footer button row would reflow
-        // for any text-bearing response.
+        // The htmx path: an empty body (the modal footer would reflow
+        // around text) and the payload in `HX-Trigger`.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let resp = delete_episode_file(State(state), HxRequest(true), Path((99_999, 1))).await;
@@ -413,24 +328,8 @@ mod episodes_ci {
         assert!(bytes.is_empty(), "htmx response body must be empty");
     }
 
-    // `series_episodes_json` + `mark_episode_failed` are
-    // deliberately not covered here: both call
-    // `resolve_series_context` which unconditionally consults
-    // AniList + metadata_cache on the first miss, so exercising
-    // them from a cold in-memory DB just hits AniList. Covering
-    // them requires either wiremock'ing the AniList client
-    // (punted with the rest of the HTTP-backed provider
-    // tests) or seeding the provider_metadata_cache table,
-    // which is a separate plan item.
-
-    // ─── cancel_pending_episode (DB-only paths) ─────────────────
-    //
-    // The full happy-path test (`d2_d3_cancel_pending_deletes_from_client`
-    // above) is `#[ignore]`d on a live qBit. These cover the DB-only
-    // branches that don't need a download client — important
-    // because the handler routes through `state.resolve_grab_client`
-    // which returns `None` when no client is configured, and the
-    // delete still needs to flip the grab's state to `removed`.
+    // cancel_pending_episode, DB-only paths. The live-client case is
+    // `d2_d3_cancel_pending_deletes_from_client`.
 
     #[tokio::test]
     async fn cancel_pending_episode_returns_400_for_unknown_series() {
@@ -477,22 +376,15 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn cancel_pending_episode_flips_grab_state_to_removed_when_no_client() {
-        // Without a configured download client,
-        // `resolve_grab_client` returns None and the handler skips
-        // the client.delete call. The DB-side state flip
-        // (mark_removed) must STILL run so the upgrade sweep
-        // doesn't see this as a still-pending grab and re-grab on
-        // its next cycle. Pin that contract.
+        // With no client nothing can be deleted, but the grab must still
+        // become `removed` so the upgrade sweep doesn't grab it again.
         let db = in_memory_pool().await;
         let anilist_id: i64 = 300;
         let series_id = seed_series(&db, anilist_id, "Cancel-no-client").await;
         let test_hash = "deadbeef00000000000000000000000000000000";
-        // `seed_grabbed_torrent` returns the grab id via
-        // `last_insert_rowid()`, which is connection-local in
-        // sqlx's SQLite pool — under contention it can come back
-        // from a different connection than the INSERT and read 0.
-        // Look the row up by hash instead so the test is
-        // deterministic across connection-pool churn.
+        // `seed_grabbed_torrent`'s id comes from `last_insert_rowid()`,
+        // which can read 0 on another pooled connection, so look the row
+        // up by hash.
         let _ = crate::test_support::seed_grabbed_torrent(
             &db,
             series_id,
@@ -529,16 +421,13 @@ mod episodes_ci {
         );
     }
 
-    // ─── episode_download_progress (DB-only) ────────────────────
+    // episode_download_progress, DB-only
 
     #[tokio::test]
     async fn episode_download_progress_returns_400_for_unknown_series() {
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
-        // Avoid `.expect_err` since the Ok branch's
-        // `Json<Vec<EpisodeProgress>>` doesn't derive Debug. A
-        // plain match dodges the Debug bound and reads cleaner
-        // for a binary status assertion.
+        // A match, since the Ok type doesn't derive Debug for `expect_err`.
         match episode_download_progress(State(state), Path(99_999)).await {
             Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
             Ok(_) => panic!("unknown series must return Err, not Ok"),
@@ -560,17 +449,9 @@ mod episodes_ci {
         );
     }
 
-    // ─── series_episodes_json + mark_episode_failed (cache-seeded) ──
-    //
-    // These two handlers gate on `resolve_series_context`, which on a
-    // cold DB falls through to a live AniList request. Pre-seeding
-    // `series_metadata_cache` short-circuits the resolver at line 263
-    // of `handlers/library/reconcile.rs` — `cached.is_fresh = true`
-    // returns immediately without any network. Without these tests
-    // both handlers stayed dark in coverage; with them, the happy path
-    // through `series_episodes_json` (which renders an episode list
-    // from cached AnimeDetail + on-disk file walk) plus the early-
-    // error branches of `mark_episode_failed` are pinned.
+    // series_episodes_json and mark_episode_failed: a seeded
+    // `series_metadata_cache` row lets the resolver answer without the
+    // network.
 
     fn detail_fixture(id: i64, romaji: &str) -> crate::services::anilist::AnimeDetail {
         crate::services::anilist::AnimeDetail {
@@ -606,12 +487,7 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn series_episodes_json_returns_episodes_from_cached_metadata() {
-        // Cache hit → resolver returns immediately, build_episodes
-        // synthesizes one Episode row per episodes count, JSON
-        // round-trips clean. Pins both the resolver short-circuit
-        // and the basic build_episodes plumbing — a refactor that
-        // dropped `episodes` from the response (or returned nested
-        // JSON shape) would surface here as a count mismatch.
+        // A cache hit gives one row per `episodes` count.
         let db = in_memory_pool().await;
         let anilist_id: i64 = 500;
         let series_id = seed_series(&db, anilist_id, "Cached Show").await;
@@ -634,30 +510,16 @@ mod episodes_ci {
             3,
             "build_episodes must synthesize one Episode row per `episodes` count"
         );
-        // Episode numbers are 1..=ep_count and contiguous. The
-        // template renders newest-first so build_episodes returns
-        // them descending — pin both ends to catch a future sort
-        // direction flip.
+        // Newest first, as the template renders them.
         assert_eq!(episodes[0].number, 3);
         assert_eq!(episodes[2].number, 1);
     }
 
     #[tokio::test]
     async fn mark_episode_failed_returns_400_when_series_not_in_library() {
-        // No `series` row + no metadata cache + no live AniList →
-        // `resolve_series_context` returns Err (502 in the handler).
-        // Path is therefore: `request_id=99999` → resolver fails at
-        // network step → handler returns 502, NOT 400. Pin the
-        // actual outcome so a refactor that flipped the error
-        // mapping (the file is full of similar error-mapping
-        // chains) gets caught.
-        //
-        // Why not 400: the handler's 400 branch fires when
-        // `resolve_series_context` returns Ok with `tracked_row =
-        // None` — a known-bad provider id where AL had a "found
-        // no series" answer. Network failure produces a 502
-        // because we couldn't tell whether the series exists at
-        // all, only that we couldn't ask.
+        // No row, no cache, no AniList: the resolver fails, a 502. A 400
+        // needs the resolver to answer with no tracked row. Either is an
+        // error; Ok would be wrong.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let result = mark_episode_failed(
@@ -682,15 +544,8 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn mark_episode_failed_returns_500_when_history_id_does_not_exist() {
-        // Series is tracked + metadata cached → resolver succeeds.
-        // `mark_grab_failed` then queries `episode_grab_history`
-        // by id; an unknown id maps to `sqlx::Error::RowNotFound`
-        // which the handler maps to 500. Pin the contract: a
-        // refactor that swallowed the model error and returned
-        // an empty AutoSearchReport would silently report
-        // "no upgrades found" instead of surfacing the bad
-        // history_id, leaving the user confused why their
-        // mark-failed click did nothing.
+        // An unknown history id is a 500 with the model's error, not an
+        // empty report that reads as "nothing found".
         let db = in_memory_pool().await;
         let anilist_id: i64 = 501;
         let series_id = seed_series(&db, anilist_id, "Tracked With Cache").await;
@@ -726,17 +581,12 @@ mod episodes_ci {
         }
     }
 
-    // ─── episode_download_progress: pending grab + no clients ────────
+    // episode_download_progress, pending grab and no clients
 
     #[tokio::test]
     async fn episode_download_progress_returns_empty_when_pool_has_no_clients() {
-        // The handler's "no configured clients" branch (line 1089
-        // of mod.rs) returns an empty Vec rather than 500 when there
-        // are pending grabs but no `DownloadClient` to query. The
-        // poll runs every 5s on the series page; a 500 here would
-        // spam the console and the rendering loop. Companion to
-        // `episode_download_progress_returns_empty_for_tracked_series_with_no_pending_grabs`,
-        // which covers the other empty branch (no pending grabs).
+        // With pending grabs but no client to ask, an empty list, not a
+        // 500: the page polls this every 5 s.
         let db = in_memory_pool().await;
         let anilist_id: i64 = 502;
         let series_id = seed_series(&db, anilist_id, "Pending No Client").await;
@@ -748,9 +598,7 @@ mod episodes_ci {
             &[3],
         )
         .await;
-        // build_test_app_state(db, None) constructs an empty
-        // download_clients pool, so the handler's pool.clients
-        // .is_empty() branch fires.
+        // No client argument: an empty pool.
         let state = build_test_app_state(db, None);
 
         let result = episode_download_progress(State(state), Path(anilist_id)).await;
@@ -763,14 +611,8 @@ mod episodes_ci {
 
     #[test]
     fn episode_progress_wire_shape_carries_both_state_fields() {
-        // The series-page download-progress poller (series.js)
-        // keys off `state_kind` for the "Importing…" transition
-        // check (kind starts with "seeding" → torrent finished).
-        // The client-native `state` string is kept for debug
-        // tooling only. Regression for the PR that added
-        // state_kind: a silent `#[serde(skip)]` or rename would
-        // leave `isComplete` always false and the progress bar
-        // stuck at 100% forever.
+        // `series.js` reads `state_kind` for the "Importing…" step
+        // (`isComplete`); skipped or renamed, the bar would stick at 100%.
         let p = super::super::EpisodeProgress {
             episode: 5,
             progress: 1.0,
@@ -790,7 +632,7 @@ mod episodes_ci {
         assert_eq!(v["seeding_done"], false);
     }
 
-    // ─── episode_download_progress: imported grab still in the client ─
+    // episode_download_progress, imported grab still in the client
 
     /// A client that reports a fixed list of items.
     struct ListingClient(Vec<crate::services::download_client::DownloadItem>);
@@ -938,9 +780,7 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn a_failed_client_listing_leaves_its_grabs_pending() {
-        // The poll used to read a failed `list_scoped` as an empty one,
-        // so a series page open while qBittorrent restarted marked every
-        // grab on it removed and the downloads were never imported.
+        // A failed listing (qBittorrent restarting) is not an empty one.
         let db = in_memory_pool().await;
         let anilist_id: i64 = 504;
         let series_id = seed_series(&db, anilist_id, "Client Restarting").await;
@@ -1011,10 +851,8 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn a_client_that_never_answers_leaves_its_grabs_pending_and_the_rest_report() {
-        // Each client's listing had no limit of its own, so a hung
-        // client held the poll for its own 10 to 30 second timeout. Cut
-        // off, it must count as a failed listing: its grab stays
-        // pending, never marked removed for being slow.
+        // A hung client is cut off at the limit and counts as a failed
+        // listing: its grab stays pending, and the other client reports.
         use crate::services::download_client::DownloadItemState;
         let db = in_memory_pool().await;
         let anilist_id: i64 = 509;
@@ -1078,8 +916,7 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn a_grab_missing_from_a_listing_that_came_back_is_removed() {
-        // The other half: the client answered and the torrent isn't in
-        // it, so the user deleted it there.
+        // The client answered without the torrent: the user deleted it.
         let db = in_memory_pool().await;
         let anilist_id: i64 = 505;
         let series_id = seed_series(&db, anilist_id, "Deleted In Client").await;
@@ -1188,10 +1025,8 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn progress_asks_no_client_when_only_other_series_have_grabs() {
-        // The series page polls this on every view. Grabs of other
-        // series (pending or still seeding, unstamped so they could be
-        // anywhere) used to have every client listed before the
-        // handler noticed none of them were this series'.
+        // The page polls this on every view: other series' grabs, even
+        // unstamped ones that could be anywhere, cost no client listing.
         let db = in_memory_pool().await;
         let anilist_id: i64 = 506;
         let _ = seed_series(&db, anilist_id, "Nothing Downloading").await;
@@ -1274,16 +1109,11 @@ mod episodes_ci {
 
     #[tokio::test]
     async fn episode_download_progress_reports_imported_grabs_still_in_the_client() {
-        // The series page shows SEEDING / PAUSED after the quality tag
-        // of an imported episode whose torrent is still in the client,
-        // and "Paused · 42%" on a paused download. Both come out of the
-        // same endpoint: imported rows carry `imported: true` and the
-        // client's `seeding_done`, pending rows `imported: false`. An
-        // imported grab whose item is gone from every client is not
-        // reported at all (the finished-seed sweep owns that stamp),
-        // and a pending row for the same episode as an imported one
-        // comes *after* it, so the poller's episode map keeps the
-        // download in flight.
+        // Imported rows carry `imported: true` and the client's
+        // `seeding_done` (SEEDING / PAUSED after the quality tag), pending
+        // rows `imported: false`. An item gone from every client is not
+        // reported, and a pending row for the same episode comes after the
+        // imported one so the poller's episode map keeps the download.
         use crate::services::download_client::DownloadItemState;
         let db = in_memory_pool().await;
         let anilist_id: i64 = 503;
@@ -1342,29 +1172,13 @@ mod episodes_ci {
     }
 }
 
-// ─── End-to-end: cancel-pending against a wiremocked SAB client ────
-//
-// CI-runnable companion to the env-gated `d2_d3_cancel_pending_deletes_from_client`
-// (which only runs against a live qBit). Pins the full handler →
-// `resolve_grab_client` → `SabClient::delete` → SAB-API path against
-// a mock SAB server, with two specific regressions guarded:
-//
-//   1. The 2026-05-03 "Cancel Pending isn't removing in-flight SAB
-//      jobs" report. Earlier impl tried `mode=history&name=delete`
-//      first, hit SAB's phantom-true response shape (history's
-//      `_api_history_delete` calls `report()` regardless of whether
-//      the nzo_id was found), returned Ok without ever touching
-//      queue, marked the grab removed in the DB, and SAB happily
-//      kept downloading. Pinned via `expect(0)` on the history
-//      mock — a regression to history-first would fail this test
-//      even if the wire-format pin in the SAB wiremock_tests still
-//      passed.
-//   2. The handler's `resolve_grab_client` correctly routing to a
-//      stamped `download_client_id`. A future refactor that drops
-//      the stamped-id path (e.g. always falls through to the
-//      hash-shape SAB heuristic) would still work for SAB nzo_ids
-//      but would break for any client whose hashes aren't
-//      identifiable. Test seeds the grab with a stamped client_id.
+// cancel-pending against a mocked SABnzbd, through `resolve_grab_client`
+// and `SabClient::delete`. It pins two things. The queue delete comes
+// first: SAB's history delete answers `status: true` whether or not it
+// found the nzo_id, so history-first marked the grab removed while the
+// queue job kept downloading (the history mock's `expect(0)` catches
+// it). And routing goes by the stamped `download_client_id`, not only
+// the nzo_id shape, which other clients' hashes don't have.
 mod cancel_pending_sab_e2e {
     use super::super::cancel_pending_episode;
     use crate::services::download_client::DownloadClient;
@@ -1379,18 +1193,9 @@ mod cancel_pending_sab_e2e {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Single-connection in-memory pool. The shared
-    /// `test_support::in_memory_pool` builds a default `SqlitePool`
-    /// which can hold multiple connections to `:memory:` — and each
-    /// `:memory:` connection has its OWN database, so a row inserted
-    /// via connection A is invisible to connection B. Most tests in
-    /// the codebase happen to land all their queries on a single
-    /// connection by luck, but this test fans out across the seed
-    /// path, the handler's resolve+delete path, and a post-condition
-    /// read — that's enough connection churn to flake (`RowNotFound`
-    /// when the post-cancel grab-state read landed on a different
-    /// connection than the seed). Pinning `max_connections=1` keeps
-    /// every query on the same physical DB.
+    /// One connection: each `:memory:` connection is its own database, and
+    /// this test's seed, handler and read-back can land on different ones
+    /// in the shared pool (`RowNotFound`).
     async fn single_connection_in_memory_pool() -> SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -1403,16 +1208,9 @@ mod cancel_pending_sab_e2e {
         pool
     }
 
-    /// Build an `AppState` with the supplied SAB client at id=1,
-    /// marked as the torrent default. We pin the grab's
-    /// `download_client_id = 1` in the seed below so the routing
-    /// goes through the stamped-id path; making the SAB client also
-    /// the torrent default just means the legacy fall-through (a
-    /// future bug that drops the stamped path) still lands here
-    /// rather than panicking on no-default. Mirrors what
-    /// `build_test_app_state` does, but inlined so this test can
-    /// hold the SabClient `Arc` for in-place verification (test
-    /// helpers don't return the client).
+    /// An `AppState` with the SAB client at id 1, stamped on the grab below.
+    /// It is also the torrent default, so a fallthrough still lands here.
+    /// Inlined from `build_test_app_state` to keep hold of the client.
     fn app_state_with_sab(db: sqlx::SqlitePool, sab: Arc<dyn DownloadClient>) -> crate::AppState {
         let mut clients: HashMap<i64, Arc<dyn DownloadClient>> = HashMap::new();
         clients.insert(1, sab);
@@ -1439,10 +1237,8 @@ mod cancel_pending_sab_e2e {
         }
     }
 
-    /// Seed a `grabbed_torrents` row with a known SAB-shape nzo_id
-    /// hash, state='pending', episode_numbers=[1], and the supplied
-    /// `download_client_id` stamp (so resolve_grab_client routes
-    /// through the stamped-id path rather than the hash heuristic).
+    /// A `pending` grab of episode 1 with a SAB nzo_id and the given client
+    /// stamp.
     async fn seed_sab_grab(
         db: &sqlx::SqlitePool,
         series_id: i64,
@@ -1469,9 +1265,8 @@ mod cancel_pending_sab_e2e {
 
     #[tokio::test]
     async fn cancel_pending_routes_through_sab_queue_delete_for_in_flight_nzb() {
-        // Wiremock: queue?delete = honest success, history?delete =
-        // phantom-true (the live SAB shape). With queue-first
-        // ordering, the impl must hit queue and never touch history.
+        // Queue delete succeeds; history delete answers the live SAB's
+        // phantom true and must never be called.
         let server = MockServer::start().await;
         let queue_delete_mock = Mock::given(method("GET"))
             .and(path("/api"))
@@ -1484,9 +1279,6 @@ mod cancel_pending_sab_e2e {
             })))
             .expect(1);
         server.register(queue_delete_mock).await;
-        // History MUST NOT be hit — `expect(0)` catches a regression
-        // to the history-first ordering that was the actual 2026-05-03
-        // bug. Wiremock validates `.expect(0)` on `server.verify()`.
         let history_delete_mock = Mock::given(method("GET"))
             .and(path("/api"))
             .and(query_param("mode", "history"))
@@ -1532,14 +1324,10 @@ mod cancel_pending_sab_e2e {
             "exactly one grab must be cancelled: body={}",
             body.0
         );
-        // Wiremock validates queue.expect(1) AND history.expect(0)
-        // on this call — an extra `assert!(...)` here would just
-        // duplicate that contract.
+        // Verifies queue `expect(1)` and history `expect(0)`.
         server.verify().await;
 
-        // DB-side: the grab row must be marked removed so a
-        // subsequent re-grab attempt sees fresh state and doesn't
-        // dedup against this row.
+        // The row is `removed`, so a later grab doesn't dedup against it.
         let new_state: String =
             sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
                 .bind(grab_id)
@@ -1554,13 +1342,9 @@ mod cancel_pending_sab_e2e {
 
     #[tokio::test]
     async fn cancel_pending_falls_back_to_history_when_queue_reports_absent() {
-        // The post-import case: queue says false (nzo_id has aged
-        // out of the queue and lives only in history), history says
-        // true. The handler must succeed — the user clicked
-        // Cancel after import-but-before-grab-state-flip and
-        // expects the row gone either way. Pinned because the
-        // queue-first refactor must not have over-corrected into
-        // "queue-only" by accident.
+        // After import the nzo_id is only in history: queue says false,
+        // history true, and the cancel still succeeds. Queue-first must
+        // not become queue-only.
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api"))
@@ -1571,9 +1355,8 @@ mod cancel_pending_sab_e2e {
             })))
             .mount(&server)
             .await;
-        // History gets called and succeeds with del_files=1 — the
-        // unpacked output dir cleanup pin from the SAB wiremock
-        // tests, end-to-end here.
+        // History delete with `del_files=1`, which removes the unpacked
+        // output.
         let history_mock = Mock::given(method("GET"))
             .and(path("/api"))
             .and(query_param("mode", "history"))

@@ -35,12 +35,8 @@ pub async fn upsert_blob(
     Ok(())
 }
 
-/// Returns the `local_path` stored for a given blob hash, or `None` if no
-/// such blob row exists. Callers use this both as an existence check and
-/// to verify the on-disk file is still where the DB says it is — older
-/// builds wrote relative paths to this column, which break when the
-/// runtime CWD changes. See `services::artwork::cache_image` for the
-/// self-heal path.
+/// The `local_path` stored for a blob hash. Read it only through
+/// `services::artwork::blob_path_in_cache`, never as a path to open.
 pub async fn get_blob_path(
     db: &SqlitePool,
     blob_hash: &str,
@@ -53,12 +49,8 @@ pub async fn get_blob_path(
     Ok(row.map(|r| r.get::<String, _>("local_path")))
 }
 
-/// Payload for `upsert_ref`. Named fields so callers can't swap the
-/// four `&str` arguments (cache_key / parent_kind / image_kind /
-/// source_url) without the compiler noticing — swapping two of those
-/// silently corrupts the cache index, and the call arrives in a
-/// background task where the error wouldn't surface until someone
-/// notices wrong artwork.
+/// Payload for `upsert_ref`, with named fields so two of its `&str`s
+/// can't be swapped unnoticed.
 pub struct RefUpsert<'a> {
     pub cache_key: &'a str,
     pub parent_kind: &'a str,
@@ -84,17 +76,15 @@ pub struct RefUpsert<'a> {
 pub const SERIES_PARENT_KINDS: [&str; 2] = ["series", "series_relation"];
 
 /// How long a provider's artwork is kept without being written or
-/// confirmed by its host. Every view of the page of an entry outside the
-/// library does one or the other once the image's unasked time is over
-/// (a week at most, `services::artwork::FRESH_MAX_SECS`, which asserts
-/// the distance to this; `services::artwork::cache_provider_images_on_view`),
-/// so one this old went unviewed for weeks, and a later view caches it again.
+/// confirmed by its host. A view of the entry's page does one or the
+/// other once the image's unasked time (at most a week,
+/// `services::artwork::FRESH_MAX_SECS`, asserted well below this) is
+/// over, so a reference this old went unviewed for weeks.
 pub const PROVIDER_REF_MAX_AGE_DAYS: i64 = 30;
 
 pub async fn upsert_ref(db: &SqlitePool, r: RefUpsert<'_>) -> Result<(), sqlx::Error> {
-    // Enforced here and not at the call sites: the provider's id used
-    // to be passed as the parent, and the insert then failed its
-    // foreign key unless a series happened to have that number.
+    // Enforced here, not at the call sites: a provider id passed as the
+    // parent fails the foreign key, or worse, matches an unrelated series.
     let parent_id = r
         .parent_id
         .filter(|_| SERIES_PARENT_KINDS.contains(&r.parent_kind));
@@ -137,13 +127,10 @@ pub async fn upsert_ref(db: &SqlitePool, r: RefUpsert<'_>) -> Result<(), sqlx::E
     Ok(())
 }
 
-/// Startup fix-up for references written before `upsert_ref` kept a
-/// provider's id out of `parent_id`. The few that were saved had a
-/// parent only by coincidence (a library series with the same number
-/// as the entry's AniList id), and deleting that unrelated series
-/// would have cascaded them away. `provider_relation` references were
-/// written by the metadata sweep and read by nothing; the sweep no
-/// longer makes them. Both statements touch no row once they have run.
+/// Startup fix-up: clears `parent_id` on references whose kind has no
+/// series parent (they matched an unrelated series by coincidence, and
+/// deleting it would cascade them away) and drops the unused
+/// `provider_relation` kind. Idempotent.
 pub async fn detach_provider_refs(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM image_refs WHERE parent_kind = 'provider_relation'")
         .execute(db)
@@ -198,10 +185,9 @@ pub async fn get_ref_state(
     }))
 }
 
-/// The image's host said it has not changed (a 304): the reference is
-/// as good as written again. `cached_at` is what the provider age rule
-/// in `cleanup_orphans` goes by, and `ask_after` what the skip in
-/// `cache_image` goes by.
+/// The host answered 304: the reference counts as written again, for
+/// both the provider age rule in `cleanup_orphans` (`cached_at`) and the
+/// skip in `cache_image` (`ask_after`).
 pub async fn touch_ref(
     db: &SqlitePool,
     cache_key: &str,
@@ -220,12 +206,10 @@ pub async fn touch_ref(
     Ok(())
 }
 
-/// Has the next refresh of this series ask the hosts of its own images
-/// (cover, banner, relation covers) whatever they said about how long
-/// an image stays fresh. For "Rebuild metadata cache", which promises a
-/// fresh fetch: the questions are conditional, so an unchanged image is
-/// still not downloaded. A provider's own artwork has no series and
-/// keeps its time.
+/// Make the next refresh of this series ask the hosts of its own images
+/// again, however fresh they said an image stays. For "Rebuild metadata
+/// cache": the requests are conditional, so an unchanged image is still
+/// not downloaded.
 pub async fn ask_again_for_series(db: &SqlitePool, series_id: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE image_refs SET ask_after = 0
@@ -267,14 +251,8 @@ pub async fn get_local_url(
         .map(|e| format!("/media/art/{}?v={}", e.cache_key, e.last_write)))
 }
 
-/// Batch variant of `get_local_url`: fetches `/media/art/...` URLs for a
-/// set of cache keys in a single SQL round trip. Used by list pages
-/// (library index, needs-review, etc.) that previously fired one serial
-/// query per row — for a 200-series library that was 200 sequential DB
-/// hits just to render the covers.
-///
-/// Keys with no cached row are omitted from the returned map; callers
-/// should fall back to the source URL in that case.
+/// `get_local_url` for many keys in one query, for list pages. Keys with
+/// no cached row are left out; callers fall back to the source URL.
 pub async fn get_local_urls_batch(
     db: &SqlitePool,
     cache_keys: &[String],
@@ -283,11 +261,8 @@ pub async fn get_local_urls_batch(
         return Ok(HashMap::new());
     }
 
-    // Build the `IN (?, ?, ...)` placeholder list at runtime. sqlx doesn't
-    // expand slice bindings on SQLite, so we splice the placeholders into
-    // the SQL string and bind each key individually. The key set comes
-    // from trusted server-side format strings (`series-<id>-cover`), not
-    // user input, so there's no injection surface here.
+    // sqlx doesn't expand slice bindings on SQLite: splice placeholders,
+    // bind each key.
     let placeholders = std::iter::repeat_n("?", cache_keys.len())
         .collect::<Vec<_>>()
         .join(",");
@@ -315,23 +290,17 @@ pub async fn get_local_urls_batch(
     Ok(out)
 }
 
-/// Two-step prune of the artwork cache, called from the hourly cleanup
-/// task. Returns `(refs_deleted, blobs_deleted)`. Without this the
-/// `image_refs` and `image_blobs` tables — and the on-disk blob files
-/// they point at — only ever grow: removing a series leaves orphan
-/// rows, renaming a cover URL leaves the old blob behind, etc.
+/// Prune the artwork cache. Returns `(refs_deleted, blobs_deleted)`.
 ///
-/// Step 1 — drop refs whose parent series no longer exists.
-/// Step 2 — drop blobs (and the backing files) that no ref references
-/// AND that haven't been written in `min_age_days` (the age gate
-/// covers the small race in cache_image where upsert_blob runs before
-/// upsert_ref — we don't want a concurrent prune to delete a blob
-/// that's about to get its ref written).
+/// First drops refs whose series is gone and provider refs past
+/// [`PROVIDER_REF_MAX_AGE_DAYS`], then blobs (and their files) that no
+/// ref names and that are older than `min_age_days`. The age gate covers
+/// `cache_image` writing the blob before its ref.
 pub async fn cleanup_orphans(
     db: &SqlitePool,
     min_age_days: i64,
 ) -> Result<(u64, u64), sqlx::Error> {
-    // Step 1: orphan refs. Series-keyed refs go with their series.
+    // Series-keyed refs go with their series.
     let mut refs_deleted = sqlx::query(
         "DELETE FROM image_refs
          WHERE parent_kind IN ('series', 'series_relation')
@@ -354,18 +323,9 @@ pub async fn cleanup_orphans(
     .await?
     .rows_affected();
 
-    // Step 2: orphan blobs. DELETE … RETURNING in a single statement
-    // so the file removal is *consequent on* the DB delete, not
-    // concurrent with it. The earlier SELECT-then-remove_file-then-
-    // DELETE order had a TOCTOU window where a concurrent cache_image
-    // could land an upsert_ref between the SELECT and the DELETE: the
-    // SELECT-stage decision to remove the file was based on "no refs",
-    // but by DELETE time the new ref's NOT EXISTS check would fail and
-    // the row would survive — leaving a live ref pointing at an
-    // already-deleted on-disk file. With DELETE … RETURNING, only rows
-    // whose NOT EXISTS check still holds at delete-commit time return
-    // their local_path, and the file removal that follows can't beat a
-    // concurrent ref to the punch.
+    // Orphan blobs. DELETE ... RETURNING, not SELECT then DELETE: only
+    // rows still unreferenced when the delete commits come back, so a
+    // ref written concurrently never ends up pointing at an unlinked file.
     let age_filter = format!("-{} days", min_age_days);
     let deleted_rows = sqlx::query(
         r#"DELETE FROM image_blobs
@@ -380,15 +340,11 @@ pub async fn cleanup_orphans(
     let blobs_deleted = deleted_rows.len() as u64;
     for row in &deleted_rows {
         let local_path: String = row.get("local_path");
-        // Only the cache's own copy, by file name, never the stored path
-        // itself: a restored database can name any file there (the key,
-        // the database, a video), and this unlinked it. The cache's copy
-        // is also the right file for a row written before the data dir
-        // moved (#259).
+        // Only the cache's own copy, by file name, never the stored path:
+        // a restored database can name any file there (the key, the
+        // database, a video). It is also the right file after the data dir
+        // moved.
         if let Some(blob) = crate::services::artwork::blob_path_in_cache(&local_path) {
-            // Hourly task in an async path — match the rest of the
-            // codebase's std::fs → tokio::fs migration so we don't
-            // block the runtime executor on the unlink syscall.
             let _ = tokio::fs::remove_file(blob).await;
         }
     }
@@ -440,10 +396,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_blob_overwrites_path_on_conflict() {
-        // Self-heal path — a blob row written by an older build with a
-        // relative `local_path` gets corrected on the next cache_image
-        // call. Pin the ON CONFLICT branch so a future refactor can't
-        // silently drop it.
+        // A re-cached blob replaces a stale `local_path`.
         let db = in_memory_pool().await;
         upsert_blob(&db, "hash-x", "old/relative.jpg", "image/jpeg", 1)
             .await
@@ -477,9 +430,6 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_ref_with_null_parent_id_round_trips() {
-        // parent_id can be NULL — refs that aren't series-keyed (e.g.
-        // arbitrary cache_keys not tied to a tracked series id) skip
-        // the FK constraint and live in the table on their own.
         let db = in_memory_pool().await;
         upsert_blob(&db, "h-orphan", "/data/o.jpg", "image/jpeg", 1)
             .await
@@ -492,9 +442,8 @@ mod tests {
 
     #[tokio::test]
     async fn get_local_url_includes_cache_busting_version_query() {
-        // Format `/media/art/<key>?v=<last_write>` lets the browser
-        // cache aggressively while still picking up new versions when
-        // the upstream cover changes (last_write bumps). Pin the shape.
+        // `?v=<last_write>` lets the browser cache hard and still pick up
+        // a changed cover.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 42, "Show").await;
         upsert_blob(&db, "h2", "/data/x.jpg", "image/jpeg", 1)
@@ -554,7 +503,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // Missing keys are dropped — caller falls back to source URL.
+        // Missing keys are left out.
         assert_eq!(result.len(), 2);
         assert_eq!(
             result.get("series-1-cover").unwrap(),
@@ -572,7 +521,7 @@ mod tests {
         RefUpsert {
             cache_key,
             parent_kind: "provider",
-            // What the metadata sweep used to pass: the entry's AniList id.
+            // The entry's AniList id, which must not become the parent.
             parent_id: Some(21),
             image_kind: "cover",
             source_url: "https://example/cover.jpg",
@@ -595,7 +544,7 @@ mod tests {
     #[tokio::test]
     async fn a_provider_reference_is_saved_with_no_parent_whatever_id_is_passed() {
         // No series row at all, so a parent id of 21 would fail the
-        // foreign key, as it did for every provider reference.
+        // foreign key.
         let db = in_memory_pool().await;
         upsert_blob(&db, "h-p", "/data/p.jpg", "image/jpeg", 10)
             .await
@@ -625,8 +574,8 @@ mod tests {
         upsert_blob(&db, "h-old", "/data/old.jpg", "image/jpeg", 10)
             .await
             .unwrap();
-        // Rows as an older build wrote them, when a library series
-        // happened to have the entry's AniList id as its own id.
+        // Rows parented to a library series whose id happens to equal the
+        // entry's AniList id.
         for (key, kind) in [
             ("provider-al-7-cover", "provider"),
             ("provider-al-7-relation-al-8-cover", "provider_relation"),
@@ -649,7 +598,6 @@ mod tests {
         detach_provider_refs(&db).await.unwrap();
 
         assert_eq!(parent_of(&db, "provider-al-7-cover").await, Some(None));
-        // Read by nothing, and no longer written.
         assert_eq!(
             parent_of(&db, "provider-al-7-relation-al-8-cover").await,
             None
@@ -659,8 +607,8 @@ mod tests {
             Some(Some(series_id))
         );
 
-        // Removing the unrelated series takes its own artwork and
-        // leaves the provider's, which it used to cascade away.
+        // Removing the unrelated series takes its own artwork and leaves
+        // the provider's.
         sqlx::query("DELETE FROM series WHERE id = ?")
             .bind(series_id)
             .execute(&db)
@@ -719,8 +667,6 @@ mod tests {
             .unwrap();
         assert_eq!(cleanup_orphans(&db, 7).await.unwrap(), (0, 0));
     }
-
-    // ── cleanup_orphans ──────────────────────────────────────────────
 
     // ── when a host is asked again ──────────────────────────────────
 
@@ -798,17 +744,8 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_orphans_is_a_noop_under_steady_state_fk_enforcement() {
-        // Step-1 prune (orphan refs whose parent series_id no longer
-        // exists) is a defensive cleanup against historical pre-FK
-        // orphan rows; with `PRAGMA foreign_keys = ON` (sqlx's
-        // default) `image_refs.parent_id` is FK'd to `series.id` ON
-        // DELETE CASCADE, so a series remove already drops its refs
-        // in the same statement. There's no in-band way to produce
-        // an orphan ref against an active pool — the WHERE NOT IN
-        // (SELECT id FROM series) clause matches zero rows.
-        //
-        // What we *can* pin: the prune runs cleanly against a live
-        // ref/blob pair without false-positively dropping it.
+        // With the FK cascade on, an orphan ref can't be produced in
+        // band, so this pins only that a live ref is not dropped.
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 100, "Show").await;
         upsert_blob(&db, "h-live", "/x.jpg", "image/jpeg", 1)
@@ -825,10 +762,8 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_orphans_drops_aged_blobs_without_refs() {
-        // Step 2: a blob with no ref AND created > min_age_days ago is
-        // pruned. Use a real on-disk file so we can verify the file is
-        // also removed: the cache's own copy (the only file cleanup
-        // touches), named after this test's temp dir so parallel runs
+        // A real file in the cache's own blobs dir (the only place cleanup
+        // unlinks), named after this test's temp dir so parallel runs
         // never share one.
         let db = in_memory_pool().await;
         let dir = tempfile::tempdir().unwrap();
@@ -843,7 +778,6 @@ mod tests {
         upsert_blob(&db, "h-aged", &path_str, "image/jpeg", 4)
             .await
             .unwrap();
-        // Backdate created_at past the cutoff.
         sqlx::query("UPDATE image_blobs SET created_at = datetime('now', '-60 days')")
             .execute(&db)
             .await
@@ -852,14 +786,12 @@ mod tests {
         let (_refs, blobs_deleted) = cleanup_orphans(&db, 30).await.unwrap();
         assert_eq!(blobs_deleted, 1);
         assert!(!path.exists(), "on-disk file must be removed");
-        // Blob row gone too.
         assert!(get_blob_path(&db, "h-aged").await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn cleanup_orphans_never_unlinks_the_file_a_row_names_outside_the_cache() {
-        // A restored database can set `local_path` to any file, and an
-        // orphaned row's path used to be unlinked as stored.
+        // A restored database can set `local_path` to any file.
         let db = in_memory_pool().await;
         let dir = tempfile::tempdir().unwrap();
         let outside = dir.path().join("ryokan.db");
@@ -885,16 +817,11 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_orphans_keeps_recent_orphan_blobs_via_age_gate() {
-        // The age gate covers the cache_image race: upsert_blob lands
-        // first, upsert_ref follows. A concurrent prune in that window
-        // would delete the just-written blob. Pin the gate so a
-        // refactor that drops the age check doesn't reintroduce the
-        // race.
+        // The age gate covers cache_image writing the blob before its ref.
         let db = in_memory_pool().await;
         upsert_blob(&db, "h-fresh", "/tmp/x.jpg", "image/jpeg", 1)
             .await
             .unwrap();
-        // Don't backdate — created_at is now.
         let (_refs, blobs_deleted) = cleanup_orphans(&db, 1).await.unwrap();
         assert_eq!(blobs_deleted, 0);
         assert!(get_blob_path(&db, "h-fresh").await.unwrap().is_some());

@@ -13,7 +13,7 @@ If the new client is one of these two, no protocol changes are needed. If it's a
 
 ## Step 1: Implement the trait
 
-Create `src/services/download_client/<kind>/mod.rs`. Start with a thorough module-level docstring covering wire quirks (every existing impl has one, and `code-reviewer` will check for it). The docstring is the source of truth for "things that bit us during impl"; the matching block in `services/download_client/AGENTS.md` (`CLAUDE.md` is a symlink to it) is the deduped summary.
+Create `src/services/download_client/<kind>/mod.rs`. Start with a thorough module-level docstring covering wire quirks (every existing impl has one, and `code-reviewer` will check for it). The docstring is the source of truth for "things that bit us during impl"; the matching block in `services/download_client/AGENTS.md` is the deduped summary.
 
 Implement `DownloadClient` from `src/services/download_client/mod.rs`:
 

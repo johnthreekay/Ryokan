@@ -1,11 +1,5 @@
-//! Issue #28 — `set_seed_rules` against Deluge's
-//! `core.set_torrent_options`.
-//!
-//! Wire shape: `core.set_torrent_options([torrent_id], {...})`.
-//! Setting `stop_at_ratio: true` flips the per-torrent override
-//! so this torrent stops at its own ratio. `time_minutes` has no
-//! Deluge core mapping — silently dropped (debug log) since the
-//! autoremoveplus plugin isn't bundled with vanilla Deluge.
+//! `set_seed_rules` through `core.set_torrent_options`. Deluge core has
+//! no time-based stop, so `time_minutes` is dropped.
 
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
@@ -48,12 +42,8 @@ async fn seed_rules_with_ratio_sets_stop_at_ratio_and_stop_ratio() {
 
 #[tokio::test]
 async fn seed_rules_with_only_time_skips_wire_call() {
-    // time_minutes is unsupported on Deluge core. With ratio also
-    // None, the options dict is empty and the impl skips the wire
-    // call entirely. Pin that no RPC is made when there's nothing
-    // for Deluge to apply.
+    // Nothing Deluge can apply, so no RPC at all.
     let (server, client) = new_fixture().await;
-    // No mount — any wire call would hit a 404 and surface as Err.
     Mock::given(method("POST"))
         .and(path("/json"))
         .respond_with(ResponseTemplate::new(500))
@@ -75,7 +65,6 @@ async fn seed_rules_with_only_time_skips_wire_call() {
 
 #[tokio::test]
 async fn seed_rules_empty_skips_wire_call() {
-    // SeedRules::default() — both fields None — must not call out.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/json"))

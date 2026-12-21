@@ -29,9 +29,7 @@ pub(crate) struct LibraryCounts {
 }
 
 impl LibraryCounts {
-    /// Each source is one round trip, proportional to the library: a
-    /// batched folder scan (single spawn_blocking hop), the aired-count
-    /// GROUP BY, the active-tag-state slice and the monitored rows.
+    /// One batched query (or folder scan) per source, not one per series.
     pub(crate) async fn load(
         db: &SqlitePool,
         media_root: &str,
@@ -55,8 +53,8 @@ impl LibraryCounts {
             own_season::read_batch(db, disk, |id| totals.get(&id).copied().unwrap_or(0)).await;
         let aired = aired.unwrap_or_default();
         let mut monitored = monitored.unwrap_or_default();
-        // An episode that has just aired has no row yet, and a card would
-        // not count it as missing. As the Wanted page does.
+        // A just-aired episode has no monitor row yet. Create it, as the
+        // Wanted page does, so the card counts it as missing.
         if monitoring_service::ensure_rows_for_aired(db, library, &aired).await > 0 {
             monitored = monitoring::get_monitored_all_series(db)
                 .await
@@ -82,10 +80,8 @@ impl LibraryCounts {
 
     pub(crate) fn of(&self, s: &series::Series) -> SeriesCounts {
         let total = i64::from(s.episodes.unwrap_or(0));
-        // Downloaded = distinct episode numbers on disk or with a
-        // completed grab tag: the same union the series page's
-        // `downloaded` flag uses, over the files that page shows
-        // (`services::own_season`).
+        // Downloaded: episodes on disk or with a completed grab tag, the
+        // same union the series page uses (`services::own_season`).
         let mut have: HashSet<i32> = self
             .disk
             .get(&s.id)
@@ -94,21 +90,16 @@ impl LibraryCounts {
         if let Some(eps) = self.completed.get(&s.id) {
             have.extend(eps);
         }
-        // A number past the count is an extra (`S01E13` beside twelve),
-        // and counted as one it made up for an episode that is missing.
+        // A number past the count is an extra (`S01E13` beside twelve) and
+        // must not stand in for a missing episode.
         if total > 0 {
             have.retain(|ep| i64::from(*ep) <= total);
         }
-        // The Wanted page's bound too: one rule, in the model.
         let aired = local_metadata::aired_bound(&s.status, total, self.aired.get(&s.id).copied());
-        // Aired episodes that are monitored and not here: what the
-        // Wanted page lists for the series, and what Sonarr means by
-        // "missing". An aired episode nobody asked for (everything
-        // before the join point under the default `future` mode) is
-        // absent, not missing: counting those turned a series red, and
-        // listed it under Filter > Missing, while Wanted had nothing to
-        // search for. So is one whose file may be another season's:
-        // nothing looks for it.
+        // Missing means what the Wanted page lists: aired, monitored and
+        // not here. An unmonitored aired episode is absent, not missing,
+        // and so is one whose file may be another season's (nothing
+        // searches for either).
         let unclear = self
             .disk
             .get(&s.id)

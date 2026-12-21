@@ -1,43 +1,34 @@
 //! Which of a series' episodes are monitored: the rows of
 //! `episode_monitor_state`, and the two ways they are written.
 //!
-//! **A mode is applied when it is chosen** ([`set_mode`],
+//! A mode is applied when it is chosen ([`set_mode`],
 //! [`recompute_series_monitoring`]): every row is rebuilt from the mode,
-//! the files on disk and how far the series has aired. That is the
-//! only write that replaces a row.
+//! the files on disk and how far the series has aired. That is the only
+//! write that replaces a row.
 //!
-//! **An episode that becomes known later gets a row of its own**
-//! ([`ensure_series_monitoring_rows`], run by every RSS pass, every
-//! series page view and every series search): the count grew, the
-//! schedule lists next week's episode, or under Missing Episodes an
-//! episode has now aired. The rows already there are not decided again,
-//! so a choice made by hand holds, and so does an episode that was
-//! monitored before it aired.
-//! Before, any change in the count rebuilt every row from the mode: a
-//! long-runner's hand-set episodes came back every week, and Future
-//! Episodes dropped each episode the moment it had aired.
+//! An episode that becomes known later gets a row of its own
+//! ([`ensure_series_monitoring_rows`]): the count grew, the schedule lists
+//! next week's episode, or under Missing Episodes an episode has aired.
+//! Existing rows are not decided again, so a choice made by hand holds,
+//! and so does an episode monitored before it aired.
 //!
-//! "Aired" is `local_metadata::aired_through`, the answer the Wanted
-//! page, the library cards and the series page give. It has three
-//! shapes (`local_metadata::Aired`), and the third is what these rows
-//! are careful about:
+//! "Aired" is `local_metadata::aired_through`, the answer the Wanted page,
+//! the library cards and the series page give. It has three shapes
+//! (`local_metadata::Aired`):
 //!
-//! - **None has aired** (a series that has not started in any
-//!   provider's words, a first slot still ahead): Future Episodes
-//!   monitors every episode and Missing Episodes writes no row yet.
-//! - **Nothing says** (an add while AniList is down, a series held under
-//!   MyAnimeList whose list has no dates): the rows are written
-//!   **provisional**. Not knowing is no reason to monitor nothing, so
-//!   Missing Episodes takes every episode not on disk and Future
-//!   Episodes the ones past what is on disk, and the first pass that
-//!   knows better decides those rows again ([`settle`]). A row a person
-//!   set by hand is never provisional.
-//! - **Through episode n**: the split both modes are named for.
+//! - None has aired: Future Episodes monitors every episode and Missing
+//!   Episodes writes no row yet.
+//! - Nothing says (an add while AniList is down, a MAL series whose list
+//!   has no dates): the rows are written provisional. Missing Episodes
+//!   takes every episode not on disk, Future Episodes the ones past what
+//!   is on disk, and the first pass that knows better decides them again
+//!   ([`settle`]). A row set by hand is never provisional.
+//! - Through episode n: the split both modes are named for.
 //!
 //! Future Episodes is "not aired yet" at the moment the mode is applied.
 //! That moment's count is kept on the series (`monitoring::future_after`),
-//! because its rows are often written later: a series added before its
-//! episode count was announced has none until the count arrives.
+//! because its rows are often written later (a series added before its
+//! count was announced).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -56,12 +47,11 @@ use crate::{
 };
 
 /// Held across "write the mode, then the rows computed from it", and
-/// across every other write of the rows. Two picker choices made at the
-/// same moment used to interleave (each read its mode, walked the
-/// folder, then wrote), leaving All Episodes over rows that monitored
-/// nothing. One lock for the process: the writes are short, the folder
-/// is walked before it is taken ([`OnDisk`]), and the read that finds
-/// nothing to do never takes it.
+/// across every other write of the rows, so two simultaneous choices
+/// can't interleave and leave a mode over another mode's rows. One lock
+/// for the process: the writes are short, the folder is walked before it
+/// is taken ([`OnDisk`]), and a read that finds nothing to do never takes
+/// it.
 static MONITOR_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -80,9 +70,8 @@ pub async fn apply_monitor_mode(
     set_mode(db, series_id, mode, None).await
 }
 
-/// Write a series' mode, and with `manual_override` its pin too, then
-/// rebuild its rows from it, as one step no other writer of either
-/// comes between.
+/// Write a series' mode (and with `manual_override` its pin), then
+/// rebuild its rows from it, as one step under [`MONITOR_LOCK`].
 pub async fn set_mode(
     db: &SqlitePool,
     series_id: i64,
@@ -107,9 +96,8 @@ pub async fn set_mode(
 ///
 /// - A series the request created takes All Episodes or None.
 /// - A series that was here already and monitors its own episodes is
-///   left as it is, mode and rows. Sonarr's series flag does not touch
-///   its episodes' either, and flattening the series to All Episodes
-///   undid the mode the user had chosen and every episode set by hand.
+///   left as it is, mode and rows. Sonarr's series flag doesn't touch its
+///   episodes either.
 /// - A series that monitors none of its own (None, Future Seasons)
 ///   becomes All Episodes when asked for: that is what the request is.
 /// - "Not monitored" turns an existing series off only when `explicit`
@@ -150,9 +138,9 @@ pub async fn apply_request(
     set_mode(db, series_id, mode, Some(true)).await.map(|_| ())
 }
 
-/// Apply the series' mode afresh: every row rebuilt. For a mode that
-/// was just chosen. Not for a series whose count changed or whose
-/// metadata has arrived: see [`ensure_series_monitoring_rows`].
+/// Apply the series' mode afresh, every row rebuilt, for a mode just
+/// chosen. A changed count or new metadata goes through
+/// [`ensure_series_monitoring_rows`] instead.
 pub async fn recompute_series_monitoring(
     db: &SqlitePool,
     series_id: i64,
@@ -176,15 +164,13 @@ async fn recompute_locked(
     };
 
     let mode = row.monitor_mode_enum();
-    // With the cached detail: its next airing episode says how far the
-    // series has aired when nothing else does yet (a series added a
-    // moment ago, before its air dates are stamped).
+    // The cached detail's next airing episode says how far the series has
+    // aired before its air dates are stamped.
     let cached = cached_detail(db, row.id).await;
     let known = known_episodes(db, &row, cached.as_ref()).await;
     let aired = aired_through(db, &row, &known).await;
-    // Kept before the rows, and when there are none to write: a series
-    // with no episode known yet gets its rows from a later pass, which
-    // has to know what was ahead now.
+    // Kept even with no rows to write: a later pass that writes them has
+    // to know what was ahead now.
     let future_after = match (mode, aired) {
         (MonitorMode::Future, Aired::Through(n)) => Some(n),
         _ => None,
@@ -240,13 +226,11 @@ pub async fn ensure_series_monitoring_rows(
 }
 
 /// [`ensure_series_monitoring_rows`] for a caller that already holds the
-/// series' `series_metadata_cache` detail (the series page): the episode
-/// count is taken from it instead of reading and parsing the row again.
+/// series' cached detail.
 ///
-/// Gives every episode that has no row yet the one its mode says, and
-/// touches no row that exists, except a provisional one once it is known
-/// how far the series has aired ([`settle`]). Most calls find nothing
-/// missing and only count.
+/// Gives every episode with no row the one its mode says, and touches no
+/// existing row, except a provisional one once it is known how far the
+/// series has aired ([`settle`]).
 pub async fn ensure_series_monitoring_rows_with_detail(
     db: &SqlitePool,
     tracked: &series::Series,
@@ -258,8 +242,8 @@ pub async fn ensure_series_monitoring_rows_with_detail(
     let (have, monitored, provisional) = monitoring::rows_within(db, tracked.id, due)
         .await
         .map_err(|e| e.to_string())?;
-    // A provisional row waits for as long as nothing says how far the
-    // series has aired, and is no reason to walk its folder until then.
+    // A provisional row is no reason to walk the folder while nothing says
+    // how far the series has aired.
     let to_settle = provisional > 0 && aired_through(db, tracked, &known).await != Aired::Unknown;
     if have >= i64::from(due) && !to_settle {
         return Ok(MonitoringSummary {
@@ -284,8 +268,6 @@ pub async fn ensure_series_monitoring_rows_with_detail(
         return Err("Series not found".to_string());
     };
     let mode = row.monitor_mode_enum();
-    // The rows are decided with the cached detail in hand, as a mode
-    // choice decides them.
     let read = match cached_detail {
         Some(_) => None,
         None => self::cached_detail(db, row.id).await,
@@ -308,9 +290,8 @@ pub async fn ensure_series_monitoring_rows_with_detail(
             .map_err(|e| e.to_string())?,
         _ => None,
     };
-    // Not known when the mode was applied (or applied before this was
-    // kept), and known now: what has aired by now is the backlog, as far
-    // as can be told, and stands for it from here on.
+    // Not recorded when the mode was applied: what has aired by now is
+    // taken as the backlog from here on.
     if mode == MonitorMode::Future
         && future_after.is_none()
         && let Aired::Through(n) = aired
@@ -352,21 +333,14 @@ pub async fn ensure_series_monitoring_rows_with_detail(
     })
 }
 
-/// Decide a series' provisional rows again, once something says how far
-/// it has aired: the first refresh that answers after an add while
-/// AniList was down, or the day a provider's list gains its dates.
+/// Decide a series' provisional rows again once something says how far it
+/// has aired.
 ///
-/// - Missing Episodes took every episode. The ones that have not aired
-///   lose their row, and get it back when they have.
-/// - Future Episodes took the episodes past what was on disk. The ones
-///   that have aired by now were the backlog, as far as can be told, and
+/// - Missing Episodes: unaired episodes lose their row until they air.
+/// - Future Episodes: episodes that have aired by now were the backlog and
 ///   are turned off.
-/// - A series that has ended tells nothing about which of its episodes
-///   were still ahead, so its rows stand: MyAnimeList calls a series
-///   finished on the day its last episode airs, before any release of it
-///   exists.
-///
-/// A row set by hand is not provisional and is not touched.
+/// - A series that has ended keeps its rows: MyAnimeList calls a series
+///   finished the day its last episode airs, before any release exists.
 async fn settle(db: &SqlitePool, series_id: i64, facts: &Facts) -> Result<(), String> {
     let Aired::Through(aired) = facts.aired else {
         return Ok(());
@@ -407,14 +381,10 @@ pub async fn episodes_on_disk(db: &SqlitePool, row: &series::Series) -> HashSet<
     }
 }
 
-/// A series was pointed at another folder. Another folder is not another
-/// mode, so the rows stand, except those of the episodes that are in one
-/// of the two folders and not in the other: those are decided again as
-/// the mode reads the new folder (Existing Episodes takes the ones that
-/// are there now, Missing and Future Episodes leave them). The mode used
-/// to be applied afresh, which turned every episode set by hand back and
-/// dropped the aired episodes Future Episodes had been waiting for.
-/// `before` is [`episodes_on_disk`] for the old folder.
+/// A series was pointed at another folder. The rows stand, except for
+/// episodes in one folder and not the other, which are decided again as
+/// the mode reads the new folder. Applying the mode afresh would undo
+/// hand-set episodes. `before` is [`episodes_on_disk`] for the old folder.
 pub async fn folder_changed(
     db: &SqlitePool,
     series_id: i64,
@@ -429,7 +399,6 @@ pub async fn folder_changed(
     if reads_disk(tracked.monitor_mode_enum()) {
         let scan = OnDisk::read(db, &tracked).await;
         let _guard = MONITOR_LOCK.lock().await;
-        // Again under the lock, as every writer of the rows reads it.
         let Some(row) = series::get_by_id(db, series_id)
             .await
             .map_err(|e| e.to_string())?
@@ -475,16 +444,13 @@ pub async fn folder_changed(
 
 /// Give every episode that has aired since its series' rows were last
 /// looked at the row its mode says, and return how many series were
-/// written to. For the pages that read the rows of the whole library
-/// (Wanted, the library cards): an RSS sync or a view of the series'
-/// page gives an episode its row, and with RSS off neither happened, so
-/// a newly aired episode was on Wanted only once somebody opened its
-/// series.
+/// written to. For the pages that read the whole library's rows (Wanted,
+/// the library cards), so a newly aired episode shows there with RSS off
+/// and its series page unopened.
 ///
-/// One query over the rows for the library. A series is opened only when
-/// an aired episode has no row, which is once an episode, or when it has
-/// provisional rows and it is now known how far it has aired, which is
-/// once. `aired` is `local_metadata::aired_episode_counts`' answer.
+/// One query for the library. A series is opened only when an aired
+/// episode has no row, or when its provisional rows can now be settled.
+/// `aired` is `local_metadata::aired_episode_counts`' answer.
 pub async fn ensure_rows_for_aired(
     db: &SqlitePool,
     library: &[series::Series],
@@ -533,9 +499,8 @@ pub async fn known_episode_count(
     known_episodes(db, row, detail).await.total.max(0)
 }
 
-/// A series' monitored and total episode counts as its rows stand, for
-/// a caller that changed one row by hand and must not have the mode
-/// applied over it.
+/// A series' monitored and total episode counts as its rows stand, with
+/// no mode applied over a row changed by hand.
 pub async fn summary(db: &SqlitePool, series_id: i64) -> Result<MonitoringSummary, String> {
     let Some(row) = series::get_by_id(db, series_id)
         .await
@@ -550,9 +515,8 @@ pub async fn summary(db: &SqlitePool, series_id: i64) -> Result<MonitoringSummar
     Ok(MonitoringSummary {
         mode: row.monitor_mode_enum(),
         monitored_count: monitored as usize,
-        // The episodes, not the rows: under Missing Episodes an episode
-        // has no row until it has aired. The rows when they are more
-        // (a count that is no longer known).
+        // The episodes, not the rows (under Missing Episodes an episode
+        // has no row until it airs), unless the rows are more.
         total_count: i64::from(known.total).max(rows) as usize,
     })
 }
@@ -567,33 +531,26 @@ async fn cached_detail(db: &SqlitePool, series_id: i64) -> Option<anilist::Anime
 
 /// The episodes a series is known to have.
 struct Known {
-    /// `1..=total` are its episodes. For a series with a count, the
-    /// count. For one without (a long-runner, a season whose length is
-    /// not announced) the episodes aired so far and the ones the
-    /// schedule already lists, so next week's episode has a row before
-    /// it airs.
+    /// `1..=total` are its episodes: the count, or without one the
+    /// episodes aired plus the ones the schedule lists, so next week's
+    /// episode has a row before it airs.
     total: i32,
     /// The cached detail's next airing episode, when the detail was at
     /// hand.
     next_airing: Option<i32>,
 }
 
-/// The episodes a tracked series is known to have, preferring the
-/// AniList-reported `episodes` field and falling back through cached
-/// metadata (`next_airing_episode - 1`) and the cached episode map.
-/// This matters for currently-airing long-runners like One Piece where
-/// AniList reports `episodes: null`: without the fallback, monitoring
-/// recomputes against zero episodes and the per-episode Monitor buttons
-/// have nothing to toggle. `cached_detail` is the series'
-/// `series_metadata_cache` detail when the caller has already read it.
+/// The episodes a tracked series is known to have: the row's `episodes`,
+/// else the cached detail (`next_airing_episode - 1`) and episode map, for
+/// long-runners like One Piece with no AniList count. `cached_detail` is
+/// the series' cached detail when the caller has already read it.
 async fn known_episodes(
     db: &SqlitePool,
     row: &series::Series,
     cached_detail: Option<&anilist::AnimeDetail>,
 ) -> Known {
-    // Each source read through the provider bound: a row or blob
-    // stored before it existed, or an airing schedule's episode number,
-    // becomes the length of a `1..=n` vector below.
+    // Every source goes through the provider bound: each becomes the
+    // length of a `1..=n` vector below.
     if let Some(n) = row
         .episodes
         .and_then(|n| anilist::plausible_episode_count(n.into()))
@@ -654,9 +611,8 @@ fn has_ended(status: &str) -> bool {
 
 /// How far the series has aired: `local_metadata::aired_through`, the
 /// cached dates and the airing schedule read together. Cache-only by
-/// design, like everything here: this runs on the request path for a
-/// monitor change, an add and a series page view, where a live provider
-/// fetch once stalled the handler for seconds.
+/// design: this runs on the request path, where a provider fetch would
+/// stall the handler.
 async fn aired_through(db: &SqlitePool, row: &series::Series, known: &Known) -> Aired {
     local_metadata::aired_through(
         db,
@@ -691,10 +647,8 @@ fn reads_disk(mode: MonitorMode) -> bool {
 }
 
 /// The episodes in a series' folder, read before [`MONITOR_LOCK`] is
-/// taken. The lock is one for the process, and a folder was walked under
-/// it: a media root on a share that is slow to answer held up every mode
-/// change, every add and every page that found an aired episode with no
-/// row.
+/// taken: the lock is process-wide, and a slow share walked under it
+/// would hold up every other writer.
 struct OnDisk {
     /// The folder that was read. A writer that finds another one on the
     /// row once it holds the lock reads again.
@@ -804,17 +758,15 @@ impl Facts {
 ///   count grew.
 /// - `past_disk`: the episode is past every one on disk.
 ///
-/// - Missing Episodes is "aired and not on disk", so an episode that
-///   has not aired has no row, and gets one when it has. Deciding it
-///   early would leave next week's episode unmonitored for good. With
-///   nothing to say what has aired it takes the episode: the series may
-///   never have dates, and monitoring none of it would be for good.
-/// - Future Episodes is "not aired yet" at the moment the mode is
-///   applied. An episode that turns up later is one of those, whether
-///   or not it has aired by the time Ryokan hears of it. A series that
-///   has ended has nothing ahead, however late its count is corrected.
-///   With nothing to say what has aired, the new episodes are the ones
-///   past what is on disk.
+/// - Missing Episodes is "aired and not on disk", so an unaired episode
+///   has no row until it airs (deciding early would leave it unmonitored
+///   for good). With nothing to say what has aired it takes the episode:
+///   the series may never have dates.
+/// - Future Episodes is "not aired yet" when the mode is applied. An
+///   episode that turns up later is one of those, aired or not. A series
+///   that has ended has nothing ahead, however late its count is
+///   corrected. With nothing to say what has aired, the new episodes are
+///   the ones past what is on disk.
 fn monitored_by_mode(
     mode: MonitorMode,
     on_disk: bool,
@@ -843,11 +795,8 @@ fn monitored_by_mode(
 
 #[cfg(test)]
 mod tests {
-    //! `monitored_by_mode` drives every "what should I grab?" decision
-    //! in Ryokan: the modes crossed with on disk or not, aired, not
-    //! aired or not known, ended or not, whether the episode was still
-    //! ahead when the mode was applied, and whether it is past what is
-    //! on disk. It is pure, so the whole table is cheap to pin.
+    //! `monitored_by_mode` drives every "what should I grab?" decision.
+    //! It is pure, so the whole table is pinned.
     use super::*;
 
     /// `(on_disk, aired, ended, ahead, past_disk)` for every combination.
@@ -931,18 +880,15 @@ mod tests {
         // one of those, even when it has aired by now.
         assert_eq!(ask(false, Some(true), false, true), Some(true));
         assert_eq!(ask(false, Some(false), false, true), Some(true));
-        // Even a future-aired episode that's somehow on disk (manual
-        // import? grab landed early?) is not monitored: it's already
-        // there, no point in re-grabbing.
+        // An unaired episode already on disk is not monitored.
         for (_, aired, ended, ahead, past_disk) in every_case() {
             assert_eq!(
                 monitored_by_mode(MonitorMode::Future, true, aired, ended, ahead, past_disk),
                 Some(false)
             );
         }
-        // A finished series has, by definition, nothing in the future,
-        // whether its air dates are cached or not, and however late
-        // its count is corrected.
+        // A finished series has nothing ahead, however late its count is
+        // corrected.
         for (on_disk, aired, _, ahead, past_disk) in every_case() {
             assert_eq!(
                 monitored_by_mode(MonitorMode::Future, on_disk, aired, true, ahead, past_disk),
@@ -952,8 +898,7 @@ mod tests {
     }
 
     /// With nothing to say what has aired, Future Episodes goes by the
-    /// folder: the episodes past the newest one on disk are the new
-    /// ones. It monitored none of them, for good.
+    /// folder: the episodes past the newest one on disk are the new ones.
     #[test]
     fn future_mode_with_nothing_known_takes_what_is_past_the_folder() {
         let ask = |ahead, past_disk| {
@@ -983,8 +928,8 @@ mod count_bound_tests {
 
     #[tokio::test]
     async fn a_stored_count_past_the_bound_never_becomes_a_range() {
-        // A row written before the provider bound existed: the
-        // recompute built `1..=episodes` whole.
+        // A stored count past the provider bound must not build
+        // `1..=episodes` whole.
         let db = in_memory_pool().await;
         let id = seed_series(&db, 77, "Show").await;
         sqlx::query("UPDATE series SET episodes = 2147483647 WHERE id = ?")
@@ -1081,9 +1026,8 @@ mod ensure_tests {
         summary(db, id).await.unwrap()
     }
 
-    /// A series with no episode count of its own (One Piece) takes it
-    /// from its cached detail: handing that detail over gives the total
-    /// the cache read gives, and the detail handed over is what counts.
+    /// A series with no count of its own (One Piece) takes it from its
+    /// cached detail, and a detail handed over wins over the cache read.
     #[tokio::test]
     async fn a_passed_detail_gives_the_cached_total() {
         let db = in_memory_pool().await;
@@ -1214,9 +1158,8 @@ mod row_tests {
 
     const DAY: i64 = 86_400;
 
-    /// One Piece: AniList gives no count, so the series' episodes are
-    /// the ones aired. Future Episodes has to reach the next one, or it
-    /// monitors nothing at all.
+    /// One Piece: no AniList count, so Future Episodes has to reach the
+    /// next scheduled episode or it monitors nothing.
     #[tokio::test]
     async fn future_monitors_the_next_episode_of_a_series_with_no_count() {
         let db = in_memory_pool().await;
@@ -1243,8 +1186,8 @@ mod row_tests {
         assert_eq!(monitored(&db, id).await, [9, 10]);
     }
 
-    /// A new episode appearing leaves the rows already there alone: the
-    /// choices a person made by hand on a weekly show held for a week.
+    /// A new episode appearing leaves the existing rows alone, choices
+    /// made by hand included.
     #[tokio::test]
     async fn a_count_change_only_adds_rows_for_the_new_episodes() {
         let db = in_memory_pool().await;
@@ -1304,8 +1247,7 @@ mod row_tests {
         assert_eq!(monitored(&db, id).await, [11, 12]);
     }
 
-    /// No provider date at all, as Kitsu leaves a season in progress:
-    /// Missing monitored nothing and Future the whole backlog.
+    /// No provider date at all, as Kitsu leaves a season in progress.
     #[tokio::test]
     async fn an_undated_season_is_split_by_the_schedule_alone() {
         let db = in_memory_pool().await;
@@ -1320,10 +1262,8 @@ mod row_tests {
         assert_eq!(monitored(&db, id).await, [12, 13]);
     }
 
-    /// A series added a moment ago: its air dates are not stamped yet
-    /// and its provider lists none, but the cached detail says which
-    /// episode is next. The mode is split there, not at "everything has
-    /// aired", which left Future Episodes monitoring nothing for good.
+    /// A series added a moment ago: no air dates yet, but the cached
+    /// detail says which episode is next, and the mode splits there.
     #[tokio::test]
     async fn the_cached_next_episode_splits_a_series_with_no_dates_yet() {
         let db = in_memory_pool().await;
@@ -1363,10 +1303,8 @@ mod row_tests {
         assert_eq!(summary.monitored_count, 3);
     }
 
-    /// f25: in a folder merged the Sonarr way, `Season 02/... S02E03` is
-    /// the sequel's third episode. The page, the card and Wanted called
-    /// episode 3 missing, and Missing Episodes left it unmonitored
-    /// because it "exists".
+    /// In a folder merged the Sonarr way, `Season 02/... S02E03` is the
+    /// sequel's third episode, and Missing Episodes must see it as such.
     #[tokio::test]
     async fn another_seasons_file_is_not_this_series_episode() {
         let db = in_memory_pool().await;
@@ -1495,11 +1433,9 @@ mod row_tests {
         assert_eq!((summary.total_count, summary.monitored_count), (28, 0));
     }
 
-    /// The mode and the rows computed from it are written as one step:
-    /// two choices made at the same moment leave one of them, whole. On
-    /// a database file with several connections and several threads,
-    /// where the two writes do interleave without the lock (an in-memory
-    /// pool has one connection, and passed without it).
+    /// The mode and its rows are written as one step: two simultaneous
+    /// choices leave one of them, whole. Needs a file database with several
+    /// connections; an in-memory pool has one and can't interleave.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_mode_changes_at_once_leave_the_mode_and_the_rows_agreeing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1566,11 +1502,9 @@ mod row_tests {
         ensure_rows_for_aired(db, &library, &aired).await
     }
 
-    /// On the day a series starts AniList already calls it releasing,
-    /// with episode 1 as its next and that slot hours off. None has
-    /// aired. That count of none read as no count, and no count as
-    /// "every episode has aired": Future Episodes monitored nothing of
-    /// the season, for good, and Missing Episodes all of it at once.
+    /// On premiere day AniList calls a series releasing with episode 1
+    /// hours off. None has aired, which must not read as "no count" and so
+    /// "everything has aired".
     #[tokio::test]
     async fn on_the_day_a_series_starts_none_of_it_has_aired() {
         let db = in_memory_pool().await;
@@ -1606,11 +1540,8 @@ mod row_tests {
         assert_eq!((summary.monitored_count, summary.total_count), (12, 12));
     }
 
-    /// A series held under MyAnimeList alone, and one refreshed from a
-    /// fallback while AniList was down, carry that provider's word for
-    /// "not started". Only AniList's was known, so such a series had
-    /// aired in full: nothing for Future Episodes, everything for
-    /// Missing Episodes.
+    /// A MAL series, or one refreshed from a fallback while AniList was
+    /// down, carries that provider's word for "not started".
     #[tokio::test]
     async fn not_started_in_another_provider_s_words_has_aired_nothing() {
         let db = in_memory_pool().await;
@@ -1646,11 +1577,9 @@ mod row_tests {
         );
     }
 
-    /// Nothing says how far the series has aired: held under
-    /// MyAnimeList it has no schedule, and its list has no dates while
-    /// the season runs. That is no reason to monitor nothing. Future
-    /// Episodes takes what is past the folder, new episodes join, and
-    /// the rows wait to be decided.
+    /// Nothing says how far a MAL series has aired (no schedule, no dates
+    /// while the season runs). Future Episodes takes what is past the
+    /// folder, new episodes join, and the rows wait to be decided.
     #[tokio::test]
     async fn with_nothing_to_say_what_has_aired_new_episodes_are_still_taken() {
         let db = in_memory_pool().await;
@@ -1706,13 +1635,9 @@ mod row_tests {
         assert!(provisional(&db, id).await.is_empty());
     }
 
-    /// An add while AniList is down, or throttled: the request writes
-    /// the rows from the search result's card, with nothing cached. They
-    /// are a guess, and the first pass that finds the truth decides them,
-    /// whichever it is. It used to be the add's own metadata fetch or
-    /// none, so when that failed Future Episodes monitored nothing and no
-    /// later refresh changed it. A row set by hand in between is a
-    /// choice, and holds.
+    /// An add while AniList is down or throttled writes provisional rows
+    /// from the search card, and the first pass that knows better decides
+    /// them. A row set by hand in between holds.
     #[tokio::test]
     async fn rows_written_with_nothing_known_are_decided_when_the_truth_arrives() {
         let db = in_memory_pool().await;
@@ -1781,10 +1706,9 @@ mod row_tests {
         assert_eq!(monitored(&db, missing).await, [1, 3, 4, 5, 11]);
     }
 
-    /// An announced series has no count and no schedule, so Future
-    /// Episodes can write no row when it is chosen. The count arrives
-    /// later, and with RSS off the first look at the rows can come after
-    /// the premiere. Episode 1 was ahead when the mode was applied.
+    /// An announced series has no count, so Future Episodes writes no row
+    /// when chosen. When the count arrives after the premiere, episode 1
+    /// was still ahead when the mode was applied.
     #[tokio::test]
     async fn a_series_added_before_its_episodes_were_known_keeps_the_first() {
         let db = in_memory_pool().await;
@@ -1813,10 +1737,8 @@ mod row_tests {
         assert_eq!(monitored(&db, id).await, (1..=12).collect::<Vec<_>>());
     }
 
-    /// The closest case that must take nothing more: a long-runner added
-    /// while nothing could be fetched has no rows either, and nothing
-    /// said how far it had aired. Its backlog is not "what turned up
-    /// later".
+    /// A long-runner added while nothing could be fetched: its backlog is
+    /// not "what turned up later".
     #[tokio::test]
     async fn a_running_series_added_with_nothing_known_takes_no_backlog() {
         let db = in_memory_pool().await;
@@ -1844,9 +1766,9 @@ mod row_tests {
         assert_eq!(monitored(&db, id).await, [9, 10]);
     }
 
-    /// Rows a database already had are not decided again by any pass:
-    /// a row set by hand cannot be told from one an older rule wrote,
-    /// and monitoring a backlog starts downloads nobody asked for.
+    /// Existing rows are not decided again by any pass: a row set by hand
+    /// can't be told from one an older rule wrote, and monitoring a backlog
+    /// starts downloads nobody asked for.
     #[tokio::test]
     async fn rows_from_before_are_left_as_they_are() {
         let db = in_memory_pool().await;

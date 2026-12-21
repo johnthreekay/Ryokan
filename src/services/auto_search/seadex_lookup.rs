@@ -1,15 +1,6 @@
-//! SeaDex lookup + cache + DB persistence. Split out of `mod.rs`
-//! during the v1.5 refactor — about 550 lines of self-contained
-//! cache/state/HTTP code that the rest of `auto_search` only touches
-//! through `fetch_seadex_payload` + `seadex_gates` + `is_seadex_match`
-//! (the three `pub(super)` entry points exposed below) and through
-//! `seadex_warm_cache_from_db` / `prewarm_seadex_negative` (called
-//! from main.rs's startup hook).
-//!
-//! The in-memory `SEADEX_CACHE` / `SEADEX_INFLIGHT` statics live here
-//! too. The cache key is `anilist_id` so synthetic Jikan-fallback rows
-//! (negative ids) never enter — the auto-search sweep in `mod.rs`
-//! filters those at the call site.
+//! SeaDex (releases.moe) lookups: in-memory cache, single-flight guard
+//! and SQLite persistence. Keyed by positive AniList id, so MAL-fallback
+//! rows (negative ids) never enter.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
@@ -24,79 +15,35 @@ use crate::services::custom_formats::{self, CompiledCustomFormat};
 use crate::services::nyaa::{self, SearchResult};
 use crate::services::{logger, seadex};
 
-/// Look up the SeaDex entry for `anilist_id` and return the set of
-/// usable "best" info hashes. Disabled (or lookup-failed) returns an
-/// empty set, which causes the scoring-time SeaDex bonus and any
-/// `SeaDexBest` Custom Format spec to harmlessly contribute zero.
-///
-/// Emits both `tracing::debug!` lines (for `RUST_LOG=ryokan=debug`
-/// console readers) and `LogCategory::AutoSearch` rows (for the
-/// in-app Log Viewer) for every call — skip, hit, miss, and error.
-/// The previous version silently swallowed errors into
-/// `HashSet::new()`, which made a dead releases.moe indistinguishable
-/// from "SeaDex not configured" or "this title isn't on SeaDex."
-/// Everything the auto-search pipeline needs from one SeaDex lookup:
-/// the set of "best" info hashes (for the filter bypass and score
-/// overlay) and fully-populated `SearchResult` candidates built
-/// directly from each curated torrent's Nyaa view page.
-///
-/// The pre-fetched candidates are the key to surfacing SeaDex releases
-/// whose Nyaa titles don't overlap with the target's AniList aliases
-/// (smol's `Monogatari (Season 9)` megapack for Kizumonogatari Part 2
-/// is the canonical example). The text-query sweep can't find them;
-/// we go direct to `/view/<id>` and inject the result ourselves.
+/// What a search needs from one SeaDex lookup: the "best" info hashes
+/// (filter bypass and score overlay) and a candidate built from each
+/// curated torrent's Nyaa view page. The candidates surface picks whose
+/// Nyaa titles share no alias with the target (smol's `Monogatari
+/// (Season 9)` megapack for Kizumonogatari Part 2), which the text
+/// queries can't find. Empty when disabled or the lookup failed.
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct SeaDexPayload {
     pub(super) hashes: HashSet<String>,
-    /// Synthetic candidates fetched directly from each SeaDex-curated
-    /// torrent's Nyaa view URL. Empty when the lookup is skipped or
-    /// fails, or when every fetch fails. Merged into the candidate
-    /// pool by the caller before the text-query sweep runs.
+    /// Merged into the candidate pool before the text queries run.
     pub(super) candidates: Vec<SearchResult>,
 }
 
-/// 24-hour in-memory cache for SeaDex lookups, keyed by AniList ID.
-///
-/// A single auto-search sweep across a multi-target batch (`find_all_for_target`,
-/// `collect_scored_batches_for_target`, `collect_scored_for_target`)
-/// can round-trip releases.moe several times per target, and each hit
-/// also fetches every SeaDex-best torrent's Nyaa view page. For a
-/// JoJo S1–S5 sweep that's up to ~5 × (1 + N) HTTP requests — enough
-/// to throttle both releases.moe and Nyaa on a cold start.
-///
-/// SeaDex is a curated dataset that updates on the order of days, not
-/// minutes — once the community picks a "best" release for a title it
-/// rarely churns — so a 24h TTL amortizes the cost down to ~1 lookup
-/// per target per day while still catching the occasional revision.
-/// Anything shorter burns network round-trips for no observable
-/// correctness benefit. Config changes (preferred groups, resolution)
-/// affect how candidates get *scored* downstream, not what SeaDex
-/// returns, so keying by anilist_id alone is correct.
-///
-/// The cache lives for the lifetime of the process, so a restart is
-/// the operator's escape hatch if they ever need to force-refresh.
+/// SeaDex picks change over days, and each lookup also fetches every
+/// pick's Nyaa view page, so a day amortizes a sweep's requests without
+/// missing revisions. Config (groups, resolution) only affects scoring,
+/// so the AniList id alone is the key.
 const SEADEX_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-// Errors are cached for a much shorter window. The point is to absorb a
-// transient releases.moe outage (or a brief 5xx burst) without every
-// concurrent search hammering the upstream — but not so long that a
-// recovered service stays masked across the next RSS sweep.
+// Long enough to absorb an outage without every search hammering
+// releases.moe, short enough not to mask a recovery past the next RSS sync.
 const SEADEX_ERROR_TTL: Duration = Duration::from_secs(5 * 60);
-// Cap the cache so a long-running process can't accumulate every
-// AniList ID it ever touched. Mirrors anilist::DETAIL_CACHE_MAX_ENTRIES.
 const SEADEX_CACHE_MAX_ENTRIES: usize = 500;
 
-/// Cache value carries an `expires_at` (rather than `fetched_at`) so the
-/// success and error TTLs can coexist without `cache_get` having to know
-/// which kind it is reading.
+/// Stores `expires_at`, so success and error TTLs share one map.
 static SEADEX_CACHE: LazyLock<StdMutex<HashMap<i64, (Instant, SeaDexPayload)>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-/// In-flight registry — one `Notify` per anilist_id currently being
-/// fetched. Concurrent callers find the existing entry, await the
-/// notify, then re-check the cache. Without this, the cold-cache
-/// window is a thundering-herd target: an RSS sweep, a manual button,
-/// and an anibridge request can all fire on the same series in the
-/// same second and each one hits releases.moe.
+/// One `Notify` per AniList id being fetched. Concurrent callers wait on
+/// it and re-read the cache instead of each hitting releases.moe.
 static SEADEX_INFLIGHT: LazyLock<StdMutex<HashMap<i64, Arc<Notify>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
@@ -115,8 +62,7 @@ fn seadex_cache_put_with_ttl(anilist_id: i64, payload: SeaDexPayload, ttl: Durat
         let expires_at = Instant::now() + ttl;
         cache.insert(anilist_id, (expires_at, payload));
         if cache.len() > SEADEX_CACHE_MAX_ENTRIES {
-            // Drop expired first; if still over cap, drop the entry
-            // that expires soonest (effectively LRU under uniform TTL).
+            // Drop expired first, then the entry that expires soonest.
             let now = Instant::now();
             let expired: Vec<i64> = cache
                 .iter()
@@ -126,12 +72,8 @@ fn seadex_cache_put_with_ttl(anilist_id: i64, payload: SeaDexPayload, ttl: Durat
             for k in &expired {
                 cache.remove(k);
             }
-            // Exclude the entry we just inserted from the soonest-expires
-            // candidate set. Without this, an error entry (5-min TTL)
-            // inserted into a cache full of fresh success entries (24h
-            // TTL) immediately self-evicts because it's the row with the
-            // earliest `expires_at` — defeating the negative-cache
-            // coalescing the short TTL was added to provide.
+            // Never the entry just inserted: an error entry (short TTL)
+            // would always expire soonest and evict itself.
             if cache.len() > SEADEX_CACHE_MAX_ENTRIES
                 && let Some((&oldest, _)) = cache
                     .iter()
@@ -152,11 +94,8 @@ fn seadex_cache_put_error(anilist_id: i64) {
     seadex_cache_put_with_ttl(anilist_id, SeaDexPayload::default(), SEADEX_ERROR_TTL);
 }
 
-/// Persist a successful (or "no entry") lookup to SQLite so it survives
-/// process restart. Called from the leader path on the success / no-entry
-/// branches; the error branch deliberately doesn't persist (5-min TTL is
-/// too short to be worth the I/O, and a restart should re-probe upstream
-/// health rather than inherit a "this is broken" verdict).
+/// Persist a complete lookup (hit or "no entry") so it survives a
+/// restart. Errors are never persisted: a restart should ask again.
 async fn seadex_persist_to_db(db: &SqlitePool, anilist_id: i64, payload: &SeaDexPayload) {
     let json = match serde_json::to_string(payload) {
         Ok(s) => s,
@@ -184,10 +123,7 @@ async fn seadex_persist_to_db(db: &SqlitePool, anilist_id: i64, payload: &SeaDex
     }
 }
 
-/// Warm the in-memory SeaDex cache from SQLite at startup. Drops rows
-/// older than `SEADEX_CACHE_TTL` opportunistically (cheap to run during
-/// boot; avoids unbounded growth of the persisted table over time).
-/// Called once from `main()` after migrations.
+/// Warm the in-memory cache from SQLite at startup, deleting expired rows.
 pub async fn seadex_warm_cache_from_db(db: &SqlitePool) {
     let ttl_secs = SEADEX_CACHE_TTL.as_secs() as i64;
     let now = std::time::SystemTime::now()
@@ -195,8 +131,6 @@ pub async fn seadex_warm_cache_from_db(db: &SqlitePool) {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    // Drop expired persisted rows first so the SELECT below doesn't have
-    // to filter them in Rust and the table stays bounded.
     if let Err(e) = sqlx::query("DELETE FROM seadex_lookup_cache WHERE cached_at + ? < ?")
         .bind(ttl_secs)
         .bind(now)
@@ -228,19 +162,15 @@ pub async fn seadex_warm_cache_from_db(db: &SqlitePool) {
         let payload: SeaDexPayload = match serde_json::from_str(&json) {
             Ok(p) => p,
             Err(e) => {
-                // Schema drift in SearchResult or SeaDexPayload would
-                // land here. Skip the row rather than aborting startup;
-                // it'll be re-fetched on next lookup.
+                // Schema drift: skip the row, the next lookup refetches it.
                 tracing::warn!(
                     "seadex: skipping unparseable persisted row anilist_id={anilist_id}: {e}"
                 );
                 continue;
             }
         };
-        // A row persisted before the batch flag came from `release_title`
-        // carries the old detector's answer, and its base score and
-        // breakdown were built on it: skip the row, so the next lookup
-        // fetches and scores it afresh.
+        // A candidate whose batch flag disagrees with `release_title` was
+        // scored by an older detector: skip the row so it is refetched.
         if payload
             .candidates
             .iter()
@@ -258,24 +188,11 @@ pub async fn seadex_warm_cache_from_db(db: &SqlitePool) {
     tracing::info!("seadex: warmed {warmed} persisted cache entries from SQLite");
 }
 
-/// Pre-fetch SeaDex hits for many AniList ids in one OR-batched
-/// PocketBase request and cache the *negative* responses (ids that
-/// SeaDex doesn't know about) so the per-series loop downstream skips
-/// the SeaDex round-trip for those ids entirely.
-///
-/// Designed for the upgrade-search sweep: most series in a typical
-/// library have no SeaDex entry, so a single batched call (50 ids per
-/// chunk) replaces N sequential round-trips for those ids. Hits are
-/// deliberately NOT cached here — the per-series fetch path also pulls
-/// Nyaa view-page candidates for each usable torrent in the entry,
-/// which doesn't fit the "single batch query" shape; letting hits
-/// flow through the lazy path keeps that work amortized across the
-/// loop iterations rather than concentrated in a startup burst.
-///
-/// Already-cached ids (positive or negative) are skipped, so calling
-/// this repeatedly within a TTL window is cheap. Failures are logged
-/// and swallowed: the worst case is the per-series loop pays the
-/// previously-existing per-id cost.
+/// Ask releases.moe about many ids in batched requests and cache only the
+/// "no entry" answers, so a sweep skips SeaDex for most of a library.
+/// Hits are not cached here: a hit's payload needs its Nyaa view-page
+/// candidates, which the per-series lookup fetches. Cached and in-flight
+/// ids are skipped. Failures are logged and swallowed.
 pub async fn prewarm_seadex_negative(db: &SqlitePool, anilist_ids: &[i64]) {
     let to_query: Vec<i64> = anilist_ids
         .iter()
@@ -283,10 +200,7 @@ pub async fn prewarm_seadex_negative(db: &SqlitePool, anilist_ids: &[i64]) {
         .filter(|id| {
             *id > 0
                 && seadex_cache_get(*id).is_none()
-                // Don't prewarm an id that's already being fetched by another
-                // concurrent path (RSS sweep, manual button, anibridge request).
-                // The leader's `seadex_cache_put` will populate the cache for us;
-                // doubling the request would defeat the in-flight coalescing.
+                // Its leader will fill the cache.
                 && !seadex_inflight_contains(*id)
         })
         .collect::<HashSet<i64>>()
@@ -321,9 +235,7 @@ pub async fn prewarm_seadex_negative(db: &SqlitePool, anilist_ids: &[i64]) {
     );
 }
 
-/// Cheap non-blocking check for "is this anilist_id currently being
-/// fetched by some other coalesced path?" Returns false on lock
-/// poisoning so prewarm errs on the side of doing the work.
+/// False on a poisoned lock, so the prewarm errs on doing the work.
 fn seadex_inflight_contains(anilist_id: i64) -> bool {
     SEADEX_INFLIGHT
         .lock()
@@ -331,10 +243,8 @@ fn seadex_inflight_contains(anilist_id: i64) -> bool {
         .unwrap_or(false)
 }
 
-/// Drop guard — removes the in-flight registry entry and wakes any
-/// waiters even if the leader's fetch panics or returns early. Without
-/// this, a stuck entry would block every future lookup for that
-/// anilist_id until process restart.
+/// Removes the in-flight entry and wakes waiters even if the leader
+/// panics or returns early, so a stuck entry can't block the id forever.
 struct SeaDexInFlightGuard {
     anilist_id: i64,
     notify: Arc<Notify>,
@@ -361,9 +271,7 @@ pub(super) async fn fetch_seadex_payload(
         tracing::debug!(
             "seadex: skipping lookup — gate off (seadex_enabled=false and no SeaDex CF installed)"
         );
-        // Intentionally no DB log row for the "gate off" path — this
-        // would spam the Log Viewer with one line per search for every
-        // user who hasn't turned SeaDex on.
+        // No DB log row: it would be one per search with SeaDex off.
         return SeaDexPayload::default();
     }
     if anilist_id <= 0 {
@@ -388,17 +296,9 @@ pub(super) async fn fetch_seadex_payload(
         return cached;
     }
 
-    // Leadership election. If another task is already fetching this
-    // anilist_id, wait for it to finish and then re-read the cache.
-    // Loop because a leader could finish without populating the cache
-    // (defensive against future bail-outs); in that case we re-attempt
-    // leadership ourselves rather than spinning on a notify that's
-    // already been sent.
-    //
-    // The `Role` enum exists to keep the `StdMutex` guard out of the
-    // async scope — `MutexGuard` is `!Send`, so we have to drop it
-    // before any `.await` (the compiler can't see that `drop(inflight)`
-    // happens before the await on its own).
+    // Lead the fetch, or wait for the leader and re-read the cache. Loops
+    // because a leader may finish without filling the cache. `Role` keeps
+    // the `!Send` `MutexGuard` out of scope before any `.await`.
     enum Role {
         Lead(SeaDexInFlightGuard),
         Wait(Arc<Notify>),
@@ -406,8 +306,7 @@ pub(super) async fn fetch_seadex_payload(
     let _guard: Option<SeaDexInFlightGuard> = loop {
         let role = match SEADEX_INFLIGHT.lock() {
             Err(_) => {
-                // Poisoned — skip coalescing entirely and just fetch.
-                // Redundant network work beats wedging the path.
+                // Poisoned: fetch without coalescing rather than wedge.
                 break None;
             }
             Ok(mut inflight) => {
@@ -420,19 +319,12 @@ pub(super) async fn fetch_seadex_payload(
                 }
             }
         };
-        // MutexGuard dropped at end of `match` expression above.
         match role {
             Role::Lead(g) => break Some(g),
             Role::Wait(notify) => {
-                // Subscribe BEFORE re-checking the cache. `Notify::notify_waiters`
-                // doesn't leave a permit for future `.notified()` calls — if the
-                // leader fires the notify between our unlock above and our
-                // first poll, we'd hang forever waiting for a notification
-                // that already happened. The recipe from tokio's docs is
-                // pin → enable → re-check → await: enabling registers our
-                // waiter atomically against the next `notify_waiters`, so
-                // any notification fired after `enable()` (including ones
-                // that race with our cache re-check) wakes us correctly.
+                // Enable the waiter before re-checking the cache:
+                // `notify_waiters` leaves no permit, so a notify fired
+                // between the unlock and the first poll would be lost.
                 let waiter = notify.notified();
                 tokio::pin!(waiter);
                 waiter.as_mut().enable();
@@ -445,7 +337,6 @@ pub(super) async fn fetch_seadex_payload(
                     tracing::debug!("seadex: coalesced wait hit for anilist_id={anilist_id}");
                     return cached;
                 }
-                // Leader didn't populate; loop and try to lead ourselves.
                 continue;
             }
         }
@@ -479,9 +370,8 @@ pub(super) async fn fetch_seadex_payload(
                 preferred_groups: preferred_groups.to_vec(),
                 preferred_resolution: preferred_resolution.to_string(),
                 prefer_subs,
-                // SeaDex picks are scored for the seed only; a `v2`
-                // among them is worth the bonus whatever the proper
-                // policy says, since the pick itself is curated.
+                // The pick is curated: a `v2` earns the bonus whatever
+                // the proper policy says.
                 prefer_revisions: true,
             };
             let view_urls = entry
@@ -509,8 +399,6 @@ pub(super) async fn fetch_seadex_payload(
                 &format!("anilist_id={anilist_id}"),
             )
             .await;
-            // Cache the "no entry" result so we don't re-hit releases.moe
-            // for the same anilist_id within the TTL window.
             let payload = SeaDexPayload::default();
             seadex_cache_put(anilist_id, payload.clone());
             seadex_persist_to_db(db, anilist_id, &payload).await;
@@ -525,9 +413,6 @@ pub(super) async fn fetch_seadex_payload(
                 &format!("anilist_id={anilist_id}, error={e}"),
             )
             .await;
-            // Negative-cache the failure (short TTL) so concurrent
-            // searches and immediate retries don't hammer a broken
-            // upstream until the window expires.
             seadex_cache_put_error(anilist_id);
             SeaDexPayload::default()
         }
@@ -537,9 +422,8 @@ pub(super) async fn fetch_seadex_payload(
 /// The payload for an entry: `hashes` plus a candidate fetched from
 /// each curated torrent's Nyaa listing page in `view_urls`, cached and
 /// persisted. A failed fetch leaves its candidate out, so that payload
-/// is cached for [`SEADEX_ERROR_TTL`] only and not persisted: kept for
-/// a day (and across a restart), it hid the curated release from every
-/// search's seed until it expired.
+/// is cached for [`SEADEX_ERROR_TTL`] only and not persisted, so the
+/// missing pick isn't hidden from every seed for a day.
 async fn payload_with_candidates(
     db: &SqlitePool,
     anilist_id: i64,
@@ -548,11 +432,8 @@ async fn payload_with_candidates(
     view_urls: Vec<String>,
     opts_for_score: nyaa::SearchOptions,
 ) -> SeaDexPayload {
-    // Fetch each usable torrent's view page in parallel via
-    // JoinSet — a typical SeaDex entry has 1–4 usable torrents
-    // and the previous serial loop turned that into 1–4 ×
-    // ~500ms of wall time on cache miss. Concurrency is
-    // self-bounded by `view_urls.len()`, so no semaphore needed.
+    // In parallel. An entry has a handful of usable torrents, so no
+    // semaphore is needed.
     let mut join_set: tokio::task::JoinSet<(String, Result<SearchResult, String>)> =
         tokio::task::JoinSet::new();
     for view_url in view_urls {
@@ -602,13 +483,9 @@ async fn payload_with_candidates(
     payload
 }
 
-/// Decide whether the current search call needs to make a SeaDex
-/// network round-trip. Hashes are required if *either* the config has
-/// SeaDex enabled (hardcoded boost) or the compiled CF set contains a
-/// `SeaDexBestSpecification` (Custom-Format-driven boost) — so one call
-/// serves both paths. Returns the gate flag plus the "hardcoded boost
-/// active" flag (suppressed whenever the user has a SeaDex CF, to
-/// avoid double-counting).
+/// Whether a search needs a SeaDex lookup (the toggle or a `SeaDexBest`
+/// Custom Format) and whether the toggle's own boost applies. A SeaDex
+/// Custom Format suppresses the boost so the two never double-count.
 pub(crate) fn seadex_gates(
     config: &Config,
     cfs: &[CompiledCustomFormat],
@@ -621,16 +498,12 @@ pub(crate) fn seadex_gates(
     (needs_lookup, boost_enabled)
 }
 
-/// Hash sets RSS fetched itself, keyed by AniList id, with the same
-/// success and error TTLs as [`SEADEX_CACHE`]. Kept apart from that
-/// cache because a payload there has to carry the seeded candidates a
-/// search merges into its pool; a hashes-only entry would hide them
-/// from the next search for a day. In memory only, for the same
-/// reason: the persisted table warms [`SEADEX_CACHE`] at boot.
+/// Hash sets RSS fetched itself, with [`SEADEX_CACHE`]'s TTLs. Kept apart
+/// (and out of the persisted table, which warms [`SEADEX_CACHE`]) because
+/// a hashes-only entry there would hide a search's seed candidates.
 static SEADEX_HASH_CACHE: LazyLock<StdMutex<HashMap<i64, HashCacheEntry>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-/// Expiry and hash set, as [`SEADEX_CACHE`] keeps an expiry per payload.
 type HashCacheEntry = (Instant, HashSet<String>);
 
 fn seadex_hash_cache_get(anilist_id: i64) -> Option<HashSet<String>> {
@@ -649,16 +522,12 @@ fn seadex_hash_cache_put(anilist_id: i64, hashes: HashSet<String>, ttl: Duration
     }
 }
 
-/// The SeaDex "best" hashes for the series RSS is about to score, keyed
-/// by AniList id; an id with no entry, no AniList id (the negative MAL
-/// sentinel) or a failed lookup is absent. RSS scores feed items and
-/// never searches, so it needs only the hashes, which come in the
-/// releases.moe entry itself: a search's cached payload is used when
-/// there is one, and every other id goes into one batched request
-/// ([`seadex::lookup_batch`], 50 ids each) with none of the Nyaa view
-/// page fetches a search's lookup makes for its seed candidates. A
-/// "no entry" answer is complete without candidates, so it goes into
-/// the shared cache and the table as the prewarm writes it.
+/// SeaDex "best" hashes for the series RSS is about to score, by AniList
+/// id. An id with no entry, no AniList id or a failed lookup is absent.
+/// RSS needs only hashes: a search's cached payload is used when there is
+/// one, and the rest go into one [`seadex::lookup_batch`] with no Nyaa
+/// view-page fetches. A "no entry" answer is complete, so it goes into
+/// the shared cache and the table.
 pub(crate) async fn seadex_hashes_for_rss(
     db: &SqlitePool,
     needs_lookup: bool,
@@ -722,14 +591,9 @@ pub(crate) async fn seadex_hashes_for_rss(
 }
 
 /// True if `info_hash` (non-empty) is in the SeaDex best-hashes set.
-///
-/// **Both inputs must already be lowercase.** `seadex::best_hashes`
-/// populates the set with lowercase strings, and `extract_hash` in
-/// `services::nyaa` lowercases every scraped magnet hash at parse
-/// time. Enforced by `debug_assert!` so a future caller that forgets
-/// fails loudly in tests. The previous version called
-/// `info_hash.to_ascii_lowercase()` on every invocation — one
-/// allocation per candidate × per CF, which adds up on a batch sweep.
+/// Both must already be lowercase (`seadex::best_hashes` and the Nyaa
+/// parser lowercase them); a `debug_assert!` catches a caller that
+/// doesn't, which saves an allocation per candidate per Custom Format.
 pub(super) fn is_seadex_match(info_hash: &str, seadex_hashes: &HashSet<String>) -> bool {
     if info_hash.is_empty() || seadex_hashes.is_empty() {
         return false;
@@ -745,14 +609,8 @@ pub(super) fn is_seadex_match(info_hash: &str, seadex_hashes: &HashSet<String>) 
 mod tests {
     use super::*;
 
-    // ── SeaDex persistence ───────────────────────────────────────────
-
-    // ── SeaDex persistence ───────────────────────────────────────────
-    //
-    // Use anilist_ids in the 990_000_000+ range so they can't collide
-    // with the in-memory `SEADEX_CACHE` global between tests run on the
-    // same process. (Tests get their own in-memory SQLite pool, but the
-    // process-global LazyLock cache is shared.)
+    // Ids in the 990_000_000 range keep clear of other tests' entries in
+    // the process-wide caches.
 
     #[tokio::test]
     async fn seadex_persist_round_trips_through_warm() {
@@ -785,7 +643,6 @@ mod tests {
         crate::models::migrate(&db).await.unwrap();
 
         let anilist_id = 990_000_002;
-        // Insert a row whose `cached_at` is older than the TTL.
         let stale_cached_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -803,8 +660,6 @@ mod tests {
 
         seadex_warm_cache_from_db(&db).await;
 
-        // The expired row should be evicted from the persistent table
-        // and never make it into the in-memory cache.
         let count: (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM seadex_lookup_cache WHERE anilist_id = ?")
                 .bind(anilist_id)
@@ -815,10 +670,8 @@ mod tests {
         assert!(seadex_cache_get(anilist_id).is_none());
     }
 
-    // ── RSS hash lookup ──────────────────────────────────────────────
-    //
-    // Every id below is cached before the call, so none of these tests
-    // reaches releases.moe: a miss would be a live request.
+    // Every id below is cached before the call: a miss would be a live
+    // request to releases.moe.
 
     fn one_hash(hash: &str) -> HashSet<String> {
         HashSet::from([hash.to_string()])
@@ -892,8 +745,6 @@ mod tests {
         let anilist_id = 990_000_003;
         seadex_cache_put_error(anilist_id);
 
-        // The negative-error path must not write to SQLite — restart
-        // should re-probe upstream rather than inherit a "broken" verdict.
         let count: (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM seadex_lookup_cache WHERE anilist_id = ?")
                 .bind(anilist_id)
@@ -901,7 +752,6 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count.0, 0);
-        // But the in-memory cache should hold the (default) negative entry.
         assert!(seadex_cache_get(anilist_id).is_some());
     }
 
@@ -919,10 +769,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_payload_missing_a_curated_candidate_is_not_kept_for_a_day() {
-        // A view page that failed to load (a 503 from Nyaa, or here a
-        // link that is not the Nyaa origin, which fails with no request)
-        // leaves that curated release out of the payload. Kept for 24 h
-        // and persisted, it hid the release from every seed that day.
+        // A failed view page (here a non-Nyaa link, which fails with no
+        // request) leaves its pick out: short TTL, not persisted.
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let anilist_id = 990_000_005;
@@ -960,21 +808,13 @@ mod tests {
 
     #[tokio::test]
     async fn seadex_inflight_contains_tracks_registry() {
-        // Locks the contract that `prewarm_seadex_negative` relies on
-        // when filtering ids: an id with a registered Notify reads as
-        // "inflight" and an unregistered one doesn't. Without this
-        // gate the prewarm could redundantly issue a request that's
-        // already mid-flight on another path.
         let anilist_id = 990_000_004;
-        // Sanity: not present at start.
         assert!(!seadex_inflight_contains(anilist_id));
-        // Register a fake in-flight entry, then verify the helper sees it.
         {
             let mut map = SEADEX_INFLIGHT.lock().unwrap();
             map.insert(anilist_id, Arc::new(Notify::new()));
         }
         assert!(seadex_inflight_contains(anilist_id));
-        // Clean up so other tests aren't affected.
         SEADEX_INFLIGHT.lock().unwrap().remove(&anilist_id);
         assert!(!seadex_inflight_contains(anilist_id));
     }

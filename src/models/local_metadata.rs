@@ -22,9 +22,8 @@ fn relation_is_cacheable(rel: &RelatedEntry) -> bool {
 
 pub fn normalize_relation_type(rel_type: &str) -> &str {
     match rel_type {
-        // MAL/Jikan uses PARENT_STORY for entries that are effectively the franchise
-        // parent. Normalizing this lets us dedupe it against incoming SIDE_STORY/PARENT
-        // edges instead of rendering the same title twice under slightly different labels.
+        // MAL's name for PARENT. Normalized so it dedupes against PARENT edges
+        // instead of showing one title twice under two labels.
         "PARENT_STORY" => "PARENT",
         other => other,
     }
@@ -38,21 +37,18 @@ pub fn reverse_relation_type(rel_type: &str) -> Option<&'static str> {
         "PARENT" => Some("SIDE_STORY"),
         "CHARACTER" => Some("CHARACTER"),
         "SPIN_OFF" => Some("PARENT"),
-        // MAL/Jikan "Summary" / "Full Story" links are often one-way editorial
-        // pointers rather than true bidirectional graph edges. Reversing them makes
-        // recap/compilation entries leak onto pages where MAL does not show them.
+        // MAL's Summary / Full Story links are one-way: reversed, recaps would
+        // show on pages where MAL doesn't list them.
         "SUMMARY" => None,
         "FULL_STORY" => None,
         _ => None,
     }
 }
 
-/// Which anime a relation names, for de-duplicating a relation list.
-/// The AniList id when there is one; the MAL id only for an entry
-/// without (a MAL-sourced relation, `provider_id = -mal_id`). Keying on
-/// the MAL id first made two AniList entries that share one (#292:
-/// Steel Ball Run's 1st STAGE and 2nd - 3rd STAGE, MAL 61469) one
-/// entry, so each dropped the other as a link to itself.
+/// Which anime a relation names, for de-duplicating a relation list: the
+/// AniList id when there is one, the MAL id only for a MAL-sourced entry.
+/// Don't key on the MAL id first: AniList can split one MAL entry into
+/// several, and each part would drop the others as itself.
 pub(crate) fn relation_identity_key(provider_id: i64, mal_id: Option<i64>) -> String {
     if provider_id > 0 {
         format!("al:{provider_id}")
@@ -63,11 +59,10 @@ pub(crate) fn relation_identity_key(provider_id: i64, mal_id: Option<i64>) -> St
     }
 }
 
-/// Whether two relation endpoints are the same anime, across providers:
-/// two AniList ids decide alone, and a MAL-sourced entry is the AniList
-/// entry carrying its MAL id. Used for "is this the page's own series"
-/// checks, where a MAL-sourced relation pointing back at an AniList page
-/// must still count (the Monogatari self-card).
+/// Whether two relation endpoints are the same anime across providers:
+/// two AniList ids decide alone, and a MAL-sourced entry matches the
+/// AniList entry carrying its MAL id. For "is this the page's own series"
+/// checks.
 pub(crate) fn same_relation_entry(a: (i64, Option<i64>), b: (i64, Option<i64>)) -> bool {
     if a.0 > 0 && b.0 > 0 {
         return a.0 == b.0;
@@ -105,7 +100,6 @@ async fn replace_relations_table(
     );
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for rel in relations.iter().filter(|r| relation_is_cacheable(r)) {
-        // Skip self-references.
         if rel.id == owner_id {
             continue;
         }
@@ -142,11 +136,9 @@ async fn replace_relations_table(
             let Some(reverse_type) = reverse_relation_type(&rel.relation_type) else {
                 continue;
             };
-            // Skip self-references — the owner shouldn't point back to itself.
             if rel.id == owner_id {
                 continue;
             }
-            // Also skip the owner reached through the other provider.
             if same_relation_entry((rel.id, rel.id_mal), (owner.id, owner.id_mal)) {
                 continue;
             }
@@ -194,16 +186,12 @@ pub async fn get_incoming_relations_for_provider(
     provider_id: i64,
     mal_id: Option<i64>,
 ) -> Result<Vec<RelatedEntry>, sqlx::Error> {
-    // When provider_id is negative (MAL-sourced, id = -mal_id), the related_provider_id
-    // column stores the negated MAL ID and related_mal_id stores the positive MAL ID.
-    // We match on both but must deduplicate since both can match the same row. The MAL id
-    // matches only across providers (one side MAL-sourced): an AniList row pointing at
-    // another AniList entry of the same MAL id is about that sibling (#292).
-    // Important: for incoming relations, provider_relations_cache rows describe the *target*
-    // in their title/cover columns because those columns are copied from the related entry at
-    // insert time. Using those columns here makes the source relation card render as the current
-    // series, which is exactly the self-card bug seen on Monogatari pages. Always hydrate the
-    // source card from provider_metadata_cache instead.
+    // Matches on the provider id and on the MAL id, so results are deduped.
+    // The MAL id matches only when one side is MAL-sourced: an AniList row
+    // naming another AniList entry with the same MAL id is about that
+    // sibling.
+    // The relation row's title and cover columns describe the target (this
+    // series), so the source card is read from provider_metadata_cache.
     let rows = sqlx::query(
         r#"
         SELECT pr.provider_id AS source_provider_id,
@@ -336,19 +324,11 @@ pub async fn get_relations_for_provider(
     get_relations_table(db, "provider_relations_cache", "provider_id", provider_id).await
 }
 
-/// #30 — Walk the PREQUEL chain backwards from `root_provider_id` and
-/// collect the titles of every ancestor along the way. Used to build
-/// franchise-root Nyaa queries so absolute-numbered releases surface
-/// (e.g. `[SubsPlease] Jujutsu Kaisen - 56` for a JJK S3 E9 target —
-/// the S3 AL entry's own titles carry the "Shimetsu Kaiyuu / Culling
-/// Game Part 1" subtitle, which no SubsPlease release uses).
-///
-/// Returns up to a small set of unique titles. Same walk rules as
-/// [`compute_cumulative_prior_episodes`]: TV-format only, pick the
-/// larger episode-count branch, cycle-guarded. Titles come from
-/// `provider_metadata_cache.detail_json` so they match what
-/// `collect_aliases` would produce for that entry if it were fetched
-/// directly.
+/// Titles of every TV ancestor on the PREQUEL chain, deduped
+/// case-insensitively, for franchise-root searches: absolute-numbered
+/// releases use the root's name (`Jujutsu Kaisen - 56` for S3 E9), not a
+/// later season's subtitle. Walks like [`compute_cumulative_prior_episodes`]
+/// (larger branch, cycle guard) but without its air-order check.
 pub async fn resolve_franchise_aliases(db: &SqlitePool, root_provider_id: i64) -> Vec<String> {
     const MAX_DEPTH: usize = 20;
 
@@ -393,57 +373,28 @@ pub async fn resolve_franchise_aliases(db: &SqlitePool, root_provider_id: i64) -
         current = prev_id;
     }
 
-    // Lowercase-dedupe preserving first occurrence.
     let mut seen: HashSet<String> = HashSet::new();
     out.into_iter()
         .filter(|t| seen.insert(t.to_lowercase()))
         .collect()
 }
 
-/// #30 — Walk the PREQUEL chain backwards from `root_provider_id` through
-/// `provider_relations_cache` and return the cumulative episode count.
+/// Episodes of every TV entry before `root_provider_id` on its PREQUEL
+/// chain, the offset of absolute-numbered releases: JJK S3 E9 is
+/// `Jujutsu Kaisen - 56` because S1 (24) + S2 (23) = 47. `0` with no
+/// prequel or no cached relations.
 ///
-/// Used to accept absolute-numbered Nyaa releases against a relative-numbered
-/// AL cour target. `[SubsPlease] Jujutsu Kaisen - 56` is JJK S3 E9 because
-/// S1 (24 episodes) + S2 (23 episodes) = 47, and 47 + 9 = 56. The cumulative
-/// offset for S3 is therefore 47. First-season entries and entries whose
-/// relation cache is empty return `0`.
-///
-/// Why this is a pure cache read:
-/// - `metadata_sync::hydrate_relation_tree` already BFS-walks the whole
-///   franchise graph and writes both forward and reverse edges to
-///   `provider_relations_cache`.
-/// - We never fetch AL here — this function is called on the
-///   refresh/add-series hot path and must not fan out to the network.
-///
-/// Format filter:
-/// - TV-only. SubsPlease-style absolute numbering is a TV release
-///   convention; movies and specials are not part of the cour count
-///   (`Jujutsu Kaisen 0` does not bump S3's absolute offset from 47 to
-///   48). ONA is deliberately excluded for the same reason — most
-///   ONAs are one-off series not folded into a TV franchise's
-///   cumulative count.
-///
-/// Branching:
-/// - When an entry has multiple TV PREQUELs (rare, but shows with both
-///   a main prequel and a prequel side-story do exist), pick the one
-///   with the largest episode count. Main shows always outlast
-///   side-stories in episode count, so this picks the canonical chain
-///   without extra metadata.
-///
-/// Air order:
-/// - AniList's PREQUEL is story order. Nekomonogatari (Kuro) aired in
-///   2012 and is the listed prequel of Bakemonogatari (2009), which
-///   gave Bakemonogatari an offset of 4: `- 05` to `- 15` read as its
-///   episodes 1 to 11, and its own packs failed the import. A prequel
-///   whose first year is after the entry's is passed over (the next
-///   longest that is not takes its place). Years only, and only when
-///   both are known: two cours of one year count as before.
-///
-/// Cycle guard:
-/// - Small cap on walk depth (20 hops) and a `visited` set. Relation
-///   graphs have no legitimate reason to cycle, but a bad cache row
-///   could in principle form a loop.
+/// - A cache read only: it runs on the add and refresh paths and must not
+///   reach the network. The metadata refresh caches the whole graph.
+/// - TV only. Films, specials and ONAs are not in the absolute count
+///   (`Jujutsu Kaisen 0` does not make S3's offset 48).
+/// - With several TV prequels, the one with the most episodes is the main
+///   chain (a side story is shorter).
+/// - AniList's PREQUEL is story order, so a prequel that started airing in
+///   a later year is passed over for the next one: Nekomonogatari (Kuro,
+///   2012) is listed before Bakemonogatari (2009). Only when both years
+///   are known.
+/// - 20 hops at most, with a cycle guard against a bad cache row.
 pub async fn compute_cumulative_prior_episodes(db: &SqlitePool, root_provider_id: i64) -> i32 {
     const MAX_DEPTH: usize = 20;
 
@@ -542,18 +493,15 @@ async fn entry_start_year(db: &SqlitePool, provider_id: i64) -> Option<i32> {
         .flatten()
 }
 
-/// #303 — The episodes of the entries AniList split out of the same MAL
-/// entry before `anilist_id`: walk its PREQUEL edges, any format, while
-/// the prequel carries `mal_id`, and sum their counts. Steel Ball Run
-/// 2nd - 3rd STAGE (210482) shares MAL 61469 with its prequel 1st STAGE
-/// (190327, one episode), so this is 1; Stone Ocean, a different MAL
-/// entry, ends the walk.
+/// Episodes of the earlier parts of a MAL entry AniList split: walk the
+/// PREQUEL edges, any format, while the prequel carries `mal_id`, and sum
+/// their counts. Steel Ball Run 2nd - 3rd STAGE gives 1 (1st STAGE's one
+/// episode); Stone Ocean, another MAL entry, ends the walk.
 ///
-/// `None` when the entry has no such prequel (the first part of a split,
-/// every ordinary entry, a MAL-fallback row whose negative id has no
-/// AniList relations), and when a prequel's count is unknown: a guessed
-/// offset would misnumber every release. A pure cache read, like the TV
-/// walk; same hop cap and cycle guard.
+/// `None` with no such prequel (the first part, an ordinary entry, a
+/// MAL-fallback row) or when a prequel's count is unknown: a guessed
+/// offset would misnumber every release. A cache read, with the same hop
+/// cap and cycle guard as the TV walk.
 pub async fn split_prior_episodes(
     db: &SqlitePool,
     anilist_id: i64,
@@ -661,10 +609,9 @@ async fn get_episode_table(
     Ok(out)
 }
 
-/// `get_episode_table` as one row: the list built by SQLite as a JSON
-/// array, with each localized title that equals `title` sent as `null`.
-/// For One Piece that is one value instead of 1,180 rows of seven
-/// columns, each copied on the worker thread and looked up by name.
+/// `get_episode_table` as one JSON array built by SQLite, with each
+/// localized title equal to `title` sent as `null`. For a long series
+/// (One Piece) one value is far cheaper than a thousand decoded rows.
 async fn get_episode_table_compact(
     db: &SqlitePool,
     table: &str,
@@ -753,8 +700,7 @@ pub async fn get_episode_map_for_provider(
     get_episode_table(db, "provider_episode_metadata", "provider_id", provider_id).await
 }
 
-/// `get_episode_map_for_series` read as one statement, for the series
-/// page's episode list. Same map, same values.
+/// `get_episode_map_for_series` read as one statement. Same map.
 pub async fn get_episode_map_compact_for_series(
     db: &SqlitePool,
     series_id: i64,
@@ -771,28 +717,22 @@ pub async fn get_episode_map_compact_for_provider(
 }
 
 /// How far each series has aired: the highest episode known to have
-/// aired, from the cached air dates and the airing schedule together.
-/// This and `aired_state` are the one answer to "has this episode
-/// aired": the library cards' completeness bars, the Wanted page, the
-/// searches, monitoring and the series page all read it (the last two
-/// through `aired_through`), so an episode is never missing on one page
-/// and unaired on another.
-/// Notes on the dated half (`DATED_AIRED`):
-/// - `episode_number >= 1` skips the negative-cache sentinel row
-///   (episode 0) the Jikan/Kitsu fallback writes.
+/// aired, from the cached air dates, the airing schedule and the cached
+/// next episode together. With [`aired_state`] this is the one answer to
+/// "has this episode aired", so every page agrees.
+///
+/// The dated half (`DATED_AIRED`):
+/// - `episode_number >= 1` skips the negative-cache sentinel (episode 0).
 /// - `length(aired) >= 10` skips the unknown markers ('' and '-').
-/// - The substr comparison is lexicographic, which is chronological
-///   for ISO dates; `date('now')` renders as `YYYY-MM-DD` in UTC.
-/// - It is the highest dated episode, not a count of them: a list with
-///   one undated row in the middle is still aired through its last
-///   dated one.
-/// - A slot in the schedule is an exact time and a provider's date is a
-///   day in Japan, so the slot wins: an episode at or past the first
-///   slot still ahead has not aired, whatever its date says.
-/// - A series is in the map only when something counts for it. A 0 is
-///   a count too: its first slot is still ahead, or its cached entry
-///   names episode 1 as the next. A series that is not in the map has
-///   nothing to go by ([`Aired::Unknown`]).
+/// - ISO dates compare as text; `date('now')` is `YYYY-MM-DD` in UTC.
+/// - It is the highest dated episode, not a count, so an undated row in
+///   the middle doesn't hold it back.
+/// - A schedule slot is an exact time while a provider's date is a day in
+///   Japan, so the slot wins: an episode at or past the first slot still
+///   ahead has not aired.
+///
+/// A series is in the map only when something counts for it, and 0 is a
+/// count. A series missing from the map is [`Aired::Unknown`].
 pub async fn aired_episode_counts(db: &SqlitePool) -> Result<HashMap<i64, i64>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(format!(
         "SELECT series_id, MAX(n) FROM (
@@ -814,12 +754,9 @@ pub async fn aired_episode_counts(db: &SqlitePool) -> Result<HashMap<i64, i64>, 
 }
 
 /// True for a series that has not started, in any provider's words:
-/// AniList's `NOT_YET_RELEASED`, MyAnimeList's `Not yet aired` (stored
-/// as `NOT_YET_AIRED`), Kitsu's `upcoming`, `unreleased` and `tba`. A
-/// series held under MyAnimeList alone, and one refreshed from a
-/// fallback while AniList was down, carry those. Every place that asks
-/// "has it started" asks here: compared with AniList's word alone, a
-/// series MyAnimeList called not yet aired had aired in full.
+/// AniList's `NOT_YET_RELEASED`, MAL's `Not yet aired`, Kitsu's
+/// `upcoming`, `unreleased` and `tba`. A series refreshed from a fallback
+/// carries those, so ask here rather than compare AniList's word.
 pub fn not_started(status: &str) -> bool {
     let word = status.trim().to_ascii_uppercase().replace([' ', '-'], "_");
     matches!(
@@ -828,10 +765,8 @@ pub fn not_started(status: &str) -> bool {
     )
 }
 
-/// How far a series has aired. "None has", "every one has" and "nothing
-/// says" are three answers: read as one number, the last was either of
-/// the others, and Future Episodes monitored nothing of a series on the
-/// day it started.
+/// How far a series has aired. "None has" and "nothing says" are
+/// different answers and must not collapse into one number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aired {
     /// Episodes `1..=n` have aired and none past them. 0: none has.
@@ -842,11 +777,9 @@ pub enum Aired {
 }
 
 impl Aired {
-    /// The bound for a reader that lists or looks for aired episodes
-    /// (the library card, Wanted, the series page, the searches): with
-    /// nothing to go by an episode may have aired, so every one of
-    /// `total` counts. Honest for a series whose provider gives no
-    /// dates at all, which would otherwise never be searched.
+    /// The bound for a reader that lists or searches aired episodes:
+    /// with nothing to go by every one of `total` counts, or a series
+    /// whose provider gives no dates would never be searched.
     pub fn or_total(self, total: i64) -> i64 {
         match self {
             Aired::Through(n) => n,
@@ -858,17 +791,13 @@ impl Aired {
 /// How far a series has aired, from its status, its episode count (0
 /// when unknown) and `aired_episode_counts`' answer for it.
 ///
-/// A series that has ended has aired every episode it has, whatever
-/// the cached episode list carries dates for, which is what the series
-/// page already says of an undated episode. The list can be shorter
-/// than the count: MAL files Suzumiya Haruhi no Yuuutsu (2009) as its
-/// 14 new episodes and AniList as all 28, so 14 rows were dated, the
-/// card read "28 / 14" beside a series page saying 28 / 28, and Wanted
-/// never listed episodes 15 to 28. The statuses are the three
-/// `AnimeDetail::is_finished` takes.
+/// An ended series has aired every episode, whatever the cached list
+/// dates: the list can be shorter than the count (MAL files Suzumiya
+/// Haruhi no Yuuutsu (2009) as 14 episodes, AniList as 28). The statuses
+/// are the ones `AnimeDetail::is_finished` takes.
 ///
-/// Otherwise the count, when there is one, and a count of 0 is one. A
-/// series that has not started has aired nothing.
+/// Otherwise the count, where 0 is a count. A series that has not started
+/// has aired nothing.
 pub fn aired_state(status: &str, total: i64, counted: Option<i64>) -> Aired {
     let ended = matches!(status, "FINISHED" | "FINISHED_AIRING" | "CANCELLED");
     if ended && total > 0 {
@@ -882,10 +811,8 @@ pub fn aired_state(status: &str, total: i64, counted: Option<i64>) -> Aired {
     }
 }
 
-/// How many of a series' episodes have aired, for the library card's
-/// "have / aired", the Wanted page's missing list and the searches: the
-/// one rule they read, [`aired_state`] with every episode counted when
-/// nothing says how far the series has aired ([`Aired::or_total`]).
+/// How many of a series' episodes have aired: [`aired_state`] then
+/// [`Aired::or_total`].
 pub fn aired_bound(status: &str, total: i64, counted: Option<i64>) -> i64 {
     aired_state(status, total, counted).or_total(total)
 }
@@ -900,24 +827,18 @@ const DATED_AIRED: &str = "m.episode_number >= 1
                      WHERE a.series_id = m.series_id AND a.airing_at > unixepoch()),
                    2147483647)";
 
-/// The airing schedule's answer to "how many episodes have aired", for
-/// a `GROUP BY series_id` over `episode_airings`: the last episode
-/// whose slot has passed, or the one before the next slot, whichever
-/// is higher (a series whose past slots were never stamped has future
-/// slots only). A provider with no episode list
-/// leaves every air date blank (Tenrai for a season in progress), and
-/// without this bound every such episode reads as unaired.
+/// The schedule's aired count, for a `GROUP BY series_id` over
+/// `episode_airings`: the last episode whose slot has passed or the one
+/// before the next slot, whichever is higher (past slots may never have
+/// been stamped). Needed when the provider gives no air dates (Tenrai for
+/// a season in progress).
 const SCHEDULE_BOUND: &str = "MAX(
                  COALESCE(MAX(CASE WHEN airing_at <= unixepoch() THEN episode END), 0),
                  COALESCE(MIN(CASE WHEN airing_at > unixepoch() THEN episode END) - 1, 0))";
 
-/// The cached detail's answer, as `(series_id, n)` rows: the episodes
-/// before its next airing one have aired. All there is to go by for a
-/// series added a moment ago, with no slot and no date yet. Without it
-/// monitoring and the series page, which hold the detail, said four
-/// episodes had aired while Wanted and the searches took all twelve for
-/// aired. An ended series counts in full whatever this says, so its
-/// detail is not read.
+/// The cached detail's aired count, as `(series_id, n)` rows: the
+/// episodes before its next airing one. All there is for a series added a
+/// moment ago. Ended series are skipped (they count in full anyway).
 static BEFORE_NEXT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT c.series_id AS series_id,
@@ -929,10 +850,8 @@ static BEFORE_NEXT: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// `aired_episode_counts` for one series, for the readers that hold
-/// one (the Wanted page's per-series search menu, a search's bound,
-/// `aired_through`) and must not scan the library. `None` is a series
-/// that is not in that map: nothing counts for it.
+/// `aired_episode_counts` for one series, without scanning the library.
+/// `None` when nothing counts for it.
 pub async fn aired_episode_count(
     db: &SqlitePool,
     series_id: i64,
@@ -956,12 +875,8 @@ pub async fn aired_episode_count(
 }
 
 /// How far one library series has aired: [`aired_state`] over
-/// `aired_episode_count`, for monitoring and the series page, which ask
-/// about single episodes. `total` is the series' episode count (0 when
-/// unknown) and `next_airing_episode` the cached detail's, when the
-/// caller holds it: the episodes before it have aired, which is all
-/// there is to go by for a series with neither a schedule row nor a
-/// dated episode.
+/// `aired_episode_count`. `total` is the episode count (0 when unknown);
+/// `next_airing_episode` is the cached detail's, when the caller holds it.
 pub async fn aired_through(
     db: &SqlitePool,
     series_id: i64,
@@ -973,8 +888,7 @@ pub async fn aired_through(
     aired_through_from(counted, status, total, next_airing_episode)
 }
 
-/// `aired_through` for a caller that has read `aired_episode_count`
-/// already (the series page reads it beside its other queries).
+/// `aired_through` for a caller that already read `aired_episode_count`.
 pub fn aired_through_from(
     counted: Option<i64>,
     status: &str,
@@ -985,9 +899,7 @@ pub fn aired_through_from(
     aired_state(status, total, counted.max(before_next))
 }
 
-/// How many episodes the airing schedule says have aired, or `None`
-/// when the series has no schedule rows. The schedule half of
-/// `aired_episode_count`.
+/// The schedule's aired count for one series, `None` with no schedule rows.
 pub async fn scheduled_aired_bound(
     db: &SqlitePool,
     series_id: i64,
@@ -1005,9 +917,6 @@ pub async fn scheduled_aired_bound(
 mod tests {
     use super::*;
 
-    /// Fresh in-memory pool with the full migration applied. We need
-    /// the whole migration because `provider_relations_cache` depends
-    /// on earlier CREATE TABLE statements running first.
     async fn test_pool() -> SqlitePool {
         let db = SqlitePool::connect("sqlite::memory:")
             .await
@@ -1040,7 +949,6 @@ mod tests {
     /// One relation edge: `(id, id_mal, type, format, episodes)`.
     type Edge<'a> = (i64, Option<i64>, &'a str, &'a str, Option<i32>);
 
-    /// A detail with the given relations.
     fn detail_with_relations(id: i64, id_mal: Option<i64>, relations: &[Edge<'_>]) -> AnimeDetail {
         let relations: Vec<serde_json::Value> = relations
             .iter()
@@ -1069,9 +977,8 @@ mod tests {
 
     #[tokio::test]
     async fn split_siblings_on_one_mal_id_keep_their_relations() {
-        // #292: 1st STAGE (190327) and 2nd - 3rd STAGE (210482) share
-        // MAL 61469. Keyed on the MAL id, each relation to the other was
-        // dropped as a self-reference, and the prequel walk lost it.
+        // 1st STAGE (190327) and 2nd - 3rd STAGE (210482) share MAL 61469;
+        // neither may drop the other as a self-reference.
         let db = test_pool().await;
         let second = detail_with_relations(
             210482,
@@ -1132,17 +1039,13 @@ mod tests {
 
     #[tokio::test]
     async fn cumulative_prior_is_zero_for_first_season_entry() {
-        // No PREQUEL rows at all — offset must be 0 so the legacy
-        // strict-relative filter behavior is preserved for single-cour
-        // shows and for new adds before the relation cache is populated.
         let db = test_pool().await;
         assert_eq!(compute_cumulative_prior_episodes(&db, 1).await, 0);
     }
 
     #[tokio::test]
     async fn cumulative_prior_sums_tv_chain() {
-        // JJK S3 (id=3) ← S2 (id=2, 23 ep) ← S1 (id=1, 24 ep).
-        // Expected offset = 24 + 23 = 47.
+        // JJK S3 (3) <- S2 (2, 23 eps) <- S1 (1, 24 eps).
         let db = test_pool().await;
         insert_prequel(&db, 3, 2, Some(23), "TV").await;
         insert_prequel(&db, 2, 1, Some(24), "TV").await;
@@ -1151,25 +1054,17 @@ mod tests {
 
     #[tokio::test]
     async fn cumulative_prior_skips_movie_prequels() {
-        // JJK 0 (MOVIE) is a prequel to JJK S1 but SubsPlease absolute
-        // numbering does NOT include it — S1 E1 = absolute 1, not 2.
-        // The walker must filter by format = 'TV' to match that
-        // convention.
+        // JJK 0 (MOVIE) is S1's prequel but not in the absolute count.
         let db = test_pool().await;
-        // S3 ← S2 (TV, 23) ← S1 (TV, 24) ← JJK 0 (MOVIE, 1)
         insert_prequel(&db, 3, 2, Some(23), "TV").await;
         insert_prequel(&db, 2, 1, Some(24), "TV").await;
-        // Movie prequel present in the cache but different format.
         insert_prequel(&db, 1, 0, Some(1), "MOVIE").await;
         assert_eq!(compute_cumulative_prior_episodes(&db, 3).await, 47);
     }
 
     #[tokio::test]
     async fn cumulative_prior_handles_null_episodes() {
-        // An entry with NULL episodes (still-airing prequel, or a
-        // relation row written before AL populated the count) must not
-        // crash the walker or produce a negative offset — it just
-        // contributes zero.
+        // An unknown count (a prequel still airing) contributes zero.
         let db = test_pool().await;
         insert_prequel(&db, 2, 1, None, "TV").await;
         assert_eq!(compute_cumulative_prior_episodes(&db, 2).await, 0);
@@ -1177,10 +1072,6 @@ mod tests {
 
     #[tokio::test]
     async fn cumulative_prior_picks_larger_tv_prequel_on_branch() {
-        // Two TV PREQUELs from the same node (uncommon but possible
-        // when both a main show and a prequel side-story point
-        // backwards). The canonical main chain is always the entry
-        // with more episodes, so the walker picks the higher count.
         let db = test_pool().await;
         insert_prequel(&db, 10, 5, Some(12), "TV").await; // side-story
         insert_prequel(&db, 10, 6, Some(24), "TV").await; // main
@@ -1212,10 +1103,7 @@ mod tests {
 
     #[tokio::test]
     async fn franchise_aliases_returns_root_titles_via_prequel_chain() {
-        // JJK S3 (id=3) ← S2 (id=2) ← S1 (id=1, the root).
-        // Franchise aliases for S3 must include S1's titles so the
-        // absolute-number query path can actually hit SubsPlease uploads
-        // titled just "Jujutsu Kaisen".
+        // JJK S3 (3) <- S2 (2) <- S1 (1, the root).
         let db = test_pool().await;
         insert_prequel(&db, 3, 2, Some(23), "TV").await;
         insert_prequel(&db, 2, 1, Some(24), "TV").await;
@@ -1230,25 +1118,17 @@ mod tests {
         insert_provider_titles(&db, 1, "Jujutsu Kaisen", "JUJUTSU KAISEN", "呪術廻戦").await;
 
         let aliases = resolve_franchise_aliases(&db, 3).await;
-        // The root's romaji "Jujutsu Kaisen" must surface somewhere —
-        // the english variant "JUJUTSU KAISEN" has the same lowercase
-        // key so the case-insensitive dedupe can legitimately fold one
-        // into the other, but the franchise-base alias must appear.
+        // The English "JUJUTSU KAISEN" may fold into the romaji.
         assert!(
             aliases
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case("Jujutsu Kaisen")),
             "franchise-root base title must appear, got {aliases:?}"
         );
-        // Native title has a distinct lowercase key, so it must appear
-        // as its own entry.
         assert!(
             aliases.iter().any(|a| a == "呪術廻戦"),
             "root native title must appear, got {aliases:?}"
         );
-        // Intermediate S2 titles should also surface since SubsPlease /
-        // similar might use S2-era aliases on pack titles during the
-        // cross-cour transition.
         assert!(
             aliases
                 .iter()
@@ -1259,15 +1139,12 @@ mod tests {
 
     #[tokio::test]
     async fn franchise_aliases_empty_for_first_season_entry() {
-        // No PREQUEL rows — nothing to surface.
         let db = test_pool().await;
         assert!(resolve_franchise_aliases(&db, 1).await.is_empty());
     }
 
     #[tokio::test]
     async fn franchise_aliases_dedupes_case_insensitive() {
-        // Same title appearing in multiple ancestor language fields
-        // (or at multiple chain depths) must collapse to one entry.
         let db = test_pool().await;
         insert_prequel(&db, 2, 1, Some(12), "TV").await;
         insert_provider_titles(&db, 1, "Same Title", "SAME TITLE", "").await;
@@ -1281,13 +1158,10 @@ mod tests {
 
     #[tokio::test]
     async fn cumulative_prior_terminates_on_cycle() {
-        // Defensive: if a bad cache row points A → B → A, the walker
-        // must stop rather than loop to MAX_DEPTH.
+        // A bad cache row forming 1 -> 2 -> 1 stops at the revisit.
         let db = test_pool().await;
         insert_prequel(&db, 1, 2, Some(12), "TV").await;
         insert_prequel(&db, 2, 1, Some(24), "TV").await;
-        // Start at 1: visit 2 (add 12), then 2's PREQUEL is 1 which is
-        // already visited → stop. Offset should be 12, not unbounded.
         assert_eq!(compute_cumulative_prior_episodes(&db, 1).await, 12);
     }
 
@@ -1323,9 +1197,8 @@ mod tests {
             .expect("cache entry");
     }
 
-    /// AniList's PREQUEL is story order. Nekomonogatari (Kuro) aired in
-    /// 2012 and is listed as the prequel of Bakemonogatari (2009), whose
-    /// releases have never been numbered from 5.
+    /// Nekomonogatari (Kuro, 2012) is AniList's prequel of Bakemonogatari
+    /// (2009), whose releases are not numbered from 5.
     #[tokio::test]
     async fn a_prequel_that_aired_later_is_not_counted() {
         let db = test_pool().await;
@@ -1334,8 +1207,7 @@ mod tests {
         insert_prequel_aired(&db, bake, kuro, 4, Some(2012)).await;
         assert_eq!(compute_cumulative_prior_episodes(&db, bake).await, 0);
 
-        // Monogatari Second Season (2013) still counts all three before
-        // it: each step back is to an entry that aired no later.
+        // Monogatari Second Season (2013) counts all three before it.
         cache_entry_year(&db, second, 2013).await;
         insert_prequel_aired(&db, second, kuro, 4, Some(2012)).await;
         insert_prequel_aired(&db, kuro, nise, 11, Some(2012)).await;
@@ -1343,8 +1215,8 @@ mod tests {
         assert_eq!(compute_cumulative_prior_episodes(&db, second).await, 30);
     }
 
-    /// The year check needs both years. With either unknown the prequel
-    /// counts, as it always did.
+    /// The year check needs both years; with either unknown the prequel
+    /// counts.
     #[tokio::test]
     async fn a_prequel_counts_when_a_year_is_unknown() {
         let db = test_pool().await;
@@ -1360,8 +1232,6 @@ mod tests {
         assert_eq!(compute_cumulative_prior_episodes(&db, 5).await, 12);
     }
 
-    /// The aired count takes the airing schedule when the provider's
-    /// episode list has no dates, and the higher of the two otherwise.
     #[tokio::test]
     async fn aired_count_uses_the_airing_schedule_when_dates_are_blank() {
         let db = test_pool().await;
@@ -1393,23 +1263,19 @@ mod tests {
                 .expect("airing row");
             }
         };
-        // 1: future slots only, from episode 7. Six have aired.
+        // 1: future slots only, from episode 7. 2: past slots only.
+        // 3: first episode still to come. 4: no schedule.
         airing(1, 7, 3600).await;
         airing(1, 8, 608_400).await;
-        // 2: past slots only (the finale aired last week). Three aired.
         airing(2, 2, -700_000).await;
         airing(2, 3, -90_000).await;
-        // 3: first episode still to come. None aired.
         airing(3, 1, 3600).await;
-        // 4: no schedule at all.
 
         let counts = aired_episode_counts(&db).await.expect("counts");
         assert_eq!(counts.get(&1), Some(&6));
         assert_eq!(counts.get(&2), Some(&3));
         assert_eq!(counts.get(&3), Some(&0));
         assert_eq!(counts.get(&4), None);
-        // The first episode still to come is a count of none. No schedule
-        // at all is no count.
         for (sid, want) in [(1, Some(6)), (2, Some(3)), (3, Some(0)), (4, None)] {
             assert_eq!(aired_episode_count(&db, sid).await.expect("count"), want);
         }
@@ -1417,9 +1283,8 @@ mod tests {
         assert_eq!(scheduled_aired_bound(&db, 4).await.expect("bound"), None);
     }
 
-    /// A series row and its cached episode dates and airing slots, for
-    /// the aired-count tests. `dates` are days from today, `slots`
-    /// seconds from now.
+    /// A series with cached episode dates (days from today) and airing
+    /// slots (seconds from now).
     async fn seed_airing_series(
         db: &SqlitePool,
         id: i64,
@@ -1464,9 +1329,8 @@ mod tests {
         }
     }
 
-    /// A provider's date is a day in Japan and a slot an exact time. An
-    /// evening episode's date arrives in UTC hours before its slot, and
-    /// it has not aired until the slot has passed.
+    /// An evening episode's Japan date arrives in UTC hours before its
+    /// slot; it has not aired until the slot passes.
     #[tokio::test]
     async fn a_dated_episode_whose_slot_is_still_ahead_has_not_aired() {
         let db = test_pool().await;
@@ -1485,9 +1349,7 @@ mod tests {
         );
     }
 
-    /// A late-night episode airs on the UTC day before its date in
-    /// Japan: once its slot has passed it has aired, though the cached
-    /// date is tomorrow's.
+    /// A late-night episode airs on the UTC day before its Japan date.
     #[tokio::test]
     async fn an_episode_whose_slot_has_passed_has_aired_before_its_date() {
         let db = test_pool().await;
@@ -1505,8 +1367,6 @@ mod tests {
         );
     }
 
-    /// The dated half is the highest dated episode: one undated row in
-    /// the middle of the list does not hold the last aired one back.
     #[tokio::test]
     async fn the_aired_count_is_the_highest_dated_episode() {
         let db = test_pool().await;
@@ -1528,8 +1388,6 @@ mod tests {
         assert_eq!(aired_episode_counts(&db).await.expect("counts")[&1], 5);
     }
 
-    /// With no slot and no date, the cached detail's next airing episode
-    /// says how far the series has aired.
     #[tokio::test]
     async fn the_next_airing_episode_bounds_a_series_with_no_dates() {
         let db = test_pool().await;
@@ -1539,18 +1397,14 @@ mod tests {
             async move { aired_through(&db, 1, status, 12, next).await }
         };
         assert_eq!(through("RELEASING", Some(5)).await, Aired::Through(4));
-        // The first episode is the next one: none has aired.
         assert_eq!(through("RELEASING", Some(1)).await, Aired::Through(0));
-        // Nothing at all to go by.
         assert_eq!(through("RELEASING", None).await, Aired::Unknown);
         assert_eq!(through("NOT_YET_RELEASED", None).await, Aired::Through(0));
         assert_eq!(through("FINISHED", Some(5)).await, Aired::Through(12));
     }
 
-    /// Review bug 12: monitoring and the series page read the cached next
-    /// episode for a series with no dates, while Wanted, the library
-    /// card and the searches counted every episode as aired. The count
-    /// they all read has it now.
+    /// The shared count reads the cached next episode, so every page
+    /// agrees for a series with no dates.
     #[tokio::test]
     async fn the_aired_count_reads_the_cached_next_episode() {
         let db = test_pool().await;
@@ -1626,18 +1480,12 @@ mod tests {
         out
     }
 
-    /// The series page's one-statement read gives the map the row
-    /// reader gives: a localized title equal to `title` travels as
-    /// `null` and comes back as `title`, one that differs (or is empty
-    /// while `title` is not) stays itself.
     #[tokio::test]
     async fn the_compact_episode_read_matches_the_row_read() {
         let db = test_pool().await;
         let sid = crate::test_support::seed_series(&db, 21, "One Piece").await;
         let episodes = vec![
-            // All four the same: three nulls on the wire.
             cached_ep(1, "Same", "Same", "Same", "Same", "1999-10-20", "jikan"),
-            // All distinct.
             cached_ep(
                 2,
                 "Title",
@@ -1647,9 +1495,7 @@ mod tests {
                 "1999-11-17",
                 "kitsu",
             ),
-            // Some equal, some empty.
             cached_ep(3, "Title", "Title", "", "Native", "", "jikan"),
-            // Empty title: empty strings stay empty.
             cached_ep(4, "", "", "Only English", "", "-", ""),
             // The negative-cache sentinel row.
             cached_ep(0, "", "", "", "", "", "jikan"),
@@ -1676,7 +1522,6 @@ mod tests {
             .expect("compact");
         assert_eq!(fields(&compact), fields(&rows));
 
-        // No rows: an empty map, as the row reader gives.
         assert!(
             get_episode_map_compact_for_series(&db, sid + 1)
                 .await
@@ -1708,52 +1553,37 @@ mod tests {
         assert_eq!(compact[&3].title_english, "null");
     }
 
-    /// The bound the library card and the Wanted page count against. An
-    /// ended series has aired every episode it has: MAL's list for
-    /// Suzumiya Haruhi no Yuuutsu (2009) dates 14 of AniList's 28, and
-    /// the card read "28 / 14".
+    /// MAL's list for Suzumiya Haruhi no Yuuutsu (2009) dates 14 of
+    /// AniList's 28 episodes.
     #[test]
     fn an_ended_series_has_aired_every_episode_it_has() {
         for status in ["FINISHED", "FINISHED_AIRING", "CANCELLED"] {
             assert_eq!(aired_bound(status, 28, Some(14)), 28, "{status}");
             assert_eq!(aired_bound(status, 28, None), 28, "{status}");
         }
-        // A list longer than the count adds no episode the series page
-        // has no row for.
         assert_eq!(aired_bound("FINISHED", 12, Some(13)), 12);
-        // No count known: the dated rows are all there is to go by.
+        // No episode count known: the dated rows decide.
         assert_eq!(aired_bound("FINISHED", 0, Some(14)), 14);
         assert_eq!(aired_bound("FINISHED", 0, None), 0);
-        // Still airing: what has aired so far, never the whole run.
         assert_eq!(aired_bound("RELEASING", 28, Some(14)), 14);
         assert_eq!(aired_bound("HIATUS", 28, Some(14)), 14);
-        // Nothing dated and no schedule: the total, except before the
-        // first episode.
+        // Nothing to go by: the total, unless not yet started.
         assert_eq!(aired_bound("RELEASING", 12, None), 12);
         assert_eq!(aired_bound("NOT_YET_RELEASED", 12, None), 0);
         assert_eq!(aired_bound("NOT_YET_RELEASED", 12, Some(2)), 2);
     }
 
-    /// "None has aired", "nothing says" and "every one has" are three
-    /// answers. A count of 0 (the first slot is still ahead, or the
-    /// entry's next episode is its first) used to read as no count, and
-    /// with no count every episode had aired.
     #[test]
     fn a_count_of_none_is_not_a_missing_count() {
         assert_eq!(aired_state("RELEASING", 12, Some(0)), Aired::Through(0));
         assert_eq!(aired_state("RELEASING", 12, None), Aired::Unknown);
         assert_eq!(aired_state("HIATUS", 0, None), Aired::Unknown);
         assert_eq!(aired_state("FINISHED", 12, None), Aired::Through(12));
-        // The readers that list aired episodes count every episode of a
-        // series nothing is known of, and none on its first day.
         assert_eq!(aired_bound("RELEASING", 12, Some(0)), 0);
         assert_eq!(aired_bound("RELEASING", 0, Some(0)), 0);
         assert_eq!(aired_bound("RELEASING", 12, None), 12);
     }
 
-    /// Every provider's word for a series that has not started reads as
-    /// AniList's. MyAnimeList's was taken for "airing, nothing known",
-    /// so its unaired series had aired in full.
     #[test]
     fn not_started_in_any_provider_s_words() {
         for status in [

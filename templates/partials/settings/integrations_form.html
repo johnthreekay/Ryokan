@@ -1,13 +1,12 @@
 {% import "ui.html" as ui %}
-{#- One provider's link dialog. Local to this file; the parameters are
-    named so that nothing in the dialog's content can mistake them for
-    the page's own values (see ui.html). -#}
+{#- One provider's link dialog, local to this file. The parameters are named so
+    that nothing in the dialog's content can mistake them for the page's own
+    values (see ui.html). -#}
 {% macro link_dialog(link_dialog_id, link_provider, link_heading, link_site, link_field, link_noun) %}
 {%- let link_value_id %}{{ link_dialog_id }}-value{% endlet -%}
 {%- let link_state_id %}{{ link_dialog_id }}-state{% endlet -%}
-{#- `ui::field` writes its label out as HTML, so it is handed text
-    Askama has escaped, not the parameter itself
-    (tests/ui_macro_audit.rs). -#}
+{#- `ui::field` writes its label out as HTML, so it is handed text Askama has
+    escaped, not the parameter itself (tests/ui_macro_audit.rs). -#}
 {%- let link_field_label %}{{ link_field }}{% endlet -%}
 {% call ui::modal(link_dialog_id, link_heading, box_class = "modal-sm") %}
 <div class="modal-body" style="padding:18px">
@@ -26,23 +25,15 @@
 </div>
 {% endcall %}
 {% endmacro %}
-{# Per-tab subform for Settings → Integrations. Final piece of issue
-   #129 completion (after General + Quality). Owns:
-   Jellyfin URL+API key, Sonarr/Radarr API enable
-   + key, external_sync_interval_minutes, plus the legacy single-slot
-   download-client columns (qbit_*, deluge_*, etc.) carried through as
-   hidden inputs for one-release rollback compat.
-
-   Side effect on save: when both Jellyfin URL and API key are set,
-   the handler runs a connection test and surfaces the result in the
-   green/red save toast. Mirrors the side-effect shape the legacy
-   bulk `settings_submit` had inside `if active_tab == "integrations"`. #}
+{# Settings, Integrations: posts only this tab's fields, the legacy client
+   columns riding along as hidden inputs. When a media server URL and key are
+   set, the save tests the connection and reports the result in the toast. #}
 <div id="settings-integrations-region">
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="Connections" hidden>{{ msg }}</div>
     {% endif %}
-    {# What went wrong beside a save that went through. It stays here
-       until the next save; the confirmation itself is the toast alone. #}
+    {# A warning beside a save that went through. It stays until the next save;
+       the confirmation is the toast alone. #}
     {% if let Some(warn) = warning %}
     <div class="alert alert-warn" data-ryokan-toast="warn" data-ryokan-toast-title="Saved, with a problem" role="status">{{ warn }}</div>
     {% endif %}
@@ -57,14 +48,12 @@
 {%~ include "partials/settings/integrations.html" ~%}
     </form>
 
-    {# The dialog a Link button opens, one per provider, while no
-       account is linked. Linking opens the provider's approval page in
-       a new tab; that page hands the token (or code) and the state back
-       to this one, which fills the two fields and submits them
-       (`startExternalAccountLink` in settings.js). The fields are here
-       for when that hand-back is blocked and the values have to be
-       pasted. After the form, not inside it: Enter in a field would
-       otherwise submit the Integrations form. #}
+    {# A Link button's dialog, one per provider, while no account is linked.
+       Linking opens the provider's approval page in a new tab, which hands the
+       token (or code) and state back to fill and submit these fields
+       (`startExternalAccountLink`, settings.js); the fields are for pasting
+       when that hand-back is blocked. After the form, not inside it, so Enter
+       here doesn't submit the Integrations form. #}
     {% if external_account.is_none() %}
     {{ link_dialog("ext-accounts-paste-anilist", "anilist", "Link AniList", "AniList", "Access token", "token") }}
     {{ link_dialog("ext-accounts-paste-mal", "mal", "Link MyAnimeList", "MyAnimeList", "Authorization code", "code") }}

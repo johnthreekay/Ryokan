@@ -17,96 +17,64 @@ pub struct Series {
     pub status: String,
     pub episodes: Option<i32>,
     pub season_year: Option<i32>,
-    /// Year the series *finished* airing, when AniList has an explicit
-    /// end date. Used by Layer 4 (temporal inference) to distinguish
-    /// "finished recently" from "started years ago and is still going."
-    /// `None` for currently-airing shows and for metadata providers
-    /// that don't supply an end date.
+    /// Year the series finished airing. `None` while airing or when the
+    /// provider has no end date. Lets source classification tell "finished
+    /// recently" from "started years ago and still going".
     pub end_year: Option<i32>,
-    /// AniList `isAdult` (issue #219). Stamped by the metadata refresh
-    /// (`set_is_adult`), so a freshly added row reads `false` until its
-    /// first refresh lands. Nyaa lists adult releases on sukebei, which
-    /// Ryokan does not search; the flag exists so the UI and the
-    /// auto-search log can say why nothing turns up.
+    /// AniList `isAdult`, stamped by the metadata refresh (`false` until the
+    /// first one). Nyaa lists adult releases on sukebei, which Ryokan doesn't
+    /// search, so the UI and the auto-search log use this to say why nothing
+    /// turns up.
     pub is_adult: bool,
     pub folder_name: String,
     pub monitor_mode: String,
-    /// Phase 4 per-series upgrade toggle. When false the upgrade scanner
-    /// skips this series entirely, even if a higher-quality release is
-    /// available. Defaults to true to preserve historical behavior.
+    /// When false the upgrade search skips this series. Defaults to true.
     pub allow_upgrades: bool,
-    /// Issue #28 — per-series PT upgrade opt-in. When false (the
-    /// default), the upgrade sweep won't grab a private-tracker release
-    /// for this series even if it's the top-scoring candidate. The
-    /// initial-grab and manual-search paths aren't affected (those are
-    /// user-driven). The flag exists so a user can have torznab PT
-    /// indexers configured (for manual searches and initial grabs) but
-    /// not have the background upgrade sweep silently re-grab existing
-    /// episodes from a PT and rack up Hit-and-Runs / ratio liability
-    /// without their knowledge.
+    /// Private-tracker upgrade opt-in, off by default: the upgrade sweep
+    /// won't take a private-tracker release for this series, so a
+    /// background re-grab can't rack up Hit-and-Runs unnoticed. Initial
+    /// grabs and manual searches aren't gated.
     pub allow_pt_upgrades: bool,
-    /// #23 — Per-series custom Nyaa query tokens appended after the
-    /// title aliases. Overrides the global
-    /// `config.default_custom_query_tokens` when non-empty.
+    /// Nyaa query tokens appended after the title aliases. Non-empty, it
+    /// overrides `config.default_custom_query_tokens`.
     pub custom_query_tokens: String,
-    /// #23 — Per-series Nyaa uploader restriction. When non-empty,
-    /// Ryokan sets `?u=<name>` on every search for this series so only
-    /// that account's uploads come back. Overrides the global
-    /// `config.default_restrict_to_uploader`.
+    /// Nyaa uploader restriction (`?u=<name>` on every search). Non-empty,
+    /// it overrides `config.default_restrict_to_uploader`.
     pub restrict_to_uploader: String,
     /// Alternate titles the user added, one per line. Merged into the
-    /// metadata synonyms wherever aliases are built (search gate, RSS,
-    /// misgrab verdict), so a group's own name for the show counts as
-    /// an exact match.
+    /// metadata synonyms wherever aliases are built, so a group's own name
+    /// for the show counts as an exact match.
     pub alternate_titles: String,
-    /// #330 — The series' own release group filter ("Only grab from
-    /// groups", comma separated). Non-empty, it replaces the global
-    /// strict Preferred Group list for this series, and the groups it
-    /// names are grabbed even when globally blocked. Read through
-    /// `services::group_filter::GroupFilter`.
+    /// The series' own release group filter ("Only grab from groups", comma
+    /// separated). Non-empty, it replaces the global strict Preferred Group
+    /// list, and its groups are grabbed even when globally blocked. Read
+    /// through `services::group_filter::GroupFilter`.
     pub only_groups: String,
-    /// #30 — Cumulative episode count across the shortest TV-format
-    /// PREQUEL chain up to this series. Zero for first-season series
-    /// and for cases where no prequel data is cached. Search accepts a
-    /// Nyaa release if its parsed episode number matches either the
-    /// relative target (AL's own numbering) OR `target + offset` (the
-    /// absolute number a SubsPlease-style release would use).
+    /// Episodes before this series in its season chain: the offset an
+    /// absolute-numbered release counts from. Zero for a first season or
+    /// when no prequel data is cached. Read through [`Series::numbering`].
     pub cumulative_prior_episodes: i32,
-    /// #303 — Where `cumulative_prior_episodes` came from
-    /// (`numbering::OffsetSource::as_str`: `rule`, `split`, `walk`, or
-    /// empty for a row written before the source was recorded). Written
+    /// Where `cumulative_prior_episodes` came from
+    /// (`numbering::OffsetSource::as_str`, empty when unrecorded). Written
     /// with the offset by [`update_cumulative_prior_episodes`] only.
     pub cumulative_offset_source: String,
-    /// #303 — The TVDB season a split offset was confirmed in
+    /// The TVDB season a split offset was confirmed in
     /// (`numbering::Numbering::tag_season`): its tags (`S06E07`) count on
     /// from the earlier parts. `None` for every other source.
     pub cumulative_offset_season: Option<i32>,
-    /// #303 — The user's episode numbering choice from the series page
-    /// (`numbering::NumberingSetting::as_str`: empty for automatic,
-    /// `anilist`, `absolute`). See [`Series::numbering`].
+    /// The user's episode numbering choice
+    /// (`numbering::NumberingSetting::as_str`, empty for automatic).
     pub episode_numbering: String,
-    /// #62 — `1` when the user has manually pinned this series's
-    /// `monitor_mode` through the per-series UI. The watch-list sync
-    /// skips both the merge-step monitor_mode update and the removal-
-    /// detection downgrade for these rows, so a pinned mode stays
-    /// pinned across syncs. Cleared when the user picks "Sync from
-    /// AL/MAL" from the dropdown.
+    /// The user pinned `monitor_mode` on the series page. The watch-list
+    /// sync then neither changes the mode nor downgrades it on removal.
+    /// Cleared by picking "Sync from AL/MAL".
     pub monitor_mode_manual_override: bool,
-    /// #62 — user's personal score on their linked AL/MAL
-    /// account. `None` for manually-added series (no linked account
-    /// fed a score in) and for sync-imported series the user hasn't
-    /// rated. The render helper in `services::user_score` formats
-    /// this per the account's `score_format` and never shows
-    /// `You: 0` for 0.0 (AL's "unrated" sentinel).
+    /// The user's score on the linked AniList / MAL account. `None` when
+    /// unrated or not synced. 0.0 is AniList's "unrated" and never shows
+    /// (`services::user_score`).
     pub user_score: Option<f64>,
-    /// ISO-8601 string the SQLite `DEFAULT CURRENT_TIMESTAMP` writes
-    /// at insert time (e.g. `"2026-04-25 12:34:56"`). Surfaced so the
-    /// library page's "oldest first" sort can `sort_by_key` against
-    /// this column directly rather than relying on a `library.reverse()`
-    /// of the SQL default `ORDER BY added_at DESC` — that pattern broke
-    /// silently any time a future caller's needs reshaped the query's
-    /// default ordering. ISO-8601 sorts lexicographically, so a plain
-    /// `String` comparison gives chronological order without a parse.
+    /// SQLite `CURRENT_TIMESTAMP` at insert (`"2026-04-25 12:34:56"`),
+    /// which sorts chronologically as a plain string.
     pub added_at: String,
 }
 
@@ -115,10 +83,10 @@ impl Series {
         MonitorMode::from_str(&self.monitor_mode)
     }
 
-    /// #303 — How this series' release numbers map onto its episodes:
-    /// the stored offset read the way its source and the user's choice
-    /// say. Every reader of a release title or download file name goes
-    /// through this, never through `cumulative_prior_episodes` alone.
+    /// How this series' release numbers map onto its episodes: the stored
+    /// offset read the way its source and the user's choice say. Every
+    /// reader of a release title or download file name goes through this,
+    /// never through `cumulative_prior_episodes` alone.
     pub fn numbering(&self) -> crate::services::numbering::Numbering {
         use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
         Numbering::resolve(
@@ -129,15 +97,8 @@ impl Series {
         .with_tag_season(self.cumulative_offset_season)
     }
 
-    /// #62 — render the "You: X" badge for this series using
-    /// the given `score_format` (typically the linked
-    /// `external_accounts.score_format`). Returns `None` when no
-    /// account is linked, the user hasn't rated this series, or the
-    /// score is the unrated sentinel. The returned
-    /// [`FormattedUserScore`] is either plain text (numbers, stars)
-    /// or a smiley enum the template renders as inline SVG. Library
-    /// cards call this from Askama directly so each row formats
-    /// consistently with the detail-page badge.
+    /// The "You: X" badge in the account's `score_format`, or `None` when
+    /// unrated. Called from the templates.
     pub fn user_score_display(
         &self,
         score_format: &str,
@@ -169,16 +130,10 @@ fn map_series_row(row: sqlx::sqlite::SqliteRow) -> Series {
         monitor_mode: row
             .try_get("monitor_mode")
             .unwrap_or_else(|_| "future".to_string()),
-        // Default to true so series from before the column existed (migration
-        // backfills via ADD COLUMN DEFAULT 1) opt *in* to upgrades.
         allow_upgrades: row
             .try_get::<i64, _>("allow_upgrades")
             .map(|v| v != 0)
             .unwrap_or(true),
-        // Default to false (opt-in). Pre-#28 grabs were all Nyaa-direct,
-        // which is non-PT, so this flag changing default-off doesn't
-        // affect any existing behavior — it only gates new PT-sourced
-        // upgrades against existing libraries.
         allow_pt_upgrades: row
             .try_get::<i64, _>("allow_pt_upgrades")
             .map(|v| v != 0)
@@ -274,11 +229,7 @@ pub async fn get_by_anilist_id(
     Ok(row.map(map_series_row))
 }
 
-/// Batch lookup keyed by AniList id. Returns a map of `anilist_id ->
-/// Series` for the rows that exist; ids with no row are absent. Used
-/// by the Sonarr/Radarr search-result fan-outs so a 10-result AL page
-/// turns into one DB round-trip instead of N. Empty input returns an
-/// empty map without hitting the DB.
+/// The rows of `anilist_ids` that exist, keyed by AniList id, in one query.
 pub async fn get_by_anilist_ids(
     db: &SqlitePool,
     anilist_ids: &[i64],
@@ -302,18 +253,16 @@ pub async fn get_by_anilist_ids(
         .collect())
 }
 
-/// A library row of the MAL entry `mal_id`, for a caller that has
-/// nothing but the MAL id (a MAL-fallback entry, a Seerr request with
-/// no AniList id). Several rows can share one: AniList splits some MAL
-/// entries into separate series (#292, Steel Ball Run's 1st STAGE and
-/// 2nd - 3rd STAGE are both MAL 61469). The oldest row answers.
+/// A library row of the MAL entry `mal_id`, for a caller that has only the
+/// MAL id. Several rows can share one, since AniList splits some MAL
+/// entries (Steel Ball Run's 1st STAGE and 2nd - 3rd STAGE are both MAL
+/// 61469). The oldest row answers.
 pub async fn get_by_mal_id(db: &SqlitePool, mal_id: i64) -> Result<Option<Series>, sqlx::Error> {
     get_by_mal_id_for_entry(db, 0, mal_id).await
 }
 
-/// Every library row of the MAL entry `mal_id`, oldest first. More
-/// than one when the user tracks several AniList entries AniList split
-/// out of it (#292); a MAL list status is about all of them.
+/// Every library row of the MAL entry `mal_id`, oldest first. A MAL list
+/// status is about all of them.
 pub async fn get_all_by_mal_id(db: &SqlitePool, mal_id: i64) -> Result<Vec<Series>, sqlx::Error> {
     if mal_id <= 0 {
         return Ok(Vec::new());
@@ -328,10 +277,10 @@ pub async fn get_all_by_mal_id(db: &SqlitePool, mal_id: i64) -> Result<Vec<Serie
     Ok(rows.into_iter().map(map_series_row).collect())
 }
 
-/// A library row of MAL entry `mal_id` that is a different AniList
-/// entry than `anilist_id` (#292: AniList split the MAL entry). A caller
-/// that wanted `anilist_id` but could only fetch MAL data checks this
-/// before `upsert`, which would otherwise hand it this sibling's row.
+/// A library row of MAL entry `mal_id` that is a different AniList entry
+/// than `anilist_id`. A caller that wanted `anilist_id` but could only
+/// fetch MAL data checks this before `upsert`, which would otherwise hand
+/// it this sibling's row.
 pub async fn other_anilist_entry_on_mal_id(
     db: &SqlitePool,
     anilist_id: i64,
@@ -343,12 +292,11 @@ pub async fn other_anilist_entry_on_mal_id(
         .find(|row| row.anilist_id > 0 && row.anilist_id != anilist_id))
 }
 
-/// The library row an entry `(anilist_id, mal_id)` names through its
-/// MAL id. For an entry with a real AniList id only a MAL-fallback row
-/// (negative sentinel AniList id) counts: another positive AniList id
-/// under the same MAL id is a different series, since AniList splits
-/// some MAL entries in two (#292). An entry that is itself a MAL
-/// fallback (`anilist_id <= 0`) matches any row of its MAL entry.
+/// The library row an entry `(anilist_id, mal_id)` names through its MAL
+/// id. For a real AniList id only a MAL-fallback row (negative sentinel)
+/// counts: another positive AniList id under the same MAL id is a
+/// different series. A MAL-fallback entry (`anilist_id <= 0`) matches any
+/// row of its MAL entry.
 pub async fn get_by_mal_id_for_entry(
     db: &SqlitePool,
     anilist_id: i64,
@@ -368,15 +316,8 @@ pub async fn get_by_mal_id_for_entry(
     Ok(row.map(map_series_row))
 }
 
-/// Core metadata bundle shared by `upsert` and `refresh_core_metadata`.
-///
-/// Collapsing the 11 scalar args into a named struct closes a real
-/// correctness hole: four of the fields (`title`, `title_romaji`,
-/// `title_english`, `title_native`) are all `&str` and sit next to
-/// each other in the call order. Positional callers could swap any
-/// two of them and neither the compiler nor the SQL would object —
-/// the wrong string would just silently end up in the wrong column.
-/// Named fields force callsites to be explicit.
+/// Core metadata for `upsert` and `refresh_core_metadata`. A struct so the
+/// four adjacent `&str` titles can't be swapped positionally.
 pub struct SeriesCore<'a> {
     pub anilist_id: i64,
     pub mal_id: Option<i64>,
@@ -389,13 +330,8 @@ pub struct SeriesCore<'a> {
     pub status: &'a str,
     pub episodes: Option<i32>,
     pub season_year: Option<i32>,
-    /// Year the series finished airing, or `None` for currently-airing or
-    /// unknown. Populated from AniList's `endDate.year` on the metadata
-    /// fetch path; callers that build SeriesCore from providers without
-    /// an end-date concept pass `None`. `upsert`/`refresh_core_metadata`
-    /// use `COALESCE(?, end_year)` so a later fetch that *does* carry
-    /// the year can fill in the gap without clobbering a previously-set
-    /// value.
+    /// `None` when unknown. Written with `COALESCE`, so `None` never clears
+    /// a stored year.
     pub end_year: Option<i32>,
 }
 
@@ -426,14 +362,12 @@ fn with_suffix(base: &str, suffix: &str) -> String {
 }
 
 /// The series folder for a new row: `base`, or when another series has
-/// it, `base (year)`, then `base (2)`, `base (3)`. Two series rendering
-/// one name (a remake sharing its title, Hunter x Hunter 1999 and 2011,
-/// under the default `{series.title}` template) used to share a folder:
-/// each scan read the other's files as its own, and a delete or upgrade
-/// of one could recycle the other's episodes. Only rows count, not the
-/// disk, so a series added back finds its old folder. `except` is a row
-/// whose own stored name is being replaced (empty or unusable) and so
-/// doesn't count; `None` for a new row.
+/// it, `base (year)`, then `base (2)`, `base (3)`. Two series sharing a
+/// folder (Hunter x Hunter 1999 and 2011) read each other's files, and a
+/// delete or upgrade of one could recycle the other's episodes. Only rows
+/// count, not the disk, so a series added back finds its old folder.
+/// `except` is a row whose own stored name is being replaced; `None` for
+/// a new row.
 pub async fn unique_series_folder(
     db: &SqlitePool,
     base: String,
@@ -477,29 +411,22 @@ pub fn unique_folder_among(
     )
 }
 
-/// Serializes [`upsert`]: its check-then-insert is only correct when no
-/// other upsert runs between the check and the insert. In-process, like
-/// `handlers::settings::CONFIG_WRITE_LOCK`; Ryokan is one process per
-/// database.
+/// Serializes [`upsert`], whose check-then-insert is only correct with no
+/// other upsert in between. In-process: Ryokan is one process per database.
 static UPSERT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Insert or update a series based on AniList/MAL provider identity.
+/// Insert or update a series by provider identity. Returns `(id, created)`.
 ///
-/// The AniList id decides first. The MAL id only finds the row of the
-/// same series under the other provider (`get_by_mal_id_for_entry`): a
-/// MAL-fallback row is promoted to the real AniList id, and a MAL
-/// fallback for a series already tracked under its AniList id returns
-/// that row untouched, since MAL-sourced metadata would overwrite the
-/// AniList entry's own. Two AniList entries that share a MAL id stay
-/// two series (#292).
+/// The AniList id decides first. The MAL id only finds the row of the same
+/// series under the other provider (`get_by_mal_id_for_entry`): a
+/// MAL-fallback row is promoted to the real AniList id, and a MAL fallback
+/// for a series already tracked under its AniList id returns that row
+/// untouched, since MAL metadata would overwrite AniList's. Two AniList
+/// entries that share a MAL id stay two series.
 ///
-/// One call at a time ([`UPSERT_LOCK`]). The function looks a row up,
-/// picks a folder no other row has, then inserts, and two calls that
-/// interleaved both ran the lookups before either insert: the same
-/// AniList id added twice at once (a double click, two tabs) failed
-/// the second insert on `UNIQUE(anilist_id)` and surfaced the raw SQL
-/// error as a 500, and different series with one title all took the
-/// same "unique" folder and then read each other's files.
+/// Holds [`UPSERT_LOCK`] throughout. Interleaved, two adds of one AniList
+/// id fail the second insert on `UNIQUE(anilist_id)`, and same-titled
+/// series all pick the same "unique" folder.
 pub async fn upsert(db: &SqlitePool, core: SeriesCore<'_>) -> Result<(i64, bool), sqlx::Error> {
     let _one_at_a_time = UPSERT_LOCK.lock().await;
     if let Some(existing) = get_by_anilist_id(db, core.anilist_id).await? {
@@ -583,9 +510,8 @@ pub async fn upsert(db: &SqlitePool, core: SeriesCore<'_>) -> Result<(i64, bool)
         return Ok((existing.id, false));
     }
 
-    // Folder name from the series-folder template (#124), rendered in
-    // the preferred title language. Applied once here and persisted;
-    // later template or language changes never rename existing folders.
+    // Rendered once and stored: a later template or language change never
+    // renames an existing folder.
     let folder = {
         let prefs = crate::models::config::get_naming_prefs(db).await;
         let names = crate::services::naming::SeriesNames {
@@ -684,19 +610,17 @@ pub async fn remove(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
 }
 
 /// [`remove`], answering with the live grabs (`pending` / `imported`)
-/// that went with the row, so a removal that also deletes downloads
-/// can take out of the client the ones recorded after it listed them.
+/// that went with the row, so a removal that also deletes downloads can
+/// take out of the client the ones recorded after it listed them.
 ///
-/// Two things happen first. No grab for the series is left between its
-/// row and its client's answer (`grabbed_torrents::close_series_gate`;
-/// a grab that starts later finds the series gone and is not sent). And
-/// a pack that also feeds a sibling series is handed to the sibling
-/// (`grabbed_torrents::hand_shared_grabs_to_siblings`), since the
-/// cascade below would take the sibling's routes with the grab's row.
-/// The other way round, a sibling's pack that feeds this series is told
-/// to import only what its remaining routes name
-/// (`grabbed_torrents::route_only_packs_feeding`), since the cascade
-/// takes this series' route out of it.
+/// First, no grab for the series is left between its row and its
+/// client's answer (`grabbed_torrents::close_series_gate`; a later grab
+/// finds the series gone and isn't sent), and a pack that also feeds a
+/// sibling series is handed to the sibling
+/// (`grabbed_torrents::hand_shared_grabs_to_siblings`), since the cascade
+/// would take the sibling's routes with the grab's row. A sibling's pack
+/// that feeds this series keeps to its remaining routes
+/// (`grabbed_torrents::route_only_packs_feeding`).
 pub async fn remove_listing_live_grabs(
     db: &SqlitePool,
     id: i64,
@@ -721,23 +645,10 @@ pub async fn remove_listing_live_grabs(
         .await
         .ok();
 
-    // Detach the rss_seen audit trail from this series before the
-    // DELETE below, or the final series delete will fail with
-    // "FOREIGN KEY constraint failed". Every other child table that
-    // references series(id) has `ON DELETE CASCADE`, but rss_seen is
-    // declared `NO ACTION` on purpose — the historical log of which
-    // RSS items matched which series is useful to keep after a
-    // removal, and `series_title` is stored alongside `series_id` on
-    // each rss_seen row precisely so the audit trail survives the
-    // FK being broken. sqlx enables `PRAGMA foreign_keys = ON` by
-    // default, so even though nothing in this codebase asks for it,
-    // the enforcement is live and a series with any RSS matches
-    // cannot be deleted without first NULL-ing this reference.
-    //
-    // `.ok()` because this is a best-effort audit-trail cleanup and
-    // a failure here shouldn't block the removal — if it really did
-    // fail, the series DELETE below would surface the same error
-    // via the FK violation and the caller would see it anyway.
+    // rss_seen's FK is NO ACTION on purpose (the audit trail outlives the
+    // series and keeps `series_title`), and sqlx turns foreign keys on, so
+    // detach it first or the DELETE fails. `.ok()`: a failure here
+    // surfaces anyway as the DELETE's FK violation.
     sqlx::query("UPDATE rss_seen SET series_id = NULL WHERE series_id = ?")
         .bind(id)
         .execute(db)
@@ -747,8 +658,6 @@ pub async fn remove_listing_live_grabs(
     // The live grabs and the row in one transaction, so every grab the
     // cascade takes is one the caller hears about.
     let mut tx = db.begin().await?;
-    // A pack of another series that files some of its episodes under
-    // this one keeps to the files its other routes name.
     crate::models::grabbed_torrents::route_only_packs_feeding(&mut tx, id).await?;
     let departed = crate::models::grabbed_torrents::take_live_for_series(&mut tx, id).await?;
     sqlx::query("DELETE FROM series WHERE id = ?")
@@ -761,9 +670,8 @@ pub async fn remove_listing_live_grabs(
 }
 
 /// The title of another series stored with the same folder name as row
-/// `id` (case-insensitively, as [`unique_series_folder`] compares), if
-/// any. New rows get their own folder, but rows written before that
-/// rule can share one.
+/// `id` (case-insensitively, as [`unique_series_folder`] compares). Rows
+/// written before folders were made unique can share one.
 pub async fn other_series_in_folder(
     db: &SqlitePool,
     id: i64,
@@ -779,7 +687,6 @@ pub async fn other_series_in_folder(
     .await
 }
 
-/// Update the folder name mapping for a series.
 pub async fn update_folder(db: &SqlitePool, id: i64, folder_name: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE series SET folder_name = ? WHERE id = ?")
         .bind(folder_name)
@@ -791,13 +698,10 @@ pub async fn update_folder(db: &SqlitePool, id: i64, folder_name: &str) -> Resul
 
 /// Write a metadata refresh's detail onto the row `id`.
 ///
-/// `core.anilist_id` is not written: the id a row is held under changes
-/// only in [`upsert`], which promotes a MAL-sourced row under
-/// [`UPSERT_LOCK`]. The refresh used to write it back, and what it
-/// wrote was the fetched detail's id: Kitsu's own for a MAL-sourced
-/// row refreshed while MAL was down, read from then on as an AniList
-/// id; and the row's old sentinel when a promotion landed between the
-/// refresh's read and this write, which undid the promotion.
+/// Deliberately not `core.anilist_id`: only [`upsert`] changes a row's id,
+/// under [`UPSERT_LOCK`]. The fetched detail's id can be Kitsu's (a
+/// MAL-sourced row refreshed while MAL is down) or the old sentinel when a
+/// promotion landed mid-refresh, which would undo the promotion.
 pub async fn refresh_core_metadata(
     db: &SqlitePool,
     id: i64,
@@ -860,11 +764,7 @@ pub async fn update_monitor_mode(
     Ok(())
 }
 
-/// Set or clear the manual-override flag for a series's monitor_mode.
-/// Called by `set_monitoring` (sets to 1 when the user picks an
-/// explicit mode; clears to 0 when the user picks "Sync from AL/MAL").
-/// The watch-list sync's merge step + removal-detection pass both
-/// skip series where this is 1.
+/// Set or clear [`Series::monitor_mode_manual_override`].
 pub async fn update_monitor_mode_manual_override(
     db: &SqlitePool,
     id: i64,
@@ -878,12 +778,8 @@ pub async fn update_monitor_mode_manual_override(
     Ok(())
 }
 
-/// #62 — write the user's personal score from the linked
-/// AL/MAL account. AL's POINT_10_DECIMAL format stores fractional
-/// values, so the column is REAL. Stored as `0.0` for unrated
-/// (matching AL's "0 means no score" convention); the render helper
-/// in `services::user_score` treats 0.0 the same as NULL and never
-/// shows `You: 0`.
+/// Write the user's score from the linked account. REAL because AniList's
+/// POINT_10_DECIMAL is fractional. 0.0 means unrated.
 pub async fn update_user_score(
     db: &SqlitePool,
     id: i64,
@@ -897,11 +793,8 @@ pub async fn update_user_score(
     Ok(())
 }
 
-/// Atomic write of `monitor_mode` + `monitor_mode_manual_override` in
-/// a single SQLite UPDATE so a partial write can't leave the row in
-/// the surprise state "new mode without the pin flag" — which would
-/// silently let the next sync tick overwrite the user's choice.
-/// Used by the explicit-mode branch of `set_monitoring`.
+/// `monitor_mode` and the pin flag in one UPDATE: a new mode without the
+/// pin would let the next sync overwrite the user's choice.
 pub async fn update_monitor_mode_with_override(
     db: &SqlitePool,
     id: i64,
@@ -919,13 +812,9 @@ pub async fn update_monitor_mode_with_override(
     Ok(())
 }
 
-/// #62 — stamp the external account that most-recently synced
-/// this series. Called on every successful merge action (Created,
-/// MonitorUpdated, Unchanged) so the marker stays current even if
-/// the user manually adds a series that later appears on their AL
-/// list. The marker is what enables removal detection on full-resync:
-/// a sync-marked series whose AL id is NOT in the current fetch gets
-/// downgraded to monitor_mode=None.
+/// Stamp the external account that last synced this series, on every
+/// merge outcome. Removal detection on a full resync downgrades a stamped
+/// series that is missing from the fetch.
 pub async fn stamp_synced_from(
     db: &SqlitePool,
     id: i64,
@@ -939,10 +828,7 @@ pub async fn stamp_synced_from(
     Ok(())
 }
 
-/// Lightweight projection used by the watch-list-sync removal pass.
-/// Returns one row per `series` that was last synced from
-/// `account_id`; the consumer compares each row's `anilist_id`
-/// against the IDs in the current fetch to find missing entries.
+/// A series last synced from an account, for the sync's removal pass.
 #[derive(Debug, Clone)]
 pub struct SyncedSeriesRow {
     pub id: i64,
@@ -980,8 +866,6 @@ pub async fn list_synced_from(
         .collect())
 }
 
-/// Toggle the per-series upgrade opt-in. When false the upgrade scanner
-/// in `services::upgrade` skips this series entirely.
 pub async fn update_allow_upgrades(
     db: &SqlitePool,
     id: i64,
@@ -995,12 +879,8 @@ pub async fn update_allow_upgrades(
     Ok(())
 }
 
-/// Issue #28 — toggle the per-series PT upgrade opt-in. When
-/// false (the default), the upgrade sweep won't accept a private-
-/// tracker release as the chosen upgrade for this series. Initial
-/// grabs and manual-search grabs aren't gated.
-/// Stamp AniList's `isAdult` on the row. Called from the metadata
-/// refresh, which is the only path that holds a full `AnimeDetail`.
+/// Stamp AniList's `isAdult` on the row, from the metadata refresh (the
+/// only path that holds a full `AnimeDetail`).
 pub async fn set_is_adult(db: &SqlitePool, id: i64, is_adult: bool) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE series SET is_adult = ? WHERE id = ?")
         .bind(is_adult as i64)
@@ -1023,19 +903,14 @@ pub async fn update_allow_pt_upgrades(
     Ok(())
 }
 
-/// #30 — Store the cumulative-prior-episodes offset and where it came
-/// from (#303), as `anime_relations::cumulative_prior_episodes` decided
-/// them. Called by `metadata_sync::refresh_series_metadata` after
-/// relations are cached, by the grab-time hydration in
-/// `handlers::library::reconcile`, and by the boot pass
-/// `metadata_sync::apply_split_offsets`.
+/// Store the episode offset and its source, as
+/// `anime_relations::cumulative_prior_episodes` decided them.
 ///
-/// `known` says the value came from a curated rule or an authoritative
-/// AniList detail (not a MAL / Kitsu fallback whose relations the walk
-/// never saw); it flips `cumulative_offset_known` on and never off, so
+/// `known` means a curated rule or an authoritative AniList detail decided
+/// it (not a MAL / Kitsu fallback whose relations the walk never saw). It
+/// turns `cumulative_offset_known` on and never off, so
 /// `{episode.absolute}` renders only once the season chain is real.
-/// `tag_season` is the TVDB season a split was confirmed in (`None` for
-/// every other source), stored as `cumulative_offset_season`.
+/// `tag_season` is stored as `cumulative_offset_season`.
 pub async fn update_cumulative_prior_episodes(
     db: &SqlitePool,
     id: i64,
@@ -1060,11 +935,9 @@ pub async fn update_cumulative_prior_episodes(
     Ok(())
 }
 
-/// #23 / #303 / #330 — [`update_search_overrides`] and, when the form
-/// carried them, the series' own release group filter (`only_groups`,
-/// stored as `group_filter::normalize_group_list` writes it) and the
-/// episode numbering choice, in one transaction: a failed second write
-/// must not leave the first saved behind a "Failed to save" pill.
+/// [`update_search_overrides`] plus, when the form carried them, the group
+/// filter and the numbering choice, in one transaction: a failed second
+/// write must not leave the first saved behind a "Failed to save" pill.
 pub async fn update_search_overrides_and_numbering(
     db: &SqlitePool,
     id: i64,
@@ -1101,9 +974,6 @@ pub async fn update_search_overrides_and_numbering(
     tx.commit().await
 }
 
-/// #303 — Store the user's episode numbering choice from the series
-/// page. Unknown values store as automatic (empty), the way
-/// `NumberingSetting::from_str` reads them.
 pub async fn update_episode_numbering(
     db: &SqlitePool,
     id: i64,
@@ -1117,12 +987,9 @@ pub async fn update_episode_numbering(
     Ok(())
 }
 
-/// The series' absolute-numbering offset (`cumulative_prior_episodes`)
-/// once a refresh or first grab has written it, else `None`. The
-/// `{episode.absolute}` naming token renders nothing for `None`: the
-/// column defaults to 0 for a sequel whose PREQUEL chain is not
-/// hydrated yet, and a wrong absolute number in a file name is worse
-/// than no number.
+/// `cumulative_prior_episodes` once it is known, else `None`. The column
+/// defaults to 0 before the prequel chain is hydrated, and a wrong
+/// `{episode.absolute}` in a file name is worse than none.
 pub async fn absolute_offset_if_known(
     db: &SqlitePool,
     id: i64,
@@ -1136,9 +1003,8 @@ pub async fn absolute_offset_if_known(
     Ok(row.and_then(|(offset, known)| (known != 0).then_some(offset)))
 }
 
-/// #23 — Update the per-series search overrides. Empty strings clear
-/// the override and make the series fall back to the global defaults
-/// in `config.default_custom_query_tokens` / `default_restrict_to_uploader`.
+/// Update the search overrides. An empty string falls back to the global
+/// default.
 pub async fn update_search_overrides(
     db: &SqlitePool,
     id: i64,
@@ -1196,8 +1062,8 @@ impl Series {
 mod tests {
     use super::*;
 
-    /// The upgrade search walks the never-checked series first (newest
-    /// added first, as before), then the one checked longest ago.
+    /// Never-checked series first (newest added first), then the one
+    /// checked longest ago.
     #[tokio::test]
     async fn the_upgrade_search_starts_with_the_least_recently_checked_series() {
         let db = crate::test_support::in_memory_pool().await;
@@ -1308,9 +1174,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_same_series_added_at_once_is_one_row_and_no_error() {
-        // Dogfood a9 #2: 4 concurrent identical adds answered one 200
-        // and three 500s with `UNIQUE constraint failed:
-        // series.anilist_id`.
         let (db, _dir) = file_pool().await;
         let tasks: Vec<_> = (0..16)
             .map(|_| {
@@ -1336,8 +1199,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn series_sharing_a_title_added_at_once_each_get_their_own_folder() {
-        // Dogfood a2 #3: 16 different entries all titled "Race", added
-        // together, all took the folder `Race`.
         let (db, _dir) = file_pool().await;
         let tasks: Vec<_> = (0..16)
             .map(|i| {
@@ -1377,8 +1238,7 @@ mod tests {
 
     #[tokio::test]
     async fn anilist_entries_sharing_a_mal_id_stay_two_series() {
-        // #292: Steel Ball Run's stages are two AniList entries on MAL
-        // 61469. The second used to take over the first's row.
+        // Steel Ball Run's stages are two AniList entries on MAL 61469.
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let (first, created) = upsert(&db, core_ids(190327, Some(61469), "1st STAGE"))
@@ -1392,8 +1252,8 @@ mod tests {
         assert_ne!(first, second);
         let row = get_by_id(&db, first).await.unwrap().unwrap();
         assert_eq!((row.anilist_id, row.title.as_str()), (190327, "1st STAGE"));
-        // The AniList id finds each one; a MAL-only lookup gets the
-        // oldest; an AniList entry never finds its sibling by MAL id.
+        // A MAL-only lookup gets the oldest. An AniList entry never finds
+        // its sibling by MAL id.
         assert_eq!(get_by_mal_id(&db, 61469).await.unwrap().unwrap().id, first);
         assert!(
             get_by_mal_id_for_entry(&db, 210482, 61469)
@@ -1412,11 +1272,8 @@ mod tests {
         assert_eq!((row.anilist_id, row.title.as_str()), (190327, "1st STAGE"));
     }
 
-    /// The metadata refresh reads a row, asks a provider, and writes
-    /// the answer back. What it holds by then can be the row as it was
-    /// before a promotion, or a detail under another provider's id
-    /// (Kitsu's, for a MAL-sourced row while MAL is down). Neither is
-    /// written to the id column.
+    /// A refresh may hold a pre-promotion row or a Kitsu id. Neither
+    /// reaches the id column.
     #[tokio::test]
     async fn a_refresh_writes_the_detail_and_never_the_id() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -1491,20 +1348,8 @@ mod tests {
         assert!(name.ends_with(" (2011)"));
     }
 
-    /// Regression test for the "Remove from Library → generic error, no
-    /// log" bug. `rss_seen` is the only table referencing `series(id)`
-    /// without `ON DELETE CASCADE`; once RSS sync has matched any item
-    /// to a series, the parent DELETE fails the FK constraint (sqlx
-    /// enables `PRAGMA foreign_keys = ON` by default) and the remove
-    /// handler returns 500 with "FOREIGN KEY constraint failed" — a
-    /// message the frontend swallows, showing a generic "Error" on the
-    /// button.
-    ///
-    /// The fix NULL-es out `rss_seen.series_id` inside `series::remove`
-    /// before the parent DELETE, detaching the audit trail so the
-    /// constraint is satisfied while preserving the rss_seen rows
-    /// themselves (they keep `series_title` so the historical log
-    /// remains useful).
+    /// `rss_seen` has no cascade: remove must detach it, keeping the rows
+    /// and their `series_title`.
     #[tokio::test]
     async fn remove_succeeds_when_rss_seen_rows_reference_series() {
         let db = SqlitePool::connect("sqlite::memory:")
@@ -1512,8 +1357,6 @@ mod tests {
             .expect("in-memory sqlite");
         crate::models::migrate(&db).await.expect("full migrate");
 
-        // Seed a minimal series row. Only `anilist_id` and `title` are
-        // NOT NULL; everything else takes its column default.
         let series_id: i64 =
             sqlx::query_scalar("INSERT INTO series (anilist_id, title) VALUES (?, ?) RETURNING id")
                 .bind(188388_i64)
@@ -1522,17 +1365,13 @@ mod tests {
                 .await
                 .expect("insert series");
 
-        // Seed a couple of rss_seen rows that reference it — one
-        // "grabbed", one "skipped" — so the audit trail has meaningful
-        // content to survive the removal. The `item_key` UNIQUE index
-        // forces the keys to differ.
         for (i, decision) in ["grabbed", "skipped"].iter().enumerate() {
             sqlx::query(
                 "INSERT INTO rss_seen (item_key, title, link, series_id, series_title, group_name, is_batch, decision, reason)
                  VALUES (?, ?, ?, ?, ?, ?, 0, ?, '')",
             )
             .bind(format!("beatbreak-item-{}", i))
-            .bind("[Judas] Digimon Beatbreak - S01E26")
+            .bind("[Group] Digimon Beatbreak - S01E26")
             .bind("https://nyaa.si/view/stub")
             .bind(series_id)
             .bind("DIGIMON BEATBREAK")
@@ -1543,16 +1382,10 @@ mod tests {
             .expect("insert rss_seen");
         }
 
-        // Before the fix: this fails with "FOREIGN KEY constraint failed"
-        // because the rss_seen rows still point at series_id with no
-        // CASCADE to clear them. After the fix: the UPDATE inside
-        // series::remove NULL-es those rows first, then the parent
-        // DELETE succeeds cleanly.
         remove(&db, series_id)
             .await
             .expect("series::remove should succeed");
 
-        // The series row is gone.
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series WHERE id = ?")
             .bind(series_id)
             .fetch_one(&db)
@@ -1560,10 +1393,6 @@ mod tests {
             .expect("count series");
         assert_eq!(remaining, 0, "series row should be deleted");
 
-        // The rss_seen rows SURVIVE — the audit trail is preserved on
-        // purpose — but their series_id is now NULL, and series_title
-        // still carries the human-readable label for after-the-fact
-        // inspection.
         let rss_rows: Vec<(Option<i64>, String, String)> =
             sqlx::query_as("SELECT series_id, series_title, decision FROM rss_seen ORDER BY id")
                 .fetch_all(&db)
@@ -1578,8 +1407,6 @@ mod tests {
 
     #[tokio::test]
     async fn set_is_adult_round_trips_through_the_row() {
-        // Issue #219 — the column defaults to 0 for existing rows and
-        // is stamped only by the metadata refresh.
         let db = SqlitePool::connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
@@ -1627,8 +1454,7 @@ mod absolute_offset_tests {
         let db = in_memory_pool().await;
         let id = seed_series(&db, 1, "Show").await;
         assert_eq!(absolute_offset_if_known(&db, id).await.unwrap(), None);
-        // A degraded write (MAL fallback, no relations seen) stores the
-        // number but does not make it known.
+        // A fallback write stores the number but doesn't make it known.
         update_cumulative_prior_episodes(&db, id, 0, OffsetSource::Walk, None, false)
             .await
             .unwrap();
@@ -1649,8 +1475,8 @@ mod absolute_offset_tests {
         assert_eq!(absolute_offset_if_known(&db, id + 1).await.unwrap(), None);
     }
 
-    /// #303: the offset's source and the user's choice round-trip
-    /// through the row and resolve into one reading.
+    /// The offset's source and the user's choice round-trip through the
+    /// row and resolve into one reading.
     #[tokio::test]
     async fn numbering_round_trips_through_the_row() {
         let db = in_memory_pool().await;

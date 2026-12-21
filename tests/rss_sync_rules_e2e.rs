@@ -1,11 +1,7 @@
 //! What the RSS sync (`services::rss::sync_once`) takes and leaves, driven
 //! through a real direct feed and a recording download client: monitoring,
 //! what is already downloading, the blocklist, and the search's own
-//! eligibility rules. Each test is one finding of the 2026-12 bug hunt,
-//! with the titles it was found on.
-//!
-//! The feed URL is a table row, so there is no env var to coordinate.
-//! Nyaa's own feed is off in the seeded config.
+//! eligibility rules. Nyaa's own feed is off in the seeded config.
 
 use async_trait::async_trait;
 use ryokan::models::direct_rss_feeds::{self, DirectRssFeedForm};
@@ -19,9 +15,8 @@ use std::sync::{Arc, Mutex};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// `sync_once` takes the process-wide `RSS_SYNC_LOCK` with `try_lock`.
-/// Tests sharing a process (plain `cargo test`) hold this while they
-/// sync.
+/// `sync_once` takes the process-wide `RSS_SYNC_LOCK` with `try_lock`;
+/// tests sharing a process (plain `cargo test`) hold this while they sync.
 static SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A client that records its adds. `refuse` holds URLs it answers with
@@ -248,8 +243,8 @@ impl Rig {
 
 #[tokio::test]
 async fn a_series_with_nothing_monitored_takes_no_episode_and_no_pack() {
-    // Instance 30: a finished series set to None had its single episode
-    // refused and its 01-12 pack sent to the client.
+    // A finished series set to None: its 01-12 pack is refused as well
+    // as its single episode.
     let rig = Rig::new().await;
     let id = rig
         .series(9201, "Yoru no Kurage wa Oyogenai", 12, "FINISHED")
@@ -261,15 +256,15 @@ async fn a_series_with_nothing_monitored_takes_no_episode_and_no_pack() {
         .unwrap();
     rig.serve(&[
         item(
-            "[SubsPlease] Yoru no Kurage wa Oyogenai - 01-12 (1080p) [Batch]",
+            "[GroupA] Yoru no Kurage wa Oyogenai - 01-12 (1080p) [Batch]",
             &hash(0x01),
         ),
         item(
-            "[SubsPlease] Yoru no Kurage wa Oyogenai - 01 (1080p).mkv",
+            "[GroupA] Yoru no Kurage wa Oyogenai - 01 (1080p).mkv",
             &hash(0x02),
         ),
         item(
-            "[Judas] Yoru no Kurage wa Oyogenai (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+            "[GroupB] Yoru no Kurage wa Oyogenai (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
             &hash(0x03),
         ),
     ])
@@ -286,12 +281,11 @@ async fn a_series_with_nothing_monitored_takes_no_episode_and_no_pack() {
 
 #[tokio::test]
 async fn the_same_series_monitored_takes_a_release() {
-    // The control for the test above.
     let rig = Rig::new().await;
     rig.series(9202, "Yoru no Kurage wa Oyogenai", 12, "FINISHED")
         .await;
     rig.serve(&[item(
-        "[SubsPlease] Yoru no Kurage wa Oyogenai - 01-12 (1080p) [Batch]",
+        "[GroupA] Yoru no Kurage wa Oyogenai - 01-12 (1080p) [Batch]",
         &hash(0x01),
     )])
     .await;
@@ -349,9 +343,8 @@ async fn a_grab_still_downloading_keeps_another_release_of_its_episode_out() {
 
 #[tokio::test]
 async fn a_removed_grab_does_not_block_another_release_of_its_episode() {
-    // Instance 04: the first grab went to `removed`, the episode was
-    // missing and nothing was downloading it, and every other release
-    // was refused "already queued or was grabbed earlier" for 30 days.
+    // A `removed` grab downloads nothing, so it must not keep other
+    // releases out as "already queued or was grabbed earlier".
     let (rig, summary) = second_release_after("removed", false).await;
     assert_eq!(
         rig.client.added(),
@@ -385,9 +378,8 @@ async fn a_flagged_misgrab_does_not_block_another_release_of_its_episode() {
 
 #[tokio::test]
 async fn an_earlier_grab_does_not_block_an_upgrade_of_its_file() {
-    // Instance 30: episode 11 was first grabbed by RSS as a 720p WEB-DL
-    // and imported. A 1080p BD from another group passed the upgrade
-    // check and was refused as "already queued or was grabbed earlier".
+    // Episode 11 was grabbed by RSS as a 720p WEB-DL and imported. A
+    // 1080p BD from another group is an upgrade and is taken.
     let media_root = tempfile::tempdir().unwrap();
     let rig = Rig::with_config(config::Config {
         rss_enabled: false,
@@ -398,7 +390,7 @@ async fn an_earlier_grab_does_not_block_an_upgrade_of_its_file() {
     })
     .await;
     rig.series(9211, "DEATH NOTE", 37, "FINISHED").await;
-    let web = "[SubsPlease] DEATH NOTE - 11 (WEB-DL 720p).mkv";
+    let web = "[GroupA] DEATH NOTE - 11 (WEB-DL 720p).mkv";
     rig.serve(&[item(web, &hash(0x11))]).await;
     assert_eq!(rig.sync().await.grabbed, 1, "{:#?}", rig.decisions().await);
 
@@ -429,7 +421,7 @@ async fn an_earlier_grab_does_not_block_an_upgrade_of_its_file() {
         seeding_done: false,
     });
 
-    rig.serve(&[item("[Judas] DEATH NOTE - 11 (BD 1080p).mkv", &hash(0x12))])
+    rig.serve(&[item("[GroupB] DEATH NOTE - 11 (BD 1080p).mkv", &hash(0x12))])
         .await;
     let summary = rig.sync().await;
     assert_eq!(
@@ -454,8 +446,8 @@ async fn an_earlier_grab_does_not_block_an_upgrade_of_its_file() {
 
 #[tokio::test]
 async fn a_torrent_ryokan_has_no_grab_for_still_counts_as_queued() {
-    // Something added to Ryokan's category by hand: no grab row says
-    // what became of it, so it is taken to be downloading.
+    // Added to Ryokan's category by hand: no grab row says what became
+    // of it, so it counts as downloading.
     let rig = Rig::new().await;
     rig.series(9212, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
         .await;
@@ -489,18 +481,17 @@ async fn a_torrent_ryokan_has_no_grab_for_still_counts_as_queued() {
 
 #[tokio::test]
 async fn a_v1_is_not_taken_while_its_v2_is_queued() {
-    // Instance 30: `10v2` was queued, and the next sync queued the
-    // same title without the v2 as well.
+    // `10v2` is queued; the same title without the v2 is not taken.
     let rig = Rig::new().await;
     rig.series(9213, "DEATH NOTE", 37, "FINISHED").await;
     rig.serve(&[item(
-        "[SubsPlease] DEATH NOTE - 10v2 (WEB-DL 1080p).mkv",
+        "[GroupA] DEATH NOTE - 10v2 (WEB-DL 1080p).mkv",
         &hash(0x31),
     )])
     .await;
     assert_eq!(rig.sync().await.grabbed, 1, "{:#?}", rig.decisions().await);
     rig.serve(&[item(
-        "[SubsPlease] DEATH NOTE - 10 (WEB-DL 1080p).mkv",
+        "[GroupA] DEATH NOTE - 10 (WEB-DL 1080p).mkv",
         &hash(0x32),
     )])
     .await;
@@ -515,7 +506,7 @@ async fn a_v1_is_not_taken_while_its_v2_is_queued() {
 
 #[tokio::test]
 async fn two_episodes_are_taken_once_not_as_singles_and_the_file_holding_both() {
-    // Instance 30: one sync sent three downloads for two episodes.
+    // One sync must not send three downloads for two episodes.
     let rig = Rig::new().await;
     rig.series(9214, "DEATH NOTE", 37, "FINISHED").await;
     rig.serve(&[
@@ -564,9 +555,8 @@ async fn singles_are_not_taken_while_the_file_holding_them_is_queued() {
 
 #[tokio::test]
 async fn a_pack_with_no_range_is_taken_once_for_its_series_and_not_for_another() {
-    // Instance 04: a second group's `(Batch)` was grabbed on the next
-    // sync while the first downloaded, and two series' such packs
-    // shared one slot, so only one was grabbed.
+    // A second group's `(Batch)` is not taken while the first
+    // downloads, and two series' packs don't share one slot.
     let rig = Rig::new().await;
     rig.series(9216, "Tengen Toppa Gurren Lagann", 27, "FINISHED")
         .await;
@@ -610,8 +600,8 @@ async fn a_pack_with_no_range_is_taken_once_for_its_series_and_not_for_another()
 
 #[tokio::test]
 async fn a_blocklisted_release_leaves_its_episode_to_the_next_candidate() {
-    // Instance 04: BHX (blocklisted) won the episode on score at every
-    // sync and BHY was refused for its lower score, so nothing came.
+    // BHX is blocklisted and wins on score, so BHY must get the
+    // episode, not lose to a release that is never taken.
     let rig = Rig::new().await;
     let id = rig
         .series(9220, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
@@ -686,8 +676,8 @@ async fn a_release_the_client_refuses_leaves_its_episode_to_the_next_candidate()
 
 #[tokio::test]
 async fn bd_only_keeps_a_web_release_of_a_finished_series_out() {
-    // Instance 30: the automatic search refused this WEB-DL under BD
-    // only, and RSS queued it at once.
+    // The automatic search refuses this WEB-DL under BD only, and RSS
+    // must too.
     let rig = Rig::with_config(config::Config {
         rss_enabled: false,
         finished_series_quality: "bd_only".into(),
@@ -696,11 +686,8 @@ async fn bd_only_keeps_a_web_release_of_a_finished_series_out() {
     .await;
     rig.series(9230, "DEATH NOTE", 37, "FINISHED").await;
     rig.serve(&[
-        item(
-            "[SubsPlease] DEATH NOTE - 15 (WEB-DL 1080p).mkv",
-            &hash(0x71),
-        ),
-        item("[Judas] DEATH NOTE - 16 (BD 1080p).mkv", &hash(0x72)),
+        item("[GroupA] DEATH NOTE - 15 (WEB-DL 1080p).mkv", &hash(0x71)),
+        item("[GroupB] DEATH NOTE - 16 (BD 1080p).mkv", &hash(0x72)),
     ])
     .await;
     let summary = rig.sync().await;
@@ -722,7 +709,7 @@ async fn bd_only_leaves_an_airing_series_alone() {
     .await;
     rig.series(9231, "DEATH NOTE", 37, "RELEASING").await;
     rig.serve(&[item(
-        "[SubsPlease] DEATH NOTE - 15 (WEB-DL 1080p).mkv",
+        "[GroupA] DEATH NOTE - 15 (WEB-DL 1080p).mkv",
         &hash(0x71),
     )])
     .await;
@@ -737,9 +724,7 @@ async fn bd_only_leaves_an_airing_series_alone() {
 
 #[tokio::test]
 async fn a_release_under_the_custom_format_minimum_is_not_taken() {
-    // Instance 30: a release with a Custom Format total of 500 was
-    // queued under a minimum of 600. No Custom Format here, so the
-    // total is 0.
+    // No Custom Format here, so the total is 0, under the minimum.
     let rig = Rig::with_config(config::Config {
         rss_enabled: false,
         custom_format_minimum_score: 600,
@@ -748,7 +733,7 @@ async fn a_release_under_the_custom_format_minimum_is_not_taken() {
     .await;
     rig.series(9232, "DEATH NOTE", 37, "FINISHED").await;
     rig.serve(&[item(
-        "[SubsPlease] DEATH NOTE - 16 (WEB-DL 1080p).mkv",
+        "[GroupA] DEATH NOTE - 16 (WEB-DL 1080p).mkv",
         &hash(0x73),
     )])
     .await;
@@ -781,10 +766,9 @@ fn link_item(title: &str, url: &str) -> String {
 
 #[tokio::test]
 async fn a_torrent_link_with_no_hash_gets_its_hash_from_the_file() {
-    // Instance 04: the grab was recorded with no hash, could only be
-    // found in the client by name, and was marked removed a minute
-    // later while it downloaded. The autobrr receiver reads the hash
-    // out of the .torrent for this; RSS did not.
+    // A grab recorded with no hash can only be found in the client by
+    // name and is marked removed while it downloads. The hash is read
+    // out of the .torrent, as the autobrr receiver does.
     let rig = Rig::new().await;
     rig.series(9240, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
         .await;
@@ -841,8 +825,7 @@ async fn set_clients(
 
 #[tokio::test]
 async fn a_usenet_only_setup_grabs_through_rss() {
-    // Instance 04: with SABnzbd as the only client and the feed pinned
-    // to it, every item was refused "Download client is not configured".
+    // SABnzbd is the only client and the feed is pinned to it.
     let rig = Rig::new().await;
     rig.series(9241, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
         .await;
@@ -882,9 +865,8 @@ async fn a_usenet_only_setup_grabs_through_rss() {
 
 #[tokio::test]
 async fn an_nzb_from_an_unpinned_feed_goes_to_the_usenet_client() {
-    // Instance 04: an unpinned direct feed's NZB was sent to
-    // qBittorrent, which answered Ok and added nothing; the item was
-    // tombstoned as grabbed and the episode never came.
+    // An NZB sent to qBittorrent is answered Ok and adds nothing, and
+    // the item would be tombstoned as grabbed.
     let rig = Rig::new().await;
     rig.series(9242, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
         .await;
@@ -950,15 +932,14 @@ fn magnet_link_item(title: &str, info_hash: &str) -> String {
 
 #[tokio::test]
 async fn an_item_grabbed_under_its_old_key_is_not_grabbed_again() {
-    // A magnet-only item used to be keyed by its guid, now by the hash
-    // in the magnet. Its grab from before the update is not downloading
-    // anymore (deleted in the client), so only the old tombstone keeps
-    // it out.
+    // A magnet-only item is keyed by the magnet's hash; an older
+    // tombstone keyed it by guid. The old grab is gone from the client,
+    // so only that tombstone keeps it out.
     let rig = Rig::new().await;
     let sid = rig
         .series(9244, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
         .await;
-    let title = "[SubsPlease] Yoru no Kurage wa Oyogenai - 05 (1080p)";
+    let title = "[GroupA] Yoru no Kurage wa Oyogenai - 05 (1080p)";
     rss::record_decision(
         &rig.db,
         rss::DecisionRecord {
@@ -967,7 +948,7 @@ async fn an_item_grabbed_under_its_old_key_is_not_grabbed_again() {
             link: "magnet:",
             series_id: Some(sid),
             series_title: "Yoru no Kurage wa Oyogenai",
-            group_name: "SubsPlease",
+            group_name: "GroupA",
             is_batch: false,
             decision: "grabbed",
             reason: "before the update",
@@ -980,7 +961,7 @@ async fn an_item_grabbed_under_its_old_key_is_not_grabbed_again() {
     rig.serve(&[
         magnet_link_item(title, &hash(0x05)),
         magnet_link_item(
-            "[SubsPlease] Yoru no Kurage wa Oyogenai - 06 (1080p)",
+            "[GroupA] Yoru no Kurage wa Oyogenai - 06 (1080p)",
             &hash(0x06),
         ),
     ])
@@ -996,14 +977,14 @@ async fn an_item_grabbed_under_its_old_key_is_not_grabbed_again() {
 
 #[tokio::test]
 async fn one_release_in_two_feeds_is_grabbed_once() {
-    // The same torrent listed by Nyaa's feed and a direct feed. Grabbed
-    // from one and then removed in the client, it was taken again from
-    // the other, which knew it by another key.
+    // The same torrent in Nyaa's feed and a direct feed, under different
+    // keys. Grabbed from one and removed in the client, it must not be
+    // taken again from the other.
     let rig = Rig::new().await;
     let sid = rig
         .series(9245, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
         .await;
-    let title = "[SubsPlease] Yoru no Kurage wa Oyogenai - 05 (1080p)";
+    let title = "[GroupA] Yoru no Kurage wa Oyogenai - 05 (1080p)";
     rss::record_decision(
         &rig.db,
         rss::DecisionRecord {
@@ -1012,7 +993,7 @@ async fn one_release_in_two_feeds_is_grabbed_once() {
             link: "https://nyaa.si/view/5",
             series_id: Some(sid),
             series_title: "Yoru no Kurage wa Oyogenai",
-            group_name: "SubsPlease",
+            group_name: "GroupA",
             is_batch: false,
             decision: "grabbed",
             reason: "from Nyaa's feed",
@@ -1146,9 +1127,8 @@ async fn an_nzb_behind_a_plain_link_is_not_sent_to_a_torrent_client() {
 
 #[tokio::test]
 async fn an_episode_another_search_grabbed_while_the_sync_ran_is_left() {
-    // o12: what is downloading is read when the sync starts. The
-    // upgrade search takes episode 5 while this one is still reading
-    // the release's link.
+    // What is downloading is read when the sync starts. The upgrade
+    // search takes episode 5 while this sync is still reading the link.
     let rig = Rig::new().await;
     let sid = rig
         .series(9251, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
@@ -1190,9 +1170,9 @@ async fn an_episode_another_search_grabbed_while_the_sync_ran_is_left() {
 
 #[tokio::test]
 async fn a_pack_downloading_for_another_series_is_not_taken_or_tagged() {
-    // Review bug 5: the pack is another library series' download. The
-    // sync wrote `grabbed` tags for this one with no grab behind them,
-    // and every search then skipped its episodes for good.
+    // The pack is another library series' download. `grabbed` tags for
+    // this series with no grab behind them would make every search skip
+    // its episodes for good.
     let rig = Rig::new().await;
     let sid = rig.series(9252, "Twin Show Side", 3, "RELEASING").await;
     let other = rig.series(9253, "Twin Show", 3, "RELEASING").await;
@@ -1236,7 +1216,7 @@ async fn a_pack_downloading_for_another_series_is_not_taken_or_tagged() {
 
 #[tokio::test]
 async fn another_seasons_file_does_not_keep_the_episode_out() {
-    // f25: `Season 02/... S02E05` is the sequel's episode in a merged
+    // `Season 02/... S02E05` is the sequel's episode in a merged
     // folder, not this series' fifth, which the series page shows as
     // missing.
     let root = tempfile::tempdir().unwrap();
@@ -1287,8 +1267,7 @@ async fn another_seasons_file_does_not_keep_the_episode_out() {
 #[tokio::test]
 async fn a_sequel_s_own_season_and_an_unclear_one_keep_their_episodes() {
     // `S02Exx` files in "Season 2"'s folder are its own, and in the
-    // folder of a sequel whose season nothing gives they may be. RSS
-    // took both series' episodes again.
+    // folder of a sequel whose season nothing gives they may be.
     let root = tempfile::tempdir().unwrap();
     let rig = Rig::with_config(config::Config {
         rss_enabled: false,
@@ -1338,8 +1317,8 @@ async fn a_sequel_s_own_season_and_an_unclear_one_keep_their_episodes() {
 
 #[tokio::test]
 async fn a_monitored_film_is_taken_and_its_trailer_is_not() {
-    // Instance 22: a monitored film's ordinary release names no episode,
-    // so every one was refused "Resolved episode is not monitored".
+    // A film's ordinary release names no episode; it still counts as
+    // the film's monitored episode.
     let rig = Rig::new().await;
     let id = rig.series(9250, "Jujutsu Kaisen 0", 1, "FINISHED").await;
     sqlx::query("UPDATE series SET format = 'MOVIE' WHERE id = ?")
@@ -1350,7 +1329,7 @@ async fn a_monitored_film_is_taken_and_its_trailer_is_not() {
     rig.serve(&[
         item("[9volt] Jujutsu Kaisen 0 - PV3.mkv", &hash(0x81)),
         item(
-            "[SubsPlease] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv",
+            "[GroupA] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv",
             &hash(0x82),
         ),
     ])
@@ -1445,8 +1424,8 @@ async fn set_format(rig: &Rig, series_id: i64, format: &str) {
 #[tokio::test]
 async fn a_series_disc_release_is_not_sent_for_a_one_episode_ova_of_its_name() {
     // Only the one-episode OVA "Yuru Yuri," is in the library. The
-    // series' BD names no episode, was read as the OVA's episode 1, and
-    // the whole season went to the client for it.
+    // series' BD names no episode and must not be read as the OVA's
+    // episode 1.
     let rig = Rig::new().await;
     let ova = rig.series(9401, "Yuru Yuri,", 1, "FINISHED").await;
     set_format(&rig, ova, "OVA").await;
@@ -1467,7 +1446,7 @@ async fn a_series_disc_release_is_not_sent_for_a_one_episode_ova_of_its_name() {
         ),
         // A year that is the OVA's and not the series' says which.
         item(
-            "[Yousei-raws] Yuru Yuri (2019) [BDrip 1920x1080 x264 FLAC]",
+            "[Group] Yuru Yuri (2019) [BDrip 1920x1080 x264 FLAC]",
             &hash(0x94),
         ),
     ])
@@ -1485,7 +1464,7 @@ async fn a_series_disc_release_is_not_sent_for_a_one_episode_ova_of_its_name() {
 async fn a_series_pack_is_not_sent_for_a_one_episode_entry_of_its_name() {
     // The same series, its release titled as a pack. A pack that names
     // no range is taken for a finished entry with nothing on disk, and a
-    // one-episode OVA is one: the series' whole run went to it that way.
+    // one-episode OVA is one, so the series' run must not go to it.
     let rig = Rig::new().await;
     let ova = rig.series(9404, "Yuru Yuri,", 1, "FINISHED").await;
     set_format(&rig, ova, "OVA").await;
@@ -1517,7 +1496,7 @@ async fn a_series_pack_is_not_sent_for_a_one_episode_entry_of_its_name() {
     .await;
     rig.serve(&[
         item("Yuru Yuri (Complete Batch) [BD 720p]", &hash(0x95)),
-        item("[Okay-Subs] Yuru Yuri S1 (BD 1080p)", &hash(0x96)),
+        item("[Group] Yuru Yuri S1 (BD 1080p)", &hash(0x96)),
         item(
             "[Erai-raws] Senpai wa Otokonoko - Ame Nochi Hare [1080p CR WEB-DL AVC AAC][MultiSub] [BATCH]",
             &hash(0x97),
@@ -1536,7 +1515,7 @@ async fn a_series_pack_is_not_sent_for_a_one_episode_entry_of_its_name() {
 #[tokio::test]
 async fn a_series_disc_release_is_not_sent_for_the_film_of_the_same_name() {
     // The film and the series are both in the library, and no detail is
-    // cached for either. The series' BD was sent for the film.
+    // cached for either.
     let rig = Rig::new().await;
     let film = rig
         .series(9402, "Little Witch Academia", 1, "FINISHED")
@@ -1573,8 +1552,8 @@ async fn a_series_disc_release_is_not_sent_for_the_film_of_the_same_name() {
 
 #[tokio::test]
 async fn a_seasons_weekly_release_is_not_sent_for_its_ova() {
-    // The OVA's row is the older one, and took the season's first
-    // episode: both were named "Golden Kamuy" and season 2.
+    // The OVA's row is the older one; both are named "Golden Kamuy",
+    // season 2.
     let rig = Rig::new().await;
     let ova = rig
         .series(9404, "Golden Kamuy 2nd Season OVA", 3, "FINISHED")
@@ -1584,7 +1563,7 @@ async fn a_seasons_weekly_release_is_not_sent_for_its_ova() {
         .series(9405, "Golden Kamuy 2nd Season", 12, "RELEASING")
         .await;
     rig.serve(&[item(
-        "[SubsPlease] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv",
+        "[GroupA] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv",
         &hash(0x93),
     )])
     .await;
@@ -1642,16 +1621,16 @@ async fn route_to(rig: &Rig, grab_id: i64, series_id: i64, file: usize, episode:
 
 #[tokio::test]
 async fn an_episode_a_pack_holds_for_a_sibling_is_not_grabbed_again() {
-    // The pack's row names only the series it was grabbed for, so the
-    // sibling's routed episode read as not downloading.
+    // The pack's row names only the series it was grabbed for; the
+    // sibling's routed episode must still count as downloading.
     let rig = Rig::new().await;
     let owner = rig.series(9406, "Twin Show", 12, "RELEASING").await;
     let sibling = rig.series(9407, "Other Show", 12, "RELEASING").await;
     routed_pack(&rig, owner, sibling).await;
     rig.serve(&[
-        item("[SubsPlease] Other Show - 02 (1080p)", &hash(0x42)),
+        item("[GroupA] Other Show - 02 (1080p)", &hash(0x42)),
         // An episode the pack does not hold for it is still taken.
-        item("[SubsPlease] Other Show - 03 (1080p)", &hash(0x43)),
+        item("[GroupA] Other Show - 03 (1080p)", &hash(0x43)),
     ])
     .await;
     let summary = rig.sync().await;
@@ -1690,10 +1669,10 @@ async fn an_episode_routed_to_a_sibling_while_the_sync_ran_is_left() {
     .expect("recorded");
     rig.serve(&[
         link_item(
-            "[SubsPlease] Other Show - 02 (1080p)",
+            "[GroupA] Other Show - 02 (1080p)",
             &format!("{}/t/1", rig.mock.uri()),
         ),
-        item("[SubsPlease] Other Show - 03 (1080p)", &hash(0x53)),
+        item("[GroupA] Other Show - 03 (1080p)", &hash(0x53)),
     ])
     .await;
     Mock::given(method("GET"))

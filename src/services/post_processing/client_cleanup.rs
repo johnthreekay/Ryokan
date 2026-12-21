@@ -1,53 +1,27 @@
-//! Download-client cleanup after import (issue #228).
+//! Removing finished downloads from their client, gated by the client
+//! row's `remove_completed` switch (Sonarr's "Remove Completed").
 //!
-//! Until 1.9.3 a finished download stayed in its client forever: a
-//! move-mode torrent sat in qBittorrent with its episode gone from the
-//! download folder, every SABnzbd job kept its history entry and
-//! unpacked folder, and a hardlink-mode torrent that had long since met
-//! its ratio was never removed. Two entry points, both gated by the
-//! client row's `remove_completed` switch (Sonarr's per-client "Remove
-//! Completed", default on):
+//! - [`remove_after_import`] runs on a fully imported grab: a usenet job,
+//!   or a torrent imported in move mode, has nothing left to seed.
+//!   Hardlink and copy mode torrents keep seeding.
+//! - [`sweep_finished_seeds`] walks grabs post-processing really imported
+//!   (`imported_at` set: a `mark_completed_no_import` row's download is the
+//!   user's only copy; partial imports are excluded) whose item may still
+//!   be in a client. Done seeding (`DownloadItem::seeding_done`) is
+//!   removed, already gone is stamped, errored is never "done", anything
+//!   else waits. Usenet rows present and complete are removed.
 //!
-//! - [`remove_after_import`] runs from `run_once` on a fully imported
-//!   grab (`ImportOutcome::Imported`; partial imports and failures stay
-//!   in the client). A usenet job has nothing to seed and leaves SAB's
-//!   history at once. So does a torrent in move mode: its file has left
-//!   the download folder and cannot seed anyway. Hardlink and copy mode
-//!   torrents keep seeding.
-//! - [`sweep_finished_seeds`] runs after every post-processing tick,
-//!   throttled to [`FINISHED_SEED_SWEEP_INTERVAL`] and serialized on
-//!   `SEED_SWEEP_LOCK`, over grabs post-processing really imported
-//!   (`state = 'imported'` **and** `imported_at` set; a row
-//!   `mark_completed_no_import` advanced with post-processing off never
-//!   qualifies, its download is the user's only copy) whose item may
-//!   still sit in a client (`client_removed_at IS NULL`). An item the
-//!   client reports done seeding (`DownloadItem::seeding_done`: its own
-//!   ratio, seed-time, or inactivity rule met) is removed; an item
-//!   already gone (the client's own "remove at ratio" action, or the
-//!   user) is stamped without a call; an errored item is never treated
-//!   as done seeding; anything else waits. A row imported in move mode
-//!   is also removed once its stamped source files are gone while their
-//!   folders still exist (errored or not; the files are gone either
-//!   way), which is how the torrents #228 was reported against leave
-//!   the client after an upgrade. Usenet rows present and complete are
-//!   removed on sight. Partial imports are never in the work list.
+//! Removal deletes the client's copy of the files: the library has its own
+//! (a hardlink, a copy) or the file was moved out. SAB's `del_files=1`
+//! no-ops when the history `storage` is the parent complete folder, so the
+//! stamped `imported_source_paths` outside the media root are unlinked too.
+//! With no media root nothing is unlinked.
 //!
-//! Removal always deletes the client's copy of the files: the library
-//! holds its own (a hardlink shares the inode and survives; copy mode
-//! has a duplicate) or the file was moved out. SAB's `del_files=1`
-//! no-ops when the history `storage` points at the parent complete
-//! folder, so the stamped `imported_source_paths` are unlinked as well,
-//! the same belt and braces the episode delete path uses. Stamped paths
-//! under the media root, or with no media root to check against, are
-//! never touched.
-//!
-//! The "source files gone" rule is deliberately narrow. It applies only
-//! to rows imported in move mode (`grabbed_torrents.import_mode`, with
-//! the current mode standing in for rows stamped before 1.9.3), and only
-//! when each missing file's parent folder still exists: a download mount
-//! that drops out takes the folders with it and reads as "waiting", not
-//! "gone", so it can never empty a seeding client. The sweep never uses
-//! an errored state as a reason on its own.
+//! The "source files gone" rule is deliberately narrow: only rows imported
+//! in move mode (the current mode stands in for rows with no stamp), and
+//! only when each missing file's parent folder still exists. A dropped
+//! download mount takes the folders too and reads as waiting, so it can
+//! never empty a seeding client.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -171,9 +145,7 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
     else {
         return Ok(report);
     };
-    // Same gate as `run_once`: with post-processing off nothing was ever
-    // imported, and `imported_at IS NOT NULL` below is the per-row form
-    // of the same rule.
+    // Same gate as `run_once`.
     if !cfg.post_processing_enabled || cfg.media_root.trim().is_empty() {
         return Ok(report);
     }
@@ -198,14 +170,10 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
             report.unresolved += 1;
             continue;
         };
-        // The grab names another client than the one resolved, which
-        // means its own is not in the pool and the default stood in.
-        // That is right for a client that was deleted. One that is only
-        // disabled still holds the item: asked about it, the default
-        // says "not here", and the row was stamped as gone for good, so
-        // the torrent was never removed after it finished seeding. Such
-        // a row waits for its client; so does one whose client's row
-        // could not be read.
+        // The grab's own client is not in the pool and the default stood
+        // in. Right for a deleted client. A disabled one still holds the
+        // item, and the default's "not here" would stamp it gone for good,
+        // so the row waits (as does one whose client row can't be read).
         if let Some(stamped) = grab.download_client_id
             && stamped != client_id
             && !matches!(
@@ -233,9 +201,7 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
                         .collect::<HashMap<_, _>>(),
                 ),
                 Err(e) => {
-                    // `run_once` already logs a failed list every
-                    // minute; a second DB row per sweep would only
-                    // double the noise for a client that is down.
+                    // `run_once` already logs a failed list.
                     tracing::debug!(error = %e, "finished-seed sweep could not list a client");
                     None
                 }
@@ -258,8 +224,7 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
         } else if source_gone_after_move(state, &cfg, grab).await {
             Some(RemovalReason::SourceGone)
         } else if item.state_kind.is_errored() {
-            // An errored item is never "finished seeding"; the client
-            // could not even read it.
+            // An errored item is never "finished seeding".
             None
         } else if item.seeding_done {
             Some(RemovalReason::SeedingDone)
@@ -305,11 +270,9 @@ async fn client_allows_removal(db: &sqlx::SqlitePool, client_id: i64) -> bool {
         .is_some_and(|row| row.remove_completed)
 }
 
-/// The move-mode rule: the row was imported in move mode (its own
-/// stamp, or the current mode for rows stamped before 1.9.3), it has
-/// stamped source paths, and every one of them is missing while its
-/// parent folder is still there. A missing parent means the download
-/// mount is gone, not the file, and the row waits.
+/// The move-mode rule: imported in move mode (its stamp, else the current
+/// mode), with stamped source paths that are all missing while their parent
+/// folders exist. A missing parent means the mount is gone, not the file.
 async fn source_gone_after_move(
     state: &AppState,
     cfg: &config::Config,
@@ -407,20 +370,11 @@ fn paths_outside(sources: &[String], media_root: &str) -> Vec<String> {
         .collect()
 }
 
-/// Remove each path in `sources` (best-effort) and prune the
-/// **immediate parent directory only** if it became empty as a
-/// result. Used by the episode delete and series-remove paths and by
-/// the post-import removal to clean up the source-side files Ryokan
-/// imported FROM, stamped at import time so the exact paths are known
-/// regardless of how the download client reports its layout.
+/// Remove each stamped source path (best effort) and then its immediate
+/// parent directory if that is now empty (the SAB job folder).
 ///
-/// The single-level prune cap is critical: removing `complete/job/file.mkv`
-/// leaves `complete/job/` empty, which we want gone (the SAB job
-/// folder); but we must NEVER ascend further to `complete/` itself,
-/// or we'd nuke the user's configured complete root and all sibling
-/// jobs in it. Earlier versions walked up unbounded; for users whose
-/// `complete/` happened to contain only this one job, that removed the
-/// entire complete dir.
+/// Never prune further up: the next level is the client's complete folder,
+/// which would go too whenever it held only this one job.
 pub async fn remove_stamped_source_paths(sources: &[String]) -> Vec<PathBuf> {
     let owned: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
     tokio::task::spawn_blocking(move || {
@@ -430,10 +384,7 @@ pub async fn remove_stamped_source_paths(sources: &[String]) -> Vec<PathBuf> {
                 removed.push(p.clone());
             }
         }
-        // Single-level parent prune: try once per removed file. If
-        // the directory is non-empty (other files we didn't touch)
-        // or rmdir fails (permission, etc.), we leave it alone. We
-        // deliberately do NOT walk further up; see fn doc.
+        // `remove_dir` fails on a non-empty folder, which is left alone.
         for p in &removed {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::remove_dir(dir);

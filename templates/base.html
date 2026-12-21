@@ -1,42 +1,29 @@
 {% import "ui.html" as ui %}
 {%- let theme = crate::services::theme::current() -%}
 <!DOCTYPE html>
-{# `data-title-language` rendered server-side onto <html> so the
-   matching `.title-option[data-title-lang="X"]` CSS rule applies
-   from the very first paint. The saved setting is the only source:
-   the inline body-script below writes it again after a boosted
-   navigation, which leaves <html> as it was. With no value (no config
-   row yet) the CSS shows English. #}
+{# Rendered server-side so the `.title-option[data-title-lang]` rule
+   applies from the first paint. A boosted navigation leaves <html>
+   as it was, so the body script below writes it again. With no value
+   (no config row yet) the CSS shows English. #}
 <html lang="en" data-theme="{{ theme.id }}"{% if !title_language.is_empty() %} data-title-language="{{ title_language }}"{% endif %}>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    {# htmx reads <meta name="htmx-config"> during init. Two settings
-       keep the 2.x behavior Ryokan was built against (issue #130):
-       - noSwap: htmx 4 swaps 4xx/5xx bodies by default; the handlers
-         return plain-text errors on those statuses and rely on the
-         HX-Trigger toast, so they must not land in the page.
-       - defaultTimeout: htmx 4 aborts requests after 60s by default;
-         interactive search and the import wizard's confirm can run
-         longer than that on a slow indexer.
-       History needs no flag (htmx 4 refetches on back / forward), and
-       no template spells an htmx attribute with `data-`, so `prefix`
-       turns that second spelling off. #}
+    {# htmx reads <meta name="htmx-config"> during init.
+       - noSwap: error statuses carry plain text for the HX-Trigger
+         toast and must not land in the page (htmx 4 swaps them).
+       - defaultTimeout: htmx 4 aborts at 60s, and interactive search
+         or the import confirm can run longer on a slow indexer.
+       - prefix: no template uses the `data-` spelling, so it is off. #}
     <meta name="htmx-config" content='{"noSwap":[204,304,"4xx","5xx"],"defaultTimeout":0,"prefix":""}'>
-    {# htmx's processing walk skips an `hx-ignore` element's own set-up
-       but still visits every element under it: on One Piece that was
-       the episode table's 20,000 elements, 15 ms of each load. Before
-       it walks a root, htmx asks `htmx:before:process` there. When
-       the root holds an `hx-ignore` element, this listener cancels
-       that walk and has htmx process each child beside the path down
-       to it instead, so the ignored subtree is never visited. It
-       leaves the walk alone when an element on that path would need
-       htmx itself (a link, a form, a request or `hx-on` attribute):
-       those are set up only by processing them. A boosted swap
-       processes each of the new body's children, `main` among them,
-       so this works there too. In the `<head>`, which a boosted
-       navigation never swaps, so it registers once a page load, and
-       ahead of htmx, whose first walk runs after `DOMContentLoaded`. #}
+    {# htmx's processing walk still visits every element under an
+       `hx-ignore` (a long episode table costs ~15 ms a load). When a
+       root holds an `hx-ignore` element, this cancels the walk and
+       processes each child beside the path down to it instead, so
+       the ignored subtree is never visited. The walk is left alone
+       when an element on that path needs htmx itself (a link, a form,
+       a request or `hx-on` attribute). In the `<head>` so it registers
+       once a page load, ahead of htmx's first walk. #}
     <script>
     if (!window.__ryokanHtmxPrune) {
         window.__ryokanHtmxPrune = true;
@@ -64,28 +51,20 @@
         }, true);
     }
     </script>
-    {# htmx itself loads here, in the `<head>`, which a boosted
-       navigation never swaps, so it runs once a page load. In the body
-       it ran again with every boosted page (htmx runs the scripts a
-       swap brings, its own too), and each run left one more instance
-       listening: after four pages one Back fired the history restore
-       five times. `defer` keeps it in order ahead of the body's
-       scripts below (`page_lifecycle.js`, `base.js`, a page's own),
-       which run after it as they did. #}
+    {# htmx loads in the `<head>`, which a boosted navigation never
+       swaps, so it runs once a page load. Don't move it to the body:
+       htmx runs the scripts a swap brings, and each extra instance
+       fires the history restore again. `defer` keeps it ahead of the
+       body's scripts. #}
     <script src="/static/vendor/htmx-4.0.2.min.js?v={{ crate::asset_version() }}" defer></script>
     <title>Ryokan{% block title %}{% endblock %}</title>
     {% include "partials/shell/favicon.html" %}
-    {# The theme's color scheme, fill and text color, for the first
-       paint: five render-blocking `<link>` tags and a body-opening
-       inline script leave a gap in which the page would otherwise
-       paint white. #}
+    {# The theme's colors for the first paint, so the gap before the
+       stylesheets load is not painted white. #}
     {% include "partials/shell/theme_first_paint.html" %}
-    {# The faces every page draws (body text, the brand's name), asked
-       for with the stylesheets and not after them. Fonts are cached an
-       hour (their URLs, in the CSS, carry no version), so a visit after
-       that waited on their revalidation and then laid the page out
-       again. A page adds its own in `head_preload`. The href is the
-       CSS `url()` exactly, or the browser fetches the font twice. #}
+    {# The faces every page draws, fetched with the stylesheets instead
+       of after them. A page adds its own in `head_preload`. The href
+       must be the CSS `url()` exactly, or the font is fetched twice. #}
     <link rel="preload" href="/static/fonts/noto-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preload" href="/static/fonts/murecho-latin-600.woff2" as="font" type="font/woff2" crossorigin>
     {% block head_preload %}{% endblock %}
@@ -94,25 +73,11 @@
     <link rel="stylesheet" href="/static/css/forms.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/badges.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/modals.css?v={{ crate::asset_version() }}">
-    {# Per-page CSS bundled here instead of `{% block page_css %}` per
-       template. Reason: a head-merge (the htmx 2 head-support extension) diffed <head> on
-       every boost nav. With per-template CSS links, navigating
-       Page A → Page B removes pages/A.css and adds pages/B.css —
-       and the *body* of Page B renders with only the shared CSS
-       applied until pages/B.css finishes fetching. Result: visible
-       flash of unstyled content + UI elements (e.g. CF page cards,
-       dropdown chevrons) styled exclusively by per-page rules
-       briefly disappear during the gap.
-       Loading all per-page sheets in `<head>` once means a head-merge
-       sees the same <link> list on every page and has nothing to
-       swap. Total raw size ~100 KB; gzipped ~25 KB; HTTP/2-multiplexed
-       on prod, parallel-fetched on localhost. After the first cold
-       load, all are cached for the 1h `Cache-Control` window so
-       boost-navs touch network for nothing CSS-related.
-       Trade-off accepted: pages download CSS rules they don't use.
-       Modular CSS class names are page-scoped enough (`.dc-*`,
-       `.indexer-*`, `.cf-*`, `.ep-*`, etc.) that cross-page rule
-       collision is not a concern. #}
+    {# Every page's CSS loads here, once. The head is never swapped by
+       a boosted navigation, so a per-page sheet would not arrive with
+       its page and the new body would flash unstyled. The cost is
+       unused rules on each page. Class names are page-scoped
+       (`.dc-*`, `.cf-*`, `.ep-*`), so they don't collide. #}
     <link rel="stylesheet" href="/static/css/pages/auth.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/pages/calendar.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/pages/wanted.css?v={{ crate::asset_version() }}">
@@ -126,17 +91,12 @@
     <link rel="stylesheet" href="/static/css/pages/settings.css?v={{ crate::asset_version() }}">
     <link rel="stylesheet" href="/static/css/pages/system.css?v={{ crate::asset_version() }}">
     {% include "partials/shell/theme_stylesheet.html" %}
-    {# How much wider `100vw` is than the page, for the bars that run
-       the full width of it (`--bleed-w`, base.css). CSS has no name
-       for that, and browsers differ: `100vw` counts the window's
-       scrollbar in most of them, and leaves it out in Chrome since
-       145 when the scrollbar's column is always kept, as it is here.
-       So both are measured, off one element fixed across the window:
-       its width as `100vw`, and its width from edge to edge, which is
-       the page's. Here, after the stylesheets, so the answer is known
-       before anything is drawn; a zoom changes it and fires `resize`.
-       The head is not swapped by a boosted navigation, so this runs
-       once a page load and the value stays on `<html>`. #}
+    {# How much wider `100vw` is than the page, for full-width bars
+       (`--bleed-w`, base.css). Browsers differ on whether `100vw`
+       counts the scrollbar (Chrome 145+ leaves out a kept gutter), so
+       both widths are measured off one fixed element. After the
+       stylesheets so it is known before the first paint. A zoom fires
+       `resize`. The head is never swapped, so this runs once a load. #}
     <script>
     (function () {
         var root = document.documentElement;
@@ -158,67 +118,30 @@
     </script>
 </head>
 <body hx-boost:inherited="true">
-    {# `hx-boost:inherited="true"` on `<body>` opts every plain `<a>`
-       and `<form>` in the document into htmx swap-based navigation.
-       No full-page reload between Library / Search / Downloads /
-       Settings / System. htmx 4 inherits attributes only when told
-       to (the `:inherited` suffix); a bare `hx-boost="true"` here
-       would boost nothing below it.
-
-       The `<head>` never changes across a boosted nav: every page's
-       CSS is bundled into this file (per-page sheets used to live in
-       `{% block page_css %}`, which flashed unstyled content while a
-       head-merge swapped them), and per-page scripts sit at the end
-       of `<body>` in `{% block page_js %}`, so they arrive with the
-       swapped body. htmx 4 core carries the `<title>` over on its
-       own, which is all that is left for the head. The htmx 2
-       head-support extension this used to need is gone.
-
-       Per-element `hx-boost="false"` opt-outs in this file:
-         - `<form id="logout-form">` (below). `/logout` is a POST so
-           the same-origin check in `require_auth` covers it (a GET
-           let any site log the user out with a link). Boost would
-           send the POST via fetch and inline-swap the response.
-           Bypassing boost sidesteps the history-API write + body-swap
-           racing the 303 + cookie-clear the handler emits, and a real
-           doc load on this rare path is fine.
-
-       Opt-outs to add IF you ever introduce them (none currently
-       present; documented here so the convention is greppable):
-         - `target="_blank"` external links — htmx respects the
-           target attr natively but a defensive opt-out doesn't hurt.
-         - In-page anchor links (`href="#section"`) — boost may try
-           to fetch the same URL in some htmx versions; cheaper to
-           opt-out than version-chase. #}
+    {# `hx-boost:inherited="true"` boosts every plain `<a>` and `<form>`
+       below. htmx 4 inherits only with the `:inherited` suffix. A bare
+       `hx-boost="true"` would boost nothing. The head never changes
+       across a boosted navigation (htmx carries the `<title>`), so
+       per-page scripts go at the end of the body in the `page_js`
+       block. The logout form opts out (see the shell comment below). #}
     <script>
-    // The title language, the saved setting and nothing else. A full
-    // load has it on <html> already; a boosted navigation swaps only
-    // the body, so this script (which comes with it) writes the new
-    // page's value onto <html>, and a save in Settings shows on the
-    // next page without a reload. It used to prefer a copy in
-    // localStorage, written whenever the Settings select changed, saved
-    // or not: a browser kept the language it last picked there whatever
-    // was saved since, on this device or another, and the pages whose
-    // titles the server picks (Wanted, Calendar, Activity, Add New's
-    // results) showed the saved one beside it.
+    // A boosted navigation swaps only the body, so this script writes
+    // the new page's title language onto <html>. The saved setting is
+    // the only source: no localStorage copy, or pages whose titles the
+    // server picks would disagree with the rest.
     (function() {
         const lang = "{{ title_language }}";
         if (lang) document.documentElement.setAttribute('data-title-language', lang);
     })();
 
-    {# The series page's episodes table is not drawn while a full load
-       is still parsing the page: Chrome painted the half-parsed table
-       four or five times on One Piece's 1,180 rows. `ryokanShowEpisodes`
-       shows it, called right under the table (and at DOMContentLoaded,
-       for a page with none). When no frame has been drawn yet it waits
-       for one, so the first paint is the page above the table and not
-       held back by the whole table's layout (it came at 300 ms instead
-       of 100 in about one load in four). It never waits on a load that
-       restores a scroll position (reload, back, a fragment), since the
-       browser restores it only until the load event. A boosted
-       navigation finds the document complete and never sets the class,
-       and with scripts off it is never set at all. An Askama comment,
-       so every page does not carry it. #}
+    {# The series page's episode table stays hidden while a full load
+       parses it (Chrome repainted a long half-parsed table several
+       times). `ryokanShowEpisodes`, called under the table and at
+       DOMContentLoaded, shows it, first waiting for one frame so the
+       page above paints without the table's layout. It never waits on
+       a load that restores a scroll position (reload, back, a
+       fragment): the browser restores it only until the load event.
+       A boosted navigation, or no script, never sets the class. #}
     (function () {
         var root = document.documentElement;
         var parsing = document.readyState === 'loading';
@@ -239,23 +162,15 @@
         document.addEventListener('DOMContentLoaded', window.ryokanShowEpisodes, { once: true });
     })();
 
-    // The series page's episodes table: which columns it shows and in
-    // which order (its Table options dialog), kept per browser like
-    // Sonarr's. The hidden ones are listed on <html data-ep-hide>
-    // before the table paints, so a column the user turned off never
-    // flashes; pages/series.css hides `.ep-col-<key>` for each key
-    // listed. The order is applied by moving the cells of each row,
-    // which `applyOrder` does; series.html calls it from an inline
-    // script right under the table, again before the first paint. The
-    // monitor bookmark is not in the list: it stays first. A phone
-    // lays the row out as a grid by area name, so the order changes
-    // nothing there. The defaults live here and nowhere else:
-    // series_config.js reads and saves through
-    // `window.ryokanEpisodeColumns`.
+    // The episode table's column choice and order, per browser. Hidden
+    // columns go on <html data-ep-hide> before the table paints, so
+    // they never flash. series.html calls `applyOrder` right under the
+    // table. The monitor bookmark always stays first. The defaults live
+    // only here (series_config.js goes through
+    // `window.ryokanEpisodeColumns`).
     //
-    // Stored as { order: [keys], hidden: [keys], known: [keys] }. The
-    // first version stored { key: true|false } with no order; `read`
-    // still takes it.
+    // Stored as { order: [keys], hidden: [keys], known: [keys] }. `read`
+    // also takes the older { key: true|false } shape.
     (function() {
         var KEY = 'ryokanEpisodeColumns';
         var ORDER = ['status', 'num', 'title', 'file', 'aired', 'size', 'quality', 'actions'];
@@ -281,10 +196,8 @@
             }
             var hidden = Array.isArray(saved.hidden) ? saved.hidden : null;
             // The columns that existed when the choice was saved. One
-            // added since is not in `hidden` because it was never
-            // offered, not because it was ticked, so it starts as its
-            // default says. A choice saved before this list was kept
-            // counts every column of that time as known.
+            // added since starts as its default says, since it was never
+            // offered.
             var known = Array.isArray(saved.known) ? saved.known : null;
             var show = {};
             for (i = 0; i < ORDER.length; i++) {
@@ -340,37 +253,19 @@
         applyHidden(read());
     })();
     </script>
-    {# App shell (redesign, slice 1): a top bar and a left sidebar,
-       the arrangement Sonarr users know, in place of the old top
-       links and the phone tab bar.
-
-       - The sidebar is always visible above 900px. At and below it,
-         it is a drawer the top bar's menu button opens
-         (`data-sidebar-toggle`; the handler is in base.js) and the
-         scrim, the drawer's close button, Escape, or any navigation
-         closes: a boosted navigation swaps the body, and the new
-         body's sidebar is closed.
-       - Library's sub-pages (Add New, Library Import, Recycle Bin) show
-         while the Library section is open; each passes its own `page`
-         value (`library_add`, `library_import`, `library_recycle`), so
-         no block is needed.
-       - Settings, System and Downloads fill their own entries through
-         the `nav_*` blocks below, because only their templates know
-         which tab is active. On every other page the Activity links
-         render with no active state and the two sub-lists are empty.
-       - The search box works like Sonarr's. As you type, htmx fetches
-         `/shell/search` into the dropdown under it: series already in
-         the library, then a row that opens Add New with the same text
-         (`handlers::library::shell`). base.js closes the dropdown on a
-         click outside or Escape and moves through it with the arrow
-         keys. Enter, or no script at all, is the form's plain GET to
-         the library with `search`, which the library page filters by.
-       - `/logout` stays a POST form with `hx-boost="false"`: the
-         same-origin check in `require_auth` covers it, and a boosted
-         POST would race the 303 and the cookie clear. The Logout
-         button is in the top bar at every width (the drawer has none
-         of its own) and submits the hidden form through its `form`
-         attribute. #}
+    {# App shell: a top bar and a left sidebar, as in Sonarr.
+       - The sidebar is a drawer at 900px and below, opened by
+         `data-sidebar-toggle` (base.js) and closed by the scrim, its
+         close button, Escape or any navigation.
+       - Settings, System and Downloads fill their entries through the
+         `nav_*` blocks, since only they know the active tab.
+       - As you type, htmx fetches `/shell/search` into the dropdown.
+         base.js handles outside clicks, Escape and arrow keys. Enter,
+         or no script, is a plain GET to the library with `search`.
+       - `/logout` is a POST form with `hx-boost="false"`: a POST keeps
+         it behind the same-origin check, and a boosted POST would
+         race the 303 and the cookie clear. The top bar's Logout button
+         submits it through its `form` attribute. #}
     <header class="topbar">
         <button type="button" class="btn-icon shell-menu-btn" data-sidebar-toggle aria-label="Open menu" aria-controls="app-sidebar" aria-expanded="false">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
@@ -378,11 +273,9 @@
         <a href="/" class="nav-brand">{% include "partials/shell/brand_mark.html" %}<span class="brand-latin">Ryokan</span></a>
         <form class="topbar-search" method="get" action="/" role="search">
             <label for="topbar-search-input" class="visually-hidden">Search</label>
-            {# `hx-sync="this:replace"`: a new keystroke's request takes
-               the place of one still out. htmx 4's default ("queue
-               first") holds the second request behind the first and
-               drops the ones after it, so on a slow server the
-               dropdown showed matches for text typed a while ago. #}
+            {# `this:replace`: a new keystroke replaces a request still
+               out. htmx 4's default queues the first and drops later
+               ones, showing matches for stale text. #}
             <input type="search" id="topbar-search-input" class="settings-input" name="search" placeholder="Search&hellip;" autocomplete="off"
                    title="Press / to search"
                    aria-controls="topbar-search-results"
@@ -391,10 +284,8 @@
                    hx-target="#topbar-search-results"
                    hx-swap="innerHTML"
                    hx-sync="this:replace">
-            {# What a search from this page should keep. The library
-               fills it with its sort, list and filter, as its own
-               search form did, so Enter narrows the grid being looked
-               at and does not reset it. #}
+            {# What a search from this page keeps: the library fills in
+               its sort, list and filter so Enter narrows the grid. #}
             {% block topbar_search_scope %}{% endblock %}
             <div id="topbar-search-results" class="topbar-search-results"></div>
         </form>
@@ -449,12 +340,7 @@
         {% block content %}{% endblock %}
     </main>
 
-    <!-- Shared confirm modal — used by any page that needs a yes/no
-         prompt instead of the browser's native confirm(). Invoked via
-         window.ryokanConfirm({title, body, yesLabel, noLabel, extras}).
-         `extras` is an optional list of {id, label, default} describing
-         checkboxes to render inside the modal body; the resolved promise
-         carries back their values. -->
+    <!-- window.ryokanConfirm({title, body, yesLabel, noLabel, extras}) -->
     {% call ui::modal("ryokan-confirm-modal", "Confirm", box_class = "modal-sm", heading_id = "ryokan-confirm-title") %}
             <div class="modal-body">
                 <p id="ryokan-confirm-body" class="modal-message modal-message-lines"></p>
@@ -462,19 +348,12 @@
             </div>
             <div class="modal-footer modal-footer-end">
                 <button class="btn btn-secondary" type="button" id="ryokan-confirm-no">No</button>
-                <!-- `btn-primary` is the load-bearing neutral default for the danger toggle.
-                     `static/js/base.js` calls `classList.toggle('btn-primary', !opts.danger)`
-                     paired with `classList.toggle('btn-danger', opts.danger)` to swap between
-                     the accent and destructive treatments per confirm. If you change the
-                     non-danger class here, update both toggle calls or destructive confirms
-                     will end up with both classes set. -->
+                <!-- base.js toggles btn-primary / btn-danger by opts.danger: change both together. -->
                 <button class="btn btn-primary" type="button" id="ryokan-confirm-yes">Yes</button>
             </div>
     {% endcall %}
 
-    <!-- Shared alert modal — in-app replacement for browser alert().
-         Invoked via window.ryokanAlert({title, body, okLabel}). Returns
-         a promise that resolves when the user dismisses the modal. -->
+    <!-- window.ryokanAlert({title, body, okLabel}) -->
     {% call ui::modal("ryokan-alert-modal", "Notice", box_class = "modal-sm", heading_id = "ryokan-alert-title") %}
             <div class="modal-body">
                 <p id="ryokan-alert-body" class="modal-message modal-message-lines"></p>
@@ -484,11 +363,8 @@
             </div>
     {% endcall %}
 
-    <!-- Shared prompt modal — in-app replacement for browser prompt().
-         Invoked via window.ryokanPrompt({title, body, label, defaultValue,
-         placeholder, okLabel, cancelLabel, validator}). Returns a promise
-         that resolves to the submitted string, or null if cancelled.
-         `validator` is an optional sync function (value) => errorString | null. -->
+    <!-- window.ryokanPrompt({title, body, label, defaultValue, placeholder,
+         okLabel, cancelLabel, validator}): resolves to the string, or null. -->
     {% call ui::modal("ryokan-prompt-modal", "Enter value", box_class = "modal-sm", heading_id = "ryokan-prompt-title") %}
             <div class="modal-body">
                 <p id="ryokan-prompt-body" class="modal-message modal-message-lines"></p>
@@ -504,47 +380,19 @@
             </div>
     {% endcall %}
 
-    {# The toast stack, filled by window.ryokanToast (base.js; where it
-       sits is modals.css). `hx-preserve` has htmx carry this very
-       element, toasts and all, from one page's body into the next's
-       during a boosted navigation. Without it the old body took the
-       stack with it and base.js put each toast back into the new one a
-       moment later: a frame was painted in between with no toasts in
-       it, which showed as a flash on every navigation and a flicker on
-       quick ones. base.js still puts back any toast it finds outside
-       the stack (`carryOver`), for a page that has no such attribute. #}
+    {# `hx-preserve` carries this element, toasts and all, across a
+       boosted navigation. Re-adding toasts after the swap painted a
+       frame without them, a flash on every navigation. #}
     <div class="ryokan-toast-stack" id="ryokan-toast-stack" hx-preserve="true" aria-live="polite" aria-atomic="false"></div>
 
-    {# The page_lifecycle helper (mount/unmount per-page polling on
-       every boosted swap) and base.js. Both `defer`'d, so they evaluate
-       after the body parses and in source order, after the htmx core
-       in the `<head>` (no extensions: the progress toast streams over
-       native EventSource, and the head needs no merge). base.js
-       references `window.htmx` from its `[data-ts]` refresh hook and
-       from the `htmx:confirm` bridge for form-confirm interception, so
-       it must load last. Unlike htmx, these two run again with every
-       boosted page, and guard what they register (templates/AGENTS.md).
-
-       Body-wide `hx-boost:inherited="true"` (see `<body>` above)
-       means every plain `<a>` and `<form>` runs through htmx by
-       default. Per-page `hx-boost="false"` opt-outs are documented at
-       each opt-out site. #}
+    {# Both `defer`, so they run in source order after htmx. Unlike
+       htmx they run again with every boosted page and guard what they
+       register (templates/AGENTS.md). #}
     <script src="/static/js/page_lifecycle.js?v={{ crate::asset_version() }}" defer></script>
     <script src="/static/js/base.js?v={{ crate::asset_version() }}" defer></script>
-    {# Per-page scripts must load AFTER `page_lifecycle.js` + `base.js`
-       because they call `window.ryokanRegisterPageInit`,
-       `window.ryokanProgressToast`, `window.ryokanToast`, etc. defined
-       in those base files. With `defer` attribute, scripts execute
-       in document-tree order — and per-page scripts placed inside
-       `{% block content %}` end up *before* these bottom-of-body
-       scripts, so `downloads.js` would run before `page_lifecycle.js`
-       and TypeError on the undefined `ryokanRegisterPageInit`,
-       silently aborting the rest of the file (the function-decl
-       hoisting masks it visually since `loadQueue` and the rest are
-       still defined, but the registration call never lands).
-       Surfaced by the boost-phase-b regression test on direct
-       /downloads load. Per-page templates render their script tags
-       into this block so they execute LAST. #}
+    {# Per-page scripts go in this block, not in the content block:
+       deferred scripts run in document order, and they call
+       `ryokanRegisterPageInit` and friends from the two above. #}
     {% block page_js %}{% endblock %}
 </body>
 </html>

@@ -1,18 +1,9 @@
 // The series page's requests against the page they were sent from.
-//
-// A boosted move from one series to another cancels nothing, and both
-// pages have the same table: an answer for series A that landed after
-// the move was drawn on series B's rows, by episode number, and stayed
-// until a reload.
-//
-// The interactive search went out through `htmx.ajax` with no source,
-// so it waited in `document.body`'s queue (one running, one waiting,
-// the rest dropped): a third search was never sent and its dialog kept
-// the second's releases, and Back, which htmx sends through the same
-// queue, did nothing until the search answered.
-//
-// The progress poll scheduled its next tick only from an answer, so one
-// request that never got one ended it for as long as the page was open.
+// - A boosted move between series cancels nothing and both pages share the
+//   table shape, so series A's late answer must not be drawn on B's rows.
+// - The interactive search must not wait in `document.body`'s htmx queue
+//   (one running, one waiting, the rest dropped), which Back also uses.
+// - The progress poll must survive a request that never answers.
 
 import { test, expect, clickSidebarLink } from './harness.js';
 
@@ -35,7 +26,6 @@ function gate() {
   return { opened, open };
 }
 
-// What every row of the table shows, oldest episode first.
 async function rows(page) {
   return page.evaluate(() =>
     [...document.querySelectorAll('.episode-table tbody tr')]
@@ -154,8 +144,8 @@ test('a_late_progress_poll_is_not_drawn_on_another_series', async ({ app, page }
   expect(errors).toEqual([]);
 });
 
-// Each interactive search is answered `delay` ms after it is asked, with
-// a row naming its episode.
+// Each interactive search answers after `delay` ms with a row naming its
+// episode.
 async function slowSearches(page, delay) {
   const sent = [];
   await page.route('**/api/series/*/interactive-search/*', async (route) => {
@@ -212,9 +202,8 @@ test('a_closed_interactive_search_does_not_fill_the_next_dialog', async ({ app, 
   await page.goto(`/series/${seriesId}`);
   await page.waitForLoadState('networkidle');
 
-  // Closing the dialog is what ends its search. A new search would
-  // replace it as well, so that the closed one is ended is read off the
-  // request itself, before another is started.
+  // Closing the dialog ends its search. Checked on the request before
+  // another search starts, since a new one would replace it anyway.
   const ended = page.waitForEvent('requestfailed', {
     predicate: (request) => request.url().includes('/interactive-search/1'),
     timeout: 3000,
@@ -316,9 +305,9 @@ test('one_failed_progress_poll_does_not_stop_the_poller', async ({ app, page }) 
   expect(errors).toEqual([]);
 });
 
-// The page of a series that is not in the library, drawn offline from
-// the cache a provider's answers are kept in: `episode_series` writes
-// the answer with its library row, and the row is then taken away.
+// A series page outside the library, drawn offline from the provider
+// cache: `episode_series` writes the cache with a library row, which is
+// then deleted.
 async function seedOutside(app, anilistId, title) {
   const id = await app.seed('episode_series', { anilist_id: anilistId, title, episodes: 3 });
   await app.sql(
@@ -388,8 +377,8 @@ test('adding_a_series_does_not_reload_the_page_gone_to_meanwhile', async ({ app,
   await page.goto(address);
   await page.locator('#btn-track').click();
   await expect(page.locator('#btn-track')).toHaveText('Added');
-  // The page loads again a few seconds later, once the series'
-  // metadata is in. By then this is another page.
+  // The page reloads a few seconds later once metadata is in; by then
+  // this is another page.
   await clickSidebarLink(page, '/calendar', '/calendar');
   await page.evaluate(() => (window.__stayed = true));
   await page.clock.fastForward(5000);

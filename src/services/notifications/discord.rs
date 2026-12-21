@@ -1,10 +1,4 @@
-//! Discord notification provider (issue #120).
-//!
-//! Native Discord webhook embed shape. Covers the "I just want a
-//! Discord ping when something grabs" 80% case without forcing
-//! users to learn the generic webhook payload format from #119.
-//!
-//! ## Wire shape
+//! Discord notification provider: a native Discord webhook embed.
 //!
 //! POST `<webhook_url>` with the Discord webhook JSON envelope:
 //!
@@ -23,17 +17,10 @@
 //! }
 //! ```
 //!
-//! ## `allowed_mentions: {"parse": []}` is load-bearing
-//!
-//! A malicious release title containing `@everyone` or `@here`
-//! would ping every user on the server (or every online member)
-//! when the embed renders, because Discord parses mentions in
-//! embed field values by default. Setting `parse = []` disables
-//! every mention category — `everyone`, `roles`, `users` — so
-//! none renders as an actual notification regardless of what
-//! the field bodies contain. **Always sent**, on every payload,
-//! even Health events. Cheap insurance against a content-derived
-//! abuse vector.
+//! `allowed_mentions: {"parse": []}` is sent on every payload: Discord
+//! parses mentions in embed fields by default, so a release title holding
+//! `@everyone` or `@here` would ping the whole server. An empty `parse`
+//! disables every mention category.
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -44,41 +31,30 @@ use std::time::Duration;
 use super::{NotificationEvent, NotificationProvider, TestSendResult, truncate};
 use crate::services::notifications::webhook::WEBHOOK_HTTP_CLIENT;
 
-/// Discord embed limits per the API spec. Pinned in code so a
-/// future copy-paste from the bigger
-/// [Discord docs reference][https://discord.com/developers/docs/resources/channel#embed-object-embed-limits]
-/// can be reviewed against these constants.
+/// Discord's embed limits
+/// (<https://discord.com/developers/docs/resources/channel#embed-object-embed-limits>).
 const EMBED_TITLE_MAX: usize = 256;
 const EMBED_FIELD_VALUE_MAX: usize = 1024;
 const RESPONSE_BODY_LOG_CAP: usize = 256;
 
-// Decimal-RGB color palette matching Discord's UI conventions.
-//
-// Pinned (vs. computed from RGB tuples) so the test asserts on
-// the exact values Discord sees. A change here is a wire-shape
-// change.
+// Embed colors as Discord's decimal RGB, matching its UI palette. A
+// change here is a wire-shape change.
 const COLOR_GRABBED_OR_IMPORTED: u32 = 5_763_719; // #57F287 success green
-const COLOR_HEALTH: u32 = 5_793_266; // #5865F2 blurple — Discord's brand color
+const COLOR_HEALTH: u32 = 5_793_266; // #5865F2 blurple, Discord's brand color
 const COLOR_NEEDS_REVIEW: u32 = 16_705_372; // #FEE75C warning yellow
 const COLOR_FAILURE: u32 = 15_548_997; // #ED4245 danger red
 
-/// Persisted shape of `notification_providers.config_json` for
-/// `kind = 'discord'`. Single field — the Discord webhook URL,
-/// which is itself the secret (anyone with the token-bearing
-/// path can post to the channel). The settings UI must mask
-/// the field by default and never echo it back on save responses.
+/// `notification_providers.config_json` for `kind = 'discord'`. The
+/// webhook URL is itself the secret (its path carries the token), so it is
+/// never echoed back to the settings page.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DiscordConfig {
     pub webhook_url: String,
 }
 
-/// Save-time URL validator. Settings save handler invokes this
-/// before persisting the row. Sticks to the
-/// `https://discord.com/api/webhooks/<id>/<token>` shape because
-/// other Discord webhook hosts (`canary.discord.com`,
-/// `ptb.discord.com`) all funnel through the same prefix anyway.
-/// Allows `discordapp.com` for backward-compat with the legacy
-/// host that still resolves.
+/// Save-time URL check: `https://<host>/api/webhooks/...` on
+/// `discord.com`, `canary.discord.com`, `ptb.discord.com`, or the legacy
+/// `discordapp.com`, which still resolves.
 pub fn validate_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -105,11 +81,8 @@ pub fn validate_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One configured Discord destination. Holds the SqlitePool so the
-/// per-event `send` path can resolve `series.cover_url` for the
-/// embed thumbnail without threading state through the trait. (The
-/// generic webhook provider is stateless because it doesn't need
-/// per-series enrichment; Discord-specific enrichment lives here.)
+/// One configured Discord destination. Holds the pool so `send` can look
+/// up `series.cover_url` for the embed thumbnail.
 pub struct DiscordProvider {
     id: i64,
     name: String,
@@ -127,9 +100,7 @@ impl DiscordProvider {
         }
     }
 
-    /// Construct from a raw `notification_providers` row's
-    /// `config_json` blob. Caller has already filtered by
-    /// `kind = 'discord'`.
+    /// Construct from a `kind = 'discord'` row's `config_json`.
     pub fn from_row(
         id: i64,
         name: String,
@@ -162,10 +133,8 @@ impl NotificationProvider for DiscordProvider {
     }
 }
 
-/// Awaited single-provider send for the Settings UI's "Send test"
-/// button. Returns the receiver's HTTP status + truncated body
-/// inline. Bypasses the per-event matrix (caller always synthesizes
-/// `Health` which is default-off).
+/// Awaited send for the "Send test" button: returns the receiver's
+/// status and truncated body. Bypasses the per-event matrix.
 pub async fn send_test(
     provider: &DiscordProvider,
     event: &NotificationEvent,
@@ -175,10 +144,8 @@ pub async fn send_test(
     post_payload(&provider.webhook_url, &payload).await
 }
 
-/// Look up `series.cover_url` for events that carry `series_id`.
-/// Returns `None` for the no-series-id event variants and on any
-/// DB miss — embed thumbnails are nice-to-have, not load-bearing,
-/// so swallow errors rather than failing the whole send.
+/// `series.cover_url` for events that carry a `series_id`. `None` on any
+/// miss or error: a thumbnail is not worth failing the send.
 async fn resolve_cover_url(event: &NotificationEvent, db: &SqlitePool) -> Option<String> {
     let series_id: Option<i64> = match event {
         NotificationEvent::Grabbed { series_id, .. }
@@ -213,11 +180,8 @@ async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResu
     };
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        // Discord webhooks: 5 req / 2s per webhook + global limit.
-        // No auto-retry in v1.8 (see issue #120 "Rate limit handling")
-        // — log + drop. The Retry-After value is captured in the
-        // error string so a future batching/retry impl has it; the
-        // user-facing path treats it as a transient log entry.
+        // Discord allows 5 requests per 2 s per webhook, plus a global
+        // limit. No retry: the event is logged and dropped.
         let retry_after = parse_retry_after(&response);
         let body = response.text().await.unwrap_or_default();
         return Err(format!(
@@ -242,18 +206,10 @@ async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResu
     }
 }
 
-/// Read the `Retry-After` header. Value is seconds (sometimes
-/// fractional in the documented Discord shape; the header is
-/// usually integer but the JSON body's `retry_after` is float).
-/// Falls back to `1` second on parse failure or non-finite input —
-/// matches Discord's own minimum and surfaces the failure as a
-/// non-zero log line.
+/// The `Retry-After` header in seconds (may be fractional), else 1 s.
 ///
-/// `is_finite` filter is load-bearing: `Duration::from_secs_f64`
-/// panics on `INFINITY` and `NaN`. A misbehaving receiver returning
-/// `Retry-After: Infinity` (cheap to construct, hard to predict)
-/// would otherwise abort the dispatch task — contained by the
-/// outer `tokio::spawn` panic-isolation but noisy for no benefit.
+/// The `is_finite` filter matters: `Duration::from_secs_f64` panics on
+/// infinity and NaN, which a receiver can send.
 fn parse_retry_after(resp: &reqwest::Response) -> Duration {
     resp.headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -265,10 +221,6 @@ fn parse_retry_after(resp: &reqwest::Response) -> Duration {
 }
 
 /// Build the Discord webhook JSON envelope for a `NotificationEvent`.
-/// Pure function over the event + optional thumbnail URL — easy to
-/// test against without spinning up a wiremock server. The wire
-/// receiver path tests use this then post; the unit tests check
-/// the JSON shape directly.
 pub fn build_payload(event: &NotificationEvent, cover_url: Option<&str>) -> Value {
     let title = title_for(event);
     let color = color_for(event);
@@ -287,20 +239,15 @@ pub fn build_payload(event: &NotificationEvent, cover_url: Option<&str>) -> Valu
     }
     json!({
         "username": "Ryokan",
-        // Always send. See module-level "load-bearing" note.
+        // Always sent: see the module docs.
         "allowed_mentions": {"parse": []},
         "embeds": [embed],
     })
 }
 
 fn title_for(event: &NotificationEvent) -> String {
-    // Anime is overwhelmingly absolute-numbered (one show = ep 1..N
-    // across cours, no per-season reset), so the Sonarr-style
-    // `S01E07` shape reads weird against the source material's own
-    // marketing — `Mushoku Tensei S2 Part 2 ep 47` showing up as
-    // `S01E47` is technically true but useless. Drop the `S01E`
-    // prefix entirely; `E07` matches how anime is referred to in
-    // every fansub release group, every tracker, every Nyaa search.
+    // `E07`, not `S01E07`: anime is referred to by episode number alone
+    // in releases, trackers and searches.
     match event {
         NotificationEvent::Grabbed {
             series_title,
@@ -449,9 +396,8 @@ fn field(name: &str, value: &str, inline: bool) -> Value {
 }
 
 /// Wrap user-controlled text in inline-code backticks so Discord's
-/// markdown parser leaves it alone (`*emph*`, `_underscore_`,
-/// `~strike~`, `|spoiler|`, `> quote`). Backticks inside the value
-/// are escaped — Discord accepts `\`` inside inline-code spans.
+/// markdown parser leaves it alone (`*emph*`, `_underscore_`, `~strike~`,
+/// `|spoiler|`, `> quote`). Backticks inside are escaped as `\``.
 fn code_wrap(s: &str) -> String {
     if s.is_empty() {
         return String::new();
@@ -481,8 +427,7 @@ mod tests {
         validate_url("https://discord.com/api/webhooks/12345/abc-token").unwrap();
         validate_url("https://canary.discord.com/api/webhooks/12345/abc-token").unwrap();
         validate_url("https://ptb.discord.com/api/webhooks/12345/abc-token").unwrap();
-        // Legacy `discordapp.com` host still resolves; pinned for
-        // back-compat with users on old setups.
+        // The legacy `discordapp.com` host still resolves.
         validate_url("https://discordapp.com/api/webhooks/12345/abc-token").unwrap();
     }
 
@@ -495,8 +440,7 @@ mod tests {
 
     #[test]
     fn validate_url_rejects_http_scheme() {
-        // Webhook tokens go in plaintext over the wire — refuse to
-        // ship them un-TLS'd.
+        // The token is in the URL: never over plain HTTP.
         assert!(validate_url("http://discord.com/api/webhooks/12345/abc-token").is_err());
     }
 
@@ -545,11 +489,8 @@ mod tests {
 
     #[test]
     fn allowed_mentions_parse_is_always_empty_array() {
-        // The non-negotiable @everyone / @here defense. Pinned
-        // because a regression that flipped `parse` from `[]` to
-        // either omitted (Discord defaults to parsing everything)
-        // or `["everyone"]` would let a malicious release title
-        // ping the entire server through the embed render.
+        // The @everyone / @here defense. Omitted, Discord parses every
+        // mention.
         for ev in [
             grabbed(),
             NotificationEvent::Health {
@@ -575,10 +516,8 @@ mod tests {
 
     #[test]
     fn release_title_with_at_everyone_does_not_change_allowed_mentions() {
-        // Even with @everyone or <@&123> in the user-controlled
-        // strings, the envelope's allowed_mentions stays empty.
-        // Pinned per the issue spec's parametrized regression
-        // requirement.
+        // Even with @everyone or <@&123> in the user-controlled strings,
+        // allowed_mentions stays empty.
         for malicious in [
             "@everyone get this",
             "@here grab this",
@@ -600,10 +539,7 @@ mod tests {
 
     #[test]
     fn markdown_chars_in_release_title_get_backtick_wrapped() {
-        // `*release_with_underscores*` would render as italic
-        // around the middle without wrapping. Pinned because the
-        // backtick wrap is what makes the embed legible for
-        // realistic release titles.
+        // Unwrapped, `*release_with_underscores*` would render in italics.
         let mut ev = grabbed();
         if let NotificationEvent::Grabbed { release_title, .. } = &mut ev {
             *release_title = "*release_with_underscores*".into();
@@ -629,9 +565,7 @@ mod tests {
 
     #[test]
     fn long_release_title_truncates_to_field_value_max() {
-        // 2000-char title -> field value capped at 1024. The
-        // backtick wrapper adds 2 chars to the inner string, so
-        // the truncation runs on the wrapped form.
+        // A 2000-char title is capped at 1024, backticks included.
         let mut ev = grabbed();
         if let NotificationEvent::Grabbed { release_title, .. } = &mut ev {
             *release_title = "x".repeat(2000);
@@ -664,10 +598,7 @@ mod tests {
 
     #[test]
     fn color_palette_matches_event_taxonomy() {
-        // Pinned to the specific decimal-RGB values from the issue
-        // spec's color palette so a rename or a future "let me
-        // experiment with the palette" refactor produces a loud
-        // diff rather than a silent UI shift.
+        // The exact decimal-RGB values, so a palette change is a loud diff.
         assert_eq!(color_for(&grabbed()), 5_763_719);
         assert_eq!(
             color_for(&NotificationEvent::Health {
@@ -700,9 +631,8 @@ mod tests {
 
     #[test]
     fn code_wrap_handles_empty_string() {
-        // Empty user-controlled field shouldn't render as a lone
-        // pair of backticks (Discord's parser draws them as
-        // visible glyphs in that case).
+        // An empty field must not be a lone pair of backticks, which
+        // Discord draws as visible glyphs.
         assert_eq!(code_wrap(""), "");
     }
 }

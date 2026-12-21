@@ -1,18 +1,14 @@
-/* pages/index.css — auto-split from style.css. */
+/* The library grid, bulk select and the Add New page. */
 
-/* The library uses the whole width beside the sidebar, not the
-   1100px column the other pages read in: the posters are the page. */
+/* The library uses the whole width, not the 1100px reading column. */
 .content:has(.library-grid) {
     max-width: none;
 }
 
-/* Ten posters across on a desktop window, the owner's choice (it was
-   five, inside the 1100px column). The column's minimum is a tenth of
-   the row once the nine gaps are taken out, so an eleventh never
-   fits, and never under 120px, so a narrower window gets fewer
-   posters, not smaller ones: ten from about 1,660px of window width
-   with the sidebar docked. The 0.1px keeps a rounding error from
-   dropping the tenth. */
+/* At most ten posters across (the owner's choice): the column minimum
+   is a tenth of the row less the gaps, and never under 120px, so a
+   narrower window gets fewer posters, not smaller ones. The 0.1px
+   keeps a rounding error from dropping the tenth. */
 .library-grid {
     display: grid;
     grid-template-columns: repeat(
@@ -31,12 +27,8 @@
     }
 }
 
-/* A series in the grid is three separate pieces on the page, with no
-   box around them: the poster, the episode bar as its own strip under
-   it, and the title. (It was one bordered card holding all three.) The
-   poster and the bar share the small corner the episodes table and the
-   toolbar buttons have. What used to be drawn on the card's border,
-   the hover ring and the selected ring, is drawn around the poster. */
+/* A card is three unboxed pieces: the poster, the episode bar under
+   it, and the title. Hover effects are drawn on the poster. */
 .series-card {
     display: block;
     transition: transform 0.2s ease-out;
@@ -48,8 +40,7 @@
     transform: translateY(-4px);
 }
 
-/* Mauve-tinted shadow ring on hover — matches the accent palette so
-   the lift registers as more than a generic shadow. */
+/* Accent-tinted shadow on hover. */
 .series-card:hover .series-cover {
     box-shadow: 0 8px 20px color-mix(in srgb, var(--shadow-color) 35%, transparent),
                 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
@@ -66,25 +57,19 @@
     transition: box-shadow 0.2s ease-out;
 }
 
-/* The bar under the poster: a slim bar holding the episode count, on
-   a color that follows Sonarr's key (CardProgress in
-   handlers/library/mod.rs lists the five states). The track is the
-   state's color, faint; the fill is the same color solid, as wide as
-   the share of aired episodes that is here.
+/* The episode bar, colored by Sonarr's key (states: `CardProgress` in
+   handlers/library/mod.rs). Faint track, solid fill as wide as the
+   share of aired episodes on disk.
 
-   The count is drawn twice so it reads on both: once in bright text on
-   the track, and once in the page's dark inside the fill, which clips
-   it. The inner copy is as wide as the whole bar (the fill is
-   `--pct` percent of the bar, so the bar is 100 / `--pct` fills wide),
-   which keeps the two copies exactly on top of each other. The
-   template leaves the fill out at 0%, where that width has no value. */
+   The count is drawn twice: bright on the track, and dark inside the
+   fill, which clips it. The inner copy is 100 / `--pct` fills wide so
+   it sits exactly on the outer one. The template omits the fill at 0%,
+   where that width has no value. */
 .card-progress {
     --bar-color: var(--signal-continuing);
     --pct: 0;
     position: relative;
     height: 16px;
-    /* Its own strip, a small gap under the poster and as wide as it,
-       with the same barely rounded corner (not a pill). */
     margin: 6px 0 0;
     border-radius: var(--radius-sm);
     background: color-mix(in srgb, var(--bar-color) 22%, transparent);
@@ -123,17 +108,14 @@
     color: var(--signal-ink);
 }
 
-/* The key at the foot of the page (`.library-key-item`) takes the same
-   colors under its own names: a card's class marks that card's state,
-   and the page's tests read it so. */
+/* The key (`.library-key-item`) shares the colors. Tests read a
+   card's state from its class. */
 .card-progress-continuing, .library-key-item.is-continuing { --bar-color: var(--signal-continuing); }
 .card-progress-ended, .library-key-item.is-ended { --bar-color: var(--signal-ended); }
 .card-progress-missing, .library-key-item.is-missing { --bar-color: var(--signal-missing); }
 .card-progress-missing-unmonitored, .library-key-item.is-missing-unmonitored { --bar-color: var(--signal-unmonitored); }
 .card-progress-downloading, .library-key-item.is-downloading { --bar-color: var(--signal-downloading); }
 
-/* The key at the foot of the page (`#library-key`): each state is a
-   label in its bar's color. */
 .library-key-item .tag {
     --tag-color: var(--bar-color);
 }
@@ -154,9 +136,7 @@
     }
 }
 
-/* Hover vignette — bottom band only. One linear gradient fading up
- * from the bottom edge, leaving the rest of the cover clear. Reads
- * like a film-still lower-third shadow. */
+/* Hover vignette along the bottom edge only. */
 .series-cover::after {
     content: '';
     position: absolute;
@@ -184,8 +164,7 @@
     font-size: 13px;
 }
 
-/* Room for the title's two lines and no more: the tags that used to
-   sit under it are gone. A fixed height keeps a row of cards level
+/* A fixed height for two title lines keeps a row of cards level
    whether a title wraps or not. */
 .series-info {
     height: 52px;
@@ -194,9 +173,8 @@
     overflow: hidden;
 }
 
-/* Sorted by "My score": each card shows the score it is ordered by on
-   a line under the title, so every card's info area is one tag taller
-   in that view (title, the title's 6px gap, a 20px tag). */
+/* Sorted by "My score", each card shows its score under the title:
+   one 20px tag (plus its 6px gap) taller. */
 .library-grid-scores .series-info {
     height: 78px;
 }
@@ -227,9 +205,7 @@
     padding: 20px 0;
 }
 
-/* The rows of a monitor picker dialog (the Add New dialog and the
-   library's bulk one, both from partials/library/monitor_options.html):
-   a label and a line of description each. */
+/* Monitor picker rows (partials/library/monitor_options.html). */
 .monitor-option-list {
     display: flex;
     flex-direction: column;
@@ -263,8 +239,7 @@
     background: var(--bg-card);
 }
 
-/* A row that cannot be picked (Sync with no account linked). Its
-   description says why, so it stays readable. */
+/* A disabled row's description says why, so it stays readable. */
 .monitor-option-btn:disabled {
     cursor: default;
 }
@@ -284,22 +259,14 @@
     color: var(--text-dim);
 }
 
-/* ── Bulk select (issue #125) ───────────────────────────────────────
-   Custom-styled selection indicator that hides until hover (or until
-   the card is selected), with a mauve fill and SVG check mark on the
-   selected state. The native checkbox styling clashed against the
-   cover art and read as a system-form element bolted onto the UI;
-   this version stays out of the way until invoked. */
+/* ── Bulk select ────────────────────────────────────────────────── */
 
 .series-card {
     position: relative;
 }
 
-/* The checkbox is a real <input type="checkbox">, kept for screen-
-   reader semantics and so the :checked CSS state drives the visual.
-   We strip its native appearance and re-skin from scratch. Hidden
-   entirely outside selecting mode (display: none); the parent grid
-   gets the .selecting class which reveals it. */
+/* A real checkbox, kept for screen readers and `:checked`, re-skinned.
+   Hidden until the grid has `.selecting`. */
 .series-card-select {
     position: absolute;
     top: 10px;
@@ -313,10 +280,7 @@
     -webkit-appearance: none;
     display: none;
 
-    /* Glassy dark backdrop so the indicator stays visible regardless
-       of cover-art brightness. backdrop-filter blurs the bit of cover
-       behind the indicator, giving it a frosted-glass quality that
-       matches the rest of the dark UI. */
+    /* Frosted backdrop keeps it visible on any cover art. */
     background: color-mix(in srgb, var(--bg) 55%, transparent);
     backdrop-filter: blur(8px) saturate(120%);
     -webkit-backdrop-filter: blur(8px) saturate(120%);
@@ -330,10 +294,7 @@
         transform 0.12s ease-out;
 }
 
-/* In selecting mode, every card's chip is visible. The reveal is a
-   spring-scale + fade-in via a one-shot @keyframes so entering the
-   mode feels like a deliberate state change rather than an instant
-   pop. */
+/* In selecting mode every chip shows, with a one-shot scale-in. */
 .library-grid.selecting .series-card-select {
     display: block;
     animation: bulk-select-chip-in 0.22s cubic-bezier(0.34, 1.56, 0.64, 1) both;
@@ -350,16 +311,10 @@
     }
 }
 
-/* Hover-over-unselected: brighten the border so the chip reads as
-   "ready to click" without committing to mauve yet. The
-   `:not(.selected)` on the card is load-bearing: without it, this
-   rule's higher specificity (4,1 over the checked rule's 2,1)
-   overrode `.selected > .series-card-select`, so hovering a
-   selected chip would briefly flip the mauve back to dark — looked
-   like the checkmark was disappearing on hover. Excluding selected
-   cards from this rule keeps the mauve visual stable.
-   `:not(:checked)` is kept too as belt-and-suspenders for paths
-   where `:checked` latches but `.selected` somehow didn't. */
+/* Hover on an unselected chip brightens its border. `:not(.selected)`
+   is required: this rule outranks the checked rule, and without it
+   hovering a selected chip hid its check mark. `:not(:checked)` covers
+   `:checked` set without `.selected`. */
 .library-grid.selecting .series-card:not(.selected):hover .series-card-select:not(:checked) {
     border-color: color-mix(in srgb, var(--text-bright) 75%, transparent);
     background: color-mix(in srgb, var(--bg) 75%, transparent);
@@ -371,53 +326,37 @@
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
-/* Checked visual. Driven by BOTH `:checked` (the form-element state)
-   AND `.series-card.selected .series-card-select` (the JS-managed
-   class on the parent card). Belt-and-suspenders: we set both in JS
-   so either path succeeding keeps the visual in sync — important
-   because some hx-boost re-render cases were leaving `:checked`
-   out of step with our authoritative selection set.
-   Mauve fill, white check mark via inline SVG; dark outer halo
-   lifts the chip off bright cover art. */
+/* Checked: driven by both `:checked` and the card's JS-managed
+   `.selected`, since hx-boost re-renders can leave `:checked` out of
+   step with the selection set. */
 .series-card-select:checked,
 .series-card.selected > .series-card-select {
     background: var(--accent);
     border-color: var(--accent);
     /* A dark edge so the box stands off a bright poster. No glow. */
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg) 60%, transparent);
-    /* Inline SVG check mark — using #0f0f13 (page bg) as the stroke
-       color so the check reads as "carved out" rather than "drawn on
-       top of." */
+    /* Dark stroke (#0f0f13) so the check reads as cut out of the fill. */
     background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230f0f13' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='5,12 10,17 19,8'/></svg>");
     background-repeat: no-repeat;
     background-position: center;
     background-size: 16px 16px;
 }
 
-/* In selecting mode, the card-hover lift turns into a "selectable"
-   cue (slightly different curve from default-mode hover so the user
-   senses the mode shift). The body click toggles selection rather
-   than navigating; cursor stays pointer. */
+/* Selecting mode's hover cue (a click toggles selection). */
 .library-grid.selecting .series-card:hover {
     transform: translateY(-1px);
 }
 
-/* A selected series is marked by its ticked box and nothing else: no
-   ring or glow around the poster, and it stays level with its row.
-   While selecting, pointing at a poster gives it no shadow either. */
+/* Only the ticked box marks a selected series: no ring, glow or hover
+   shadow on the poster while selecting. */
 .library-grid.selecting .series-card:hover .series-cover {
     box-shadow: none;
 }
 
-/* "Select" toggle button in the library toolbar (templates/
-   index.html, next to "+ Add Series"). It used to live in the
-   top navigation, but a library-only button in persistent
-   chrome shifted every nav item's position between library and
-   non-library pages, which hx-boost's instant swaps made very
-   visible. Base look comes from `.btn.btn-flat`; this block
-   only adds the icon layout and the mode-on state. The active
-   state (mode on) inverts to a mauve fill for constant visual
-   confirmation, and the label swaps to "Cancel" (index.js). */
+/* The library toolbar's "Select" toggle, on `.btn.btn-flat`. Keep it
+   out of the top bar: a library-only item there shifts the nav between
+   pages. Mode on fills it with the accent (index.js swaps the label to
+   "Cancel"). */
 .bulk-select-toggle {
     display: inline-flex;
     align-items: center;
@@ -440,7 +379,7 @@
     flex-shrink: 0;
 }
 
-/* Visual divider in the toolbar between groups (count | actions | done). */
+/* Divider between the toolbar's groups. */
 .bulk-action-divider {
     width: 1px;
     height: 18px;
@@ -448,25 +387,17 @@
     flex-shrink: 0;
 }
 
-/* Sticky bottom toolbar. Soft-rounded rectangle (was pill in earlier
-   pass; squarer reads as "tool" rather than "toast") centered at the
-   bottom, slides up when in selecting mode. A plain raised surface:
-   the mauve ring and glow it had went with the selected cards' own.
-
-   As wide as its content, on one line. A fixed element placed by
-   `left` shrinks to the room between that point and the window's right
-   edge, which is half the content area here: without a width of its
-   own the bar wrapped its labels onto two lines at ordinary laptop
-   widths. */
+/* Bottom toolbar, centered, slides up in selecting mode. It needs its
+   own width: a fixed element placed by `left` shrinks to the room right
+   of that point (half the content area here) and wrapped its labels. */
 .bulk-action-toolbar {
     position: fixed;
     bottom: 24px;
     width: max-content;
     max-width: calc(100% - var(--shell-inset) - 32px);
-    /* The middle of the content area, not of the window: centered on
-       the window, its left end was under the docked sidebar from 901px
-       to about 970px. `--shell-inset` is 0 where the sidebar is a
-       drawer, and this is then plain 50%. */
+    /* Centered on the content area, not the window, so it clears the
+       docked sidebar. `--shell-inset` is 0 when the sidebar is a
+       drawer. */
     left: calc(var(--shell-inset) + (100% - var(--shell-inset)) / 2);
     transform: translateX(-50%) translateY(140%);
     background: color-mix(in srgb, var(--bg-card) 92%, transparent);
@@ -495,8 +426,6 @@
     flex-wrap: nowrap;
 }
 
-/* Count badge: mauve text, bold, with a thin separator pipe. The
-   number gets the display-font treatment so it pulls focus naturally. */
 .bulk-action-count {
     font-family: var(--font-display);
     font-size: 14px;
@@ -513,11 +442,9 @@
     font-variant-numeric: tabular-nums;
 }
 
-/* The bar's buttons are flat tool buttons (`btn btn-sm btn-flat`, the
-   page toolbar's kind); this adds only the icon beside the label. The
-   `-ghost` / `-secondary` / `-danger` classes do nothing here: on a
-   phone, where the same markup becomes a row of slots, they carry each
-   slot's color. */
+/* Flat tool buttons; this adds the icon. The `-ghost` / `-secondary` /
+   `-danger` classes only matter on a phone, where they color each
+   slot. */
 .bulk-action-btn {
     display: inline-flex;
     align-items: center;
@@ -528,22 +455,19 @@
     flex-shrink: 0;
 }
 
-/* Count icon — hidden on desktop (just the text reads the badge),
-   shown on mobile as the visual cue for the "selected" slot. */
+/* The count's icon shows only on a phone. */
 .bulk-action-count-icon {
     display: none;
 }
 
-/* Mobile bulk-action toolbar. Same markup as desktop; @media flips
-   it from a centered pill into a full-width slot row with
-   icon-on-top labels along the bottom of the viewport. */
+/* On a phone the same markup becomes a full-width row of slots, icon
+   over label. */
 @media (max-width: 640px) {
     .bulk-action-toolbar {
         position: fixed;
         bottom: 0;
         left: 0;
         right: 0;
-        /* Edge to edge here, not as wide as its content. */
         width: auto;
         max-width: none;
         transform: translateY(100%);
@@ -574,10 +498,7 @@
         display: none;
     }
 
-    /* Equal-width tab slots: each child of the inner row gets
-       flex: 1 1 0 so they distribute evenly across the viewport
-       width. Override the desktop pill button styles to icon-on-top,
-       label-below. */
+    /* Equal-width slots, icon over label. */
     .bulk-action-toolbar-inner > .bulk-action-count,
     .bulk-action-toolbar-inner > .bulk-action-btn {
         flex: 1 1 0;
@@ -599,10 +520,7 @@
         text-align: center;
     }
 
-    /* The count has a slot of its own, like the buttons: its icon
-       above "N selected". (It was hidden while the bar held five
-       slots; with Select all in the page toolbar there are four, and
-       each is wide enough for it.) */
+    /* The count gets a slot too. */
     .bulk-action-toolbar-inner > .bulk-action-count {
         display: flex;
         border-right: none;
@@ -614,7 +532,6 @@
         line-height: 0;
     }
 
-    /* Stacked label below the icon. */
     .bulk-action-btn .bulk-action-label {
         font-size: 11px;
         font-weight: 500;
@@ -622,9 +539,7 @@
         line-height: 1.2;
     }
 
-    /* Reset the variant background/border treatments so all slots
-       read as flat tab buttons; only the icon + label colors carry
-       the variant signal. */
+    /* Flat slots: only the icon and label colors carry the variant. */
     .bulk-action-btn-ghost,
     .bulk-action-btn-secondary,
     .bulk-action-btn-danger {
@@ -655,12 +570,10 @@
     }
 }
 
-/* ── AL search spinner (issue #166) ──────────────────────────────── */
+/* ── AL search spinner ──────────────────────────────────────────── */
 
-/* The spinner overlays the input's right padding so a short result
-   delay doesn't reflow the bar. The base `.search-bar` rule in
-   forms.css owns layout (flex, gap, margin) + the input styling
-   (background, border, focus); this only adds spinner positioning. */
+/* The spinner overlays the input's right padding so it doesn't reflow
+   the bar. */
 .anilist-search-bar {
     position: relative;
 }
@@ -669,10 +582,8 @@
     padding-right: 36px;
 }
 
-/* `.htmx-indicator` opacity flips 0 → 1 when the request element gains
-   the `htmx-request` class (htmx 2.x default). The 120ms fade-in keeps
-   sub-200ms cache hits from flashing the spinner. `spin-ring` keyframe
-   lives in base.css. */
+/* Shown while the request element has `htmx-request`. The 120ms
+   fade-in keeps fast cache hits from flashing the spinner. */
 .anilist-search-spinner {
     position: absolute;
     right: 12px;
@@ -696,9 +607,7 @@
 }
 
 /* ── Add New page (templates/add.html) ─────────────────────────────
-   The add-series search as a page: a search box, and its results as
-   posters in the library's grid (`.library-grid`, so the grid's own
-   rule gives it the page's whole width and ten across). */
+   Results use the library's `.library-grid`. */
 .add-search {
     max-width: 560px;
 }
@@ -707,19 +616,15 @@
     margin-bottom: 16px;
 }
 
-/* A result is a library card (`.series-card`, so it has the library's
-   hover: the card lifts, the poster takes its shadow, the title turns
-   the accent color) with the tag boxes added. It has no button. The
-   poster is the control, and a click anywhere else on the card is
-   passed on to it (add_series.js), as a library card is one target. */
+/* A result is a `.series-card` with tags. The poster is the control,
+   and add_series.js passes a click anywhere on the card to it. */
 .add-result {
     min-width: 0;
     cursor: pointer;
 }
 
-/* The poster: a button that opens the monitor dialog, or a link to
-   the series' page for a result already in the library. Bare, since
-   all it shows is the poster. */
+/* A bare button (opens the monitor dialog) or a link (already in the
+   library). */
 .add-result-cover {
     display: block;
     width: 100%;
@@ -740,7 +645,7 @@
     display: flex;
 }
 
-/* The keyboard's ring goes around the poster, not the bare button. */
+/* The focus ring goes around the poster, not the bare button. */
 .add-result-cover:focus-visible {
     outline: none;
 }
@@ -750,12 +655,9 @@
     outline-offset: 2px;
 }
 
-/* The airing status, in the strip where a library card has its
-   episode count: same height, gap and corner. Positioned, as that
-   strip is, for the paint order and nothing else: the poster above it
-   is positioned, so its hover shadow, which reaches some 28px below
-   the poster, was drawn over an unpositioned strip and dimmed its
-   text. Positioned, the strip is painted after the poster. */
+/* The airing status, in the episode bar's place. Positioned only for
+   paint order: unpositioned, the poster's hover shadow is painted over
+   it and dims its text. */
 .add-result-status {
     position: relative;
     height: 16px;
@@ -774,14 +676,12 @@
     text-overflow: ellipsis;
 }
 
-/* A result that is already in the library says so in the strip, in
-   the accent the selected sidebar entry has. */
+/* "In library" in the strip, in the accent. */
 .add-result-in-library {
     background: color-mix(in srgb, var(--accent) 15%, transparent);
     color: var(--accent);
 }
 
-/* The title and the tag boxes. */
 .add-result-info {
     padding: 8px 0 10px;
 }
@@ -796,16 +696,14 @@
     text-decoration: underline;
 }
 
-/* Format, episode count and year, in the series page's tag boxes
-   (`.tag.tag-res`). They wrap when a narrow card cannot hold three. */
+/* Format, episodes and year. They wrap on a narrow card. */
 .add-result-tags {
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
 }
 
-/* Add New's AniList / MAL pair: two `.btn-sm` buttons, drawn filled
-   or outlined by add_series.js. */
+/* AniList / MAL toggle. add_series.js sets which is filled. */
 .search-source-toggle {
     display: flex;
     align-items: center;

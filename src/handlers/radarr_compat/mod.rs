@@ -1,7 +1,5 @@
-//! Radarr v3 API compatibility layer for Seerr integration (anime movies).
-//!
-//! Mounted under `/radarr/api/v3/`. Split per Phase 4: types / system /
-//! movie / helpers submodules.
+//! Radarr v3 API shim for Seerr (anime films), mounted under
+//! `/radarr/api/v3/`.
 
 use axum::{extract::State, http::Request, middleware::Next, response::Response};
 
@@ -21,8 +19,7 @@ pub use system::{
 
 // ── Authentication middleware ──────────────────────────────────────────────
 
-/// Thin wrapper over [`crate::handlers::arr_auth::check_api_key`] that pins
-/// the config-field selector to the Radarr slots.
+/// [`crate::handlers::arr_auth::check_api_key`] for the Radarr key.
 pub async fn require_api_key(
     State(state): State<AppState>,
     req: Request<axum::body::Body>,

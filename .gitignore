@@ -14,10 +14,8 @@
 /.claude/*
 !/.claude/agents/
 !/.claude/skills/
-# cargo-mutants outputs. The wildcard catches both the canonical
-# `mutants.out/` and the timestamped siblings produced when a run is
-# preserved before re-running (`mutants.out.pre-pull/` etc.). The
-# `mutants-*.log` rule covers the tee'd run logs.
+# cargo-mutants output, including kept copies (`mutants.out.pre-pull/`)
+# and tee'd run logs.
 mutants.out*/
 mutants-*.log
 # scripts/mutants-weekly.sh's default baseline and report paths.

@@ -1,10 +1,5 @@
-//! `SearchTarget` enum + target-set builders.
-//!
-//! A `SearchTarget` is the per-query granularity the search pipeline
-//! works at: either "one entry" (movies, single-episode OVAs, anything
-//! AniList marks as one-of) or "episode N" (regular TV). The builders
-//! turn a series's on-disk state + monitoring config into the list of
-//! targets to search for.
+//! `SearchTarget` (the whole entry, or one episode) and the builders that
+//! turn a series' files and monitoring into the targets to search for.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,37 +17,12 @@ pub enum SearchTarget {
 }
 
 impl SearchTarget {
-    /// Build a search target for a user-initiated "search this episode"
-    /// action. Collapses to `Single` only when the media is genuinely
-    /// single-entry; otherwise stays as `Episode(n)`.
-    ///
-    /// This exists because the per-episode handlers used to pass
-    /// `Episode(n)` unconditionally — and for movies, `matches_target`
-    /// then rejected every real release on Nyaa (movie filenames don't
-    /// carry episode numbers), leaving Phase 1 empty and triggering the
-    /// extended-alias fallback with its looser matching. Collapsing to
-    /// `Single` for single-entry media keeps the search on the correct
-    /// code path and prevents the fallback from firing in the first
-    /// place.
-    ///
-    /// Rules:
-    /// - `MOVIE` → always `Single`. Movies are always single-entry; if
-    ///   AniList reports something weird like `episodes: None` or
-    ///   `Some(2)`, we still trust the format.
-    /// - `SPECIAL` / `OVA` / `ONA` with `episodes == Some(1)` → `Single`.
-    ///   These formats are single-entry *in the common case*, but
-    ///   multi-episode OVAs (Hellsing Ultimate, LOGH) and multi-episode
-    ///   ONAs absolutely exist and their releases DO carry episode
-    ///   numbers, so only collapse when AniList explicitly confirms a
-    ///   single episode.
-    /// - Everything else (TV, TV_SHORT, multi-episode OVA/ONA/SPECIAL,
-    ///   or unknown episode count) → `Episode(n)`. TV releases carry
-    ///   episode numbers, and for ambiguous formats with unknown episode
-    ///   count the safe default is to keep `Episode(n)` — the failure
-    ///   mode there is "no results" rather than "wrong series grabbed".
-    ///
-    /// The shape is `media::EntryShape`'s; the one exception is a TV
-    /// series of one episode, whose release still carries the `- 01`.
+    /// The target for one episode, in the shape the entry's releases have:
+    /// `Single` for a film or a one-episode OVA / ONA / special, whose
+    /// releases name no episode (searched as `Episode(1)`, no film release
+    /// passes the gate). Otherwise `Episode(n)`, including a TV series of
+    /// one episode (its release still carries `- 01`) and an unknown count,
+    /// where the failure mode is "no results" rather than a wrong grab.
     pub fn for_episode(detail: &AnimeDetail, episode_number: i32) -> Self {
         let single = media::EntryShape::of(&detail.format, detail.episodes).is_single();
         if single && !media::is_tv_format(&detail.format) {
@@ -63,14 +33,8 @@ impl SearchTarget {
     }
 }
 
-/// Whether a series search runs as one `Single` target rather than per
-/// episode: a movie, or an entry AniList gives exactly one episode.
-/// The series-level twin of `SearchTarget::for_episode`'s rule. A
-/// multi-episode OVA / ONA / special numbers its releases like a TV
-/// series, and so does a series whose count is not known yet (issue
-/// #300: Steel Ball Run 2nd - 3rd STAGE, an 11-episode ONA, was
-/// searched as one release and grabbed episode 5 for the missing
-/// episode 6).
+/// A movie, or an entry with exactly one episode. A multi-episode OVA /
+/// ONA / special, or one with no count yet, numbers its releases like TV.
 fn is_single_entry(detail: &AnimeDetail) -> bool {
     media::EntryShape::of(&detail.format, detail.episodes).is_single()
 }
@@ -114,12 +78,9 @@ pub fn build_monitored_targets(
     let only_one_known =
         known == 1 && detail.episodes.is_none() && !media::is_tv_format(&detail.format);
     if is_single_entry(detail) || known <= 0 || only_one_known {
-        // The one release is wanted the way an episode is: monitored
-        // and not on disk. An empty monitored list used to read as
-        // "monitoring was never computed, search the whole entry", which
-        // is also what a film set to None looks like (one row,
-        // unmonitored), and the file on disk was never asked about: a
-        // series search took a 720p WEB-DL over a pinned BluRay film.
+        // Wanted the way an episode is: monitored and not on disk. Nothing
+        // monitored is nothing to search (a film set to None has one
+        // unmonitored row), never "search the whole entry".
         if monitored_episodes.contains(&1) && !existing_episodes.contains(&1) {
             return vec![SearchTarget::Single];
         }
@@ -138,14 +99,9 @@ pub fn build_monitored_targets(
         .collect()
 }
 
-/// The monitored episodes a series search looks for: those that have
-/// aired (`aired_bound`, the Wanted page's and the library card's
-/// `local_metadata::aired_bound`) and are not already downloading
-/// (`downloading`: the episodes whose tag row is `grabbed`, as
-/// [`build_upgrade_targets`] and the Wanted page read it). The targets
-/// used to be "monitored and not on disk" alone, so an episode still
-/// downloading got a second release and every unaired episode of an
-/// airing series was searched.
+/// The monitored episodes a series search looks for: aired (up to
+/// `aired_bound`, from `local_metadata::aired_bound`) and not already
+/// downloading.
 pub fn searchable_episodes(
     monitored_episodes: &[i32],
     aired_bound: i64,
@@ -158,18 +114,9 @@ pub fn searchable_episodes(
         .collect()
 }
 
-/// Build upgrade targets: candidate episodes that exist on disk but are below
-/// the quality cutoff. These are candidates for automatic quality upgrades.
-///
-/// Hydration order for each on-disk episode:
-/// 1. Structured classification columns on `episode_quality_tags` (written
-///    since Phase 1b).
-/// 2. Legacy `release_title` column parsed via filename-only classification
-///    (for rows grabbed before Phase 1b landed, where the structured cols
-///    are empty).
-/// 3. On-disk filename + `quality` string, also via filename-only
-///    classification (for episodes that have no grab record at all — e.g.
-///    pre-existing library files that Ryokan didn't grab itself).
+/// Candidate episodes on disk below the quality cutoff. Each file's quality
+/// comes from `resolve_existing_classification` (the tag row's structured
+/// columns, else its release title, else the file name).
 pub fn build_upgrade_targets(
     disk_files: &[media::EpisodeFile],
     candidate_episodes: &[i32],
@@ -193,30 +140,21 @@ pub fn build_upgrade_targets(
         if !candidates.contains(&file.episode_number) {
             continue;
         }
-        // A multi-episode file (issue #246) is never an upgrade target:
-        // a single-episode release replacing `S01E05-E06` would take
-        // the other episode with it (the import retires every file
-        // whose span overlaps), and the search targets are single
-        // episodes. Sonarr's "same episodes" rule; a release covering
-        // the exact span would be the way in, and nothing searches for
-        // one yet.
+        // Never a multi-episode file: a single-episode release would retire
+        // the whole `S01E05-E06` (Sonarr's "same episodes" rule), and
+        // nothing searches for a release covering the exact span yet.
         if file.is_multi_episode() {
             continue;
         }
-        // manual_override pins must short-circuit before find_best_for_target
-        // runs. The downstream SQL guards on record_grab /
-        // update_classification drop the tag write, but post-processing has
-        // already replaced the on-disk file by the time those guards fire.
+        // A pin must stop here: the later SQL guards only drop the tag
+        // write, after post-processing has already replaced the file.
         if quality_tags
             .get(&file.episode_number)
             .is_some_and(|t| t.manual_override)
         {
             continue;
         }
-        // An upgrade already downloading (the tag row is `grabbed`) is
-        // not searched for again: the Wanted cutoff tab hides such a
-        // slot, and its "Search all" and the daily sweep used to target
-        // it anyway and grab a second release for the same episode.
+        // An upgrade already downloading is not searched for again.
         if quality_tags
             .get(&file.episode_number)
             .is_some_and(|t| t.state == "grabbed")
@@ -225,8 +163,7 @@ pub fn build_upgrade_targets(
         }
         let existing =
             resolve_existing_classification(file, quality_tags.get(&file.episode_number));
-        // Skip completely unclassified episodes — we have no way to know
-        // whether an incoming release would actually be an upgrade.
+        // Unclassified: no way to tell whether a release is an upgrade.
         if existing.source == Source::Unknown && existing.resolution == Resolution::Unknown {
             continue;
         }
@@ -277,10 +214,6 @@ mod tests {
         }
     }
 
-    // SearchTarget::for_episode collapses to Single for single-entry media
-    // so per-episode handlers don't pass Episode(n) for shows that don't
-    // have episode numbers in their release filenames.
-
     #[test]
     fn for_episode_collapses_movie_to_single() {
         let d = detail_with("MOVIE", Some(1));
@@ -310,9 +243,7 @@ mod tests {
 
     #[test]
     fn for_episode_keeps_episode_for_single_episode_tv() {
-        // TV format stays as Episode(n) regardless of episode count — the
-        // collapse rule is format-only. A TV release titled "Show - 01" still
-        // carries an episode number that Episode(1) can match against.
+        // A one-episode TV release still carries `- 01`.
         let d = detail_with("TV", Some(1));
         assert!(matches!(
             SearchTarget::for_episode(&d, 1),
@@ -331,9 +262,6 @@ mod tests {
 
     #[test]
     fn for_episode_keeps_episode_when_episode_count_unknown() {
-        // AniList reports episodes=None for currently-airing shows — the
-        // fallback should still be Episode(n) because that's the correct
-        // target for an airing weekly release.
         let d = detail_with("TV", None);
         assert!(matches!(
             SearchTarget::for_episode(&d, 3),
@@ -343,8 +271,6 @@ mod tests {
 
     #[test]
     fn for_episode_collapses_movie_even_when_episode_count_is_none() {
-        // MOVIE always collapses regardless of AniList's episode count — a
-        // film is single-entry even if AniList has weird/missing data.
         let d = detail_with("MOVIE", None);
         assert!(matches!(
             SearchTarget::for_episode(&d, 1),
@@ -354,11 +280,6 @@ mod tests {
 
     #[test]
     fn for_episode_keeps_episode_for_multi_episode_ova() {
-        // Multi-episode OVA series (e.g., long-running OVA franchises with
-        // 10+ entries) carry episode numbers in their release filenames,
-        // so per-episode search must NOT collapse them to Single — that
-        // would return a release for any episode or a full batch when the
-        // user specifically asked for episode N.
         let d = detail_with("OVA", Some(10));
         assert!(matches!(
             SearchTarget::for_episode(&d, 5),
@@ -396,9 +317,7 @@ mod tests {
 
     #[test]
     fn a_multi_episode_ona_is_searched_per_episode() {
-        // Issue #300: Steel Ball Run 2nd - 3rd STAGE (an 11-episode ONA)
-        // with episodes 1-5 on disk was searched as one release, and the
-        // search for the missing episode 6 grabbed "- 05".
+        // Searched as one release, the search for episode 6 grabbed `- 05`.
         let d = detail_with("ONA", Some(11));
         let monitored: Vec<i32> = (1..=11).collect();
         assert_eq!(
@@ -444,8 +363,6 @@ mod tests {
 
     #[test]
     fn a_one_episode_entry_on_disk_is_not_missing() {
-        // The Wind Rises on disk was searched (and replaced) by every
-        // series search: this branch never looked at what was on disk.
         for d in [detail_with("MOVIE", Some(1)), detail_with("OVA", Some(1))] {
             assert!(build_monitored_targets(&d, &[1], &[1], 0).is_empty());
             assert!(build_missing_targets(&d, &[1]).is_empty());
@@ -454,9 +371,7 @@ mod tests {
 
     #[test]
     fn nothing_monitored_is_nothing_to_search() {
-        // A film set to None has one row, unmonitored, and the caller
-        // passes no monitored episode. An empty list used to read as
-        // "monitoring was never computed, search the whole entry".
+        // A film set to None: one unmonitored row.
         for d in [
             detail_with("MOVIE", Some(1)),
             detail_with("OVA", Some(1)),
@@ -474,8 +389,7 @@ mod tests {
 
     #[test]
     fn an_airing_series_with_no_final_count_goes_by_the_aired_episodes() {
-        // AniList reports `episodes: null` while a show airs with no
-        // announced count; seven episodes are out.
+        // No announced count; seven episodes are out.
         let mut d = detail_with("TV", None);
         d.next_airing_episode = Some(8);
         let monitored: Vec<i32> = (1..=7).collect();
@@ -496,18 +410,15 @@ mod tests {
 
     #[test]
     fn a_series_with_no_count_goes_by_the_episodes_monitoring_knows() {
-        // Review bug 7: a long-runner on a break. AniList gives neither
-        // a count nor a next episode, and the schedule and the cached
-        // list know 20. Wanted listed episode 20, and the search built
-        // no target for it.
+        // A long-runner on a break: AniList gives neither a count nor a
+        // next episode, and monitoring knows 20.
         let d = detail_with("TV", None);
         let here: Vec<i32> = (1..=19).collect();
         assert_eq!(
             episodes(&build_monitored_targets(&d, &here, &[20], 20)),
             [20]
         );
-        // With episode 1 missing the whole show was searched as one
-        // release.
+        // Episode 1 missing doesn't turn the show into one release.
         assert_eq!(
             episodes(&build_monitored_targets(&d, &here[1..], &[1, 20], 20)),
             [1, 20]
@@ -532,9 +443,7 @@ mod tests {
 
     #[test]
     fn a_series_with_no_episode_information_is_searched_as_one() {
-        // No count and nothing aired: there is no episode to list. Only
-        // a search with no monitoring to go by (a series not in the
-        // library) takes the entry as one release.
+        // No count and nothing aired: no episode to list.
         let d = detail_with("ONA", None);
         assert!(matches!(
             build_monitored_targets(&d, &[], &[1], 0).as_slice(),
@@ -548,9 +457,7 @@ mod tests {
 
     #[test]
     fn for_episode_keeps_episode_for_ova_with_unknown_count() {
-        // Ambiguous: we don't know whether it's a 1-episode OVA or a
-        // 12-episode OVA. Safe default is Episode(n) — the failure mode
-        // is "no results" rather than "grabbed the wrong release".
+        // Could be one episode or twelve: "no results" beats a wrong grab.
         let d = detail_with("OVA", None);
         assert!(matches!(
             SearchTarget::for_episode(&d, 1),

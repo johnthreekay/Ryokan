@@ -1,4 +1,4 @@
-//! `GET /radarr/api/v3/queue` (#325): what is downloading, in Radarr's
+//! `GET /radarr/api/v3/queue`: what is downloading, in Radarr's
 //! shape, for Seerr's download-sync job. The join against the download
 //! clients and the reasons behind it are in `handlers::arr_queue`.
 
@@ -39,9 +39,8 @@ pub async fn queue(
         return Ok(Json(query.page(Vec::new())));
     }
 
-    // Rows that are one TMDB movie share a download, for the reason
-    // rows of one TVDB show do on the Sonarr side. 0 is "no film
-    // mapping", which shares with nothing.
+    // Rows of one TMDB movie share a download (Seerr matches one row per
+    // title). 0 is "no film mapping" and shares with nothing.
     anibridge::ensure_loaded().await;
     let tracked = series::get_all(&state.db)
         .await

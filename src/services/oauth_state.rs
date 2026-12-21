@@ -1,24 +1,9 @@
-//! Short-lived in-memory store for pending OAuth attempts.
+//! In-memory store for pending OAuth attempts: the state nonce (and for
+//! MAL the PKCE verifier) between `/start` and `/submit`.
 //!
-//! Issue #62: MAL's Auth Code + PKCE flow needs the PKCE verifier
-//! to survive between `/settings/oauth/mal/start` (generate + store +
-//! redirect user to MAL) and `/settings/oauth/mal/submit` (user pastes
-//! code → Ryokan exchanges code + verifier for tokens). Between those
-//! two calls the verifier lives here.
-//!
-//! Scope: one pending attempt per provider. A second `/start` call
-//! for the same provider overwrites the first — which is intentional:
-//! the previous attempt is effectively abandoned the moment the user
-//! clicks Link again. 10-minute TTL trims forgotten attempts so the
-//! map can't grow unboundedly.
-//!
-//! In-memory only. Process restart drops everything, which is fine:
-//! the OAuth flow end-to-end takes under a minute for an attentive
-//! user, and the worst case is "user has to click Link again."
-//!
-//! AL uses implicit grant and has no per-attempt server-side state
-//! to track — the user's browser does the redirect dance and pastes
-//! the token at the end. No store entry gets created for AL.
+//! One attempt per provider: a second `/start` replaces the first, since
+//! clicking Link again abandons it. Attempts expire after 10 minutes. A
+//! restart drops them; the user clicks Link again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,22 +14,17 @@ pub const OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 /// What survives between `/start` and `/submit` for a single pending
 /// attempt.
 ///
-/// `Debug` is hand-written so neither the verifier (effectively a
-/// PKCE secret) nor the state nonce (CSRF token) lands in tracing
-/// output via a stray `tracing::debug!("{attempt:?}")`.
+/// `Debug` is hand-written so neither the verifier nor the state nonce
+/// reaches a log through a stray `{attempt:?}`.
 #[derive(Clone)]
 pub struct OAuthAttempt {
-    /// PKCE code verifier (random 43-char base64url string). MAL uses
-    /// `code_challenge_method = plain`, so the challenge sent to MAL
-    /// *is* this verifier. Kept here so the submit path can echo it
-    /// back to MAL's token endpoint. Empty for AL (implicit grant has
-    /// no PKCE step).
+    /// PKCE code verifier (43-char base64url). MAL uses
+    /// `code_challenge_method = plain`, so the challenge sent is this
+    /// verifier. Empty for AniList (implicit grant, no PKCE).
     pub verifier: String,
-    /// CSRF state nonce — sent to the provider's authorize endpoint
-    /// at `/start`, expected back from the user-pasted callback URL
-    /// at `/submit`. Validates that the pasted `code`/`token` is bound
-    /// to this attempt rather than an attacker-supplied URL the user
-    /// was tricked into pasting.
+    /// CSRF nonce sent at `/start` and expected back in the pasted
+    /// callback URL, so a URL an attacker tricked the user into pasting
+    /// is refused.
     pub state: String,
     pub started_at: Instant,
 }
@@ -59,25 +39,18 @@ impl std::fmt::Debug for OAuthAttempt {
     }
 }
 
-/// Per-provider pending attempt. Key is `"anilist"` / `"mal"`; value
-/// is the most recent attempt for that provider.
+/// The pending attempt by provider (`"anilist"` / `"mal"`).
 pub type OAuthStateStore = Arc<Mutex<HashMap<String, OAuthAttempt>>>;
 
 pub fn new() -> OAuthStateStore {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// Store a fresh attempt for `provider`, overwriting any previous
-/// pending attempt for the same provider.
+/// Store an attempt for `provider`, replacing any pending one.
 pub fn stash(store: &OAuthStateStore, provider: &str, verifier: String, state: String) {
     let mut guard = store.lock().unwrap_or_else(|p| p.into_inner());
-    // Opportunistic eviction on every write — cheap and keeps the map
-    // bounded even if `take` never gets called (user closes the tab
-    // mid-flow). `take` only evicts the slot it consumes (single-
-    // provider lookup); stash is the catch-all sweep across providers.
-    // Bound on slot count is the number of OAuth providers (2 today),
-    // so even if both `take` paths fail to fire, the map is at most
-    // 2 entries — safe to skip a more aggressive sweeper.
+    // Sweep expired attempts on every write. The map holds at most one
+    // entry per provider anyway.
     evict_expired(&mut guard);
     guard.insert(
         provider.to_string(),
@@ -89,13 +62,8 @@ pub fn stash(store: &OAuthStateStore, provider: &str, verifier: String, state: S
     );
 }
 
-/// Consume the pending attempt for `provider`, returning the full
-/// stashed record. Caller validates `state` against the value the
-/// user pasted, then uses `verifier` for the token exchange.
-///
-/// Returns `None` when no attempt exists or the stored one is stale
-/// (past [`OAUTH_STATE_TTL`]). Single-use — a second `take` for the
-/// same provider returns `None` until another `stash` fires.
+/// Remove and return the pending attempt for `provider`. `None` when
+/// there is none or it is past [`OAUTH_STATE_TTL`]. Single-use.
 pub fn take(store: &OAuthStateStore, provider: &str) -> Option<OAuthAttempt> {
     let mut guard = store.lock().unwrap_or_else(|p| p.into_inner());
     let attempt = guard.remove(provider)?;
@@ -126,10 +94,7 @@ mod tests {
         let got = take(&store, "mal").expect("first take");
         assert_eq!(got.verifier, "abc-verifier");
         assert_eq!(got.state, "state-xyz");
-        // Single-use: second take returns None. Prevents an attacker
-        // who intercepts the code from using a stale verifier that's
-        // still sitting in memory — once the legitimate submit
-        // consumes it, nobody else can replay against the same slot.
+        // Single-use, so a submit can't be replayed against the slot.
         assert!(take(&store, "mal").is_none());
     }
 
@@ -151,10 +116,7 @@ mod tests {
 
     #[test]
     fn second_stash_overwrites_first_for_same_provider() {
-        // User clicks Link, gets redirected to MAL, changes their
-        // mind, closes the tab, clicks Link again. Second /start
-        // stash must win — the first verifier + state are dead the
-        // moment MAL's authorize page closes.
+        // Clicking Link again replaces the abandoned attempt.
         let store = new();
         stash(&store, "mal", "first".into(), "first-s".into());
         stash(&store, "mal", "second".into(), "second-s".into());
@@ -166,8 +128,7 @@ mod tests {
     #[test]
     fn stale_attempt_is_evicted_on_take() {
         let store = new();
-        // Manually insert a stale attempt past the public API — same
-        // pattern as the interactive_search_cache tests.
+        // A stale attempt, inserted directly.
         let stale = OAuthAttempt {
             verifier: "old-verifier".into(),
             state: "old-state".into(),

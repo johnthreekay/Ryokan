@@ -76,27 +76,22 @@ pub struct AutoSearchReport {
     pub grabbed: Vec<AutoSearchHit>,
     pub skipped: Vec<String>,
     pub quality_profile: String,
-    /// Set when the per-target loop was stopped by an external
-    /// signal (currently: series removed from library — see issue
-    /// #102). The wrapper `emit_auto_search_terminal` short-circuits
-    /// on this so the cascade-stop path's "cancelled" toast doesn't
-    /// get overwritten by a generic terminal event.
+    /// Set when the per-target loop was stopped from outside (the series
+    /// was removed). `emit_auto_search_terminal` then sends no terminal
+    /// event, so the "cancelled" toast isn't overwritten.
     #[serde(default)]
     pub cancelled: bool,
-    /// Issue #219 — advisory lines the terminal toast shows above the
-    /// per-target reasons (currently: adult title with no indexer
-    /// configured). Carried on the report rather than emitted mid-search
-    /// because the sticky progress toast shows one event at a time.
+    /// Advisory lines the terminal toast shows above the per-target
+    /// reasons (an adult title with no indexer configured). Carried here,
+    /// not emitted mid-search, because the progress toast shows one event
+    /// at a time.
     #[serde(default)]
     pub notes: Vec<String>,
 }
 
-/// What the automatic title gate turned away during one search, for the
-/// report: titles that named the series only loosely (an alternate
-/// title would admit them), and titles that named it but fit another
-/// entry of its franchise better (`services::identify`), which no
-/// alternate title should admit. Also the releases the series' group
-/// filter (#330) turned away after the gate let them through.
+/// What the automatic title gate and the group filter turned away during
+/// one search, for the report. `inexact`: titles that named the series
+/// only loosely (an alternate title would admit them).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateDiagnostics {
     pub inexact: Vec<String>,
@@ -111,12 +106,10 @@ pub struct GateDiagnostics {
     /// `(release title, why the group filter refused it)`
     /// (`group_filter::Refusal::reason`).
     pub outside_group_filter: Vec<(String, String)>,
-    /// Releases from groups the filter allows that a later stage (BD
-    /// only, the Custom Format minimum score, the blocklist) turned away.
-    /// The report names them only beside `outside_group_filter`, so it
-    /// never reads as if the group filter alone explained an empty
-    /// result. Not counted by `len` / `is_empty`: those stages have never
-    /// produced a report line of their own.
+    /// Releases from allowed groups that a later stage (BD only, the
+    /// Custom Format minimum score, the blocklist) turned away. Reported
+    /// only beside `outside_group_filter`, so the group filter never
+    /// reads as the whole explanation. Not counted by `len` / `is_empty`.
     pub dropped_after_group_filter: usize,
 }
 
@@ -298,9 +291,8 @@ impl GateDiagnostics {
     }
 }
 
-/// #330 — The automatic collectors' half of the group filter: drop every
-/// candidate `filter` refuses (a SeaDex pick included) and note it for
-/// the report, so "nothing found" can say a release was there.
+/// Drop every candidate `filter` refuses (a SeaDex pick included) and
+/// note it for the report, so "nothing found" can say a release was there.
 fn drop_refused_groups(
     candidates: &mut Vec<SearchResult>,
     filter: &GroupFilter,
@@ -317,10 +309,8 @@ fn drop_refused_groups(
     });
 }
 
-/// Return all scored candidates for an episode target without grabbing anything.
-/// Used by the interactive search feature. More permissive than auto-search:
-/// allows batch results and uses relaxed title matching so users see a broader
-/// set of candidates to choose from.
+/// Every scored candidate for a target, for interactive search. More
+/// permissive than auto-search: batches pass and title matching is relaxed.
 pub async fn find_all_for_target(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -333,13 +323,10 @@ pub async fn find_all_for_target(
     find_all_for_target_with_probes(db, detail, config, target, cfs, indexers, &[]).await
 }
 
-/// `find_all_for_target` plus one collapsed `"<alias> NN"` query per
-/// probe episode (the first two canonical aliases), run after the
-/// primary pass through the same gate. The episode-set search needs
-/// them: the series-level queries only see the first page of a title's
-/// uploads, which for anything but a currently airing series is packs
-/// and later seasons, so a request for episodes 3-11 of a 2023 show
-/// found nothing without them.
+/// `find_all_for_target` plus one `"<alias> NN"` query per probe episode
+/// (the first two canonical aliases), run through the same gate. The
+/// episode-set search needs them: series-level queries see only page 1,
+/// which for anything not airing is mostly packs and later seasons.
 async fn find_all_for_target_with_probes(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -349,16 +336,14 @@ async fn find_all_for_target_with_probes(
     indexers: &crate::IndexerCache,
     probe_episodes: &[i32],
 ) -> Vec<SearchResult> {
-    // Snapshot the indexer cache once. Same shape as the auto-search
-    // entry points: we clone the inner Arc<Vec<...>> under the read
-    // lock and release it before any HTTP work begins so a slow indexer
-    // can't pin the lock against a concurrent Settings → Indexers save.
+    // Clone the inner Arc and drop the read lock before any HTTP, so a
+    // slow indexer can't hold off a Settings save.
     let indexers_snapshot = indexers.read().await.clone();
     let indexer_slice: &[std::sync::Arc<dyn crate::services::indexers::Indexer>] =
         indexers_snapshot.as_slice();
     let (aliases, canonical_aliases, variant_aliases) = collect_aliases_with_variants(detail);
     let series_ctx = resolve_search_overrides(db, detail, config).await;
-    // #303 — Queries name the number releases carry for the target.
+    // Queries name the number releases carry for the target.
     let query_target = query_target(series_ctx.numbering, target);
     let (aliases, canonical_aliases) =
         add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
@@ -381,11 +366,8 @@ async fn find_all_for_target_with_probes(
     let (cutoff_source_enum, _, _) = source::parse_cutoff_source(&config.cutoff_source);
     let cutoff_resolution_enum = Resolution::from_str(&config.cutoff_resolution);
 
-    // Single SeaDex lookup per entry-point call, reused across every
-    // candidate in the loop below. `seadex_gates` decides whether a
-    // lookup is needed and whether the hardcoded boost is active —
-    // it's suppressed automatically when the user has a
-    // `SeaDexBestSpecification` CF to avoid double counting.
+    // One SeaDex lookup per call. `seadex_gates` turns the built-in boost
+    // off when a `SeaDexBestSpecification` CF exists (no double counting).
     let (seadex_needs_lookup, seadex_boost_enabled) = seadex_gates(config, cfs);
     let seadex_payload = fetch_seadex_payload(
         db,
@@ -418,10 +400,8 @@ async fn find_all_for_target_with_probes(
     let mut seen = HashSet::new();
     let mut candidates: Vec<SearchResult> = Vec::new();
 
-    // Seed the candidate pool with SeaDex-curated releases so they're
-    // guaranteed to show up in the interactive search UI even when
-    // Nyaa's text search would miss them entirely (smol-style
-    // megapacks titled by season rather than entry).
+    // Seed with SeaDex picks: Nyaa's text search can miss them entirely
+    // (megapacks titled by season rather than entry).
     for mut result in seadex_payload.candidates {
         let dedupe_key = if !result.info_hash.is_empty() {
             result.info_hash.clone()
@@ -455,8 +435,6 @@ async fn find_all_for_target_with_probes(
         asked: nyaa::Asked::by_person(),
     };
 
-    // Interactive search: allow batch results so user can see & pick them,
-    // but filter by season and episode to avoid showing wrong-season results.
     run_queries_interactive(&queries, ctx, &mut seen, &mut candidates).await;
 
     if !probe_episodes.is_empty() {
@@ -505,14 +483,9 @@ async fn find_all_for_target_with_probes(
         }
     }
 
-    // #23 follow-up — When a Nyaa uploader restriction is active, every
-    // Nyaa request is already scoped to `/user/<name>`, so a
-    // preferred-group-prefixed query like "Erai-raws <title>" against the
-    // SubsPlease user page can only return uploads SubsPlease happened to
-    // name with "Erai-raws" in them — effectively never. Skip the whole
-    // pass to avoid paying N × round-trip cost for zero coverage.
-    // #330 — A series' own group list is queried for too, beside the
-    // preferred groups, since this list shows every group.
+    // Skipped under a Nyaa uploader restriction: every request is already
+    // scoped to `/user/<name>`, where another group's name finds nothing.
+    // The series' own group list is queried beside the preferred groups.
     let query_groups = series_ctx
         .group_filter
         .interactive_query_groups(&preferred_groups);
@@ -538,18 +511,10 @@ async fn find_all_for_target_with_probes(
         .await;
     }
 
-    // #30: franchise-root aliases + absolute episode number.
-    // SubsPlease-style releases ("[SubsPlease] Jujutsu Kaisen - 56" for
-    // JJK S3 E9) use the base franchise title and an absolute episode
-    // number. Phase 1 drops them at the alias-match step because the
-    // cour-specific aliases ("JJK: Shimetsu Kaiyuu - Zenpen",
-    // "JUJUTSU KAISEN Season 3: The Culling Game Part 1") share only
-    // 2 tokens with the release, below the 0.5 overlap threshold.
-    //
-    // This pass runs with a different ctx that treats franchise aliases
-    // as the own-side and the computed absolute episode as the target.
-    // `identify` judges each hit against the franchise: the absolute
-    // number is what places `Jujutsu Kaisen - 56` in the third season.
+    // Franchise pass: franchise-root aliases plus the absolute episode.
+    // SubsPlease-style releases ("Jujutsu Kaisen - 56" for JJK S3 E9) use
+    // the base title, which the cour's own aliases don't match. `identify`
+    // then places the hit by its absolute number.
     let franchise_precompute;
     let absolute_target;
     if series_ctx.franchise_offset > 0
@@ -574,8 +539,7 @@ async fn find_all_for_target_with_probes(
             aliases: &series_ctx.franchise_aliases,
             gate: &franchise_precompute,
             target: &absolute_target,
-            // `target` already carries the absolute number, so no
-            // secondary offset on top of that.
+            // `target` already carries the absolute number.
             numbering: Numbering::relative(),
             ..ctx
         };
@@ -588,21 +552,15 @@ async fn find_all_for_target_with_probes(
         .await;
     }
 
-    // One episode of a series was asked for, and a release that names the
-    // show and nothing of what it holds is usually the whole series. It
-    // was listed as a single, above the episode's own releases, and its
-    // Grab downloaded the pack and imported the one episode. It is a
-    // batch here as it is in the batch list: tagged, scored below a
-    // single, and grabbed through the file picker.
+    // A release that names the show and nothing of what it holds is
+    // usually the whole series: mark it a batch, as the batch list does,
+    // so it scores below a single and is grabbed through the file picker.
     if matches!(target, SearchTarget::Episode(_)) {
         mark_unnumbered_packs(&mut candidates, gate.anchors());
     }
 
-    // Interactive search is user-driven — we want to *show* the
-    // CF-filtered candidates even when they'd be dropped by an
-    // auto-search path, so the minimum_score floor is suppressed here
-    // (passed as `i32::MIN`). The CF score still contributes to ranking
-    // so the user sees the same ordering the auto-picker would have used.
+    // No CF minimum score here (`i32::MIN`): the user sees releases an
+    // automatic path would drop, ranked as the auto-picker would rank them.
     let mut scored: Vec<SearchResult> = Vec::with_capacity(candidates.len());
     let score_anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
     for mut c in candidates.drain(..) {
@@ -622,10 +580,8 @@ async fn find_all_for_target_with_probes(
             }),
         )
         .await;
-        // Interactive search uses the breakdown variants so each
-        // candidate's `score_breakdown` stays in sync with its final
-        // displayed score — the UI expander wants the full trail of
-        // alias match / season penalty / CF contributions visible.
+        // The breakdown variants keep `score_breakdown` in step with the
+        // displayed score.
         let (base, mut auto_parts) = rescore_for_auto_search_with_breakdown(
             &c,
             &classification,
@@ -641,9 +597,8 @@ async fn find_all_for_target_with_probes(
             cutoff_source_enum,
             cutoff_resolution_enum,
             series_ctx.numbering,
-            false, // batch_search_mode — episode target, single-unit penalty applies
+            false, // batch_search_mode: an episode target
         );
-        // No CF floor on the interactive path — see comment above.
         if let Some((final_score, cf_parts)) = apply_cf_seadex_overlay_with_breakdown(
             base,
             &c,
@@ -661,7 +616,7 @@ async fn find_all_for_target_with_probes(
     }
 
     scored.sort_by(|a, b| b.score.cmp(&a.score).then(b.seeders.cmp(&a.seeders)));
-    // #330 — Releases the group filter refuses stay listed, below the rest.
+    // Releases the group filter refuses stay listed, below the rest.
     group_filter::sink_refused(&mut scored, &series_ctx.group_filter);
     scored
 }
@@ -673,10 +628,8 @@ fn mark_unnumbered_packs(candidates: &mut [SearchResult], anchors: &release_titl
 }
 
 /// `memo`: the series' [`SearchMemo`] when the caller searches several
-/// targets of one series (the upgrade sweep, the auto-search handler).
-/// `asked`: whether a person waits on the search (one episode's
-/// auto-search button, Mark failed's replacement search), which sends it
-/// to Nyaa during a cooldown that was running when it began.
+/// targets of one series. `asked`: whether a person waits on the search,
+/// which sends it to Nyaa during a cooldown that was running when it began.
 #[allow(clippy::too_many_arguments)]
 pub async fn find_best_for_target(
     db: &SqlitePool,
@@ -738,9 +691,8 @@ pub async fn find_best_for_target_with_diag(
 }
 
 /// Every release `find_best_for_target_with_diag` chose from, best
-/// first. For a caller that may have to pass over the best one: a pack
-/// that would replace an episode it must not
-/// (`upgrade::judge_release_coverage`) gives way to the next release.
+/// first, for a caller that may have to pass over the best one
+/// (`upgrade::judge_release_coverage`).
 #[allow(clippy::too_many_arguments)]
 pub async fn find_ranked_for_target_with_diag(
     db: &SqlitePool,
@@ -777,21 +729,19 @@ pub struct EpisodeSetHit {
     pub episodes: Vec<i32>,
 }
 
-/// How many wanted episodes the episode-set search probes with their
-/// own `"<alias> NN"` query (two aliases each). Past this, only the
-/// series-level sweep runs: a series missing hundreds of episodes is
-/// a batch case, and Nyaa tarpits query bursts.
+/// How many wanted episodes the episode-set search probes with their own
+/// `"<alias> NN"` query. Past this only the series-level sweep runs: a
+/// series missing hundreds of episodes is a batch case, and Nyaa tarpits
+/// query bursts.
 pub const EPISODE_SET_PROBE_CAP: usize = 12;
 
 /// Interactive search for several episodes of one series in one sweep
-/// (the Wanted page's "Episodes 3-11" entry): the series-level query
-/// set plus one probe query per wanted episode (the first
-/// `EPISODE_SET_PROBE_CAP`), then every release that is not a batch and
-/// whose parsed numbers name a wanted episode. Batches are left out on
-/// purpose; the batch flow is its own menu entry, so a user who wants
-/// a season pack picks it explicitly. The per-episode search stays the
-/// thorough option for one gap: it also runs the extended-alias,
-/// preferred-group, and franchise passes for that episode.
+/// (the Wanted page's "Episodes 3-11" entry): the series-level queries
+/// plus up to `EPISODE_SET_PROBE_CAP` per-episode probes, keeping every
+/// non-batch release that names a wanted episode. Batches are left out on
+/// purpose: the batch list is its own menu entry. The per-episode search
+/// stays more thorough (extended-alias, preferred-group and franchise
+/// passes).
 pub async fn find_all_for_episodes(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -804,9 +754,8 @@ pub async fn find_all_for_episodes(
     select_episode_set(db, detail, config, results, episodes).await
 }
 
-/// The search half of `find_all_for_episodes`: the `Single` sweep plus
-/// the per-episode probes, group-map enriched, before any selection.
-/// The interactive handler caches this part.
+/// The search half of `find_all_for_episodes`, before any selection. The
+/// interactive handler caches this part.
 pub async fn search_episode_set(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -836,9 +785,7 @@ pub async fn search_episode_set(
     results
 }
 
-/// The selection half of `find_all_for_episodes` over already fetched
-/// results: the series' search overrides (for the absolute offset),
-/// then `select_episode_set_hits`.
+/// The selection half of `find_all_for_episodes`, over fetched results.
 pub async fn select_episode_set(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -856,8 +803,8 @@ pub async fn select_episode_set(
         add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
     let anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
     let mut hits = select_episode_set_hits(results, &wanted, series_ctx.numbering, &anchors);
-    // #330 — Within each episode, releases the group filter refuses come
-    // last (the sort is stable, so score order holds on each side).
+    // Within each episode, releases the group filter refuses come last
+    // (the sort is stable, so score order holds on each side).
     hits.sort_by_key(|h| {
         (
             h.episodes[0],
@@ -867,11 +814,9 @@ pub async fn select_episode_set(
     hits
 }
 
-/// The episode-set filter on its own: drop batches and releases whose
-/// title names no wanted episode (relative or absolute numbering, the
-/// per-episode gate's rule), keep the wanted episodes each release
-/// covers, and order by first episode then score so the list reads as
-/// "for episode 3, these; for episode 4, these".
+/// Drop batches and releases that name no wanted episode (read as the
+/// per-episode gate reads them), keep the wanted episodes each covers, and
+/// order by first episode then score.
 pub(crate) fn select_episode_set_hits(
     results: Vec<SearchResult>,
     wanted: &HashSet<i32>,
@@ -884,17 +829,15 @@ pub(crate) fn select_episode_set_hits(
         .filter(|r| !r.is_batch)
         .filter_map(|result| {
             // The series-aware reading: `Chihayafuru 2 - 05v2` is episode
-            // 5 (the old loose reader read 2-5), a bare
-            // number after the series' name counts, a special of a TV
-            // series is no wanted episode, and a run longer than one
-            // file holds is a pack, not a hit.
+            // 5, a special of a TV series is no wanted episode, and a run
+            // longer than one file holds is a pack, not a hit.
             let release = release_title::parse(&result.title);
             let parsed = release.for_series(anchors).episodes;
             if parsed.len() > media::MAX_FILE_SPAN as usize {
                 return None;
             }
-            // #303 — One reading per number where the series has one
-            // (a split part's `- 07` is episode 6, never also 7).
+            // One reading per number where the series has one (a split
+            // part's `- 07` is episode 6, never also 7).
             let reading = numbering.for_tag(numbering::season_tag(&release));
             let mut episodes: Vec<i32> = wanted
                 .iter()
@@ -916,22 +859,11 @@ pub(crate) fn select_episode_set_hits(
     hits
 }
 
-/// Same multi-phase auto-search as `find_best_for_target`, but picks the
-/// best *batch* release instead of the best overall. Two things had to
-/// change relative to the pre-existing `best + filter(is_batch)` approach
-/// that this function replaces:
-///
-/// 1. Filtering to `is_batch` happens *before* selection. The old code
-///    picked the overall best scored candidate and then filtered, which
-///    returned `None` whenever the top-scored result was a single-episode
-///    weekly release — i.e. for almost every popular currently- or
-///    recently-finished show.
-/// 2. An extra batch-probe query phase runs alongside the standard query
-///    sweep. Nyaa page 1 for a plain title query on a popular show is
-///    dominated by weekly single-episode uploads; batches get pushed off
-///    the first page entirely. The "X batch" / "X complete" / "X 01-"
-///    probes funnel toward listings whose titles carry those tokens, so
-///    batches surface even when the generic queries would miss them.
+/// The best batch release for a target. Non-batches are dropped before
+/// selection (picking the best and then filtering returned `None` whenever
+/// a weekly single topped the list), and batch-probe queries ("X batch",
+/// "X complete") run beside the standard sweep, since page 1 of a plain
+/// title query on a popular show is all weekly singles.
 pub async fn find_best_batch_for_target(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -945,9 +877,7 @@ pub async fn find_best_batch_for_target(
         .0
 }
 
-/// `find_best_batch_for_target` plus the titles the exact title gate
-/// turned away, so the caller can say "looked close" instead of
-/// "nothing found".
+/// `find_best_batch_for_target` plus what the gate turned away.
 pub async fn find_best_batch_for_target_with_diag(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -971,10 +901,9 @@ pub async fn find_best_batch_for_target_with_diag(
 
 /// Who a batch list is for. The automatic batch grab takes only releases
 /// whose titles say they are packs and name the series exactly (or a
-/// SeaDex pick, as before); the interactive list also takes fuzzy title
-/// matches and unnumbered packs (`ParsedTitle::is_unnumbered_pack_for`),
-/// whose files the user sees in the picker before anything is grabbed.
-/// The interactive list is a person's search (`nyaa::Asked::by_person`)
+/// SeaDex pick). The interactive list also takes fuzzy matches and
+/// unnumbered packs (`ParsedTitle::is_unnumbered_pack_for`), whose files
+/// the user sees in the picker. The interactive list is a person's search
 /// and reads Nyaa's HTML page; the automatic grab reads the RSS form and
 /// waits out a Nyaa cooldown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -983,13 +912,9 @@ pub enum BatchList {
     Interactive,
 }
 
-/// Collection + scoring variant focused on batch releases.
-///
-/// Runs the same Phase 1/1.5/2/3 query sweep as the standard auto-search
-/// but augments it with `quality::batch_probe_queries` to surface batches
-/// that generic queries would miss on Nyaa page 1. Non-batch candidates
-/// are dropped before scoring, so the returned `Vec` only contains batch
-/// releases sorted by score descending.
+/// Scored batch releases for a target, best first: the standard query
+/// sweep plus `quality::batch_probe_queries`, non-batches dropped before
+/// scoring.
 pub async fn collect_scored_batches_for_target(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -1068,10 +993,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
     let mut seen = HashSet::new();
     let mut candidates: Vec<SearchResult> = Vec::new();
 
-    // Seed with SeaDex-curated candidates fetched directly from their
-    // view URLs. See `find_all_for_target` for the rationale — the
-    // text-query sweep can't find batches whose titles don't carry
-    // the target's alias tokens.
+    // Seed with SeaDex picks: the text queries can't find batches whose
+    // titles don't carry the target's aliases.
     for mut result in seadex_payload.candidates {
         let dedupe_key = if !result.info_hash.is_empty() {
             result.info_hash.clone()
@@ -1127,8 +1050,6 @@ pub async fn collect_scored_batches_for_target_with_diag(
         nyaa_rss: list == BatchList::AutoGrab,
     };
 
-    // Standard query sweep — picks up any batches that happen to surface
-    // on Nyaa page 1 alongside the singles.
     let queries = append_custom_tokens(
         build_queries_mixed(
             &canonical_aliases,
@@ -1140,9 +1061,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
     );
     run_queries(&queries, ctx, &mut seen, &mut candidates).await;
 
-    // Batch-targeted probes — the important addition for this function.
-    // Explicit "batch" / "complete" keywords push the Nyaa search toward
-    // listings that wouldn't appear on page 1 for a plain title query.
+    // "batch" / "complete" probes reach listings a plain title query
+    // pushes off page 1.
     let batch_queries = append_custom_tokens(
         quality::batch_probe_queries(&aliases),
         &series_ctx.custom_tokens,
@@ -1158,11 +1078,9 @@ pub async fn collect_scored_batches_for_target_with_diag(
     )
     .await;
 
-    // Preferred-group queries, scoped to batches. Same fallback rule as
-    // `collect_scored_for_target`: only fire if no preferred-group hit
-    // has surfaced yet. #330: a series' own group list stands in for the
-    // preferred list on the automatic grab, and joins it on the
-    // interactive list, which shows every group.
+    // Preferred-group queries, only when no such group has a hit yet. A
+    // series' own group list replaces the preferred list on the automatic
+    // grab and joins it on the interactive list.
     let query_groups: Vec<String> = match list {
         BatchList::AutoGrab => series_ctx
             .group_filter
@@ -1178,9 +1096,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
                 .iter()
                 .any(|g| g.eq_ignore_ascii_case(&c.group))
         });
-    // #23 follow-up — see the note in `find_all_for_target`. Preferred-
-    // group queries are redundant when the `/user/<name>` scope is
-    // already active.
+    // Redundant under a `/user/<name>` scope (see `find_all_for_target`).
     if !has_preferred_hit && !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
         let group_queries = append_custom_tokens(
             build_group_queries(detail, target, &query_groups, &series_ctx.alternate_titles),
@@ -1198,23 +1114,16 @@ pub async fn collect_scored_batches_for_target_with_diag(
         .await;
     }
 
-    // Drop non-batches before the classify/rescore pass so we don't pay
-    // the classification cost on candidates we're going to throw away.
-    // SeaDex-curated candidates are exempt: the curator has already
-    // blessed the release for this entry, and `detect_batch` misses
-    // title forms like Roman-numeral season markers ("Mob Psycho 100
-    // III") which are common in SeaDex picks. Without this exemption,
-    // a curated full-season BD pack gets dropped here before it can be
-    // scored.
+    // Drop non-batches before classifying. SeaDex picks are exempt: batch
+    // detection misses shapes common there (Roman-numeral seasons, "Mob
+    // Psycho 100 III").
     //
     // The interactive list also offers a release that names the series
-    // exactly and nothing of what it holds (`[UTW] Angel Beats! [BD]`):
-    // usually the whole series, sometimes a movie or one file, so it is
-    // offered as a batch whose grab always opens the file picker. A
-    // sequel or spin-off named by its subtitle is not this series' pack,
-    // nor is a remake whose year the title gives (`Fruits Basket (2019)`
-    // for the 2001 series). A SeaDex pick of that shape, kept below
-    // anyway, is marked the same way.
+    // exactly and nothing of what it holds (`[UTW] Angel Beats! [BD]`) as a
+    // batch whose grab opens the file picker. Not a sequel named by its
+    // subtitle, nor a remake whose year the title gives (`Fruits Basket
+    // (2019)` for the 2001 series). A SeaDex pick of that shape is marked
+    // the same way.
     if list == BatchList::Interactive {
         let anchors = gate.anchors();
         let start = detail.season_year;
@@ -1240,8 +1149,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
         }
     }
     candidates.retain(|c| c.is_batch || is_seadex_match(&c.info_hash, &seadex_hashes));
-    // #330 — The batch auto-grab takes a pack only from a group the
-    // filter allows; the interactive list keeps the rest, sunk below.
+    // The batch auto-grab takes a pack only from an allowed group; the
+    // interactive list keeps the rest, sunk below.
     if list == BatchList::AutoGrab {
         drop_refused_groups(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
     }
@@ -1274,12 +1183,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
             continue;
         }
 
-        // `collect_scored_batches_for_target` feeds both the user-facing
-        // `interactive_search_batches` and the auto-grab
-        // `find_best_batch_for_target`. Populating the breakdown here
-        // costs a small Vec allocation per candidate on the auto path
-        // too, which is cheap enough vs. the classify+network work that
-        // already dominates the per-candidate cost.
+        // The interactive list needs the breakdown; building it on the
+        // auto path too is cheap next to classification.
         let (base, mut auto_parts) = rescore_for_auto_search_with_breakdown(
             &c,
             &classification,
@@ -1295,7 +1200,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
             cutoff_source_enum,
             cutoff_resolution_enum,
             series_ctx.numbering,
-            true, // batch_search_mode — every candidate is a batch here
+            true, // batch_search_mode: every candidate is a batch
         );
         if let Some((final_score, cf_parts)) = apply_cf_seadex_overlay_with_breakdown(
             base,
@@ -1317,10 +1222,9 @@ pub async fn collect_scored_batches_for_target_with_diag(
     if list == BatchList::Interactive {
         group_filter::sink_refused(&mut scored, &series_ctx.group_filter);
     }
-    // Misgrab guardrails: never hand back a release the blocklist knows,
-    // by hash (any series) or by exact title (this series). One read per
-    // search; the interactive picker deliberately skips this so its
-    // "previously blocklisted, unblock and continue" flow keeps working.
+    // Never hand back a blocklisted release, by hash (any series) or exact
+    // title (this series). The interactive picker deliberately skips this
+    // so its "unblock and continue" flow keeps working.
     let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
     if !blocklist.is_empty() {
         let before = scored.len();
@@ -1338,16 +1242,9 @@ pub async fn collect_scored_batches_for_target_with_diag(
     (scored, diag)
 }
 
-/// Internal: run the full auto-search query sweep (Phase 1 primary →
-/// Phase 1.5 extended aliases → Phase 2 preferred-group queries →
-/// Phase 3 BD probe), classify each candidate exactly once, filter via
-/// the BdOnly rule, rescore, and return the sorted `Vec<SearchResult>`.
-///
-/// Factored out so `find_best_for_target` (picks the top result) and
-/// `find_best_batch_for_target` (picks the top batch) can share the
-/// expensive collection pass. Filtering to batches post-sort gives the
-/// same answer as filtering pre-scoring because `rescore_for_auto_search`
-/// applies its per-target batch bump uniformly inside each target kind.
+/// The full auto-search sweep (primary, extended aliases, preferred
+/// groups, BD probe, franchise), each candidate classified once, filtered
+/// by BD only and the group filter, rescored and sorted best first.
 #[allow(clippy::too_many_arguments)]
 async fn collect_scored_for_target(
     db: &SqlitePool,
@@ -1364,7 +1261,7 @@ async fn collect_scored_for_target(
     let require_verbatim = true;
     let (aliases, canonical_aliases, variant_aliases) = collect_aliases_with_variants(detail);
     let series_ctx = resolve_search_overrides(db, detail, config).await;
-    // #303 — Queries name the number releases carry for the target.
+    // Queries name the number releases carry for the target.
     let query_target = query_target(series_ctx.numbering, target);
     let (aliases, canonical_aliases) =
         add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
@@ -1418,20 +1315,9 @@ async fn collect_scored_for_target(
     let mut seen = HashSet::new();
     let mut candidates: Vec<SearchResult> = Vec::new();
 
-    // Seed with SeaDex-curated candidates fetched directly from their
-    // view URLs — this is how the smol Kizumonogatari pack (titled
-    // `[smol] Monogatari (Season 9) ...`) gets into the pool for a
-    // Kizumonogatari Part 2 target whose text queries would never
-    // match the smol filename.
-    //
-    // Per-episode auto-search targets (`allow_batch=false`) mean "don't
-    // add batches in this search" — the user has explicitly opted out
-    // of batch grabs for episode search. Without this filter, every
-    // episode search on a SeaDex-curated series with a megapack
-    // top-hit would resurrect that batch into the candidate pool,
-    // bypassing the setting. SeaDex curation does not override the
-    // user's batch-allowed policy; it only overrides the heuristic
-    // title-matching gate inside `run_queries`.
+    // Seed with SeaDex picks, which text queries may never find
+    // (`[smol] Monogatari (Season 9)` for Kizumonogatari Part 2). SeaDex
+    // overrides the title gate, not `allow_batch = false`.
     for mut result in seadex_payload.candidates {
         if !allow_batch && result.is_batch {
             continue;
@@ -1497,20 +1383,16 @@ async fn collect_scored_for_target(
         nyaa_rss: true,
     };
 
-    // Phase 1: standard queries (primary aliases + episode variants).
+    // Phase 1: primary aliases and episode variants.
     run_queries(&queries, ctx, &mut seen, &mut candidates).await;
 
-    // #330 — The fallback phases below run when nothing usable has been
-    // found yet, and a release the group filter will drop is not usable:
-    // counted, it kept an unlisted group's hit from sending the search on
-    // to the extended aliases or the BD probe, where the allowed group's
-    // release was.
+    // The fallback phases below run when nothing usable was found, and a
+    // release the group filter will drop is not usable.
     let filter = &series_ctx.group_filter;
     let admitted = |c: &SearchResult| filter.admits(&c.group);
 
-    // Phase 1.5: if no candidates, try extended aliases (synonyms +
-    // decomposed sub-phrases), with the gate rebuilt so the episode check
-    // reads them as the series' names.
+    // Phase 1.5: extended aliases (synonyms, sub-phrases), with the gate
+    // rebuilt so the episode check reads them as the series' names.
     if !candidates.iter().any(admitted) {
         let extended = collect_extended_aliases(detail);
         if !extended.is_empty() {
@@ -1539,9 +1421,8 @@ async fn collect_scored_for_target(
         }
     }
 
-    // Phase 2: if no candidate from a preferred group, try group-prefixed
-    // queries. #330: a series' own group list stands in for the preferred
-    // list here.
+    // Phase 2: group-prefixed queries when no preferred group has a hit.
+    // A series' own group list replaces the preferred list here.
     let query_groups = series_ctx.group_filter.query_groups(&preferred_groups);
     let has_preferred_hit = !query_groups.is_empty()
         && candidates.iter().any(|c| {
@@ -1550,9 +1431,7 @@ async fn collect_scored_for_target(
                 .any(|g| g.eq_ignore_ascii_case(&c.group))
         });
 
-    // #23 follow-up — see the note in `find_all_for_target`. Preferred-
-    // group queries are redundant when the `/user/<name>` scope is
-    // already active.
+    // Redundant under a `/user/<name>` scope (see `find_all_for_target`).
     if !has_preferred_hit && !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
         let group_queries = append_custom_tokens(
             build_group_queries(
@@ -1575,9 +1454,8 @@ async fn collect_scored_for_target(
         .await;
     }
 
-    // Phase 3: for finished series with BD preference, probe for BD releases.
-    // The "any BD candidate" check uses a filename-only heuristic so we can
-    // decide before running the full classification pass.
+    // Phase 3: BD probe for a finished series that prefers BD. The "any BD
+    // candidate" check reads names only, before classification.
     if is_finished && finished_mode != quality::FinishedSeriesMode::SameAsAiring {
         let has_bd_candidate = candidates
             .iter()
@@ -1605,13 +1483,7 @@ async fn collect_scored_for_target(
         }
     }
 
-    // #30: franchise-root aliases + absolute episode number.
-    // Mirrors the interactive path — see the equivalent block in
-    // `find_all_for_target` for the full rationale. SubsPlease-style
-    // absolute-numbered releases for sequel cours ("Jujutsu Kaisen -
-    // 56" for JJK S3 E9) need this pass to surface, otherwise the
-    // cour-specific aliases reject them at the overlap threshold even
-    // when Phase 1 queried for the absolute number.
+    // Franchise pass: see `find_all_for_target`.
     let franchise_precompute;
     let absolute_target;
     if series_ctx.franchise_offset > 0
@@ -1648,16 +1520,11 @@ async fn collect_scored_for_target(
         .await;
     }
 
-    // #330 — Every automatic path behind this collector (auto-search, the
-    // upgrade sweep, the Wanted searches, the re-search after a failed
-    // download) takes a release only from a group the filter allows. A
-    // SeaDex pick gets no pass: the filter is the user's explicit choice.
+    // Automatic paths take only allowed groups. A SeaDex pick gets no
+    // pass: the filter is the user's explicit choice.
     drop_refused_groups(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
     let past_group_filter = candidates.len();
 
-    // Classify + filter + rescore in one pass. Each candidate is classified
-    // exactly once, and both the BdOnly filter and the classification-aware
-    // scoring reuse that single result.
     let mut scored: Vec<SearchResult> = Vec::with_capacity(candidates.len());
     let score_anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
     for mut c in candidates.drain(..) {
@@ -1678,8 +1545,7 @@ async fn collect_scored_for_target(
         )
         .await;
 
-        // BdOnly filter: drop non-BluRay releases for finished series when the
-        // user has asked for BD only. Unknown sources get a pass.
+        // BD only: unknown sources pass.
         if is_finished
             && finished_mode == quality::FinishedSeriesMode::BdOnly
             && !source::passes_bd_only_filter(&classification)
@@ -1718,10 +1584,9 @@ async fn collect_scored_for_target(
     }
 
     scored.sort_by(|a, b| b.score.cmp(&a.score).then(b.seeders.cmp(&a.seeders)));
-    // Misgrab guardrails: never hand back a release the blocklist knows,
-    // by hash (any series) or by exact title (this series). One read per
-    // search; the interactive picker deliberately skips this so its
-    // "previously blocklisted, unblock and continue" flow keeps working.
+    // Never hand back a blocklisted release, by hash (any series) or exact
+    // title (this series). The interactive picker deliberately skips this
+    // so its "unblock and continue" flow keeps working.
     let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
     if !blocklist.is_empty() {
         let before = scored.len();
@@ -1739,15 +1604,6 @@ async fn collect_scored_for_target(
     (scored, diag)
 }
 
-/// Shared context for `run_queries` — everything that stays constant
-/// across the multi-phase query sweep inside `find_best_for_target`.
-/// Bundling these into a struct (and away from the positional arg list)
-/// closes a real foot-gun: the function used to take four back-to-back
-/// `&[String]` slices (queries, aliases, preferred_groups, categories)
-/// that the compiler would happily let you shuffle into the wrong
-/// order. Named fields make the swap impossible. Derive `Copy` so the
-/// Phase 1.5 alias override can reuse most fields via
-/// `AutoQueryCtx { aliases: &all_aliases, ..ctx }`.
 impl AutoQueryCtx<'_> {
     /// The gate's decision for one release: accepted with its provenance,
     /// or turned away (`None`). A release turned away for a reason the
@@ -1808,8 +1664,8 @@ impl AutoQueryCtx<'_> {
                 (alias_match, Some(note))
             }
             MatchOutcome::Matched(alias_match, identity) => {
-                // A tie with another library series is Sonarr's
-                // ambiguous release: neither series takes it automatically.
+                // A tie with another library series: neither series takes
+                // it automatically (Sonarr's rule).
                 if self.require_verbatim
                     && let Some(note) = &identity
                     && note.verdict == IdentityVerdict::Ambiguous
@@ -1886,6 +1742,8 @@ fn note_claim(identity: &mut Option<IdentityNote>, refusal: rss::WholeEntryRefus
     }));
 }
 
+/// What stays constant across one pass of `run_queries`. `Copy`, so a
+/// later pass can override a few fields with `..ctx`.
 #[derive(Clone, Copy)]
 struct AutoQueryCtx<'a> {
     /// Which query pass this context runs; stamped on every candidate.
@@ -1910,55 +1768,32 @@ struct AutoQueryCtx<'a> {
     expected_season: i32,
     categories: &'a [String],
     batch_episode_match: bool,
-    /// Lowercase info hashes SeaDex has flagged as "best" for this
-    /// target's AniList ID. A candidate whose hash is in this set
-    /// bypasses the title/season/episode heuristic filters — SeaDex
-    /// has already confirmed the release by AniList ID, so any
-    /// title-based check is strictly inferior. Without this bypass,
-    /// a smol/neoDESU-style release titled `Monogatari (Season 9)`
-    /// would be rejected for a Kizumonogatari Part 2 target because
-    /// the season check would see "Season 9" and disagree
-    /// with the Part-2 expected season.
+    /// Lowercase info hashes SeaDex picks for this AniList id. A match
+    /// skips the title and season checks, which would reject
+    /// `Monogatari (Season 9)` for Kizumonogatari Part 2 (the episode
+    /// check still applies: `seadex_pick_is_another_episode`).
     seadex_hashes: &'a HashSet<String>,
-    /// #23 — Nyaa uploader name to restrict searches to. Goes straight
-    /// into `SearchOptions.user`, which Nyaa translates to `?u=<name>`
-    /// — server-side filter, so fewer/faster responses. Empty string
-    /// means no restriction. Resolved from the per-series override or
-    /// the global default at the entry point.
+    /// Nyaa uploader to restrict searches to (`SearchOptions.user`), from
+    /// the series override or the global default. Empty: no restriction.
     restrict_user: &'a str,
     /// Score a `v2` / PROPER / REPACK above the plain release; off
     /// under the `do_not_prefer` proper policy. Goes straight into
     /// `SearchOptions.prefer_revisions`.
     prefer_revisions: bool,
-    /// `config.prefer_subs`, for the base score: a dub or dual-audio
-    /// release loses 15 when on and gains 15 when off. Every series
-    /// search passed `true` whatever was saved.
+    /// `config.prefer_subs`, for the base score.
     prefer_subs: bool,
     /// The series' own episode count (0 when unknown), for
     /// [`seadex_pick_is_another_episode`].
     episode_count: i32,
-    /// Drop releases that name a special (`OVA 01`, `- SP1`): true for
-    /// the automatic passes over a TV-format target, whose specials
-    /// are never the episode being searched for. The interactive
-    /// lists (`require_verbatim = false`) and an OVA / special entry
-    /// keep them.
+    /// Drop releases that name a special (`OVA 01`, `- SP1`): true on the
+    /// automatic passes over a TV-format target.
     reject_specials: bool,
-    /// #30 / #303 — How the target's release numbers read
-    /// (`SeriesSearchCtx::numbering`). Under `Reading::Either` the
-    /// episode filter takes the relative number (target_ep, AL's own
-    /// numbering) or the absolute one (target_ep + offset, what
-    /// SubsPlease-style TV releases use for sequel cours); a split
-    /// part reads the absolute one only. Relative for first-season
-    /// entries and for series whose relation cache hasn't populated
-    /// yet, and for the franchise pass, whose target already carries
-    /// the absolute number.
+    /// How the target's release numbers read (`SeriesSearchCtx::numbering`).
+    /// Relative for the franchise pass, whose target already carries the
+    /// absolute number.
     numbering: Numbering,
-    /// Issue #28 — torznab/newznab indexers to fan out to
-    /// alongside the Nyaa-direct fetch. Loaded once at the top of
-    /// `collect_scored_for_target` so the per-`run_queries` call
-    /// doesn't re-read the DB. Empty slice = Nyaa-only behavior
-    /// (the v1.4 default; what every install sees until the user
-    /// adds a row in Settings → Indexers).
+    /// Torznab / newznab indexers to fan out to beside Nyaa, snapshot once
+    /// per collector. Empty: Nyaa only.
     indexers: &'a [std::sync::Arc<dyn crate::services::indexers::Indexer>],
     /// The series' [`SearchMemo`], set on the BD probe pass only.
     memo: Option<&'a SearchMemo>,
@@ -1968,20 +1803,16 @@ struct AutoQueryCtx<'a> {
     /// title is in such a script (the user asked for that name); false
     /// for the interactive batch list, which sends every query.
     skip_native_script: bool,
-    /// Whether a person waits on the Nyaa searches (the interactive
-    /// batch list, one episode's auto-search button, Mark failed's
-    /// replacement search), which go out during a Nyaa cooldown that
-    /// was running when they began, or not.
+    /// Whether a person waits on the Nyaa searches; theirs go out during a
+    /// cooldown that was running when they began.
     asked: nyaa::Asked,
     /// Read Nyaa's RSS form of page 1 (about half the bytes) instead of
-    /// the HTML page. True on the automatic paths; the interactive batch
-    /// list reads the HTML page, the newest listing (Nyaa's edge may
-    /// serve the RSS form up to 5 minutes old).
+    /// the HTML page. False for the interactive batch list, which wants
+    /// the newest listing (Nyaa's edge may serve RSS up to 5 minutes old).
     nyaa_rss: bool,
 }
 
-/// Same idea, but for the interactive-search helper which has a
-/// smaller shared context and no batch override.
+/// `AutoQueryCtx` for `run_queries_interactive`.
 #[derive(Clone, Copy)]
 struct InteractiveQueryCtx<'a> {
     /// Which query pass this context runs; stamped on every candidate.
@@ -1995,55 +1826,33 @@ struct InteractiveQueryCtx<'a> {
     preferred_resolution: &'a str,
     target: &'a SearchTarget,
     expected_season: i32,
-    /// Configured torznab/newznab indexers to fan out to, snapshot-
-    /// cloned out of `IndexerCache` once at the entry point. Empty
-    /// slice = Nyaa-only behavior (matches the auto-search
-    /// `AutoQueryCtx::indexers` contract). Without this the
-    /// interactive picker per-episode flow only surfaces Nyaa-direct
-    /// results — torznab matches that auto-search and the batch
-    /// picker would surface stayed invisible.
+    /// See `AutoQueryCtx::indexers`.
     indexers: &'a [std::sync::Arc<dyn crate::services::indexers::Indexer>],
-    /// Nyaa category filter set — one of `1_2` (English-translated),
-    /// `1_0` (Anime All, includes raws/foreign subs), or the MUSIC
-    /// pair. Computed from `config.allow_non_english` at the entry
-    /// point via `quality::nyaa_categories_for_format`. Previously the
-    /// interactive path hardcoded `1_0`, which silently leaked raw
-    /// Japanese releases and non-English-sub foreign releases into
-    /// results even when the user had left "Allow non-English" off.
+    /// Nyaa categories from `quality::nyaa_categories_for_format`. Never
+    /// hardcode `1_0`: it lets raws in with "Allow non-English" off.
     categories: &'a [String],
-    /// See the note on `AutoQueryCtx::seadex_hashes`. The interactive
-    /// path's consequences for failing the bypass are more severe
-    /// than the auto path: `run_queries_interactive` applies
-    /// the season check *unconditionally*, including for Single
-    /// (movie) targets, where the auto path's `matches_target`
-    /// skips it. That's why the smol Kizumonogatari II release
-    /// vanished from interactive search even though auto search
-    /// surfaced it.
+    /// See `AutoQueryCtx::seadex_hashes`. Here the season check runs even
+    /// for `Single` targets, so a pick needs the bypass all the more.
     seadex_hashes: &'a HashSet<String>,
-    /// #23 — see `AutoQueryCtx::restrict_user`.
+    /// See `AutoQueryCtx::restrict_user`.
     restrict_user: &'a str,
     /// See `AutoQueryCtx::prefer_revisions`.
     prefer_revisions: bool,
     /// See `AutoQueryCtx::prefer_subs`.
     prefer_subs: bool,
-    /// #30 / #303 — see `AutoQueryCtx::numbering`.
+    /// See `AutoQueryCtx::numbering`.
     numbering: Numbering,
-    /// A person's search (`nyaa::Asked::by_person`), begun when the
-    /// entry point built this context: its Nyaa searches go out during
-    /// a cooldown that was already running then.
+    /// A person's search (`nyaa::Asked::by_person`), taken when the
+    /// context was built.
     asked: nyaa::Asked,
 }
 
-/// The raw answers of one series' BD probe, shared by every target of
-/// that series so each probe query is sent once. The probe's queries
-/// (`quality::bd_probe_queries`) never name the episode, and a 13-episode
-/// series sent the same ones 13 times; the other passes name the target
-/// and are not memoized. The upgrade sweep makes one per series and the
-/// auto-search handler one per request (one series). It holds answers
-/// only: gating, scoring and `seen` stay per target. Only successful
-/// answers are kept, so a failed search is asked again and still reaches
-/// `nyaa::search_failure_since`. Bound: one series' distinct probe
-/// queries, freed with the memo when that series is done.
+/// The raw answers of one series' BD probe, shared by every target of the
+/// series so each probe query is sent once (the probe never names the
+/// episode). Answers only: gating, scoring and `seen` stay per target.
+/// Only successful answers are kept, so a failed search is asked again and
+/// still reaches `nyaa::search_failure_since`. Bound: one series' probe
+/// queries.
 #[derive(Default)]
 pub struct SearchMemo {
     nyaa: std::sync::Mutex<HashMap<NyaaMemoKey, Vec<SearchResult>>>,
@@ -2139,16 +1948,13 @@ impl SearchMemo {
     }
 }
 
-/// Whether a query names a title in a script of its own: a kana, kanji
-/// or hangul letter, or letters under half Latin (ASCII, Latin-1, Latin
-/// Extended). Nyaa's English-translated category almost never holds a
-/// release named that way without its romaji or English title too (14
-/// of the 22,868 AnimeTosho corpus titles hold a series' CJK native
-/// title with an English-sub marker and neither of those, mostly
-/// Chinese donghua), so the automatic paths can be told to send no such
-/// query there (`config.skip_native_script_queries`, off by default).
-/// A Greek letter in a romaji title (`Kidou Senshi Ζ Gundam`) does not
-/// count, and a query with no letters (`86 05`) is not one.
+/// Whether a query names a title in a script of its own: a kana, kanji or
+/// hangul letter, or letters under half Latin. Nyaa's English-translated
+/// category almost never holds such a release without its romaji or
+/// English title too (14 of 22,868 AnimeTosho corpus titles), hence
+/// `config.skip_native_script_queries`. A Greek letter in a romaji title
+/// (`Kidou Senshi Ζ Gundam`) does not count; a query with no letters
+/// (`86 05`) is not one.
 fn native_script_query(query: &str) -> bool {
     /// Kana, kanji and hangul.
     const EAST_ASIAN: [std::ops::RangeInclusive<char>; 11] = [
@@ -2202,23 +2008,15 @@ fn unique_nyaa_queries(queries: &[String]) -> Vec<&String> {
     out
 }
 
-/// Run a set of queries against Nyaa page 1, collecting valid candidates.
+/// Run queries against Nyaa page 1 and the indexers, collecting the
+/// candidates the gate accepts.
 ///
-/// Queries run concurrently under the process-wide `nyaa::NYAA_CONCURRENCY`
-/// semaphore — `buffer_unordered` starts up to `NYAA_BUFFER` futures in
-/// parallel, each acquires a Nyaa permit before its HTTP request, so the
-/// actual in-flight outbound request count never exceeds
-/// `nyaa::NYAA_MAX_CONCURRENCY` regardless of how many `run_queries`
-/// callers are active simultaneously. The buffer is larger than the
-/// semaphore so a freed permit is always handed off to an already-
-/// polling future, keeping the pipeline saturated.
-///
-/// Response ordering changes vs. the previous sequential loop — two
-/// queries that surface the same release may resolve in either order,
-/// so the `seen.insert` dedup now attributes the "winning" copy to
-/// whichever query happened to land first. Downstream code scores
-/// candidates independently and sorts by score, so the attribution
-/// shift is invisible in the final output.
+/// `buffer_unordered` starts up to `NYAA_BUFFER` searches, each taking a
+/// `nyaa::NYAA_CONCURRENCY` permit, so in-flight requests stay under
+/// `NYAA_MAX_CONCURRENCY` process-wide. The buffer is larger than the
+/// semaphore so a freed permit always goes to a waiting future. Which
+/// query's copy of a release wins `seen` depends on arrival order, which
+/// scoring does not care about.
 async fn run_queries(
     queries: &[String],
     ctx: AutoQueryCtx<'_>,
@@ -2267,23 +2065,10 @@ async fn run_queries(
         .buffer_unordered(nyaa::NYAA_BUFFER)
         .collect::<Vec<_>>();
 
-    // Issue #28 — fan out to configured torznab/newznab
-    // indexers concurrently with the Nyaa stream. The indexer
-    // results land in the same `candidates` Vec via the same
-    // dedup/match pipeline; downstream scoring sees a unified
-    // pool. Empty `ctx.indexers` (the v1.4 default) skips this
-    // pass entirely so behavior is unchanged for users who
-    // haven't configured any indexers.
-    //
-    // PR #107 review fix #1+#3: collect raw `Release` records
-    // (not pre-converted to SearchResult) so `dedup_for_auto_search`
-    // can apply priority-based attribution + max-seeders aggregation
-    // across indexers reporting the same infohash. Per-query
-    // fan-outs run concurrently via `buffer_unordered` so a slow
-    // indexer holds up only its own slot, not subsequent queries.
-    // The indexers get the queries as built (`queries`, not
-    // `nyaa_queries`): `Show - 05` and `Show 05` are one search at Nyaa
-    // only because Ryokan's own Nyaa client drops the lone `-`.
+    // Indexer fan-out. Raw `Release`s are collected so
+    // `dedup_for_auto_search` can attribute across indexers. The indexers
+    // get `queries`, not `nyaa_queries`: `Show - 05` and `Show 05` are one
+    // search only at Nyaa, whose client drops the lone `-`.
     let indexer_half = async {
         if ctx.indexers.is_empty() {
             return Vec::new();
@@ -2324,17 +2109,13 @@ async fn run_queries(
                 }
             }
         }
-        // Cross-indexer + cross-query dedup with priority attribution
-        // (decision #3): when two indexers report the same infohash,
-        // the lowest-priority-number indexer wins attribution and
-        // seeders aggregate via `max`. Without this the per-`run_queries`
-        // `seen` HashSet (further down) would attribute by HashMap
-        // iteration order — nondeterministic.
+        // Same infohash from two indexers: the lowest priority number wins
+        // attribution and seeders take the max. Left to `seen` below, the
+        // winner would depend on arrival order.
         crate::services::indexers::dedup_for_auto_search(releases)
     };
-    // Both halves run at once; each keeps its own limits (the Nyaa
-    // semaphore, the fan-out's buffer). The merge below is unchanged:
-    // Nyaa's results first, then the indexers'.
+    // Both halves run at once, each under its own limits. Nyaa's results
+    // merge first, then the indexers'.
     let (responses, indexer_releases): (Vec<_>, Vec<crate::services::indexers::Release>) =
         tokio::join!(nyaa_half, indexer_half);
     let indexer_opts = indexer_score_options(
@@ -2348,11 +2129,9 @@ async fn run_queries(
         .map(|r| scored_indexer_result(r, &indexer_opts, ctx.indexers))
         .collect();
 
-    // Releases the gate turned away in this call. They stay out of
-    // `seen` so a later pass with more aliases can admit them, but the
-    // same release comes back from every query and category here and
-    // re-classifying it (a title parse plus the alias loop) each
-    // time is pure waste.
+    // Releases the gate turned away in this call: kept out of `seen` so a
+    // later pass with more aliases can admit them, but not re-classified
+    // when another query of this call returns them.
     let mut rejected_here: HashSet<String> = HashSet::new();
     for resp in responses {
         let results = match resp {
@@ -2368,21 +2147,8 @@ async fn run_queries(
             if seen.contains(&dedupe_key) || rejected_here.contains(&dedupe_key) {
                 continue;
             }
-            // SeaDex trusts its AniList-ID-based curation over any
-            // title heuristic. A hash match here means the release
-            // is the community-curated best for this series, even
-            // if its Nyaa title carries a season marker that would
-            // otherwise fail `matches_target` (e.g. smol's
-            // `Monogatari (Season 9)` release for a Kizumonogatari
-            // Part 2 target).
-            //
-            // Batch filter runs unconditionally even for SeaDex
-            // matches: an episode-search target with `allow_batch=
-            // false` is an explicit "don't pull batches during
-            // per-episode search" request from the user, and
-            // silently letting SeaDex-curated batches through would
-            // bypass that setting. SeaDex bypasses *heuristic* title
-            // matching, not the user's batch-allowed policy.
+            // Applies to SeaDex picks too: SeaDex skips the title gate,
+            // not the user's batch setting.
             if !ctx.allow_batch && result.is_batch {
                 continue;
             }
@@ -2405,20 +2171,16 @@ async fn run_queries(
                 rejected_here.insert(dedupe_key);
                 continue;
             };
-            // Only an accepted candidate counts as seen: a release a later
-            // pass can admit (an alternate title in the extended pass) must
-            // not be shadowed by its rejection here.
+            // Only an accepted candidate counts as seen, so a later pass
+            // can still admit a release rejected here.
             seen.insert(dedupe_key);
             result.match_provenance = Some(provenance);
             candidates.push(result);
         }
     }
 
-    // Indexer results go through the same dedup + match gate as
-    // Nyaa results so downstream scoring is uniform. The dedup
-    // key (info_hash | title) catches the case of an indexer
-    // surfacing a release Nyaa already returned via Prowlarr's
-    // Nyaa indexer — no double-counting.
+    // Indexer results take the same dedup and gate. The key (hash, else
+    // title) drops a release Nyaa already returned (Prowlarr's Nyaa).
     for mut result in indexer_responses {
         let dedupe_key = if !result.info_hash.is_empty() {
             result.info_hash.clone()
@@ -2450,19 +2212,15 @@ async fn run_queries(
             rejected_here.insert(dedupe_key);
             continue;
         };
-        // Only an accepted candidate counts as seen: a release a later
-        // pass can admit (an alternate title in the extended pass) must
-        // not be shadowed by its rejection here.
+        // See the Nyaa loop above.
         seen.insert(dedupe_key);
         result.match_provenance = Some(provenance);
         candidates.push(result);
     }
 }
 
-/// Run queries for interactive search with relaxed matching.
-/// Uses relaxed alias matching (0.5 threshold) but still filters by season
-/// and episode to avoid showing results from wrong seasons. Allows batch
-/// results so users can see and pick them.
+/// Run queries for interactive search: relaxed alias matching, batches
+/// allowed, season and episode still checked.
 async fn run_queries_interactive(
     queries: &[String],
     ctx: InteractiveQueryCtx<'_>,
@@ -2494,12 +2252,7 @@ async fn run_queries_interactive(
         .buffer_unordered(nyaa::NYAA_BUFFER)
         .collect::<Vec<_>>();
 
-    // Fan out to configured torznab/newznab indexers in parallel with
-    // the Nyaa stream. Empty `ctx.indexers` skips the pass entirely;
-    // users without indexer rows configured see Nyaa-only results,
-    // identical to v1.4 behavior. Helper is named so it can be
-    // tested in isolation against a wiremock'd torznab/newznab. The
-    // indexers get the queries as built, not `nyaa_queries`.
+    // The indexers get the queries as built, not `nyaa_queries`.
     let (responses, indexer_responses): (Vec<_>, Vec<SearchResult>) = tokio::join!(
         nyaa_half,
         fan_out_indexers_for_interactive(queries, ctx.indexers, ctx.indexer_categories)
@@ -2515,11 +2268,7 @@ async fn run_queries_interactive(
         }
     }
 
-    // Run torznab/newznab indexer results through the same relaxed-
-    // alias / season / episode gate as Nyaa results. Dedup-key collision
-    // (same infohash returned by both Nyaa and a torznab Prowlarr
-    // mirror) takes the first-seen — Nyaa wins because its results are
-    // merged first above, which is fine: per-component scoring is identical.
+    // Indexer results take the same gate as Nyaa's.
     let indexer_opts = indexer_score_options(
         ctx.preferred_groups,
         ctx.preferred_resolution,
@@ -2565,12 +2314,9 @@ fn is_usenet_indexer(
     })
 }
 
-/// A torznab / newznab release as a search result carrying the base
-/// score a Nyaa row gets from its scraper (seeders, preferred group and
-/// resolution, revision, audio: `scoring::score_indexer_result`). The
-/// conversion alone leaves the score at zero with no breakdown, and both
-/// collectors built on that: an indexer's `v1` tied with its `v2`, and a
-/// result of the preferred resolution scored like any other.
+/// A torznab / newznab release as a search result with the base score a
+/// Nyaa row gets from its scraper (`scoring::score_indexer_result`). The
+/// conversion alone leaves the score at zero.
 fn scored_indexer_result(
     release: crate::services::indexers::Release,
     opts: &SearchOptions,
@@ -2585,14 +2331,10 @@ fn scored_indexer_result(
 }
 
 /// Whether a SeaDex pick plainly holds other episodes than the one
-/// searched for. SeaDex vouches for the series, which is why a pick
-/// skips the title gate (its Nyaa title may name the series as no alias
-/// does), but not for the episode: a pick titled `- 01` was grabbed for
-/// episode 2 over the episode 2 on offer, and recorded as it. Only
-/// numbers that are the series' own are judged. A run past its episode
-/// count counts on from an earlier season in a way this cannot place (a
-/// megapack, an absolute-numbered cour), and such a pick stays the
-/// curated release it was, as does one that names no episode.
+/// searched for. SeaDex vouches for the series, not the episode. Only the
+/// series' own numbers are judged: a run past its episode count (a
+/// megapack, an absolute-numbered cour) or no episode at all leaves the
+/// pick standing.
 fn seadex_pick_is_another_episode(
     title: &str,
     anchors: &SeriesAnchors,
@@ -2617,20 +2359,9 @@ fn seadex_pick_is_another_episode(
     !holds_target
 }
 
-/// Fan out interactive-search queries to configured torznab/newznab
-/// indexers, dedup the resulting Releases (cross-indexer + cross-
-/// query), and convert each survivor to the `SearchResult` shape so
-/// the caller can run the same relaxed-alias / season / episode gate
-/// it runs over Nyaa results. Empty `indexers` returns an empty Vec
-/// without firing any HTTP — preserves the v1.4 Nyaa-only baseline
-/// for users who haven't configured any torznab/newznab rows.
-///
-/// Pulled out of `run_queries_interactive` so the indexer-side of
-/// the bug fix can be tested directly against a wiremock without
-/// also having to mock Nyaa. The auto-search path's `run_queries`
-/// has the same shape inline; deduping the two would require
-/// threading a `seen` HashSet through, and the savings aren't worth
-/// the indirection.
+/// Fan interactive-search queries out to the indexers, dedup the releases
+/// and convert them to `SearchResult`s for the caller's gate. Separate so
+/// it can be tested against a mock indexer without mocking Nyaa.
 async fn fan_out_indexers_for_interactive(
     queries: &[String],
     indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
@@ -2674,35 +2405,18 @@ async fn fan_out_indexers_for_interactive(
         .collect()
 }
 
-/// Per-result interactive filter. Pulled out of `run_queries_interactive`
-/// so both the Nyaa loop and the indexer-fan-out loop apply the
-/// same relaxed-alias / season / episode / identify gate
-/// without code duplication.
+/// The interactive gate for one result (relaxed alias, season, episode,
+/// identify), shared by the Nyaa and indexer loops.
 fn apply_interactive_filter_and_push(
     mut result: SearchResult,
     ctx: &InteractiveQueryCtx<'_>,
     seen: &mut HashSet<String>,
     candidates: &mut Vec<SearchResult>,
 ) {
-    // Dedup is namespaced by source: Nyaa-direct results dedup
-    // against each other (Nyaa returns the same release across
-    // multiple alias-query passes), and indexer results dedup
-    // per-indexer (`<id>:<hash>`). A release that surfaces from
-    // BOTH Nyaa and an indexer (e.g. a Prowlarr Nyaa-mirror, or a
-    // tracker that re-uploads public releases) shows up as TWO
-    // rows — once attributed to Nyaa, once to the indexer — so the
-    // user can pick a preferred tracker.
-    //
-    // This implements the "interactive search policy (decision
-    // #3)" called out in `services::indexers::dedup_for_auto_search`'s
-    // doc comment: per-(indexer, infohash) rows so the user has
-    // actual attribution to pick from. The pre-fix dedup keyed
-    // only on `info_hash`, which silently collapsed indexer rows
-    // into their Nyaa twin and made the new Indexer column always
-    // read "Nyaa" for any release Nyaa also carried — exactly the
-    // symptom that surfaced post-rollout when nekoBT searches
-    // returned successful responses but the modal showed no
-    // nekoBT-attributed rows.
+    // Dedup per source (`nyaa:<hash>`, `<indexer id>:<hash>`): a release
+    // from both Nyaa and an indexer is two rows, so the user can pick the
+    // tracker. Keyed on the hash alone, every indexer row collapsed into
+    // its Nyaa twin.
     let source_tag = match result.indexer_id {
         Some(id) => id.to_string(),
         None => "nyaa".to_string(),
@@ -2715,12 +2429,8 @@ fn apply_interactive_filter_and_push(
     if !seen.insert(dedupe_key) {
         return;
     }
-    // SeaDex trusts its AniList-ID-based curation over any title
-    // heuristic. If this hash is in the set, skip all alias / season /
-    // episode checks below — the unconditional season check in
-    // particular drops releases like smol's `Monogatari (Season 9)`
-    // for a Kizumonogatari Part 2 target, even though SeaDex has
-    // already confirmed the AniList ID match.
+    // A SeaDex pick skips every check below (see
+    // `InteractiveQueryCtx::seadex_hashes`).
     if is_seadex_match(&result.info_hash, ctx.seadex_hashes) {
         tracing::debug!(
             "seadex: bypassing heuristic filters for SeaDex-best release title={:?} hash={}",
@@ -2731,14 +2441,11 @@ fn apply_interactive_filter_and_push(
         candidates.push(result);
         return;
     }
-    // Relaxed alias matching: lower threshold than auto search. The
-    // fuzzy half scores distinctive tokens only (#219) so a "The
-    // Animation" release can't ride in on the format words alone.
     let normalized_title = aliases::gate_title(&result.title);
     let title_tokens = token_set(&normalized_title);
-    // Relaxed alias matching: lower threshold than auto search and no
-    // surplus budget, so users see a broader set of candidates to pick
-    // from. The fuzzy half scores distinctive tokens only (#219).
+    // Relaxed alias matching: a lower threshold than auto search and no
+    // surplus budget. The fuzzy half scores distinctive tokens only, so a
+    // "The Animation" release can't ride in on format words.
     let Some(alias_match) = aliases::best_alias_match(
         &normalized_title,
         &title_tokens,
@@ -2747,18 +2454,13 @@ fn apply_interactive_filter_and_push(
     ) else {
         return;
     };
-    // Season check: reject results clearly from a different season
+    // Reject results clearly from another season.
     let release = release_title::parse(&result.title);
     if !ctx.numbering.season_allowed(&release, ctx.expected_season) {
         return;
     }
-    // Episode check for single-episode targets (allow batches through).
-    // #30 — A release passes if its parsed number matches either the
-    // relative target (AL's per-cour numbering) OR the absolute number
-    // `target + absolute_offset` (what SubsPlease-style TV releases use
-    // for sequel cours, e.g. JJK S3 E9 shipped as "Jujutsu Kaisen -
-    // 56" with offset 47). When offset is 0 this collapses to the
-    // legacy strict-relative behavior.
+    // Episode check for episode targets (batches pass), read through the
+    // series' `Numbering`.
     if let SearchTarget::Episode(target_ep) = ctx.target
         && !result.is_batch
     {
@@ -2796,11 +2498,8 @@ fn apply_interactive_filter_and_push(
 }
 
 /// The anchors scoring reads episodes with: every alias a gate pass can
-/// admit a release through. The franchise aliases admit absolute-numbered
-/// releases named only by the franchise (`Jujutsu Kaisen - 56` for a
-/// sequel cour), the extended ones a release named by a synonym
-/// (`[EA]<synonym>_09_`); without them scoring read no episode and took
-/// the unparseable penalty.
+/// admit a release through, franchise and extended aliases included, or
+/// scoring reads no episode from such a release.
 fn scoring_anchors(
     detail: &AnimeDetail,
     aliases: &[String],
@@ -2812,16 +2511,9 @@ fn scoring_anchors(
         .with_specials_as_episodes(!media::is_tv_format(&detail.format))
 }
 
-/// #30 — Episode-filter acceptance check. A release's parsed episode
-/// numbers match the target when they carry the number `numbering`
-/// reads as the target: under `Reading::Either` (a bare offset, the #30
-/// rule) the relative target number (AL's own per-cour numbering) or
-/// the absolute one derived by adding the cumulative prior-cour episode
-/// count; under the other readings that one alone (#303). An offset of
-/// 0 reduces to the strict-relative path used for first-season entries
-/// and for series whose relation cache hasn't populated yet. A caller
-/// holding the parsed title passes `numbering.for_tag(..)`, so a season
-/// tag stays relative.
+/// Whether a release's parsed episodes carry the number `numbering` reads
+/// as the target (`Numbering::accepts`). A caller holding the parsed title
+/// passes `numbering.for_tag(..)`, so a season tag stays relative.
 pub(super) fn episode_match(
     parsed: &HashSet<i32>,
     target_ep: i32,
@@ -2840,10 +2532,9 @@ pub(super) fn pack_episode_match(
     numbering.into().pack_accepts(parsed, target_ep)
 }
 
-/// The target a search query names: under `Reading::Absolute` an
-/// episode target carries the absolute number (#303: Steel Ball Run
-/// 2nd - 3rd STAGE's episode 6 is queried as `07`, or the release is
-/// never fetched), otherwise the target as it is.
+/// The target a search query names: under `Reading::Absolute` an episode
+/// target carries the absolute number (Steel Ball Run 2nd - 3rd STAGE's
+/// episode 6 is queried as `07`, or the release is never fetched).
 fn query_target(numbering: Numbering, target: &SearchTarget) -> SearchTarget {
     match target {
         SearchTarget::Episode(ep) => SearchTarget::Episode(numbering.query_episode(*ep)),
@@ -2860,19 +2551,14 @@ pub(crate) fn franchise_offset(series: &crate::models::series::Series) -> i32 {
     }
 }
 
-/// Build group-prefixed queries for the fallback search.
-/// e.g. "SubsPlease Jujutsu Kaisen - 01", "SubsPlease Jujutsu Kaisen 01"
+/// Group-prefixed queries for the fallback search ("SubsPlease Jujutsu
+/// Kaisen - 01", "SubsPlease Jujutsu Kaisen 01").
 fn build_group_queries(
     detail: &AnimeDetail,
     target: &SearchTarget,
     preferred_groups: &[String],
     alternate_titles: &[String],
 ) -> Vec<String> {
-    // Skip `collect_aliases_with_variants` here — that helper also
-    // builds the combined own+variant list (for `matches_target`'s
-    // alias pool), which `build_group_queries` never consumes. Fetch
-    // the two pieces we actually need directly and leave the combined
-    // allocation to the call sites that use it.
     let canonical_aliases = if alternate_titles.is_empty() {
         collect_aliases(detail)
     } else {
@@ -2893,11 +2579,8 @@ fn build_group_queries(
                 }
             }
         }
-        // Variants run collapsed: one query per (group × variant). Every
-        // Nyaa query is a sequential HTTP round-trip, and the two-form
-        // fan-out on canonical aliases already covers the hyphen vs
-        // bare-number convention; variants emit the zero-padded form
-        // only because it's the most common release-group shape.
+        // Variants run collapsed (zero-padded form only) to bound the
+        // query count; the canonical aliases already cover the dash form.
         for variant in &variant_aliases {
             match target {
                 SearchTarget::Single => {
@@ -2913,8 +2596,8 @@ fn build_group_queries(
     dedupe_strings(queries)
 }
 
-/// Resolve the best-available classification for an on-disk episode. Public
-/// so RSS upgrade detection can use the same hydration order.
+/// The best available classification for an on-disk episode: the stored
+/// tag, else its release title, else the file name.
 pub fn resolve_existing_classification(
     file: &media::EpisodeFile,
     tag: Option<&crate::models::episode_tags::EpisodeQualityTag>,
@@ -2935,7 +2618,6 @@ pub fn resolve_existing_classification(
             return source::classify_release_sync(&tag.release_title, None);
         }
     }
-    // No usable tag — fall back to the on-disk filename + parsed quality.
     source::classify_release_sync(&file.filename, Some(&file.quality))
 }
 
@@ -2946,60 +2628,38 @@ pub fn target_label(target: &SearchTarget) -> String {
     }
 }
 
-/// Per-series search context resolved from the `series` row (with
-/// fallbacks to global `config` defaults for the user-controlled
-/// overrides). One DB hit per entry-point call for the series row
-/// plus one extra when `absolute_offset > 0` to walk the franchise
-/// root titles.
+/// Per-series search context from the `series` row, with global `config`
+/// defaults for the user overrides.
 struct SeriesSearchCtx {
-    /// #23 — Extra tokens appended verbatim to every Nyaa query after
-    /// the title aliases. Empty means no extra tokens.
+    /// Extra tokens appended verbatim to every query.
     custom_tokens: String,
-    /// #23 — Nyaa uploader name (`?u=<name>`) server-side filter.
-    /// Empty means no restriction.
+    /// Nyaa uploader filter (`?u=<name>`). Empty: no restriction.
     restrict_user: String,
     /// From `config.proper_policy`; see `AutoQueryCtx::prefer_revisions`.
     prefer_revisions: bool,
-    /// #30 / #303 — How the series' release numbers map onto its own
-    /// episodes (`Series::numbering`): the stored offset and the reading
-    /// its source and the user's choice give. The episode filter,
-    /// scoring and the episode queries all read it.
+    /// How the series' release numbers map onto its own episodes
+    /// (`Series::numbering`).
     numbering: Numbering,
     /// The offset the franchise pass and the franchise-name aliases run
-    /// with: the absolute offset of a rule or a TV walk, 0 for a split
-    /// (#303: groups name a split by its own MAL entry, and the franchise
-    /// head would pull in every other part of the franchise) and for
-    /// AniList numbering.
+    /// with: a rule's or a TV walk's absolute offset. 0 for a split
+    /// (groups name a split by its own MAL entry, and the franchise head
+    /// would pull in every other part) and for AniList numbering.
     franchise_offset: i32,
-    /// #30 — Titles of every TV-format ancestor on the PREQUEL chain.
-    /// Used to build queries like `Jujutsu Kaisen 56` that a Nyaa text
-    /// search will actually match against a SubsPlease-shaped release
-    /// title. The cour-specific AL titles (e.g. "JUJUTSU KAISEN Season
-    /// 3: The Culling Game Part 1", "Jujutsu Kaisen: Shimetsu Kaiyuu
-    /// Zenpen") don't appear in SubsPlease release names, so without
-    /// these franchise-root titles the absolute-numbered release is
-    /// never in the candidate pool — loosening the filter alone is
-    /// not enough. Empty for first-season entries.
+    /// The names absolute-numbered releases carry (`Jujutsu Kaisen 56`),
+    /// which the cour's own titles don't: `franchise_aliases_for_row`.
+    /// Empty for first-season entries.
     franchise_aliases: Vec<String>,
-    /// The user's alternate titles for the series (one per line on the
-    /// series page). First-class aliases: they drive the primary
-    /// queries and count as an exact match at the title gate, the same
-    /// as the AniList titles. Read off the series row here rather than
-    /// the metadata detail so a title added a minute ago counts on the
-    /// next search, cache or no cache.
+    /// The user's alternate titles: primary aliases for queries and the
+    /// gate. Read off the row, not the metadata detail, so a new one
+    /// counts on the next search.
     alternate_titles: Vec<String>,
-    /// #330 — Which release groups the automatic paths may take: the
-    /// series' own list, else the strict Preferred Group list, minus the
-    /// Blocked Group list. The automatic collectors drop what it refuses
-    /// before scoring; the interactive lists sink it to the bottom.
+    /// Which release groups the automatic paths may take. The automatic
+    /// collectors drop what it refuses; the interactive lists sink it.
     group_filter: GroupFilter,
 }
 
-/// Resolve per-series search overrides + the cumulative-prior-episodes
-/// offset, falling back to global defaults from `config`. Per-series
-/// user overrides (`#23`) win when non-empty; the `#30` offset and
-/// franchise aliases have no global default (both are derived from
-/// the per-series relation cache).
+/// Resolve the per-series search context. Non-empty series overrides win
+/// over `config`'s defaults.
 async fn resolve_search_overrides(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -3009,11 +2669,10 @@ async fn resolve_search_overrides(
     match row {
         Some(s) => {
             let mut ctx = resolve_search_overrides_from_row_async(db, &s, config).await;
-            // Issue #300: the franchise name is not an extended alias of
-            // a later entry, but with an absolute offset the franchise
-            // pass can still take "Mushoku Tensei - 12" for the second
-            // cour's episode 1, since there it is matched against the
-            // absolute number only.
+            // The franchise name is no extended alias of a later entry,
+            // but the franchise pass may use it: there it matches only
+            // the absolute number ("Mushoku Tensei - 12" for the second
+            // cour's episode 1).
             if ctx.franchise_offset > 0 {
                 ctx.franchise_aliases = dedupe_strings(
                     std::mem::take(&mut ctx.franchise_aliases)
@@ -3031,10 +2690,7 @@ async fn resolve_search_overrides(
                 &config.proper_policy,
             )
             .prefers_revisions(),
-            // No series row means the entry isn't in the library yet;
-            // no relation cache to pull an offset from, so the filter
-            // stays strict-relative. This only affects provisional
-            // Sonarr-shim searches for unadded series.
+            // Not in the library: no offset, so relative numbering.
             numbering: Numbering::relative(),
             franchise_offset: 0,
             franchise_aliases: Vec::new(),
@@ -3044,14 +2700,10 @@ async fn resolve_search_overrides(
     }
 }
 
-/// The library row a search's detail belongs to. By AniList id first.
-/// A detail from the MAL fallback (an AniList outage, or Force MAL
-/// fallback) carries `id = -mal_id`, which matches only a MAL-sourced
-/// row; an AniList row is then found by its MAL id, but only when one
-/// library row has it (#292: AniList splits some MAL entries, and a
-/// guessed part would apply the wrong part's overrides). Without this
-/// the row's overrides, its group filter included (#330), were dropped
-/// for as long as the outage lasted.
+/// The library row a search's detail belongs to, by AniList id first. A
+/// MAL-fallback detail (`id = -mal_id`) finds an AniList row by MAL id,
+/// but only when one row has it: AniList splits some MAL entries, and a
+/// guessed part would apply the wrong part's overrides.
 async fn series_row_for_detail(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -3090,11 +2742,8 @@ async fn whole_entry_for(
     ))
 }
 
-/// Nyaa categories for one series, or none at all when the built-in
-/// Nyaa search is switched off on its Indexers-tab card. An empty list
-/// builds no Nyaa queries, so every collector then runs on the
-/// configured indexers alone; the fan-out and merge need no other
-/// change.
+/// Nyaa categories for one series, or none when the built-in Nyaa search
+/// is switched off (the collectors then run on the indexers alone).
 fn nyaa_search_categories(config: &Config, format: &str) -> Vec<String> {
     if !config.nyaa_enabled {
         return Vec::new();
@@ -3102,9 +2751,7 @@ fn nyaa_search_categories(config: &Config, format: &str) -> Vec<String> {
     quality::nyaa_categories_for_format(format, config.allow_non_english)
 }
 
-/// Async entry-point variant — hits the DB for franchise aliases when
-/// the series has a non-zero offset. The sync test variant below is
-/// kept for unit tests that don't need the alias lookup.
+/// `resolve_search_overrides_from_row` plus the franchise aliases.
 async fn resolve_search_overrides_from_row_async(
     db: &SqlitePool,
     series: &crate::models::series::Series,
@@ -3117,8 +2764,7 @@ async fn resolve_search_overrides_from_row_async(
 
 /// The names absolute-numbered releases of a library row carry, when it
 /// has a franchise offset ([`franchise_offset`]): the titles of the
-/// entries before it. Empty otherwise. RSS reads the same list
-/// (`rss::series_metas`).
+/// entries before it. Empty otherwise.
 pub(crate) async fn franchise_aliases_for_row(
     db: &SqlitePool,
     series: &crate::models::series::Series,
@@ -3126,12 +2772,9 @@ pub(crate) async fn franchise_aliases_for_row(
     if franchise_offset(series) <= 0 || series.anilist_id == 0 {
         return Vec::new();
     }
-    // #206 — When the offset came from an anime-relations rule the
-    // rule names the entry whose title absolute-numbered releases
-    // carry, which is not always the PREQUEL-chain root. Its titles
-    // come from the provider cache (the metadata refresh hydrates
-    // them); an uncached source falls back to the walk so this is
-    // never worse than before.
+    // An anime-relations rule names the entry whose title the releases
+    // carry, not always the PREQUEL root. Its titles come from the
+    // provider cache; an uncached source falls back to the walk.
     let mut aliases = Vec::new();
     if let Some(rule) =
         crate::services::anime_relations::offset_for(series.anilist_id, series.mal_id)
@@ -3166,9 +2809,7 @@ fn resolve_search_overrides_from_row(
             .prefers_revisions(),
         numbering: series.numbering(),
         franchise_offset: franchise_offset(series),
-        // Left empty in the sync variant — callers that need them use
-        // the async variant. Tests pin the sync variant's behavior on
-        // the other fields only.
+        // Filled by `resolve_search_overrides_from_row_async`.
         franchise_aliases: Vec::new(),
         alternate_titles: series.alternate_title_list(),
         group_filter: GroupFilter::new(config, &series.only_groups),
@@ -3192,11 +2833,8 @@ fn add_alternate_aliases(
     )
 }
 
-/// #23 — Append user-supplied custom query tokens to every query in
-/// the list. Empty tokens is a no-op so the common path stays
-/// allocation-free. Tokens are appended verbatim — users can pass any
-/// Nyaa query syntax (quoted phrases, minus-prefix exclusions, etc.)
-/// that `build_queries_from_aliases` didn't generate.
+/// Append the user's custom query tokens verbatim to every query (any
+/// Nyaa syntax: quoted phrases, `-` exclusions).
 fn append_custom_tokens(queries: Vec<String>, tokens: &str) -> Vec<String> {
     let trimmed = tokens.trim();
     if trimmed.is_empty() {
@@ -3208,30 +2846,9 @@ fn append_custom_tokens(queries: Vec<String>, tokens: &str) -> Vec<String> {
         .collect()
 }
 
-/// Build the Nyaa text-query variants for each alias. The full sweep
-/// emits four variants per alias for Episode targets (`title 9`,
-/// `title - 09`, `title 09`, `"title" 09`) to cover punctuation and
-/// padding conventions across uploaders, plus two variants for Single
-/// targets (bare + phrase-match).
-///
-/// #23 follow-up — When a Nyaa uploader restriction (`?u=<name>`) is
-/// active those variants collapse to the same token set against a
-/// single uploader's catalog: Nyaa's tokenizer ignores punctuation,
-/// and the phrase-match variant narrows a result set that's already
-/// narrowed by the server-side user filter. Running all four in
-/// sequence burned 15–25s per sweep for no additional coverage.
-/// `collapsed = true` emits a single canonical variant per alias —
-/// the zero-padded episode form (`title 09`) for Episode targets, the
-/// bare alias for Single targets — cutting the per-alias query count
-/// 4→1 (Episode) and 2→1 (Single).
-/// Compute canonical aliases, variant aliases, and the combined match
-/// list for a detail. The canonical aliases run through the full query
-/// fan-out (`build_queries_from_aliases` with the call-site's `collapsed`
-/// flag); the variants run through a single-query collapsed path to keep
-/// the per-sweep Nyaa HTTP round-trip count bounded — each query is a
-/// sequential network hit inside `run_queries`, so a 6-extra-aliases ×
-/// 4-queries-per-alias fan-out doubled the end-to-end search latency
-/// visibly in the wild (issue #84 follow-up).
+/// `(combined, canonical, variants)` aliases for a detail. The canonical
+/// ones get the full query fan-out, the sequel variants one query each
+/// (`build_queries_mixed`), to bound the request count.
 fn collect_aliases_with_variants(detail: &AnimeDetail) -> (Vec<String>, Vec<String>, Vec<String>) {
     let canonical = collect_aliases(detail);
     let variants = sequel_variant_aliases(&canonical);
@@ -3243,9 +2860,7 @@ fn collect_aliases_with_variants(detail: &AnimeDetail) -> (Vec<String>, Vec<Stri
     (combined, canonical, variants)
 }
 
-/// Build the per-sweep query list — canonical aliases at full fan-out,
-/// variants collapsed to one query each. See the docstring on
-/// `collect_aliases_with_variants` for the latency rationale.
+/// The query list: canonical aliases at full fan-out, variants collapsed.
 fn build_queries_mixed(
     canonical: &[String],
     variants: &[String],
@@ -3259,6 +2874,11 @@ fn build_queries_mixed(
     dedupe_strings(queries)
 }
 
+/// Query variants per alias. Episode targets get four (`title 9`,
+/// `title - 09`, `title 09`, `"title" 09`) for uploaders' punctuation and
+/// padding, Single targets two (bare and phrase). `collapsed` emits one
+/// (`title 09`, or the bare alias): under an uploader restriction the rest
+/// add nothing, since Nyaa's tokenizer ignores punctuation.
 fn build_queries_from_aliases(
     aliases: &[String],
     target: &SearchTarget,
@@ -3290,10 +2910,7 @@ fn build_queries_from_aliases(
     dedupe_strings(queries)
 }
 
-/// Human-readable short label for a series, used in SeaDex lookup log
-/// rows. Prefers the English title and falls back to romaji so users
-/// browsing the Log Viewer see the same title the Auto Search banner
-/// uses.
+/// The series' English title, else romaji, for SeaDex log rows.
 fn display_title(detail: &AnimeDetail) -> &str {
     if !detail.title_english.is_empty() {
         &detail.title_english
@@ -3302,8 +2919,7 @@ fn display_title(detail: &AnimeDetail) -> &str {
     }
 }
 
-/// Map the config's resolution preference to the bare-number string form that
-/// Nyaa search options expect ("480", "720", "1080", "2160").
+/// The preferred resolution as `SearchOptions` expects it ("1080").
 fn preferred_resolution_search_value(config: &Config) -> String {
     match Resolution::from_str(&config.preferred_resolution) {
         Resolution::R480p => "480".to_string(),
@@ -3315,28 +2931,13 @@ fn preferred_resolution_search_value(config: &Config) -> String {
     }
 }
 
-/// Numbers that look like episode numbers but are actually technical metadata.
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // ── fan_out_indexers_for_interactive ─────────────────────────────
-    //
-    // Regression coverage for the interactive-search bug where torznab/
-    // newznab indexers were wired up correctly for auto-search and RSS
-    // but completely skipped on the per-episode interactive picker.
-    // `find_all_for_target` didn't accept an indexer cache and
-    // `run_queries_interactive` didn't fan out — every result came
-    // straight from Nyaa and the user saw no nekoBT hits even when
-    // logs proved the indexer WAS being queried (by auto-search /
-    // RSS, on a separate code path). These tests pin the helper that
-    // closed the gap.
 
-    /// Empty indexer slice = no-op + no HTTP. Preserves the v1.4
-    /// Nyaa-only baseline for users who haven't configured any
-    /// torznab/newznab rows. Without this guard, every interactive
-    /// search would pay a futures-iter setup cost and the bug-fix
-    /// would have landed as a regression for the majority of users.
+    /// No indexers configured: no HTTP, empty result.
     #[tokio::test]
     async fn fan_out_skips_when_no_indexers_configured() {
         let result = fan_out_indexers_for_interactive(
@@ -3351,16 +2952,9 @@ mod tests {
         );
     }
 
-    /// Torznab indexer end-to-end: configure a wiremock'd torznab
-    /// indexer, call the helper, assert that the resulting
-    /// SearchResult carries the indexer's name (so the UI's
-    /// "Indexer" column attributes it correctly).
-    /// #219 follow-up: an adult title asks the indexer for the XXX
-    /// parent category alongside anime, because Prowlarr and Jackett
-    /// file sukebei there and a 5070-only request returns nothing.
-    /// The mock only answers a request whose `cat` is exactly
-    /// `5070,6000`, so a regression to the anime-only default fails
-    /// the count.
+    /// An adult title asks for the XXX parent category beside anime:
+    /// Prowlarr and Jackett file sukebei there. The mock answers only
+    /// `cat=5070,6000`.
     #[tokio::test]
     async fn fan_out_asks_for_the_adult_category_when_requested() {
         use crate::services::indexers::torznab::TorznabIndexer;
@@ -3427,6 +3021,7 @@ mod tests {
         assert_eq!(results[0].title, "[sukebei] Adult Show - 01");
     }
 
+    /// The UI's Indexer column needs the indexer's name on the result.
     #[tokio::test]
     async fn fan_out_torznab_indexer_results_carry_indexer_name() {
         use crate::services::indexers::torznab::TorznabIndexer;
@@ -3498,31 +3093,13 @@ mod tests {
         assert_eq!(results[0].indexer_id, Some(7));
     }
 
-    /// Per-source dedup invariant: a release that surfaces from
-    /// BOTH Nyaa and an indexer with the same infohash must appear
-    /// as TWO rows in the candidate pool, one per source. This is
-    /// the explicit "interactive search policy (decision #3)" from
-    /// `services::indexers::dedup_for_auto_search`'s doc.
-    ///
-    /// Pre-fix the dedup keyed only on `info_hash`, which silently
-    /// merged the indexer row into its Nyaa twin. Result: the
-    /// "Indexer" column always read "Nyaa" for any release Nyaa
-    /// also carried. nekoBT-attributable rows became invisible to
-    /// the user even when nekoBT was returning identical results.
-    /// The user reported this verbatim post-fan-out rollout.
+    /// One infohash from Nyaa and an indexer is two rows, one per source.
     #[tokio::test]
     async fn interactive_filter_dedup_is_per_source_not_per_hash() {
-        // Build a HashSet + candidates Vec by hand and exercise
-        // `apply_interactive_filter_and_push` directly with two
-        // SearchResults sharing an infohash but differing in
-        // `indexer_id` (None = Nyaa, Some(7) = nekoBT). Pre-fix
-        // both went through the same `seen.insert(hash)` and the
-        // second got skipped; post-fix the source-namespaced key
-        // lets both through.
         use std::collections::HashSet;
         let nyaa_result = SearchResult {
             match_provenance: None,
-            title: "[smol] Nisemonogatari".to_string(),
+            title: "[Group] Nisemonogatari".to_string(),
             link: String::new(),
             magnet: String::new(),
             torrent: String::new(),
@@ -3531,7 +3108,7 @@ mod tests {
             seeders: 50,
             leechers: 0,
             downloads: 0,
-            group: "smol".to_string(),
+            group: "Group".to_string(),
             resolution: "1080".to_string(),
             quality_label: String::new(),
             source: String::new(),
@@ -3551,8 +3128,7 @@ mod tests {
         indexer_result.indexer_id = Some(7);
         indexer_result.indexer_name = "nekoBT".to_string();
 
-        // Build a permissive ctx so the alias / season / episode
-        // gate downstream of the dedup doesn't reject anything.
+        // A permissive ctx, so the gate after the dedup rejects nothing.
         let aliases = vec!["Monogatari".to_string(), "Nisemonogatari".to_string()];
         let gate = GatePrecompute::build(&aliases);
         let preferred_groups: Vec<String> = Vec::new();
@@ -3601,18 +3177,14 @@ mod tests {
         );
     }
 
-    /// Counterpart: the SAME source returning the SAME hash twice
-    /// (which happens because `run_queries_interactive` runs N
-    /// alias-prefixed queries against Nyaa and they overlap) MUST
-    /// still dedup. Without this branch surviving the per-source
-    /// rewrite, every Nyaa result would land 3-5x in the candidate
-    /// pool — the user would see massive duplication.
+    /// One source returning one hash twice (overlapping queries) is one
+    /// row.
     #[tokio::test]
     async fn interactive_filter_still_dedups_within_a_single_source() {
         use std::collections::HashSet;
         let nyaa_result = SearchResult {
             match_provenance: None,
-            title: "[smol] Nisemonogatari".to_string(),
+            title: "[Group] Nisemonogatari".to_string(),
             link: String::new(),
             magnet: String::new(),
             torrent: String::new(),
@@ -3621,7 +3193,7 @@ mod tests {
             seeders: 50,
             leechers: 0,
             downloads: 0,
-            group: "smol".to_string(),
+            group: "Group".to_string(),
             resolution: "1080".to_string(),
             quality_label: String::new(),
             source: String::new(),
@@ -3677,11 +3249,7 @@ mod tests {
         );
     }
 
-    /// Newznab variant — identical wire format, identical client,
-    /// just `kind = "newznab"`. Locks in that the indexer-name
-    /// plumbing isn't accidentally torznab-specific. Without this,
-    /// a future refactor that special-cased torznab would break
-    /// usenet attribution silently.
+    /// The same for a newznab indexer.
     #[tokio::test]
     async fn fan_out_newznab_indexer_results_carry_indexer_name() {
         use crate::services::indexers::torznab::TorznabIndexer;
@@ -3788,12 +3356,8 @@ mod tests {
         }
     }
 
-    // Regression: build_upgrade_targets must skip rows the user has pinned
-    // via manual override. Otherwise the upgrade sweep selects a "better"
-    // release, post-processing replaces the on-disk file, and the
-    // manual_override SQL guards on record_grab / update_classification
-    // silently drop the tag write — the user loses their pinned file with
-    // no audit trail.
+    // A pinned (manual override) row is never an upgrade target: the
+    // import would replace the pinned file with no tag write to show it.
     #[test]
     fn build_upgrade_targets_skips_manual_override_rows() {
         let file = dummy_720p_episode_file(1);
@@ -3816,9 +3380,7 @@ mod tests {
         );
     }
 
-    // Sanity check the regression test: with the same file but
-    // manual_override = false, the upgrade target IS produced. Confirms the
-    // skip is the new behavior, not an unrelated "everything skips" bug.
+    // Control for the test above: unpinned, the target is produced.
     #[test]
     fn build_upgrade_targets_yields_target_when_not_manual_override() {
         let file = dummy_720p_episode_file(1);
@@ -3837,9 +3399,7 @@ mod tests {
         assert_eq!(targets.len(), 1, "auto-classified row should be upgraded");
     }
 
-    // An upgrade already downloading is not searched for again. The
-    // Wanted cutoff tab hid such a slot while its "Search all" and the
-    // daily sweep still targeted it and grabbed a second release.
+    // An upgrade already downloading is not searched for again.
     #[test]
     fn build_upgrade_targets_skips_slots_whose_tag_row_is_grabbed() {
         let file = dummy_720p_episode_file(1);
@@ -3864,7 +3424,7 @@ mod tests {
         );
     }
 
-    // ── #23 — Search override resolver + token append ──────────────────────
+    // ── Search override resolver + token append ──────────────────────
 
     fn series_with_overrides(tokens: &str, user: &str) -> crate::models::series::Series {
         crate::models::series::Series {
@@ -3928,7 +3488,7 @@ mod tests {
 
     #[test]
     fn resolve_overrides_per_field_independent_fallback() {
-        // One field set, the other blank — blank inherits, set wins.
+        // One field set, the other blank: blank inherits, set wins.
         let series = series_with_overrides("", "SubsPlease");
         let cfg = cfg_with_defaults("web 720p", "Erai-raws");
         let ctx = resolve_search_overrides_from_row(&series, &cfg);
@@ -3944,9 +3504,6 @@ mod tests {
 
     #[test]
     fn resolve_overrides_surfaces_absolute_offset_from_series_row() {
-        // #30 — series row carries the cached prior-cour episode count,
-        // resolver lifts it verbatim onto the context used by the query
-        // sweep.
         let mut series = series_with_overrides("", "");
         series.cumulative_prior_episodes = 47; // e.g. JJK S3 = S1(24) + S2(23)
         let cfg = cfg_with_defaults("", "");
@@ -3957,7 +3514,7 @@ mod tests {
 
     #[test]
     fn resolve_overrides_reads_a_split_part_absolute_only() {
-        // #303 — Steel Ball Run 2nd - 3rd STAGE: offset 1 from its split.
+        // Steel Ball Run 2nd - 3rd STAGE: offset 1 from its split.
         // One reading, its absolute number queried, no franchise pass.
         let mut series = series_with_overrides("", "");
         series.cumulative_prior_episodes = 1;
@@ -3989,8 +3546,7 @@ mod tests {
 
     #[test]
     fn resolve_overrides_negative_offset_clamped_to_zero() {
-        // Defensive: a bad write somewhere upstream mustn't produce
-        // negative episode numbers at the filter layer.
+        // A bad stored offset must not produce negative episode numbers.
         let mut series = series_with_overrides("", "");
         series.cumulative_prior_episodes = -5;
         let cfg = cfg_with_defaults("", "");
@@ -4019,14 +3575,11 @@ mod tests {
         );
     }
 
-    // ── #23 follow-up — collapsed query variants when ?u= is active ────
+    // ── Collapsed query variants ────
 
     #[test]
     fn build_queries_full_mode_emits_four_episode_variants() {
-        // Regression pin. The full sweep is what runs when no Nyaa
-        // uploader filter is set; dropping any of these variants would
-        // silently break coverage for uploaders that skip padding,
-        // use a specific separator, etc.
+        // Each variant covers uploaders with another padding or separator.
         let aliases = vec!["Frieren".to_string()];
         let out = build_queries_from_aliases(&aliases, &SearchTarget::Episode(9), false);
         assert_eq!(
@@ -4099,8 +3652,6 @@ mod tests {
 
     #[test]
     fn build_queries_collapsed_mode_emits_one_episode_variant() {
-        // With /user/<name> scope active, extra variants all return the
-        // same uploader's catalog so we drop from 4→1 to cut wall-time.
         let aliases = vec!["Frieren".to_string()];
         let out = build_queries_from_aliases(&aliases, &SearchTarget::Episode(9), true);
         assert_eq!(out, vec!["Frieren 09".to_string()]);
@@ -4115,11 +3666,7 @@ mod tests {
 
     #[test]
     fn build_queries_collapsed_scales_with_alias_count() {
-        // One variant per alias — the case-insensitive dedupe on
-        // `dedupe_strings` collapses romaji/english when they share a
-        // lowercase key ("Jujutsu Kaisen" and "JUJUTSU KAISEN"), so a
-        // typical three-field AL detail still produces two distinct
-        // collapsed queries.
+        // One per alias, after a case-insensitive dedupe.
         let aliases = vec![
             "Jujutsu Kaisen".to_string(),
             "JUJUTSU KAISEN".to_string(),
@@ -4130,18 +3677,7 @@ mod tests {
         assert!(out.iter().all(|q| q.ends_with(" 56")));
     }
 
-    // ─── Tier 2 deferred — small testable helpers ───────────────────
-    //
-    // The audit flagged 139 missed mutants in this file. Most are in
-    // `find_all_for_target`, `collect_scored_for_target`, and
-    // `collect_scored_batches_for_target` — all of which call
-    // `run_queries`/`run_queries_interactive` which makes live HTTP
-    // requests to Nyaa and torznab indexers. Pinning those needs a
-    // wiremock-Nyaa harness that doesn't exist yet (significant lift,
-    // out of scope for this commit).
-    //
-    // The pure-function helpers ARE testable end-to-end without
-    // network mocking. This block pins them.
+    // ─── Pure helpers ───────────────────
 
     fn detail(id: i64, romaji: &str, english: &str, native: &str) -> AnimeDetail {
         AnimeDetail {
@@ -4238,10 +3774,11 @@ mod tests {
 
     #[test]
     fn the_parent_batch_matches_no_alias_of_the_minis_verbatim() {
-        // The grab that went wrong: the extended pass matched this on
-        // "Sousou no Frieren", its trailing words.
+        // The grab that went wrong: the extended pass matched the
+        // parent's BD batch on "Sousou no Frieren", its trailing words.
+        // This season batch ends the same way.
         let release = normalize_title(
-            "[Tenrai-Sensei] Frieren: Beyond Journey's End (Season 1+OVAs) [BD][1080p][HEVC 10bit x265][Dual Audio] Sousou no Frieren",
+            "[LostYears] Frieren: Beyond Journey’s End Season 1 v2 (WEBRip 1080p HEVC 10-bit Opus) [Dual Audio] | Sousou no Frieren",
         );
         let detail = frieren_minis();
         let aliases: Vec<String> = collect_aliases(&detail)
@@ -4294,7 +3831,7 @@ mod tests {
     }
 
     /// AniList 210482 and its relations as AniList answered on
-    /// 2026-10-31 (issue #300). The 1st STAGE is its PREQUEL; the manga
+    /// 2026-10-31. The 1st STAGE is its PREQUEL; the manga
     /// is an ADAPTATION, which is no anime relation.
     fn steel_ball_run_stage_2() -> AnimeDetail {
         let mut d = detail(
@@ -4330,9 +3867,9 @@ mod tests {
 
     #[test]
     fn a_franchise_name_is_no_alias_of_a_later_entry() {
-        // Issue #300: "JoJo no Kimyou na Bouken" (the head of a synonym)
-        // matched the 2012 series' "01-03" pack verbatim for Steel Ball
-        // Run's episode 1.
+        // "JoJo no Kimyou na Bouken" (the head of a synonym) would match
+        // the 2012 series' "01-03" pack verbatim for Steel Ball Run's
+        // episode 1.
         let d = steel_ball_run_stage_2();
         let heads = franchise_names(&d);
         for head in ["JoJo no Kimyou na Bouken", "JoJo's Bizarre Adventure"] {
@@ -4398,7 +3935,7 @@ mod tests {
             assert!(!gate(other, ep), "another part of JoJo: {other}");
         }
         assert!(gate(
-            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC]",
+            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC][MultiSub][01519664]",
             6
         ));
     }
@@ -4453,9 +3990,8 @@ mod tests {
 
     #[test]
     fn mal_titles_put_the_franchise_second_and_it_is_still_found() {
-        // Issue #300 follow-up. Taking the first segment as the
-        // franchise would have dropped "Steel Ball Run" and kept "JoJo
-        // no Kimyou na Bouken" for a series whose detail came from MAL.
+        // Taking the first segment as the franchise would drop "Steel
+        // Ball Run" and keep "JoJo no Kimyou na Bouken" for a MAL detail.
         for d in [
             steel_ball_run_mal("JoJo's Bizarre Adventure: Stone Ocean Part 3", "PREQUEL"),
             // A relation card that came back without its English title.
@@ -4503,7 +4039,7 @@ mod tests {
                 1
             ));
             assert!(gate(
-                "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC]",
+                "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC][MultiSub][01519664]",
                 6
             ));
         }
@@ -4716,8 +4252,8 @@ mod tests {
 
     #[test]
     fn a_tail_that_is_a_related_title_is_not_an_alias() {
-        // Brotherhood's romaji ends in the 2003 series' English title,
-        // and only a head run of segments used to be checked.
+        // Brotherhood's romaji ends in the 2003 series' English title:
+        // tail segments are checked too, not only a head run.
         let mut d = detail(
             5114,
             "Hagane no Renkinjutsushi: FULLMETAL ALCHEMIST",
@@ -4762,10 +4298,6 @@ mod tests {
 
     #[test]
     fn display_title_prefers_english_when_present() {
-        // Pin the English-first preference (line 1669). The
-        // `replace -> "" / "xyzzy"` mutations are caught by asserting
-        // the exact returned string, and `delete !` is caught by the
-        // English-empty branch in the second test.
         let d = detail(
             1,
             "Sousou no Frieren",
@@ -4777,9 +4309,6 @@ mod tests {
 
     #[test]
     fn display_title_falls_back_to_romaji_when_english_empty() {
-        // Empty title_english → `delete !` mutation at line 1669:8
-        // would invert the guard and return romaji even when English
-        // is present. Pin the empty-english fallback.
         let d = detail(2, "Sousou no Frieren", "", "葬送のフリーレン");
         assert_eq!(display_title(&d), "Sousou no Frieren");
     }
@@ -4795,22 +4324,12 @@ mod tests {
         #[case] absolute_offset: i32,
         #[case] expected: bool,
     ) {
-        // Pin line 1376's `absolute_offset > 0` guard. Mutating to
-        // `>= 0` would activate the absolute-number branch even when
-        // offset is zero, which is what the function explicitly avoids
-        // (the offset=0 case must collapse to the strict-relative
-        // path used for first-season entries).
         let mut parsed = HashSet::new();
         parsed.insert(parsed_value);
         assert_eq!(episode_match(&parsed, target_ep, absolute_offset), expected);
     }
 
     #[rstest::rstest]
-    // Each band of `Resolution::from_str` mapped to the corresponding
-    // bare-number string the Nyaa search pipeline expects. Pins both
-    // return-substitution mutations at line 1679 (the function-level
-    // replacement to `""` or `"xyzzy"`) and the Unknown→1080 default
-    // (line 1685).
     #[case::r480("480p", "480")]
     #[case::r576("576p", "576")]
     #[case::r720("720p", "720")]
@@ -4831,13 +4350,6 @@ mod tests {
 
     #[test]
     fn build_queries_mixed_returns_canonical_only_when_variants_empty() {
-        // Pin line 1627's `!variants.is_empty()` guard. With empty
-        // variants, the function MUST return the canonical query set
-        // unchanged. Mutating `delete !` would call
-        // `build_queries_from_aliases` with empty variants, which is
-        // a no-op (returns empty) but the extend would still happen —
-        // observationally identical, so this test pins the result
-        // shape only.
         let canonical = vec!["Show".to_string()];
         let variants: Vec<String> = vec![];
         let out = build_queries_mixed(&canonical, &variants, &SearchTarget::Episode(1), true);
@@ -4848,12 +4360,7 @@ mod tests {
 
     #[test]
     fn build_queries_mixed_includes_variant_queries_when_present() {
-        // Variants run collapsed=true regardless of the call-site's
-        // `collapsed` flag (so a 4-variant fan-out doesn't multiply
-        // the canonical 4-form sweep by 4 again). Pin both the
-        // canonical AND variant query presence so the function-level
-        // return-substitution mutations (`vec![]`, `vec!["xyzzy"]`,
-        // `vec![String::new()]`) at line 1626 all flip MISSED → CAUGHT.
+        // Variants run collapsed whatever the call site's flag.
         let canonical = vec!["Show".to_string()];
         let variants = vec!["Show 2".to_string()];
         let out = build_queries_mixed(&canonical, &variants, &SearchTarget::Single, false);
@@ -4868,12 +4375,6 @@ mod tests {
 
     #[test]
     fn collect_aliases_with_variants_returns_non_empty_combined_canonical_variants() {
-        // The mutation surface (12 substitutions of the 3-tuple
-        // return) all collapse to either an empty Vec, a single-
-        // entry-with-empty-string Vec, or a single-entry-with-"xyzzy"
-        // Vec. Asserting the function returns NON-empty content with
-        // recognizable substrings of the input AnimeDetail kills all
-        // 12 substitutions.
         let d = detail(
             1,
             "Sousou no Frieren",
@@ -4897,14 +4398,9 @@ mod tests {
                 "combined missing canonical alias {c:?}"
             );
         }
-        // Variants are derived from canonical sequel-numbering, so they
-        // may be empty for a one-shot title (no S2 / Part variants
-        // detected). Just assert the field exists with its own type.
+        // A title with no sequel marker has no variants.
         let _: Vec<String> = variants;
 
-        // Sanity: at least one alias contains a substring of the
-        // input title fields, so the substitution-to-"xyzzy" or
-        // empty-string would fail this check.
         assert!(
             canonical
                 .iter()
@@ -4987,7 +4483,7 @@ mod tests {
             &mut candidates,
         );
         apply_interactive_filter_and_push(
-            mk("[smol] Something Else Entirely", "cafebabe"),
+            mk("[G] Something Else Entirely", "cafebabe"),
             &ctx,
             &mut seen,
             &mut candidates,
@@ -5074,8 +4570,8 @@ mod episode_set_tests {
         }
     }
 
-    /// #303: under a split part's single reading a release labels one
-    /// wanted episode, never two (`- 07` used to read `E06-E07`).
+    /// Under a split part's single reading a release labels one wanted
+    /// episode, never two (`- 07` is not `E06-E07`).
     #[test]
     fn a_split_part_labels_each_release_with_one_episode() {
         use crate::services::numbering::{NumberingSetting, OffsetSource};
@@ -5084,10 +4580,10 @@ mod episode_set_tests {
         let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic);
         let releases = || {
             vec![
-                hit("[Erai-raws] Steel Ball Run - 06 (1080p)", 50, false),
-                hit("[Erai-raws] Steel Ball Run - 07 (1080p)", 50, false),
-                hit("[Erai-raws] Steel Ball Run - 08 (1080p)", 50, false),
-                hit("[Erai-raws] Steel Ball Run - 01 (1080p)", 50, false),
+                hit("[Group] Steel Ball Run - 06 (1080p)", 50, false),
+                hit("[Group] Steel Ball Run - 07 (1080p)", 50, false),
+                hit("[Group] Steel Ball Run - 08 (1080p)", 50, false),
+                hit("[Group] Steel Ball Run - 01 (1080p)", 50, false),
             ]
         };
         let hits = select_episode_set_hits(releases(), &wanted, sbr, &anchors);
@@ -5098,12 +4594,12 @@ mod episode_set_tests {
         assert_eq!(
             labels,
             vec![
-                ("[Erai-raws] Steel Ball Run - 06 (1080p)", vec![5]),
-                ("[Erai-raws] Steel Ball Run - 07 (1080p)", vec![6]),
-                ("[Erai-raws] Steel Ball Run - 08 (1080p)", vec![7]),
+                ("[Group] Steel Ball Run - 06 (1080p)", vec![5]),
+                ("[Group] Steel Ball Run - 07 (1080p)", vec![6]),
+                ("[Group] Steel Ball Run - 08 (1080p)", vec![7]),
             ]
         );
-        // A bare offset still reads both ways (#30).
+        // A bare offset still reads both ways.
         let either = select_episode_set_hits(releases(), &wanted, 1, &anchors);
         assert_eq!(either[1].episodes, vec![6, 7]);
     }
@@ -5116,7 +4612,7 @@ mod episode_set_tests {
     fn a_release_naming_no_episode_is_a_batch_in_an_episodes_list() {
         let mut found = vec![
             hit(
-                "[Arid] Death Note [Dual-Audio][BDRip 1280x720 x264 FLAC]",
+                "[Nep_Blanc] Death Note [1080p] [x265] [10Bit] [Dual Audio] [Subbed]",
                 0,
                 false,
             ),
@@ -5182,13 +4678,12 @@ mod episode_set_tests {
 
     #[test]
     fn a_title_ending_in_a_digit_with_a_revision_names_one_episode() {
-        // The loose release parser read `Chihayafuru 2 - 05v2` as the
-        // range 2-5 and offered episodes 2-4 a file that holds only 5.
+        // `Chihayafuru 2 - 05v2` is episode 5, not the range 2-5.
         let wanted: HashSet<i32> = [2, 3, 4, 5].into_iter().collect();
         let hits = select_episode_set_hits(
             vec![
-                hit("[HorribleSubs] Chihayafuru 2 - 05v2 [720p].mkv", 1, false),
-                hit("[HorribleSubs] Chihayafuru 2 - 5 [720p].mkv", 1, false),
+                hit("[Group] Chihayafuru 2 - 05v2 [720p].mkv", 1, false),
+                hit("[Group] Chihayafuru 2 - 5 [720p].mkv", 1, false),
                 hit("[Group] Show - OVA 02 (1080p).mkv", 1, false),
             ],
             &wanted,
@@ -5207,7 +4702,7 @@ mod episode_set_tests {
 
     #[test]
     fn a_bare_number_counts_only_after_the_series_name() {
-        // EternalAnimes' `_24_` is episode 24 of Dark Gathering (#296);
+        // EternalAnimes' `_24_` is episode 24 of Dark Gathering;
         // `Mob Psycho 100 (BD)` names no episode 100.
         let wanted: HashSet<i32> = [24, 100].into_iter().collect();
         let hits = select_episode_set_hits(
@@ -5348,8 +4843,8 @@ mod group_filter_tests {
 
     #[tokio::test]
     async fn a_mal_id_two_rows_share_is_not_guessed() {
-        // #292: AniList splits some MAL entries; which part a MAL-only
-        // detail is cannot be told, so neither row's overrides apply.
+        // AniList splits some MAL entries: which part a MAL-only detail is
+        // cannot be told, so neither row's overrides apply.
         let db = in_memory_pool().await;
         for (anilist_id, groups) in [(3306, "Judas"), (3307, "MTBB")] {
             let id = seed_series(&db, anilist_id, "Split Show").await;
@@ -5669,7 +5164,7 @@ mod one_episode_entry_tests {
             vec![related("PREQUEL", LWA_FILM), related("ALTERNATIVE", LWA_TV)],
         );
         let search = Search::of(&parade, &SearchTarget::Single, &[]);
-        let title = "[Commie] Little Witch Academia - The Enchanted Parade [BD 1080p AAC]";
+        let title = "[Group] Little Witch Academia - The Enchanted Parade [BD 1080p AAC]";
         assert!(search.takes(title), "{title}");
 
         // No namesake at all: the unnumbered BD is the film.

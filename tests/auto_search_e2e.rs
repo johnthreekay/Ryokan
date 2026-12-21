@@ -1,17 +1,9 @@
-//! Wiremock coverage for `services::auto_search::find_all_for_target`.
-//! The audit's largest single mutant cluster (~85 missed) lives in this
-//! function's branching logic — alias matching, sibling rejection,
-//! season filtering, SeaDex bypass, and the multi-phase query sweep.
-//! All of that runs through `nyaa::search` (the HTML page, which a
-//! person's searches read) or `nyaa::search_rss` (the RSS form, which the
-//! automatic ones read) against `RYOKAN_NYAA_API_BASE`, the env-var seam
-//! added in commit `c836649`.
-//!
-//! Each test stands up a minimal Nyaa-shaped wiremock and asserts the
-//! resulting `Vec<SearchResult>` matches the expected shape. Mirrors the
-//! `metadata_sync_e2e.rs` ENV_LOCK pattern so within-binary tests don't
-//! race on the process-wide env var; cross-binary isolation is handled
-//! by nextest's process-per-test default.
+//! Wiremock coverage for `services::auto_search::find_all_for_target` and
+//! the handlers above it: alias matching, sibling rejection, season
+//! filtering, the SeaDex bypass and the multi-phase query sweep. Nyaa is a
+//! wiremock behind `RYOKAN_NYAA_API_BASE`; a person's searches read its
+//! HTML page (`nyaa::search`), the automatic ones the RSS form
+//! (`nyaa::search_rss`). Tests here serialize on `ENV_LOCK`.
 
 use ryokan::AppState;
 use ryokan::models::config::Config;
@@ -24,17 +16,16 @@ use tokio::sync::Mutex;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Serialize within-binary tests on the RYOKAN_NYAA_API_BASE write so
-/// tokio's parallel scheduler can't race two tests on the same env var.
-/// Other test binaries get their own process under nextest, so cross-
-/// binary leakage is impossible.
+/// Serializes the tests here around the process-wide
+/// `RYOKAN_NYAA_API_BASE`. Under nextest each test has its own process
+/// anyway.
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 // ─── Nyaa fixture builders ───────────────────────────────────────
 
-/// Produce the RSS form of a Nyaa search (`?page=rss`) wrapping the
-/// given items, in Nyaa's shape: the channel has a title of its own,
-/// which is not a release. Fewer than 75 items → has_next stays false.
+/// The RSS form of a Nyaa search (`?page=rss`) wrapping `items_xml`. The
+/// channel's own title is not a release. Fewer than 75 items, so has_next
+/// stays false.
 fn nyaa_results_page(items_xml: &str) -> String {
     format!(
         r#"<rss xmlns:atom="http://www.w3.org/2005/Atom" xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0">
@@ -48,13 +39,9 @@ fn nyaa_results_page(items_xml: &str) -> String {
     )
 }
 
-/// One Nyaa RSS item with the fields the parser reads: the title, the
-/// `.torrent` (`link`), the `/view/` page (`guid`), the upload time,
-/// peers, downloads, the info hash, size and the trusted and remake
-/// flags.
-///
-/// `info_hash` is the 40-char hex string Nyaa prints; the parser builds
-/// the magnet from it, and its hash is the candidate's dedup key.
+/// One Nyaa RSS item with the fields the parser reads. `info_hash` is the
+/// 40-char hex Nyaa prints: the parser builds the magnet from it, and it is
+/// the candidate's dedup key.
 fn nyaa_row(info_hash: &str, view_id: u64, title: &str, size: &str, seeders: i32) -> String {
     let title = title
         .replace('&', "&amp;")
@@ -79,11 +66,9 @@ fn nyaa_row(info_hash: &str, view_id: u64, title: &str, size: &str, seeders: i32
     )
 }
 
-/// The HTML results page listing the items of `rss` (a page from
-/// `nyaa_results_page`): the table the scraper reads, eight `<td>` cells
-/// a row (category, name, links, size, date, seeders, leechers,
-/// downloads). A person's searches read this page, the automatic ones
-/// the RSS form.
+/// The HTML results page listing the items of `rss` (a
+/// `nyaa_results_page`): the table the scraper reads, eight `<td>` cells a
+/// row.
 fn html_results_page(rss: &str) -> String {
     let field = |item: &str, open: &str, close: &str| -> String {
         item.split_once(open)
@@ -139,9 +124,8 @@ fn asks_for_rss(request: &wiremock::Request) -> bool {
         .any(|(key, value)| key == "page" && value == "rss")
 }
 
-/// Nyaa's answer listing the items of an RSS page, in the form the
-/// search asked for: the RSS form for the automatic searches, the HTML
-/// page for a person's.
+/// Nyaa's answer for the items of an RSS page, in the form the request
+/// asked for: RSS for automatic searches, HTML for a person's.
 struct Listing(String);
 
 impl wiremock::Respond for Listing {
@@ -201,17 +185,14 @@ fn default_config() -> Config {
     }
 }
 
-/// Build the AppState scaffolding `find_all_for_target` reads from.
-/// No download client (the function doesn't dispatch grabs); empty
-/// indexers (Nyaa is the only source under test); empty CFs.
+/// The AppState `find_all_for_target` reads: no download client, no
+/// indexers (Nyaa is the only source), no CFs.
 async fn build_state() -> AppState {
     let db = in_memory_pool().await;
     build_test_app_state(db, None)
 }
 
-/// Set the Nyaa env-var seam to point at the wiremock server. Call
-/// inside a `let _gate = ENV_LOCK.lock().await;` block so concurrent
-/// tests don't race.
+/// Points the Nyaa seam at the wiremock. Hold `ENV_LOCK`.
 fn set_nyaa_base(uri: &str) {
     unsafe {
         std::env::set_var("RYOKAN_NYAA_API_BASE", uri);
@@ -224,9 +205,9 @@ fn unset_nyaa_base() {
     }
 }
 
-/// The metadata providers' bases, pointed at the wiremock server too: a
-/// search that adds a series starts its hydration, which would
-/// otherwise ask AniList itself. Under `ENV_LOCK`, like the Nyaa base.
+/// The metadata providers' bases, pointed at the wiremock too: a search
+/// that adds a series starts its hydration, which would otherwise ask
+/// AniList. Under `ENV_LOCK`.
 const PROVIDER_BASES: [&str; 3] = [
     "RYOKAN_ANILIST_API_BASE",
     "JIKAN_API_BASE",
@@ -253,9 +234,8 @@ fn unset_provider_bases() {
 
 #[tokio::test]
 async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
-    // Dogfood a3 #1 / a9. `nyaa::search` never looked at the status:
-    // a 5xx or 429 page has no result rows, so it parsed as an empty
-    // result and every caller reported "nothing found".
+    // A 5xx or 429 page has no result rows; it must not read as an empty result
+    // ("nothing found").
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -281,8 +261,8 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
         "the error keeps its prefix and names the status: {err}"
     );
 
-    // The collectors keep only the hits, so the list is still empty;
-    // the failure is on record for whoever has to explain that.
+    // The collectors keep only hits, so the list is still empty, but the
+    // failure is on record.
     let state = build_state().await;
     let detail = detail_for(1099, "Outage Show");
     let cfg = default_config();
@@ -303,8 +283,7 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
         .expect("the failed queries are on record");
     assert!(noted.contains("HTTP 500"), "{noted}");
 
-    // Nyaa answers again (with nothing): an empty list is now just an
-    // empty list.
+    // Nyaa answers again, with nothing: a plain empty list.
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/"))
@@ -335,7 +314,7 @@ fn two_release_page() -> String {
         nyaa_row(
             "1111111111111111111111111111111111111111",
             101,
-            "[SubsPlease] Wire Show - 05 (1080p) [ABCD1234].mkv",
+            "[GroupA] Wire Show - 05 (1080p) [ABCD1234].mkv",
             "1.4 GiB",
             50,
         ),
@@ -461,12 +440,10 @@ async fn a_nyaa_search_asks_for_gzip() {
 
 #[tokio::test]
 async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached() {
-    // The same outage at the handler, with Nyaa as the only source:
-    // the modal is told Nyaa could not be searched, an API caller gets
-    // the upstream error, and the empty list stays out of the 5-minute
-    // cache. The indexer half of this (and a source that fails beside
-    // one that answers) is in the handler tests, where no Nyaa seam is
-    // needed.
+    // The same outage at the handler, with Nyaa the only source: the modal says
+    // Nyaa could not be searched, an API caller gets the upstream error, and
+    // the empty list stays out of the 5-minute cache. The indexer half is in
+    // the handler tests.
     use axum::extract::{Path, Query, State};
     use ryokan::handlers::library::search::interactive_search_episode;
     use ryokan::services::interactive_search_cache::{self, Key};
@@ -563,10 +540,8 @@ async fn an_interactive_search_during_a_nyaa_outage_is_reported_and_not_cached()
 
 #[tokio::test]
 async fn find_all_for_target_returns_matching_release_from_nyaa() {
-    // Smallest happy-path case: one Nyaa row with a title that shares
-    // a token with the AL detail's title, episode number matches the
-    // search target. The function should return that row in the
-    // candidate list with score > 0.
+    // Smallest happy path: one row sharing the AL title's tokens, for the
+    // target episode, comes back with score > 0.
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
@@ -641,10 +616,8 @@ async fn find_all_for_target_returns_matching_release_from_nyaa() {
 
 #[tokio::test]
 async fn find_all_for_target_returns_empty_when_nyaa_returns_no_rows() {
-    // Pin the empty-results path: Nyaa returns a well-formed page with
-    // zero rows. find_all_for_target must return an empty Vec without
-    // panicking on the empty SeaDex / extended-aliases / group-queries
-    // fallback fan-out.
+    // A well-formed page with zero rows gives an empty Vec, with no panic in
+    // the SeaDex / extended-alias / group-query fallbacks.
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
@@ -682,9 +655,8 @@ async fn find_all_for_target_returns_empty_when_nyaa_returns_no_rows() {
 
 #[tokio::test]
 async fn find_all_for_target_filters_unrelated_titles_via_alias_match() {
-    // Pin the alias-match gate inside `apply_interactive_filter_and_push`.
-    // Two Nyaa rows: one matches the AL detail's tokens, one doesn't.
-    // Only the matching one survives the filter.
+    // The alias-match gate: of two rows, only the one matching the AL title's
+    // tokens survives.
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
@@ -728,9 +700,8 @@ async fn find_all_for_target_filters_unrelated_titles_via_alias_match() {
     )
     .await;
 
-    // The exact filter behavior depends on the alias-match threshold,
-    // but at minimum the matching row must be present and the unrelated
-    // one must not crowd out the matching one in the score ordering.
+    // At minimum the matching row is present, and the unrelated one doesn't
+    // outrank it.
     assert!(
         results.iter().any(|r| r.title.contains("Test Show")),
         "matching title must surface"
@@ -747,9 +718,8 @@ async fn find_all_for_target_filters_unrelated_titles_via_alias_match() {
 
 #[tokio::test]
 async fn find_all_for_target_drops_episode_mismatches_for_single_episode_targets() {
-    // SearchTarget::Episode(N) means we want episode N specifically;
-    // releases for other episodes (parsed from the title) get dropped
-    // unless they're batches. Pin that filter.
+    // `SearchTarget::Episode(N)` drops releases for other episodes unless
+    // they're batches.
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
@@ -807,19 +777,10 @@ async fn find_all_for_target_drops_episode_mismatches_for_single_episode_targets
 
 #[tokio::test]
 async fn find_all_for_target_runs_group_query_pass_when_preferred_groups_configured() {
-    // Pin the group-queries branch at line 206:
-    //   `if !preferred_groups.is_empty() && series_ctx.restrict_user.is_empty()`
-    //
-    // The first query pass uses canonical title aliases. When
-    // `preferred_groups` is set AND no uploader restriction is active,
-    // a SECOND pass runs prefixing each query with the group name
-    // ("SubsPlease Test Show 01" etc.). Mutating the `&&` to `||` or
-    // dropping the negation on either side would change which pass
-    // fires. Pin by counting Nyaa requests: at minimum two (canonical
-    // queries + group-prefixed queries).
-    //
-    // Easier to assert the request COUNT than the query contents,
-    // since Ryokan's query-shape variants are tested separately.
+    // With `preferred_groups` set and no uploader restriction, a second pass
+    // prefixes each query with the group name ("SubsPlease Test Show 01").
+    // Counted by Nyaa requests rather than query contents, which are tested
+    // elsewhere.
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
@@ -828,15 +789,12 @@ async fn find_all_for_target_runs_group_query_pass_when_preferred_groups_configu
         .respond_with(Listing(nyaa_results_page(&nyaa_row(
             "6666666666666666666666666666666666666666",
             400,
-            "[SubsPlease] Test Show - 02 (1080p) [WEB].mkv",
+            "[Group] Test Show - 02 (1080p) [WEB].mkv",
             "1.0 GiB",
             40,
         ))))
-        // .expect(1..) means "at least one call." Without group queries,
-        // the canonical pass alone would generate ~4 queries (build_
-        // queries_from_aliases per alias × 4 query-shape variants).
-        // With group queries, that count increases. We just want > 1
-        // distinct hits to confirm the group pass also fires.
+        // The canonical pass alone varies in count; at least two hits shows the
+        // group pass fired too.
         .expect(2..)
         .mount(&server)
         .await;
@@ -860,46 +818,26 @@ async fn find_all_for_target_runs_group_query_pass_when_preferred_groups_configu
     )
     .await;
 
-    // The .expect(2..) on the mount above is the assertion; it fails
-    // at server-drop if the call count is below the threshold.
-
     unset_nyaa_base();
 }
 
 #[tokio::test]
 async fn find_all_for_target_skips_group_pass_when_restrict_user_active() {
-    // Symmetric pin for the second clause of line 206's `&&`. When
-    // `restrict_user` is non-empty, the group-prefixed query pass
-    // skips entirely (the comment in the function explains why:
-    // `?u=<name>` already scopes to one uploader, so a group prefix
-    // is a no-op narrow).
-    //
-    // Distinct from the previous test by setting restrict_to_uploader
-    // and asserting the request count stays at the canonical-pass
-    // baseline. Without the gate, the group pass would run on top
-    // of the canonical pass and the count would jump.
-    //
-    // Hard to assert "no second pass fired" with a strict count
-    // because canonical-pass fan-out is itself variable. Instead,
-    // assert the user-scoped path was hit: every query goes to
-    // `/user/<name>` rather than `/`.
+    // With `restrict_to_uploader` set the group pass is skipped (`?u=<name>`
+    // already scopes to one uploader). The canonical pass's request count
+    // varies, so this asserts every query goes to `/user/<name>` and none
+    // carries a group prefix.
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
-    // Fail any request to bare `/` — every request must go through
-    // the /user/Trusted scope.
     Mock::given(method("GET"))
         .and(path("/"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
         .expect(0)
         .mount(&server)
         .await;
-    // Also fail any request whose query string has the group prefix.
-    // build_group_queries produces "<Group> <alias> - <ep>" and
-    // "<Group> <alias> <ep>". With original code these never fire
-    // because the gate at line 206 short-circuits when restrict_user
-    // is set. Mutating `&&` to `||` would let the group pass fire
-    // anyway → these query params would land. .expect(0) catches it.
+    // No query may carry the group prefix (`<Group> <alias> - <ep>` or `<Group>
+    // <alias> <ep>`).
     Mock::given(method("GET"))
         .and(query_param("q", "Trusted Test Show 04"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
@@ -948,19 +886,12 @@ async fn find_all_for_target_skips_group_pass_when_restrict_user_active() {
     unset_nyaa_base();
 }
 
-/// Seed the franchise-alias data path that `find_all_for_target`'s
-/// absolute-offset gate at line 229 walks. Three pieces of state:
-///
-///   1. `series.cumulative_prior_episodes = N` so resolve_search_overrides
-///      produces `absolute_offset = N`.
-///   2. A `provider_relations_cache` PREQUEL row from the series's
-///      anilist_id back to a synthetic root.
-///   3. A `provider_metadata_cache` row for that root carrying
-///      title_romaji in its detail_json.
-///
-/// `resolve_franchise_aliases` joins the two cache tables and returns
-/// the root's title slot, which then drives the franchise-pass query
-/// fan-out.
+/// Seeds the franchise-alias path for the absolute-offset pass:
+/// `series.cumulative_prior_episodes = N` (so `absolute_offset = N`), a
+/// `provider_relations_cache` PREQUEL row to a synthetic root, and a
+/// `provider_metadata_cache` row giving that root's `title_romaji`.
+/// `resolve_franchise_aliases` joins the two caches and returns the root's
+/// title.
 async fn seed_franchise_chain(
     db: &sqlx::SqlitePool,
     series_anilist_id: i64,
@@ -1025,39 +956,21 @@ async fn seed_franchise_chain(
 
 #[tokio::test]
 async fn find_all_for_target_runs_franchise_pass_when_absolute_offset_set() {
-    // Pin the franchise-alias / absolute-offset query pass at lines
-    // 227-259. With `absolute_offset = 47` and franchise_aliases =
-    // ["Test Franchise"], the third pass runs queries against
-    // `<franchise_root> <ep+offset>` ("Test Franchise 56" for ep=9
-    // and offset=47). Catches several distinct mutants:
-    //
-    //   * Line 229 `> with ==` / `<` on `absolute_offset > 0`: gate
-    //     fails, no franchise queries, .expect(1..) on the franchise
-    //     query fails.
-    //   * Line 230 `delete !` on `!franchise_aliases.is_empty()`:
-    //     same observable failure.
-    //   * Line 244 `delete field aliases` (struct-spread mutation):
-    //     franchise_ctx.aliases falls back to canonical via spread,
-    //     so the franchise queries use `Test Show` aliases instead
-    //     of `Test Franchise`. The .expect(0) on
-    //     `q="Test Show 56"` catches it.
-    //   * Line 246 `delete field target`: franchise_ctx.target falls
-    //     back to canonical `Episode(9)`, so queries get "9" not
-    //     "56". The .expect(0) on `q="Test Franchise 9"` catches it.
+    // The franchise pass: with `absolute_offset = 47` and franchise alias "Test
+    // Franchise", episode 9 is searched as "Test Franchise 56". The
+    // `.expect(0)` mocks catch a pass run with the canonical aliases ("Test
+    // Show 56") or the relative target ("Test Franchise 9").
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
-    // Franchise pass fires with the franchise root title + absolute
-    // target (9 + 47 = 56). build_queries_from_aliases produces
-    // "<alias> <ep:02>" and "<alias> - <ep:02>" non-collapsed.
+    // Franchise root title with the absolute number (9 + 47).
     Mock::given(method("GET"))
         .and(query_param("q", "Test Franchise 56"))
         .respond_with(Listing(nyaa_results_page("")))
         .expect(1..)
         .mount(&server)
         .await;
-    // Mutations 244 and 246 would route the franchise pass through
-    // wrong aliases or wrong target. Both shapes must NOT fire.
+    // Wrong aliases or wrong target must not be asked.
     Mock::given(method("GET"))
         .and(query_param("q", "Test Show 56"))
         .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
@@ -1070,10 +983,7 @@ async fn find_all_for_target_runs_franchise_pass_when_absolute_offset_set() {
         .expect(0)
         .mount(&server)
         .await;
-    // Catch-all for canonical-pass queries against `Test Show`. The
-    // canonical pass fires with the relative target (9), so queries
-    // include "Test Show 09" / "Test Show - 09" / etc. Return empty
-    // bodies; we don't care about their content for this test.
+    // Canonical-pass queries ("Test Show 09" and variants): empty bodies.
     Mock::given(method("GET"))
         .and(path("/"))
         .respond_with(Listing(nyaa_results_page("")))
@@ -1108,22 +1018,15 @@ async fn find_all_for_target_runs_franchise_pass_when_absolute_offset_set() {
     )
     .await;
 
-    // Expectations on the wiremock mocks fire at server-drop. If the
-    // franchise pass didn't run with the right aliases + target, one
-    // of the .expect(N) constraints will panic.
+    // The `.expect(N)` constraints are checked at server drop.
 
     unset_nyaa_base();
 }
 
 #[tokio::test]
 async fn find_all_for_target_dedups_same_info_hash_across_query_passes() {
-    // The query sweep fans out across multiple title aliases. If two
-    // queries surface the SAME info_hash, the dedup map under
-    // `apply_interactive_filter_and_push` must collapse them to one
-    // entry per (source_tag, info_hash) pair. Set up a wiremock that
-    // returns the same row regardless of query — at least two queries
-    // will hit it (canonical + variant) but the result list must not
-    // double-count.
+    // Several queries returning the same info_hash collapse to one entry per
+    // (source_tag, info_hash).
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
@@ -1193,14 +1096,12 @@ impl wiremock::Respond for Timed {
 
 #[tokio::test]
 async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
-    // Each half of a query phase used to wait for the other: the
-    // indexers were asked only once every Nyaa answer was in. Nyaa
-    // answers after `NYAA_DELAY` here, so an indexer request that
-    // arrives sooner than that after the first Nyaa request was sent
-    // while Nyaa was still answering. Both the interactive collector
-    // (`find_all_for_target`) and the automatic one
-    // (`find_best_for_target`) are checked, and both sources' releases
-    // still come back.
+    // Nyaa and the indexers are asked in parallel within a query phase. Nyaa
+    // answers after `NYAA_DELAY`, so an indexer request arriving sooner than
+    // that after the first Nyaa request was sent while Nyaa was still
+    // answering. Checked for both the interactive (`find_all_for_target`) and
+    // automatic (`find_best_for_target`) collectors, with both sources'
+    // releases coming back.
     use ryokan::services::auto_search::find_best_for_target;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1353,17 +1254,12 @@ async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
 
 // ─── Handler-level coverage ──────────────────────────────────────
 //
-// Everything above tests the `find_all_for_target` service entry
-// point. The HTTP handler `auto_search_episode` sits one layer up:
-// it resolves the series context, builds the SearchTarget,
-// dispatches via `run_auto_search_targets_with_upgrades` (which
-// calls find_best_for_target then dispatches the winning result
-// to a configured `DownloadClient`), and persists a grab row. The
-// full-stack happy path requires (a) cache-seeded metadata so the
-// resolver doesn't hit AL, (b) Nyaa wiremock returning a matching
-// release, (c) a recording DownloadClient in the pool's torrent
-// default slot. Pre-this-test handlers/library/search/auto_search.rs
-// was 5% covered.
+// The `auto_search_episode` handler resolves the series context, builds the
+// SearchTarget, runs `run_auto_search_targets_with_upgrades` (which picks
+// with `find_best_for_target` and dispatches to a `DownloadClient`) and
+// records a grab row. The happy path needs cache-seeded metadata (no AL), a
+// Nyaa wiremock with a matching release, and a recording client as the
+// torrent default.
 
 use async_trait::async_trait;
 use ryokan::DownloadClientPool;
@@ -1373,8 +1269,8 @@ use ryokan::services::download_client::{
 };
 use std::sync::Mutex as StdMutex;
 
-/// Recording mock that captures `add_torrent_returning_id` calls
-/// and reports them via `add_calls()`. Other trait methods no-op.
+/// Records `add_torrent_returning_id` calls for `add_calls()`. Other
+/// methods no-op.
 struct AutoSearchRecordingClient {
     add_calls: StdMutex<Vec<(String, String)>>, // (url, info_hash)
     /// Info hashes whose add is answered with an error.
@@ -1450,9 +1346,8 @@ impl DownloadClient for AutoSearchRecordingClient {
     }
 }
 
-/// Install a `DownloadClientPool` carrying one default-torrent
-/// recording client at id 1. Returns the Arc so the test can read
-/// `add_calls()` after the handler runs.
+/// Installs one recording client at id 1 as the torrent default and returns
+/// it.
 async fn install_recording_default_torrent_client(
     state: &AppState,
 ) -> std::sync::Arc<AutoSearchRecordingClient> {
@@ -1469,16 +1364,14 @@ async fn install_recording_default_torrent_client(
     client
 }
 
-/// Cache-seeded series + AnimeDetail for `request_id = anilist_id`.
-/// resolve_series_context will short-circuit on the metadata cache
-/// and never hit AL.
+/// Seeds a series and its AnimeDetail in the metadata cache, so
+/// `resolve_series_context` never asks AL.
 async fn seed_series_with_cache(state: &AppState, anilist_id: i64, title: &str) -> i64 {
     let series_id = ryokan::test_support::seed_series(&state.db, anilist_id, title).await;
     let detail = detail_for(anilist_id, title);
-    // The row says what its entry says, as a refreshed row does. A
-    // series search gives every episode with no monitor row the one its
-    // mode says, and with no status the default mode cannot tell that
-    // nothing of a finished series is still ahead.
+    // The row carries its entry's status, as a refreshed row does: with no
+    // status the default mode can't tell that nothing of a finished series is
+    // still ahead.
     sqlx::query("UPDATE series SET status = ? WHERE id = ?")
         .bind(&detail.status)
         .bind(series_id)
@@ -1493,15 +1386,9 @@ async fn seed_series_with_cache(state: &AppState, anilist_id: i64, title: &str) 
 
 #[tokio::test]
 async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
-    // Full happy path: cache-seeded series, Nyaa wiremock returning
-    // a single matching release, recording torrent default in the
-    // pool. Handler resolves context, find_best_for_target picks
-    // the only candidate, dispatch routes through Nyaa's
-    // client_for_nyaa fallback to the torrent default, the
-    // grabbed_torrents row + episode_quality_tags row land, and
-    // the AutoSearchReport.grabbed list carries one entry. Pins
-    // the entire HTTP entry point on auto_search.rs which had no
-    // direct end-to-end coverage before this test.
+    // Full happy path: the handler picks the only candidate, dispatches it to
+    // the torrent default (via `client_for_nyaa`), writes the grab row and the
+    // quality tag, and reports one grab.
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
@@ -1542,15 +1429,12 @@ async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
         "grabbed entry must reference the seeded title"
     );
 
-    // Recording client saw exactly one add call.
     let calls = client.add_calls();
     assert_eq!(calls.len(), 1, "exactly one add_torrent call expected");
-    // qBit-shape add: url is the magnet, hash is the precomputed v1
-    // infohash from the magnet xt parse.
+    // The url is the magnet, the hash its v1 infohash.
     assert!(calls[0].0.starts_with("magnet:?xt="));
     assert!(calls[0].1.starts_with("fedcba9876543210"));
 
-    // grabbed_torrents row landed for the right series + episode.
     let row: (i64, String, String) = sqlx::query_as(
         "SELECT series_id, episode_numbers, hash FROM grabbed_torrents WHERE torrent_name LIKE ?",
     )
@@ -1561,7 +1445,6 @@ async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
     assert_eq!(row.1, "[3]");
     assert!(row.2.starts_with("fedcba9876543210"));
 
-    // Per-episode quality tag written.
     let tag_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ? AND episode_number = ?",
     )
@@ -1577,11 +1460,7 @@ async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
 
 #[tokio::test]
 async fn auto_search_episode_handler_returns_empty_grabbed_when_nyaa_has_no_results() {
-    // No matching rows in Nyaa -> find_best_for_target returns None
-    // -> the per-target arm pushes a "skipped" entry and returns an
-    // AutoSearchReport with grabbed.len() == 0. Pins the no-results
-    // path so a refactor that fabricated synthetic results on miss
-    // wouldn't ship.
+    // No matching rows: the target is reported skipped and nothing is grabbed.
     let _gate = ENV_LOCK.lock().await;
 
     let server = MockServer::start().await;
@@ -1625,22 +1504,14 @@ async fn auto_search_episode_handler_returns_empty_grabbed_when_nyaa_has_no_resu
 
 #[tokio::test]
 async fn auto_search_episode_handler_returns_400_when_no_download_client_configured() {
-    // The up-front guard at run_auto_search_targets_with_upgrades:274
-    // returns 400 with "Download client not configured" when
-    // default_download_client() is None — fail fast rather than
-    // wasting a Nyaa round trip on a setup the user can't act on.
-    // The error surfaces from the spawned task back through the
-    // handler's awaiter. No Nyaa wiremock needed.
+    // With no download client the handler answers 400 "Download client not
+    // configured" before any Nyaa request.
     let _gate = ENV_LOCK.lock().await;
-    // Even though no Nyaa traffic is expected, guarantee no leaked
-    // env var from a prior failing test.
     unset_nyaa_base();
 
     let anilist_id: i64 = 9003;
     let state = build_state().await;
     let _series_id = seed_series_with_cache(&state, anilist_id, "No Client Show").await;
-    // Deliberately do NOT install a download client pool — the
-    // default state has an empty pool.
 
     let result = auto_search_episode(
         axum::extract::State(state),
@@ -1775,9 +1646,8 @@ async fn auto_search_episode_handler_skips_fuzzy_only_candidate_and_says_why() {
     )
     .await;
     let axum::response::Json(report) = result.expect("auto-search must succeed");
-    // The same words in a different order is a fuzzy match, and the
-    // automatic path no longer takes those: nothing is grabbed, and the
-    // report says what it saw and what to do about it.
+    // A reordered title is a fuzzy match, which the automatic path doesn't
+    // take: nothing is grabbed, and the report says what it saw and what to do.
     assert!(
         report.grabbed.is_empty(),
         "a fuzzy-only pool must not grab automatically; report={report:?}"
@@ -2040,9 +1910,8 @@ async fn auto_search_episode_makes_no_add_call_when_only_candidate_is_blockliste
 
 // ─── Misgrab re-search ───────────────────────────────────────────
 
-/// Poll the recording client until it has seen an add call or the
-/// budget runs out. The re-search runs as a detached task after the
-/// sweep returns, so the test has to wait for it.
+/// Polls the recording client until it has seen `n` add calls or the budget
+/// runs out. The re-search runs detached after the sweep returns.
 async fn wait_for_add_calls(
     client: &AutoSearchRecordingClient,
     want: usize,
@@ -2136,9 +2005,8 @@ fn research_results_page() -> String {
 async fn misgrab_sweep_re_searches_a_single_episode_and_grabs_the_next_candidate() {
     let _gate = ENV_LOCK.lock().await;
 
-    // The condemned release still tops the Nyaa page on seeders; the
-    // re-search must skip it (it is blocklisted by the remediation)
-    // and take the runner-up for the same slot.
+    // The condemned release still tops the page on seeders; the re-search skips
+    // it (blocklisted by the remediation) and takes the runner-up.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
@@ -2346,8 +2214,7 @@ async fn misgrab_sweep_stops_re_searching_after_the_loop_breaker() {
         "the loop breaker logs why\n{}",
         dump_logs(&state.db).await
     );
-    // Give a stray re-search every chance to show up before asserting
-    // it never did.
+    // Leave a stray re-search time to show up.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
         client.add_calls().is_empty(),
@@ -2369,11 +2236,9 @@ async fn misgrab_sweep_stops_re_searching_after_the_loop_breaker() {
 async fn alternate_title_drives_the_queries_and_counts_as_exact() {
     let _gate = ENV_LOCK.lock().await;
 
-    // The only release on offer names the show the way one group does,
-    // not the way AniList does. With that name on the series row as an
-    // alternate title, the search must ask Nyaa for it (a query that
-    // carries the alternate name) and take the release as an exact
-    // match, cache or no cache.
+    // The only release names the show as one group does, not as AniList does.
+    // With that name as an alternate title, the search asks Nyaa for it and
+    // takes the release as an exact match.
     let server = MockServer::start().await;
     let html = nyaa_results_page(&nyaa_row(
         "dddddddddddddddddddddddddddddddddddddddd",
@@ -2423,7 +2288,6 @@ async fn alternate_title_drives_the_queries_and_counts_as_exact() {
     assert_eq!(calls.len(), 1);
     assert!(calls[0].1.starts_with("dddddddd"));
 
-    // The alternate title was asked for by name, as a primary query.
     let asked: Vec<String> = server
         .received_requests()
         .await
@@ -2728,9 +2592,8 @@ async fn start_wanted_search(state: &AppState, series_ids: [i64; 2]) {
 
 #[tokio::test]
 async fn wanted_search_stops_at_the_first_series_the_client_could_not_take() {
-    // The client answered the check before the first series, then
-    // could not be reached. Before, every later series was searched
-    // in full and failed the same way.
+    // The client answered the check before the first series, then could not be
+    // reached: the later series are not searched.
     let _gate = ENV_LOCK.lock().await;
     let (server, state, ids, client) = wanted_search_fixture(1, 1..).await;
     start_wanted_search(&state, ids).await;
@@ -2797,10 +2660,10 @@ async fn received_queries(server: &MockServer) -> Vec<String> {
 
 #[tokio::test]
 async fn an_untracked_series_page_searches_by_its_anilist_id() {
-    // `/series/1?by=anilist` is Research Show's page while it is not in
-    // the library; the decoy holds internal id 1. The page's searches
-    // post the AniList id with `by=anilist`; read as an internal id it
-    // searched the decoy.
+    // `/series/1?by=anilist` is Research Show's page while it is outside the
+    // library, and the decoy holds internal id 1. The page's searches post the
+    // AniList id with `by=anilist`; read as an internal id they would search
+    // the decoy.
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -2902,11 +2765,8 @@ async fn search_untracked_research_show(
 
 #[tokio::test]
 async fn a_search_of_a_series_outside_the_library_adds_it_when_it_grabs() {
-    // f24: the toolbar search on the page of a series that is not in the
-    // library sent its picks to the client and recorded nothing: no
-    // series, no grab row, no tags. The downloads finished in the client
-    // and were never imported, and the page went on showing every
-    // episode Missing beside "Add to library".
+    // The toolbar search on the page of a series outside the library adds the
+    // series and records the grab, so the download is imported.
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
     let (state, client) = untracked_research_show(&server).await;
@@ -2972,10 +2832,9 @@ async fn a_bare_id_with_no_library_row_adds_no_series() {
 
 #[tokio::test]
 async fn a_removed_series_id_searches_no_other_series() {
-    // Review note: a page left open on a removed series. Its library id
-    // is another library series' AniList id (One Piece is 21), and the
-    // series search looked it up as one after the resolver had refused
-    // to: releases of a show nobody asked about were grabbed.
+    // A page left open on a removed series: its library id is another library
+    // series' AniList id (One Piece is 21), and the series search must not look
+    // it up as one.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[("[Grp] Classic Show - 03 (1080p) [WEB].mkv", 0x8921)]).await;
     let state = build_state().await;
@@ -3108,13 +2967,13 @@ async fn interactive_batch_list_offers_unnumbered_packs_and_the_auto_grab_does_n
 
     let server = MockServer::start().await;
     let rows = [
-        (1, "[UTW] Test Show [BD][h264-720p AC3]"),
+        (1, "[Grp] Test Show [BD][h264-720p AC3]"),
         (2, "[Group] Test Show (01-12) [BD 1080p]"),
         (3, "[Group] Test Show - 05 (1080p) [WEB].mkv"),
         (4, "[Group] Test Show The Movie [BD 1080p]"),
-        (5, "[UTW] Test Show Another Story [BD][h264-720p AC3]"),
+        (5, "[Grp] Test Show Another Story [BD][h264-720p AC3]"),
         // A remake's year: the series aired in 2024.
-        (6, "[UTW] Test Show (2009) [BD][h264-720p AC3]"),
+        (6, "[Grp] Test Show (2009) [BD][h264-720p AC3]"),
     ]
     .iter()
     .map(|(n, title)| nyaa_row(&format!("{n:040x}"), 9000 + n, title, "8.0 GiB", 20))
@@ -3154,7 +3013,7 @@ async fn interactive_batch_list_offers_unnumbered_packs_and_the_auto_grab_does_n
         titles(BatchList::Interactive).await,
         vec![
             "[Group] Test Show (01-12) [BD 1080p]".to_string(),
-            "[UTW] Test Show [BD][h264-720p AC3]".to_string(),
+            "[Grp] Test Show [BD][h264-720p AC3]".to_string(),
         ]
     );
     assert_eq!(
@@ -3167,10 +3026,8 @@ async fn interactive_batch_list_offers_unnumbered_packs_and_the_auto_grab_does_n
 
 #[tokio::test]
 async fn a_queued_pack_skips_only_the_episodes_it_covers() {
-    // Issue #300: a pack found for an early target ended the whole
-    // series search ("Season pack queued; stopping episode search"),
-    // so an episode the pack does not hold was never searched. The
-    // pack now skips the targets it covers and the rest still run.
+    // A pack found for an early target doesn't end the series search: it skips
+    // the targets it covers and the rest still run.
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
     let rows = [
@@ -3208,9 +3065,9 @@ async fn a_queued_pack_skips_only_the_episodes_it_covers() {
     let anilist_id: i64 = 9300;
     let state = build_state().await;
     let series_id = seed_series_with_cache(&state, anilist_id, "Pack Show").await;
-    // Episodes 1, 2 and 5 are on disk below the cutoff, so they are
-    // upgrade targets, searched after the missing episode 6; an
-    // upgrade target takes a pack (the issue's case).
+    // Episodes 1, 2 and 5 are on disk below the cutoff, so they are upgrade
+    // targets, searched after the missing episode 6. An upgrade target takes a
+    // pack.
     let media_root = tempfile::tempdir().unwrap();
     let folder = media_root.path().join("Pack Show");
     std::fs::create_dir_all(&folder).unwrap();
@@ -3255,7 +3112,7 @@ async fn a_queued_pack_skips_only_the_episodes_it_covers() {
         [
             "[Group] Pack Show - 06 (1080p) [WEB].mkv",
             "[Group] Pack Show - 01-03 [BD 1080p]",
-            // Searched after the pack: it used to end the search here.
+            // Searched after the pack.
             "[Group] Pack Show - 05 [BD 1080p].mkv",
         ],
         "{report:?}\n{}",
@@ -3325,7 +3182,7 @@ async fn auto_search_episode_handler_skips_a_release_another_entry_fits_better()
     let html = nyaa_results_page(&nyaa_row(
         "1212121212121212121212121212121212121212",
         99201,
-        "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p) [ABCD1234].mkv",
+        "[Group] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p) [ABCD1234].mkv",
         "1.4 GiB",
         200,
     ));
@@ -3382,7 +3239,7 @@ async fn search_hxh_2011_episode_3(track_1999: bool) -> (Vec<String>, usize) {
     let html = nyaa_results_page(&nyaa_row(
         "3434343434343434343434343434343434343434",
         99301,
-        "[DP] Hunter x Hunter - 003 [Multi Subs][BDRip][1080p]",
+        "[DP] Hunter x Hunter - 003 [Multi Subs][Tri Audio][BDRip][1080p][Hi10][FLAC/EAC3]",
         "1.4 GiB",
         200,
     ));
@@ -3455,15 +3312,13 @@ async fn auto_search_skips_a_release_another_tracked_series_fits_as_well() {
 async fn auto_search_episode_handler_takes_the_sequels_absolute_number_with_the_franchise_loaded() {
     let _gate = ENV_LOCK.lock().await;
 
-    // The same franchise from the sequel's side: `Jujutsu Kaisen - 18`
-    // is past the first season's twelve, so it is the sequel's sixth,
-    // and identify keeps it (the old franchise pass ran with no sibling
-    // guard at all to let these through).
+    // From the sequel's side: `Jujutsu Kaisen - 18` is past the first season's
+    // twelve, so it is the sequel's sixth, and identify keeps it.
     let server = MockServer::start().await;
     let html = nyaa_results_page(&nyaa_row(
         "3434343434343434343434343434343434343434",
         99202,
-        "[SubsPlease] Jujutsu Kaisen - 18 (1080p) [ABCD1234].mkv",
+        "[Group] Jujutsu Kaisen - 18 (1080p) [ABCD1234].mkv",
         "1.4 GiB",
         200,
     ));
@@ -3551,16 +3406,16 @@ async fn seed_relatives_in_caches(
 async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() {
     let _gate = ENV_LOCK.lock().await;
 
-    // For the 2001 series: its own release, the 2019 remake's (the year
-    // fits only the remake: kept, labeled, scored below), and a sequel
-    // named by its subtitle (dropped, as the sibling guard did).
+    // For the 2001 series: its own release, the 2019 remake's (the year fits
+    // only the remake: kept, labeled, scored below), and a sequel named by its
+    // subtitle (dropped).
     let server = MockServer::start().await;
     let html = nyaa_results_page(&format!(
         "{}{}{}",
         nyaa_row(
             "5656565656565656565656565656565656565656",
             99301,
-            "[Leopard-Raws] Fruits Basket (2019) - 05 (TX 1280x720 x264 AAC).mp4",
+            "[Group] Fruits Basket (2019) - 05 (TX 1280x720 x264 AAC).mp4",
             "400 MiB",
             300,
         ),
@@ -3620,7 +3475,10 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
         titles[0].starts_with("[Group] Fruits Basket - 05"),
         "{titles:?}"
     );
-    assert!(titles[1].starts_with("[Leopard-Raws]"), "{titles:?}");
+    assert!(
+        titles[1].starts_with("[Group] Fruits Basket (2019) - 05"),
+        "{titles:?}"
+    );
     let rival = results[1]
         .match_provenance
         .as_ref()
@@ -3639,11 +3497,10 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
     unset_nyaa_base();
 }
 
-/// #303: a split part (Steel Ball Run 2nd - 3rd STAGE, offset 1 from 1st
-/// STAGE, absolute only) queries the number its releases carry, and the
-/// list keeps only the release that is really the episode. Every pass
-/// that names an episode has to use it: `Steel Ball Run 06` would fetch
-/// episode 5's release, and episode 6's would never be on the page.
+/// A split part (Steel Ball Run 2nd - 3rd STAGE, offset 1 from 1st STAGE,
+/// absolute only) queries the number its releases carry, and the list keeps
+/// only the release that is really the episode. Every pass that names an
+/// episode uses it: `Steel Ball Run 06` would fetch episode 5's release.
 #[tokio::test]
 async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
     let _gate = ENV_LOCK.lock().await;
@@ -3652,14 +3509,14 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
         nyaa_row(
             "1111111111111111111111111111111111111111",
             7007,
-            "[Erai-raws] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]",
+            "[Group] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]",
             "1.3 GiB",
             50,
         ),
         nyaa_row(
             "2222222222222222222222222222222222222222",
             6006,
-            "[Erai-raws] Steel Ball Run - 06 [1080p NF WEB-DL AVC AAC]",
+            "[Group] Steel Ball Run - 06 [1080p NF WEB-DL AVC AAC]",
             "1.3 GiB",
             50,
         ),
@@ -3711,14 +3568,14 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
     let titles: Vec<&str> = results.iter().map(|r| r.title.as_str()).collect();
     assert_eq!(
         titles,
-        vec!["[Erai-raws] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]"],
+        vec!["[Group] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]"],
         "{titles:?}"
     );
 
     unset_nyaa_base();
 }
 
-// ─── #330: the release group filter ─────────────────────────────
+// ─── The release group filter ───────────────────────────────────
 
 /// Two releases of episode 3: `[Other]` with far more seeders (it scores
 /// higher with no group preference), `[Group]` with one.
@@ -3883,9 +3740,8 @@ async fn mock_every_query(
 
 #[tokio::test]
 async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
-    // The BD probe runs only when no BluRay candidate was found. An
-    // unlisted group's BluRay used to count, so the probe that finds the
-    // allowed group's BluRay never ran.
+    // The BD probe runs only when no BluRay candidate was found, and an
+    // unlisted group's BluRay doesn't count as one.
     let _gate = ENV_LOCK.lock().await;
     let (server, state) = mock_every_query(
         &nyaa_row(
@@ -3897,7 +3753,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
         ),
         3310,
         "Probe Show",
-        "Judas",
+        "Group",
     )
     .await;
     Mock::given(method("GET"))
@@ -3907,7 +3763,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
             ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
                 "d330d330d330d330d330d330d330d330d330d330",
                 341,
-                "[Judas] Probe Show - 03 (BluRay 1080p).mkv",
+                "[Group] Probe Show - 03 (BluRay 1080p).mkv",
                 "1.0 GiB",
                 5,
             ))),
@@ -3937,7 +3793,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
     .await;
     assert_eq!(
         best.map(|b| b.group).as_deref(),
-        Some("Judas"),
+        Some("Group"),
         "the probe ran and found the allowed group's BluRay"
     );
     unset_nyaa_base();
@@ -4056,11 +3912,9 @@ fn torznab_feed(title: &str, info_hash: &str) -> String {
 
 #[tokio::test]
 async fn a_series_search_takes_no_upgrade_from_a_private_tracker_unless_the_series_allows_it() {
-    // The series' "Upgrades from private trackers" box was read by the
-    // daily upgrade search alone. The series page's search and the
-    // Wanted page's reach the same on-disk episodes through this
-    // handler, and replaced a file with a private tracker's release
-    // whatever the box said.
+    // The series' "Upgrades from private trackers" box governs every upgrade
+    // search, not just the daily sweep: the series page's and Wanted's searches
+    // reach the same on-disk episodes through this handler.
     let _gate = ENV_LOCK.lock().await;
     // Nyaa has nothing; the tracker has a BluRay of episode 1.
     let nyaa = MockServer::start().await;
@@ -4240,10 +4094,9 @@ async fn search_episodes_3_and_4(
 
 #[tokio::test]
 async fn one_memo_sends_each_bd_probe_query_once_for_the_series() {
-    // The BD probe never names the episode, so every target of a series
-    // sent the same probe queries: twice here, 13 times for a 13-episode
-    // upgrade sweep. A memo the targets share sends each once, to Nyaa
-    // and to the indexers.
+    // The BD probe never names the episode, so every target of a series would
+    // send the same probe queries (13 times for a 13-episode upgrade sweep). A
+    // memo the targets share sends each once, to Nyaa and to the indexers.
     use std::sync::Arc;
     let _gate = ENV_LOCK.lock().await;
     let nyaa = MockServer::start().await;
@@ -4850,9 +4703,9 @@ async fn search_series(
 
 #[tokio::test]
 async fn a_series_search_takes_no_pack_over_a_pinned_episode_it_covers() {
-    // Episode 1 is a pinned Remux and episode 2 is under the cutoff. The
-    // pack found for episode 2 was judged against episode 2 alone and
-    // taken, and the import replaced the pinned file.
+    // Episode 1 is a pinned Remux and episode 2 is under the cutoff. A pack
+    // found for episode 2 is judged against every episode it covers, so it is
+    // not taken over the pinned file.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[("[Packers] Cover Show - 01-03 [BD 1080p]", 0x8001)]).await;
     let (state, series_id, client, _root) = series_on_disk(
@@ -4950,10 +4803,9 @@ async fn make_film(state: &AppState, series_id: i64, anilist_id: i64, title: &st
 
 #[tokio::test]
 async fn a_film_on_disk_is_not_a_missing_target() {
-    // The film is on disk, pinned, unmonitored, with upgrades off. The
-    // series search read "nothing monitored" as "search the whole
-    // entry" and never asked whether the file was there, so it took a
-    // 720p WEB-DL over the pinned BluRay.
+    // The film is on disk, pinned, unmonitored, with upgrades off. "Nothing
+    // monitored" doesn't mean "search the whole entry": a 720p WEB-DL must not
+    // replace the pinned BluRay.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[("[Quality] Film Show (WEB-DL 720p).mkv", 0x8021)]).await;
     let (state, series_id, client, _root) =
@@ -5099,9 +4951,9 @@ fn grabbed_titles(report: &ryokan::services::auto_search::AutoSearchReport) -> V
 
 #[tokio::test]
 async fn a_series_search_skips_what_is_downloading_and_what_has_not_aired() {
-    // Missing targets were "monitored and not on disk": episode 2,
-    // already downloading, got a second release, and episode 4, a week
-    // from airing, was searched too.
+    // Missing targets are monitored, aired, not on disk and not downloading:
+    // episode 2 (downloading) and episode 4 (a week from airing) are not
+    // searched.
     let _gate = ENV_LOCK.lock().await;
     let (nyaa, state, series_id, client, _root) = airing_show_fixture(9805).await;
 
@@ -5149,9 +5001,8 @@ async fn wanted_search(state: &AppState, series_id: i64, tab: &str) {
 
 #[tokio::test]
 async fn the_wanted_missing_search_searches_the_episodes_its_row_lists() {
-    // The Missing row lists episode 3 alone: 1 is on disk, 2 is
-    // downloading, 4 has not aired. Its search ran the whole series
-    // search, upgrade targets included.
+    // The Missing row lists episode 3 alone (1 is on disk, 2 is downloading, 4
+    // has not aired), and its search takes only that, no upgrade targets.
     let _gate = ENV_LOCK.lock().await;
     let (_nyaa, state, series_id, client, _root) = airing_show_fixture(9806).await;
     wanted_search(&state, series_id, "missing").await;
@@ -5163,7 +5014,7 @@ async fn the_wanted_missing_search_searches_the_episodes_its_row_lists() {
 
 #[tokio::test]
 async fn the_wanted_cutoff_search_searches_the_episodes_its_row_lists() {
-    // The cutoff row lists episode 1 alone. Its search also took the
+    // The cutoff row lists episode 1 alone, and its search doesn't take the
     // missing episodes.
     let _gate = ENV_LOCK.lock().await;
     let (_nyaa, state, series_id, client, _root) = airing_show_fixture(9807).await;
@@ -5176,12 +5027,10 @@ async fn the_wanted_cutoff_search_searches_the_episodes_its_row_lists() {
 
 #[tokio::test]
 async fn a_two_episode_file_is_dispatched_once() {
-    // `- 01-02 (...).mkv` is one file holding both episodes. Only a
-    // batch marked its episodes as covered, so the search for episode 2
-    // found the same file and sent it to the client again.
+    // `- 01-02 (...).mkv` is one file holding both episodes, so episode 2 is
+    // covered and the same file is not sent to the client again.
     let _gate = ENV_LOCK.lock().await;
-    let _nyaa =
-        nyaa_listing(&[("[SubsPlease] Twin Show - 01-02 (WEB-DL 1080p).mkv", 0x8051)]).await;
+    let _nyaa = nyaa_listing(&[("[Grp] Twin Show - 01-02 (WEB-DL 1080p).mkv", 0x8051)]).await;
     let (state, series_id, client, _root) =
         series_on_disk(9808, "Twin Show", &[], default_config()).await;
     for episode in [1, 2] {
@@ -5306,8 +5155,8 @@ async fn install_clients(
 
 #[tokio::test]
 async fn an_automatic_nyaa_grab_goes_to_the_nyaa_cards_client() {
-    // Client 1 is the torrent default; the Nyaa card names client 2.
-    // The interactive grab went to 2 and every automatic one to 1.
+    // Client 1 is the torrent default; the Nyaa card names client 2. Every
+    // automatic grab goes to 2, as the interactive one does.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[
         ("[Grp] Pin Route - 03 (1080p) [WEB].mkv", 0x8061),
@@ -5440,11 +5289,9 @@ async fn usenet_only_fixture(
 
 #[tokio::test]
 async fn a_usenet_only_setup_can_auto_search() {
-    // Only SABnzbd is configured. The search was refused up front
-    // ("Download client not configured") because the check asked for a
-    // torrent default, though the result would have gone to SABnzbd.
-    // Nyaa's torrent of the same episode cannot be sent anywhere and is
-    // passed over.
+    // Only SABnzbd is configured. The search is not refused for lack of a
+    // torrent default, since the result goes to SABnzbd. Nyaa's torrent of the
+    // same episode can't be sent anywhere and is passed over.
     let _gate = ENV_LOCK.lock().await;
     let (_nyaa, _usenet, state, series_id, sab) = usenet_only_fixture(
         9811,
@@ -5479,9 +5326,8 @@ async fn a_usenet_only_setup_can_auto_search() {
 
 #[tokio::test]
 async fn a_usenet_batch_grab_records_the_id_sabnzbd_gave() {
-    // The batch grab was the one path left on `add_torrent`, which
-    // drops the id SABnzbd answers with: the grab was stored under the
-    // release's (empty) info hash and marked removed 30 s later.
+    // The batch grab keeps the id SABnzbd answers with, rather than the
+    // release's empty info hash (which would be marked removed 30 s later).
     let _gate = ENV_LOCK.lock().await;
     let (_nyaa, _usenet, state, series_id, sab) = usenet_only_fixture(
         9812,
@@ -5512,10 +5358,9 @@ async fn a_usenet_batch_grab_records_the_id_sabnzbd_gave() {
 
 #[tokio::test]
 async fn a_series_search_upgrades_a_film_and_judges_the_release() {
-    // The film is on disk as WEB 720p under a BluRay 1080p cutoff. Its
-    // upgrade target was searched as "episode 1", which no film release
-    // names. Searched as one release, the find still has to be an
-    // upgrade: a WEB 480p is not taken.
+    // The film is on disk as WEB 720p under a BluRay 1080p cutoff. Its upgrade
+    // target is searched as one release, not "episode 1", which no film release
+    // names. The find still has to be an upgrade: a WEB 480p is not taken.
     let _gate = ENV_LOCK.lock().await;
     for (anilist_id, offered, expect_grab) in [
         (9820, "[Quality] Up Film (BD 1080p).mkv", true),
@@ -5602,16 +5447,15 @@ async fn warm_seadex(
 
 #[tokio::test]
 async fn a_seadex_pick_of_another_episode_is_not_grabbed_for_this_one() {
-    // SeaDex says the release is this series', which skips the title
-    // gate, episode check included: a pick titled `- 01` was grabbed
-    // for episode 2 over the episode 2 on offer, and recorded as it.
+    // A SeaDex pick skips the title gate but not the episode check: a pick
+    // titled `- 01` is not grabbed for episode 2 over the episode 2 on offer.
     let _gate = ENV_LOCK.lock().await;
     const PICK: &str = "[nks] Dex Show - 01 (BD 1280x720 10bit AC3) [3D832691].mkv";
     for (anilist_id, seeded) in [(9830_i64, true), (9831, false)] {
         let hash = format!("{:040x}", 0x8200 + anilist_id);
         // Seeded from its Nyaa page, or found by the search itself.
         let mut rows = vec![(
-            "[SubsPlease] Dex Show - 02 (WEB-DL 1080p).mkv",
+            "[Grp] Dex Show - 02 (WEB-DL 1080p).mkv",
             0x8300 + anilist_id as u64,
         )];
         if !seeded {
@@ -5646,7 +5490,7 @@ async fn a_seadex_pick_of_another_episode_is_not_grabbed_for_this_one() {
         .expect("episode search");
         assert_eq!(
             grabbed_titles(&report),
-            ["[SubsPlease] Dex Show - 02 (WEB-DL 1080p).mkv"],
+            ["[Grp] Dex Show - 02 (WEB-DL 1080p).mkv"],
             "seeded={seeded} {report:?}\n{}",
             dump_logs(&state.db).await
         );
@@ -5685,9 +5529,8 @@ fn torznab_items(items: &[(&str, String)]) -> String {
 
 #[tokio::test]
 async fn an_indexers_results_get_the_base_score_nyaas_do() {
-    // A torznab result started from a score of zero: no seeders, no
-    // preferred resolution, no revision. A `v1` tied with its `v2` and
-    // was grabbed when it came first.
+    // A torznab result gets the base score (seeders, preferred resolution,
+    // revision), so a `v1` doesn't tie with its `v2`.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[]).await;
     let tracker = MockServer::start().await;
@@ -5780,9 +5623,8 @@ async fn an_indexers_results_get_the_base_score_nyaas_do() {
 
 #[tokio::test]
 async fn a_series_search_scores_by_the_saved_subs_preference() {
-    // Prefer subs is off, so a dual-audio release gets the bonus. The
-    // series searches passed `prefer_subs: true` whatever was saved and
-    // gave it the penalty.
+    // Prefer subs is off, so a dual-audio release gets the bonus: the series
+    // searches read the saved setting.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[
         ("[Grp] Voice Show - 03 (1080p) [WEB].mkv", 0x8501),
@@ -5844,8 +5686,7 @@ async fn a_series_search_scores_by_the_saved_subs_preference() {
 
 #[tokio::test]
 async fn a_show_with_no_count_on_a_break_is_searched() {
-    // Review bug 7, end to end: no count, no next episode, episode 3's
-    // slot has passed.
+    // No count, no next episode, and episode 3's slot has passed.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[("[Grp] Break Show - 03 (1080p) [WEB].mkv", 0x8901)]).await;
     let (state, series_id, client, _root) = series_on_disk(
@@ -5895,10 +5736,9 @@ async fn a_show_with_no_count_on_a_break_is_searched() {
 #[tokio::test]
 async fn a_series_that_has_not_started_is_not_searched_whatever_its_provider_calls_that() {
     // A series held under MyAnimeList alone stores MAL's word for "not
-    // started", and Kitsu has three of its own. Only AniList's was read,
-    // so such a series had aired in full: it was on Wanted and searched
-    // episode by episode, and for a remake the release found is the older
-    // show's.
+    // started", and Kitsu has three of its own. Each is read, or the series
+    // reads as aired in full and is searched episode by episode (for a remake,
+    // finding the older show's release).
     let _gate = ENV_LOCK.lock().await;
     let nyaa = nyaa_listing(&[("[Grp] Unaired Show - 01 (1080p) [WEB].mkv", 0x8f01)]).await;
     let (state, series_id, client, _root) =
@@ -5940,10 +5780,10 @@ async fn a_series_that_has_not_started_is_not_searched_whatever_its_provider_cal
 
 #[tokio::test]
 async fn a_series_search_gives_an_episode_that_has_just_aired_its_row_first() {
-    // Missing Episodes writes no row for an episode until it has aired,
-    // and the row came from an RSS pass or a view of the series. A search
-    // started before either (a Seerr request made as the episode aired)
-    // read the rows as they stood and found nothing to look for.
+    // Missing Episodes writes no row for an episode until it has aired, and the
+    // row comes from an RSS pass or a view of the series. A search started
+    // before either (a Seerr request made as the episode airs) still finds the
+    // newly aired episode.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[("[Grp] Returning Show - 02 (1080p) [WEB].mkv", 0x8f11)]).await;
     let (state, series_id, client, _root) =
@@ -6012,10 +5852,8 @@ async fn a_series_search_gives_an_episode_that_has_just_aired_its_row_first() {
 
 #[tokio::test]
 async fn another_seasons_file_does_not_stand_for_the_episode() {
-    // f25: `Season 02/... S02E03` in the folder. The series page shows
-    // episode 3 missing, and neither the search nor the daily sweep
-    // ever looked for it: the one thought it was there, the other tried
-    // to upgrade the sequel's file.
+    // `Season 02/... S02E03` in the folder of a first season: the search looks
+    // for episode 3, and the sweep doesn't try to upgrade the sequel's file.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[("[Grp] Merged Show - 03 [BD 1080p].mkv", 0x8911)]).await;
     let (state, series_id, client, root) =
@@ -6100,9 +5938,8 @@ async fn wanted_page(state: &AppState, tab: &str) -> String {
 
 #[tokio::test]
 async fn a_sequel_kept_under_its_own_season_has_its_episodes() {
-    // "Season 2" with its files named `S02Exx`, by Sonarr or by its
-    // owner. Read as another season's they were all missing, and the
-    // search and RSS downloaded the season again.
+    // "Season 2" with its files named `S02Exx`, by Sonarr or by its owner: they
+    // are its own episodes, not missing ones to download again.
     let _gate = ENV_LOCK.lock().await;
     let nyaa = nyaa_listing(&[
         ("[Grp] Sequel Show Season 2 - 01 (720p) [WEB].mkv", 0x8931),
@@ -6211,8 +6048,8 @@ async fn down_server() -> MockServer {
 
 #[tokio::test]
 async fn a_search_whose_only_indexer_failed_says_so() {
-    // o05: with Nyaa off and Prowlarr not answering, the search ended
-    // "no matching release found", as if no such release existed.
+    // With Nyaa off and Prowlarr not answering, the search reports the failure,
+    // not "no matching release found".
     let _gate = ENV_LOCK.lock().await;
     let tracker = down_server().await;
     let state = build_state().await;
@@ -6300,12 +6137,12 @@ async fn a_failed_indexer_beside_one_that_answered_is_named_too() {
 
 #[tokio::test]
 async fn one_episodes_search_fills_in_a_missing_offset() {
-    // o05: a season the Sonarr shim's fan-out added has no offset yet.
-    // The series search looks it up first, and one episode's button
-    // found nothing when the only release is the absolute-numbered one.
+    // A season the Sonarr shim's fan-out added has no offset yet. The series
+    // search looks it up first, so one episode's button finds the
+    // absolute-numbered release.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[(
-        "[SubsPlease] Jujutsu Kaisen - 48 (1080p) [ABCD1234].mkv",
+        "[SubsPlease] Jujutsu Kaisen - 55 (1080p) [95E735A7].mkv",
         0x8701,
     )])
     .await;
@@ -6321,14 +6158,14 @@ async fn one_episodes_search_fills_in_a_missing_offset() {
 
     let axum::response::Json(report) = auto_search_episode(
         axum::extract::State(state.clone()),
-        axum::extract::Path((series_id, 1)),
+        axum::extract::Path((series_id, 8)),
         axum::extract::Query(AutoSearchQuery::default()),
     )
     .await
     .expect("episode search");
     assert_eq!(
         grabbed_titles(&report),
-        ["[SubsPlease] Jujutsu Kaisen - 48 (1080p) [ABCD1234].mkv"],
+        ["[SubsPlease] Jujutsu Kaisen - 55 (1080p) [95E735A7].mkv"],
         "{report:?}\n{}",
         dump_logs(&state.db).await
     );
@@ -6368,10 +6205,10 @@ async fn slow_nyaa_listing(rows: &[(&str, u64)]) -> MockServer {
 
 #[tokio::test]
 async fn a_series_search_leaves_an_episode_another_path_grabbed_meanwhile() {
-    // o12: the upgrade sweep, Wanted's search and RSS each go by what
-    // they read before they searched, so two of them took an upgrade of
-    // one episode. RSS has sent its release of episode 2 and its client
-    // has not answered yet: the row is there, with no episode list.
+    // The upgrade sweep, Wanted's search and RSS each go by what they read
+    // before searching, so two could take an upgrade of one episode. Here RSS
+    // has sent its release of episode 2 and its client hasn't answered yet: the
+    // row is there, with no episode list.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = slow_nyaa_listing(&[
         ("[Grp] Race Show - 02 [BD 1080p].mkv", 0x8801),
@@ -6498,10 +6335,9 @@ async fn add_series_on_disk(
 
 #[tokio::test]
 async fn the_upgrade_sweep_tags_no_episode_for_another_series_download() {
-    // Review bug 5: one pack covers two library series. The sweep grabs
-    // it for the first, finds it again for the second, and wrote
-    // `grabbed` tags there with no grab behind them. Every search skips
-    // such an episode, and nothing ever clears it.
+    // One pack covers two library series. The sweep grabs it for the first and
+    // finds it again for the second; it must not write `grabbed` tags there
+    // with no grab behind them, which every search would then skip forever.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[("[Packers] Twin Show Side - 01-03 [BD 1080p]", 0x8821)]).await;
     let (state, first, client, root) =
@@ -6564,10 +6400,9 @@ async fn the_upgrade_sweep_tags_no_episode_for_another_series_download() {
 
 #[tokio::test]
 async fn a_release_the_client_refuses_gives_way_and_the_search_goes_on() {
-    // Review bug 6: episode 5's best release sits in qBittorrent under
-    // another app's category, which its add answers with an error. The
-    // whole search ended there, at every try, and episode 6 was never
-    // searched.
+    // Episode 5's best release sits in qBittorrent under another app's
+    // category, so its add answers with an error. The search goes on to episode
+    // 6.
     let _gate = ENV_LOCK.lock().await;
     let held = format!("{:040x}", 0x8831);
     let _nyaa = nyaa_listing(&[
@@ -6650,11 +6485,11 @@ async fn a_refused_release_with_nothing_behind_it_is_reported() {
 
 #[tokio::test]
 async fn a_subtitle_file_is_not_taken_as_a_pack() {
-    // `... 01-02.ass` is a torrent of one subtitle file. Its extension
-    // is cut before the title is read, so it read as the pack of
-    // episodes 1-2, was grabbed, and ended the search for the series.
+    // `... 01-02.ass` is a torrent of one subtitle file. Its extension is cut
+    // before the title is read, so it would read as a pack of episodes 1-2; it
+    // is not grabbed and doesn't end the series search.
     let _gate = ENV_LOCK.lock().await;
-    let _nyaa = nyaa_listing(&[("[S&Y-Autism] Sub Show 01-02.ass", 0x8601)]).await;
+    let _nyaa = nyaa_listing(&[("[Grp] Sub Show 01-02.ass", 0x8601)]).await;
     let (state, series_id, client, _root) =
         series_on_disk(9860, "Sub Show", &[], default_config()).await;
     for episode in [1, 2] {
@@ -6672,10 +6507,10 @@ async fn a_subtitle_file_is_not_taken_as_a_pack() {
     unset_nyaa_base();
 }
 
-/// Mark failed asks for another release, but which one is Ryokan's pick:
-/// the import replaces the file on disk with it only as an upgrade. The
-/// row says so from the moment it is written. It was stamped after the
-/// search, and a grab cut off before that read as a person's.
+/// Mark failed asks for another release, which is Ryokan's pick: the import
+/// replaces the file on disk with it only as an upgrade. The row says so
+/// from the moment it is written, so a grab cut off before the search ends
+/// doesn't read as a person's.
 #[tokio::test]
 async fn mark_failed_grabs_its_replacement_as_ryokans_own_pick() {
     let _gate = ENV_LOCK.lock().await;
@@ -6784,12 +6619,12 @@ async fn film_beside_its_series(
 
 const SERIES_BD: &str = "[Asenshi] Little Witch Academia [BD 810p AAC]";
 const SERIES_PACK: &str = "[MiniMTBB] Little Witch Academia S1 (BD 1080p)";
-const FILM_BD: &str = "[Commie] Little Witch Academia (2013) [BD 1080p AAC]";
+const FILM_BD: &str = "[Grp] Little Witch Academia (2013) [BD 1080p AAC]";
 
-/// A series' disc release names no episode, like a film's one release.
-/// The series search of the film took the 25-episode series' BD for it,
-/// titled plainly or as a pack. The film's own release, which names its
-/// year, is still taken.
+/// A series' disc release names no episode, like a film's one release. The
+/// film's series search doesn't take the 25-episode series' BD, titled
+/// plainly or as a pack, but still takes the film's own release, which
+/// names its year.
 #[tokio::test]
 async fn a_series_search_leaves_the_series_disc_release_for_the_film_of_its_name() {
     let _gate = ENV_LOCK.lock().await;

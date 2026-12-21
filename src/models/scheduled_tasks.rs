@@ -88,27 +88,13 @@ pub async fn mark_finished(
     Ok(())
 }
 
-/// Boot-time recovery: any row left at `last_status = 'running'` when
-/// the process starts is by definition stuck. The handler / supervised
-/// loop that wrote it can't still be running — they live in this
-/// process, and this process just started. The `running` row was
-/// stranded by a prior crash, kill -9, OOM, container restart, or (the
-/// 2026-04-28 incident) a request future being dropped on tab-out
-/// before the spawn-detach helper landed. Without this pass, a stuck
-/// `running` row sits forever in System → Scheduled Tasks misleadingly
-/// suggesting work is in flight.
+/// Boot-time recovery: a row still `running` at startup was stranded by a
+/// crash, kill or restart (its writer lived in the previous process), so it
+/// is marked `error` with a user-facing detail. Returns the rows recovered.
 ///
-/// Returns the number of rows recovered so the caller can log it. The
-/// detail message is deliberately user-facing — it shows up in the
-/// row's last_detail column on the UI.
-///
-/// **`last_finished_at` is left as it was.** The task loops work out
-/// their first wait from it (`duration_until_next_run`,
-/// `minutes_since_last_finished`), and a run that was cut did not
-/// finish. Stamped with the boot time, an interrupted sweep read as
-/// just done and waited its whole interval (12 hours for the metadata
-/// refresh, a day for the upgrade search) where it would otherwise have
-/// run at once; with the old stamp it is as overdue as it was.
+/// `last_finished_at` is left as it was: the task loops compute their first
+/// wait from it, and stamping the boot time would make a cut sweep look
+/// just done and wait its whole interval instead of running at once.
 pub async fn recover_stuck_running(db: &SqlitePool) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         r#"UPDATE scheduled_task_runs
@@ -122,16 +108,8 @@ pub async fn recover_stuck_running(db: &SqlitePool) -> Result<u64, sqlx::Error> 
     Ok(result.rows_affected())
 }
 
-/// Minutes elapsed since `task_key` last finished. Returns `None` if
-/// the task has never recorded a `last_finished_at` (fresh install,
-/// or task has never been run). The caller should treat `None` as
-/// "run immediately" so first-time setup still fires on startup.
-///
-/// Uses SQLite's `strftime('%s', ...)` on both sides so the
-/// computation lives entirely in the DB: we don't parse timestamps
-/// into a DateTime type on the Rust side just to subtract them. The
-/// column is stored in UTC (`CURRENT_TIMESTAMP`), and `'now'` is
-/// also UTC, so no timezone math is needed.
+/// Minutes since `task_key` last finished, `None` if it never has (treat
+/// that as "run now"). Both sides of the subtraction are UTC in SQLite.
 pub async fn minutes_since_last_finished(db: &SqlitePool, task_key: &str) -> Option<i64> {
     let row = sqlx::query(
         r#"SELECT CAST((strftime('%s','now') - strftime('%s', last_finished_at)) / 60 AS INTEGER) AS minutes_ago
@@ -146,23 +124,10 @@ pub async fn minutes_since_last_finished(db: &SqlitePool, task_key: &str) -> Opt
     row.try_get::<i64, _>("minutes_ago").ok()
 }
 
-/// How long a background task should sleep at startup before its next
-/// run, given a fixed `interval` between runs. Uses the persisted
-/// `last_finished_at` to compute a remaining-window duration:
-///
-/// - Task never ran (fresh install, new task key): returns `ZERO` so
-///   it runs immediately on startup.
-/// - Task finished `elapsed >= interval` ago: returns `ZERO` — the
-///   next run is overdue and should happen now.
-/// - Task finished within the interval: returns `interval - elapsed`
-///   so the restart effectively resumes the prior schedule rather
-///   than re-firing the work a few minutes after the previous run.
-///
-/// This is the fix for the "every `cargo run` re-runs the 12h
-/// metadata sweep" class of bug: without it, a bare `interval.tick()`
-/// fires on the first call, and even patterns that skip-tick (like
-/// `anibridge_refresh` and `library_classify`) waste a full interval
-/// after each restart regardless of when the task actually last ran.
+/// How long a task should sleep at startup before its next run, so a
+/// restart resumes the previous schedule instead of re-running the work or
+/// waiting a full interval. `ZERO` when it never finished or is overdue,
+/// else `interval - elapsed`.
 pub async fn duration_until_next_run(
     db: &SqlitePool,
     task_key: &str,
@@ -352,12 +317,8 @@ mod tests {
         assert_eq!(cleanup.last_detail, "Cleanup completed");
     }
 
-    /// o19: the recovery stamped the interrupted run as finished at
-    /// boot, and the loops work out their first wait from that stamp. A
-    /// sweep cut by a restart (a stop does not wait for sweeps) was
-    /// then treated as just done and waited its whole interval: 12
-    /// hours for the metadata refresh, a day for the upgrade search. A
-    /// box restarted nightly during a long sweep kept pushing it back.
+    /// A sweep cut by a restart must not read as just finished and wait
+    /// its whole interval: recovery keeps the old finish time.
     #[tokio::test]
     async fn an_interrupted_sweep_is_due_at_the_next_start() {
         let db = in_memory_pool().await;
@@ -421,9 +382,6 @@ mod tests {
 
     #[tokio::test]
     async fn mark_calls_on_unknown_key_are_noops() {
-        // The UPDATE has a `WHERE task_key = ?` clause, so calling
-        // mark_started/mark_finished without a prior touch_definition
-        // is safe — it just affects zero rows.
         let db = in_memory_pool().await;
         mark_started(&db, "ghost", "x").await.unwrap();
         mark_finished(&db, "ghost", "ok", "y").await.unwrap();
@@ -466,8 +424,7 @@ mod tests {
         touch_definition(&db, "k", "K", "1h", true).await.unwrap();
         mark_finished(&db, "k", "ok", "").await.unwrap();
         let m = minutes_since_last_finished(&db, "k").await.unwrap();
-        // The minutes since "now" → 0 most of the time, but allow 1 if
-        // we cross a minute boundary mid-test. It must never be > 1.
+        // 1 if the test crosses a minute boundary.
         assert!(m == 0 || m == 1, "unexpected minutes_ago: {m}");
     }
 
@@ -480,14 +437,9 @@ mod tests {
 
     #[tokio::test]
     async fn duration_until_next_run_zero_when_just_finished_with_short_interval() {
-        // Finish the task, then ask for "next run" with a 1-second
-        // interval — saturating_sub clamps to ZERO once elapsed >=
-        // interval. This pins the "overdue → run now" branch.
         let db = in_memory_pool().await;
         touch_definition(&db, "k", "K", "1s", true).await.unwrap();
         mark_finished(&db, "k", "ok", "").await.unwrap();
-        // Nudge the stored timestamp 5 minutes into the past so
-        // elapsed >> interval regardless of test scheduling jitter.
         sqlx::query(
             "UPDATE scheduled_task_runs
              SET last_finished_at = datetime('now', '-5 minutes')
@@ -504,9 +456,6 @@ mod tests {
 
     #[tokio::test]
     async fn duration_until_next_run_returns_remainder_when_within_interval() {
-        // Finished 5 minutes ago with a 1-hour interval → remainder
-        // should be ~55 minutes. Allow a small tolerance for the
-        // minute-truncation in `minutes_since_last_finished`.
         let db = in_memory_pool().await;
         touch_definition(&db, "k", "K", "1h", true).await.unwrap();
         mark_finished(&db, "k", "ok", "").await.unwrap();
@@ -521,8 +470,7 @@ mod tests {
         .unwrap();
 
         let d = duration_until_next_run(&db, "k", Duration::from_secs(3600)).await;
-        // Expect ~55 minutes remaining (3300s); accept 54..=56 to
-        // tolerate the SQL-side minute-bucket rounding.
+        // About 55 minutes, give or take the minute truncation.
         let secs = d.as_secs();
         assert!(
             (3240..=3360).contains(&secs),

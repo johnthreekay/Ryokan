@@ -1,24 +1,18 @@
 //! The component macros in `templates/ui.html` and the templates that
 //! call them.
 //!
-//! Two things a compile does not catch:
+//! Three things a compile does not catch:
 //!
-//! 1. **A macro parameter hiding a template's own value.** The content
-//!    of a `{% call ui::x(...) %}` block is expanded inside the macro,
-//!    so it sees the macro's parameters. A parameter named like a value
-//!    the template uses replaces that value inside the block, silently:
-//!    `ui::field` once had a `hint` parameter, and the series page's
-//!    numbering hint, included inside a field, rendered the field's
-//!    hint instead of its own. Every parameter therefore has a name no
-//!    template uses for its own data, and this test fails when a
-//!    template starts using one anywhere but as a named argument to a
-//!    `ui::` call.
+//! 1. A macro parameter hiding a template's own value. The content of a
+//!    `{% call ui::x(...) %}` block is expanded inside the macro, so a
+//!    parameter named like a value the template uses silently replaces
+//!    it there. This fails when a template uses a parameter name anywhere
+//!    but as a named argument to a `ui::` call.
 //!
-//! 2. **A hand-written copy of a component.** A dialog shell or a
-//!    setting row written out in a page works, but it is a copy that
-//!    can drift from the macro (the dialogs had five ways to close
-//!    before there was one). Every one of those is a macro call now;
-//!    this keeps it so.
+//! 2. A hand-written copy of a component (a dialog backdrop or a setting
+//!    row), which drifts from the macro.
+//!
+//! 3. Data passed to an argument the macros write out unescaped.
 
 use std::path::{Path, PathBuf};
 
@@ -259,9 +253,7 @@ fn dialogs_and_setting_rows_are_macro_calls_not_copies() {
 }
 
 /// Whether some `class` attribute in `html` lists `class` as one of
-/// its classes, wherever in the list and in either kind of quote
-/// (`class="x modal-backdrop"` is a hand-written backdrop too, and one
-/// the dialog controller would not own).
+/// its classes, anywhere in the list and in either kind of quote.
 fn has_class(html: &str, class: &str) -> bool {
     let mut rest = html;
     while let Some(pos) = rest.find("class=") {
@@ -431,12 +423,11 @@ fn unescaped_values(text: &str, signatures: &[(String, Vec<String>)]) -> Vec<(St
     out
 }
 
-/// `ui.html` writes these arguments out as HTML, so that a hint can
-/// hold `<code>` or a link. That is only safe while every call gives
-/// them text the template wrote: a literal, or a block `let`, whose
-/// content Askama escaped. A value from data passed straight in
-/// (`ui::card(series.title)`) would compile, render, and run whatever
-/// markup a release group put in a title.
+/// `ui.html` writes these arguments out as HTML so a hint can hold
+/// `<code>` or a link. That is safe only while every call gives them a
+/// literal or a block `let` (which Askama escaped). Data passed straight
+/// in (`ui::card(series.title)`) would render whatever markup a release
+/// group put in a title.
 #[test]
 fn unescaped_macro_text_is_a_literal_or_a_block_let() {
     let dir = templates_dir();

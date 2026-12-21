@@ -1,44 +1,26 @@
-//! Transmission implementation of [`DownloadClient`]. Speaks the
-//! Transmission JSON-RPC API at `POST <base_url>/transmission/rpc`.
+//! Transmission implementation of [`DownloadClient`]: JSON-RPC at
+//! `POST <base_url>/transmission/rpc`.
 //!
-//! Transmission-specific quirks worth flagging (verified against
-//! Transmission 4.1.1 rpc-version 19, live-probed 2026-04-21):
-//!   - **CSRF session handshake**: every first request is rejected
-//!     with HTTP 409 and a `X-Transmission-Session-Id` response
-//!     header. The client must echo that header on every subsequent
-//!     request or the server re-409s. The session ID rotates when
-//!     the daemon restarts, so any mid-stream 409 means "re-capture
-//!     and retry once." The [`send`](TransmissionClient::send) helper
-//!     handles both first-call and mid-stream 409s transparently.
-//!   - **Auth is HTTP Basic, not RPC-level**: `transmission-daemon`
-//!     accepts credentials via the standard Authorization header;
-//!     there's no `auth.login` method. Wrong creds surface as 401
-//!     rather than an RPC envelope error.
-//!   - **Native `labels` in 4.x**: `torrent-add`/`torrent-set` accept
-//!     a `labels: [String]` parameter and `torrent-get` returns it
-//!     populated. Ryokan scopes by filtering `labels.contains(self.label)`
-//!     client-side — the RPC has no server-side label filter.
-//!   - **File-selection scale is 0 / 1 (unwanted / wanted)**, not
-//!     qBit's priority scale. `torrent-set` takes two parallel arrays:
-//!     `files-wanted: [idx]` and `files-unwanted: [idx]`. Priority is
-//!     a separate axis (`priority-high`/`-normal`/`-low`) that Ryokan
-//!     doesn't touch — only the wanted/unwanted flag.
-//!   - **Duplicate-add surfaces as `torrent-duplicate`** inside the
-//!     success envelope (`result: "success"`), not as an error. No
-//!     message-parsing like Deluge needs; the `torrent-duplicate` key
-//!     presence is the signal.
-//!   - **Completion is percentDone, not isFinished**: `isFinished`
-//!     means "hit seed ratio/time target" (user-defined stop
-//!     condition), not "download complete." Ryokan uses `percentDone
-//!     >= 1.0` combined with the status code to derive
-//!     `DownloadItemState::is_complete()`.
-//!   - **Status codes are small ints** (0..=6): 0=Stopped, 1=Queued-
-//!     to-verify, 2=Verifying, 3=Queued-to-download, 4=Downloading,
-//!     5=Queued-to-seed, 6=Seeding. Combined with `percentDone` to
-//!     decide Paused vs PausedComplete.
-//!   - **Metadata-ready signal**: pre-metadata magnets return
-//!     `files: []` and `metadataPercentComplete < 1.0`. Trait contract
-//!     says `get_files` returns empty = "not ready," same as Deluge.
+//! Wire quirks (Transmission 4.1.1, rpc-version 19):
+//! - CSRF handshake: the first request gets a 409 with
+//!   `X-Transmission-Session-Id`, which every later request must echo. The
+//!   id rotates on a daemon restart, so a 409 mid-stream means re-capture
+//!   and retry once ([`send`](TransmissionClient::send) does both).
+//! - Auth is HTTP Basic; bad credentials are a 401, not an RPC error.
+//! - 4.x has native `labels`, but no server-side label filter: scoping
+//!   filters `labels` here.
+//! - File selection is wanted/unwanted through the parallel
+//!   `files-wanted` / `files-unwanted` index arrays. Priority is a
+//!   separate axis left alone.
+//! - A duplicate add is a `torrent-duplicate` key in a success envelope.
+//! - Completion is `percentDone >= 1.0`. `isFinished` means a seed limit
+//!   stopped it, not that the download is done.
+//! - Status: 0 Stopped, 1 queued to verify, 2 Verifying, 3 queued to
+//!   download, 4 Downloading, 5 queued to seed, 6 Seeding.
+//! - Before metadata, `files` is empty, the trait's "not ready".
+//! - A paused magnet never fetches its file list: a stopped torrent
+//!   opens no peer connections. Both adds that wait for the list (the
+//!   picker's and the narrowing one) add running.
 
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
@@ -54,8 +36,7 @@ use super::{
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 
-/// Same 10s budget as qBit/Deluge so selective-narrowing latency is
-/// consistent across impls.
+/// Same 10s budget as qBit and Deluge.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct TransmissionClient {
@@ -64,11 +45,7 @@ pub struct TransmissionClient {
     password: String,
     label: String,
     http: Client,
-    /// Current CSRF session ID. `None` before the first successful
-    /// request; Some(_) after the handshake. Captured from the 409
-    /// response's `X-Transmission-Session-Id` header and echoed on
-    /// subsequent requests. Rotates when the daemon restarts, so
-    /// any mid-stream 409 clears and re-captures it.
+    /// CSRF session id from the last 409; `None` before the first one.
     session_id: Arc<RwLock<Option<String>>>,
 }
 
@@ -109,17 +86,14 @@ struct TxRawTorrent {
     is_stalled: bool,
     #[serde(default, rename = "errorString")]
     error_string: String,
-    /// Transmission's error class: 0 none, 1 tracker warning, 2
-    /// tracker error, 3 local error. Only a local error (a missing
-    /// file, a full disk) fails the grab; tracker trouble on a torrent
-    /// that keeps downloading is not a failed download, and reading it
-    /// as one would blocklist the release and grab a replacement.
+    /// 0 none, 1 tracker warning, 2 tracker error, 3 local error (a
+    /// missing file, a full disk). Only class 3 makes the item a
+    /// `Warning`; no class makes it `Errored`.
     #[serde(default)]
     error: i32,
-    /// Transmission's own "seed limit reached, stopped" flag (issue
-    /// #228); the stop condition, not download completion. 4.x sets it
-    /// for an idle stop or a ratio reached; 3.x only for an idle stop,
-    /// so the ratio fields below are read as well.
+    /// "Stopped at a seed limit", not download completion. 4.x sets it for
+    /// an idle or ratio stop, 3.x only for an idle stop, hence the ratio
+    /// fields below.
     #[serde(default, rename = "isFinished")]
     is_finished: bool,
     #[serde(default, rename = "uploadRatio")]
@@ -177,9 +151,8 @@ impl TransmissionClient {
         format!("{}/transmission/rpc", self.base_url)
     }
 
-    /// JSON-RPC round-trip with transparent CSRF session handling.
-    /// Captures `X-Transmission-Session-Id` from 409 responses and
-    /// retries once. Returns the raw `arguments` value on success.
+    /// One RPC call, handling the CSRF 409 (capture the id, retry once).
+    /// Returns `arguments`.
     async fn send(&self, method: &str, arguments: Value) -> Result<Value, String> {
         let body = RpcRequest { method, arguments };
         let mut attempt = 0;
@@ -200,7 +173,6 @@ impl TransmissionClient {
                 .map_err(|e| format!("Transmission request failed: {e}"))?;
 
             if resp.status() == StatusCode::CONFLICT {
-                // CSRF: capture new session-id and retry once.
                 let new_sid = resp
                     .headers()
                     .get(SESSION_HEADER)
@@ -253,10 +225,7 @@ impl TransmissionClient {
             .ok_or_else(|| format!("Transmission: torrent {} not found", info_hash))
     }
 
-    /// Shared implementation for `add_torrent` / `add_torrent_paused`.
-    /// `paused` flips Transmission's native `paused` option on
-    /// `torrent-add`. Duplicate handling + label reassertion is
-    /// identical across both entry points.
+    /// `torrent-add`, natively paused or not.
     async fn add_torrent_inner(
         &self,
         url: &str,
@@ -274,15 +243,9 @@ impl TransmissionClient {
             )
             .await?;
 
-        // Transmission returns either `torrent-added` or
-        // `torrent-duplicate` under the `arguments` object. Both carry
-        // `{id, name, hashString}`; presence of `torrent-duplicate` is
-        // the sole duplicate-add signal.
+        // `arguments` holds `torrent-added` or `torrent-duplicate`.
         if args.get("torrent-duplicate").is_some() {
-            // Duplicate-add doesn't re-apply labels — explicitly set
-            // our scoping label so a user-added-then-re-grabbed torrent
-            // becomes visible to `list_scoped`. Match the Deluge impl's
-            // "adopt existing torrent" semantics.
+            // A duplicate keeps its old labels: adopt it by setting ours.
             if !info_hash.is_empty() {
                 let _ = self
                     .send(
@@ -321,35 +284,18 @@ impl DownloadClient for TransmissionClient {
 
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         super::check_release_url(url)?;
-        // Same leaky abstraction qBit 5.x and Deluge have: a torrent
-        // added with `paused=true` doesn't initiate peer handshakes,
-        // so libtorrent's metadata-exchange extension never runs and
-        // `files` stays empty. The picker modal's readiness poll hangs
-        // until the TTL sweep fires.
-        //
-        // Workaround mirrors qBit + Deluge: add running, wait for
-        // metadata up to the shared 10s budget, mark every file
-        // `files-unwanted` so no content flows, then `torrent-stop`.
-        // Trait post-condition ("no file data being downloaded") holds
-        // while metadata fetches; the torrent is technically active
-        // during the 1-3s fetch window for magnets with cached
-        // tracker responses.
+        // A torrent added paused talks to no peers, so a magnet never gets
+        // its metadata and the picker waits forever. As in qBit and Deluge:
+        // add running, wait for metadata, mark every file unwanted, stop.
         if info_hash.is_empty() {
-            // No hash means we can't address the torrent for the
-            // post-add skip/stop calls. Fall back to native paused-add
-            // — the caller will hit the same empty-files problem but
-            // we don't block here on a torrent we can't target.
+            // Nothing to address it by: fall back to a native paused add.
             return self.add_torrent_inner(url, info_hash, true).await;
         }
 
         let outcome = self.add_torrent_inner(url, info_hash, false).await?;
         let hash_lc = info_hash.to_ascii_lowercase();
 
-        // Poll until metadata arrives — `files` non-empty is the
-        // signal `add_torrent_with_file_filter` already uses. Don't
-        // gate on `metadataPercentComplete` alone; Transmission 4.x
-        // reports `1.0` as soon as the info dict lands, which is the
-        // same moment `files` becomes non-empty.
+        // Metadata is there once `files` is non-empty.
         let start = Instant::now();
         let mut delay = Duration::from_millis(500);
         let file_count = loop {
@@ -358,19 +304,15 @@ impl DownloadClient for TransmissionClient {
                 break torrent.files.len();
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Leave running with defaults — matches the
-                // qBit/Deluge fallback: picker shows a timeout
-                // error, sweep auto-commits on TTL. No path
-                // silently deletes the user's intended grab.
+                // Left running, as in qBit and Deluge: the picker shows a
+                // timeout and the sweep handles the row. Never deleted.
                 return Ok(outcome);
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(2));
         };
 
-        // Mark every file unwanted, then stop. `torrent-set` in
-        // Transmission 4.x accepts an array of indices, not a list
-        // of booleans.
+        // `files-unwanted` takes indices, not booleans.
         let all_indices: Vec<usize> = (0..file_count).collect();
         let _ = self
             .send(
@@ -398,58 +340,35 @@ impl DownloadClient for TransmissionClient {
         }
         let hash_lc = info_hash.to_ascii_lowercase();
 
-        // Add paused so we can apply the filter before the torrent
-        // starts consuming bandwidth on skipped files. If add fails
-        // duplicate, that's fine — the existing torrent may already be
-        // running; we apply the filter either way.
-        let add_args = self
-            .send(
-                "torrent-add",
-                json!({
-                    "filename": url,
-                    "labels": [self.label],
-                    "paused": true,
-                }),
-            )
-            .await?;
-        // Duplicate-add is fine here: the torrent's already in the
-        // client (possibly already running), we still apply the file
-        // filter and emit torrent-start below — for a running torrent
-        // that's a no-op, for a paused one it unpauses.
-        let _ = add_args;
+        // Added running, as the other clients do: a paused magnet opens no
+        // peer connections, so its file list never arrives (Transmission
+        // 4.1.5). No file data flows before the list is in, and the poll
+        // narrows the files within half a second of it.
+        self.add_torrent_inner(url, &hash_lc, false).await?;
+        // A duplicate that sat stopped stays stopped through the add.
+        let _ = self.send("torrent-start", json!({"ids": [hash_lc]})).await;
 
-        // Poll for metadata readiness.
         let start = Instant::now();
-        let mut delay = Duration::from_millis(500);
-        let (files, _file_stats): (Vec<TxRawFile>, Vec<TxRawFileStat>) = loop {
-            let torrent = self.get_torrent(&hash_lc, &["files", "fileStats"]).await?;
+        let files: Vec<TxRawFile> = loop {
+            let torrent = self.get_torrent(&hash_lc, &["files"]).await?;
             if !torrent.files.is_empty() {
-                break (torrent.files, torrent.file_stats);
+                break torrent.files;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Start the torrent unfiltered — same fallback as qBit/Deluge.
-                let _ = self.send("torrent-start", json!({"ids": [hash_lc]})).await;
+                // Left running unfiltered, as qBit and Deluge do.
                 return Ok(SelectiveOutcome::FullDownload);
             }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(500)).await;
         };
 
         let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
         let keep_indices = match pick(&names) {
             Some(ids) if !ids.is_empty() && ids.len() < files.len() => ids,
-            _ => {
-                // Caller said "keep all" (or matched all) — start and
-                // return FullDownload.
-                let _ = self.send("torrent-start", json!({"ids": [hash_lc]})).await;
-                return Ok(SelectiveOutcome::FullDownload);
-            }
+            _ => return Ok(SelectiveOutcome::FullDownload),
         };
 
-        // Detect prior narrowing (re-grab case): if any existing file
-        // is marked unwanted, merge additively — only flip new files
-        // from unwanted → wanted; leave existing wanted files alone.
-        // Matches the Deluge impl's re-grab idempotency.
+        // Idempotent re-narrow: once any file is unwanted, only turn the
+        // new keeps on and leave everything else as it is.
         let existing = self.get_torrent(&hash_lc, &["fileStats"]).await.ok();
         let already_narrowed = existing
             .as_ref()
@@ -457,10 +376,6 @@ impl DownloadClient for TransmissionClient {
             .unwrap_or(false);
 
         let unwanted: Vec<usize> = if already_narrowed {
-            // Nothing to do for files already unwanted — only extend
-            // the wanted set. Compute the indices NOT in keep_indices
-            // and intersect with currently-unwanted; anything not in
-            // that intersection stays as-is (no disturb).
             Vec::new()
         } else {
             (0..files.len())
@@ -487,16 +402,11 @@ impl DownloadClient for TransmissionClient {
             self.send("torrent-set", patch).await?;
         }
 
-        // Unpause — no-op on an already-running duplicate, unpauses
-        // the fresh add.
-        let _ = self.send("torrent-start", json!({"ids": [hash_lc]})).await;
-
         Ok(SelectiveOutcome::Filtered(keep_indices))
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        // torrent-get returns all torrents; filter client-side by
-        // label. The RPC has no server-side label filter.
+        // No server-side label filter: fetch all, filter here.
         let fields = [
             "id",
             "hashString",
@@ -519,9 +429,9 @@ impl DownloadClient for TransmissionClient {
             "fileStats",
         ];
         let args = self.send("torrent-get", json!({"fields": fields})).await?;
-        // The daemon's global ratio limit, for torrents in mode 0. Best
-        // effort: without it a global-mode ratio stop on 3.x reads as
-        // still seeding, which is the safe direction.
+        // The daemon's ratio limit, for torrents in mode 0. Best effort:
+        // without it a 3.x global ratio stop reads as still seeding, the
+        // safe direction.
         let global_ratio = match self
             .send(
                 "session-get",
@@ -616,35 +526,20 @@ impl DownloadClient for TransmissionClient {
         "Transmission"
     }
 
-    /// Issue #28 — apply per-torrent seed rules via
-    /// Transmission's `torrent-set` RPC.
+    /// `torrent-set` with a mode (0 global, 1 this torrent's limit, 2
+    /// unlimited) and a limit for each of ratio and idle.
     ///
-    /// Wire shape: `torrent-set` with `ids: [hash]` plus the
-    /// per-mode + per-limit pairs. Transmission has separate
-    /// "mode" enums for ratio + idle:
-    /// - `seedRatioMode`: 0 = global default, 1 = per-torrent
-    ///   override using `seedRatioLimit`, 2 = unlimited.
-    /// - `seedIdleMode`: same enum, gated by `seedIdleLimit` in
-    ///   minutes of *inactivity*. Transmission has no total-seed-time
-    ///   limit, so Ryokan's `SeedRules.time_minutes` maps onto the
-    ///   idle limit: the torrent never stops earlier than N minutes
-    ///   after completing (idle time cannot exceed elapsed time) but
-    ///   keeps seeding past N while peers are still pulling. Good
-    ///   enough as a minimum; not the same rule (issue #228).
+    /// Transmission has no total seed time, so `time_minutes` becomes the
+    /// idle limit (minutes of inactivity): never a stop before N minutes,
+    /// possibly well after while peers keep pulling.
     ///
-    /// `None` fields are intentionally omitted from the args
-    /// rather than sent as `mode: 0` — Ryokan's policy is "leave
-    /// as-is" for None, not "reset to global default", so any
-    /// pre-existing per-torrent rule from a previous PR-C grab
-    /// stays in place.
+    /// A `None` is left out, not sent as mode 0, so an existing
+    /// per-torrent rule stays.
     async fn set_seed_rules(&self, info_hash: &str, rules: super::SeedRules) -> Result<(), String> {
         let mut args = serde_json::Map::new();
         args.insert("ids".to_string(), json!([info_hash.to_ascii_lowercase()]));
         if let Some(ratio) = rules.ratio {
-            // serde_json::Number::from_f64 returns None for NaN /
-            // ±Inf. A Null on the wire would unset the per-torrent
-            // ratio limit — bail loudly so the operator sees the
-            // bad config instead of a torrent that seeds forever.
+            // NaN / Inf would go out as null, which unsets the limit.
             let ratio_num = serde_json::Number::from_f64(ratio).ok_or_else(|| {
                 format!("transmission set_seed_rules: ratio {ratio} is not a finite number")
             })?;
@@ -658,7 +553,6 @@ impl DownloadClient for TransmissionClient {
             args.insert("seedIdleLimit".to_string(), json!(minutes));
             args.insert("seedIdleMode".to_string(), json!(1));
         }
-        // Only `ids` set means no rules to apply — skip the wire call.
         if args.len() == 1 {
             return Ok(());
         }
@@ -673,9 +567,6 @@ fn to_download_item(raw: TxRawTorrent, global_ratio: Option<f64>) -> DownloadIte
     let seeding_done = tx_seeding_done(&raw, global_ratio);
     let files_view = to_download_files(&raw);
     let content_path = super::compute_content_path(&raw.download_dir, &files_view);
-    // Preserve the numeric status as the UI state string — no
-    // established Transmission state-label vocabulary to match against,
-    // and the Downloads UI falls through to a sensible default.
     let state_str = match raw.status {
         0 if raw.percent_done >= 1.0 => "Stopped (complete)".to_string(),
         0 => "Stopped".to_string(),
@@ -689,10 +580,9 @@ fn to_download_item(raw: TxRawTorrent, global_ratio: Option<f64>) -> DownloadIte
         6 => "Seeding".to_string(),
         _ => format!("status {}", raw.status),
     };
-    // A local error is the item's headline on the Downloads page: the
-    // warning state waits on the user, and Transmission's own text
-    // ("No data found! Ensure your drives are connected") says what to
-    // do. Tracker warnings and errors ride along after the status.
+    // A local error leads, since its text ("No data found! Ensure your
+    // drives are connected") says what to do. Tracker messages follow
+    // the status.
     let state_str = match raw.error {
         0 => state_str,
         3 => format!("Error: {}", raw.error_string),
@@ -725,10 +615,9 @@ fn tx_seeding_done(raw: &TxRawTorrent, global_ratio: Option<f64>) -> bool {
     if raw.is_finished {
         return true;
     }
-    // The same error rule as `map_tx_state`: a local error (class 3)
-    // holds the item back from the finished-seed sweep, a tracker
-    // warning or error (1, 2) does not, since the torrent seeds on
-    // through those and the sweep would otherwise never fire for it.
+    // A local error holds the sweep back. A tracker message (1, 2) does
+    // not: the torrent seeds on through it, and the sweep would never
+    // fire.
     if raw.status != 0 || raw.percent_done < 1.0 || raw.error == 3 {
         return false;
     }
@@ -761,19 +650,12 @@ fn to_download_files(raw: &TxRawTorrent) -> Vec<DownloadFile> {
         .collect()
 }
 
-/// Map Transmission's (status, percentDone, isStalled, errorString)
-/// tuple to Ryokan's 10-variant enum. Matches the Deluge impl's
-/// "complete-means-downloaded-not-seed-goal-hit" semantics.
+/// Complete means downloaded, not seed goal reached.
 fn map_tx_state(raw: &TxRawTorrent) -> DownloadItemState {
     use DownloadItemState::*;
-    // A local error (class 3: "No data found! Ensure your drives are
-    // connected", disk full, a permission problem) stops the torrent;
-    // tracker warnings and errors (1, 2) fill `errorString` while the
-    // torrent keeps moving. Sonarr reports every Transmission error as
-    // a warning and never fails the download, and so does Ryokan:
-    // `Warning` waits, where `Errored` would blocklist the release and
-    // delete its data, which for a missing-data error is the user's
-    // download mount coming back.
+    // A local error (missing data, disk full, permissions) stops the
+    // torrent; tracker messages (1, 2) don't. Like Sonarr, never a failed
+    // download: `Errored` would delete data that a remount brings back.
     if raw.error == 3 {
         return Warning;
     }
@@ -934,11 +816,8 @@ mod tests {
             ..stopped(1, 1.0, 3.0)
         };
         assert!(!tx_seeding_done(&errored, None));
-        // A tracker warning (class 1) does not hold the sweep back: the
-        // same rule as `map_tx_state`, which keeps it off the error
-        // path. Any non-empty errorString used to, so a torrent past
-        // its ratio with a stale "Tracker gave HTTP response code 404"
-        // was never removed.
+        // A stale tracker message must not keep a torrent past its ratio
+        // from being removed.
         let tracker_warning = TxRawTorrent {
             error: 1,
             error_string: "Tracker gave HTTP response code 404".into(),
@@ -949,7 +828,6 @@ mod tests {
 
     #[test]
     fn state_mapping_completion_semantics() {
-        // Stopped + percentDone 1.0 → PausedComplete (complete).
         let stopped_complete = TxRawTorrent {
             status: 0,
             percent_done: 1.0,
@@ -957,7 +835,6 @@ mod tests {
         };
         assert!(map_tx_state(&stopped_complete).is_complete());
 
-        // Stopped + percentDone < 1.0 → Paused (not complete).
         let stopped_incomplete = TxRawTorrent {
             status: 0,
             percent_done: 0.5,
@@ -965,7 +842,6 @@ mod tests {
         };
         assert!(!map_tx_state(&stopped_incomplete).is_complete());
 
-        // Seeding (status 6) → Seeding (complete).
         let seeding = TxRawTorrent {
             status: 6,
             percent_done: 1.0,
@@ -973,9 +849,7 @@ mod tests {
         };
         assert!(map_tx_state(&seeding).is_complete());
 
-        // Downloading (status 4) → not complete even at 100% — the
-        // status code is the authoritative signal for mid-transition
-        // states; percentDone catches up on the next poll tick.
+        // Status 4 at 100% is mid-transition: the status decides.
         let downloading = TxRawTorrent {
             status: 4,
             percent_done: 0.5,
@@ -983,10 +857,7 @@ mod tests {
         };
         assert!(!map_tx_state(&downloading).is_complete());
 
-        // A local error (class 3) → Warning regardless of status: the
-        // item waits, it is neither complete nor a failed download
-        // (failing it would blocklist the release and delete the data
-        // the missing mount still holds).
+        // A local error is Warning whatever the status.
         let errored = TxRawTorrent {
             status: 6,
             percent_done: 1.0,
@@ -997,8 +868,6 @@ mod tests {
         assert_eq!(map_tx_state(&errored), DownloadItemState::Warning);
         assert!(!map_tx_state(&errored).is_errored());
         assert!(!map_tx_state(&errored).is_complete());
-        // A tracker warning (class 1) fills errorString on a torrent
-        // that is still seeding; it is not a failed download.
         let tracker_warning = TxRawTorrent {
             status: 6,
             percent_done: 1.0,
@@ -1009,7 +878,6 @@ mod tests {
         assert!(!map_tx_state(&tracker_warning).is_errored());
         assert!(map_tx_state(&tracker_warning).is_complete());
 
-        // Seeding + stalled → SeedingStalled, still complete.
         let seeding_stalled = TxRawTorrent {
             status: 6,
             percent_done: 1.0,
@@ -1054,10 +922,7 @@ mod tests {
 
     #[test]
     fn to_download_files_missing_file_stats_defaults_wanted_true() {
-        // If fileStats drops short (shouldn't happen against real
-        // Transmission, but defensive against malformed responses),
-        // default to wanted=true rather than silently marking files as
-        // skipped.
+        // A short fileStats reads as wanted, never as skipped.
         let raw = TxRawTorrent {
             files: vec![TxRawFile {
                 name: "ep1.mkv".into(),
@@ -1074,9 +939,6 @@ mod tests {
 
     #[test]
     fn label_filter_applied_on_listing() {
-        // Smoke-test of the filter predicate used in list_scoped: only
-        // torrents whose labels array contains the client's label are
-        // kept.
         let label = "ryokan".to_string();
         let torrents = vec![
             TxRawTorrent {
@@ -1103,18 +965,11 @@ mod tests {
         assert_eq!(kept[0].name, "scoped");
     }
 
-    /// Live smoke test against a Transmission daemon at
-    /// `http://localhost:9091` (lscr.io/linuxserver/transmission
-    /// defaults — user `transmission`, password `transmission`).
-    /// Opt in by running:
+    /// Live smoke against Transmission at `http://localhost:9091`
+    /// (linuxserver defaults, `transmission` / `transmission`):
     ///
     ///     RYOKAN_TRANSMISSION_E2E=1 cargo test --release \
     ///       transmission::tests::live_smoke -- --ignored --nocapture
-    ///
-    /// Exercises the full surface Ryokan itself hits: test →
-    /// add_torrent → list_scoped → duplicate-add → pause/resume →
-    /// get_files → delete. Gated behind `#[ignore]` + env var so CI
-    /// never depends on a daemon being up.
     #[tokio::test]
     #[ignore = "requires live Transmission at localhost:9091"]
     async fn live_smoke() {
@@ -1185,16 +1040,8 @@ mod tests {
         eprintln!("smoke passed");
     }
 
-    /// Upload a local `.torrent` to Transmission via `torrent-add`
-    /// RPC with the `metainfo` field (base64-encoded bytes), applying
-    /// `paused=true` and the Ryokan label at add time. Returns the
-    /// infohash Transmission assigned.
-    ///
-    /// Handles Transmission's CSRF session handshake: first request
-    /// returns HTTP 409 with an `X-Transmission-Session-Id` header
-    /// that must be echoed on every subsequent request. Documented
-    /// in `transmission.rs`'s file header and in CLAUDE.md's
-    /// download-client quirks.
+    /// Upload a local `.torrent` as base64 `metainfo`, paused and labeled,
+    /// doing the CSRF handshake itself. Returns the infohash.
     async fn upload_torrent_file_transmission(
         base_url: &str,
         user: &str,
@@ -1217,7 +1064,6 @@ mod tests {
             },
         });
 
-        // First attempt — expect 409 + session header.
         let first = client
             .post(format!("{base_url}/transmission/rpc"))
             .basic_auth(user, Some(pass))
@@ -1229,7 +1075,7 @@ mod tests {
             .headers()
             .get("X-Transmission-Session-Id")
             .map(|v| v.to_str().expect("session id utf8").to_string());
-        // If Transmission returned 200 already (no auth required), use it.
+        // A 200 here needs no handshake.
         let resp: Value = if first.status() == 200 {
             first.json().await.expect("transmission first json")
         } else {
@@ -1258,10 +1104,7 @@ mod tests {
             retry.json().await.expect("transmission retry json")
         };
 
-        // Response shape: {"result": "success",
-        //                  "arguments": {"torrent-added": {"hashString": "...", ...}}}
-        // or              {"result": "success",
-        //                  "arguments": {"torrent-duplicate": {"hashString": "...", ...}}}
+        // `arguments` holds `torrent-added` or `torrent-duplicate`.
         assert_eq!(
             resp.get("result").and_then(|v| v.as_str()),
             Some("success"),
@@ -1279,12 +1122,8 @@ mod tests {
             .to_string()
     }
 
-    /// Live smoke covering `add_torrent_with_file_filter` narrowing
-    /// (C1) and the re-narrow preservation contract (C2) against
-    /// Transmission. Mirrors the qBit/Deluge equivalents at the
-    /// intent layer; differs at the wire-protocol layer (CSRF
-    /// session handshake, `files-wanted`/`files-unwanted` file
-    /// priority shape).
+    /// Live smoke for `add_torrent_with_file_filter` narrowing and the
+    /// re-narrow keeping earlier choices.
     ///
     ///     RYOKAN_TRANSMISSION_E2E=1 cargo test \
     ///       transmission::tests::live_smoke_narrowed -- --ignored --nocapture
@@ -1392,7 +1231,6 @@ mod tests {
         }
         eprintln!("C2 re-narrow verified");
 
-        // A7: delete with delete_files=true removes torrent + files
         client
             .delete(&info_hash, true)
             .await
@@ -1412,9 +1250,7 @@ mod tests {
         eprintln!("narrowed-smoke passed");
     }
 
-    /// Live smoke for B2: Transmission `list_scoped` filters by
-    /// native label (4.x labels feature). A torrent with a different
-    /// label must not surface in Ryokan's scoped list.
+    /// Live smoke: `list_scoped` leaves out a torrent with another label.
     ///
     ///     RYOKAN_TRANSMISSION_E2E=1 cargo test \
     ///       transmission::tests::live_smoke_scoped_exclusion -- --ignored --nocapture
@@ -1476,7 +1312,7 @@ mod tests {
         eprintln!("scoped-exclusion smoke passed");
     }
 
-    /// Error-path live smoke (F1 / F2 / F3) against Transmission.
+    /// Live smoke for the error paths.
     #[tokio::test]
     #[ignore = "requires live Transmission at localhost:9091"]
     async fn live_smoke_error_paths() {
@@ -1513,7 +1349,7 @@ mod tests {
         eprintln!("error-paths smoke passed");
     }
 
-    /// E1+E2 live smoke for Transmission.
+    /// Live smoke for state and progress mapping.
     #[tokio::test]
     #[ignore = "requires live Transmission at localhost:9091 + transmission-create"]
     async fn live_smoke_state_progress() {
@@ -1558,7 +1394,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("torrent never appeared"))
         }
 
-        // Uploaded with paused=true → expect Paused.
         let t = poll_until_state(
             &client,
             &info_hash,
@@ -1620,12 +1455,6 @@ mod tests {
     }
 }
 
-/// Wire-level Transmission RPC coverage via `wiremock`. Covers the
-/// Transmission-specific quirks (X-Transmission-Session-Id 409
-/// handshake + mid-stream rotation, `torrent-duplicate` envelope
-/// signal inside a success result, `files-wanted` /
-/// `files-unwanted` array API, `delete-local-data` flag on
-/// `torrent-remove`) against a mock `/transmission/rpc` endpoint.
-/// Parallel structure to qBit and Deluge wiremock trees.
+/// Trait methods over a mocked `/transmission/rpc`.
 #[cfg(test)]
 mod wiremock_tests;

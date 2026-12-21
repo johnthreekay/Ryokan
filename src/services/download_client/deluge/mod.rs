@@ -1,39 +1,23 @@
-//! Deluge implementation of [`DownloadClient`]. Speaks the Deluge Web
-//! UI JSON-RPC API at `POST <base_url>/json`.
+//! Deluge implementation of [`DownloadClient`] over the Web UI JSON-RPC
+//! API at `POST <base_url>/json`.
 //!
-//! Deluge-specific quirks worth flagging for future readers (most of
-//! these are spelled out in the #63 plan at ~/Documents/ryokan-plan-
-//! pluggable-download-clients.md → Phase 2):
-//!   - **Two-step connect**: `auth.login(password)` establishes a
-//!     session cookie, but a freshly-authenticated session isn't
-//!     connected to any daemon. Every `core.*` call fails with
-//!     `"Unknown method"` (NOT "not connected" — the methods aren't
-//!     even registered on the web process) until `web.connect(host_id)`
-//!     runs. Single most common first-time integration failure.
-//!   - **Label plugin required for scoping**: Ryokan sets a per-grab
-//!     label (default `"ryokan"`) and filters `list_scoped` by it.
-//!     The Label plugin is bundled with Deluge but disabled by
-//!     default; the connection test enables it via `core.enable_plugin`
-//!     when it sees `Label` in `available_plugins` but not
-//!     `enabled_plugins`. There's an upstream Deluge bug where an
-//!     enabled-but-not-restarted Label plugin leaves RPC methods
-//!     unregistered on the web process for one session; we re-call
-//!     `web.connect` after enabling to force a method re-registration.
-//!   - **File priority scale is 0 / 1 / 4 / 7** (Skip / Low / Normal /
-//!     High), NOT qBit's 0 / 1 / 6 / 7. Writing `1` for "wanted"
-//!     would set the file to Low priority (bandwidth-de-prioritized
-//!     relative to peers), which is wrong. Ryokan writes `0` for
-//!     skip and `4` for wanted.
-//!   - **Duplicate-add detection is message-matching**: the error
-//!     code fluctuates across versions (ticket deluge-dev/#3507) so
-//!     we match on the substring `"Torrent already in session"` (and
-//!     `"Torrent already being added"` for the racing-add case).
-//!   - **No `has_metadata` field** in `core.get_torrent_status`
-//!     output — live-probed against Deluge 2.x + Label plugin 0.3.
-//!     Proxy for metadata-ready: `files` array non-empty.
-//!   - **Missing fields silently omitted**: `get_torrent_status`
-//!     drops unknown keys from the response rather than returning an
-//!     error. Every deserializer here uses `#[serde(default)]`.
+//! Wire quirks:
+//!   - Two-step connect: `auth.login(password)` gives a session cookie
+//!     that isn't connected to any daemon. Every `core.*` call answers
+//!     `"Unknown method"` (the methods aren't registered on the web
+//!     process) until `web.connect(host_id)` runs.
+//!   - Scoping needs the Label plugin, bundled but disabled by default.
+//!     The connect enables it when it is available but not enabled, then
+//!     calls `web.connect` again: Deluge doesn't register a newly
+//!     enabled plugin's RPC methods on an existing web session.
+//!   - File priorities are 0 / 1 / 4 / 7 (Skip / Low / Normal / High),
+//!     not qBit's 0 / 1 / 6 / 7. Ryokan writes 0 and 4; `1` would mean Low.
+//!   - Duplicate adds are detected by message text: the error code
+//!     varies across versions (deluge-dev ticket 3507).
+//!   - `core.get_torrent_status` has no `has_metadata` field (Deluge 2.x,
+//!     Label 0.3). A non-empty `files` array means metadata is in.
+//!   - `get_torrent_status` silently omits keys it doesn't have, so every
+//!     deserializer here uses `#[serde(default)]`.
 
 use async_trait::async_trait;
 use reqwest::Client;
@@ -49,14 +33,12 @@ use super::{
 };
 
 /// Deluge file priority: 0 = Skip, 1 = Low, 4 = Normal, 7 = High.
-/// Ryokan only ever writes 0 and 4 — the Low/High levels are a
-/// Deluge-UI feature Ryokan doesn't control from scoring.
+/// Ryokan writes only 0 and 4.
 const DELUGE_PRIO_SKIP: i32 = 0;
 const DELUGE_PRIO_NORMAL: i32 = 4;
 
-/// Metadata-wait budget for `add_torrent_with_file_filter`. Matches
-/// qBit's 10-second ceiling so selective-narrowing latency is
-/// consistent across clients — longer waits block interactive grabs.
+/// Metadata wait for the selective and paused adds, the same as qBit's:
+/// an interactive grab waits on it.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct DelugeClient {
@@ -64,17 +46,11 @@ pub struct DelugeClient {
     password: String,
     label: String,
     http: Client,
-    /// Flipped to `true` after a successful `auth.login` +
-    /// `web.connect`. Any RPC error that smells like "session
-    /// expired" or "not connected to daemon" clears it so the next
-    /// call re-runs the full handshake. Atomic so the
-    /// `ensure_connected` path doesn't serialize mutations behind a
-    /// tokio mutex.
+    /// Set after `auth.login` + `web.connect` succeed. A disconnect-shaped
+    /// RPC error clears it so the next call runs the handshake again.
     connected: Arc<AtomicBool>,
-    /// Serializes concurrent `ensure_connected` calls so only one
-    /// task runs the auth + connect dance when the flag is false.
-    /// Without this, a burst of first-time callers all race to log
-    /// in and set up the Label plugin.
+    /// One handshake at a time, so a burst of first callers doesn't all
+    /// log in and set up the Label plugin.
     connect_lock: Arc<Mutex<()>>,
 }
 
@@ -89,11 +65,9 @@ struct RpcError {
     message: String,
 }
 
-/// Raw torrent status fields Ryokan needs. Every field is
-/// `#[serde(default)]` because Deluge silently omits keys that
-/// aren't populated yet (e.g. pre-metadata torrents have empty
-/// `files` but no `total_size`, and plugin-provided fields like
-/// `label` only appear when the Label plugin is loaded).
+/// Torrent status fields Ryokan reads. All `#[serde(default)]`: Deluge
+/// omits keys it doesn't have (`label` only exists with the Label plugin
+/// loaded).
 #[derive(Debug, Deserialize, Default)]
 struct DelugeRawTorrent {
     #[serde(default)]
@@ -114,7 +88,7 @@ struct DelugeRawTorrent {
     total_size: i64,
     #[serde(default)]
     is_finished: bool,
-    /// Per-torrent ratio stop (issue #228). Deluge copies the global
+    /// Per-torrent ratio stop. Deluge copies the global
     /// `stop_seed_at_ratio` / `stop_seed_ratio` into each torrent's
     /// options at add time, so these are the effective values.
     #[serde(default)]
@@ -129,13 +103,9 @@ struct DelugeRawTorrent {
     files: Vec<DelugeRawFile>,
     #[serde(default)]
     file_priorities: Vec<i32>,
-    /// Per-file progress as a parallel array aligned to `files`,
-    /// each entry 0.0–1.0 (fraction, NOT percentage). qBit's
-    /// `TorrentFile.progress` uses the same fraction scale; Deluge's
-    /// per-torrent `progress` is 0–100 but `file_progress` is 0–1.
-    /// Post-processing's "is this file complete?" check filters on
-    /// `f.progress >= 1.0`, so this array needs to be populated
-    /// correctly or every Deluge grab stays pending forever.
+    /// Per-file progress, parallel to `files`, as a 0.0 to 1.0 fraction
+    /// (the torrent's own `progress` is 0 to 100). Post-processing wants
+    /// `>= 1.0` per file, so without it a grab stays pending forever.
     #[serde(default)]
     file_progress: Vec<f64>,
 }
@@ -177,10 +147,7 @@ impl DelugeClient {
         }
     }
 
-    /// JSON-RPC round-trip. Returns the raw `result` value. The caller
-    /// is responsible for deserializing into a concrete type — keeps
-    /// the one-HTTP-call helper generic while letting each callsite
-    /// own its schema.
+    /// One JSON-RPC round-trip, returning the raw `result`.
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         let req = RpcRequest {
             method,
@@ -212,19 +179,16 @@ impl DelugeClient {
         Ok(parsed.result.unwrap_or(Value::Null))
     }
 
-    /// First-time or reconnect-after-expiry handshake:
-    /// `auth.login` → `web.get_hosts` → `web.connect`. Ensures the
-    /// Label plugin is enabled so `list_scoped` filtering works.
-    /// Serialized under `connect_lock` so concurrent callers collapse
-    /// to a single handshake rather than racing.
+    /// Handshake: `auth.login`, `web.get_hosts`, `web.connect`, then the
+    /// Label plugin and our label. Concurrent callers collapse to one run
+    /// under `connect_lock`.
     async fn connect(&self) -> Result<(), String> {
         let _guard = self.connect_lock.lock().await;
-        // Double-check in case another task beat us through the lock.
+        // Another task may have connected while we waited for the lock.
         if self.connected.load(Ordering::SeqCst) {
             return Ok(());
         }
 
-        // Step 1: auth.
         let ok: bool =
             serde_json::from_value(self.rpc("auth.login", json!([self.password])).await?)
                 .map_err(|e| format!("Deluge auth.login unexpected response: {e}"))?;
@@ -232,11 +196,6 @@ impl DelugeClient {
             return Err("Deluge auth failed: invalid password".into());
         }
 
-        // Step 2: resolve host_id and connect to the daemon. No need
-        // to cache the host_id across calls — every `connect()`
-        // invocation re-fetches it, which is fine because
-        // `connect()` only runs on initial handshake + session
-        // expiry re-probes (not per-call).
         let hosts_raw = self.rpc("web.get_hosts", json!([])).await?;
         let hosts: Vec<Value> = serde_json::from_value(hosts_raw)
             .map_err(|e| format!("Deluge web.get_hosts parse failed: {e}"))?;
@@ -248,30 +207,21 @@ impl DelugeClient {
             .ok_or("Deluge web.get_hosts returned no hosts")?
             .to_string();
 
-        // web.connect returns the list of daemon methods now available
-        // via RPC. We don't inspect the list — the only signal we need
-        // is the absence of an error.
+        // Answers with the daemon's method list; only an error matters.
         self.rpc("web.connect", json!([host_id])).await?;
 
-        // Step 3: ensure Label plugin is enabled. list_scoped's
-        // server-side `{"label": "ryokan"}` filter requires it, and so
-        // does per-torrent label assignment in add_torrent.
+        // `list_scoped`'s label filter and the add's labeling need it.
         self.ensure_label_plugin(&host_id).await?;
 
-        // Step 4: ensure our label exists. Idempotent — duplicate adds
-        // error with "Label already exists" which we swallow.
         let _ = self.ensure_label_exists().await;
 
         self.connected.store(true, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Detects the Label plugin state via `web.get_plugins` and
-    /// enables it via `core.enable_plugin` if missing. Re-runs
-    /// `web.connect(host_id)` after enabling because Deluge doesn't
-    /// register newly-enabled plugin RPC methods on an existing web
-    /// session until a re-connect (upstream bug, still present in
-    /// Deluge 2.x).
+    /// Enables the Label plugin when it is available but off, then runs
+    /// `web.connect` again: Deluge 2.x doesn't register a newly enabled
+    /// plugin's RPC methods on an existing web session until a reconnect.
     async fn ensure_label_plugin(&self, host_id: &str) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Plugins {
@@ -293,17 +243,13 @@ impl DelugeClient {
             );
         }
 
-        // Enable + force method re-registration via a reconnect.
         let _ = self.rpc("core.enable_plugin", json!(["Label"])).await?;
         self.rpc("web.connect", json!([host_id])).await?;
         Ok(())
     }
 
     async fn ensure_label_exists(&self) -> Result<(), String> {
-        // Duplicate-add surfaces as {"error": {"message": "...Label
-        // already exists..."}}. Treat that as success; any other
-        // error bubbles up as-is so connection faults don't get
-        // swallowed here.
+        // An existing label answers "Label already exists": success.
         match self.rpc("label.add", json!([self.label])).await {
             Ok(_) => Ok(()),
             Err(msg) if msg.contains("Label already exists") => Ok(()),
@@ -311,11 +257,9 @@ impl DelugeClient {
         }
     }
 
-    /// Run a connected RPC call. On first invocation, runs the full
-    /// handshake. On subsequent invocations, clears the `connected`
-    /// flag and retries once if the error looks like session expiry
-    /// or daemon disconnect — both of which surface as "Unknown
-    /// method" from Deluge's web proxy rather than a 401/403 status.
+    /// An RPC call that needs the daemon. Connects first if needed, and
+    /// reconnects and retries once on a disconnect-shaped error: session
+    /// expiry and a lost daemon both answer "Unknown method", not a 401.
     async fn connected_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         if !self.connected.load(Ordering::SeqCst) {
             self.connect().await?;
@@ -331,21 +275,15 @@ impl DelugeClient {
         }
     }
 
-    /// Shared implementation for `add_torrent` / `add_torrent_paused`.
-    /// `add_paused` flips Deluge's native `add_paused` option; both
-    /// outer entry points share the duplicate-detection + labeling
-    /// logic so they behave identically apart from the initial
-    /// running-state.
+    /// The add, duplicate detection and labeling behind `add_torrent` and
+    /// `add_torrent_paused`.
     async fn add_torrent_inner(
         &self,
         url: &str,
         info_hash: &str,
         add_paused: bool,
     ) -> Result<AddOutcome, String> {
-        // `core.add_torrent_magnet` for magnet URIs; `core.add_torrent_url`
-        // for http:// .torrent URLs. The distinction matters because
-        // `add_torrent_magnet` errors on an http URL and vice versa
-        // (both methods parse their input and reject the other shape).
+        // Each method rejects the other's URL shape.
         let (method, params) = if url.starts_with("magnet:") {
             (
                 "core.add_torrent_magnet",
@@ -358,14 +296,8 @@ impl DelugeClient {
             )
         };
 
-        // Fallback hash for labeling: the caller's pre-computed
-        // info_hash, lowercased. Used in arms where Deluge doesn't
-        // hand back a hash itself (`add_torrent_url` null-return) or
-        // where the torrent already exists (AlreadyPresent).
-        // `None` if the caller didn't supply one — `info_hash` empty
-        // means `extract_hash` couldn't parse the URL and a
-        // `label.set_torrent("", ...)` call would just produce a
-        // spurious error.
+        // The hash to label by when Deluge hands none back (a URL add, a
+        // duplicate). None for an empty hash: labeling "" only errors.
         let caller_hash = if info_hash.is_empty() {
             None
         } else {
@@ -374,33 +306,20 @@ impl DelugeClient {
 
         let (outcome, hash_for_label) = match self.connected_rpc(method, params).await {
             Ok(Value::String(hash)) if !hash.is_empty() => (AddOutcome::Added, Some(hash)),
-            // `add_torrent_url` returns null on success rather than the
-            // hash. Fall back to the caller's pre-computed `info_hash`
-            // so labeling still runs through the same post-match block
-            // as the string-return and AlreadyPresent arms — any hash
-            // we know, we label.
+            // `add_torrent_url` answers null on success, not the hash.
             Ok(_) => (AddOutcome::Added, caller_hash.clone()),
             Err(msg) if is_duplicate_add_error(&msg) => {
-                // Deluge's "already in session" error carries the
-                // infohash in the message ("Torrent already in session
-                // (<hash>)"). We don't bother parsing it out — the
-                // caller pre-computed `info_hash` and passed it in.
-                // Tag the existing torrent with our label too: if the
-                // user (or Ryokan from a prior session) manually
-                // added this torrent without the label, the re-grab
-                // should "adopt" it rather than leave it invisible to
+                // Label the existing torrent too, so one added without
+                // the label is adopted rather than invisible to
                 // `list_scoped`.
                 (AddOutcome::AlreadyPresent, caller_hash)
             }
             Err(msg) => return Err(msg),
         };
 
-        // Tag the torrent with our scoping label. Failures here are
-        // non-fatal to the grab — the torrent is in the client — but
-        // matter for `list_scoped` visibility: an unlabeled torrent
-        // won't show up in the label-filtered listing and Ryokan will
-        // sit forever waiting for it to "appear." Log so the operator
-        // has a trail when that happens.
+        // A labeling failure doesn't fail the grab (the torrent is in the
+        // client), but an unlabeled torrent never shows in `list_scoped`,
+        // so it is logged.
         if let Some(hash) = hash_for_label
             && let Err(e) = self
                 .connected_rpc("label.set_torrent", json!([hash, self.label]))
@@ -420,11 +339,8 @@ impl DelugeClient {
 }
 
 fn is_disconnect_error(msg: &str) -> bool {
-    // `core.*` methods disappear from the RPC surface when the web
-    // process loses its daemon connection — the Deluge web proxy
-    // returns "Unknown method" rather than a more specific status.
-    // The "Not connected to a daemon" variant shows up less often
-    // but is worth catching too.
+    // The web process drops the `core.*` methods when it loses the
+    // daemon, so a call answers "Unknown method".
     msg.contains("Unknown method") || msg.contains("Not connected to a daemon")
 }
 
@@ -432,13 +348,9 @@ fn is_disconnect_error(msg: &str) -> bool {
 impl DownloadClient for DelugeClient {
     async fn test(&self) -> Result<String, String> {
         self.connect().await?;
-        // `daemon.get_version` returns the Deluge daemon version
-        // string ("2.2.0" etc.). Picked over `daemon.info` — the
-        // latter is NOT exposed through the web-proxy's `/json`
-        // endpoint (only the raw daemon RPC on port 58846), so
-        // calling it here returns "Unknown method" post-connect
-        // and the settings page shows "Connection failed" despite
-        // the handshake working. Live-probed 2026-04-21.
+        // Not `daemon.info`: the web proxy's `/json` doesn't expose it
+        // (only the daemon's own RPC on port 58846 does), so it answers
+        // "Unknown method" after a good handshake.
         let version: String =
             serde_json::from_value(self.connected_rpc("daemon.get_version", json!([])).await?)
                 .map_err(|e| format!("Deluge daemon.get_version parse failed: {e}"))?;
@@ -452,34 +364,20 @@ impl DownloadClient for DelugeClient {
 
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         super::check_release_url(url)?;
-        // Same leaky abstraction qBit 5.x has: Deluge's `add_paused=True`
-        // stops the peer handshake, which in turn prevents the
-        // libtorrent metadata-exchange extension from running — so a
-        // magnet added paused never fetches its `info` dict and
-        // `get_files` returns empty forever. The picker modal's
-        // readiness poll then hangs until the TTL sweep fires.
-        //
-        // Workaround mirrors the qBit impl: add running, wait for
-        // metadata up to the shared 10s budget, then mark every file
-        // as skipped so no content flows. The trait contract's
-        // post-condition ("no file data being downloaded") still
-        // holds; the only leak is that the torrent is technically
-        // active during metadata fetch, typically 1-3s for magnets
-        // with cached tracker responses.
+        // As with qBit 5.x, a magnet added paused never fetches its
+        // metadata (no peer handshake), so `get_files` stays empty and the
+        // picker hangs. Instead: add running, wait for metadata, mark
+        // every file skipped, then pause. The torrent is active only
+        // during the metadata fetch.
         if info_hash.is_empty() {
-            // Without a hash we can't poll per-torrent status, so
-            // fall back to the simple paused-add — the caller will
-            // hit the same empty `get_files` problem but at least
-            // we don't block here on a torrent we can't address.
+            // No hash to poll by: a plain paused add.
             return self.add_torrent_inner(url, info_hash, true).await;
         }
 
         let outcome = self.add_torrent_inner(url, info_hash, false).await?;
         let hash_lc = info_hash.to_ascii_lowercase();
 
-        // Poll until the file list is populated. Deluge reports
-        // `files: []` until metadata arrives; we reuse the same
-        // signal `add_torrent_with_file_filter` does.
+        // `files` is empty until metadata arrives.
         let start = Instant::now();
         let mut delay = Duration::from_millis(500);
         let file_count = loop {
@@ -492,20 +390,16 @@ impl DownloadClient for DelugeClient {
                 break status.files.len();
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Same fallback as qBit's path: the torrent is left
-                // running with all files at default priority. The
-                // picker sees an empty file list, surfaces a timeout
-                // error to the user, and the sweep auto-commits
-                // everything on TTL. Matches "no path out of the
-                // modal causes the intended grab to be deleted."
+                // Left running with every file wanted: the picker shows a
+                // timeout and the sweep commits the whole torrent, so no
+                // way out of the modal deletes the grab.
                 return Ok(outcome);
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(2));
         };
 
-        // Mark every file as skipped. `set_torrent_options` takes a
-        // full priority array sized to the file count.
+        // `set_torrent_options` takes a full-length priority array.
         let skip_all: Vec<i32> = vec![DELUGE_PRIO_SKIP; file_count];
         let _: Value = self
             .connected_rpc(
@@ -514,10 +408,7 @@ impl DownloadClient for DelugeClient {
             )
             .await?;
 
-        // Pause after priorities land. At this point metadata is
-        // fetched and every file is marked skip, so a pause here
-        // can't regress into the "metadata never arrives" hole —
-        // the torrent can sit paused until the user confirms.
+        // Metadata is in, so pausing now is safe.
         let _: Value = self
             .connected_rpc("core.pause_torrent", json!([[hash_lc]]))
             .await?;
@@ -539,10 +430,7 @@ impl DownloadClient for DelugeClient {
 
         self.add_torrent(url, &hash_lc).await?;
 
-        // Poll for metadata. Deluge has no `has_metadata` field in
-        // this version — `files` array non-empty is the signal. Same
-        // 10s budget as qBit so selective-narrowing latency is
-        // consistent across impls.
+        // No `has_metadata` field: a non-empty `files` is the signal.
         let start = Instant::now();
         let mut delay = Duration::from_millis(500);
         let files: Vec<DelugeRawFile> = loop {
@@ -558,10 +446,7 @@ impl DownloadClient for DelugeClient {
                 break status.files;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Same fallback semantics as the qBit impl: drop the
-                // narrow, let the torrent download everything. The
-                // grab row stays valid; user just gets a full download
-                // instead of a filtered one.
+                // Give up the narrowing; the torrent downloads everything.
                 return Ok(SelectiveOutcome::FullDownload);
             }
             tokio::time::sleep(delay).await;
@@ -574,10 +459,8 @@ impl DownloadClient for DelugeClient {
             _ => return Ok(SelectiveOutcome::FullDownload),
         };
 
-        // Detect prior narrowing: if any existing priority is 0 (skip),
-        // an earlier grab has already touched this torrent. Merge the
-        // new keep set in additively — only bump new files from 0 →
-        // normal; leave files already at normal/high untouched.
+        // A skipped file means an earlier grab narrowed this torrent:
+        // only add the new picks (skip to normal) and leave the rest.
         let current: Vec<i32> = serde_json::from_value(
             self.connected_rpc(
                 "core.get_torrent_status",
@@ -628,10 +511,8 @@ impl DownloadClient for DelugeClient {
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        // Server-side filter by label; no client-side scanning.
-        // Empty keys list returns all fields — cheap enough at
-        // Ryokan's scope and avoids future breakage if a new field
-        // becomes load-bearing for state mapping.
+        // Filtered by label on the server. The empty key list asks for
+        // every field (`seeding_done` reads the ratio ones).
         let filter = json!({"label": self.label});
         let raw: Value = self
             .connected_rpc("core.get_torrents_status", json!([filter, []]))
@@ -639,14 +520,8 @@ impl DownloadClient for DelugeClient {
         let map: std::collections::HashMap<String, DelugeRawTorrent> = serde_json::from_value(raw)
             .map_err(|e| format!("Deluge list_scoped parse failed: {e}"))?;
 
-        // The dict is keyed by infohash; inject the key into each
-        // `DelugeRawTorrent.hash` before conversion. We don't trust
-        // the inner `hash` field alone: `get_torrent_status` silently
-        // omits unknown keys, and future Deluge builds or forks
-        // aren't guaranteed to include `hash` in the status dict.
-        // Worst case without this: every `DownloadItem.hash` ends up
-        // empty and post-processing's grab→torrent match via
-        // `by_hash` silently fails.
+        // The dict is keyed by infohash. Fill `hash` from the key when the
+        // status omits it, or post-processing can't match any grab.
         Ok(map
             .into_iter()
             .map(|(key, mut raw)| {
@@ -683,9 +558,7 @@ impl DownloadClient for DelugeClient {
     }
 
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String> {
-        // `core.remove_torrent(hash, remove_data)` — single hash,
-        // not a list. Batch removal uses `core.remove_torrents` which
-        // we don't need.
+        // One hash, not a list (`core.remove_torrents` takes a list).
         self.connected_rpc("core.remove_torrent", json!([info_hash, delete_files]))
             .await?;
         Ok(())
@@ -697,9 +570,8 @@ impl DownloadClient for DelugeClient {
         files: &[usize],
         wanted: bool,
     ) -> Result<(), String> {
-        // Deluge only accepts a full-length priority array — there's
-        // no partial update. Read current priorities, patch the
-        // requested indices, write back.
+        // Deluge takes only a full-length priority array: read, patch,
+        // write back.
         let status: DelugeRawTorrent = serde_json::from_value(
             self.connected_rpc(
                 "core.get_torrent_status",
@@ -739,31 +611,18 @@ impl DownloadClient for DelugeClient {
         "Deluge"
     }
 
-    /// Issue #28 — apply per-torrent ratio rules via Deluge's
-    /// `core.set_torrent_options` API.
+    /// `core.set_torrent_options([hash], {stop_at_ratio: true,
+    /// stop_ratio})` (Deluge 2.x): the torrent stops at its own ratio
+    /// instead of the global one.
     ///
-    /// Wire shape (live-probed against Deluge 2.x):
-    /// `core.set_torrent_options([torrent_id], {options})` where
-    /// the options dict carries `stop_at_ratio: bool` + `stop_ratio:
-    /// float`. Setting `stop_at_ratio: true` flips the per-torrent
-    /// override so this torrent stops at its own ratio instead of
-    /// inheriting the global setting.
-    ///
-    /// Deluge core has **no idle-time stop concept** — torrents
-    /// stop on ratio only. `time_minutes`, when set, surfaces as a
-    /// debug log so operators see the no-op rather than thinking
-    /// it was applied. The autoremoveplus plugin extends Deluge
-    /// with idle-time stops but isn't bundled with vanilla Deluge,
-    /// so Ryokan can't assume it.
+    /// Deluge core has no time-based stop, so `time_minutes` is only
+    /// logged (the autoremoveplus plugin that adds one isn't bundled).
     async fn set_seed_rules(&self, info_hash: &str, rules: super::SeedRules) -> Result<(), String> {
         let hash_lower = info_hash.to_ascii_lowercase();
         let mut options = serde_json::Map::new();
         if let Some(ratio) = rules.ratio {
-            // serde_json::Number::from_f64 returns None for NaN /
-            // ±Inf. A Null in the options dict would silently
-            // unset the per-torrent stop_ratio on the wire — bail
-            // loudly so the operator sees the bad config instead
-            // of a torrent that seeds forever.
+            // NaN or infinity would go out as null and unset the stop
+            // ratio, so the torrent would seed forever. Refuse instead.
             let ratio_num = serde_json::Number::from_f64(ratio).ok_or_else(|| {
                 format!("deluge set_seed_rules: ratio {ratio} is not a finite number")
             })?;
@@ -788,34 +647,24 @@ impl DownloadClient for DelugeClient {
 }
 
 fn is_duplicate_add_error(msg: &str) -> bool {
-    // Deluge's error codes for duplicate-add are not stable across
-    // versions (see deluge-dev ticket #3507). Match on the two known
-    // message prefixes instead.
+    // The error code isn't stable across versions (deluge-dev ticket
+    // 3507); the message text is.
     msg.contains("Torrent already in session") || msg.contains("Torrent already being added")
 }
 
 fn to_download_item(raw: DelugeRawTorrent) -> DownloadItem {
     let state_kind = map_deluge_state(&raw);
     let seeding_done = deluge_seeding_done(&raw);
-    // content_path for Deluge is not a native field — compute from
-    // save_path + files' common prefix via the shared helper.
+    // Deluge has no content path; derive it from the files.
     let files_view: Vec<DownloadFile> = to_download_files(&raw);
     let content_path = super::compute_content_path(&raw.save_path, &files_view);
     DownloadItem {
         hash: raw.hash,
         name: raw.name,
         size: raw.total_size,
-        // Deluge reports progress as a percentage (0.0–100.0);
-        // qBit reports it as a fraction (0.0–1.0). Normalize to the
-        // fraction scale so `DownloadItem.progress` means the same
-        // thing across impls.
+        // Deluge reports a percentage; `DownloadItem` wants a fraction.
         progress: raw.progress / 100.0,
         dlspeed: raw.download_payload_rate,
-        // Preserve the raw native string in `state` so the Downloads
-        // UI's label-map keeps working for qBit; Deluge's strings
-        // don't match qBit's, so the UI will fall through to the
-        // raw value in its switch default. Phase 2+ UI work can
-        // generalize once a second client is actually live.
         state: raw.state,
         category: raw.label,
         eta: raw.eta,
@@ -845,12 +694,7 @@ fn to_download_files(raw: &DelugeRawTorrent) -> Vec<DownloadFile> {
                 .copied()
                 .map(|p| p != DELUGE_PRIO_SKIP)
                 .unwrap_or(true);
-            // Deluge's `file_progress` is a parallel array of
-            // 0.0–1.0 fractions, same scale as qBit's per-file
-            // `progress`. Defaulting to 0.0 on index mismatch is
-            // safe: post-processing's completion filter requires
-            // `>= 1.0`, so a missing entry just keeps the file
-            // flagged as "not ready" for one more tick.
+            // A missing entry reads as not ready yet.
             let progress = raw.file_progress.get(i).copied().unwrap_or(0.0);
             DownloadFile {
                 name: f.path.clone(),
@@ -862,34 +706,19 @@ fn to_download_files(raw: &DelugeRawTorrent) -> Vec<DownloadFile> {
         .collect()
 }
 
-/// Map Deluge's native state machine to Ryokan's 10-variant enum.
-/// Deluge exposes fewer distinct states than qBit; this map collapses
-/// the UI-visible distinctions (stalled / queued) that Deluge doesn't
-/// natively carry into their non-distinct counterparts — losing some
-/// granularity on the Downloads page for Deluge-backed torrents, but
-/// not losing any post-processing correctness (completion detection
-/// only cares about `is_complete`, which is derived from
-/// `is_finished` + state, not from the stalled/queued subdistinction).
+/// Deluge has no stalled state, so those never appear for it.
 fn map_deluge_state(raw: &DelugeRawTorrent) -> DownloadItemState {
     use DownloadItemState::*;
     match raw.state.as_str() {
-        // Deluge's `Error` covers a missing download path and disk
-        // errors alongside real failures; Sonarr reports it as a
-        // warning and never fails the download, so neither does
-        // Ryokan (failing it would blocklist the release and delete
-        // its data).
+        // `Error` also covers a missing download path and disk errors.
+        // Sonarr only warns on it, and failing it would blocklist the
+        // release and delete its data.
         "Error" => Warning,
         "Checking" | "Allocating" if raw.is_finished => CheckingSeed,
         "Checking" | "Allocating" => CheckingDownload,
         "Moving" => {
-            // `Moving` means files are mid-storage-move — post-
-            // processing MUST NOT import until the move finishes,
-            // regardless of `is_finished`. Collapse to `Downloading`
-            // (non-complete) so `is_complete()` returns false; the
-            // raw `Moving` string is preserved in `DownloadItem.state`
-            // for UI display. No `Moving` variant in the normalized
-            // enum because qBit doesn't have a distinct moving state
-            // either (its `checkingUP` covers the same window).
+            // Files are mid-move: never complete, whatever `is_finished`
+            // says, so post-processing doesn't import yet.
             Downloading
         }
         "Paused" if raw.is_finished => PausedComplete,
@@ -910,10 +739,7 @@ fn normalize_base_url(base_url: &str) -> String {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return trimmed.to_string();
     }
-    // Deluge's Web UI defaults to port 8112 with plain HTTP. We don't
-    // second-guess a user's scheme choice — if they type a bare host
-    // we assume HTTP on local/private IPs and HTTPS on public hosts,
-    // matching the qBit impl's heuristic.
+    // A bare host gets HTTP on a local or private address, else HTTPS.
     let lower = trimmed.to_ascii_lowercase();
     let is_local = lower.starts_with("localhost")
         || lower.starts_with("127.")
@@ -946,10 +772,6 @@ fn normalize_base_url(base_url: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Load-bearing object-safety check from Phase 1. The stub
-    /// version of this test lived here to catch trait regressions
-    /// before the real impl landed; now it doubles as a smoke test
-    /// that the real Deluge impl is still `dyn`-compatible.
     #[test]
     fn deluge_client_is_object_safe() {
         fn _assert_dyn_compatible(_c: Arc<dyn DownloadClient>) {}
@@ -985,12 +807,8 @@ mod tests {
 
     #[test]
     fn list_scoped_hash_injection_fills_empty_inner_hash() {
-        // Guards the #2 defensive branch in `list_scoped`: when
-        // Deluge's status dict omits the `hash` field (future fork /
-        // reduced key set), the outer dict key still carries the
-        // infohash and `list_scoped` injects it. Without this fix,
-        // every `DownloadItem.hash` would be `""` and post-processing's
-        // grab→torrent match via `by_hash` would silently fail.
+        // A status without `hash` takes the dict key, as `list_scoped`
+        // does.
         let key = "abcdef0123456789abcdef0123456789abcdef01".to_string();
         let mut raw = DelugeRawTorrent {
             hash: String::new(),
@@ -998,8 +816,6 @@ mod tests {
             state: "Downloading".into(),
             ..Default::default()
         };
-        // Mirror the `list_scoped` branch: inject the key iff the
-        // inner field was empty, then convert.
         if raw.hash.is_empty() {
             raw.hash = key.clone();
         }
@@ -1009,11 +825,7 @@ mod tests {
 
     #[test]
     fn list_scoped_hash_injection_preserves_non_empty_inner_hash() {
-        // The other half of the invariant: if the inner `hash` IS
-        // populated (common case), don't overwrite it. Belt check
-        // against a future "always trust the key" regression that
-        // would silently mismatch if Deluge ever keyed by something
-        // other than the infohash.
+        // A status that has `hash` keeps it over the key.
         let inner_hash = "0123456789abcdef0123456789abcdef01234567";
         let key = "wrongkey".to_string();
         let mut raw = DelugeRawTorrent {
@@ -1049,9 +861,7 @@ mod tests {
         };
         assert!(!map_deluge_state(&paused_incomplete).is_complete());
 
-        // CRITICAL: `Moving` must NOT be treated as complete even
-        // when is_finished is true — libtorrent is mid-move, reading
-        // content_path is a race.
+        // `Moving` is never complete: the files are mid-move.
         let moving = DelugeRawTorrent {
             state: "Moving".into(),
             is_finished: true,
@@ -1087,20 +897,14 @@ mod tests {
         assert_eq!(c.label, "anime-batch");
     }
 
-    /// Live smoke test against a running Deluge Web UI at
-    /// `http://localhost:8112` (lscr.io/linuxserver/deluge defaults —
-    /// Web UI password `deluge`). Opt in by running:
+    /// Live smoke against a Deluge Web UI at `http://localhost:8112`
+    /// (linuxserver/deluge defaults, password `deluge`):
     ///
     ///     RYOKAN_DELUGE_E2E=1 cargo test deluge::tests::live_smoke \
     ///       -- --ignored --nocapture
     ///
-    /// Exercises the full surface Ryokan itself hits: test →
-    /// add_torrent → list_scoped (with Label plugin round-trip) →
-    /// duplicate-add → pause/resume → get_files → delete. Gated
-    /// behind `#[ignore]` + env var so CI never depends on a daemon
-    /// being up. Mirrors the pattern established by
-    /// `transmission::tests::live_smoke` and
-    /// `rtorrent::tests::live_smoke`.
+    /// Covers test, add, the label round-trip, duplicate add,
+    /// pause / resume, get_files and delete.
     #[tokio::test]
     #[ignore = "requires live Deluge at localhost:8112"]
     async fn live_smoke() {
@@ -1117,7 +921,7 @@ mod tests {
         let magnet = "magnet:?xt=urn:btih:7a14d93f4c13e9c1ae255e0aa3b85a9aaf0cf52d&dn=sintel&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce";
         let info_hash = "7a14d93f4c13e9c1ae255e0aa3b85a9aaf0cf52d";
 
-        // Ensure a clean slate in case a prior run left state.
+        // Clear anything a prior run left.
         let _ = client.delete(info_hash, false).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
@@ -1174,18 +978,9 @@ mod tests {
         eprintln!("smoke passed");
     }
 
-    /// Upload a local `.torrent` file to Deluge via JSON-RPC
-    /// `core.add_torrent_file` with base64-encoded bytes. Returns
-    /// the infohash Deluge assigned. Handles the Deluge quirks:
-    /// `auth.login` then `web.connect(host_id)` before `core.*`
-    /// calls work (documented in `deluge.rs`'s file header and the
-    /// CLAUDE.md download-client quirks). Adds with `add_paused=True`
-    /// so the torrent doesn't try to download bogus content, and
-    /// applies the caller's label via the Label plugin post-add.
-    ///
-    /// Test-only; raw `reqwest::Client` with its own cookie jar to
-    /// avoid reaching inside `DelugeClient` just to piggyback on its
-    /// session state.
+    /// Uploads a local `.torrent` paused through `core.add_torrent_file`
+    /// (base64), labels it, and returns its infohash. Uses its own
+    /// `reqwest::Client` and session rather than `DelugeClient`'s.
     async fn upload_torrent_file_deluge(
         base_url: &str,
         password: &str,
@@ -1225,7 +1020,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("Deluge {method} json parse: {e}"))
         }
 
-        // 1. auth.login → session cookie
         let login = rpc(
             &client,
             base_url,
@@ -1239,7 +1033,6 @@ mod tests {
             "Deluge auth.login returned: {login}"
         );
 
-        // 2. web.get_hosts → pick the first (usually only) host
         let hosts = rpc(&client, base_url, "web.get_hosts", json!([])).await;
         let host_id = hosts
             .get("result")
@@ -1251,10 +1044,8 @@ mod tests {
             .expect("Deluge web.get_hosts returned no usable host id")
             .to_string();
 
-        // 3. web.connect(host_id) — required before core.* calls work
         rpc(&client, base_url, "web.connect", json!([host_id])).await;
 
-        // 4. core.add_torrent_file(filename, base64_filedump, options)
         use base64::{Engine, engine::general_purpose};
         let bytes = std::fs::read(torrent_path).expect("read .torrent");
         let b64 = general_purpose::STANDARD.encode(&bytes);
@@ -1271,10 +1062,10 @@ mod tests {
             .expect("Deluge core.add_torrent_file missing hash result")
             .to_string();
 
-        // 5. Apply the Label plugin label so list_scoped() round-trips.
-        //    core.enable_plugin is idempotent if already on.
+        // `core.enable_plugin` is idempotent. A `label.add` for an existing
+        // label errors, which is ignored.
         rpc(&client, base_url, "core.enable_plugin", json!(["Label"])).await;
-        rpc(&client, base_url, "label.add", json!([label.to_string()])).await; // may fail if label already exists; ignore
+        rpc(&client, base_url, "label.add", json!([label.to_string()])).await;
         rpc(
             &client,
             base_url,
@@ -1286,10 +1077,8 @@ mod tests {
         hash
     }
 
-    /// Live smoke covering `add_torrent_with_file_filter` narrowing
-    /// (C1) and the re-narrow preservation contract (C2) against
-    /// Deluge. Mirrors `qbittorrent::tests::live_smoke_narrowed` in
-    /// intent; differences are at the wire-protocol layer only.
+    /// Live smoke for `add_torrent_with_file_filter`: the first narrowing
+    /// (C1), a re-narrow that only adds (C2), and delete with files (A7).
     ///
     ///     RYOKAN_DELUGE_E2E=1 cargo test \
     ///       deluge::tests::live_smoke_narrowed -- --ignored --nocapture
@@ -1428,10 +1217,8 @@ mod tests {
         eprintln!("narrowed-smoke passed");
     }
 
-    /// Live smoke for B2: Deluge `list_scoped` filters by the Label
-    /// plugin label, so a torrent with a *different* label must not
-    /// surface. Uploads one Ryokan-labeled and one foreign-labeled
-    /// torrent, asserts only the Ryokan one appears in `list_scoped`.
+    /// Live smoke (B2): a torrent under another label stays out of
+    /// `list_scoped`.
     ///
     ///     RYOKAN_DELUGE_E2E=1 cargo test \
     ///       deluge::tests::live_smoke_scoped_exclusion -- --ignored --nocapture
@@ -1495,7 +1282,8 @@ mod tests {
         eprintln!("scoped-exclusion smoke passed");
     }
 
-    /// Error-path live smoke (F1 / F2 / F3) against Deluge.
+    /// Live smoke: delete and get_files of an unknown hash, and a
+    /// malformed add (F1 / F2 / F3).
     #[tokio::test]
     #[ignore = "requires live Deluge at localhost:8112"]
     async fn live_smoke_error_paths() {
@@ -1527,8 +1315,8 @@ mod tests {
         eprintln!("error-paths smoke passed");
     }
 
-    /// E1+E2 live smoke for Deluge: state transitions through
-    /// pause→resume→pause, progress sanity in [0.0, 1.0].
+    /// Live smoke: states through pause, resume, pause (E1), and progress
+    /// within 0.0 to 1.0 (E2).
     #[tokio::test]
     #[ignore = "requires live Deluge at localhost:8112 + transmission-create"]
     async fn live_smoke_state_progress() {
@@ -1571,7 +1359,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("torrent never appeared"))
         }
 
-        // Uploaded with add_paused=true → expect Paused.
+        // Uploaded paused.
         let t = poll_until_state(
             &client,
             &info_hash,
@@ -1647,19 +1435,12 @@ mod tests {
     }
 }
 
-/// Wire-level JSON-RPC coverage via `wiremock`. Parallel to the
-/// qBit wiremock tree — covers the Deluge-specific quirks (two-step
-/// connect handshake, Label plugin auto-enable + reconnect, 0/4
-/// file priority, single-hash `core.remove_torrent`) against a
-/// mock `/json` endpoint.
+/// JSON-RPC wire tests against a mock `/json` endpoint.
 #[cfg(test)]
 mod wiremock_tests;
 
 #[cfg(test)]
 mod seeding_done_tests {
-    //! Issue #228: Deluge pauses a torrent at `stop_ratio` when
-    //! `stop_at_ratio` is on; that paused, finished, at-ratio state is
-    //! what `deluge_seeding_done` looks for.
     use super::*;
 
     fn raw(

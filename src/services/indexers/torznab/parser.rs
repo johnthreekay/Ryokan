@@ -1,14 +1,5 @@
-//! Torznab/newznab response XML parser (regex-based, like
-//! [`crate::services::rss::feed`]).
-//!
-//! Parses three response shapes:
-//! - Search response (RSS 2.0 + `<torznab:attr>` extensions).
-//! - Caps response (`<caps>` with `<categories>`/`<searching>`/`<limits>`).
-//! - Error response (`<error code="N" description="..."/>`).
-//!
-//! Each `parse_*` returns a typed result; the caller decides what
-//! to do with `Err`. The parser does not hit the network — it's
-//! pure on `&str` input and entirely unit-testable.
+//! Torznab/newznab response parser, pure on `&str`: search responses
+//! (RSS 2.0 with `<torznab:attr>`), caps, and `<error>` bodies.
 
 use regex_lite::Regex;
 use std::collections::HashMap;
@@ -16,27 +7,19 @@ use std::sync::LazyLock;
 
 use super::super::{CategoryCap, IndexerCaps, Release, SearchModeCap};
 
-/// Decoded `<error code="N" description="..."/>` body. Returned
-/// even on HTTP 200 per protocol, so the caller compares against
-/// well-known codes (100/101 = bad creds, 200 = missing param,
-/// 900 = unknown failure, etc.) before treating the response as
-/// success.
+/// A decoded `<error code="N" description="..."/>` body, which arrives
+/// with HTTP 200.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TorznabError {
     pub code: i32,
     pub description: String,
 }
 
-/// Detect a torznab `<error/>` body. Returns `None` when the body
-/// looks like a normal response. Keep this cheap — it runs on
-/// every response before the search/caps parsers do their work.
+/// The `<error/>` in a body, if any. Runs on every response: keep it
+/// cheap.
 pub fn parse_error(xml: &str) -> Option<TorznabError> {
     static RE_ERROR: LazyLock<Regex> = LazyLock::new(|| {
-        // Self-closing `<error code="..." description="..."/>`.
-        // Some impls also emit it with attributes in reversed
-        // order or as paired tags; the `(?is)` flag lets the dot
-        // span newlines and the lazy quantifiers handle either
-        // shape. Captures: 1=code, 2=description.
+        // Self-closing or paired. Captures: 1=code, 2=description.
         Regex::new(r#"(?is)<error\b[^>]*\bcode\s*=\s*"(\d+)"[^>]*\bdescription\s*=\s*"([^"]*)""#)
             .expect("torznab error pattern compiles")
     });
@@ -46,16 +29,9 @@ pub fn parse_error(xml: &str) -> Option<TorznabError> {
     Some(TorznabError { code, description })
 }
 
-/// Parse a torznab search response into a list of [`Release`]
-/// records. The `indexer_id` and `indexer_priority` fields are
-/// stamped from the caller's snapshot so dedup attribution is
-/// deterministic across calls.
-///
-/// Returns `Ok(Err(TorznabError))` when the body is an error
-/// response (HTTP 200 + `<error/>`), `Ok(Ok(releases))` on
-/// success, and the outer `Err` only on unrecoverable parse
-/// failures (truly malformed XML — empty result list is *not* a
-/// failure).
+/// A search response's releases, each stamped with the indexer's id,
+/// priority and name. `Ok(Err(_))` for an `<error/>` body; an empty
+/// list is not a failure.
 pub fn parse_search_response(
     xml: &str,
     indexer_id: i64,
@@ -69,10 +45,8 @@ pub fn parse_search_response(
     let mut releases = Vec::new();
     for block in item_blocks(xml).take(MAX_ITEMS) {
         let release = parse_item_block(block, indexer_id, indexer_priority, indexer_name);
-        // Skip items with no usable identity. A torznab response
-        // shouldn't emit empty items, but be defensive — a single
-        // mangled item shouldn't shut out the rest of the page. A
-        // title past the release-title cap is no real release either.
+        // A mangled item is skipped, not the page. A title past the
+        // release-title cap is no real release.
         if release.title.is_empty()
             || release.title.len() > crate::services::media::MAX_RELEASE_TITLE_BYTES
         {
@@ -83,9 +57,8 @@ pub fn parse_search_response(
     Ok(Ok(releases))
 }
 
-/// Most items read from one search response. Prowlarr pages at 100
-/// and Jackett's aggregate rarely passes a few hundred; past this the
-/// rest of the page is ignored rather than scored.
+/// Most items read from one response; the rest are ignored. Prowlarr
+/// pages at 100 and Jackett's aggregate rarely passes a few hundred.
 pub(crate) const MAX_ITEMS: usize = 1000;
 
 fn parse_item_block(
@@ -100,16 +73,12 @@ fn parse_item_block(
     let pub_date_raw = decode_xml(&extract_tag(block, "pubDate"));
     let publish_date = parse_rfc2822_to_unix(&pub_date_raw);
 
-    // Enclosure attrs supply size + the canonical download URL.
-    // Spec says the enclosure URL is authoritative for downloads;
-    // `<link>` is sometimes a comments-page URL.
+    // The enclosure URL is the download; `<link>` is sometimes a
+    // comments page.
     let enclosure = parse_enclosure(block);
     let size_from_enclosure = enclosure.length;
 
-    // Build the torznab:attr map. Keyed by lowercase name so the
-    // caller doesn't have to remember the exact casing each indexer
-    // uses (Prowlarr/Jackett are consistent, but private trackers
-    // sometimes diverge).
+    // Names lowercased: some private trackers case them differently.
     let all_attrs = torznab_attr_pairs(block);
     let attrs = first_values(&all_attrs);
     let attr = |key: &str| attrs.get(&key.to_ascii_lowercase()).cloned();
@@ -123,8 +92,7 @@ fn parse_item_block(
     let leechers = attr("leechers")
         .or_else(|| {
             attr("peers").and_then(|p| {
-                // Some indexers omit `leechers` and only emit `peers`
-                // (= seeders + leechers). Derive when possible.
+                // Some send only `peers` (seeders + leechers).
                 let peers = p.parse::<i32>().ok()?;
                 Some((peers - seeders).max(0).to_string())
             })
@@ -132,14 +100,10 @@ fn parse_item_block(
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0);
     let magnet = attr("magneturl").unwrap_or_default();
-    // Only a real hash is kept; see `download_client::normalize_info_hash`
-    // for what an indexer-supplied `all` used to do. The `infohash`
-    // attribute is optional: without it the hash is read from the item's
-    // magnet, wherever it is (the `magneturl` attribute, the enclosure
-    // or the link). Read from the attribute alone, a magnet-only result
-    // was grabbed with an empty hash, so it could not be found in the
-    // client again by anything but its title, and neither the dedup nor
-    // the blocklist knew it.
+    // Only a real hash is kept (`normalize_info_hash`: some indexers
+    // send `all`). Without the attribute the hash comes from the item's
+    // magnet, wherever it is: a grab with no hash can't be found in the
+    // client again, and dedup and the blocklist miss it.
     let info_hash = attr("infohash")
         .and_then(|s| crate::services::download_client::normalize_info_hash(&s))
         .or_else(|| {
@@ -151,12 +115,8 @@ fn parse_item_block(
         })
         .unwrap_or_default();
 
-    // PR #107 review fix #2: use the multi-value extractor so a
-    // release marked with BOTH `5070` and `5999` (the AnimeTosho-
-    // via-Prowlarr mis-tag from Prowlarr#1253) surfaces both ids.
-    // The single-value `parse_categories` only returns the first
-    // observed value, which would silently break the title-parse
-    // fallback the doc comment promises.
+    // Every `category`, not the first: an item may carry both 5070 and
+    // a mis-tag like 5999.
     let categories = all_attrs
         .iter()
         .filter(|(name, _)| name == "category")
@@ -165,9 +125,6 @@ fn parse_item_block(
     let download_volume_factor = attr("downloadvolumefactor").and_then(|s| s.parse::<f32>().ok());
     let upload_volume_factor = attr("uploadvolumefactor").and_then(|s| s.parse::<f32>().ok());
 
-    // Stash unrecognized attrs in `extra` for the inspector to
-    // surface. Skip the well-known ones we already promoted to
-    // first-class fields so the map isn't redundant.
     let extra = attrs
         .iter()
         .filter(|(k, _)| !WELL_KNOWN_ATTRS.contains(&k.as_str()))
@@ -272,8 +229,7 @@ pub fn parse_repeating_attr(block: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Extract every category id reported on an item, including
-/// repeats.
+/// Every category id on an item, repeats included.
 pub fn extract_all_categories(block: &str) -> Vec<i32> {
     parse_repeating_attr(block, "category")
         .into_iter()
@@ -281,10 +237,8 @@ pub fn extract_all_categories(block: &str) -> Vec<i32> {
         .collect()
 }
 
-/// Parse a torznab caps response into [`IndexerCaps`]. Best-effort:
-/// missing fields render as None / empty Vec rather than failing.
-/// Indexers vary in how they format caps (Prowlarr is generous,
-/// some private trackers are sparse).
+/// A caps response. Best effort: indexers vary, so a missing field is
+/// `None` or empty, never an error.
 pub fn parse_caps_response(xml: &str) -> Result<IndexerCaps, String> {
     if let Some(err) = parse_error(xml) {
         return Err(format!(
@@ -313,22 +267,19 @@ pub fn parse_caps_response(xml: &str) -> Result<IndexerCaps, String> {
     })
 }
 
-/// Each `<category>` with its `<subcat>`s. Open tags are found first;
-/// a paired tag's body is the text up to its `</category>`, looked for
-/// only before the next open tag, so the scan is linear. The single
-/// `<category ...>(.*?)</category>` pattern this replaces kept an
-/// unclosed tag's search alive to the end of the input on every match
-/// after it: a 218 KB caps body took 15 seconds on a runtime worker.
+/// Each `<category>` with its `<subcat>`s. A paired tag's body is
+/// looked for only before the next open tag, so the scan is linear.
+/// Don't go back to one `<category ...>(.*?)</category>` pattern: an
+/// unclosed tag made every later match scan to the end (15 s for a
+/// 218 KB body).
 fn parse_caps_categories(xml: &str) -> Vec<CategoryCap> {
     static RE_CATEGORY_OPEN: LazyLock<Regex> = LazyLock::new(|| {
-        // Lazy `[^>]*?` keeps URLs-with-slashes safe. Captures:
-        // 1=attrs, 2=`/` for a self-closing tag.
+        // Captures: 1=attrs, 2=`/` for a self-closing tag.
         Regex::new(r#"(?is)<category\b([^>]*?)(/?)\s*>"#).expect("category pattern compiles")
     });
     static RE_SUBCAT: LazyLock<Regex> = LazyLock::new(|| {
-        // Lazy `[^>]*?` for the same reason as enclosure: attribute
-        // values can contain `/`. Subcats are self-closing so the
-        // captured trailing `/` is safe.
+        // Subcats are self-closing; a trailing `/` in the capture is
+        // harmless.
         Regex::new(r#"(?is)<subcat\b([^>]*?)>"#).expect("subcat pattern compiles")
     });
     struct Open<'a> {
@@ -386,9 +337,7 @@ fn parse_caps_categories(xml: &str) -> Vec<CategoryCap> {
 
 fn parse_caps_search_modes(xml: &str) -> Vec<SearchModeCap> {
     static RE_MODE: LazyLock<Regex> = LazyLock::new(|| {
-        // Match every search-mode element: `<search>`, `<tv-search>`,
-        // `<movie-search>`, etc. Lazy `[^>]*?` for the same URL-with-
-        // slashes reason as enclosure/subcat. Captures: 1=tag, 2=attrs.
+        // Captures: 1=tag, 2=attrs.
         Regex::new(r#"(?is)<((?:search|tv-search|movie-search|music-search|book-search|audio-search))\b([^>]*?)>"#)
             .expect("search mode pattern compiles")
     });
@@ -416,16 +365,13 @@ fn parse_caps_search_modes(xml: &str) -> Vec<SearchModeCap> {
     out
 }
 
-// ── Shared XML helpers (parallel to services::rss::feed) ─────────
-
 // ── Tag scanner ──────────────────────────────────────────────────
 //
 // The item path finds tags by hand: jump from `<` to `<` (a memchr
-// scan) and compare the name without ASCII case. regex-lite has no
-// literal prefilter, so `<item\b[^>]*>(.*?)</item>` plus a compiled
-// pattern per tag, enclosure and attribute ran the full matcher over
-// every byte several times: a 1,000-item page took ~190 ms in the
-// test profile, on a runtime worker.
+// scan) and compare the name without ASCII case. Don't swap in regexes:
+// regex-lite has no literal prefilter, and a pattern per tag ran the
+// full matcher over every byte several times (~190 ms a 1,000-item
+// page).
 
 /// An open tag: the attribute text between the name and `>`, and the
 /// offset just past `>`.
@@ -552,10 +498,9 @@ fn strip_cdata(value: &str) -> String {
         .to_string()
 }
 
-/// Decode the five XML predefined entities + numeric character
-/// references. Mirrors [`crate::services::rss::feed::decode_xml`]
-/// — kept as a sibling rather than re-exported because the RSS
-/// version is `pub(super)` to its module.
+/// The five predefined XML entities and numeric references. A twin of
+/// `rss::feed`'s private `decode_xml`. An unknown or bad entity is kept
+/// literally.
 fn decode_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -564,8 +509,7 @@ fn decode_xml(input: &str) -> String {
             out.push(c);
             continue;
         }
-        // Look ahead for `;`. If we don't see one within ~10 chars,
-        // emit the `&` literal and continue.
+        // No `;` within 10 chars: a literal `&`.
         let mut entity = String::new();
         let mut found = false;
         for _ in 0..10 {
@@ -601,15 +545,12 @@ fn decode_xml(input: &str) -> String {
                 {
                     out.push(ch);
                 } else {
-                    // Unparseable numeric entity — emit the literal
-                    // so the caller still has SOMETHING to inspect.
                     out.push('&');
                     out.push_str(&entity);
                     out.push(';');
                 }
             }
             _ => {
-                // Unknown named entity — emit the literal.
                 out.push('&');
                 out.push_str(&entity);
                 out.push(';');
@@ -619,24 +560,19 @@ fn decode_xml(input: &str) -> String {
     out
 }
 
-/// Parse an RFC 2822 datetime ("Fri, 24 Apr 2026 18:32:01 +0000")
-/// to a Unix timestamp. Defensive — any parse failure returns 0
-/// (publish_date Default) rather than poisoning the whole item.
+/// An RFC 2822 datetime ("Fri, 24 Apr 2026 18:32:01 +0000") as Unix
+/// seconds; 0 when it doesn't parse.
 fn parse_rfc2822_to_unix(s: &str) -> i64 {
     if s.is_empty() {
         return 0;
     }
-    // Manual parse to avoid pulling in `chrono` for one helper.
-    // RFC 2822 shape: "Day, DD Mon YYYY HH:MM:SS ±ZZZZ".
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() < 5 {
         return 0;
     }
-    // After splitting: parts[0]="Fri,", [1]="24", [2]="Apr",
-    // [3]="2026", [4]="18:32:01", [5?]="+0000".
-    // Ranges checked before the day math below: an indexer's day 0
-    // underflowed it, a huge day or an `i32::MIN` year overflowed it
-    // (a panic in debug builds, a wrapped timestamp in release).
+    // ["Fri,", "24", "Apr", "2026", "18:32:01", "+0000"?]. Day and year
+    // are range-checked first: out of range, the day math below
+    // overflows.
     let day: u32 = match parts[1].parse() {
         Ok(n @ 1..=31) => n,
         _ => return 0,
@@ -668,9 +604,7 @@ fn parse_rfc2822_to_unix(s: &str) -> i64 {
     let minute: u32 = time_parts[1].parse().unwrap_or(0);
     let second: u32 = time_parts[2].parse().unwrap_or(0);
 
-    // Convert to Unix timestamp via days-since-epoch math. Civil-
-    // calendar algorithm from Howard Hinnant's `date` library —
-    // valid for any proleptic Gregorian date.
+    // Howard Hinnant's days_from_civil.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u32;
@@ -680,17 +614,15 @@ fn parse_rfc2822_to_unix(s: &str) -> i64 {
     let days_since_epoch = era as i64 * 146097 + doe as i64 - 719468;
     let unix = days_since_epoch * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64;
 
-    // Apply the timezone offset if present. RFC 2822 emits ±HHMM
-    // or 'GMT'/'UTC' — handle the numeric form; named zones are
-    // assumed UTC (real impls send ±0000 for UTC anyway).
+    // A numeric ±HHMM offset; a named zone reads as UTC.
     if parts.len() >= 6 {
         let tz = parts[5];
         if let Some(sign) = tz.chars().next()
             && (sign == '+' || sign == '-')
             && tz.len() >= 5
         {
-            // `get`, not `[1..3]`: a multi-byte character in an indexer's
-            // timezone (`+0é00`) put a byte offset inside it and panicked.
+            // `get`, not `[1..3]`: a multi-byte character (`+0é00`)
+            // would put the slice inside it and panic.
             let hh: i64 = tz.get(1..3).and_then(|v| v.parse().ok()).unwrap_or(0);
             let mm: i64 = tz.get(3..5).and_then(|v| v.parse().ok()).unwrap_or(0);
             let offset = (hh * 3600 + mm * 60) * if sign == '+' { -1 } else { 1 };
@@ -731,8 +663,6 @@ mod info_hash_tests {
 
     #[test]
     fn a_non_ascii_timezone_does_not_panic() {
-        // Byte offsets inside `é` used to panic the RSS tick on every
-        // restart while the item stayed in the feed.
         let base = parse_rfc2822_to_unix("Fri, 24 Apr 2026 18:32:01 +0000");
         assert_eq!(
             parse_rfc2822_to_unix("Fri, 24 Apr 2026 18:32:01 +0é00"),
@@ -742,8 +672,6 @@ mod info_hash_tests {
 
     #[test]
     fn hostile_dates_read_as_unknown_instead_of_overflowing() {
-        // Day 0 underflowed the day-of-year math, a huge day or an
-        // `i32::MIN` year overflowed it: a panic in debug builds.
         for raw in [
             "Sun, 0 Mar 2026 00:00:00 +0000",
             "Sun, 32 Apr 2026 00:00:00 +0000",

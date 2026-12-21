@@ -1,38 +1,18 @@
-//! Genre side table (issue #62).
+//! Genre side table: `AnimeDetail::genres` in per-row form, so it can be
+//! queried without parsing the cached JSON. Written on every metadata
+//! refresh and sync merge, plus a one-shot backfill from
+//! `series_metadata_cache`.
 //!
-//! AnimeDetail's `genres: Vec<String>` is the canonical source. This
-//! table extracts that into per-row form so the library filter +
-//! the per-series detail page (in the future) can query without
-//! unmarshalling the cached JSON. Populated on every metadata
-//! refresh + every successful sync merge, plus a one-shot backfill
-//! at startup against `series_metadata_cache` so existing libraries
-//! light up immediately.
+//! No `provider` column (AniList and Jikan share one genre vocabulary).
+//! Replace-on-write, so a reclassified series doesn't keep stale rows.
 //!
-//! Provider-agnostic — both AL and Jikan emit the same genre
-//! vocabulary, so unlike `series_custom_lists` this table doesn't
-//! carry a `provider` column. Replace-on-write is again the right
-//! shape: a metadata refresh might add or remove genres for a
-//! series whose AL classification changed, and an upsert path
-//! would leak stale rows.
-//!
-//! **Read paths currently have no consumer.** [`distinct_genres`]
-//! and [`series_ids_in_genre`] were originally written for a genre
-//! dropdown on the library page; that filter was replaced by the
-//! full-text library search before #62 shipped. The write
-//! paths + the one-shot backfill are kept on so the table stays
-//! warm against a future detail-page genre row or an advanced
-//! filter. Don't delete them assuming they're orphaned — check the
-//! roadmap first.
+//! The read functions have no caller in production yet. The table is kept
+//! warm for a future genre row or filter, so don't delete them as orphans.
 
 use sqlx::SqlitePool;
 
-/// Replace this series's genre rows with the supplied list. Empty
-/// `genres` clears every row (e.g. AnimeDetail's genre field came
-/// back empty for whatever reason — the library filter shouldn't
-/// keep showing stale genre rows from a prior cache).
-///
-/// Two-step inside a transaction so a concurrent reader never sees
-/// a half-cleared set.
+/// Replace this series' genre rows (empty `genres` clears them). One
+/// transaction, so a reader never sees a half-cleared set.
 pub async fn replace_for_series(
     db: &SqlitePool,
     series_id: i64,
@@ -50,10 +30,8 @@ pub async fn replace_for_series(
         if trimmed.is_empty() {
             continue;
         }
-        // INSERT OR IGNORE because AL has been observed to return a
-        // genre list with case-insensitive duplicates ("Action",
-        // "action") on community-edited entries; the PK collapses
-        // them rather than failing the merge.
+        // OR IGNORE: AniList has returned duplicate genres on
+        // community-edited entries. The PK collapses them.
         sqlx::query("INSERT OR IGNORE INTO series_genres (series_id, genre) VALUES (?, ?)")
             .bind(series_id)
             .bind(trimmed)
@@ -65,8 +43,7 @@ pub async fn replace_for_series(
     Ok(())
 }
 
-/// Read every genre row for `series_id`. Sorted alphabetically so
-/// any future detail-page render is stable across loads.
+/// Genres of `series_id`, sorted.
 pub async fn list_for_series(db: &SqlitePool, series_id: i64) -> Result<Vec<String>, sqlx::Error> {
     let rows = sqlx::query_scalar::<_, String>(
         "SELECT genre FROM series_genres WHERE series_id = ? ORDER BY genre",
@@ -77,9 +54,7 @@ pub async fn list_for_series(db: &SqlitePool, series_id: i64) -> Result<Vec<Stri
     Ok(rows)
 }
 
-/// Distinct genre names across the whole library, sorted
-/// alphabetically. Powers the library filter's `<datalist>`
-/// autocomplete + the dropdown when one is shown.
+/// Distinct genre names across the library, sorted.
 pub async fn distinct_genres(db: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     let rows =
         sqlx::query_scalar::<_, String>("SELECT DISTINCT genre FROM series_genres ORDER BY genre")
@@ -88,9 +63,7 @@ pub async fn distinct_genres(db: &SqlitePool) -> Result<Vec<String>, sqlx::Error
     Ok(rows)
 }
 
-/// Series ids tagged with `genre`. Used by the library handler's
-/// in-memory filter step — same shape as the custom-list filter so
-/// both controls compose cleanly.
+/// Series ids tagged with `genre`.
 pub async fn series_ids_in_genre(db: &SqlitePool, genre: &str) -> Result<Vec<i64>, sqlx::Error> {
     let rows = sqlx::query_scalar::<_, i64>("SELECT series_id FROM series_genres WHERE genre = ?")
         .bind(genre)
@@ -99,23 +72,12 @@ pub async fn series_ids_in_genre(db: &SqlitePool, genre: &str) -> Result<Vec<i64
     Ok(rows)
 }
 
-/// Stable ID for the one-shot genre-backfill migration. The table
-/// is empty for any DB created before #62 even though the
-/// canonical genre data has been sitting in `series_metadata_cache`
-/// the whole time. This pre-populates the side table from the
-/// existing cache so the library filter dropdown lights up
-/// immediately on first boot after upgrade — without it the
-/// dropdown would stay empty until the user triggers a metadata
-/// refresh or watch-list sync, which can be days away on default
-/// cadences.
+/// `schema_migrations` id of the one-shot genre backfill.
 const BACKFILL_MIGRATION_ID: &str = "series_genres_backfill_from_cache_v1";
 
-/// Idempotent backfill: parses every cached AnimeDetail's
-/// `genres` field and writes one `series_genres` row per (series,
-/// genre). Skips on subsequent boots via the `schema_migrations`
-/// ledger row written at the end. Non-fatal — a parse failure on
-/// one cache row logs and skips that row rather than aborting the
-/// migration.
+/// Fill the table from every cached `AnimeDetail`, once (later boots skip
+/// via `schema_migrations`). A cache row that doesn't parse is logged and
+/// skipped.
 pub async fn backfill_from_metadata_cache_once(db: &SqlitePool) -> Result<(), String> {
     use crate::models::group_source_map::{
         ensure_schema_migrations_table, migration_already_applied,
@@ -200,9 +162,6 @@ mod tests {
 
     #[tokio::test]
     async fn replace_drops_removed_genres() {
-        // Series got reclassified on AL — used to be Romance, now
-        // listed as Drama. The replace-on-write must drop the old
-        // row; an upsert path would leak it.
         let db = in_memory_pool().await;
         let id = seed_series(&db, 100, "Show").await;
         replace_for_series(&db, id, &["Romance".into()])
@@ -227,10 +186,6 @@ mod tests {
 
     #[tokio::test]
     async fn replace_skips_blank_and_dedups() {
-        // Defensive: AL has emitted case-variants on community-edited
-        // entries; the PK collapses them via INSERT OR IGNORE. Blank
-        // / whitespace-only entries are dropped to avoid a useless
-        // empty-genre row.
         let db = in_memory_pool().await;
         let id = seed_series(&db, 100, "Show").await;
         replace_for_series(
@@ -303,10 +258,7 @@ mod tests {
         assert!(list_for_series(&db, id).await.unwrap().is_empty());
     }
 
-    /// Helper: insert a fake metadata_cache row with a synthesized
-    /// AnimeDetail JSON carrying the given genres. Mirrors the
-    /// shape `metadata_cache::upsert` writes (just enough fields
-    /// for the backfill's `genres` array extraction).
+    /// A `series_metadata_cache` row whose AnimeDetail JSON carries `genres`.
     async fn seed_metadata_cache_with_genres(
         db: &SqlitePool,
         series_id: i64,
@@ -371,30 +323,22 @@ mod tests {
 
     #[tokio::test]
     async fn backfill_is_idempotent_via_ledger() {
-        // Second invocation must NOT touch the table (would clobber
-        // any post-backfill writes from a metadata refresh that
-        // happened between the first and second call). The ledger
-        // row written at the end of the first call short-circuits.
+        // A second run must not clobber what a refresh wrote since.
         let db = in_memory_pool().await;
         let id = seed_series(&db, 100, "Show").await;
         seed_metadata_cache_with_genres(&db, id, 100, &["Action"]).await;
         backfill_from_metadata_cache_once(&db).await.unwrap();
 
-        // Simulate a metadata refresh that changed the genre.
         replace_for_series(&db, id, &["Drama".into()])
             .await
             .unwrap();
 
-        // Second backfill run — the ledger should short-circuit
-        // before the DELETE-then-INSERT, leaving "Drama" in place.
         backfill_from_metadata_cache_once(&db).await.unwrap();
         assert_eq!(list_for_series(&db, id).await.unwrap(), vec!["Drama"]);
     }
 
     #[tokio::test]
     async fn backfill_skips_rows_with_corrupt_json() {
-        // A garbled detail_json shouldn't abort the migration —
-        // unaffected series should still get their genres written.
         let db = in_memory_pool().await;
         let s1 = seed_series(&db, 100, "Bad").await;
         let s2 = seed_series(&db, 200, "Good").await;

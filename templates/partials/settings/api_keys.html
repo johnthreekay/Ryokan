@@ -1,17 +1,9 @@
 {% import "ui.html" as ui %}
-{# Settings → API Keys (issue #114). Card-grid pattern matching
-   `partials/system/notifications/list.html` and
-   `partials/settings/download_clients/list.html` so the visual
-   primitives carry over: name + status pill in the header, meta
-   rows below, corner × delete, "+ Add" tile at the end. CRUD
-   is htmx against `/settings/api-keys/*`, whose answers are HTML
-   (`handlers::api_keys::ui_*`); the JSON API at `/api/api-keys/*`
-   is still there for other callers, and Show / Copy use its reveal
-   endpoint. `static/js/settings.js` keeps only what needs a script:
-   Show, Copy, the admin scope's shadowing, and resetting the dialog
-   when it opens. #}
+{# Settings, API Keys. Changes go through htmx to `/settings/api-keys/*`, which
+   answers HTML (`handlers::api_keys::ui_*`); Show and Copy use the JSON API's
+   reveal endpoint. settings.js handles only Show, Copy, the admin scope's
+   shadowing, and resetting the dialog on open. #}
 <div class="api-keys-tab" id="api-keys-tab">
-    {# Per-tab toast — see settings.html comment for the rationale. #}
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="API Keys" hidden>{{ msg }}</div>
     {% endif %}
@@ -20,29 +12,24 @@
     {% endif %}
 
 
-    {# The list. Every action on a key answers with the cards partial
-       again, swapped in here, so there is one copy of a card's markup
-       and it is the server's. #}
+    {# Every action on a key answers with the cards partial, swapped in here, so
+       a card's markup has one copy. #}
     <div id="api-keys-list" class="api-keys-list">
 {% include "partials/settings/api_keys_cards.html" %}
     </div>
 </div>
 
-{# Create-key dialog. The "Create API key" tile opens it by attribute
-   (`data-modal-open`). A successful create fills the result step
-   below with the new key, and the stylesheet shows that step in place
-   of the form. #}
+{# Create-key dialog, opened by `data-modal-open`. A successful create fills the
+   result step below, which the stylesheet shows in place of the form. #}
 {% call ui::modal("api-keys-create-modal", "Create API key") %}
 
-        {# State 1: form for name + scopes #}
+        {# Step 1: name and scopes. #}
         <div id="api-keys-create-form-step">
-            {# The form posts through htmx. The answer goes into the
-               result step below; with it come, out of band, the list
-               with the new key's card and this form's error line (a
-               validation error comes back as a 200 with only the error
-               line filled, so the form and what was typed stay put).
-               The scope boxes are sent as one comma-separated `scopes`
-               field, the shape the JSON API takes too. #}
+            {# The answer goes into the result step; out of band come the list
+               with the new card and this form's error line. A validation error
+               is a 200 with only the error line filled, so the form keeps what
+               was typed. The scope boxes post as one comma-separated `scopes`
+               field, the JSON API's shape. #}
             <form id="api-keys-create-form" class="api-keys-form"
                   hx-post="/settings/api-keys/create"
                   hx-vals='js:{...apiKeyCreateVals()}'
@@ -68,12 +55,10 @@
                     <span class="api-keys-form-label">Scopes</span>
                     <p class="api-keys-form-hint">Pick at least one.</p>
                     <div class="api-keys-scope-tiles">
-                        {# Each scope is a clickable tile wrapping a hidden
-                           checkbox; the visual state follows :checked.
-                           A description says what the scope opens today
-                           (`scoped_auth::KEYED_ROUTES` and the calendar
-                           feed), not what it may open later, and a
-                           scope that opens nothing is not offered. #}
+                        {# Each scope is a tile around a hidden checkbox, styled
+                           by :checked. A description says what the scope opens
+                           today (`scoped_auth::KEYED_ROUTES` and the calendar
+                           feed); a scope that opens nothing is not offered. #}
                         <label class="api-keys-scope-tile">
                             <input type="checkbox" name="scope" value="calendar">
                             <span class="api-keys-scope-tile-body">
@@ -143,12 +128,9 @@
             </form>
         </div>
 
-        {# State 2: the key that was just created, to copy while the
-           dialog is still open. Empty until a create succeeds
-           (`partials/settings/api_keys_created.html` is swapped in);
-           pages/settings.css shows this step and hides the form while
-           it holds a key, and settings.js empties it when the dialog
-           opens again. The key is also on its card afterwards, behind
-           Show. #}
+        {# Step 2: the new key, to copy while the dialog is open. Empty until a
+           create succeeds (api_keys_created.html). pages/settings.css shows
+           this step and hides the form while it holds a key; settings.js
+           empties it when the dialog opens again. #}
         <div id="api-keys-create-result-step"></div>
 {% endcall %}

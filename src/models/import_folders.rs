@@ -1,9 +1,6 @@
-//! Folders Library Import has scanned, remembered so the next scan of
-//! one is a click (Sonarr's root folder list on its Library Import
-//! page). A row is written when a scan of the folder starts and
-//! removed only by the user. The options the scan ran with are kept
-//! with it; how files reach the media root is not, since that is
-//! chosen on the review.
+//! Folders Library Import has scanned, so a rescan is one click. A row is
+//! written when a scan starts and removed only by the user. It keeps the
+//! scan's options but not the import mode, which is chosen on the review.
 
 use sqlx::SqlitePool;
 
@@ -17,9 +14,8 @@ pub struct ImportFolder {
     pub last_scanned_at: String,
 }
 
-/// Remember a scan of `path`, or refresh the row it already has. A
-/// trailing slash is not part of the folder's name: `/mnt/anime/` and
-/// `/mnt/anime` were two rows for one folder.
+/// Remember a scan of `path`, or refresh its row. A trailing slash is
+/// dropped so `/mnt/anime/` and `/mnt/anime` are one folder.
 pub async fn remember(
     db: &SqlitePool,
     path: &str,
@@ -78,7 +74,6 @@ pub async fn forget(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
 mod tests {
     use super::*;
 
-    /// The root is the one path whose name is its slash.
     #[tokio::test]
     async fn the_root_folder_keeps_its_slash() {
         let db = crate::test_support::in_memory_pool().await;
@@ -97,8 +92,7 @@ mod tests {
         remember(&db, "/mnt/anime", false, false).await.unwrap();
         remember(&db, "/mnt/other", true, false).await.unwrap();
         remember(&db, "/mnt/anime", false, true).await.unwrap();
-        // A trailing slash is the same folder (it was a second row),
-        // and the root keeps its one.
+        // A trailing slash names the same folder.
         remember(&db, "/mnt/anime/", false, true).await.unwrap();
         remember(&db, "/mnt/other//", true, false).await.unwrap();
 

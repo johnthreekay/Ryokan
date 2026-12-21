@@ -1,20 +1,7 @@
-//! Resource-tier endpoints (`/series`, `/series/{id}`, `/series/lookup`,
-//! `/command`). The system-tier tests in `system.rs` only cover the
-//! connection-test surface Seerr hits before adding anything; these
-//! cover what Seerr does once it tries to actually request a series.
-//!
-//! The lookup-by-title path goes out to AniList and is not covered
-//! here — the wiremock-driven tests for that live in
-//! `tests/sonarr_compat_e2e.rs` (or a future sibling). What we *can*
-//! cover without a network mock:
-//!
-//! * `/series/lookup?term=tvdb:N` — `lookup_by_external_id` falls
-//!   through to the stub when anibridge has no mapping (tests don't
-//!   load the real mappings table).
-//! * `/series` (GET) — tracked-series list, DB-only.
-//! * `/series/{id}` — single-series GET, DB-only.
-//! * `/series` (PUT) — monitor-mode flip, DB-only.
-//! * `/command` — fire-and-forget canned response.
+//! Resource endpoints (`/series`, `/series/{id}`, `/series/lookup`,
+//! `/command`): what Seerr does once it requests a series. Title lookup
+//! goes to AniList and isn't covered here; the TVDB lookup falls through
+//! to the stub because tests load no mappings.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -103,10 +90,8 @@ async fn put_json(
 
 #[tokio::test]
 async fn series_lookup_by_tvdb_returns_stub_when_anibridge_has_no_mapping() {
-    // Seerr's connection-test path: it sends a tvdb-prefixed term
-    // before any real search. Empty anibridge in the test env means
-    // `lookup_by_external_id` returns the `TVDB:<id>` stub so Seerr's
-    // add-step can still proceed to the title-search fallback.
+    // Seerr sends a `tvdb:` term first. With no mappings loaded the stub
+    // comes back, so the add step can go on to the title search.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
@@ -120,9 +105,7 @@ async fn series_lookup_by_tvdb_returns_stub_when_anibridge_has_no_mapping() {
 
 #[tokio::test]
 async fn series_lookup_by_tvdb_with_non_numeric_id_returns_400() {
-    // `tvdb:abc` is malformed — the parse fails and the handler maps
-    // to BAD_REQUEST. Seerr's UI surfaces a clean error rather than
-    // a 500.
+    // A malformed id is a 400, not a 500.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
@@ -172,7 +155,7 @@ async fn get_series_returns_payload_for_tracked_id() {
     let body = get_json(app, &format!("/api/v3/series/{series_id}")).await;
     assert_eq!(body["title"], "Solo Show");
     assert_eq!(body["id"], series_id);
-    // Sonarr-shape invariants Seerr's validator depends on:
+    // Shape Seerr's validator depends on:
     assert!(body["seasons"].is_array());
     assert_eq!(body["seriesType"], "anime");
     assert!(body["titleSlug"].as_str().unwrap().starts_with("ryokan-"));
@@ -210,11 +193,8 @@ async fn update_series_flips_monitor_mode_to_none_when_unmonitored() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // DB-side: monitor_mode flipped to "none". The response body
-    // is built from the pre-update row by design (the handler
-    // captures `s` before calling apply_monitor_mode), so the
-    // response's `monitored` field reflects the prior state — we
-    // assert against the canonical DB column instead.
+    // Checked on the DB column: the response is built from the row read
+    // before the update.
     let mode: String = sqlx::query_scalar("SELECT monitor_mode FROM series WHERE id = ?")
         .bind(series_id)
         .fetch_one(&db)
@@ -258,8 +238,8 @@ async fn update_series_flips_monitor_mode_to_all_when_monitored_true() {
 #[tokio::test]
 async fn update_series_leaves_a_series_that_is_already_monitored() {
     // "Monitored" is true of every mode that monitors the series' own
-    // episodes. An update saying so is no reason to flatten Missing
-    // Episodes, or the episodes set by hand, to All Episodes.
+    // episodes, so an update saying so must not flatten Missing Episodes,
+    // or hand-set episodes, to All Episodes.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let series_id = seed_series(&db, 3004, "Show").await;
@@ -315,9 +295,8 @@ async fn update_series_returns_404_for_unknown_id() {
 
 #[tokio::test]
 async fn update_series_with_no_monitored_field_is_a_noop_on_state() {
-    // Seerr sometimes sends an UpdateSeriesBody without the
-    // `monitored` field (just tag changes etc.). The handler must
-    // tolerate that and not flip monitoring as a side effect.
+    // Seerr may send an update without `monitored` (tag changes): no
+    // monitoring change.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let series_id = seed_series(&db, 3003, "Show").await;
@@ -339,11 +318,7 @@ async fn update_series_with_no_monitored_field_is_a_noop_on_state() {
         .fetch_one(&db)
         .await
         .unwrap();
-    // Unchanged — `monitor_mode` schema default is "future" (per
-    // models/migrations: ALTER TABLE series ADD COLUMN monitor_mode
-    // ... DEFAULT 'future'). Pin against the schema default rather
-    // than a hardcoded "all" so a future migration tweak surfaces
-    // here as a clean test failure.
+    // Unchanged from the schema default.
     assert_eq!(mode, "future");
 }
 
@@ -351,11 +326,9 @@ async fn update_series_with_no_monitored_field_is_a_noop_on_state() {
 
 #[tokio::test]
 async fn command_series_search_returns_queued_envelope() {
-    // Seerr fires a SeriesSearch command after add. The handler
-    // synthesizes a `queued` envelope that Sonarr-clients accept,
-    // and spawns the auto-search in the background. We can't easily
-    // verify the spawn without a Nyaa mock; pin the response shape
-    // and the fact that the handler returns immediately.
+    // Seerr sends SeriesSearch after an add. The handler answers a
+    // `queued` envelope at once and searches in the background (not
+    // checked here: that needs a Nyaa mock).
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
@@ -383,9 +356,7 @@ async fn command_series_search_returns_queued_envelope() {
 
 #[tokio::test]
 async fn command_with_no_name_returns_envelope_with_empty_name() {
-    // Defensive: Seerr versions vary in what they send. Missing
-    // `name` field defaults to an empty string in the response;
-    // handler must not 500.
+    // A command without `name` answers with an empty name, not a 500.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);

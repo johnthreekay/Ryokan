@@ -1,41 +1,23 @@
-//! OAuth start / submit endpoints for AniList and MyAnimeList.
+//! OAuth link, unlink and Sync now for AniList and MyAnimeList.
 //!
-//! Issue #62. Each provider has two endpoints:
+//! - `GET /settings/oauth/{provider}/start` redirects to the provider's
+//!   authorize URL, after stashing a CSRF state (and for MAL a PKCE
+//!   verifier) in [`crate::services::oauth_state`].
+//! - `POST /settings/oauth/{provider}/submit` takes the token (AL) or code
+//!   (MAL) the user pasted from the broker page, validates it against the
+//!   provider and stores the account.
+//! - `POST /settings/oauth/unlink` drops the linked account; imported
+//!   series stay.
 //!
-//!   - `GET  /settings/oauth/{provider}/start`  — redirects the user's
-//!     browser to the provider's authorize URL. For MAL we first
-//!     generate a PKCE verifier and stash it in
-//!     [`services::oauth_state`] so the submit path can echo it back.
-//!   - `POST /settings/oauth/{provider}/submit` — accepts the token
-//!     (AL) or code (MAL) the user pasted from the Ryokan-hosted
-//!     broker page, validates it by calling the provider's user-info
-//!     endpoint, and persists the linked account via
-//!     [`models::external_accounts::link`].
+//! AL is an implicit grant: the token comes back in the URL fragment,
+//! which never reaches a server, and is checked with AL's `Viewer` query.
+//! MAL is an auth code with PKCE `plain` (MAL doesn't support S256): the
+//! code is exchanged for access and refresh tokens, then `/v2/users/@me`
+//! names the account.
 //!
-//! Plus one shared unlink endpoint:
-//!
-//!   - `POST /settings/oauth/unlink` — drops the currently-linked
-//!     account's row. Per decision #8, imported series stay put.
-//!
-//! Flow diagrams live in the #62 plan doc. Summary:
-//!
-//! - **AL (Implicit Grant):** Ryokan → AL authorize → broker page
-//!   (token in URL fragment, never reaches a server) → user copies
-//!   → pastes into Ryokan → Ryokan calls AL's `Viewer` GraphQL query
-//!   with the pasted token to validate + fetch username +
-//!   score_format.
-//! - **MAL (Auth Code + PKCE plain):** Ryokan generates verifier →
-//!   stashes → redirects to MAL authorize with
-//!   `code_challenge = verifier` + `code_challenge_method = plain`
-//!   (MAL doesn't support S256) → broker page displays code → user
-//!   pastes → Ryokan retrieves verifier, POSTs to MAL's token
-//!   endpoint with `code` + `code_verifier` → receives access +
-//!   refresh tokens → calls `GET /v2/users/@me` for username.
-//!
-//! Client IDs are hardcoded per decision #2 (shared native-app
-//! client pattern — Mihon, Taiga, etc. do the same). No secrets:
-//! AL implicit grant doesn't need one; MAL's "other" app type gets
-//! none since PKCE substitutes.
+//! The client ids are public and hardcoded, as in Mihon and Taiga. There
+//! is no secret: AL's implicit grant needs none, and PKCE stands in for
+//! MAL's.
 
 use std::sync::LazyLock;
 
@@ -53,38 +35,21 @@ use crate::models::log::LogCategory;
 use crate::services::http_body::CappedBody;
 use crate::services::{anilist, external_sync, logger, oauth_state, progress};
 
-/// AniList public client ID. Registered 2026-04-22 against the
-/// author's AL account; the AL app page documents the redirect URI
-/// as `https://johnthreekay.github.io/Ryokan/auth/anilist/`. Safe
-/// to ship in the binary per OAuth public-client conventions.
+/// AniList public client ID. Its redirect URI,
+/// `https://johnthreekay.github.io/Ryokan/auth/anilist/`, is set on the
+/// AniList app page, not sent in the authorize URL.
 const ANILIST_CLIENT_ID: &str = "39806";
 
-/// MyAnimeList public client ID (App Type `other`). Registered
-/// 2026-04-22. Native-client OAuth flow substitutes PKCE for a
-/// client secret, which is the honest OAuth 2.0 public-client model.
+/// MyAnimeList public client ID (App Type `other`, PKCE, no secret).
 const MAL_CLIENT_ID: &str = "5205ccde38839a4afc6b03bbecfaa9c7";
 
-/// Ryokan-hosted broker pages (orphan `gh-pages` branch on the
-/// GitHub repo). Static HTML that reads the token / code out of the
-/// URL and displays it for the user to copy-paste back into Ryokan.
-/// URL fragments on the AL side never touch an HTTP server; the MAL
-/// side query param is public-by-design (MAL's own auth page already
-/// displayed it).
-///
-/// AL's redirect URI lives on AniList's developer-settings side (the
-/// app config); we don't include it in the authorize URL because AL's
-/// docs example doesn't, and including it triggered an
-/// `unsupported_grant_type` error against AL's oauth-server backend
-/// post-approval. The URL is documented here for reference (it's the
-/// value the user sets in https://anilist.co/settings/developer
-/// against the `Ryokan` app), but isn't read from code.
-/// MAL's redirect URI *is* sent in the URL — that's required by MAL
-/// and matches their docs.
+/// MAL's redirect URI, sent in the authorize URL as MAL requires. The
+/// broker pages (on the repo's `gh-pages` branch) show the token or code
+/// for the user to paste back into Ryokan.
 const MAL_REDIRECT_URI: &str = "https://johnthreekay.github.io/Ryokan/auth/mal/";
 
-/// Verifier length in base64url characters. RFC 7636 allows 43-128.
-/// 43 is the minimum, derived from 32 random bytes. Enough entropy;
-/// keeps the URL short.
+/// Verifier length in base64url characters: RFC 7636's minimum of 43
+/// (32 random bytes), which keeps the URL short.
 const PKCE_VERIFIER_LEN: usize = 43;
 
 // ── AniList start ────────────────────────────────────────────────────
@@ -96,10 +61,7 @@ pub async fn anilist_start(
     if let Some(refused) = crate::handlers::auth::refuse_cross_site_get(&headers) {
         return refused;
     }
-    // Generate a CSRF state nonce and stash it. The verifier slot
-    // stays empty for AL (implicit grant has no PKCE step), but we
-    // reuse the OAuthAttempt shape so both providers go through the
-    // same validation path at /submit.
+    // A CSRF state nonce. AL has no PKCE step, so the verifier is empty.
     let csrf_state = generate_state_nonce();
     oauth_state::stash(
         &state.oauth_state,
@@ -108,19 +70,10 @@ pub async fn anilist_start(
         csrf_state.clone(),
     );
 
-    // Implicit grant: response_type=token. AL returns the access
-    // token directly in the URL fragment after user approval, along
-    // with our `state` echoed back unchanged.
+    // Implicit grant: the token and `state` come back in the fragment.
     //
-    // `redirect_uri` is deliberately NOT included in the URL — AL's
-    // docs example shows only `client_id` + `response_type` (and
-    // optional `state`), and AL uses the redirect URL configured on
-    // the developer-settings side for the app. Including
-    // `redirect_uri` triggered an `unsupported_grant_type` error
-    // post-approval against AL's `league/oauth2-server` backend
-    // (live-probed 2026-04-24); dropping it lines up the URL with
-    // exactly what AL's docs example shows and what every other
-    // AL integration in the wild sends.
+    // No `redirect_uri`, deliberately: AL uses the app's configured one,
+    // and sending it fails the grant with `unsupported_grant_type`.
     let url = format!(
         "https://anilist.co/api/v2/oauth/authorize?client_id={}&response_type=token&state={}",
         ANILIST_CLIENT_ID,
@@ -135,9 +88,7 @@ pub async fn mal_start(State(state): State<AppState>, headers: axum::http::Heade
     if let Some(refused) = crate::handlers::auth::refuse_cross_site_get(&headers) {
         return refused;
     }
-    // Fresh PKCE verifier + CSRF state nonce per /start call.
-    // Overwrites any prior pending MAL attempt (decision matched in
-    // services::oauth_state — second stash wins, first is discarded).
+    // A new attempt replaces any pending one.
     let verifier = generate_pkce_verifier();
     let csrf_state = generate_state_nonce();
     oauth_state::stash(
@@ -147,10 +98,8 @@ pub async fn mal_start(State(state): State<AppState>, headers: axum::http::Heade
         csrf_state.clone(),
     );
 
-    // MAL's authorize URL: response_type=code, code_challenge = the
-    // verifier itself (plain method), code_challenge_method explicitly
-    // set to `plain` because MAL rejects the request when S256 is
-    // specified (live-probed 2026-04-22). `state` is the CSRF nonce.
+    // The challenge is the verifier itself: MAL rejects S256, so
+    // `code_challenge_method=plain` is explicit.
     let url = format!(
         "https://myanimelist.net/v1/oauth2/authorize?response_type=code&client_id={}&code_challenge={}&code_challenge_method=plain&redirect_uri={}&state={}",
         MAL_CLIENT_ID,
@@ -165,13 +114,10 @@ pub async fn mal_start(State(state): State<AppState>, headers: axum::http::Heade
 
 #[derive(Deserialize)]
 pub struct TokenSubmitForm {
-    /// Raw access token the user pasted from the AL broker page.
-    /// Validated by round-tripping through AL's `Viewer` GraphQL
-    /// query — an invalid token gets rejected before we persist.
+    /// The access token from the AL broker page, checked with AL's
+    /// `Viewer` query before it is stored.
     pub access_token: String,
-    /// CSRF state nonce echoed back by the provider, surfaced on
-    /// the broker page alongside the token, pasted by the user.
-    /// Validated against the value stashed at `/start`.
+    /// The CSRF state from the broker page, checked against `/start`'s.
     pub state: String,
 }
 
@@ -194,13 +140,8 @@ pub async fn anilist_submit(
         ));
     }
 
-    // CSRF check — pasted state must match the nonce we stashed at
-    // /start. `take` is single-use and TTL-bounded, so a stale
-    // attempt can't be replayed and a missing slot means the user
-    // didn't go through /start (or it expired). Constant-time
-    // comparison via `subtle` to avoid a per-character timing leak;
-    // not strictly necessary for an internal admin-only endpoint
-    // but trivially cheap defense in depth.
+    // CSRF check. `take` is single-use and expires, so an attempt can't
+    // be replayed; none means /start was skipped or expired.
     let attempt = oauth_state::take(&state.oauth_state, PROVIDER_ANILIST).ok_or((
         StatusCode::BAD_REQUEST,
         "No AniList link in progress. Press Link AniList again.".into(),
@@ -212,9 +153,8 @@ pub async fn anilist_submit(
         ));
     }
 
-    // Round-trip through Viewer to validate + populate username /
-    // score_format. A 400/401 from AL means the user pasted a bad
-    // token; surface that as the same status code.
+    // Validates the token and reads the username and score format. AL's
+    // 400 / 401 (a bad token) is passed on.
     let viewer = fetch_anilist_viewer(&token).await.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -255,11 +195,9 @@ pub async fn anilist_submit(
 
 #[derive(Deserialize)]
 pub struct CodeSubmitForm {
-    /// Authorization code the user pasted from the MAL broker page.
+    /// The authorization code from the MAL broker page.
     pub code: String,
-    /// CSRF state nonce echoed back by MAL, surfaced on the broker
-    /// page alongside the code. Validated against the value stashed
-    /// at `/start`.
+    /// The CSRF state from the broker page, checked against `/start`'s.
     pub state: String,
 }
 
@@ -302,16 +240,14 @@ pub async fn mal_submit(
         )
     })?;
 
-    // MAL access tokens expire in 30 days. `expires_in` is seconds-
-    // until-expiry; add to current time for an absolute timestamp.
+    // `expires_in` is seconds from now (30 days for MAL).
     let expires_at = current_unix_ts() + tokens.expires_in;
 
     let id = external_accounts::link(
         &state.db,
         LinkRequest {
             provider: PROVIDER_MAL.to_string(),
-            // Numeric MAL id (not username) — stable across renames.
-            // `username` lives separately for display.
+            // The numeric id, which survives a rename.
             provider_user_id: me.id.to_string(),
             username: me.name.clone(),
             access_token: tokens.access_token,
@@ -368,8 +304,8 @@ pub async fn unlink(State(state): State<AppState>) -> impl IntoResponse {
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "already": "unlinked"})),
         ),
-        // The tokens don't decrypt (the encryption key changed), which
-        // used to make unlinking impossible: unlink by id instead.
+        // The tokens don't decrypt (the encryption key changed): unlink
+        // by id instead.
         Err(e) => {
             match external_accounts::current_row(&state.db).await {
                 Ok(Some((id, provider, username))) => {
@@ -404,31 +340,17 @@ pub async fn unlink(State(state): State<AppState>) -> impl IntoResponse {
 
 #[derive(Deserialize, Default)]
 pub struct SyncNowForm {
-    /// Opaque client-generated id used to scope the ProgressRegistry
-    /// job. The frontend mints one (timestamp + random suffix) when
-    /// it clicks Sync now and polls `/api/progress/<id>` for live
-    /// status. Missing/empty/over-length values are treated as
-    /// "fire and forget" — the sync still runs but no progress
-    /// events are emitted.
+    /// The page's progress id for `/api/progress/<id>`. Missing or
+    /// invalid, the sync runs with no progress events.
     #[serde(default)]
     pub progress_id: Option<String>,
 }
 
-/// Trigger a one-off watch-list sync against the linked account.
-/// Returns 202 immediately after spawning the work; the actual sync
-/// runs as a background task and emits progress events into the
-/// registry. The frontend polls the progress endpoint to render the
-/// sticky-toast status.
+/// Start a watch-list sync of the linked account now: 202 once spawned,
+/// progress on the page's toast; 400 when no account is linked.
 ///
-/// Returns 400 when no account is linked. The supervised background
-/// task continues to run on its own cadence regardless — this is an
-/// out-of-band "do it right now" trigger, not a replacement for the
-/// scheduled tick.
-///
-/// Both error and success paths emit JSON `{ ok, error?, progress_id? }`
-/// — the frontend toast (`static/js/settings.js::syncWatchListNow`)
-/// finalizes on `ok: false`, so a plain-text error body would parse
-/// to `{}` and leave the toast spinning indefinitely.
+/// Errors are JSON `{ ok, error?, progress_id? }` too: the toast ends on
+/// `ok: false`, and a plain-text body would leave it spinning.
 pub async fn sync_now(
     State(state): State<AppState>,
     Json(form): Json<SyncNowForm>,
@@ -467,19 +389,12 @@ pub async fn sync_now(
         .await;
     }
 
-    // Spawn so the HTTP response returns immediately — the sync can
-    // take minutes for a large list and we don't want the browser
-    // sitting on an open POST while the user pokes around the rest of
-    // the UI. The progress poll endpoint is how the toast gets live
-    // status during the run.
+    // Spawned: a large list takes minutes.
     let spawn_state = state.clone();
     let spawn_handle = handle.clone();
     tokio::spawn(async move {
-        // try-lock variant so a click while a supervised tick is in
-        // flight produces an immediate "already running" toast
-        // instead of a silent multi-minute wait that the user can't
-        // tell apart from a hung backend. Supervised ticks use the
-        // await-lock variant (external_sync::tick_once).
+        // try-lock: a click during the scheduled tick answers "already
+        // running" at once rather than waiting minutes.
         let outcome = external_sync::tick_once_or_busy(&spawn_state).await;
         if let Some(h) = spawn_handle {
             match outcome {
@@ -528,19 +443,14 @@ async fn fetch_anilist_viewer(token: &str) -> Result<AniListViewer, String> {
         .text_capped()
         .await
         .map_err(|e| format!("AniList response read failed: {e}"))?;
-    // Participate in the same rate-limit cooldown the in-module AL
-    // callers use. Without this, a 429 / 5xx during link doesn't flip
-    // the process-wide cooldown, so a metadata sync or library-page
-    // render firing right after the link attempt charges in unaware
-    // and earns its own 429.
+    // A 429 / 5xx here sets the process-wide AniList cooldown like any
+    // other AL call.
     anilist::note_external_anilist_response(status, &headers);
     if !status.is_success() {
         return Err(format!("AniList returned {status}: {}", excerpt(&body)));
     }
 
-    // The GraphQL shape is `{"data": {"Viewer": { id, name, mediaListOptions: { scoreFormat } }}}`.
-    // Flatten via a custom Deserialize pass — defining the whole tree
-    // as serde structs would be overkill for three fields.
+    // `{"data": {"Viewer": { id, name, mediaListOptions: { scoreFormat } }}}`.
     let v: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("AniList Viewer parse failed: {e}"))?;
     let viewer_node = v
@@ -573,8 +483,7 @@ async fn fetch_anilist_viewer(token: &str) -> Result<AniListViewer, String> {
 struct MalTokenResponse {
     access_token: String,
     refresh_token: String,
-    /// Seconds-until-expiry per the OAuth spec; MAL returns 2592000
-    /// (30 days) for access tokens on issue.
+    /// Seconds until expiry; MAL issues 2592000 (30 days).
     expires_in: i64,
 }
 
@@ -620,11 +529,8 @@ async fn exchange_mal_code(code: &str, verifier: &str) -> Result<MalTokenRespons
 
 #[derive(Deserialize)]
 struct MalUserInfo {
-    /// MAL's numeric account ID. Stable across username changes —
-    /// users can rename on MAL, so storing the username as our
-    /// `provider_user_id` would break re-link detection after a
-    /// rename. Pulled via `?fields=id` on the same `@me` request
-    /// (no extra round-trip).
+    /// MAL's numeric account id (`?fields=id`), stored rather than the
+    /// username so re-link detection survives a rename.
     id: i64,
     name: String,
 }
@@ -654,25 +560,20 @@ async fn fetch_mal_me(token: &str) -> Result<MalUserInfo, String> {
 
 // ── Small helpers ────────────────────────────────────────────────────
 
-/// Build a 43-char base64url PKCE verifier from 32 random bytes.
-/// Matches the MAL "plain" challenge format — we send the verifier
-/// itself to MAL as the challenge, so it has to be URL-safe.
+/// A 43-char base64url PKCE verifier from 32 random bytes. It is sent as
+/// the plain challenge, so it has to be URL-safe.
 fn generate_pkce_verifier() -> String {
     use base64::Engine;
     use rand::Rng;
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    // `URL_SAFE_NO_PAD` encoding of 32 bytes is 43 chars — defensive
-    // truncate just in case the engine ever returns more.
+    // 32 bytes encode to 43 chars; the truncate is defensive.
     encoded.chars().take(PKCE_VERIFIER_LEN).collect()
 }
 
-/// Random URL-safe state nonce for the OAuth `state` parameter.
-/// 32 bytes of entropy → 43 base64url chars; same shape as the
-/// PKCE verifier so the two helpers can share intuitions, but
-/// purposefully a separate function so a future change to one
-/// doesn't silently affect the other.
+/// Random URL-safe nonce for the OAuth `state` parameter (32 bytes).
+/// Kept apart from the verifier so a change to one can't touch the other.
 fn generate_state_nonce() -> String {
     use base64::Engine;
     use rand::Rng;
@@ -681,9 +582,7 @@ fn generate_state_nonce() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Constant-time byte comparison. Mirrors the `subtle`-based check
-/// the arr-compat shims use for API key comparison — keeps the
-/// state-validation path free of per-byte short-circuit timing.
+/// Constant-time byte comparison (`subtle`), as the shims' key check.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     if a.len() != b.len() {
@@ -692,11 +591,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
-/// Shared reqwest client for OAuth provider calls. Matches the
-/// `RSS_HTTP_CLIENT` convention in `services::rss::feed` — building
-/// a fresh client per call costs DNS + TLS handshake on first use
-/// and forfeits keep-alive pooling. the token-refresh path will
-/// add a third caller of the same shape.
+/// Shared reqwest client for OAuth provider calls.
 static OAUTH_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -715,14 +610,9 @@ fn current_unix_ts() -> i64 {
         .unwrap_or(0)
 }
 
-/// Truncate a provider response body for an error string. Both AL and
-/// MAL can return large bodies on edge failure modes (Cloudflare HTML
-/// when AL is melting, MAL's own error pages); without this cap, a
-/// `Sync now` toast or the link-flow error renders multi-KB inline.
-/// **Char-aware** rather than byte-aware: a multi-byte UTF-8 sequence
-/// crossing the 240-byte boundary would panic a byte-slice. Mirrors
-/// the same-named helpers in `services::mal` and
-/// `services::anilist::rate_limit`.
+/// A provider's response body cut to 240 chars for an error string
+/// (Cloudflare and error pages can be large). Cut by chars: a byte slice
+/// would panic on a multi-byte boundary.
 fn excerpt(s: &str) -> String {
     const MAX_CHARS: usize = 240;
     let mut iter = s.chars();
@@ -752,9 +642,7 @@ mod tests {
 
     #[test]
     fn successive_verifiers_are_distinct() {
-        // Not a crypto assertion — just a smoke check that the RNG
-        // is wired up. A fixed or monotonic verifier would silently
-        // break PKCE's whole point.
+        // A smoke check that the RNG is wired up.
         let a = generate_pkce_verifier();
         let b = generate_pkce_verifier();
         assert_ne!(a, b);
@@ -764,9 +652,7 @@ mod tests {
 
     #[test]
     fn state_nonce_is_url_safe_and_distinct_per_call() {
-        // Same RNG-smoke check as the verifier counterpart. The state
-        // nonce gates the OAuth callback; predictability here would
-        // break the CSRF guard outright.
+        // A predictable nonce would break the CSRF guard.
         let a = generate_state_nonce();
         let b = generate_state_nonce();
         assert_ne!(a, b);
@@ -793,17 +679,14 @@ mod tests {
     #[test]
     fn constant_time_eq_rejects_different_inputs() {
         assert!(!constant_time_eq(b"abc", b"abd"));
-        // First-byte difference must not short-circuit early — `subtle`
-        // is what guarantees this; we can only smoke-test correctness
-        // here, not timing.
+        // Correctness only; timing can't be tested here.
         assert!(!constant_time_eq(b"X", b"Y"));
     }
 
     #[test]
     fn constant_time_eq_rejects_length_mismatch() {
-        // Different-length inputs return false without a panic. Length
-        // is a public attribute (the caller's input lengths come from
-        // user-supplied strings), so this fast-path is safe.
+        // Different lengths return false without a panic (length is not
+        // secret).
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(!constant_time_eq(b"abc", b""));
     }
@@ -818,10 +701,8 @@ mod tests {
 
     #[test]
     fn excerpt_caps_long_strings_with_ellipsis() {
-        // 240 chars is the cap; anything longer gets a single '…' suffix.
         let long: String = "X".repeat(500);
         let got = excerpt(&long);
-        // 240 X's + '…'.
         assert!(got.starts_with(&"X".repeat(240)), "wrong prefix: {got}");
         assert!(got.ends_with('…'));
         assert_eq!(got.chars().count(), 241);
@@ -829,9 +710,7 @@ mod tests {
 
     #[test]
     fn excerpt_is_char_aware_does_not_panic_on_utf8_boundary() {
-        // The 240-char boundary intersects a 4-byte emoji — a byte-
-        // slice excerpt would panic at `&s[..240]`. The char-aware
-        // implementation must not.
+        // A 4-byte emoji across the boundary must not panic.
         let mut s = String::new();
         s.push_str(&"a".repeat(239));
         s.push('🎌'); // 4-byte UTF-8 char at exact char boundary 240.
@@ -843,7 +722,7 @@ mod tests {
 
     #[test]
     fn excerpt_at_exact_cap_does_not_append_ellipsis() {
-        // Boundary: a 240-char input fits exactly — no '…' suffix.
+        // Exactly 240 chars: no '…'.
         let exact: String = "Y".repeat(240);
         let got = excerpt(&exact);
         assert_eq!(got, exact);
@@ -882,29 +761,19 @@ mod tests {
             location.contains("&state="),
             "state nonce must be included in authorize URL: {location}"
         );
-        // Regression for the 2026-04-24 fix: `redirect_uri` must NOT
-        // be in the URL. AL's docs example doesn't include it (the
-        // app's developer-settings redirect is used instead), and
-        // including it triggered an `unsupported_grant_type` error
-        // post-approval. Keep the assertion negative so a future
-        // refactor that re-adds `redirect_uri` fails this test.
+        // No `redirect_uri`: AL fails the grant with it.
         assert!(
             !location.contains("redirect_uri"),
             "redirect_uri must be omitted — AL's docs don't include it and including it broke the flow: {location}"
         );
 
-        // The state nonce must be stashed for /submit to validate against.
         let stashed = oauth_state::take(&app_state.oauth_state, PROVIDER_ANILIST);
         assert!(stashed.is_some(), "anilist /start must stash a state nonce");
     }
 
     #[tokio::test]
     async fn mal_start_redirects_with_plain_pkce_challenge() {
-        // Critical detail per decision #1 research: MAL requires
-        // `code_challenge_method=plain`, NOT S256 (live-probed
-        // 2026-04-22). A silent switch to S256 would break the
-        // MAL flow entirely — token exchange would fail with
-        // "invalid_grant." Pin the value.
+        // MAL rejects S256: the method must be `plain`.
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let state = crate::test_support::build_test_app_state(db, None);
@@ -931,8 +800,6 @@ mod tests {
             "state nonce must be included in authorize URL: {location}"
         );
 
-        // Both the verifier and the state must now be stashed —
-        // /submit needs both to validate + exchange.
         let attempt = oauth_state::take(&state.oauth_state, PROVIDER_MAL);
         let attempt = attempt.expect("start must stash verifier+state for the subsequent submit");
         assert!(!attempt.verifier.is_empty(), "verifier must be populated");
@@ -941,15 +808,11 @@ mod tests {
 
     #[tokio::test]
     async fn anilist_submit_rejects_state_mismatch() {
-        // Pasting a state nonce that doesn't match what was stashed
-        // at /start must fail with 400 — that's the CSRF guard. The
-        // pasted token isn't even sent to AniList; we reject before
-        // any external call.
+        // A mismatched state is a 400 before any call to AniList.
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let app_state = crate::test_support::build_test_app_state(db, None);
 
-        // Simulate a /start by stashing a known state nonce.
         oauth_state::stash(
             &app_state.oauth_state,
             PROVIDER_ANILIST,
@@ -976,8 +839,7 @@ mod tests {
             "error must call out the CSRF check, got: {msg}"
         );
 
-        // Even on a mismatch, the stashed attempt is consumed (single-
-        // use) — a second submit returns "no pending authorization."
+        // A mismatch still consumes the attempt.
         let result_2 = anilist_submit(
             State(app_state.clone()),
             Json(TokenSubmitForm {
@@ -1001,12 +863,8 @@ mod tests {
 
     #[test]
     fn current_unix_ts_returns_a_recent_timestamp() {
-        // Smoke-check: returns "now in seconds since epoch" — at least
-        // some plausible-looking value (not 0, not in the past). Pin
-        // a sane lower bound so a clock regression past the epoch
-        // (e.g. accidental Duration::ZERO fallback) surfaces here.
         let t = current_unix_ts();
-        // 2024-01-01 ≈ 1704067200 — anything before that is broken.
+        // Before 2024 means a broken clock.
         assert!(t > 1_700_000_000, "ts looks broken: {t}");
     }
 
@@ -1036,8 +894,7 @@ mod tests {
 
     #[tokio::test]
     async fn anilist_submit_rejects_when_no_pending_authorization() {
-        // No /start was called, so nothing is stashed. The /submit
-        // path must reject with a clean 400 + "no pending" message.
+        // No /start: 400 "no pending".
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let app_state = crate::test_support::build_test_app_state(db, None);
@@ -1080,10 +937,8 @@ mod tests {
 
     #[tokio::test]
     async fn mal_submit_rejects_state_mismatch_before_token_exchange() {
-        // PKCE verifier + state stashed by /start; pasted state nonce
-        // doesn't match. Reject with 400 — never call MAL's token
-        // endpoint. Without this guard a cross-window CSRF could
-        // exchange a victim's auth code on the attacker's behalf.
+        // A mismatched state is a 400 before MAL's token endpoint is
+        // called, or a CSRF could exchange a victim's code.
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let app_state = crate::test_support::build_test_app_state(db, None);
@@ -1115,9 +970,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlink_drops_linked_row_and_emits_provider_in_response() {
-        // Happy path: with a linked account, unlink removes it and
-        // returns ok:true plus the provider name so the frontend can
-        // render "Unlinked AniList" in the toast.
+        // Unlink answers the provider name for the toast.
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let app_state = crate::test_support::build_test_app_state(db.clone(), None);
@@ -1146,16 +999,13 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["provider"], "anilist");
 
-        // Row gone — a follow-up get_current returns None.
         let after = external_accounts::get_current(&db).await.unwrap();
         assert!(after.is_none());
     }
 
     #[tokio::test]
     async fn unlink_returns_already_unlinked_when_no_account() {
-        // Idempotent endpoint: a click when nothing is linked must not
-        // 500. The toast renders the success state without trying to
-        // surface a stale username.
+        // Nothing linked is still a success, not a 500.
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let app_state = crate::test_support::build_test_app_state(db, None);
@@ -1171,19 +1021,12 @@ mod tests {
 
     #[tokio::test]
     async fn sync_now_returns_json_body_when_no_account_linked() {
-        // Regression for the PR #94 r2 finding: this path used to
-        // return `(StatusCode, String)` which Axum serves as plain
-        // text. The frontend toast parses the body as JSON to decide
-        // whether to finalize as error; an unparseable body left the
-        // toast spinning indefinitely. The handler now emits JSON so
-        // both transport-layer and application-layer errors finalize
-        // the toast cleanly.
+        // The error is JSON: the toast parses it, and a plain-text body
+        // left it spinning.
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let app_state = crate::test_support::build_test_app_state(db, None);
 
-        // No `external_accounts` row → handler hits the `.ok_or(...)`
-        // branch and returns the JSON-bodied 400.
         let result = sync_now(
             State(app_state),
             Json(SyncNowForm {

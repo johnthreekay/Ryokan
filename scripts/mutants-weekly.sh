@@ -1,40 +1,31 @@
 #!/usr/bin/env bash
 # Weekly cargo-mutants reporter.
 #
-# Reads the current `mutants.out/` directory plus a previous-baseline
-# JSON snapshot, emits a markdown report on stdout, writes an updated
-# baseline JSON to `--output-baseline`, and exits 1 when a regression
-# is detected: a mutant that was caught last week is missed this week.
-# A drop in the aggregate catch rate is reported but is not by itself a
-# regression (adding code adds mutants). Designed to be invoked from
-# `.github/workflows/mutants-weekly.yml`.
+# Compares `mutants.out/` with last week's baseline JSON, writes a
+# markdown report and the next baseline. A regression is a mutant caught
+# last week and missed now; a lower overall catch rate alone is not one
+# (new code adds mutants).
 #
 # Exit codes: 0 no regression, 1 regression, 2 bad arguments or missing
 # input, 3 empty run (nothing caught or missed; no baseline written).
-# The workflow opens an issue on 1 and saves the baseline on 0 or 1.
 #
-# Usage:
+# Usage (every argument optional; a missing --baseline file means first
+# run, no diff):
 #   scripts/mutants-weekly.sh \
 #       --current-dir mutants.out \
 #       --baseline mutants.baseline.json \
 #       --output-baseline mutants.baseline.next.json \
 #       --output-report mutants-report.md
 #
-# All four args are optional; defaults match the intended workflow
-# layout. `--baseline` may point at a non-existent file (first run);
-# the script then skips the diff section.
-#
-# Dependencies: `jq` (parse + emit baseline JSON), `awk` (POSIX; the
-# runner's is mawk), `sort`. All standard on ubuntu-latest runners.
+# Needs jq, a POSIX awk (the runner's is mawk) and sort.
 
 set -euo pipefail
-# A byte-order sort, so report lists come out the same on every machine.
+# Byte-order sort, so lists come out the same on every machine.
 export LC_ALL=C
 
-# How many flipped mutants each report section lists; the rest are
-# counted. Truncated from a variable, never by piping into `head`:
-# under `pipefail`, `comm | head -N` fails with SIGPIPE once there are
-# more than N lines, which aborted the report before it could exit 1.
+# How many flipped mutants each section lists; the rest are counted.
+# Never truncate by piping into `head`: under `pipefail` the SIGPIPE
+# aborts the report before it can exit 1.
 MAX_MISSES_LISTED=50
 MAX_CATCHES_LISTED=20
 
@@ -61,10 +52,8 @@ if [[ ! -f "$current_caught_file" || ! -f "$current_missed_file" ]]; then
     exit 2
 fi
 
-# wc -l counts trailing-newline-terminated lines; an empty file produces
-# 0, a one-line file with no trailing newline produces 0 too. Add a
-# `tr -cd '\n' | wc -c` fallback if Ryokan's mutants output ever drops
-# the trailing newline. Today's output always has one.
+# wc -l misses a last line with no newline; cargo-mutants always ends
+# with one.
 caught=$(wc -l < "$current_caught_file" | tr -d ' ')
 missed=$(wc -l < "$current_missed_file" | tr -d ' ')
 total=$((caught + missed))
@@ -84,11 +73,8 @@ if [[ "$total" -eq 0 ]]; then
     exit 3
 fi
 
-# A mutant's identity across runs: its file and description, without
-# the `:line:col` position. `src/x.rs:120:9: replace foo -> bool with
-# true` and the same mutant at line 125 after an edit above it are one
-# mutant; compared with positions, a moved mutant dropped out of the
-# diff instead of showing as caught or missed.
+# A mutant's identity across runs: file and description without the
+# `:line:col`, so a mutant moved by an edit above it still matches.
 mutant_key() {
     sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /'
 }
@@ -96,12 +82,10 @@ mutant_key() {
 # Keys that moved from one list to the other since the baseline, as
 # "<key>\t<count>" lines. Args: the "from" list last run and this run,
 # then the "to" list last run and this run (one key per line each).
-# Without positions, identical mutants in one function share a key
-# (`replace && with || in aggregate` four times), and one copy caught
-# while another is missed puts the key in both lists every week, so
-# membership in both is not a flip. A key flipped only when its count
-# in the "to" list rose and its count in the "from" list fell, and by
-# the smaller of the two: a copy added or removed by an edit is not one.
+# Identical mutants in one function share a key, so a key can sit in
+# both lists every week. A key flipped only when its "to" count rose and
+# its "from" count fell, by the smaller of the two: a copy added or
+# removed by an edit is not a flip.
 flipped() {
     awk '
         FILENAME == ARGV[1] { from_prev[$0]++; next }
@@ -123,8 +107,7 @@ flip_total() {
     awk -F '\t' '{ n += $2 } END { print n + 0 }' <<< "$1"
 }
 
-# The first `$2` keys of a `flipped` list `$1`, then "...and N more"
-# when there are more.
+# The first `$2` keys of a `flipped` list `$1`, then "...and N more".
 list_capped() {
     local lines="$1" cap="$2" count
     count=$(printf '%s\n' "$lines" | wc -l | tr -d ' ')
@@ -144,10 +127,8 @@ pct=$((caught * 100 / total))
 
 date_iso=$(date -u +%F)
 
-# Emit the new baseline JSON regardless of regression status. The
-# next run wants today's snapshot as its "previous" baseline. The
-# baseline carries the FULL caught + missed lists so the diff can
-# identify per-line regressions, not just aggregate count drift.
+# Written whatever the result. Holds the full lists for the per-mutant
+# diff.
 jq -n \
     --arg date "$date_iso" \
     --argjson caught "$caught" \
@@ -162,7 +143,6 @@ jq -n \
         caught_list: ($caught_list | split("\n") | map(select(. != "")))
     }' > "$OUT_BASELINE"
 
-# Build the report.
 {
     echo "## Weekly mutation testing, $date_iso"
     echo
@@ -189,28 +169,18 @@ jq -n \
             "$caught_delta" "$missed_delta" "$pct_delta"
         echo
 
-        # Per-mutant diff: any mutant that was CAUGHT last run and is
-        # now MISSED. Aggregate-count drift can be benign (added or
-        # removed code shifts mutant counts), but a caught-to-missed
-        # flip is a real test-quality regression.
         prev_caught_tmp=$(mktemp)
         prev_missed_tmp=$(mktemp)
         cur_caught_tmp=$(mktemp)
         cur_missed_tmp=$(mktemp)
-        # caught/missed.txt carry no timing suffix (unlike the streaming
-        # log), and `mutant_key` drops the position, so a mutant matches
-        # across runs even when edits above it moved its line. Identical
-        # mutants in one function share a key, so `flipped` compares
-        # per-key counts rather than membership.
+        # caught/missed.txt carry no timing suffix, unlike the streaming
+        # log, so the keys compare directly.
         jq -r '.caught_list[]' "$BASELINE_PATH" | mutant_key > "$prev_caught_tmp"
         jq -r '.missed_list[]' "$BASELINE_PATH" | mutant_key > "$prev_missed_tmp"
         mutant_key < "$current_caught_file" > "$cur_caught_tmp"
         mutant_key < "$current_missed_file" > "$cur_missed_tmp"
 
-        # Newly missed mutants: fewer caught and more missed than last
-        # week under one key.
         new_misses=$(flipped "$prev_caught_tmp" "$cur_caught_tmp" "$prev_missed_tmp" "$cur_missed_tmp")
-        # Newly caught: fewer missed and more caught. Informational.
         new_catches=$(flipped "$prev_missed_tmp" "$cur_missed_tmp" "$prev_caught_tmp" "$cur_caught_tmp")
 
         if [[ -n "$new_misses" ]]; then
@@ -235,8 +205,6 @@ jq -n \
         echo
     fi
 
-    # Per-file summary table. Useful even on green runs to surface
-    # which files have the lowest catch rates as future-targeted work.
     echo "### Per-file breakdown"
     echo
     echo "| File | Caught | Missed | Catch rate |"

@@ -1,14 +1,9 @@
-//! The folder picker behind Library Import's Browse button: the
-//! folders inside one folder, as Ryokan sees them.
+//! The folder picker behind Library Import's Browse button: the folders
+//! inside one folder, as Ryokan sees them. It shows mounts by the names
+//! a container gives them, the usual mistake being a host path.
 //!
-//! "Folder to scan" was a typed path only, and the usual mistake is a
-//! path from the host typed into a Ryokan that runs in a container,
-//! where it does not exist. Listing what the process can actually see
-//! shows the mounts as they are named in here.
-//!
-//! This reads folder names and nothing else: no files are listed, and
-//! nothing is opened. It is reached only by a signed-in user, who can
-//! already point the import at any path and have it walked.
+//! Only folder names are read; nothing is opened. It is reached only by
+//! a signed-in user, who can already have the import walk any path.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -130,11 +125,10 @@ pub fn list_folders(requested: &str) -> FolderListing {
                     .cmp(&b.name.to_lowercase())
                     .then_with(|| a.name.cmp(&b.name))
             });
-            // A path being typed: everything but its last part exists,
-            // and that part is the start of a name here. Show the
-            // folders it could become, without the "not a folder" line,
-            // which would nag at every keystroke. When nothing starts
-            // with it, the whole folder is listed and the line stays.
+            // A path being typed: only its last part is missing and it
+            // starts a name here. Show the folders it could become, without
+            // the "not a folder" line, which would nag at every keystroke.
+            // When nothing matches, the whole folder and the line are shown.
             if let Some(partial) = typed_prefix(&wanted, &shown) {
                 let matching: Vec<FolderEntry> = folders
                     .iter()

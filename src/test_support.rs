@@ -1,20 +1,8 @@
-//! Test-only scaffolding for integration-style tests.
+//! Test-only scaffolding, shared by the crate's own unit tests
+//! (`#[cfg(test)]`) and the integration tests under `tests/` (the
+//! `test-support` feature).
 //!
-//! Shared between:
-//!   * **Unit tests inside the library crate** (`#[cfg(test)] mod tests`
-//!     in any `src/**/*.rs`) — picked up automatically via the
-//!     `#[cfg(test)]` gate in `lib.rs`.
-//!   * **Integration tests under `tests/`** — each file is its own
-//!     binary crate that imports `ryokan` as a dep. They see this
-//!     module through the `test-support` feature flag (also declared
-//!     in `lib.rs`). Enable with `cargo test --features test-support`
-//!     when running from the CLI; CI's `rust.yml` adds the flag on the
-//!     test step.
-//!
-//! None of the helpers touch the network, spawn live daemons, or read
-//! the real filesystem beyond what `tempfile` provides. Env-gated
-//! `live_smoke` tests (see `services/download_client/*.rs`) are a
-//! separate concern and don't go through this module.
+//! No helper touches the network or spawns a daemon.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -30,13 +18,7 @@ use crate::services::custom_formats::CompiledCfCache;
 use crate::services::download_client::DownloadClient;
 use crate::services::progress::ProgressRegistry;
 
-/// Create a fresh in-memory SQLite pool with the full schema applied.
-/// Each call gets its own isolated `:memory:` database so tests run
-/// concurrently without cross-test contamination.
-///
-/// Applies the same `migrate()` call the production bootstrap runs —
-/// tests exercise the real schema including every `ALTER TABLE ...
-/// ADD COLUMN` the idempotent migration pattern lays down at startup.
+/// A fresh, isolated in-memory pool with the production migrations applied.
 pub async fn in_memory_pool() -> SqlitePool {
     let pool = SqlitePool::connect(":memory:")
         .await
@@ -47,44 +29,24 @@ pub async fn in_memory_pool() -> SqlitePool {
     pool
 }
 
-/// Construct an `AppState` suitable for handler-level integration
-/// testing. Accepts a pre-built pool (from [`in_memory_pool`]) and an
-/// optional download-client slot — Wave 2 tests that verify
-/// delete-on-removal etc. plug a real `Arc<dyn DownloadClient>` in;
-/// tests that don't care pass `None`.
-///
-/// Defaults for the non-DB fields:
-/// * `jellyfin` — `None` (Wave 2 doesn't exercise Jellyfin integration).
-/// * `custom_formats` — empty Vec inside the usual `Arc<RwLock<_>>`.
-///   Scoring paths that look up CFs will see the zero-CF fallback,
-///   which is fine since Wave 2 focuses on library/download state
-///   rather than scoring.
-/// * `progress` — fresh `ProgressRegistry`. No jobs registered.
-/// * `users_exist` — `true`. Bypasses the `/setup`-redirect path so
-///   Wave 2 handler calls don't need to invent an authenticated
-///   session for every fixture.
+/// An `AppState` for handler tests over `db`. `download_client`, when
+/// given, is client 1 and the torrent default. No media server, Custom
+/// Formats or indexers, and `users_exist` is `true` so nothing redirects to
+/// `/setup`.
 pub fn build_test_app_state(
     db: SqlitePool,
     download_client: Option<Arc<dyn DownloadClient>>,
 ) -> AppState {
     let cf_cache: CompiledCfCache = Arc::new(RwLock::new(Arc::new(Vec::new())));
     let indexers: crate::IndexerCache = Arc::new(RwLock::new(Arc::new(Vec::new())));
-    // Multi-client routing — pre-populate the pool with id=1 marked
-    // as default if a client was supplied. Tests that exercise the
-    // pin-resolution chain via specific ids should construct their
-    // own pool; the simple "did the grab dispatch?" tests use this
-    // shape and don't care about ids.
+    // Tests of routing by client id build their own pool.
     let mut clients: std::collections::HashMap<i64, Arc<dyn DownloadClient>> =
         std::collections::HashMap::new();
     let mut default_torrent_id = None;
     if let Some(c) = download_client {
         clients.insert(1, c);
-        // Test fixtures inject a torrent client by default — the
-        // existing dyn DownloadClient mocks don't distinguish protocol
-        // and every grab-flavored test case is torrent-shaped. A
-        // future usenet-specific test fixture should pass its own
-        // pre-built pool through `build_test_app_state_with_pool` (or
-        // similar).
+        // Torrent: the mocks don't distinguish protocols. A usenet test
+        // swaps in its own pool.
         default_torrent_id = Some(1);
     }
     let pool = crate::DownloadClientPool {
@@ -103,9 +65,7 @@ pub fn build_test_app_state(
         users_exist: Arc::new(AtomicBool::new(true)),
         interactive_search_cache: crate::services::interactive_search_cache::new(),
         oauth_state: crate::services::oauth_state::new(),
-        // A fixed start_time so snapshot tests of `system_status` get
-        // a stable serialization. Real production paths use
-        // `datetime::now()` at process boot.
+        // Fixed, so `system_status` snapshots are stable.
         start_time: crate::services::datetime::from_unix(1_704_067_200).expect("epoch is valid"),
         tasks: crate::services::task_registry::TaskRegistry::new(),
         dc_status_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -114,9 +74,7 @@ pub fn build_test_app_state(
     }
 }
 
-/// Seed one `series` row and return its auto-generated id. Fills in
-/// the minimum required columns; callers pass `anilist_id` (the
-/// unique external key) + `title`.
+/// Seed one `series` row with the minimum columns and return its id.
 pub async fn seed_series(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
     sqlx::query(
         "INSERT INTO series (anilist_id, title, title_romaji, folder_name) \
@@ -136,11 +94,8 @@ pub async fn seed_series(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
         .expect("fetch seeded series id")
 }
 
-/// Seed one `grabbed_torrents` row with the given episode-numbers
-/// list. Passing an empty slice defaults to `[1]` so simple single-
-/// episode tests can skip the argument. Writes `state = 'pending'`;
-/// callers that need `imported` / `failed` / `replaced` should
-/// `UPDATE` the row after seeding. Returns the auto-generated id.
+/// Seed one `pending` `grabbed_torrents` row and return its id. An empty
+/// `episode_numbers` means `[1]`. Other states are an `UPDATE` after.
 pub async fn seed_grabbed_torrent(
     db: &SqlitePool,
     series_id: i64,
@@ -148,9 +103,7 @@ pub async fn seed_grabbed_torrent(
     torrent_name: &str,
     episode_numbers: &[i32],
 ) -> i64 {
-    // `grabbed_torrents.episode_numbers` is a JSON-encoded array
-    // (matches the production schema). Serialize with serde_json so
-    // we don't hand-build the string and accidentally quote numbers.
+    // `episode_numbers` is a JSON array.
     let eps_default: Vec<i32> = vec![1];
     let eps = if episode_numbers.is_empty() {
         &eps_default[..]
@@ -160,9 +113,7 @@ pub async fn seed_grabbed_torrent(
     let eps_json = serde_json::to_string(eps).expect("serialize episode_numbers");
     // The id comes off the insert's own connection: a separate
     // `SELECT last_insert_rowid()` can land on another pool connection
-    // and answer 0, which silently turns every follow-up UPDATE by id
-    // into a no-op (a flaky test that passes when the pool happens to
-    // reuse the connection).
+    // and answer 0, making every follow-up UPDATE by id a silent no-op.
     sqlx::query(
         "INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) \
          VALUES (?, ?, ?, ?, 'pending')",
@@ -177,9 +128,7 @@ pub async fn seed_grabbed_torrent(
     .last_insert_rowid()
 }
 
-/// Count `grabbed_torrents` rows for a given series — quick helper
-/// for post-op assertions like "D1: after series remove, zero grab
-/// rows remain."
+/// Count `grabbed_torrents` rows for a series.
 pub async fn count_grabs_for_series(db: &SqlitePool, series_id: i64) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM grabbed_torrents WHERE series_id = ?")
         .bind(series_id)
@@ -188,8 +137,7 @@ pub async fn count_grabs_for_series(db: &SqlitePool, series_id: i64) -> i64 {
         .expect("count grabs")
 }
 
-/// Count rows in the `series` table. Helper for "series was deleted"
-/// assertions.
+/// Count rows in the `series` table.
 pub async fn count_series(db: &SqlitePool) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM series")
         .fetch_one(db)
@@ -197,19 +145,9 @@ pub async fn count_series(db: &SqlitePool) -> i64 {
         .expect("count series")
 }
 
-// ─── test-coverage-expansion foundation ──────────
-
-/// Create a user + session and return the pair of (state, cookie
-/// header value) so a test can make authenticated requests via
-/// `axum::Router::oneshot`. The returned cookie is ready to drop
-/// into a `Cookie: ` header — includes the `session=<hex>` form
-/// the production `require_auth` middleware expects.
-///
-/// The session is written directly via `models::session::create_session`
-/// rather than going through `/login` so the helper doesn't depend
-/// on the login-throttle state or CSRF-origin middleware being
-/// configured — authenticated-endpoint tests that care about those
-/// layers should drive `/login` themselves.
+/// Create a user and session and return the state plus a `Cookie:` header
+/// value (`session=<hex>`). The session is written directly, bypassing
+/// `/login`'s throttle and CSRF check; tests of those drive `/login`.
 pub async fn logged_in_session(db: &SqlitePool) -> (AppState, String) {
     let user_id = crate::models::user::create_user(db, "test-user", "hunter2-test-password")
         .await
@@ -221,22 +159,9 @@ pub async fn logged_in_session(db: &SqlitePool) -> (AppState, String) {
     (state, format!("session={}", token))
 }
 
-/// Build a minimal axum router that mounts the handlers the auth
-/// tests want to exercise. Deliberately narrower than `main.rs`'s
-/// full `app` router so tests don't pay for every middleware layer —
-/// adds routes it needs and leaves the rest for later changes to
-/// extend.
-///
-/// Currently includes:
-/// * `GET /login` — public login page render
-/// * `POST /login` — public login submit (wrapped in `csrf_public`)
-/// * `GET /setup` — public setup page render
-/// * `POST /setup` — public setup submit (wrapped in `csrf_public`)
-/// * `GET /api/health` — protected health check (wrapped in `require_auth`)
-/// * `POST /logout` — protected logout (wrapped in `require_auth`)
-///
-/// Later test waves extend this helper — add new routes to the
-/// matching route group (public vs protected) and re-merge.
+/// A minimal router with the auth tests' handlers: the sign-in and setup
+/// pages behind `csrf_public`, and a few protected routes behind
+/// `require_auth`. A new route goes in the matching group.
 pub fn handler_router(state: AppState) -> Router {
     use axum::middleware;
 
@@ -272,13 +197,10 @@ pub fn handler_router(state: AppState) -> Router {
 
 // ─── Browser test fixtures ──────────────────────────────────────────
 //
-// The fixture pages and the router the browser tests drive
-// (`tests/browser/*.spec.js`, Playwright). The tests are JavaScript, so
-// nothing here is called from a Rust test: the fixture host binary
-// (`tests/browser/host.rs`) serves `e2e_browser_app` once per test.
-// Gated on `cfg(feature = "browser-e2e")`, the feature that builds the
-// host, so a plain `cargo test --features test-support` run does not
-// compile fixtures nothing in it uses.
+// The fixture pages and router the Playwright tests drive
+// (`tests/browser/*.spec.js`), served by the fixture host
+// (`tests/browser/host.rs`) through `e2e_browser_app`. Behind the
+// `browser-e2e` feature, since no Rust test calls them.
 
 #[cfg(feature = "browser-e2e")]
 mod e2e {
@@ -290,21 +212,15 @@ mod e2e {
     use axum::routing::post;
     use serde::Deserialize;
 
-    /// Fixture-page query: which series + episode to render the
-    /// monitor button for. Both required so the test harness has to
-    /// be explicit about what state it seeded.
+    /// Which series and episode to render the monitor button for.
     #[derive(Deserialize)]
     pub(crate) struct FixtureQuery {
         pub series_id: i64,
         pub episode_number: i32,
     }
 
-    /// Fixture template — full HTML page with the htmx script tag, a
-    /// one-row episode table holding a monitor bookmark for the
-    /// requested series/episode, and the scripts whose click listener
-    /// posts it (series_helpers.js for `SD`, series_episode_actions.js).
-    /// Reads the live `monitored` state from the DB so the test asserts
-    /// on real state, not a hardcoded literal.
+    /// A one-row episode table with a monitor bookmark and the scripts
+    /// whose click listener posts it. `monitored` is read from the DB.
     #[derive(Template)]
     #[template(
         source = r#"<!doctype html>
@@ -336,15 +252,10 @@ mod e2e {
         monitored: bool,
     }
 
-    /// Fixture page for Phase 1.5 grab-bag connection-test buttons
-    /// (issue #129). Hard-codes one form per endpoint with a sibling
-    /// result span — the test drives the click and asserts on the
-    /// post-swap span text + color. Mirrors the production button
-    /// shape from `templates/partials/settings/{integrations,download_clients}.html`
-    /// closely enough that a divergence in `hx-include` semantics
-    /// would be caught here.
-    // Note: r##"..."## (not r#"..."#) — `hx-target="#foo"` contains
-    // `"#` which would close a single-`#` raw string early.
+    /// Connection-test buttons, one form per endpoint with a result span,
+    /// shaped like the Settings buttons so a change in `hx-include`
+    /// behavior shows here.
+    // r##: `hx-target="#foo"` contains `"#`, which would end an r# string.
     #[derive(Template)]
     #[template(
         source = r##"<!doctype html>
@@ -412,16 +323,9 @@ document.body.addEventListener('ryokan-dc-test-result', function (ev) {
         Ok(Html(html))
     }
 
-    /// Browser-e2e fixture for the SSE progress toast. The page loads
-    /// `base.js` (which exposes `ryokanProgressToast`) and calls it
-    /// against a known `progress_id` baked into the page from the
-    /// query string. The SSE endpoint at
-    /// `/api/progress/{job_id}/stream` is mounted on the e2e router
-    /// so the toast actually opens an EventSource at the real handler.
-    /// A separate `__test/progress-emit` endpoint pre-seeds the
-    /// registry with a deterministic 3-event sequence so the test can
-    /// assert the toast progresses through info → info → success
-    /// (terminal) and finalizes.
+    /// The progress toast: `base.js`'s `ryokanProgressToast` against the
+    /// query's `progress_id`, over the real SSE handler. Events come from
+    /// `/__test/progress-emit`.
     #[derive(Template)]
     #[template(
         source = r##"<!doctype html>
@@ -478,11 +382,9 @@ window.addEventListener('DOMContentLoaded', function () {
         Ok(Html(html))
     }
 
-    /// Pre-seed a deterministic 3-event sequence into the progress
-    /// registry. Test calls this BEFORE opening the fixture page so
-    /// the events are buffered when the EventSource connects — the
-    /// stream then drains the buffer and closes on the terminal
-    /// event without needing the test to coordinate emit timing.
+    /// Buffer three events (info, info, success) for a progress id. Called
+    /// before the page opens, so the stream drains them and closes with no
+    /// timing to coordinate.
     pub(crate) async fn progress_seed_events(
         axum::extract::State(state): axum::extract::State<AppState>,
         Query(q): Query<ProgressFixtureQuery>,
@@ -553,23 +455,10 @@ window.addEventListener('DOMContentLoaded', function () {
         axum::http::StatusCode::OK
     }
 
-    /// Browser-e2e fixture for the per-episode delete HX-Trigger
-    /// listener (Phase 2 migration in PR `ac19049`). The fixture
-    /// renders a minimal `.episode-table` with a single on-disk row
-    /// for episode 5, plus the empty `series-data` element series.js
-    /// expects (Proxy-wrapped, so undefined values are tolerated).
-    /// The test then dispatches a synthetic
-    /// `ryokan-episode-deleted` CustomEvent on `document.body` and
-    /// asserts the row's classList flips from `ep-row-have` to
-    /// `ep-row-missing` — proves the singleton-guarded listener
-    /// in series.js is wired and `updateEpisodeRow` is reachable.
-    ///
-    /// Why narrower than a full delete-flow test: a full flow needs
-    /// a tempfile-backed media root, the series-page render, the
-    /// htmx:confirm bridge round-trip, and the actual delete handler
-    /// (which has its own handler-level coverage). The flow's most
-    /// failure-prone link under hx-boost is the JS-side HX-Trigger
-    /// wire — that's what this fixture isolates.
+    /// The episode-delete `HX-Trigger` listener: one on-disk row for
+    /// episode 5 and the empty `series-data` element series.js expects.
+    /// The test dispatches `ryokan-episode-deleted` and checks the row turns
+    /// missing. Only the listener: the delete handler has its own tests.
     #[derive(Template)]
     #[template(
         source = r##"<!doctype html>
@@ -636,9 +525,7 @@ window.addEventListener('DOMContentLoaded', function () {
             .into_iter()
             .find(|row| row.episode_number == q.episode_number)
             .map(|row| row.monitored)
-            // Default to `true` so a missing row still renders a
-            // pre-click "Yes" — the test seeds explicitly, so this
-            // path is only hit on author error.
+            // A missing row (a test seeding mistake) reads as monitored.
             .unwrap_or(true);
         let page = FixturePage {
             series_id: q.series_id,
@@ -650,15 +537,11 @@ window.addEventListener('DOMContentLoaded', function () {
         Ok(Html(page))
     }
 
-    /// Build the e2e router. Mounts only what the browser tests
-    /// drive: `/static/*` for vendored htmx, `/login` for cookie
-    /// preload, the fixture page, and the real episode-monitoring
-    /// API behind `require_auth` so the cookie actually carries
-    /// weight. New e2e fixtures get added here as the migration
-    /// expands — keep this narrow, not "the whole app router."
+    /// The browser tests' router: the fixtures and the real routes they
+    /// drive, behind `require_auth` so the cookie counts. Keep it to what
+    /// the tests use, not the whole app.
     pub fn build(state: AppState) -> Router {
-        // Static dir is repo-relative; tests can run from anywhere
-        // (cargo flips CWD around) so resolve via CARGO_MANIFEST_DIR.
+        // From the manifest dir: the working directory varies.
         let static_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static");
 
         let public = Router::new()
@@ -676,28 +559,16 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/__test/connection-test-fixture",
                 get(connection_test_fixture),
             )
-            // SSE progress-toast fixture (issue #129 / v1.6.5
-            // SSE migration). The fixture page opens
-            // `ryokanProgressToast` against a known progress_id; the
-            // emit endpoint pre-seeds events so the test doesn't need
-            // to coordinate timing across the EventSource handshake.
             .route("/__test/progress-toast-fixture", get(progress_toast_fixture))
             .route("/__test/progress-emit", post(progress_seed_events))
             .route("/__test/hx-on-fixture", get(hx_on_fixture))
             .route("/__test/hx-on-reject", post(hx_on_reject))
             .route("/__test/hx-on-accept", post(hx_on_accept))
-            // Per-episode delete HX-Trigger listener fixture (Phase 2
-            // migration in PR `ac19049`). Minimal episode-table with
-            // one row + series.js loaded; the test dispatches a
-            // synthetic `ryokan-episode-deleted` event and asserts
-            // the row flips state.
             .route(
                 "/__test/episode-delete-listener-fixture",
                 get(episode_delete_listener_fixture),
             )
-            // Real production SSE handler so the fixture page's
-            // EventSource connects to the same code path the
-            // production frontend uses.
+            // The real SSE handler.
             .route(
                 "/api/progress/{job_id}/stream",
                 get(crate::handlers::progress::stream_progress),
@@ -721,7 +592,6 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/api/series/{anilist_id}/episodes",
                 get(crate::handlers::library::episodes::series_episodes_json),
             )
-            // ─── Phase 1.5 grab-bag (issue #129) ───────────────────
             .route(
                 "/downloads",
                 get(crate::handlers::downloads::downloads_page),
@@ -770,23 +640,13 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/api/download-clients/test",
                 post(crate::handlers::settings::download_clients::settings_download_clients_test),
             )
-            // ─── Phase 1 settings-page surface ──────────────────────
-            // Real production settings page + the four per-row delete
-            // endpoints + the upsert/set-default routes the page form
-            // posts to. Mounted here (rather than fixtures) so the
-            // browser tests render the real templates and catch any
-            // hx-attribute drift between the test scaffolding and
-            // production.
+            // The real Settings page, so the tests render the real
+            // templates.
             .route(
                 "/settings",
                 get(crate::handlers::settings::settings_page),
             )
-            // hx-boost rollout — top-level pages mounted so boost
-            // browser-e2e tests can navigate the full pentagon
-            // (Library / Search / Downloads / Settings / System)
-            // via the boosted nav and assert head-support picked
-            // up each page's distinct `{% block page_css %}` link.
-            // Phase D pentagon-nav test exercises every route here.
+            // The top-level pages, for the boosted-navigation tests.
             .route("/", get(crate::handlers::library::pages::index))
             // First-run library step
             // (`tests/browser/setup-library.spec.js`).
@@ -796,10 +656,9 @@ window.addEventListener('DOMContentLoaded', function () {
                     .post(crate::handlers::settings::setup_library::setup_library_submit),
             )
             // The Add New page and its Monitor Episodes dialog
-            // (`tests/browser/add-series-monitor.spec.js`, which
-            // answers the add request itself: the real handler starts
-            // a metadata fetch). The second route is the series
-            // page's Episode monitoring menu's.
+            // (`tests/browser/add-series-monitor.spec.js`, which answers
+            // the add request itself: the real handler starts a metadata
+            // fetch).
             .route(
                 "/library/add",
                 get(crate::handlers::library::shell::add_page),
@@ -829,6 +688,7 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/library/import/{session_id}/group/{idx}/candidates",
                 get(crate::handlers::system::manual_import::picker_candidates),
             )
+            // The series page's Episode monitoring menu.
             .route(
                 "/api/library/monitoring",
                 post(crate::handlers::library::crud::set_monitoring),
@@ -857,25 +717,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 get(crate::handlers::system::system_page)
                     .post(crate::handlers::system::debug_settings_submit),
             )
-            // Phase D's logout-flow test follows the POST /logout
-            // → 303 /login chain, so the logout handler needs to be
-            // reachable. /logout must be inside the protected layer
-            // (the auth middleware reads the cookie before clearing
-            // it); the production main.rs mounts it the same way.
-            // The test exercises the REAL cookie-clear path —
-            // `handlers::auth::logout` emits `Set-Cookie: Max-Age=0`
-            // identically here as in production, so the assertion
-            // that subsequent navs land on `/login` reflects the
-            // genuine middleware redirect, not a mocked path.
+            // Inside the protected layer, as in `main.rs`: the auth
+            // middleware reads the cookie before logout clears it.
             .route("/logout", post(crate::handlers::auth::logout))
-            // Issue #129 completion — per-tab subform handlers
-            // (`/settings/general`, `/settings/quality`,
-            // `/settings/integrations`). Mounted here so the
-            // browser tests in `tests/browser/settings-subforms.spec.js`
-            // can POST through them; the production main.rs has the
-            // same trio. Each handler reads `HxRequest` and returns
-            // either the per-tab partial (HTMX) or the full
-            // SettingsTemplate (no-JS).
+            // The Settings tab forms (`settings-subforms.spec.js`).
             .route(
                 "/settings/general",
                 post(crate::handlers::settings::settings_general_submit),
@@ -908,16 +753,9 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/settings/indexers/{id}/edit-form",
                 axum::routing::get(crate::handlers::settings::indexers::settings_indexers_edit_form),
             )
-            // SAB cleanup PR — modal-form endpoints used by the
-            // browser tests in
-            // `tests/browser/settings-modals.spec.js`. The
-            // production `/api/download-clients/add-form` and
-            // `/api/indexers/test` are mounted in main.rs's
-            // `protected_routes`; the test harness needs them too so
-            // browser navigations / fetches against the test app
-            // hit the real handlers rather than 404 with an empty
-            // body (which Firefox renders as the empty-plaintext
-            // sentinel that bit the test on first authoring).
+            // The Settings dialogs' endpoints (`settings-modals.spec.js`).
+            // A missing route is an empty 404, which Firefox renders as
+            // a blank plaintext page.
             .route(
                 "/api/download-clients/add-form",
                 axum::routing::get(
@@ -1163,12 +1001,7 @@ pub use e2e::episode_series as e2e_episode_series;
 #[cfg(feature = "browser-e2e")]
 pub use e2e::import_review_session as e2e_import_review_session;
 
-/// Persist a `Config` row with the Sonarr shim enabled and a known
-/// API key, so arr-compat tests can exercise authenticated paths
-/// without round-tripping through `handlers::settings::save_settings`.
-/// Writes `sonarr_enabled = 1` and `sonarr_api_key = <provided>` on
-/// top of an otherwise-default row so the shim's
-/// `require_api_key` middleware passes through.
+/// Save a default config with the Sonarr shim on and `api_key` as its key.
 pub async fn seed_sonarr_enabled(db: &SqlitePool, api_key: &str) {
     let cfg = crate::models::config::Config {
         sonarr_enabled: true,
@@ -1180,9 +1013,7 @@ pub async fn seed_sonarr_enabled(db: &SqlitePool, api_key: &str) {
         .expect("persist Sonarr-enabled config");
 }
 
-/// Parallel to [`seed_sonarr_enabled`] for the Radarr shim — writes
-/// `radarr_enabled = 1` and `radarr_api_key = <provided>` on top of
-/// an otherwise-default row.
+/// [`seed_sonarr_enabled`] for the Radarr shim.
 pub async fn seed_radarr_enabled(db: &SqlitePool, api_key: &str) {
     let cfg = crate::models::config::Config {
         radarr_enabled: true,
@@ -1194,10 +1025,8 @@ pub async fn seed_radarr_enabled(db: &SqlitePool, api_key: &str) {
         .expect("persist Radarr-enabled config");
 }
 
-/// Issue #28 — write `autobrr_api_key = <provided>` so the
-/// webhook handler's auth check passes. Empty key means the
-/// webhook is disabled (returns 503), so the test seed always
-/// uses a non-empty value.
+/// Save a default config with `api_key` as the autobrr key. An empty key
+/// turns the webhook off (503).
 pub async fn seed_autobrr_enabled(db: &SqlitePool, api_key: &str) {
     let cfg = crate::models::config::Config {
         autobrr_api_key: api_key.to_string(),
@@ -1208,10 +1037,7 @@ pub async fn seed_autobrr_enabled(db: &SqlitePool, api_key: &str) {
         .expect("persist autobrr-enabled config");
 }
 
-/// Issue #28 — minimal router that mounts only the autobrr
-/// webhook route, for tests that exercise the handler in
-/// isolation without dragging in the rest of the protected
-/// surface.
+/// A router with the autobrr webhook route alone.
 pub fn autobrr_webhook_router(state: AppState) -> Router {
     Router::new()
         .route(
@@ -1221,11 +1047,8 @@ pub fn autobrr_webhook_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Build a minimal Sonarr shim router: mounts the handful of system-
-/// tier endpoints under `/api/v3/*` behind the real `require_api_key`
-/// middleware. Deliberately narrower than `main.rs`'s full
-/// `sonarr_routes` so tests that just want to exercise auth +
-/// response shape don't have to carry the full series surface.
+/// A minimal Sonarr shim router: the system-tier `/api/v3/*` endpoints
+/// behind the real `require_api_key`.
 pub fn sonarr_router(state: AppState) -> Router {
     use axum::middleware;
 
@@ -1263,15 +1086,12 @@ pub fn sonarr_router(state: AppState) -> Router {
     with_test_peer(Router::new().merge(routes).with_state(state))
 }
 
-/// Gives a test router its own client address, as the TCP peer the
-/// real server attaches. The wrong-API-key throttle
-/// (`handlers::auth::api_key_throttled`) counts failures per client in
-/// a process-wide map, and requests with no peer all read as one
-/// client: under plain `cargo test`, which runs every test in one
-/// process, the 401 tests filled that one bucket and every later shim
-/// test answered 429. nextest hid it by giving each test a process.
-/// Clones of one router share the address, so a test that wants the
-/// throttle still gets it.
+/// Give a test router its own client address, as the real server's TCP
+/// peer. The wrong-API-key throttle (`handlers::auth::api_key_throttled`)
+/// counts failures per client in a process-wide map, and with no peer
+/// every request is one client: under plain `cargo test` (one process)
+/// the 401 tests would fill that bucket and later shim tests answer 429.
+/// Clones of one router share the address.
 fn with_test_peer(router: Router) -> Router {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1284,12 +1104,8 @@ fn with_test_peer(router: Router) -> Router {
     )))
 }
 
-/// Sonarr shim router that includes the resource-tier series + command
-/// routes (`/series`, `/series/{id}`, `/series/lookup`, `/command`) on
-/// top of [`sonarr_router`]'s system-tier surface. Kept as a separate
-/// builder so tests that only exercise auth + system-tier shapes don't
-/// have to load anibridge state, and so the series-tier tests
-/// declare their dependency on those routes explicitly.
+/// [`sonarr_router`] plus the series and command routes. Separate so the
+/// system-tier tests need no anibridge state.
 pub fn sonarr_router_with_series(state: AppState) -> Router {
     use axum::middleware;
     use axum::routing::{post, put};
@@ -1349,10 +1165,8 @@ pub fn sonarr_router_with_series(state: AppState) -> Router {
     with_test_peer(Router::new().merge(routes).with_state(state))
 }
 
-/// Build a minimal Radarr shim router (parallel to [`sonarr_router`]).
-/// Routes are mounted under `/radarr/api/v3/*` to match the
-/// production prefix that lets both shims coexist behind Seerr's
-/// two-slot-per-kind layout.
+/// [`sonarr_router`] for the Radarr shim, under the production
+/// `/radarr/api/v3/*` prefix.
 pub fn radarr_router(state: AppState) -> Router {
     use axum::middleware;
 
@@ -1389,10 +1203,7 @@ pub fn radarr_router(state: AppState) -> Router {
     with_test_peer(Router::new().merge(routes).with_state(state))
 }
 
-/// Radarr shim router that includes the resource-tier movie + command
-/// routes (`/movie`, `/movie/{id}`, `/movie/lookup`, `/command`) on
-/// top of [`radarr_router`]'s system-tier surface. Same separation
-/// rationale as [`sonarr_router_with_series`].
+/// [`radarr_router`] plus the movie and command routes.
 pub fn radarr_router_with_movie(state: AppState) -> Router {
     use axum::middleware;
     use axum::routing::{post, put};

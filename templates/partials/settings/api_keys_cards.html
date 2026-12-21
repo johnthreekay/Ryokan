@@ -1,22 +1,14 @@
-{#- Settings → API Keys: the cards. One per key, then the "Create API
-    key" tile. Rendered into `#api-keys-list` by the Settings page, and
-    again by every action on a key (`handlers::api_keys::ui_*`), which
-    answer with this partial so the list on screen is always the
-    server's. Nothing here is built in script.
+{#- The API key cards, then the Create tile. Every action on a key
+    (`handlers::api_keys::ui_*`) answers with this partial, so the list on
+    screen is always the server's.
 
-    - The switch posts as it is flipped and the list comes back with
-      the card's pill and label changed. If the request fails the box
-      goes back to what the server last said (`apiKeyToggleFailed` in
-      settings.js), whether the server answered with an error
-      (`htmx:response:error`) or was never reached (`htmx:error`: htmx
-      raises one or the other, never both).
-    - The X is a form, so the delete goes through the same confirm
-      dialog as every other delete (`data-ryokan-confirm-*`, the
-      `htmx:confirm` bridge in base.js).
-    - Show and Copy fetch the key from `/api/api-keys/{id}/reveal` in
-      settings.js: the key is never in this markup.
-    - The tile opens the create dialog by attribute; the dialog
-      controller does the rest. -#}
+    - The switch posts on flip. If the request fails (`htmx:response:error` or
+      `htmx:error`: htmx raises one or the other, never both),
+      `apiKeyToggleFailed` in settings.js puts the box back.
+    - The X is a form, so the delete goes through the shared confirm dialog
+      (`data-ryokan-confirm-*`).
+    - Show and Copy fetch the key from `/api/api-keys/{id}/reveal`: the key is
+      never in this markup. -#}
 <div class="api-key-card-grid">
     {% for key in api_keys %}
     <article class="api-key-card{% if !key.enabled %} api-key-card-disabled{% endif %}"
@@ -62,8 +54,8 @@
         </div>
         <div class="api-key-card-footer">
             <label class="api-key-switch" title="{% if key.enabled %}Disable{% else %}Enable{% endif %}">
-                {# The id lets htmx put the focus back on the switch
-                   after the list is swapped. #}
+                {# The id lets htmx put the focus back on the switch after the
+                   swap. #}
                 <input type="checkbox"
                        class="api-key-enabled-toggle"
                        id="api-key-enabled-{{ key.id }}"
@@ -81,7 +73,6 @@
                 <span class="api-key-switch-label">{% if key.enabled %}Enabled{% else %}Disabled{% endif %}</span>
             </label>
         </div>
-        {# Corner × delete — same primitive as dc-card / notif-card. #}
         <form class="api-key-card-actions"
               hx-post="/settings/api-keys/{{ key.id }}/delete"
               hx-target="#api-keys-list"
@@ -101,9 +92,6 @@
     </article>
     {% endfor %}
 
-    {# "+ Create key" tile. Mirrors the notif "+ Add provider"
-       and dc "+ Add client" tiles so the page reads as one
-       family of card grids across Settings + System. #}
     <button type="button"
             class="api-key-card api-key-card-add"
             id="api-keys-create-btn"

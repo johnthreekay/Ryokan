@@ -1,8 +1,6 @@
-//! End-to-end coverage for the manual-import matcher's query ladder
-//! (#122): when AniList returns nothing for the `title season N`
-//! query, the bare title is tried next. Stands up a wiremock AniList
-//! and points Ryokan at it via `RYOKAN_ANILIST_API_BASE`, the same
-//! fixture shape as `tests/library_link_e2e.rs`.
+//! The manual-import matcher's query ladder: when AniList returns nothing
+//! for `title season N`, the bare title is tried next. AniList is a
+//! wiremock behind `RYOKAN_ANILIST_API_BASE`.
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -65,10 +63,7 @@ fn group() -> SeriesGroup {
         tmdb_season: Some(3),
         year: None,
         query: "Enen no Shouboutai season 3".into(),
-        files: vec![file(
-            "[SubsPlease] Enen no Shouboutai S3 - 18 (1080p).mkv",
-            18,
-        )],
+        files: vec![file("[Group] Enen no Shouboutai S3 - 18 (1080p).mkv", 18)],
         candidates: Vec::new(),
         pick: None,
         low_confidence: false,

@@ -1,15 +1,8 @@
-{# The import picker's result list (#122). Included inside the row with
-   `g` = the GroupCard (its ranked candidates), and returned on its own
-   by `picker_candidates` for the search-as-you-type swap with `g` = a
-   PickerCtx carrying the same fields.
-
-   One compact line per candidate, and the whole line is the button
-   that takes it (it was a tall row with a Use button at its end): the
-   cover, the title with its other-language title under it, and the
-   format, year and episode count. The cover stays because seasons of
-   one show are told apart by it. The row in force is marked Current
-   and cannot be pressed. A button cannot hold a link, so the title is
-   plain here; the matched title in the row itself links out. #}
+{# The picker's result list, inside the row (`g` is the GroupCard) or returned
+   alone by `picker_candidates` for search-as-you-type (`g` is a PickerCtx with
+   the same fields). Each line is the button that takes the candidate; the cover
+   tells seasons of one show apart. The current match is marked and can't be
+   pressed. A button can't hold a link, so the title is plain here. #}
 {% if !g.picker_error.is_empty() %}
 <p class="loading-text">{{ g.picker_error }}</p>
 {% else if g.picker_rows.is_empty() %}

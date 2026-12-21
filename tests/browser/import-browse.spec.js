@@ -1,14 +1,7 @@
-// Library Import's folder picker: the Browse button beside "Folder to
-// scan", and the dialog it opens.
-//
-// The listing itself (folders only, sorted, hidden names left out, the
-// nearest folder above one that is not there) is covered where it is
-// built, in `services::manual_import::browse`. Only a browser shows the
-// wiring: that Browse sends what is typed, that a row's own folder
-// comes back when it is clicked (its path rides in an attribute as
-// JSON, so a quote in a folder name is the case to try), and that
-// "Use this folder" fills the field and closes the dialog without
-// submitting the scan.
+// Library Import's folder picker (Browse beside "Folder to scan"). The
+// listing is tested in `services::manual_import::browse`; this covers the
+// wiring. A row's path rides in an attribute as JSON, so a quote in a
+// folder name is the case to try.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -61,8 +54,8 @@ test('browse_lists_folders_walks_them_and_fills_the_field', async ({ page }) => 
     await expect(shown).toHaveValue(path.join(root, quoted));
     await expect(rows).toHaveText(['Up one level', 'inside']);
 
-    // The path can be typed: the list follows the text, narrowing to
-    // the folders it could become, and the text is left as typed.
+    // Typing narrows the list to matching folders and leaves the text as
+    // typed.
     await shown.fill(path.join(root, 'sho'));
     await expect(rows).toHaveText(['Up one level', 'Show A', 'show b']);
     await expect(shown).toHaveValue(path.join(root, 'sho'));
@@ -74,8 +67,8 @@ test('browse_lists_folders_walks_them_and_fills_the_field', async ({ page }) => 
     const use = dialog.getByRole('button', { name: 'Use this folder' });
     await expect(use).toBeVisible();
 
-    // Taking the folder fills the field and closes the dialog. The
-    // scan is not started: the page is still the start form.
+    // Taking the folder fills the field and closes the dialog without
+    // starting the scan.
     await use.click();
     await expect(dialog).toBeHidden();
     await expect(field).toHaveValue(path.join(root, quoted));

@@ -4,13 +4,10 @@ use crate::services::anilist::AnimeDetail;
 
 pub const METADATA_REFRESH_INTERVAL_HOURS: i64 = 12;
 
-/// How long a row may go without a successful refresh before the series
-/// page warns that its metadata may be out of date. Deliberately much
-/// wider than `METADATA_REFRESH_INTERVAL_HOURS`: a row is past the
-/// refresh window between any two sweeps, so a banner keyed on
-/// `is_fresh` showed on nearly every page view. A week with no
-/// successful refresh is the shape of a provider outage (or Ryokan
-/// being off), which is what the banner is for.
+/// How long a row may go unrefreshed before the series page warns its
+/// metadata may be out of date. Deliberately much wider than
+/// `METADATA_REFRESH_INTERVAL_HOURS`: every row passes the refresh window
+/// between sweeps, while a week without a refresh means an outage.
 pub const METADATA_STALE_WARNING_DAYS: i64 = 7;
 
 #[derive(Debug, Clone)]
@@ -18,11 +15,10 @@ pub struct CachedSeriesMetadata {
     pub provider_id: i64,
     pub detail: AnimeDetail,
     pub cached_at: String,
-    /// Within `METADATA_REFRESH_INTERVAL_HOURS`; the readers that decide
-    /// whether to fetch again key on this.
+    /// Within `METADATA_REFRESH_INTERVAL_HOURS`: decides whether to refetch.
     pub is_fresh: bool,
-    /// Older than `METADATA_STALE_WARNING_DAYS`; the series page's
-    /// warning banner keys on this. `!is_fresh` is not "stale".
+    /// Older than `METADATA_STALE_WARNING_DAYS`: drives the series page's
+    /// warning. `!is_fresh` is not "stale".
     pub is_stale: bool,
 }
 
@@ -141,8 +137,8 @@ pub async fn get_by_provider_id(
     }))
 }
 
-/// `get_by_provider_id`'s `cached_at` and `is_stale` alone, for the
-/// series page's refresh note: the detail is neither copied nor parsed.
+/// `get_by_provider_id`'s `cached_at` and `is_stale` without parsing the
+/// detail.
 pub async fn freshness_by_provider_id(
     db: &SqlitePool,
     provider_id: i64,
@@ -164,10 +160,9 @@ pub async fn freshness_by_provider_id(
     .await
 }
 
-/// Whether `provider_id` has an episode list in
-/// `provider_episode_metadata`, which only the metadata refresh writes,
-/// with the entry's relations. A provider row alone may be a page
-/// view's copy of the entry.
+/// Whether `provider_id` has an episode list. Only the metadata refresh
+/// writes one (with the relations), while a provider row alone may come
+/// from a page view.
 pub async fn provider_has_episodes(db: &SqlitePool, provider_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM provider_episode_metadata WHERE provider_id = ?)",
@@ -253,10 +248,8 @@ mod tests {
         .expect("backdate cached_at");
     }
 
-    // The two flags answer different questions: `is_fresh` is the
-    // 12-hour refresh window, `is_stale` the week-long warning window.
-    // A row between the two (past the refresh window, well short of a
-    // week) is the normal state between sweeps and must warn nobody.
+    // A row past the 12-hour refresh window but short of a week is the
+    // normal state between sweeps and must not warn.
     #[tokio::test]
     async fn provider_row_is_stale_only_after_the_warning_window() {
         let db = in_memory_pool().await;
@@ -304,9 +297,7 @@ mod tests {
         assert!(row.is_stale, "8 days: past the warning window");
     }
 
-    /// The series page's refresh note reads `cached_at` and `is_stale`
-    /// alone; both answer as the full read does on either side of the
-    /// warning window, and a missing row is `None` in both.
+    /// Agrees with the full read on both sides of the warning window.
     #[tokio::test]
     async fn freshness_is_the_full_reads_cached_at_and_staleness() {
         let db = in_memory_pool().await;

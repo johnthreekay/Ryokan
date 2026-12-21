@@ -1,29 +1,18 @@
-// The basic htmx loop, end to end in a real browser:
-//
-//   - the static htmx script loads from `/static/vendor/`
-//   - the episode bookmark's click listener (series_episode_actions.js)
-//     sends its values through `htmx.ajax`, form-encoded, and they
-//     round-trip to the `Form` extractor
-//   - the handler's HTML response swaps into the DOM in the button's
-//     place (`outerHTML`)
-//
-// Handler unit tests check each piece alone. A regression in any of
-// script-loaded / form-encoding / response-shape only shows when the
-// three meet in a browser.
+// The basic htmx loop end to end: the vendored script loads, the episode
+// bookmark's listener (series_episode_actions.js) posts form-encoded
+// values through `htmx.ajax` to the `Form` extractor, and the answer
+// replaces the button (`outerHTML`).
 
 import { test, expect, exec, fixtureErrors } from './harness.js';
 
 test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
-  // A series with one monitored episode. The fixture page holds one
-  // bookmark in a one-row table and the scripts that post its clicks,
-  // so the test isolates the swap from page concerns.
+  // The fixture page holds one bookmark in a one-row table plus the
+  // scripts that post its clicks.
   const seriesId = await app.seed('series', { anilist_id: 12345, title: 'BrowserTest Anime' });
   await app.seed('episode_monitored', { series_id: seriesId, episode: 1, monitored: true });
 
   await page.goto(`/__test/episode-monitor-fixture?series_id=${seriesId}&episode_number=1`);
 
-  // Before the click the bookmark is pressed: monitored = true was
-  // seeded.
   const button = page.locator('button.ep-mon-btn');
   expect(
     await button.getAttribute('aria-pressed'),
@@ -34,9 +23,6 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
     'pre-click button should carry ep-mon-yes class',
   ).toContain('ep-mon-yes');
 
-  // Click. The listener posts through htmx, the handler returns a fresh
-  // button partial with monitored = false, and outerHTML replaces the
-  // element.
   const posted = page.waitForRequest((r) => r.url().endsWith('/api/library/episode-monitoring'));
   await button.click();
   expect(
@@ -46,10 +32,9 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
 
   await expect(async () => {
     const swapped = page.locator('button.ep-mon-btn');
-    // `aria-pressed="false"` and the tooltip come only from the
-    // handler's partial: the fixture's own button has no title and
-    // reads "bookmark", where the partial's is empty (its icon is a
-    // CSS mask).
+    // Only the handler's partial has `aria-pressed="false"` and a title,
+    // and empty text (its icon is a CSS mask); the fixture's button reads
+    // "bookmark".
     expect(await swapped.getAttribute('aria-pressed')).toBe('false');
     expect(await swapped.getAttribute('class')).toContain('ep-mon-no');
     expect(await swapped.getAttribute('title')).toBe('Not monitored');
@@ -61,9 +46,8 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
     ).toEqual([]);
   }, 'button did not swap to monitored=false within 3s').toPass({ timeout: 3000 });
 
-  // The handler renders the partial from the request's `monitored`
-  // value, so a handler that skipped the write would still return a
-  // "monitored=false" button. Read the row back.
+  // The partial is rendered from the request, so read the row back: a
+  // handler that skipped the write would look the same.
   const rows = await app.sql(
     'SELECT monitored FROM episode_monitor_state WHERE series_id = ? AND episode_number = ?',
     seriesId,
@@ -72,17 +56,15 @@ test('episode_monitor_button_swaps_in_browser', async ({ app, page }) => {
   expect(rows, 'DB row must reflect the post-click state').toEqual([{ monitored: 0 }]);
 });
 
-// The two `hx-on::` shapes the series page relies on, under htmx 4's
-// colon-separated event names: a rejected POST reverts the checkbox
-// through `hx-on::response:error`, and `hx-on::after:request` reads the
-// outcome from `event.detail.ctx.response.status` (htmx 4 has no
-// `detail.successful`). Under htmx 2 spellings these attributes bind to
-// events that never fire.
+// The series page's two `hx-on::` shapes under htmx 4's colon-separated
+// event names: `hx-on::response:error` reverts a rejected checkbox, and
+// `hx-on::after:request` reads `event.detail.ctx.response.status` (htmx 4
+// has no `detail.successful`). htmx 2 spellings bind to events that never
+// fire.
 test('hx_on_handlers_fire_under_htmx_4_event_names', async ({ page }) => {
   await page.goto('/__test/hx-on-fixture');
 
-  // Rejected POST: the change handler flips the box, the server says
-  // 400, the response:error handler flips it back.
+  // A 400 makes the response:error handler flip the box back.
   await page.locator('#hx-on-toggle').click();
   let status = null;
   for (const deadline = Date.now() + 3000; ; ) {

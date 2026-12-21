@@ -59,8 +59,7 @@
                     <option value="do_not_prefer" {% if config.proper_policy == "do_not_prefer" %}selected{% endif %}>Do not prefer</option>
                 </select>
             {% endcall %}
-            {# The floor automatic search applies. It sat on the Custom
-               Formats section with a form and a Save of its own. #}
+            {# The floor automatic search applies. #}
             {% call ui::field("Minimum Custom Format score", for_id = "custom_format_minimum_score", field_hint = "Automatic search skips releases that score below this.") %}
                 <input type="number" name="custom_format_minimum_score" id="custom_format_minimum_score" value="{{ custom_format_min_score_display }}" step="1" placeholder="No minimum">
             {% endcall %}
@@ -99,16 +98,12 @@
         {% endcall %}
 
         {% call ui::card("Search defaults") %}
-            {# #23 — Global search defaults. Per-series overrides on the
-               series detail page take precedence when set. The token field
-               reaches every configured indexer (Nyaa + torznab / newznab)
-               via the shared query-build path. The Nyaa-only uploader
-               restriction lives on the Nyaa card (Indexers tab). #}
+            {# Global search defaults; a series' own overrides win. The tokens
+               reach every indexer (Nyaa, torznab, newznab). The Nyaa-only
+               uploader restriction is on the Nyaa card (Indexers tab). #}
             {% call ui::field("Default custom query tokens", for_id = "default_custom_query_tokens", field_hint = "Added to every search. A series can set its own.") %}
                 <input type="text" name="default_custom_query_tokens" id="default_custom_query_tokens" value="{{ config.default_custom_query_tokens }}" placeholder="bd 1080p">
             {% endcall %}
-            {# `config.search_default_sort`. It was on the Nyaa card, a
-               dialog two sections away from every other search default. #}
             {% call ui::field("Search page order", for_id = "search_default_sort") %}
                 <select name="search_default_sort" id="search_default_sort">
                     {% for c in search_sorts %}

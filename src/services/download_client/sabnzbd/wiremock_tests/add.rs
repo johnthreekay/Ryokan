@@ -1,8 +1,5 @@
-//! `add_torrent_returning_id` + `add_torrent_paused` against a
-//! mocked SAB. Pins the wire-format expectations: `mode=addurl`,
-//! `name=<URL>`, `cat=<category>`, `priority=-1` for the paused
-//! variant; `nzo_id` extraction from the response; the empty-
-//! `nzo_ids` → AlreadyPresent fallback path via queue scan.
+//! `mode=addurl` with `name`, `cat` and, paused, `priority=-1`; the nzo_id
+//! from the answer; an empty `nzo_ids` resolved by a queue scan.
 
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
@@ -54,18 +51,12 @@ async fn add_paused_sends_priority_minus_1() {
         .add_torrent_paused("https://nzb.example.com/x.nzb", "")
         .await
         .expect("add_paused must succeed");
-    // `priority=-1` is what SAB's "Paused" priority maps to, and the
-    // wiremock matcher above asserts the query string carries it.
-    // If a refactor stops sending it, the mock 404s and the call
-    // surfaces as Err — this test would fail at the .expect line.
     assert!(matches!(outcome, AddOutcome::Added));
 }
 
 #[tokio::test]
 async fn empty_nzo_ids_falls_through_to_queue_scan_for_already_present() {
-    // SAB's pre-queue dedup returns `status:true, nzo_ids:[]` when
-    // it recognizes a duplicate URL. The impl scans queue+history
-    // for a matching URL and reports AlreadyPresent if found.
+    // SAB's duplicate answer is `status:true, nzo_ids:[]`.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -105,10 +96,6 @@ async fn empty_nzo_ids_falls_through_to_queue_scan_for_already_present() {
 
 #[tokio::test]
 async fn empty_nzo_ids_with_no_matching_slot_surfaces_error() {
-    // When the queue scan can't find the URL, the empty-nzo_ids
-    // signal is treated as a real failure rather than papered over.
-    // Without this guarantee a real malformed-URL error from SAB
-    // would slip past as a silent success.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -147,10 +134,6 @@ async fn empty_nzo_ids_with_no_matching_slot_surfaces_error() {
 
 #[tokio::test]
 async fn add_returning_id_propagates_status_false_with_error_field() {
-    // SAB's failure shape is `{"status": false, "error": "..."}`.
-    // The `error` field's content matters — the user reads it in
-    // System → Logs to triage. Pin so a refactor that drops the
-    // error string and just returns "addurl failed" loses signal.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -174,10 +157,6 @@ async fn add_returning_id_propagates_status_false_with_error_field() {
 
 #[tokio::test]
 async fn add_returning_id_propagates_status_false_without_error_field() {
-    // Older SAB builds + custom proxies sometimes return
-    // `{"status":false}` with no `error` key. The handler should
-    // surface a useful default rather than crashing on the missing
-    // field.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -200,9 +179,6 @@ async fn add_returning_id_propagates_status_false_without_error_field() {
 
 #[tokio::test]
 async fn add_torrent_propagates_http_error_when_server_500s() {
-    // The lower-level wire failure is distinct from SAB's
-    // status:false in a 200 — bubble the HTTP error rather than
-    // letting reqwest's parse-on-non-2xx silently fail.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -222,10 +198,7 @@ async fn add_torrent_propagates_http_error_when_server_500s() {
 
 #[tokio::test]
 async fn add_torrent_passes_configured_category_in_addurl_query() {
-    // The configured category is what makes `list_scoped` filter
-    // out foreign downloads later — if `cat=` doesn't match the
-    // configured category at add time, the new download will be
-    // invisible to Ryokan (orphaned in SAB's queue forever).
+    // Without the right `cat=` the job never shows in `list_scoped`.
     let (server, client) = super::fixture::new_with_category("ryokan-prod").await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -246,10 +219,6 @@ async fn add_torrent_passes_configured_category_in_addurl_query() {
 
 #[tokio::test]
 async fn add_torrent_propagates_parse_error_when_addurl_body_is_garbage() {
-    // SAB sometimes returns plain-text errors when its API key
-    // middleware short-circuits. The JSON parse should fail with a
-    // clear "addurl parse failed" tag so the user can distinguish
-    // "auth misconfigured" from "URL malformed."
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -269,11 +238,6 @@ async fn add_torrent_propagates_parse_error_when_addurl_body_is_garbage() {
 
 #[tokio::test]
 async fn add_returning_id_takes_first_nzo_id_when_multiple_returned() {
-    // SAB can return multiple nzo_ids when the addurl resolves to a
-    // collection (very rare in practice — most nzb URLs are 1:1 —
-    // but the JSON contract is array-typed). Pin "take the first"
-    // semantics so a future refactor can't accidentally pick the
-    // wrong one.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -298,7 +262,7 @@ async fn refuses_a_non_url_release_before_any_request() {
         &client, &server,
     )
     .await;
-    // SAB's inherent paused variant the picker calls directly.
+    // SAB's own paused variant checks too.
     let Err(err) = client
         .add_torrent_paused_returning_id("file:///etc/passwd", "")
         .await

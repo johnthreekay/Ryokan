@@ -11,4 +11,4 @@
 - [ ] `cargo clippy --workspace --all-targets --features test-support -- -D warnings` is clean.
 - [ ] `cargo t` passes.
 - [ ] Added or updated tests for the change (or it's a docs/chore-only PR).
-- [ ] If this is an HTMX migration: a browser-e2e test was written against the old behavior first, then mutation-tested (see `tests/CLAUDE.md` for the migration discipline).
+- [ ] If this is an HTMX migration: a browser-e2e test was written against the old behavior first, then mutation-tested (see `tests/AGENTS.md` for the migration discipline).

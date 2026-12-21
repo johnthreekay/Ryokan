@@ -1,13 +1,5 @@
-//! Interactive search handlers — the user-driven counterparts to the
-//! auto-search pipeline. Each endpoint takes a query, scores Nyaa
-//! results, and returns them as JSON (no automatic grab decision —
-//! the user picks which release to grab).
-//!
-//! `search_batch_releases` is here too, even though it returns batch-
-//! flavored results: it shares the per-series search shape with the
-//! single-episode interactive search and is gated on the same caller
-//! permissions, so it sits closer to the per-episode interactive
-//! handlers than to the auto-search pipeline.
+//! Interactive search handlers: scored release lists the person picks
+//! from (the table partial or JSON), plus `search_batch_releases`.
 
 use askama::Template;
 use axum::{
@@ -29,29 +21,18 @@ use super::auto_search::{AutoSearchQuery, display_title_for_progress};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::group_filter::GroupFilter;
 
-/// Pre-computed display fields for one row in the interactive-search
-/// table. Mirrors the AL-search migration's `SearchResultRow` shape:
-/// title-language picking and JSON-in-attribute payload built in Rust
-/// so the Askama template stays simple and Askama auto-escape replaces
-/// the prior hand-rolled `escHtml` / `escAttr` calls in JS.
+/// One row of the interactive-search table, its display fields computed
+/// in Rust so the template stays simple and Askama does the escaping.
 struct InteractiveSearchRow {
     result: crate::services::nyaa::SearchResult,
-    /// `"score-high"`, `"score-mid"`, or `"score-low"` — same thresholds
-    /// (>=80 / >=40 / else) the JS used at
-    /// `series_interactive_search.js::renderInteractiveResults`. The
-    /// `r.score >= 60` cutoff in `templates/search.html` is a different
-    /// surface (manual Nyaa search) and isn't shared here on purpose;
-    /// interactive search shows scored hits per series, where the band
-    /// boundaries shift higher.
+    /// `score-high` (>= 80), `score-mid` (>= 40) or `score-low`. The Search
+    /// page's bands (60 / 30) differ on purpose: these are per-series hits,
+    /// which score higher.
     score_class: &'static str,
-    /// `indexer_name` falls back to "Nyaa" when empty so the column
-    /// always renders a source attribution.
+    /// `indexer_name`, or "Nyaa" when empty.
     indexer_display: String,
-    /// Pre-serialized JSON of `result`. Embedded into the Grab button's
-    /// `data-result` attribute; the JS click handler reads it via
-    /// `JSON.parse(btn.dataset.result)` instead of the previous
-    /// module-scope `_isearchResults[idx]` array, so the rendered DOM
-    /// is the source of truth for grab metadata.
+    /// `result` as JSON for the Grab button's `data-result`, which the
+    /// click handler parses.
     data_result_json: String,
     /// The episode this row's Grab posts for: the partial's episode in
     /// the per-episode flow, the row's own first wanted episode in the
@@ -59,19 +40,16 @@ struct InteractiveSearchRow {
     grab_episode: Option<i32>,
     /// `E03` / `E05-E06` in the episode-set flow, empty elsewhere.
     episode_label: String,
-    /// Offered as a batch although its title names nothing of what it
-    /// holds (`[UTW] Angel Beats! [BD]`, the batch collector's
-    /// `BatchList::Interactive`): the row says so, and its Grab opens the
-    /// file picker even when grab previews are off.
+    /// A batch whose title names no episodes (`[UTW] Angel Beats! [BD]`):
+    /// the row says so, and its Grab opens the file picker even when grab
+    /// previews are off.
     unnumbered_pack: bool,
     /// The franchise entry that fits this release better
-    /// (`services::identify`, a rival the interactive list keeps): the
-    /// row says so, and the score line already sorted it below the
+    /// (`services::identify`); the list already sorted it below the
     /// series' own releases.
     looks_like: Option<String>,
-    /// #330 — Set when the series' group filter refuses this release's
-    /// group: automatic grabs skip it, and the collector already sank it
-    /// below the releases they would take.
+    /// Set when the series' group filter refuses this release's group;
+    /// the collector already sank it below the rest.
     group_note: Option<GroupNote>,
 }
 
@@ -82,11 +60,10 @@ struct GroupNote {
     reason: String,
 }
 
-/// Which page asked for the partial. The Wanted page renders the same
-/// table, but its Grab buttons carry `data-wanted-grab` /
-/// `data-wanted-grab-batch` for `wanted.js`'s delegated handlers instead
-/// of the series page's inline `grabInteractiveResult` calls, which read
-/// series-page globals (`SD`, the episode rows) that do not exist there.
+/// Which page asked for the partial. On the Wanted page the Grab buttons
+/// carry `data-wanted-grab` / `data-wanted-grab-batch` for `wanted.js`
+/// instead of the series page's inline calls, which read series-page
+/// globals that do not exist there.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct InteractiveOrigin {
     /// `wanted` for the Wanted page; absent or anything else is the
@@ -105,17 +82,12 @@ impl InteractiveOrigin {
 #[template(path = "partials/series/interactive_search_table.html")]
 pub(super) struct InteractiveSearchTablePartial {
     rows: Vec<InteractiveSearchRow>,
-    /// Rendered when `rows.is_empty()`. Per-episode shows "No results
-    /// found."; batch shows "No batch releases found." — matches the
-    /// pre-migration JS copy verbatim. When a source failed the search,
-    /// the message names that source instead (`search_failed_response`).
+    /// Rendered when `rows.is_empty()`. When a source failed the search,
+    /// it names that source (`search_failed_response`).
     empty_message: std::borrow::Cow<'static, str>,
-    /// Direction line under the lead — what to try next, in the same
-    /// voice as the calendar's empty state. An empty result with no
-    /// next step is a dead end.
+    /// What to try next, under the lead.
     empty_hint: std::borrow::Cow<'static, str>,
-    /// Wanted-page rendering: data attributes on the Grab buttons, no
-    /// inline handlers. See `InteractiveOrigin`.
+    /// Wanted-page rendering (`InteractiveOrigin`).
     wanted: bool,
     /// Episode-set flow: render the Episode column.
     show_episode: bool,
@@ -205,12 +177,9 @@ pub(super) struct SearchFailures {
     others_answered: bool,
 }
 
-/// The sources this search asked that failed at or after `started`:
-/// Nyaa (`nyaa::search_failure_since_for` the search's `asked`, when the
-/// built-in search is on)
-/// and every configured indexer (`indexers::search_failures_since`).
-/// The collectors keep only the hits, so this is where a failed query
-/// shows.
+/// The sources this search asked that failed at or after `started`: Nyaa
+/// (when on) and every configured indexer. The collectors keep only the
+/// hits, so this is where a failed query shows.
 pub(super) async fn search_failures(
     state: &AppState,
     cfg: &config::Config,
@@ -244,15 +213,12 @@ pub(super) async fn search_failures(
     }
 }
 
-/// What an interactive search answers when its list is empty *and* a
-/// source failed while it ran: the list is empty because Nyaa or an
-/// indexer did not answer, which is not "no releases". The modal gets
-/// the table partial naming what failed (a 200, since error statuses
-/// are not swapped), an API caller a 502. The caller returns this
-/// before it caches: an outage's empty list would otherwise be served
-/// for the next five minutes. `None` when the search found something
-/// or every source answered every query. A list that has rows is shown
-/// and cached as it is, whatever failed beside it.
+/// The answer for an empty list when a source failed while the search
+/// ran, which is not "no releases": the table partial naming what failed
+/// for the modal (a 200, since htmx does not swap error statuses), a 502
+/// for an API caller. Return it before caching, or the outage's empty list
+/// is served for five minutes. `None` when the search found something or
+/// every source answered.
 async fn search_failure_response(
     state: &AppState,
     cfg: &config::Config,
@@ -286,11 +252,9 @@ fn source_list(names: &[&str]) -> String {
     }
 }
 
-/// An error as a clause of a sentence: no trailing colon or period
-/// (`Indexer returned HTTP 502 Bad Gateway: ` with an empty body), and
-/// without what an indexer's error carries for the log: an excerpt of
-/// the response body, which is often an HTML page, and a 429's wait as
-/// `retry_after=Some(30)s`.
+/// An error as a clause of a sentence: no trailing colon or period, and
+/// without the log-only parts of an indexer's error (a body excerpt, often
+/// HTML, and a 429's `retry_after=Some(30)s`).
 fn error_clause(error: &str) -> &str {
     const RATE_LIMITED: &str = "Indexer rate-limited (429)";
     let error = error.trim();
@@ -304,10 +268,9 @@ fn error_clause(error: &str) -> &str {
     error.trim_end_matches([':', '.']).trim_end()
 }
 
-/// The failed sources' errors for the modal. One error is given once,
-/// whoever shares it (every indexer behind one Prowlarr that is down
-/// fails alike); different errors are each led by their sources, except
-/// one that names its source itself, as Nyaa's do.
+/// The failed sources' errors for the modal. An error shared by several
+/// sources (every indexer behind one Prowlarr) is given once, led by
+/// their names; Nyaa's errors name Nyaa themselves.
 fn failure_detail(failed: &[FailedSource]) -> String {
     let mut by_error: Vec<(&str, Vec<&str>)> = Vec::new();
     for source in failed {
@@ -451,10 +414,10 @@ fn render_interactive_partial(
     Ok(Html(html).into_response())
 }
 
-/// #330 — The group filter for the series an interactive request names:
-/// two short row reads (`resolve_tracked_series`), never a metadata
-/// fetch, so the cache-hit paths can afford it. A failed read is the
-/// global filter alone, or none; it only decides the row marks and order.
+/// The group filter for the series an interactive request names: row
+/// reads only, never a metadata fetch, so cache hits can afford it. A
+/// failed read falls back to the global filter, or none; it only decides
+/// the row marks and order.
 async fn group_filter_for_request(state: &AppState, request_id: i64) -> GroupFilter {
     let cfg = config::get_config(&state.db)
         .await
@@ -468,10 +431,9 @@ async fn group_filter_for_request(state: &AppState, request_id: i64) -> GroupFil
     GroupFilter::for_series(&cfg, row.as_ref())
 }
 
-/// The per-episode and batch lists' answer: the releases the group
-/// filter refuses sunk below the rest (again, since a cached list was
-/// ordered under the filter of five minutes ago), then the partial or
-/// the JSON list.
+/// The per-episode and batch lists' answer: the releases the group filter
+/// refuses sunk below the rest (again, since a cached list may predate a
+/// filter change), then the partial or the JSON list.
 fn respond_with_results(
     mut results: Vec<crate::services::nyaa::SearchResult>,
     grab_episode_number: Option<i32>,
@@ -487,10 +449,7 @@ fn respond_with_results(
     }
 }
 
-/// Test-only seam for the partial builder. The underlying fn + struct
-/// are private to this module so callers in `tests/mod.rs` can't see
-/// them; this re-exports them under `cfg(test)` without leaking into
-/// production builds.
+/// Test-only access to the private partial builder.
 #[cfg(test)]
 pub(super) mod test_helpers {
     pub fn build_partial_for_test(
@@ -626,9 +585,8 @@ pub async fn interactive_search_episodes(
 
     let cfs = state.custom_formats.read().await.clone();
 
-    // The same 5-minute cache as the other two interactive searches,
-    // over the raw results (the sweep plus the per-episode probes);
-    // the episode-set selection is cheap and runs on every hit.
+    // The 5-minute cache holds the raw results; the episode-set selection
+    // is cheap and runs on every hit.
     let mut key_episodes = episodes.clone();
     key_episodes.sort_unstable();
     key_episodes.dedup();
@@ -661,10 +619,8 @@ pub async fn interactive_search_episodes(
                 &episodes,
             )
             .await;
-            // Before the cache: an outage's empty list would otherwise
-            // be served for the next five minutes. Judged on the hits,
-            // the list the user sees: the sources that did answer may
-            // have returned only packs.
+            // Before the cache. Judged on the selected hits: the sources
+            // that answered may have returned only packs.
             if let Some(response) =
                 search_failure_response(&state, &cfg, hits.is_empty(), started, is_htmx, wanted)
                     .await
@@ -743,11 +699,8 @@ pub async fn search_batch_releases(
         .await;
     }
 
-    // Pick the best *batch* — filtering to is_batch pre-selection instead
-    // of post-selection. The old code called find_best_for_target and
-    // post-filtered, which returned None whenever the top-scored result
-    // was a single-episode weekly release (i.e. almost every popular show
-    // with active weekly seeders).
+    // Filter to batches before picking the best, not after: the top
+    // result of a popular show is usually a weekly single episode.
     let search_started = std::time::Instant::now();
     let (best, looked_close) = auto_search::find_best_batch_for_target_with_diag(
         &state.db,
@@ -759,13 +712,8 @@ pub async fn search_batch_releases(
     )
     .await;
 
-    // Up-front "any client configured?" check: is there a client any
-    // result could be sent to (`upgrade::grab_routes`; a torrent default
-    // alone used to be asked for, which refused a setup with SABnzbd
-    // only). The per-release client resolution lives below in the
-    // `Some(result)` arm so a newznab (NZB) result from a SAB-pinned
-    // indexer routes to SAB instead of the torrent default — see
-    // `auto_search.rs` for the same fix.
+    // Is there a client any result could be sent to? The client itself is
+    // resolved per release below, so an NZB goes to SABnzbd.
     if crate::services::upgrade::grab_routes(&state, &cfg)
         .await
         .is_empty()
@@ -791,10 +739,8 @@ pub async fn search_batch_releases(
 
     match best {
         None => {
-            // Same hint as the episode path: a batch the exact title
-            // gate turned away is worth telling the user about (an
-            // alternate title on the series page admits a loose name; a
-            // batch that fit another entry better is named as such).
+            // As on the episode path: name batches the title gate turned
+            // away.
             let message = match looked_close.describe("batch release") {
                 Some(message) => message,
                 None => {
@@ -809,12 +755,7 @@ pub async fn search_batch_releases(
             Err((axum::http::StatusCode::NOT_FOUND, message))
         }
         Some(result) => {
-            // Per-release client routing: resolve through the indexer
-            // pin so an NZB result from a newznab (SAB-pinned)
-            // indexer dispatches to SAB, not to the torrent default,
-            // and a Nyaa result goes to the Nyaa card's client.
-            // Mirrors `run_auto_search_targets_with_upgrades` and the
-            // manual-grab handler in `grab.rs`.
+            // The indexer's client pin, or the Nyaa card's client.
             let (qbit, dispatch_client_id) = match state
                 .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
                 .await
@@ -871,9 +812,7 @@ pub async fn search_batch_releases(
                 )
                 .await;
             }
-            // The row first, then the client (`AheadGrab`): a process
-            // that dies between the two leaves a grab that is found
-            // again, not a download nobody knows about.
+            // The row first, then the client (`AheadGrab`).
             let ahead = match series_id_for_grab {
                 Some(sid) => {
                     crate::models::grabbed_torrents::AheadGrab::write(
@@ -900,10 +839,8 @@ pub async fn search_batch_releases(
                 }
                 return Err((axum::http::StatusCode::NOT_FOUND, message));
             }
-            // The id the client knows the download by: the info hash for
-            // a torrent, SABnzbd's `nzo_id` for an NZB (which has no
-            // hash). `add_torrent` drops it, and a Usenet batch was
-            // recorded under an empty id and marked removed.
+            // The id the client knows the download by: the info hash, or
+            // SABnzbd's `nzo_id` for an NZB. `add_torrent` would drop it.
             let added = qbit.add_torrent_returning_id(&url, &result.info_hash).await;
             let effective_hash = match &added {
                 Ok((_, id)) => id.clone(),
@@ -960,17 +897,9 @@ pub async fn search_batch_releases(
             )
             .await;
             if let Some(sid) = series_id_for_grab {
-                // Episode list from the batch title so every covered
-                // episode gets a per-episode `episode_quality_tags` row at
-                // grab time, not just at post-processing time. Without
-                // this the UI shows UNKNOWN for every episode of a
-                // freshly-grabbed batch — and if the user has
-                // post-processing disabled the rows never get created at
-                // all. Same helper as every grab path
-                // (`grab_commit::grab_episode_list`): series-relative, and
-                // a title with no range (e.g. "Jellyfish Can't Swim in the
-                // Night") falls back to the series' episode count, capped
-                // at 1000.
+                // Every covered episode gets its tag row at grab time. A
+                // title with no range falls back to the series' episode
+                // count.
                 let ep_nums = grab_episode_list(
                     &result.title,
                     &GrabSeries::load(&state.db, sid)
@@ -1015,10 +944,7 @@ pub async fn search_batch_releases(
                     let _ =
                         crate::models::grabbed_torrents::set_source_url(&state.db, gid, &url).await;
                 }
-                // Stamp the resolved download_client_id on the grab
-                // row so per-grab delete routing
-                // (`state.resolve_grab_client`) sends the eventual
-                // delete to the same client that received the add.
+                // So a later delete goes to the client that took the add.
                 if let Some(gid) = grab_id {
                     let _ = crate::models::grabbed_torrents::set_download_client(
                         &state.db,
@@ -1036,9 +962,6 @@ pub async fn search_batch_releases(
                         result.indexer_id,
                     )
                     .await;
-                    // Issue #118 — fire `Grabbed` on the interactive
-                    // batch auto-grab path. Same context shape as
-                    // auto_search (indexer + score + client_kind).
                     let indexer = crate::services::notifications::resolve_indexer_name(
                         &state,
                         result.indexer_id,
@@ -1121,9 +1044,8 @@ pub async fn interactive_search_episode(
     Query(origin): Query<InteractiveOrigin>,
     Path((request_id, episode_number)): Path<(i64, i32)>,
 ) -> Result<Response, (StatusCode, String)> {
-    // 5-minute TTL cache so rapid reloads of the picker modal during
-    // UI iteration don't hammer Nyaa. Scope-limited to interactive
-    // search only; auto-search / RSS / manual grabs still go direct.
+    // 5-minute cache so reopening the modal doesn't hit Nyaa again.
+    // Interactive search only.
     let cache_key =
         crate::services::interactive_search_cache::Key::Episode(request_id, episode_number);
     if let Some(cached) = crate::services::interactive_search_cache::get(
@@ -1152,8 +1074,7 @@ pub async fn interactive_search_episode(
 
     let cfs = state.custom_formats.read().await.clone();
 
-    // Same single-entry collapse as auto_search_episode — the interactive
-    // picker otherwise returns zero results for movies.
+    // Single for single-entry media, as in `auto_search_episode`.
     let target = auto_search::SearchTarget::for_episode(&detail, episode_number);
     let started = std::time::Instant::now();
     let mut results = auto_search::find_all_for_target(
@@ -1181,12 +1102,8 @@ pub async fn interactive_search_episode(
         return response;
     }
 
-    // Layer 3 (group-map) enrichment. Auto-search already runs the full
-    // source pipeline so its classification is complete, but the interactive
-    // picker shows results straight from nyaa::parse_results where only
-    // Layer 1 (filename tokens) has fired. Filling source via the
-    // group table here is what lets SubsPlease releases label as WEB-DL
-    // and VCB-Studio as BluRay when the filename alone is silent.
+    // These results have only the title's source tokens; the group table
+    // labels a silent title (SubsPlease as WEB-DL, VCB-Studio as BluRay).
     crate::services::nyaa::enrich_results_with_group_map(&state.db, &mut results).await;
 
     crate::services::interactive_search_cache::insert(
@@ -1204,11 +1121,8 @@ pub async fn interactive_search_episode(
     )
 }
 
-/// Interactive batch search: return all scored batch candidates so the user
-/// can pick one. Uses the same query sweep as the auto batch search
-/// (`find_best_batch_for_target`) so the interactive and auto paths surface
-/// the same candidate pool — the only difference is that this returns every
-/// hit instead of picking the top.
+/// Interactive batch search: every scored batch candidate, from the same
+/// query sweep as the automatic batch search.
 #[utoipa::path(
     get,
     path = "/api/series/{anilist_id}/interactive-search-batch",
@@ -1230,7 +1144,7 @@ pub async fn interactive_search_batches(
     Query(origin): Query<InteractiveOrigin>,
     Path(request_id): Path<i64>,
 ) -> Result<Response, (StatusCode, String)> {
-    // 5-minute TTL cache — see interactive_search_episode for rationale.
+    // 5-minute cache, as in `interactive_search_episode`.
     let cache_key = crate::services::interactive_search_cache::Key::Batch(request_id);
     if let Some(cached) = crate::services::interactive_search_cache::get(
         &state.interactive_search_cache,

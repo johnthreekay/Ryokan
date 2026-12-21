@@ -1,10 +1,8 @@
 {% import "ui.html" as ui %}
-{# The dialog's body for editing a download client. Returned by `GET
-   /settings/download-clients/{id}/edit-form` into `#dc-modal-body`
-   when a card is pressed. add_form_body.html with the row's values,
-   and a hidden `id` so the save is an update. What differs by the
-   client's type is rendered for the row's (`copy_for_kind`), and
-   rewritten when the type changes (`applyDcKindCopy`, settings.js). #}
+{# The Edit download client dialog's body (`GET
+   /settings/download-clients/{id}/edit-form`): add_form_body.html with the
+   row's values and a hidden `id`. The type-specific copy is rendered for the
+   row's kind and rewritten on change (`applyDcKindCopy`, settings.js). #}
 {% let copy = crate::handlers::settings::download_clients::copy_for_kind(row.kind.as_str()) %}
 <form method="post" action="/settings/download-clients/upsert"
       class="dc-modal-form"
@@ -19,8 +17,8 @@
         </div>
         <div class="form-group">
             <label for="dc-edit-kind-{{ row.id }}">Type</label>
-            {# `data-dc-kind-select` is how settings.js finds the list
-               in either form. #}
+            {# `data-dc-kind-select` is how settings.js finds the list in either
+               form. #}
             <select id="dc-edit-kind-{{ row.id }}" name="kind" data-dc-kind-select>
                 {%- let dc_selected_kind = row.kind.as_str() %}
                 {% include "partials/settings/download_clients/kind_options.html" %}
@@ -31,9 +29,8 @@
             <input id="dc-edit-url-{{ row.id }}" type="url" name="url" required value="{{ row.url }}" placeholder="{{ copy.url_placeholder }}" data-dc-url-input>
             <span class="form-hint" data-dc-url-hint>{{ copy.url_hint }}</span>
         </div>
-        {# Not every client has a username: Deluge signs in by password
-           alone and SABnzbd by its API key, which the password field
-           then holds. #}
+        {# Deluge signs in by password alone and SABnzbd by its API key, which
+           the password field then holds. #}
         <div class="form-group" data-dc-username-group{% if !copy.username_visible %} style="display:none"{% endif %}>
             <label for="dc-edit-username-{{ row.id }}">Username</label>
             <input id="dc-edit-username-{{ row.id }}" type="text" name="username" autocomplete="off" value="{{ row.username }}">
@@ -41,9 +38,9 @@
         </div>
         <div class="form-group">
             <label for="dc-edit-password-{{ row.id }}" data-dc-password-label>{{ copy.password_label }}</label>
-            {# Write-only (`handlers::secret_field`): the saved value
-               never reaches the page. Blank keeps it while the URL
-               keeps its host; Clear posts the clear sentinel. #}
+            {# Write-only (`handlers::secret_field`): blank keeps the saved
+               value while the URL keeps its host; Clear posts the clear
+               sentinel. #}
             <div class="field-with-actions">
                 <input id="dc-edit-password-{{ row.id }}" type="{{ copy.password_type }}" name="password" autocomplete="new-password" placeholder="{% if !row.password.is_empty() %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% endif %}" data-dc-password-input>
                 {% if !row.password.is_empty() %}
@@ -66,9 +63,8 @@
             {% call ui::setting_row("Enabled", "Off, nothing is sent to it and its downloads are not imported.") %}
                 <input type="checkbox" name="enabled" {% if row.enabled %}checked{% endif %}>
             {% endcall %}
-            {# Ticked when this client is the default, or when its
-               protocol has none yet. A change of type looks again
-               (settings.js). #}
+            {# Ticked when this client is the default, or when its protocol has
+               none yet; checked again on a type change (settings.js). #}
             {% call ui::setting_row("Default client", "Takes grabs from indexers with no client of their own. Torrent and usenet each have one.") %}
                 <input type="checkbox" name="is_default"
                        {% if row.is_default || (row.kind == "sabnzbd" && first_usenet_client) || (row.kind != "sabnzbd" && first_torrent_client) %}checked{% endif %}
@@ -78,9 +74,8 @@
                        data-first-torrent="{% if first_torrent_client %}1{% else %}0{% endif %}"
                        data-first-usenet="{% if first_usenet_client %}1{% else %}0{% endif %}">
             {% endcall %}
-            {# Usenet only: no torrent client reports a download as
-               failed, so the box does nothing there. Hidden, it is
-               still sent, and keeps what was saved. Not the last
+            {# Usenet only: no torrent client reports a download as failed.
+               Hidden, it still posts and keeps what was saved. Not the last
                row: the last one has no room under it. #}
             <div data-dc-remove-failed {% if row.kind != "sabnzbd" %}style="display:none"{% endif %}>
             {% call ui::setting_row("Remove failed downloads", "Removes a download the client reports as failed, files included. The release is blocklisted either way.") %}
@@ -93,8 +88,7 @@
         </div>
     </div>
     <div class="modal-footer">
-        {# Test answers with no body: an `HX-Trigger` header raises
-           the toast. #}
+        {# Test answers with no body; an `HX-Trigger` header raises the toast. #}
         <button type="button" class="btn btn-secondary"
                 hx-post="/api/download-clients/test"
                 hx-include="closest form"

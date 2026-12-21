@@ -1,53 +1,44 @@
 //! Stopping in order (SIGTERM, Ctrl+C).
 //!
-//! Ryokan had no signal handling: a stop was the process dying wherever
-//! it stood, and as a container's first process it did not even die on
-//! SIGTERM (Linux delivers a signal to PID 1 only if it has a handler),
-//! so `docker stop` waited out its grace period and killed it.
+//! A handler is required: as a container's PID 1, Linux delivers SIGTERM
+//! only if a handler is installed, so without one `docker stop` waits out
+//! its grace period and kills the process.
 //!
-//! What a stop does now, in `main.rs` (`shutdown_gently`):
+//! The sequence, in `main.rs` (`shutdown_gently`):
 //!
 //! 1. The web server stops taking requests and finishes the ones in
 //!    flight (`HTTP_DRAIN` at most).
-//! 2. Work that must not be cut is waited for. Such work holds a
-//!    [`Hold`] for as long as it runs; nothing else is waited for.
+//! 2. Every live [`Hold`] is waited for; nothing else is.
 //! 3. The database is closed and the process exits 0.
 //!
 //! A second signal exits at once.
 //!
-//! **There is no time limit on step 2.** Whoever stops the process
-//! already has one (Docker's stop grace period, systemd's
-//! `TimeoutStopSec`, a second Ctrl+C), and a limit in here shorter than
-//! theirs would cut work they were willing to wait for.
+//! There is no time limit on step 2. Whoever stops the process already
+//! has one (Docker's grace period, systemd's `TimeoutStopSec`, a second
+//! Ctrl+C), and a shorter one here would cut work they were willing to
+//! wait for. Don't add one.
 //!
-//! ## What holds, and what does not
+//! What holds:
+//! A hold is for work that leaves the library or the database wrong when
+//! cut, not merely unfinished:
 //!
-//! A hold is for a unit of work that leaves the library or the database
-//! wrong when cut in the middle, not merely unfinished:
-//!
-//! * one download's import in post-processing (all of its files: a pack
+//! * one download's import in post-processing (the whole download: a pack
 //!   cut between files in move mode has lost its sources),
-//! * a manual import, which treats the stop as its own Cancel: the
-//!   file being placed is finished and what landed is tagged,
+//! * a manual import, which treats the stop as its Cancel: the file being
+//!   placed is finished and what landed is tagged,
 //! * a custom script run, which is stopped rather than waited for.
 //!
-//! Two ways to take one. [`begin`] refuses once a stop has been asked
-//! for, and is for loops that can simply not start their next unit.
-//! [`hold`] is always granted, for work already under way that stops
-//! itself by watching [`requested`].
+//! [`begin`] refuses once a stop is asked for, for loops that can simply
+//! not start their next unit. [`hold`] is always granted, for work under
+//! way that stops itself by watching [`requested`].
 //!
-//! Everything else is dropped where it stands, as it always was. The
-//! sync and sweep loops are series of single statements, a backup is
-//! written under a `.partial` name, a copy into the library under
+//! Everything else is dropped where it stands and must be safe against a
+//! kill, not only a stop: the sync and sweep loops are single statements,
+//! a backup is written under `.partial`, a copy into the library under
 //! `.ryokan-tmp` (`post_processing::copy_staged`), and a grab's row is
-//! written before the download client is asked
-//! (`grabbed_torrents::AheadGrab`), so a grab cut at any point leaves
-//! either nothing or a row the next import pass finds. None of these
-//! needs a hold: they are safe against a kill, not only against a
-//! stop. A stop does tidy one thing a kill leaves to the next start:
-//! the backup work dir, where a backup cut here leaves its snapshot and
-//! a download its archive (`backup::clear_backup_work_dir`, the last
-//! thing before the exit).
+//! written before the client is asked (`grabbed_torrents::AheadGrab`). A
+//! stop also clears the backup work dir (`backup::clear_backup_work_dir`,
+//! the last step before exit), which a kill leaves to the next start.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -91,8 +82,7 @@ impl Shutdown {
         *self.0.requested.borrow()
     }
 
-    /// Resolves once a stop has been asked for; at once if it already
-    /// was.
+    /// Resolves once a stop is asked for, at once if it already was.
     pub async fn wait(&self) {
         let mut requested = self.0.requested.subscribe();
         // The sender lives as long as `self`, so this cannot fail.
@@ -118,9 +108,8 @@ impl Shutdown {
     /// A hold for a unit of work about to start, or `None` once a stop
     /// has been asked for: the caller starts nothing.
     pub fn begin(&self, what: impl Into<String>) -> Option<Hold> {
-        // Taken first, checked second: a stop that lands in between
-        // sees the hold and waits, where the other order would let the
-        // work start unseen.
+        // Taken before the check: a stop landing in between sees the hold
+        // and waits. The other order lets the work start unseen.
         let hold = self.hold(what);
         (!self.requested()).then_some(hold)
     }

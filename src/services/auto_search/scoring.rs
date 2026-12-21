@@ -1,13 +1,5 @@
-//! Custom Format + SeaDex overlay + auto-search rescoring.
-//!
-//! Three entry points, all `pub(super)` because mod.rs's orchestration
-//! code is the sole caller:
-//!
-//! - [`apply_cf_seadex_overlay`] — takes a base score, applies the CF
-//!   and SeaDex contributions, emits one tracing::debug! per candidate,
-//!   and returns `Some(final)` or `None` if below the floor.
-//! - [`format_scoring_detail`] — stable log-line format for the breakdown.
-//! - [`rescore_for_auto_search`] — the base-score computation itself.
+//! Search scoring: the base rescore ([`rescore_for_auto_search`]) and
+//! the Custom Format and SeaDex overlay on top ([`apply_cf_seadex_overlay`]).
 
 use std::collections::HashSet;
 
@@ -25,14 +17,14 @@ use super::{
 };
 use crate::services::release_title::{self, SeriesAnchors};
 
-/// Misgrab guardrails: a fuzzy title match loses to an otherwise-equal
-/// verbatim one, and so does anything the fallback passes (extended
-/// aliases, franchise roots) surfaced. Sized to beat the popularity
-/// tiebreakers (seeder tiers spread 20, trusted 10) and lose to every
-/// quality signal (source step 40, resolution step 60, preferred group
-/// 30 per rank, episode match 40), so a fuzzy 1080p still outranks a
-/// verbatim 720p and a fuzzy-only pool still grabs. The CF floor only
-/// looks at the CF subtotal, so these can never drop a candidate.
+/// A fuzzy title match loses to an otherwise-equal verbatim one, and so
+/// does anything a fallback pass (extended aliases, franchise roots)
+/// found. Sized to beat the popularity tiebreakers (seeder tiers spread
+/// 20, trusted 10) and lose to every quality signal (source step 40,
+/// resolution step 60, preferred group 30 per rank, episode match 40), so
+/// a fuzzy 1080p still outranks a verbatim 720p and a fuzzy-only pool
+/// still grabs. The CF floor reads only the CF subtotal, so these never
+/// drop a candidate.
 pub(super) const FUZZY_MATCH_PENALTY: i32 = -25;
 pub(super) const FALLBACK_PHASE_PENALTY: i32 = -10;
 
@@ -44,21 +36,14 @@ pub(super) const FALLBACK_PHASE_PENALTY: i32 = -10;
 pub(super) const IDENTITY_RIVAL_PENALTY: i32 = -40;
 pub(super) const IDENTITY_TIE_PENALTY: i32 = -10;
 
-/// Apply the Custom Format + SeaDex overlay to a base score.
+/// Apply the Custom Format and SeaDex overlay to a base score: `None`
+/// when the CF subtotal is under the minimum score. The caller turns the
+/// SeaDex boost off when a CF uses `SeaDexBestSpecification`
+/// (`seadex_gates`), so the two never count twice.
 ///
-/// Returns `Some(final_score)` if the candidate survives the CF
-/// minimum-score floor, or `None` if it should be dropped. The SeaDex
-/// score bump is suppressed whenever the compiled CF set contains a
-/// `SeaDexBestSpecification` — the user has taken ownership of that
-/// number and double-counting would be a silent regression.
-///
-/// On the way through, emits one tracing::debug! line per candidate with
-/// a CF-aware breakdown (plan §6.3). Operators who want to introspect
-/// "why did X win / Y lose" can set
-/// `RUST_LOG=ryokan::auto_search::scoring=debug`. The previous code
-/// wrote to the DB log table here, but at 50-200 candidates per search
-/// that was a sustained INSERT stream the `logs` UI flooded with rather
-/// than aided.
+/// Logs one `tracing::debug!` line per candidate
+/// (`RUST_LOG=ryokan::auto_search::scoring=debug`). Not the DB log: at
+/// 50-200 candidates a search that flooded the `logs` table.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_cf_seadex_overlay(
     base: i32,
@@ -81,11 +66,8 @@ pub(super) fn apply_cf_seadex_overlay(
     .map(|(score, _)| score)
 }
 
-/// Same as [`apply_cf_seadex_overlay`] but also returns the per-CF and
-/// SeaDex breakdown entries so the caller can fold them into the
-/// `SearchResult`'s `score_breakdown` for UI display. Used by the
-/// interactive search path where each candidate's breakdown needs to
-/// stay in sync with its final score.
+/// [`apply_cf_seadex_overlay`] plus the per-CF and SeaDex breakdown
+/// entries, for `SearchResult::score_breakdown`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_cf_seadex_overlay_with_breakdown(
     base: i32,
@@ -101,10 +83,7 @@ pub(super) fn apply_cf_seadex_overlay_with_breakdown(
         classification,
         seadex_hashes,
     };
-    // Use the breakdown variant so the log line can name which CFs
-    // contributed. Per plan §6.3, production scoring normally uses the
-    // scalar `total_cf_score`; the cost of the `Vec<(String, i32)>`
-    // allocation is absorbed here because we're about to log anyway.
+    // The breakdown variant, so the log line can name the CFs.
     let (cf, breakdown) = custom_formats::total_cf_score_with_breakdown(cfs, &ctx);
     let seadex_bonus = if seadex_boost_enabled
         && !result.info_hash.is_empty()
@@ -116,20 +95,12 @@ pub(super) fn apply_cf_seadex_overlay_with_breakdown(
     };
 
     let below_floor = cf < minimum_score;
-    // saturating_add at the combine — base, cf, and seadex_bonus are
-    // each i32 and any one of them can be ±10k+. With ~22 CFs all
-    // matching positively plus the 10k SeaDex boost plus base, naive
-    // `+` can wrap to a large negative and silently demote every
-    // candidate below minimum_score.
+    // Saturating: each term can be large, and a wrapped sum would sink
+    // the candidate.
     let final_score = base.saturating_add(cf).saturating_add(seadex_bonus);
 
     let detail =
         format_scoring_detail(base, cf, &breakdown, seadex_bonus, final_score, below_floor);
-    // tracing::debug! instead of logger::debug — 50-200 candidates per
-    // search × one debug row each meant a sustained INSERT stream into
-    // the `logs` table on every auto-search. Terminal/container logs
-    // are the right surface for this granularity of detail; operators
-    // who want it can set RUST_LOG=ryokan::auto_search=debug.
     tracing::debug!(
         target: "ryokan::auto_search::scoring",
         title = %result.title,
@@ -160,18 +131,12 @@ pub(super) fn apply_cf_seadex_overlay_with_breakdown(
     Some((final_score, components))
 }
 
-/// Build the structured scoring detail string that lands in the
-/// `logs.detail` column. Factored out of `apply_cf_seadex_overlay` so
-/// the format is in one place and unit-testable. Matches the shape
-/// documented in plan §6.3:
+/// The overlay's debug log line:
 ///
 /// `base=85, cf=+420 [10bit x265 +200, FLAC audio +120, Preferred Groups: MTBB +100], seadex=0, final=505`
 ///
-/// Negative contributions include the sign. An empty breakdown drops
-/// the bracket section entirely ("cf=+0" with nothing inside would be
-/// noisy). Candidates dropped by the CF minimum-score floor get a
-/// trailing ` DROPPED(floor=N)` marker so log readers can tell filtered
-/// candidates apart from surviving ones.
+/// No brackets when no CF matched, and ` DROPPED(below minimum_score
+/// floor)` at the end for a candidate under the floor.
 fn format_scoring_detail(
     base: i32,
     cf: i32,
@@ -228,23 +193,17 @@ pub(super) fn rescore_for_auto_search(
         cutoff_source,
         cutoff_resolution,
         numbering,
-        false, // batch_search_mode — non-batch callers
+        false, // batch_search_mode
     )
     .0
 }
 
-/// Same as [`rescore_for_auto_search`] but also returns the list of
-/// score components added on top of the scraper's base score. Used by
-/// the interactive search path so each candidate's breakdown in the UI
-/// stays in sync with its final displayed score.
+/// [`rescore_for_auto_search`] plus the components added to the
+/// scraper's base score.
 ///
-/// `batch_search_mode` is `true` when the caller is explicitly
-/// collecting batch-only candidates (`collect_scored_batches_for_
-/// target`, powering both interactive batch search and auto-search's
-/// batch grab path). In that mode the single-target batch penalty is
-/// suppressed — penalizing a batch for being a batch when the user
-/// explicitly asked for batches is nonsense, and surfaced in the
-/// breakdown as a confusing "-5 Batch Penalty" on every row.
+/// `batch_search_mode`: every candidate is a batch
+/// (`collect_scored_batches_for_target`), so the batch penalties and the
+/// Movie / OVA bonus, which would move every row alike, are left out.
 #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
 pub(super) fn rescore_for_auto_search_with_breakdown(
     result: &SearchResult,
@@ -292,8 +251,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
             } else if normalized_title.contains(&normalized_alias) {
                 1.0
             } else {
-                // Same ratio the title gate uses (#219), so the breakdown
-                // and the gate agree on what "matched" means.
+                // The title gate's ratio, so the two agree.
                 distinctive_overlap_ratio(&title_tokens, &token_set(&normalized_alias))
             }
         })
@@ -309,9 +267,8 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
         )),
     );
 
-    // Misgrab guardrails: how the title matched. Always listed, even at
-    // zero delta, so every breakdown says whether the match was
-    // verbatim or fuzzy and which pass produced it.
+    // Always listed, even at zero, so every breakdown says how the title
+    // matched and which pass found it.
     if let Some(p) = &result.match_provenance {
         let delta = match p.kind {
             MatchKind::Fuzzy => FUZZY_MATCH_PENALTY,
@@ -342,9 +299,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
         }
     }
 
-    // Season mismatch penalty (explicit season markers like S03, "3rd Season").
-    // #303: the TVDB season a split counts in is no mismatch, the same
-    // `season_allowed` rule the gate and the interactive filter apply.
+    // Season mismatch, by the gate's own `season_allowed` rule.
     let release = release_title::parse(&result.title);
     if !numbering.season_allowed(&release, expected_season) {
         add(
@@ -357,14 +312,6 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
 
     match target {
         SearchTarget::Single => {
-            // Movie / Special / OVA bonus and Batch penalty both
-            // assume the user is looking for a single-unit target.
-            // In explicit batch-search mode every candidate is a batch
-            // for the same series, so both signals are meaningless
-            // and would uniformly lift or lower the whole slate. Gate
-            // both on `!batch_search_mode` so batch-grab rankings are
-            // driven by quality + alias match + seeders, not by the
-            // presence of "Movie" / "OVA" keywords in the batch title.
             if !batch_search_mode
                 && (lower.contains("movie") || lower.contains("special") || lower.contains("ova"))
             {
@@ -377,13 +324,6 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
         SearchTarget::Episode(ep) => {
             if result.is_batch {
                 if !batch_search_mode {
-                    // Same gate the SearchTarget::Single arm uses: the
-                    // user explicitly asked for batches when batch_search_mode
-                    // is on, so penalizing every candidate -20 for being a
-                    // batch is uniform across the slate (doesn't change
-                    // ranking) but produces a confusing "Batch Penalty
-                    // (episode target): single-episode grab preferred"
-                    // line on every row in the breakdown. Suppress.
                     add(
                         &mut parts,
                         "Batch penalty (episode target)",
@@ -395,9 +335,9 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
                 add(&mut parts, "Single-episode target", 10, None);
             }
             let parsed = release.for_series(anchors).episodes;
-            // #303 — The number the series' numbering reads as the
-            // target; a split part's `- 06` is its episode 5 and gets
-            // no match here. The detail says which number it was.
+            // The number the series' numbering reads as the target: a
+            // split part's `- 06` is its episode 5. The detail names the
+            // number it was released as.
             let reading = numbering.for_tag(crate::services::numbering::season_tag(&release));
             // A pack's run may reach back into an earlier part, as the
             // gate reads it (`pack_episode_match`).
@@ -418,8 +358,8 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
                 };
                 add(&mut parts, "Episode number match", 40, Some(detail));
             } else if absolute_offset > 0 && !parsed.is_empty() {
-                // #30 — franchise-alias fallback surfaces candidates
-                // whose parsed number matches neither target. Bury them.
+                // Under an offset, a number that is neither reading of
+                // the target is another episode (the franchise pass).
                 add(
                     &mut parts,
                     "Wrong episode number",
@@ -462,7 +402,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
         )),
     );
 
-    // For finished series with BD preference, give BD releases a significant boost.
+    // A finished series that prefers BD.
     if is_finished
         && finished_mode == quality::FinishedSeriesMode::PreferBd
         && classification.source == Source::BluRay
@@ -484,13 +424,8 @@ mod tests {
 
     #[test]
     fn format_scoring_detail_matches_plan_docs_example() {
-        // Shape documented in plan §6.3 — the scoring log entry should
-        // read like this exact format so users grepping the logs can
-        // rely on a stable column layout. The CF names below ("10bit
-        // x265", "FLAC audio", "Preferred Groups: MTBB") are reproduced
-        // verbatim from the plan doc example; they're opaque label
-        // strings passed through by the formatter, not claims about
-        // any release group's actual naming scheme.
+        // The exact line, so log greps stay stable. The CF names are
+        // opaque labels.
         let breakdown = vec![
             ("10bit x265".to_string(), 200),
             ("FLAC audio".to_string(), 120),
@@ -504,8 +439,7 @@ mod tests {
     }
     #[test]
     fn format_scoring_detail_empty_breakdown_drops_bracket_section() {
-        // No CFs matched → the bracket section is noise. Just show the
-        // scalar cf= total.
+        // No CF matched: no brackets.
         let s = format_scoring_detail(50, 0, &[], 0, 50, false);
         assert_eq!(s, "base=50, cf=+0, seadex=0, final=50");
     }
@@ -520,9 +454,7 @@ mod tests {
     }
     #[test]
     fn format_scoring_detail_surfaces_seadex_bonus() {
-        // SeaDex bonus is the only non-CF overlay; make sure it shows
-        // up in the final line so the log reader can tell "SeaDex hit"
-        // apart from "CF scoring pushed this above everything else."
+        // The SeaDex bonus shows apart from the CF total.
         let breakdown = vec![("x265".to_string(), 300)];
         let s = format_scoring_detail(60, 300, &breakdown, 10000, 10360, false);
         assert_eq!(s, "base=60, cf=+300 [x265 +300], seadex=10000, final=10360");
@@ -603,12 +535,8 @@ mod tests {
 
     #[test]
     fn overlay_skips_seadex_when_info_hash_empty_even_if_set_membership_would_match() {
-        // SearchResults from some upstreams have empty info_hash. The
-        // boost predicate explicitly guards against that — an empty
-        // string membership check would always be false, but the
-        // explicit `is_empty()` short-circuit makes the intent clear
-        // and prevents future regressions if the seadex set ever
-        // included an empty-string sentinel.
+        // An empty hash never earns the boost, even with an empty string
+        // in the set.
         let r = candidate("title", ""); // empty hash
         let c = cls(Source::Web, Resolution::R1080p);
         let mut seadex = HashSet::new();
@@ -653,8 +581,8 @@ mod tests {
         )
     }
 
-    /// #303: a split part's `- 06` is its episode 5: no match for
-    /// episode 6, and `- 07` earns it with the number it was released as.
+    /// A split part's `- 06` is its episode 5: no match for episode 6,
+    /// and `- 07` earns it with the number it was released as.
     #[test]
     fn rescore_matches_a_split_part_on_its_absolute_number_only() {
         use crate::services::numbering::{NumberingSetting, OffsetSource};
@@ -674,7 +602,7 @@ mod tests {
             )
             .1
         };
-        let seven = parts("[Erai-raws] Show - 07 [1080p].mkv");
+        let seven = parts("[GroupX] Show - 07 [1080p].mkv");
         let matched = seven
             .iter()
             .find(|p| p.label == "Episode number match")
@@ -683,7 +611,7 @@ mod tests {
             matched.detail.as_deref(),
             Some("release covers episode 6 (numbered 7)")
         );
-        let six = parts("[Erai-raws] Show - 06 [1080p].mkv");
+        let six = parts("[GroupX] Show - 06 [1080p].mkv");
         assert!(
             six.iter().all(|p| p.label != "Episode number match"),
             "{six:?}"
@@ -694,9 +622,9 @@ mod tests {
         );
     }
 
-    /// #303: the gate admits `S06E07` for Steel Ball Run 2nd - 3rd STAGE
-    /// (TVDB season 6, its split confirmed there), so scoring must not
-    /// dock it as a Season Mismatch; a tag of any other season still is.
+    /// The gate admits `S06E07` for Steel Ball Run 2nd - 3rd STAGE (TVDB
+    /// season 6, its split confirmed there), so scoring must not dock it
+    /// as a Season Mismatch. A tag of any other season still is.
     #[test]
     fn rescore_does_not_dock_the_split_seasons_tag() {
         use crate::services::numbering::{NumberingSetting, OffsetSource};
@@ -720,7 +648,7 @@ mod tests {
             .map(|p| p.label)
             .collect()
         };
-        let tagged = labels("[DKB] Show - S06E07 [1080p].mkv", sbr);
+        let tagged = labels("[Grp] Show - S06E07 [1080p].mkv", sbr);
         assert!(
             !tagged.contains(&"Season mismatch".to_string()),
             "{tagged:?}"
@@ -729,9 +657,9 @@ mod tests {
             tagged.contains(&"Episode number match".to_string()),
             "{tagged:?}"
         );
-        let other = labels("[DKB] Show - S05E07 [1080p].mkv", sbr);
+        let other = labels("[Grp] Show - S05E07 [1080p].mkv", sbr);
         assert!(other.contains(&"Season mismatch".to_string()), "{other:?}");
-        let unconfirmed = labels("[DKB] Show - S06E07 [1080p].mkv", sbr.with_tag_season(None));
+        let unconfirmed = labels("[Grp] Show - S06E07 [1080p].mkv", sbr.with_tag_season(None));
         assert!(
             unconfirmed.contains(&"Season mismatch".to_string()),
             "{unconfirmed:?}"
@@ -758,16 +686,14 @@ mod tests {
         assert!(labels.contains(&"Single-episode target"), "{labels:?}");
         assert!(labels.contains(&"Episode number match"), "{labels:?}");
         assert!(labels.contains(&"Title alias match"), "{labels:?}");
-        // Score climbed from 100 by alias + single-ep + episode-match
-        // contributions (≥ 50 minimum: 10 + 40).
+        // At least the single-episode and episode-match bonuses.
         assert!(score >= 100 + 10 + 40, "got {score}");
     }
 
     #[test]
     fn rescore_reads_a_bare_episode_after_the_series_name() {
-        // EternalAnimes' dashless `_05_` (#296) earns the episode match;
-        // the old loose reader also did, but `Show 2 (BD)`-style title
-        // numbers no longer do.
+        // EternalAnimes' dashless `_05_` earns the episode match; a number
+        // inside the title (`Show 2 (BD)`) does not.
         let c = cls(Source::Web, Resolution::R1080p);
         let labels = |title: &str| -> Vec<String> {
             let mut r = candidate(title, "h1");
@@ -836,9 +762,7 @@ mod tests {
 
     #[test]
     fn rescore_buries_franchise_pass_release_with_wrong_episode_number() {
-        // absolute_offset > 0 + parsed numbers don't match either
-        // relative or absolute target ⇒ -1000 "Wrong episode number"
-        // burial. This is the franchise-alias guard from #30.
+        // With an offset, a number matching neither reading is buried.
         let mut r = candidate("[GroupX] Other Show - 99 [1080p].mkv", "h1");
         r.score = 0;
         r.is_batch = false;
@@ -861,9 +785,8 @@ mod tests {
 
     #[test]
     fn rescore_buries_unparseable_episode_in_franchise_pass() {
-        // absolute_offset > 0 + no parseable numbers ⇒ -500 "Unparseable
-        // Episode Number" — softer than the wrong-number burial because
-        // a movie release titled with no episode marker can show up here.
+        // With an offset and no number: -500, softer than a wrong number,
+        // since a film release names none.
         let mut r = candidate("[GroupX] Show Movie [1080p].mkv", "h1");
         r.score = 0;
         r.is_batch = false;
@@ -912,7 +835,7 @@ mod tests {
         r.score = 0;
         let c = cls(Source::BluRay, Resolution::R1080p);
 
-        // Wrong mode → no BD bonus.
+        // Wrong mode: no BD bonus.
         let (_, parts) = rescore(
             &r,
             &c,
@@ -924,7 +847,7 @@ mod tests {
         );
         assert!(!parts.iter().any(|p| p.label == "Finished series BD bonus"));
 
-        // PreferBd + BluRay + finished → bonus fires.
+        // PreferBd, BluRay, finished: bonus.
         let (_, parts) = rescore(
             &r,
             &c,
@@ -940,7 +863,7 @@ mod tests {
             .expect("BD bonus");
         assert_eq!(bd_bonus.delta, 35);
 
-        // PreferBd + BluRay but airing (is_finished=false) → no bonus.
+        // PreferBd and BluRay but airing: no bonus.
         let (_, parts) = rescore(
             &r,
             &c,
@@ -955,8 +878,7 @@ mod tests {
 
     #[test]
     fn rescore_season_mismatch_applies_minus_100() {
-        // Aliases include "Show"; expected season is 1 but the title
-        // says S03 — the explicit season-mismatch penalty fires.
+        // Expected season 1, the title says S03.
         let mut r = candidate("[GroupX] Show S03E05 [1080p].mkv", "h1");
         r.score = 0;
         let c = cls(Source::Web, Resolution::R1080p);
@@ -984,7 +906,7 @@ mod tests {
         assert_eq!(pen.delta, -100);
     }
 
-    // ----- Title Match Confidence (misgrab guardrails) -----
+    // ----- Title Match Confidence -----
 
     fn stamped(
         title: &str,
@@ -1152,10 +1074,8 @@ mod tests {
 
     #[test]
     fn alias_overlap_uses_distinctive_tokens() {
-        // Issue #219 in miniature: "the animation" overlaps the alias
-        // but carries no identity. The raw token ratio gave this +26;
-        // the distinctive ratio gives nothing, so the component is
-        // omitted (zero deltas are not listed).
+        // "the animation" overlaps the alias but names nothing: no credit
+        // (and zero deltas are not listed).
         let c = cls(Source::Web, Resolution::R1080p);
         let aliases = ["Risa THE ANIMATION".to_string()];
         let score_for = |title: &str| {
@@ -1195,8 +1115,7 @@ mod tests {
 
     #[test]
     fn an_alias_that_normalizes_to_nothing_earns_no_alias_match() {
-        // An empty normalized alias is a substring of every title and used
-        // to earn the full 40.
+        // An empty normalized alias is a substring of every title.
         let c = cls(Source::Web, Resolution::R1080p);
         let parts_for = |aliases: &[String], title: &str| {
             let mut r = candidate(title, "h1");
@@ -1220,7 +1139,7 @@ mod tests {
             )
             .1
         };
-        let kaiju = "[SubsPlease] Kaiju No. 8 - 01 (1080p) [ABCD1234].mkv";
+        let kaiju = "[GroupX] Kaiju No. 8 - 01 (1080p) [ABCD1234].mkv";
         let punctuation = parts_for(&["!!!".to_string()], kaiju);
         assert!(
             punctuation.iter().all(|p| p.label != "Title alias match"),
@@ -1234,7 +1153,7 @@ mod tests {
             other.iter().all(|p| p.label != "Title alias match"),
             "{other:?}"
         );
-        let own = parts_for(&oshi, "[SubsPlease] Oshi no Ko - 05 (1080p) [ABCD1234].mkv");
+        let own = parts_for(&oshi, "[GroupX] Oshi no Ko - 05 (1080p) [ABCD1234].mkv");
         let alias_part = own
             .iter()
             .find(|p| p.label == "Title alias match")

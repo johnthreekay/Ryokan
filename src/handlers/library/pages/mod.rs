@@ -1,11 +1,6 @@
-//! HTML page handlers for the library section.
-//!
-//! Split out of `handlers::library::mod`: `index` (home library list),
-//! `needs_review_page` (cross-library needs-review feed), and
-//! `series_detail` (the per-series page) plus their shared builders.
-//! `build_episodes` is in here because it's called by both `series_detail`
-//! and the `series_episodes_json` polling endpoint in the `episodes`
-//! submodule.
+//! The library's HTML pages: `index`, `needs_review_page` and
+//! `series_detail`, plus `build_episodes`, which `series_episodes_json`
+//! shares.
 
 use std::collections::HashMap;
 
@@ -29,31 +24,21 @@ use super::{Episode, ErrorTemplate, IndexTemplate, RelationCard, RelationGroup, 
 
 #[derive(Default, serde::Deserialize)]
 pub struct LibraryIndexQuery {
-    /// #62 — `?list=<name>` filter. When present + non-empty,
-    /// the index handler keeps only series whose
-    /// `series_custom_lists` rows match. Echoed back to the
-    /// template so the dropdown's selected-option state persists
-    /// across navigations.
+    /// `?list=<name>`: only series on that synced custom list.
     #[serde(default)]
     pub list: Option<String>,
-    /// `?search=<text>` library search. Case-insensitive substring
-    /// match against the series' titles (`shell::title_matches`: the
-    /// three languages and the stored `title`); composes with `list`
-    /// (set both → series must satisfy both predicates).
+    /// `?search=<text>`: case-insensitive substring of any title
+    /// (`shell::title_matches`).
     #[serde(default)]
     pub search: Option<String>,
-    /// #62 — `?sort=<key>` ordering. Currently supports
-    /// `recent` (default; SQL `ORDER BY added_at DESC`) and `score`
-    /// (user-score descending — only meaningful when an account is
-    /// linked, so the dropdown is hidden otherwise; unrated series
-    /// sink to the bottom). Anything unrecognized falls through to
-    /// `recent`.
+    /// `?sort=<key>`: `recent` (default), `oldest`, `title_asc`,
+    /// `title_desc`, and with a linked account `score` / `score_asc`.
+    /// Anything else is `recent`.
     #[serde(default)]
     pub sort: Option<String>,
-    /// `?filter=<name>`: the Filter menu's status choices, Sonarr's
-    /// basic set (`monitored`, `unmonitored`, `continuing`, `ended`,
-    /// `missing`). Anything else is All. Composes with `list` and
-    /// `search`.
+    /// `?filter=<name>`: the Filter menu's status choice, Sonarr's basic
+    /// set (`monitored`, `unmonitored`, `continuing`, `ended`, `missing`).
+    /// Anything else is All.
     #[serde(default)]
     pub filter: Option<String>,
 }
@@ -88,10 +73,7 @@ pub async fn index(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<LibraryIndexQuery>,
 ) -> Html<String> {
-    // Fetch the library list and config concurrently — they're independent
-    // and each was previously serialized on the other. `get_all` is the
-    // larger query of the two so this shaves the smaller query's RTT off
-    // the critical path.
+    // Independent, so fetched concurrently.
     let (library_res, cfg_res) =
         tokio::join!(series::get_all(&state.db), config::get_config(&state.db),);
     let mut library = library_res.unwrap_or_default();
@@ -105,10 +87,7 @@ pub async fn index(
     )
     .await;
 
-    // #62 — pull the linked account's score_format so library
-    // cards can render "You: X" badges per row. Empty string when
-    // no account is linked, in which case Series::user_score_display
-    // returns None and no badge renders.
+    // The linked account's score format; empty with no account.
     let score_format = crate::models::external_accounts::get_current(&state.db)
         .await
         .ok()
@@ -116,24 +95,15 @@ pub async fn index(
         .map(|a| a.score_format)
         .unwrap_or_default();
 
-    // #62 — populate the scope-chip row + apply the active
-    // filter. Names+counts are alphabetized; empty result means no
-    // memberships synced yet (template hides the list chips).
+    // Custom lists, alphabetized with counts; empty until a list syncs.
     let list_counts = crate::models::series_custom_lists::list_counts(&state.db)
         .await
         .unwrap_or_default();
     let custom_list_filter = q.list.unwrap_or_default();
     if !custom_list_filter.is_empty() {
-        // In-memory filter against the just-loaded library. Cheaper
-        // than a JOIN-based query when the library is already cached
-        // — the per-series ids set is small enough that the
-        // HashSet lookup on each row is sub-microsecond. A stale or
-        // unknown `?list=foo` (e.g. user bookmarked the URL, then
-        // synced away the last membership) yields an empty
-        // matching_ids set and therefore an empty library — chosen
-        // over silently dropping the filter so the dropdown's
-        // still-selected value lines up with what the user sees,
-        // making the staleness obvious instead of mysterious.
+        // A stale `?list=` (a bookmark to a list since synced away)
+        // shows an empty library rather than dropping the filter, so the
+        // selected list and the grid agree.
         let matching_ids: std::collections::HashSet<i64> =
             crate::models::series_custom_lists::series_ids_in_list(&state.db, &custom_list_filter)
                 .await
@@ -143,19 +113,16 @@ pub async fn index(
         library.retain(|s| matching_ids.contains(&s.id));
     }
 
-    // Library search. Case-insensitive substring match against the
-    // three title fields. Composes with the list filter (set both →
-    // series must satisfy both predicates).
+    // Library search; composes with the list filter.
     let search_query = q.search.unwrap_or_default();
     if !search_query.trim().is_empty() {
         let needle = search_query.trim().to_lowercase();
         library.retain(|s| super::shell::title_matches(s, &needle));
     }
 
-    // The Filter menu's status choice. Four of the five read only the
-    // series row, so they are applied here, before the folder scan
-    // below: only the cards that will be shown pay for it. "Missing"
-    // needs the card's own count and is applied after.
+    // Four of the five status choices read only the series row, so they
+    // apply before the folder scan below and only shown cards pay for it.
+    // "Missing" needs the card's count and is applied after.
     let status_filter = match q.filter.as_deref().unwrap_or("") {
         v @ ("monitored" | "unmonitored" | "continuing" | "ended" | "missing") => v,
         _ => "",
@@ -168,24 +135,12 @@ pub async fn index(
         _ => true,
     });
 
-    // #62 — sort-by-user-score. SQL already returned series
-    // ordered by added_at DESC ("recent"); this is an opt-in
-    // re-sort applied AFTER filters so the displayed order matches
-    // the displayed set. NULL / 0.0 / negative user_score values
-    // (unrated, manually-added pre-PR-C, etc.) sort to the bottom
-    // so they don't crowd out the rated ones the user is presumably
-    // looking at.
-    // Sort selector. SQL already returned series ordered by
-    // added_at DESC ("recent"); anything else is an opt-in re-sort
-    // applied AFTER filters so the displayed order matches the
-    // displayed set. Score-based sorts gate on `!score_format.is_empty()`
-    // (an external account is linked); title sorts and oldest-first
-    // are universal. Unknown keys fall through to "recent".
+    // SQL returns `added_at DESC` ("recent"); any other sort is applied
+    // here, after the filters. Score sorts need a linked account. Unknown
+    // keys are "recent".
     let sort_key = q.sort.as_deref().unwrap_or("recent");
-    // The title a card shows (`pick_title` with the chosen language, as
-    // the template calls it), case-insensitive: the Title sort's key and
-    // every other sort's tiebreaker. It was the English title whatever
-    // the cards showed, so with romaji titles "A to Z" read as shuffled.
+    // The title a card shows (`pick_title` in the chosen language),
+    // lowercased: the Title sort's key and every sort's tiebreaker.
     let sort_language = cfg
         .as_ref()
         .map(|c| c.title_language.clone())
@@ -201,10 +156,7 @@ pub async fn index(
     };
     let sort_value = match sort_key {
         "score" if !score_format.is_empty() => {
-            // partial_cmp with NaN-safe ordering: any non-positive
-            // or missing score becomes -1.0 so it sinks. Tiebreaker
-            // on title keeps the order deterministic across renders
-            // for series at the same score.
+            // Unrated (missing or non-positive) sinks; title breaks ties.
             library.sort_by(|a, b| {
                 let av = a.user_score.filter(|s| *s > 0.0).unwrap_or(-1.0);
                 let bv = b.user_score.filter(|s| *s > 0.0).unwrap_or(-1.0);
@@ -215,11 +167,7 @@ pub async fn index(
             "score".to_string()
         }
         "score_asc" if !score_format.is_empty() => {
-            // Inverse: low → high. Unrated entries still sink — a
-            // missing score isn't a 0, conceptually it's "no
-            // opinion," and surfacing those above the user's
-            // explicit ratings on either end of the range is
-            // confusing.
+            // Unrated still sinks: no score is not a low score.
             library.sort_by(|a, b| {
                 let av = a.user_score.filter(|s| *s > 0.0).unwrap_or(f64::INFINITY);
                 let bv = b.user_score.filter(|s| *s > 0.0).unwrap_or(f64::INFINITY);
@@ -238,11 +186,8 @@ pub async fn index(
             "title_desc".to_string()
         }
         "oldest" => {
-            // Sort directly on `added_at` (ISO-8601 from SQLite's
-            // CURRENT_TIMESTAMP, lexicographically chronological)
-            // rather than reverse-of-SQL-default — the latter would
-            // break silently if a future caller's needs reshaped
-            // `series::get_all`'s ORDER BY clause.
+            // By `added_at` itself (SQLite's sortable timestamp), not by
+            // reversing the SQL order.
             library.sort_by(|a, b| {
                 a.added_at
                     .cmp(&b.added_at)
@@ -253,8 +198,7 @@ pub async fn index(
         _ => "recent".to_string(),
     };
 
-    // The canonical sort value as the key and direction the Sort menu
-    // shows: which row is active, and which way it is ordered now.
+    // The Sort menu's key and direction for the canonical value.
     let (sort_key, sort_desc) = match sort_value.as_str() {
         "oldest" => ("recent", false),
         "title_asc" => ("title", false),
@@ -264,8 +208,7 @@ pub async fn index(
         _ => ("recent", true),
     };
 
-    // Per-card completeness summaries ("do I have what's aired?"),
-    // computed AFTER filter + sort so only rendered cards pay for it.
+    // Per-card summaries, after filter and sort so only shown cards pay.
     let media_root = cfg
         .as_ref()
         .map(|c| c.media_root.clone())
@@ -285,14 +228,11 @@ pub async fn index(
             } else {
                 0
             };
-            // While downloading, guarantee a visible sliver even at
-            // zero on-disk episodes — an invisible "in flight" state
-            // defeats the point of the bar.
+            // A download in flight always shows a sliver of bar.
             let pct = if downloading { pct.max(6) } else { pct };
-            // Sonarr's key: in flight beats everything, then missing
-            // (red when a missing episode is monitored, orange when
-            // none of them is), then complete (split by whether the
-            // series is still airing).
+            // Sonarr's key: in flight beats everything, then missing (red
+            // if a missing episode is monitored, else orange), then
+            // complete (split by whether the series still airs).
             let ended = series_has_ended(&s.status);
             // A film's count is one: "1 episode", never "1 episodes".
             let episodes = if aired == 1 { "episode" } else { "episodes" };
@@ -319,10 +259,9 @@ pub async fn index(
                     ),
                 )
             } else if aired == 0 {
-                // Nothing to count against: not aired yet, or a series
-                // whose episode count no provider has given. Before
-                // the finished check, which would call the second kind
-                // "all 0 episodes downloaded".
+                // Not aired yet, or no provider has given a count. Checked
+                // before "ended", which would read "all 0 episodes
+                // downloaded".
                 (
                     "continuing",
                     if ended {
@@ -362,17 +301,15 @@ pub async fn index(
         })
         .collect();
 
-    // "Missing episodes" goes by the count, not by the bar's color: a
-    // series with one episode downloading and ten missing is purple
-    // and still has missing episodes.
+    // "Missing episodes" goes by the count, not the bar's color: a purple
+    // card can still be missing episodes.
     if status_filter == "missing" {
         cards.retain(|(_, prog)| prog.missing);
     }
 
-    // Sort menu. A key's row applies that key's default direction
-    // (newest first, A to Z, highest score first); the active key's
-    // row links to the other direction instead, and says which way
-    // the grid is ordered now.
+    // A key's row applies its default direction (newest, A to Z, highest
+    // first); the active key's row links to the other direction and says
+    // which way the grid is ordered now.
     let search_text = search_query.trim();
     let sort_row = |label: &str, key: &str, default: &str, flipped: &str, now: (&str, &str)| {
         let active = sort_key == key;
@@ -506,25 +443,10 @@ pub async fn index(
     Html(template.render().unwrap_or_default())
 }
 
-/// `/library/review` used to render its own page. It's now a System
-/// tab (`/system?tab=review`) — redirect there so anything
-/// bookmarked, linked, or cached still resolves.
-///
-/// Phase C / D of the hx-boost rollout: under `hx-boost` an `<a>`
-/// click is fetched with `fetch`, which transparently follows 3xx
-/// redirects — htmx never sees the redirect, only the final
-/// destination's HTML. The pushState'd URL stays at the ORIGINAL
-/// click target (`/library/review`) while the rendered content is
-/// the destination (`/system?tab=review`), producing an awkward
-/// URL/content mismatch in the address bar.
-///
-/// `htmx_aware_redirect_from_req` solves this: HTMX callers get
-/// `200 OK` with `HX-Redirect: /system?tab=review`, which htmx
-/// translates into a real `window.location` navigation that updates
-/// both URL and content together. Plain (non-HTMX) callers — direct
-/// browser nav, bookmarks, third-party links — fall through to the
-/// `Redirect::permanent` path so search-engine cache invalidation
-/// and deep-linking still work the way 308 promises.
+/// `/library/review` is now a System tab (`/system?tab=review`); this
+/// keeps old links working. HTMX callers get `HX-Redirect`, because a
+/// boosted click follows a 3xx inside `fetch` and would leave the old URL
+/// in the address bar over the new page. Other callers get a 308.
 pub async fn needs_review_page(
     req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
@@ -537,10 +459,7 @@ pub async fn needs_review_page(
     if is_htmx {
         crate::handlers::responses::htmx_aware_redirect(true, "/system?tab=review")
     } else {
-        // Non-HTMX path keeps the 308 (vs the helper's 303) so
-        // search engines and HTTP caches treat the redirect as
-        // permanent — a 303 from `htmx_aware_redirect` would invite
-        // re-fetching `/library/review` indefinitely.
+        // A 308, not the helper's 303, so caches treat it as permanent.
         axum::response::Redirect::permanent("/system?tab=review").into_response()
     }
 }
@@ -550,9 +469,7 @@ pub async fn series_detail(
     Path(request_id): Path<i64>,
     Query(kind): Query<super::SeriesIdKind>,
 ) -> Html<String> {
-    // One config read serves the whole page: the error and success
-    // paths, the resolver's MAL switch, and the episode list's media
-    // root and Kitsu switch.
+    // One config read for the whole page.
     let cfg = config::get_config(&state.db).await.ok().flatten();
     let force_mal_fallback = cfg.as_ref().map(|c| c.force_mal_fallback).unwrap_or(false);
     let title_language_fallback = || {
@@ -560,11 +477,10 @@ pub async fn series_detail(
             .map(|c| c.title_language.clone())
             .unwrap_or_else(|| "english".to_string())
     };
-    // A bare id is a library id on this route, and nothing else: every
-    // link the app writes to a series outside the library says
-    // `?by=anilist`. The resolver would read an id no row has as an
-    // AniList id, so the address of a series that was removed (another
-    // tab's grid, a bookmark) opened whichever anime has that number.
+    // A bare id here is a library id and nothing else: every link to a
+    // series outside the library says `?by=anilist`. The resolver would
+    // read an unknown id as an AniList id, so a removed series' address
+    // (another tab, a bookmark) would open whichever anime has that number.
     if !kind.by_anilist() && matches!(series::get_by_id(&state.db, request_id).await, Ok(None)) {
         let template = ErrorTemplate {
             page: "library".to_string(),
@@ -631,17 +547,15 @@ pub async fn series_detail(
         .map(|s| s.folder_name.clone())
         .unwrap_or_default();
 
-    // Ensure monitoring rows first — this writes to DB, and `build_episodes`
-    // below reads the monitored set, so these cannot run concurrently
-    // without a read-your-writes race. The small reads beside it touch
-    // no monitor row; everything *after* this point is read-only and
-    // fans out in parallel.
+    // Ensure monitoring rows first: it writes, and `build_episodes` below
+    // reads the monitored set. The reads beside it touch no monitor row,
+    // and everything after it is read-only and runs concurrently.
     let monitor_mode_manual_override = db_series
         .as_ref()
         .map(|s| s.monitor_mode_manual_override)
         .unwrap_or(false);
-    // The detail is passed only when it is the series' cached row, which
-    // is what `ensure` would read for the episode count otherwise.
+    // The detail goes along only when it is the series' cached row, which
+    // `ensure` would otherwise read for the episode count.
     let ensure_fut = async {
         let tracked = db_series.as_ref()?;
         let cached_detail = detail_from_series_cache.then_some(&detail);
@@ -659,25 +573,19 @@ pub async fn series_detail(
         )
     };
 
-    // #62: whether this series came from the watch-list sync: an
-    // account is linked, and the row's
-    // synced_from_external_account_id points at it. It gates the
-    // "pinned" note and the remove dialog's exclusion box, which only
-    // mean something for a series the list holds. The "Sync from
-    // AL/MAL" row itself is offered whenever an account is linked
-    // (`monitor_choices` below): choosing it on a series the list does
-    // not hold yet is how it starts following the list once it does.
-    // Read in one statement with whether any series uses Future Seasons.
+    // Whether the series came from the watch-list sync (an account is
+    // linked and `synced_from_external_account_id` is it): gates the
+    // "pinned" note and the remove dialog's exclusion box. The "Sync from
+    // AL/MAL" row is offered whenever an account is linked, since choosing
+    // it is how a series starts following the list. Read in one statement
+    // with whether any series uses Future Seasons.
     let series_flags_fut = sqlx::query_as::<_, (Option<i64>, i64)>(
         "SELECT (SELECT synced_from_external_account_id FROM series WHERE id = ?), \
          EXISTS(SELECT 1 FROM series WHERE monitor_mode = 'future_seasons')",
     )
     .bind(db_id.unwrap_or(0))
     .fetch_one(&state.db);
-    // #62 — read AL custom-list memberships for the badge row.
-    // Empty when this series isn't on any user-defined list; the
-    // template hides the row in that case. Sorted alphabetically by
-    // the model layer so the badge order is stable across renders.
+    // AL custom lists the series is on, sorted by the model.
     let custom_lists_fut = async {
         match db_id {
             Some(id) => crate::models::series_custom_lists::list_for_series(&state.db, id)
@@ -713,23 +621,16 @@ pub async fn series_detail(
     let monitor_choices = crate::models::monitoring::picker_choices(
         (!sync_provider_label.is_empty()).then_some(sync_provider_label.as_str()),
     );
-    // With an account linked and no manual mode pinned, the series
-    // follows the list (the sync writes the list's mode onto any
-    // unpinned row it finds there), so the menu shows the sync row as
-    // chosen. Otherwise the row matching the current monitor_mode is.
-    // Computed here so the template doesn't need a multi-clause
-    // condition per row.
+    // With an account linked and no mode pinned the series follows the
+    // list (the sync writes its mode onto unpinned rows), so the sync row
+    // is the selection. Otherwise the current `monitor_mode` is.
     let monitor_mode_select_value = if linked_account.is_some() && !monitor_mode_manual_override {
         crate::models::monitoring::SYNC_CHOICE.to_string()
     } else {
         monitor_mode.clone()
     };
 
-    // #62 — render the "You: X" badge string per the linked
-    // account's score_format. Hidden when no account is linked, the
-    // series has no user_score, or the score is the unrated
-    // sentinel. Computed here so the template just renders the
-    // already-formatted string.
+    // The "You: X" badge; `None` with no account or no score.
     let user_score_display = match (db_series.as_ref(), linked_account.as_ref()) {
         (Some(row), Some(acct)) => {
             crate::services::user_score::format_user_score(row.user_score, &acct.score_format)
@@ -737,13 +638,7 @@ pub async fn series_detail(
         _ => None,
     };
 
-    // Fan out the four remaining independent read paths. Each one was
-    // previously awaited serially — on a cold cache that meant 4+
-    // sequential DB round trips + the build_episodes fs-walk + the
-    // relation-group artwork lookups all stacked end to end. Running
-    // them concurrently collapses the total wait to ~max(...) instead
-    // of sum(...). cfg is read at the top of the handler, before
-    // resolve_series_context, so it's already in scope here.
+    // The remaining independent reads, run concurrently.
     let relation_groups_fut = build_relation_groups(&state.db, db_id, &detail);
 
     let media_root = cfg
@@ -808,20 +703,9 @@ pub async fn series_detail(
         }
     };
 
-    // #15b — last metadata refresh + the SQL-derived `is_fresh` flag,
-    // folded into the existing concurrent fan-out so it doesn't add a
-    // sequential round-trip on top. Cheap (indexed provider_id lookup,
-    // WAL-cached) but the pattern of the surrounding handler is "every
-    // independent read goes in the join!" so stick with that.
-    //
-    // Issue #106 — `is_stale` is computed by SQLite at fetch time like
-    // `is_fresh`, but against `METADATA_STALE_WARNING_DAYS` rather than
-    // the 12-hour refresh window. A row is past the refresh window
-    // between any two sweeps, so keying the banner on `!is_fresh` put
-    // it on nearly every page view; a week without a successful refresh
-    // is the shape of a provider outage, which is what the banner is
-    // for. Reuse the value that came back from the query rather than
-    // re-deriving it from `cached_at` client-side.
+    // Last refresh time and the stale flag, computed by SQLite against
+    // `METADATA_STALE_WARNING_DAYS`, not the 12-hour refresh window (see
+    // `SeriesTemplate::metadata_is_stale`).
     let db_for_refresh = state.db.clone();
     let refresh_fut = async move {
         crate::models::metadata_cache::freshness_by_provider_id(&db_for_refresh, provider_id)
@@ -840,11 +724,10 @@ pub async fn series_detail(
     );
     let (metadata_refreshed_at, metadata_is_stale) = refresh_meta;
     let (episodes, on_disk_count, downloaded_count, size_display, monitored_count) = episodes_out;
-    // An entry outside the library has its own art cached by its page
-    // views, not by every metadata refresh whose relation tree holds it.
-    // Every view starts the task, cached or not: `cache_image` asks the
-    // host only for a changed URL or once the image's unasked time is
-    // over, and its confirmation keeps a viewed entry's art from aging out.
+    // An entry outside the library caches its art on page views, not on
+    // every refresh whose relation tree holds it. Every view starts the
+    // task: `cache_image` asks the host only for a changed URL or once
+    // the image is due, and the view keeps the art from aging out.
     if db_series.is_none()
         && detail_id != 0
         && !(detail.cover_url.trim().is_empty() && detail.banner_url.trim().is_empty())
@@ -863,9 +746,8 @@ pub async fn series_detail(
     let title_language = title_language_fallback();
 
     let ep_total = detail.effective_episode_count();
-    // #15a — render AL and MAL links independently. AL link is hidden
-    // for the Jikan-fallback sentinel case (detail.id < 0); MAL link is
-    // hidden only when no MAL id is known.
+    // AL link hidden for a MAL-fallback series (negative id); MAL link
+    // hidden only with no MAL id.
     let anilist_url = if detail.id > 0 {
         format!("https://anilist.co/anime/{}", detail.id)
     } else {
@@ -879,8 +761,7 @@ pub async fn series_detail(
 
     let all_monitored = ep_total > 0 && monitored_count >= ep_total;
     let allow_upgrades = db_series.as_ref().map(|s| s.allow_upgrades).unwrap_or(true);
-    // default off (untracked series have no upgrade sweep
-    // anyway, so the default is moot for the .unwrap_or() branch).
+    // Off by default; an untracked series has no upgrade sweep anyway.
     let allow_pt_upgrades = db_series
         .as_ref()
         .map(|s| s.allow_pt_upgrades)
@@ -928,8 +809,8 @@ pub async fn series_detail(
         .as_ref()
         .map(|c| c.default_restrict_to_uploader.clone())
         .unwrap_or_default();
-    // #330 — What a blank "Only grab from groups" falls back to: the
-    // strict Preferred Group list, or any group.
+    // What a blank "Only grab from groups" falls back to: the strict
+    // Preferred Group list, or any group.
     let default_only_groups = cfg
         .as_ref()
         .map(|c| {
@@ -946,12 +827,11 @@ pub async fn series_detail(
         .as_ref()
         .map(|c| c.grab_preview_mode.clone())
         .unwrap_or_else(|| "batches_only".to_string());
-    // Issue #219 — the read lock releases before the template renders.
+    // The read lock is released before the template renders.
     let adult_without_indexers =
         super::adult_needs_indexer(detail.is_adult, state.indexers.read().await.len());
-    // The synopsis is on the page now, not folded away: a description
-    // cached before the sanitizer collapsed its breaks would show three
-    // empty lines over the source credit.
+    // A description cached before the sanitizer collapsed its breaks would
+    // show empty lines over the source credit.
     detail.description = crate::services::html::collapse_breaks(&detail.description);
     let template = SeriesTemplate {
         page: "library".to_string(),
@@ -1003,14 +883,10 @@ pub async fn series_detail(
     Html(template.render().unwrap_or_default())
 }
 
-/// Maximum number of missing trailing Jikan episodes we'll tolerate before
-/// falling back to Kitsu. MAL typically lags AniList's airing schedule by 1-2
-/// episodes for long-running series (One Piece being the canonical case).
-/// Without this tolerance, every One Piece page load re-runs the Kitsu title
-/// search (`best_candidate` hits the Kitsu HTTP API before checking the
-/// episode cache) to backfill 1-2 trailing episodes. And for long-running
-/// shows Kitsu over-counts anyway — it lists episodes past the actual aired
-/// count — so falling back here wouldn't even give us accurate titles.
+/// Missing trailing Jikan episode titles tolerated before falling back to
+/// Kitsu. MAL lags AniList by an episode or two on long runners (One
+/// Piece), and Kitsu's title search runs before its cache check and
+/// over-counts long shows anyway.
 const JIKAN_MAL_LAG_TOLERANCE: i32 = 10;
 
 fn episode_needs_kitsu_backfill<F>(ep_count: i32, mut has_jikan_title: F) -> bool
@@ -1027,11 +903,9 @@ where
     missing > JIKAN_MAL_LAG_TOLERANCE
 }
 
-/// The file shown for each episode `1..=ep_count`: the first of the
-/// series' own files (`SeriesFiles::shown`) in scan order that holds the
-/// episode. A multi-episode file (issue #246) answers for
-/// every episode in its span, so `S01E05-E06` fills both rows. Built
-/// once so the page does not scan every file for every episode.
+/// The file shown for each episode `1..=ep_count`: the first file in scan
+/// order that holds it. A multi-episode file fills every row of its span.
+/// Built once so the page doesn't scan every file per episode.
 fn disk_files_by_episode(
     disk_files: &[media::EpisodeFile],
     ep_count: i32,
@@ -1045,13 +919,10 @@ fn disk_files_by_episode(
     by_episode
 }
 
-/// A pinned tag's label, for an episode whose file is on disk: the
-/// user's own word for that file, which the row shows in place of the
-/// quality read from the file's name. A file named `[WEB 1080p]` pinned
-/// to WEB 720p went on reading WEB-1080p beside a red override button.
-/// A tag that is not pinned gives way to the name: nothing says it is
-/// still this file's, and while an upgrade downloads it is the incoming
-/// release's.
+/// A pinned tag's label for an episode whose file is on disk: the user's
+/// own word for the file, shown over the quality read from its name. An
+/// unpinned tag gives way to the name, since it may be an incoming
+/// upgrade's.
 fn pinned_label(
     on_disk: bool,
     tag: Option<&crate::models::episode_tags::EpisodeQualityTag>,
@@ -1060,9 +931,8 @@ fn pinned_label(
         .map(|t| t.quality_tag.clone())
 }
 
-/// Build the episode list for a single series (no chain walking).
-/// `media_root` and `force_kitsu_fallback` are the config's, read once by
-/// the caller.
+/// The episode list for one series (no chain walk). `media_root` and
+/// `force_kitsu_fallback` come from the caller's config read.
 pub(super) async fn build_episodes(
     db: &SqlitePool,
     detail: &anilist::AnimeDetail,
@@ -1072,12 +942,9 @@ pub(super) async fn build_episodes(
     force_kitsu_fallback: bool,
 ) -> (Vec<Episode>, i32, i32, String, i32) {
     let ep_count = detail.effective_episode_count();
-    // Fan out the independent pre-fetches in parallel:
-    //   1. disk file walk (blocking pool)
-    //   2. cached episode metadata map (DB, with a fallback path)
-    //   3. monitored-episode set (DB, only when the series is tracked)
-    //   4. per-episode quality tags (DB, only when the series is tracked)
-    //   5. the airing schedule's aired bound (DB, only when tracked)
+    // Independent reads, run concurrently: the folder scan, the cached
+    // episode map, and for a library series the monitored set, the tags
+    // and the aired count.
     let disk_files_fut = async move {
         let files = media::scan_series_folder(media_root, folder_name).await;
         let read = own_season::read_files(db, db_id.unwrap_or(0), i64::from(ep_count), files).await;
@@ -1126,9 +993,8 @@ pub(super) async fn build_episodes(
         }
     };
 
-    // How far a library series has aired, by its cached dates and the
-    // airing schedule: `local_metadata::aired_through`, the answer
-    // monitoring, Wanted and the library card give.
+    // How far a library series has aired (`local_metadata::aired_through`,
+    // the same answer monitoring, Wanted and the card give).
     let aired_count_fut = async move {
         match db_id {
             Some(id) => local_metadata::aired_episode_count(db, id).await.ok(),
@@ -1148,21 +1014,16 @@ pub(super) async fn build_episodes(
     let use_cached_eps = !cached_eps.is_empty() && cached_matches_force;
 
     let episodic_format = !matches!(detail.format.as_str(), "MOVIE" | "SPECIAL" | "OVA" | "ONA");
-    // Issue #56: airing series whose episode total isn't known yet
-    // (typical for MAL-fed currently-airing entries — Jikan reports
-    // `episodes: null`) need the Jikan episodes endpoint as the *source*
-    // of episode rows, not just titles. Without the `is_airing` arm an
-    // ONA-format airing show like JoJo SBR ends up with `episodic_format
-    // = false` AND `ep_count == 0`, so Jikan is skipped, the main
-    // 1..=ep_count render loop emits nothing, and the page reads as a
-    // zero-episode series even though `/anime/{id}/episodes` would have
-    // returned the aired list.
+    // An airing series with no known total (MAL often reports `episodes:
+    // null`) needs Jikan's episode list as the source of its rows, not just
+    // titles: an airing ONA like JoJo SBR would otherwise render no
+    // episodes at all.
     let is_airing_status = matches!(detail.status.as_str(), "RELEASING" | "CURRENTLY_AIRING");
     let should_fetch_jikan = !use_cached_eps
         && detail.id_mal.is_some()
         && (episodic_format || ep_count > 1 || is_airing_status);
-    // #303 — The MAL lists are the MAL entry's; a split part starts
-    // `split` episodes into it, as the cached episode map already does.
+    // The MAL lists are the MAL entry's; a split part starts `split`
+    // episodes into it, as the cached episode map already does.
     let split = if use_cached_eps {
         0
     } else {
@@ -1178,19 +1039,11 @@ pub(super) async fn build_episodes(
         HashMap::new()
     };
 
-    // Promote the larger of (fresh Jikan fetch, locally-cached episode
-    // map) into ep_count for airing series whose total wasn't known.
-    // The downstream render loop (`for ep_num in 1..=ep_count`), the
-    // template's `ep_total > 0` section gate, and the monitoring
-    // counters all key off ep_count, so without this the fetched
-    // episodes stay invisible.
-    //
-    // Both arms are needed: `jikan_eps` is only populated when
-    // `should_fetch_jikan` fires, which requires `!use_cached_eps`. On
-    // the cached path Jikan was skipped and `jikan_eps` stays empty, so
-    // the promotion from `jikan_eps.len()` alone would be a no-op —
-    // leaving an airing series rendered empty on every revisit after
-    // the initial sync populated the local episode map.
+    // An airing series with no known total takes its count from the Jikan
+    // fetch or the cached map, whichever is larger: the render loop, the
+    // template's `ep_total > 0` gate and the monitoring counts all key off
+    // `ep_count`. Both are needed, since Jikan is skipped on the cached
+    // path.
     let ep_count = ep_count.max(jikan_eps.len() as i32).max(if use_cached_eps {
         cached_eps.len() as i32
     } else {
@@ -1222,13 +1075,11 @@ pub(super) async fn build_episodes(
     let mut on_disk_count = 0i32;
     let mut downloaded_count = 0i32;
     let mut total_size: u64 = 0;
-    // A multi-episode file (issue #246) is one file on disk: its size
-    // counts once however many rows it fills.
+    // A multi-episode file counts its size once.
     let mut sized_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut monitored_count = 0i32;
 
-    // For the unaired-vs-missing split below. Date-only, UTC: provider
-    // air dates are calendar dates, not timestamps.
+    // Date-only, UTC: provider air dates are calendar dates.
     let today = crate::services::datetime::today();
     let aired_through = aired_count.map(|counted| {
         local_metadata::aired_through_from(
@@ -1387,9 +1238,8 @@ pub(super) async fn build_episodes(
             monitored_count += 1;
         }
 
-        // Quality display: a pinned tag is what the user says the file
-        // is and wins over the name's reading; otherwise the disk file's
-        // quality takes precedence, falling back to the grab tag.
+        // A pinned tag wins over the name's reading, then the disk file's
+        // quality, then the grab tag.
         let (display_quality, quality_state) =
             if let Some(pinned) = pinned_label(on_disk, quality_tags.get(&ep_num)) {
                 (pinned, "disk".to_string())
@@ -1414,20 +1264,13 @@ pub(super) async fn build_episodes(
         if downloaded {
             downloaded_count += 1;
         }
-        // Unaired-vs-missing split (display only). A library series
-        // asks the one aired rule, where the airing schedule's exact
-        // time beats the provider's date: read from the date first, a
-        // late-night episode stayed "Unaired" until midnight UTC, hours
-        // after the calendar and Wanted had it as missing. A series
-        // that is not in the library has no schedule rows, so its
-        // episodes go by their own date (date-only: one airing today
-        // counts as aired), then the detail's next airing episode,
-        // then the status: an unfinished series usually lacks dates
-        // for what providers haven't seen yet, and a finished one has
-        // certainly aired everything. `quality_state.is_empty()`
-        // keeps failed grabs red: a failed grab on an unaired episode
-        // means someone grabbed a release for it, so "actionable" is
-        // the right read.
+        // Unaired or missing (display only). A library series asks the one
+        // aired rule, where the schedule's exact time beats a provider's
+        // date (read by date, a late-night episode stayed "Unaired" until
+        // midnight UTC while Wanted had it missing). A series outside the
+        // library has no schedule rows: its episode's own date (today
+        // counts as aired), then the next airing episode, then the status.
+        // A failed grab (`quality_state` set) stays red: someone wanted it.
         let unaired = !downloaded
             && quality_state.is_empty()
             && match aired_through {
@@ -1469,33 +1312,22 @@ pub(super) async fn build_episodes(
         });
     }
 
-    // Surface episodes the main 1..=ep_count loop didn't render. Two
-    // cases:
-    //   1. ep_count == 0 — movies or airing shows with no episodes yet;
-    //      the main loop emits no rows, so every disk file lands here.
-    //   2. ep_count > 0 but a release partitioned the series into more
-    //      files than AniList's reported episode count. Canonical case:
-    //      the [smol] Owarimonogatari BD splits the 48-min aired ep 1
-    //      back into two ~24-min files, so S1 has 13 files on disk vs
-    //      AL's 12 eps. Auto-expand backfills a grab-tag row for the
-    //      overflow ep at grab time AND routes the file to the parent
-    //      folder at post-process time. Both pre-import ("downloading"
-    //      row from the grab tag) and post-import ("imported" row from
-    //      the disk file) need to render — without this pass, the main
-    //      loop only iterated 1..=ep_count and the overflow was
-    //      orphaned in either state. See issue #45.
+    // Episodes the main loop didn't render: everything when `ep_count` is
+    // 0 (movies, airing shows with no count yet), and files past AniList's
+    // count (the [smol] Owarimonogatari BD splits the 48-minute episode 1
+    // into two files, 13 for AniList's 12). Auto-expand writes a tag for
+    // the overflow episode and routes its file here, and both the
+    // downloading and the imported row must show.
     let mut rendered_eps: std::collections::HashSet<i32> =
         episodes.iter().map(|e| e.number).collect();
 
-    // Pass 1: on-disk files past ep_count. Takes precedence — a file
-    // on disk carries size/filename/quality that a bare grab tag
-    // doesn't, and we want the "imported" state to win over any stale
-    // "grabbed" tag if the user somehow hits this for both sources.
+    // Pass 1: files past `ep_count`. A file wins over a bare grab tag: it
+    // has size, name and quality, and "imported" beats a stale "grabbed".
     for f in &disk_files {
         if f.episode_number <= 0 {
             continue;
         }
-        // One row per episode the file holds (issue #246).
+        // One row per episode the file holds.
         for ep in f.episodes() {
             if rendered_eps.contains(&ep) {
                 continue;
@@ -1537,9 +1369,6 @@ pub(super) async fn build_episodes(
                 title_native: String::new(),
                 aired: String::new(),
                 on_disk: true,
-                // This branch only runs when the file already exists under
-                // media_root (on_disk=true), so `downloaded` is
-                // unconditionally true regardless of tag state.
                 downloaded: true,
                 quality: display_quality,
                 quality_state,
@@ -1548,7 +1377,6 @@ pub(super) async fn build_episodes(
                 filename: f.filename.clone(),
                 can_auto_search: is_tracked,
                 monitored,
-                // On disk by definition in this pass, so never unaired.
                 unaired: false,
                 class_source,
                 class_resolution,
@@ -1561,12 +1389,8 @@ pub(super) async fn build_episodes(
         }
     }
 
-    // Pass 2: grab-tag rows past ep_count with no matching disk file
-    // yet. This is what makes the overflow row render as "downloading"
-    // immediately after the batch is queued — auto-expand writes the
-    // grab tag, the torrent is still downloading so nothing is on disk,
-    // and without this pass the row would be invisible until post-
-    // processing imports it.
+    // Pass 2: grab tags past `ep_count` with no file yet, so an overflow
+    // episode auto-expand tagged shows as downloading before its import.
     if ep_count > 0 {
         for (&ep_num, tag) in quality_tags.iter() {
             if ep_num <= ep_count {
@@ -1580,10 +1404,8 @@ pub(super) async fn build_episodes(
             if monitored {
                 monitored_count += 1;
             }
-            // `downloaded` tracks completed-state episodes; an overflow
-            // tag in 'grabbed' state is mid-download so it counts only
-            // when the tag has already been flipped to 'completed' by
-            // post-processing. Mirrors the main loop's treatment.
+            // Counts as downloaded only once post-processing made the tag
+            // `completed`, as in the main loop.
             let downloaded = tag.state == "completed";
             if downloaded {
                 downloaded_count += 1;
@@ -1605,8 +1427,6 @@ pub(super) async fn build_episodes(
                 filename: String::new(),
                 can_auto_search: is_tracked,
                 monitored,
-                // Has a grab tag by definition in this pass (grabbed or
-                // completed), so the unaired display state never applies.
                 unaired: false,
                 class_source: tag.source.clone(),
                 class_resolution: tag.resolution.clone(),
@@ -1635,10 +1455,9 @@ pub(super) async fn build_episodes(
 /// MAL id).
 type RelationLibraryRow = (i64, i64, Option<i64>);
 
-/// The library rows any of the relations could resolve to, in one
-/// query: every row whose AniList id is a relation's provider id or
-/// whose MAL id is a relation's MAL id, oldest first. A failed read
-/// leaves every card untracked, as a failed per-card lookup did.
+/// The library rows any of the relations could resolve to, in one query:
+/// AniList id or MAL id matches, oldest first. A failed read leaves every
+/// card untracked.
 async fn relation_library_rows(
     db: &SqlitePool,
     relations: &[&anilist::RelatedEntry],
@@ -1679,29 +1498,24 @@ async fn relation_library_rows(
     q.fetch_all(db).await.unwrap_or_default()
 }
 
-/// Resolve the best link ID for a relation card from the rows
-/// `relation_library_rows` read. If the related entry is tracked in the
-/// library (by AniList ID or MAL ID), return the DB series ID so the
-/// link always navigates to `/series/<db_id>`. Otherwise fall back to
-/// the provider ID (which may be negative for MAL-sourced entries, but
-/// the detail resolver in `resolve_series_context` knows how to handle
-/// that). The rules are `series::get_by_anilist_id`'s and
-/// `series::get_by_mal_id_for_entry`'s, tried in the same order.
+/// A relation card's link id and whether it is in the library: the library
+/// series id when tracked, else the provider id (negative for a MAL
+/// entry). Same rules and order as `series::get_by_anilist_id` and
+/// `series::get_by_mal_id_for_entry`.
 fn relation_card_id(
     rows: &[RelationLibraryRow],
     provider_id: i64,
     mal_id: Option<i64>,
 ) -> (i64, bool) {
     let by_anilist = |aid: i64| rows.iter().find(|(_, a, _)| *a == aid).map(|(id, ..)| *id);
-    // Try AniList ID first (positive IDs).
     if provider_id > 0
         && let Some(id) = by_anilist(provider_id)
     {
         return (id, true);
     }
-    // Try MAL ID: only a MAL-fallback row for an AniList entry, since
-    // a sequel AniList splits off can share its MAL id (#292). Rows are
-    // oldest first, so this is the lowest id, as in that query.
+    // By MAL id: only a MAL-fallback row for an AniList entry, since a
+    // sequel AniList splits off can share its MAL id. Rows are oldest
+    // first, as in that query.
     if let Some(mid) = mal_id.filter(|mid| *mid > 0)
         && let Some((id, ..)) = rows
             .iter()
@@ -1709,7 +1523,7 @@ fn relation_card_id(
     {
         return (*id, true);
     }
-    // For MAL-sourced entries, the anilist_id column stores -mal_id.
+    // A MAL-sourced entry stores -mal_id as its anilist_id.
     if provider_id < 0
         && let Some(id) = by_anilist(provider_id)
     {
@@ -1827,9 +1641,9 @@ async fn build_relation_groups(
         Vec::new()
     };
 
-    // Treat the current AniList detail payload as the canonical relation graph whenever it is
-    // available. Cached relation rows can be stale from older MAL/Jikan hydration passes, which is
-    // how the same title ends up rendered twice under two different relation tags.
+    // The AniList detail's relations are canonical when present: cached
+    // rows from older MAL hydration can be stale, and mixing them showed a
+    // title twice under two relation types.
     let has_authoritative_relations = !detail.relations.is_empty();
     let mut relations = if has_authoritative_relations {
         detail.relations.clone()
@@ -1885,7 +1699,6 @@ async fn build_relation_groups(
         if !matches!(related.media_type.as_str(), "ANIME" | "MUSIC") {
             continue;
         }
-        // Skip self-references: relations that point back to the current series.
         if local_metadata::same_relation_entry(
             (related.id, related.id_mal),
             (detail.id, detail.id_mal),
@@ -1921,8 +1734,7 @@ async fn build_relation_groups(
         "ADAPTATION",
     ];
 
-    // Resolve every card's link id and cover with two batched reads: the
-    // library rows of all the related ids, and their cached artwork.
+    // Every card's link id and cover in two batched reads.
     let card_relations: Vec<&anilist::RelatedEntry> = relations
         .iter()
         .filter(|r| matches!(r.media_type.as_str(), "ANIME" | "MUSIC"))

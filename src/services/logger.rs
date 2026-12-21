@@ -3,28 +3,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::models::log::{self, LogCategory, LogLevel};
 
-/// Minimum severity that gets written to the `logs` table. `tracing`
-/// (console) is separately filtered by `RUST_LOG` and is not affected
-/// by this gate.
-///
-/// Held as a process-wide `AtomicU8` holding a `LogLevel::severity()`
-/// value so the logger hot path can check it without a DB round trip
-/// or mutex lock. Default is Info (severity 2) so fresh installs get
-/// the same behavior they had before #3b shipped.
+/// Minimum `LogLevel::severity()` written to the `logs` table (default
+/// Info, 2). The console is filtered by `RUST_LOG` alone.
 static MIN_DB_LOG_LEVEL: AtomicU8 = AtomicU8::new(2);
 
-/// Update the write-side floor. Called from `main.rs` at startup
-/// after reading config, and from the Settings save handler whenever
-/// the user changes the dropdown.
+/// Set the table's floor. `main.rs` calls it once at startup from
+/// `RYOKAN_DB_LOG_LEVEL`.
 pub fn set_min_db_log_level(level: LogLevel) {
     MIN_DB_LOG_LEVEL.store(level.severity(), Ordering::Relaxed);
 }
 
-/// Application logger that writes to both SQLite and tracing.
-///
-/// Usage:
-///   logger::info(&db, LogCategory::Nyaa, "Search completed", "Found 42 results for 'Dandadan'").await;
-///   logger::error(&db, LogCategory::DownloadClient, "Connection failed", &err.to_string()).await;
+/// Write to `tracing` and, at or above the floor, to the `logs` table.
 pub async fn log(
     db: &SqlitePool,
     level: LogLevel,
@@ -32,7 +21,6 @@ pub async fn log(
     message: &str,
     detail: &str,
 ) {
-    // Write to tracing (console/container log).
     match level {
         LogLevel::Trace => {
             tracing::trace!(category = category.as_str(), detail = detail, "{}", message)
@@ -51,10 +39,7 @@ pub async fn log(
         }
     }
 
-    // Write to SQLite. Skip rows below the configured floor so the
-    // System → Logs table stays concise when the user raises the
-    // min level. Don't propagate errors — logging should never crash
-    // the app.
+    // A failed table write is only traced: logging never fails the caller.
     if level.severity() < MIN_DB_LOG_LEVEL.load(Ordering::Relaxed) {
         return;
     }
@@ -76,11 +61,10 @@ pub async fn info(db: &SqlitePool, category: LogCategory, message: &str, detail:
     log(db, LogLevel::Info, category, message, detail).await;
 }
 
-/// True the first time `key` is seen in each `window`, false otherwise.
-/// For log lines an unauthenticated client can trigger in a loop (a
-/// wrong scoped API key, a throttled login): each is a database row, so
-/// a loop of requests grew the database by gigabytes a day. Bounded:
-/// past 4096 keys the expired ones go, then everything.
+/// True the first time `key` is seen in each `window`. For log lines an
+/// unauthenticated client can repeat in a loop (a wrong scoped API key, a
+/// throttled login), each of which would otherwise be a database row.
+/// Past 4096 keys the expired ones are dropped, then all of them.
 pub fn first_in_window(key: &str, window: std::time::Duration) -> bool {
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};

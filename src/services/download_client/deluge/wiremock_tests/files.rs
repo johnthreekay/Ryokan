@@ -1,9 +1,5 @@
-//! `get_files` + `set_file_wanted` — Deluge's priority scale is
-//! `0=skip / 1=low / 4=normal / 7=high`, explicitly **different from
-//! qBit's 0/1**. Writing 1 where Ryokan meant "wanted" would
-//! bandwidth-de-prioritize every file relative to peers; this test
-//! file pins the 0/4 contract so a copy-paste from the qBit impl
-//! can't silently regress behavior.
+//! `get_files` + `set_file_wanted`. Deluge's priorities are 0 skip,
+//! 1 low, 4 normal, 7 high: "wanted" is 4, where qBit's is 1.
 
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
@@ -60,8 +56,6 @@ async fn get_files_maps_priority_0_to_wanted_false() {
 
 #[tokio::test]
 async fn get_files_maps_priority_4_to_wanted_true() {
-    // Normal priority — the qBit-side would be `1`, but Deluge
-    // uses 4 here. Test pins the distinction.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -75,9 +69,7 @@ async fn get_files_maps_priority_4_to_wanted_true() {
 
 #[tokio::test]
 async fn get_files_maps_priority_7_to_wanted_true() {
-    // High priority — still wanted=true. Ryokan doesn't write 7
-    // itself, but a user-adjusted priority on a re-narrow must
-    // round-trip as wanted.
+    // Ryokan never writes 7, but a user's High is still wanted.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -91,10 +83,7 @@ async fn get_files_maps_priority_7_to_wanted_true() {
 
 #[tokio::test]
 async fn set_file_wanted_false_writes_full_priority_array_with_zeros_at_requested_indices() {
-    // Deluge only accepts a full-length priority array — no partial
-    // updates. The impl reads current priorities, patches the
-    // requested indices, and writes back. Start with all-normal (4)
-    // and flip indices 1 and 3 to skip (0).
+    // Deluge takes only a full-length array: read, patch, write back.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -102,8 +91,6 @@ async fn set_file_wanted_false_writes_full_priority_array_with_zeros_at_requeste
         status_with_priorities(&[4, 4, 4, 4, 4]),
     )
     .await;
-    // The set_torrent_options params must carry the exact
-    // patched array: `[4, 0, 4, 0, 4]`.
     Mock::given(method("POST"))
         .and(path("/json"))
         .and(body_partial_json(json!({
@@ -126,9 +113,7 @@ async fn set_file_wanted_false_writes_full_priority_array_with_zeros_at_requeste
 
 #[tokio::test]
 async fn set_file_wanted_true_writes_priority_4_not_1() {
-    // Critical: wanted=true maps to Deluge priority 4, NOT 1.
-    // Writing 1 instead of 4 would bandwidth-de-prioritize every
-    // re-enabled file below peer average.
+    // 1 would be Deluge's Low.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,
@@ -158,10 +143,8 @@ async fn set_file_wanted_true_writes_priority_4_not_1() {
 
 #[tokio::test]
 async fn set_file_wanted_out_of_range_index_is_silently_dropped() {
-    // The impl uses `prio.get_mut(i)` → `None` for out-of-range
-    // indices. A stale modal sending an index past the current
-    // file count should no-op gracefully, not panic or return an
-    // error. Still writes the unchanged array back.
+    // A stale index past the file count is ignored; the unchanged
+    // array is still written back.
     let (server, client) = new_fixture().await;
     install_rpc(
         &server,

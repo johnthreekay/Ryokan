@@ -1,20 +1,14 @@
-{#- The Downloads queue: the notice about a client that did not answer,
-    then the rows. The page includes this, and its poll
-    (`GET /downloads/queue`, every five seconds, `loadQueue` in
-    downloads.js) is answered with the same file, so the two cannot
-    differ. The notice sits beside the rows, not in their place: with
-    one client down the others' queues are still listed (the notice
-    says so). The table is the Activity pages' (`.results-table
-    activity-table`, set on the page with no panel around it); a row's
-    actions are icon buttons, found by `data-dl-action`. -#}
+{#- The Downloads queue: the notice about a client that did not answer, then the
+    rows. The page and its five-second poll (`loadQueue`, downloads.js) both
+    render this file. The notice sits beside the rows, not in their place: with
+    one client down the others' queues are still listed. A row's actions are
+    found by `data-dl-action`. -#}
 <div id="queue-alert" class="alert alert-warn" role="status"{% if queue_error.is_empty() %} style="display:none"{% endif %}>{{ queue_error }}{% if queue_pointer == "add" %} <a href="/settings?tab=downloads">Add one</a> to see its queue here.{% else if queue_pointer == "check" %} Check the connection details under <a href="/settings?tab=downloads">Download Clients</a>. The full error is in <a href="/system?tab=logs">System &rarr; Logs</a>.{% endif %}</div>
 <div id="queue-container">
     {% if queue.is_empty() && queue_nothing_loaded %}
-    {# Nothing could be read: not the same as nothing queued. A client
-       that answered with an empty queue beside one that did not is
-       nothing queued, and says so under the notice (this branch used to
-       be taken whenever any client failed, which left "Queues from the
-       other clients are still shown" over nothing at all). #}
+    {# Nothing could be read (`queue_nothing_loaded`), which is not the same as
+       nothing queued: an empty queue beside a failed client takes the next
+       branch. #}
     {% else if queue.is_empty() %}
     <div class="empty-state">
         <p>No active downloads.</p>
@@ -25,8 +19,7 @@
         <th class="act-col-release">Name</th><th class="act-col-size">Size</th><th class="act-col-progress">Progress</th><th class="act-col-speed">Speed</th><th class="act-col-eta">ETA</th><th class="act-col-status">Status</th><th class="act-col-actions"><span class="visually-hidden">Actions</span></th>
     </tr></thead><tbody>
     {% for t in queue %}
-    {#- `data-client` is the client that listed the row, which Pause,
-        Resume and Remove are sent to. -#}
+    {#- `data-client` is the client Pause, Resume and Remove are sent to. -#}
     <tr data-hash="{{ t.hash }}" data-client="{{ t.client_id }}">
         <td class="act-col-release"><div class="dl-torrent-name" title="{{ t.name }}">{{ t.name }}</div></td>
         <td class="act-col-size">{{ t.size_display }}</td>

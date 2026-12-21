@@ -1,8 +1,6 @@
 //! The RSS sync takes a release only when its title names a library
-//! series exactly (`alias_score >= 1.0` from `best_series_match`); a
-//! token-overlap match is rejected with "Title does not name the
-//! series exactly". These pin the threshold the loop relies on and
-//! that an alternate title turns a rejected item into an exact one.
+//! series exactly (`alias_score >= 1.0`), and an alternate title can make
+//! a token-overlap match exact.
 
 use super::super::*;
 
@@ -92,11 +90,10 @@ fn alternate_title_makes_the_reordered_name_exact() {
 
 #[test]
 fn season_release_goes_to_the_season_that_fits_and_stays_exact() {
-    // "Show Title S2 - 01" contains "Show Title" verbatim, so the
-    // season-less first entry is an exact match too; the season-adjusted
-    // score still picks the second season, and the sequel-variant
-    // aliases make that pick exact as well. The gate must never hand
-    // the release to the lower-ranked entry just because it is exact.
+    // "Show Title S2 - 01" holds "Show Title" verbatim, so the first
+    // entry is exact too, but the season-adjusted score picks the second
+    // season. The gate must never hand the release to the lower-ranked
+    // entry because it is exact.
     let meta = vec![
         SeriesMeta::from_series(&series_named_with_id(1, "Show Title", "")),
         SeriesMeta::from_series(&series_named_with_id(2, "Show Title 2nd Season", "")),

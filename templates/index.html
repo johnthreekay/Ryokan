@@ -1,11 +1,8 @@
 {% extends "base.html" %}
 {% import "ui.html" as ui %}
-{# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - Library{% endblock %}
 
-{# The sidebar's Recycle Bin entry shows how many items the bin holds
-   while the library is open (the old toolbar icon's badge). #}
 {% block nav_recycle_count %}{% if recycle_count > 0 %}<span class="side-count" title="{{ recycle_count }} item{% if recycle_count != 1 %}s{% endif %} in the recycle bin">{{ recycle_count }}</span>{% endif %}{% endblock %}
 
 {# A search from the top bar keeps this page's sort, list and filter. #}
@@ -16,23 +13,13 @@
 {% endblock %}
 
 {% block content %}
-{# Everything the sort controls re-render: the header (count, chips,
-   search box, tools) and the grid. The sort select and direction
-   button fetch the page with the new query and swap this region in
-   place (`hx-select` picks it out of the full page), pushing the URL
-   so reload and back/forward keep the sort. The bulk toolbar and
-   modals below stay put. #}
+{# What the sort and filter controls swap in place (`hx-select` picks
+   it out of the full page), pushing the URL so reload and back keep
+   the choice. The bulk toolbar and dialogs below stay put. #}
 <div id="library-page">
-{# ── Page toolbar: the bar under the top bar (`.page-toolbar` in
-   topbar.css), kept as bare as Sonarr's. Left: Refresh all and Select.
-   Right: Sort and Filter, each a menu of plain links back to this
-   page (`MenuLink`, built in the handler), so the choice is in the URL
-   and survives a refresh. The links also carry `hx-get` + `hx-select`
-   so the grid swaps in place, and share one queue, the region's own,
-   with index.js's redraw (`hx-sync`): the newest of them is the one
-   shown. The page has no visible title: the
-   sidebar says where you are, and the heading stays for screen
-   readers. Finding a series is the top bar search box's job. #}
+{# ── Page toolbar. Sort and Filter are menus of plain links (`MenuLink`)
+   so the choice lives in the URL. They share one `hx-sync` queue with
+   index.js's redraw, so the newest request is the one shown. #}
 <div class="page-toolbar library-toolbar">
     <h2 class="visually-hidden">Library</h2>
     <button type="button" class="btn btn-flat btn-sm" id="library-refresh-all" onclick="refreshAllSeries(this)" title="Refresh metadata for every series">
@@ -40,9 +27,7 @@
         {# "Refresh selected" while series are selected (index.js). #}
         <span id="library-refresh-label">Refresh all</span>
     </button>
-    {# Bulk-select toggle (issue #125): a mode, not an action.
-       index.js owns the mode; this button gets .active + the "Cancel"
-       label swap while selecting. #}
+    {# A mode, not an action: index.js sets .active and the Cancel label. #}
     <button type="button" id="bulk-select-toggle" class="btn btn-flat btn-sm bulk-select-toggle" onclick="toggleBulkSelectMode()" title="Select series">
         <svg class="bulk-select-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="9 11 12 14 22 4"/>
@@ -50,17 +35,13 @@
         </svg>
         <span class="bulk-select-toggle-label">Select</span>
     </button>
-    {# Shown only while selecting (index.js unhides it beside the
-       button that started the mode). Its label turns to "Unselect all"
-       once every card is ticked. #}
+    {# Shown only while selecting. #}
     <button type="button" id="bulk-select-all" class="btn btn-flat btn-sm" onclick="toggleSelectAllVisible()" hidden>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 6 7 17 2 12"/><polyline points="22 10 13.5 18.5 12 17"/></svg>
         <span id="bulk-select-all-label">Select all</span>
     </button>
     <div class="page-toolbar-end">
-        {# The two menu buttons have ids so index.js can put the focus
-           back on one after a pick from its menu: the pick swaps
-           `#library-page`, this toolbar included. #}
+        {# Ids let index.js restore focus after a pick swaps the toolbar. #}
         <div class="dropdown" data-menu>
             <button type="button" class="btn btn-flat btn-sm" id="library-sort-trigger" data-menu-trigger aria-haspopup="true" aria-expanded="false">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16"/><polyline points="3 8 7 4 11 8"/><path d="M17 20V4"/><polyline points="13 16 17 20 21 16"/></svg>
@@ -102,9 +83,6 @@
 {% if cards.is_empty() %}
 <div class="empty-state">
     {% if filtered %}
-    {# Distinguish "filter excluded everything" from "library is
-       genuinely empty." Keeps the user from thinking the library
-       was wiped. #}
     <p>No series match your current filter.</p>
     <p class="form-hint">
         {% if !filter_label.is_empty() %}Filter: <strong>{{ filter_label }}</strong>. {% endif %}
@@ -127,38 +105,23 @@
 <div class="library-grid{% if !card_score_format.is_empty() %} library-grid-scores{% endif %}" id="library-grid">
     {% for (s, prog) in cards %}
     <a href="/series/{{ s.id }}" class="series-card" id="series-{{ s.id }}">
-        {# Bulk-select checkbox overlay (issue #125). Hidden until the
-           library grid enters .selecting mode (see static/js/index.js
-           toggleBulkSelectMode). All click handling happens in a
-           document-level capture-phase listener in index.js — running
-           there guarantees we fire before HTMX's body-wide hx-boost
-           listener can react to the click, regardless of whether the
-           click landed on the chip or on the card body. The chip
-           itself is just a styled <input>; no inline onclick needed. #}
+        {# Clicks are handled by a capture-phase listener in index.js, so
+           they run before the body-wide hx-boost sees the card's link. #}
         <input type="checkbox"
                class="series-card-select"
                aria-label="Select for bulk action"
                tabindex="-1">
         <div class="series-cover">
             {% if !s.cover_url.is_empty() %}
-            {# Decorative — the title renders as visible text in
-               .series-info below. A non-empty alt would (1) flash
-               on page load while loading="lazy" leaves the image
-               unloaded, since browsers paint alt text in the
-               placeholder area, and (2) make screen readers
-               announce the title twice. #}
+            {# Empty alt: the title is text below, and lazy images would
+               paint alt text while unloaded. #}
             <img src="{{ s.cover_url }}" alt="" loading="lazy">
             {% else %}
             <div class="series-cover-placeholder">No Image</div>
             {% endif %}
         </div>
-        {# The bar under the poster, as on Sonarr's cards: the episode
-           count ("have / aired") on a color that says what state the
-           series is in (`CardProgress` lists the five). The fill is
-           how much of what has aired is here; it carries a second copy
-           of the count in dark text, which the fill clips (index.css
-           explains). The tooltip spells the state out, and the key
-           at the foot of the page names each color. #}
+        {# "have / aired" on the state's color (`CardProgress`). The fill
+           clips a second, dark copy of the count (index.css). #}
         <div class="card-progress card-progress-{{ prog.state }}" title="{{ prog.label }}" style="--pct: {{ prog.pct }}">
             <span class="card-progress-count">{{ prog.downloaded }} / {{ prog.aired }}</span>
             {% if prog.pct > 0 %}
@@ -166,18 +129,14 @@
             {% endif %}
         </div>
         <div class="series-info">
-            {# The tooltip is the title as the card shows it, whole (the
-               card cuts it at two lines). It was the stored title, which
-               is in another language whenever the display setting is. #}
+            {# The tooltip is the displayed title, whole (the card cuts it
+               at two lines). #}
             {% let picked = crate::services::library_link::pick_title(title_language.as_str(), s.title_english.as_str(), s.title_romaji.as_str(), s.title_native.as_str()) %}
             <p class="series-title" title="{% if !picked.is_empty() %}{{ picked }}{% else %}{{ s.title }}{% endif %}">
                 {% if !picked.is_empty() %}{{ picked }}{% else %}{{ s.title }}{% endif %}
             </p>
-            {# #62: the user's own score from the linked account, shown
-               only while the grid is sorted by it ("My score"), so the
-               order can be read off the cards. Nothing for a series
-               with no score. `library-grid-scores` on the grid gives
-               every card the extra line, so the rows stay level. #}
+            {# Shown only while sorted by My score. `library-grid-scores`
+               gives every card the line, so rows stay level. #}
             {% if !card_score_format.is_empty() %}
             {% if let Some(you_score) = s.user_score_display(card_score_format.as_str()) %}
             <span class="tag tag-user-score" title="Your score on AL/MAL">You: {{ you_score.render_html()|safe }}</span>
@@ -187,11 +146,8 @@
     </a>
     {% endfor %}
 </div>
-{# The key to the cards' bar colors at the foot of the page, as
-   Sonarr's library has its legend, behind a small "i" that opens it in
-   place. The bar's tooltip was the only place its state was in words,
-   and a touch screen never shows a tooltip. Its words follow the
-   tooltips (`CardProgress` in handlers::library). #}
+{# The bar colors' key, for touch screens that never show the tooltip.
+   Its words follow `CardProgress`'s tooltips. #}
 {% call ui::key_footer("library-key", "What the colors mean") %}
     <ul class="key-list">
         <li class="library-key-item is-continuing"><span class="tag">CONTINUING</span>All aired episodes downloaded</li>
@@ -204,19 +160,9 @@
 {% endif %}
 </div>{# /#library-page #}
 
-{# Bulk action toolbar (issue #125). Mounted as soon as the user
-   enters bulk-select mode (see toggleBulkSelectMode in index.js): how
-   many are selected, what to do with them, and Done. Choosing what is
-   selected is the page toolbar's job (Select, and Select all beside
-   it), so this bar holds actions only and stays on one line.
-   Two layouts share the same markup:
-   - Desktop: a bar at the bottom of the content area, as wide as its
-     own content.
-   - Mobile: a full-width row of tab-shaped slots (icon-on-top,
-     label-below) along the bottom of the viewport, driven by the
-     @media block in index.css.
-   Each button carries an SVG icon — visible always, but on desktop
-   it sits inline next to the label and on mobile it stacks above. #}
+{# Bulk action toolbar, shown in select mode. Actions only, on one line.
+   On a phone index.css turns it into a row of tab-shaped slots with the
+   icon above the label. #}
 <div id="bulk-action-toolbar" class="bulk-action-toolbar" aria-live="polite" hidden>
     <div class="bulk-action-toolbar-inner">
         <span class="bulk-action-count">
@@ -241,13 +187,9 @@
     </div>
 </div>
 
-{# Bulk delete dialog: three switches and two buttons. Remove the
-   series from Ryokan, delete their files, or both; and, when they are
-   being removed, keep them off the watch-list sync (Sonarr's "Add list
-   exclusion"). index.js keeps the third switch and the Delete button
-   in step with the first two, and puts the count in the heading. Files
-   go the way the recycle-bin setting says, and the Delete files row
-   says which. #}
+{# Bulk delete: remove from Ryokan, delete files, or both, plus Sonarr's
+   list exclusion. index.js keeps the exclusion switch and the Delete
+   button in step with the first two. #}
 {%- let bulk_delete_attrs -%}data-recycle-enabled="{% if recycle_enabled %}true{% else %}false{% endif %}"{%- endlet %}
 {%- let bulk_delete_files_desc -%}{% if recycle_enabled %}Folders go to the recycle bin. Downloads leave the client.{% else %}Folders are deleted for good. Downloads leave the client.{% endif %}{%- endlet %}
 {% call ui::modal("bulk-delete-modal", "Delete series", box_class = "modal-sm", backdrop_attrs = bulk_delete_attrs) %}
@@ -270,9 +212,7 @@
         </div>
 {% endcall %}
 
-{# Bulk monitor mode picker: the same rows as the Add New dialog's
-   (`partials/library/monitor_options.html`), with nothing chosen
-   until one is clicked. #}
+{# Nothing is chosen until a row is clicked. #}
 {% call ui::modal("bulk-monitor-modal", "Set monitor mode") %}
         <div class="modal-body">
             <p class="form-hint" style="margin: 0 0 16px;">Apply the same monitor mode to <span id="bulk-monitor-count">0</span> selected series.</p>

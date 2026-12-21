@@ -1,41 +1,28 @@
-//! API-key CRUD endpoints (issue #114).
+//! API-key CRUD endpoints for Settings → API Keys, behind cookie auth.
 //!
-//! Surfaced through the Settings → API Keys tab. Cookie-auth gated
-//! (the same `require_auth` middleware that wraps every other web-UI
-//! endpoint). The plaintext comes back on `create` (the modal shows it
-//! for copying) and again from `reveal`, which backs the keys list's
-//! Show and Copy buttons. Both carry the site-wide `Cache-Control:
-//! no-store` from `handlers::security_headers`, so the key never lands
-//! in a browser's disk cache; don't give either a cache policy of its
-//! own. The list itself never includes the plaintext.
+//! The plaintext comes back from `create` and `reveal` (the list's Show
+//! and Copy), never from the list. Both rely on the site-wide
+//! `Cache-Control: no-store` from `handlers::security_headers` to keep
+//! the key out of a disk cache: don't give either its own cache policy.
 //!
-//! ## Wire shapes
-//!
+//! Wire shapes:
 //! - `GET /api/api-keys` → list of `ApiKeyView` (no plaintext, no hash).
 //! - `POST /api/api-keys` (form: name + scopes) → `CreatedKey { plaintext, view }`.
 //! - `GET /api/api-keys/{id}/reveal` → `{ plaintext }`.
 //! - `POST /api/api-keys/{id}/toggle` (form: enabled) → updated `ApiKeyView`.
 //! - `POST /api/api-keys/{id}/delete` → 204.
 //!
-//! ## The Settings tab's own endpoints
-//!
-//! The tab does not call the JSON endpoints above for its actions (it
-//! used to, and rebuilt each card in script from the JSON, a second
-//! copy of the template's markup). It posts through htmx to
-//! `/settings/api-keys/*`, the `ui_*` handlers at the bottom of this
-//! file, which run the same handler and answer with HTML: the cards
-//! partial, rendered again from the table.
+//! The Settings tab's own endpoints:
+//! The tab posts through htmx to `/settings/api-keys/*` (the `ui_*`
+//! handlers below), which run the same handler and answer with the
+//! cards partial rendered from the table.
 //!
 //! - `POST /settings/api-keys/create` → the new key to copy, plus out
-//!   of band the list and the form's error line. Any error, a
-//!   validation refusal or a failed write, is a 200 with only the
-//!   error line filled, because `noSwap` in `base.html` skips the swap
-//!   on a 4xx or 5xx and the message would never show (the "always 200
-//!   for an inline result" rule).
+//!   of band the list and the form's error line. Every error is a 200
+//!   with only the error line filled: `noSwap` in `base.html` skips the
+//!   swap on a 4xx or 5xx and the message would never show.
 //! - `POST /settings/api-keys/{id}/toggle` → the cards.
 //! - `POST /settings/api-keys/{id}/delete` → the cards.
-//!
-//! Show and Copy still read `GET /api/api-keys/{id}/reveal`.
 
 use askama::Template;
 use axum::{
@@ -51,11 +38,9 @@ use crate::models::api_key::{self, ApiKey};
 use crate::models::log::LogCategory;
 use crate::services::logger;
 
-/// Shape returned from list / create / toggle endpoints. Never carries
-/// the hash (internal). Pre-formatted display strings live alongside
-/// the raw Unix timestamps so the JS render path doesn't have to
-/// duplicate the date format and the cards don't flash a
-/// `"Loading..."` placeholder while waiting for JS hydration.
+/// Shape returned from list / create / toggle. Never carries the hash.
+/// Display strings sit beside the raw Unix timestamps so API callers
+/// get the same dates the cards show.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ApiKeyView {
     pub id: i64,
@@ -64,13 +49,9 @@ pub struct ApiKeyView {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub enabled: bool,
-    /// `MMM DD, YYYY HH:MM` UTC. Mirror of `ApiKey::created_at_display`
-    /// — the same string the server-side template renders, so the
-    /// JS-rendered cards (post-create, post-toggle) match the
-    /// server-rendered ones.
+    /// `ApiKey::created_at_display`, the string the template renders.
     pub created_display: String,
-    /// Same shape, with a `"Never"` fallback when the key has never
-    /// been used.
+    /// Same shape, `"Never"` for an unused key.
     pub last_used_display: String,
 }
 
@@ -89,9 +70,7 @@ impl From<ApiKey> for ApiKeyView {
     }
 }
 
-/// Response from `POST /api/api-keys`. The `plaintext` field is the
-/// only place the unhashed key is ever surfaced; subsequent reads
-/// only get `view`.
+/// Response from `POST /api/api-keys`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct CreatedKey {
     pub plaintext: String,
@@ -101,11 +80,8 @@ pub struct CreatedKey {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateApiKeyForm {
     pub name: String,
-    /// Comma-separated scope strings (matches what the create-key
-    /// modal's checkbox group serializes — checkboxes with the same
-    /// `name` attribute are joined with `,` by the form helper). An
-    /// empty `scopes` field returns an error rather than silently
-    /// creating a useless key.
+    /// Comma-separated scopes, as the dialog's checkbox group posts them.
+    /// Empty is refused rather than creating a key that can do nothing.
     #[serde(default)]
     pub scopes: String,
 }
@@ -115,7 +91,7 @@ pub struct ToggleApiKeyForm {
     pub enabled: bool,
 }
 
-/// `GET /api/api-keys` — list every key in newest-first order.
+/// `GET /api/api-keys`: every key, newest first.
 #[utoipa::path(
     get,
     path = "/api/api-keys",
@@ -132,10 +108,7 @@ pub async fn list(
     Ok(Json(rows.into_iter().map(ApiKeyView::from).collect()))
 }
 
-/// `POST /api/api-keys` — mint a new key. The response carries the
-/// plaintext exactly once; callers must show it to the user
-/// immediately (the plaintext can never be recovered after this
-/// response).
+/// `POST /api/api-keys`: mint a new key.
 #[utoipa::path(
     post,
     path = "/api/api-keys",
@@ -167,9 +140,7 @@ pub async fn create(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-    // Re-read the row so the response carries the canonical
-    // created_at + enabled values (the SQL DEFAULT applied them on
-    // insert; we don't have them in hand from `create`).
+    // Re-read for the `created_at` and `enabled` the SQL defaults set.
     let rows = api_key::list(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -199,9 +170,7 @@ pub async fn create(
     }))
 }
 
-/// `POST /api/api-keys/{id}/toggle` — flip the `enabled` flag. Used by
-/// the row-level toggle in the Settings tab. Returns the updated
-/// view so the JS can re-render in place.
+/// `POST /api/api-keys/{id}/toggle`: set the `enabled` flag.
 #[utoipa::path(
     post,
     path = "/api/api-keys/{id}/toggle",
@@ -247,26 +216,15 @@ pub async fn toggle(
     Ok(Json(ApiKeyView::from(row)))
 }
 
-/// `GET /api/api-keys/{id}/reveal` — return the plaintext for a
-/// given key. Cookie-auth gated through the regular `require_auth`
-/// middleware (Settings is web-UI only; scoped-key auth never
-/// reaches this handler).
+/// `GET /api/api-keys/{id}/reveal`: the key's plaintext. Cookie auth
+/// only; a scoped key never reaches it.
 ///
-/// Three response shapes:
-/// - 200 + `{plaintext}` — key found.
-/// - 404 — key id doesn't exist OR the row was created under the
-///   prior hash+encrypted schema and has no plaintext to surface
-///   (user must rotate).
-/// - 500 — DB error.
+/// 404 covers both an unknown id and a row from the older hashed
+/// schema, which has no plaintext (the user recreates the key).
 ///
-/// Not audit-logged. Reveal happens whenever the user clicks Show
-/// or Copy on the keys list, which means a single Settings visit
-/// can fire it many times — drowning the legitimate Auth-category
-/// log filter (failed scoped-key attempts, key create / delete /
-/// toggle events) in noise. The threat model doesn't pay back the
-/// volume: the user is already cookie-authed and already has the
-/// plaintext available client-side via the Show button. Other arr-
-/// stack apps (Sonarr, Jellyfin) don't log key reads either.
+/// Deliberately not audit-logged: every Show and Copy calls it, which
+/// would bury the Auth log's real events, and the caller is already
+/// signed in. Sonarr and Jellyfin don't log key reads either.
 #[utoipa::path(
     get,
     path = "/api/api-keys/{id}/reveal",
@@ -294,11 +252,8 @@ pub async fn reveal(
     Ok(Json(serde_json::json!({ "plaintext": plaintext })))
 }
 
-/// `POST /api/api-keys/{id}/delete` — drop a key. Idempotent. POST
-/// (not DELETE) so the existing CSRF/auth middleware shape applies
-/// uniformly — every state-mutating endpoint in this codebase is a
-/// POST, and adding DELETE-method routing for one feature is more
-/// churn than the REST purity is worth.
+/// `POST /api/api-keys/{id}/delete`: drop a key. Idempotent. A POST,
+/// not DELETE, like every other state-changing route here.
 #[utoipa::path(
     post,
     path = "/api/api-keys/{id}/delete",
@@ -311,13 +266,9 @@ pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    // Look up the name first so the audit log line is meaningful;
-    // best-effort — a missing row still proceeds to the (idempotent)
-    // delete below. `None` is "no such key": the delete is still a 204,
-    // but the Auth log must not record a deletion that never happened
-    // (every repeat of the request used to add an "API key deleted"
-    // row for an id that was already gone, or never existed). A failed
-    // lookup logs by id, since a key may well have been deleted.
+    // The name, for the audit line. `None` is "no such key": still a
+    // 204, but the Auth log must not record a deletion that never
+    // happened. A failed lookup logs by id, since a key may have gone.
     let name_for_log = match api_key::list(&state.db).await {
         Ok(rows) => rows.into_iter().find(|r| r.id == id).map(|r| r.name),
         Err(_) => Some(format!("id={id}")),
@@ -350,11 +301,10 @@ struct ApiKeyCardsPartial {
     api_keys: Vec<ApiKey>,
 }
 
-/// The answer to a create from the Settings tab. `plaintext` on
-/// success, `error` on a validation failure, never both. `api_keys` is
-/// the list to swap in beside the new key; `None` leaves the list on
-/// screen alone (nothing was created, or it could not be read back,
-/// and an empty list swapped in would look like every key was gone).
+/// The answer to a create from the Settings tab: `plaintext` or
+/// `error`, never both. `api_keys: None` leaves the list on screen
+/// alone, since an empty list swapped in would look like every key
+/// was gone.
 #[derive(Template)]
 #[template(path = "partials/settings/api_keys_created.html")]
 struct ApiKeyCreatedPartial {
@@ -363,11 +313,10 @@ struct ApiKeyCreatedPartial {
     api_keys: Option<Vec<ApiKey>>,
 }
 
-/// The cards, read fresh, after a change that went through. If they
-/// cannot be read the page is told to reload (`HX-Refresh`), not that
-/// the request failed: the change is in the table, and an error status
-/// would have the switch flip back and say "not changed", or leave a
-/// deleted key's card in place.
+/// The cards, read fresh, after a change that went through. A failed
+/// read answers `HX-Refresh`, not an error: the change is in the table,
+/// and an error status would flip the switch back or keep a deleted
+/// key's card.
 async fn cards(state: &AppState) -> Response {
     match api_key::list(&state.db).await {
         Ok(api_keys) => {
@@ -389,18 +338,13 @@ pub async fn ui_create(
             error: None,
             api_keys: api_key::list(&state.db).await.ok(),
         },
-        // What the user can fix (no name, no scope, an unknown scope)
-        // is shown in the dialog, with the form left as it was.
         Err((StatusCode::BAD_REQUEST, message)) => ApiKeyCreatedPartial {
             plaintext: None,
             error: Some(message),
             api_keys: None,
         },
-        // Anything else is shown there too. Passed on as its 5xx it
-        // was never swapped in (`noSwap`), and the dialog sat on the
-        // form with no word of what had happened. The key may or may
-        // not exist by now, so the message says to look before trying
-        // again.
+        // A 5xx would not be swapped in (`noSwap`). The key may exist by
+        // now, so the message says to look before trying again.
         Err((_, message)) => ApiKeyCreatedPartial {
             plaintext: None,
             error: Some(format!(
@@ -577,8 +521,6 @@ mod tests {
 
     #[tokio::test]
     async fn delete_logs_a_deletion_only_when_a_key_was_deleted() {
-        // Dogfood a1: `POST /api/api-keys/99/delete`, eight times, left
-        // eight "API key deleted" rows in the Auth log.
         let pool = in_memory_pool().await;
         let state = build_test_app_state(pool.clone(), None);
         let Json(created) = create(
@@ -608,16 +550,14 @@ mod tests {
 
     #[tokio::test]
     async fn delete_is_idempotent_for_unknown_id() {
-        // No 404 — matches the model layer's "delete missing id is
-        // ok" contract. A double-click on the delete button or a
-        // stale list-row id shouldn't surface an error to the user.
+        // No 404: a double click or a stale card must not show an error.
         let pool = in_memory_pool().await;
         let state = build_test_app_state(pool, None);
         let status = delete(State(state), Path(99_999)).await.unwrap();
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
-    // ── The Settings tab's endpoints: the same actions, answered as
-    // HTML for htmx to swap in. ──
+
+    // ── The Settings tab's HTML endpoints ──
 
     async fn html(resp: Response) -> (StatusCode, String) {
         let status = resp.status();

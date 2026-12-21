@@ -1,10 +1,6 @@
-{# Summary strip of the import preview (#122). Included by
-   import.html and returned out-of-band by every card action, so
-   skipping a series or unticking files updates the totals without
-   a page reload. `oob` marks the standalone render. The file count
-   to be written lives in the confirm bar, not here, and so does how
-   files reach the media root. Everything else that is counted is
-   here and only here. #}
+{# The import review's summary strip, returned out of band by every row action
+   so the totals track (`oob` marks that render). The files to write and the
+   import mode are in the confirm bar; every other count is here and only here. #}
 <div class="import-summary" id="import-summary"{% if oob %} hx-swap-oob="true"{% endif %}>
     <div class="import-summary-main">
         <span class="import-summary-root" title="{{ root }}"><code>{{ root }}</code></span>

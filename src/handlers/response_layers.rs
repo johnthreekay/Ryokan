@@ -19,30 +19,21 @@ use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 
-/// The files under `/static`, with no answer of its own for a folder.
+/// The files under `/static`. A folder is a 404.
 ///
-/// `ServeDir` sends a folder asked for without its slash (`/static/css`)
-/// to the address with one, and builds that `Location` from the
-/// request's own address with an `unwrap`. Since `http` 1.6 text
-/// holding a non-ASCII character is not a header value, so
-/// `/static/css?é` with the bytes sent raw (as curl sends them)
-/// panicked the connection's task, on a route that needs no session.
-/// No folder under `static/` has an `index.html`, so that redirect only
-/// ever led to a 404. A folder is now a 404 at once.
+/// Don't enable `ServeDir`'s folder redirect: it builds the `Location` from
+/// the request address with an `unwrap`, and since `http` 1.6 a raw
+/// non-ASCII query (`/static/css?é`) panics the connection's task on an
+/// unauthenticated route. No folder has an `index.html` anyway.
 pub fn static_files(dir: impl AsRef<std::path::Path>) -> tower_http::services::ServeDir {
     tower_http::services::ServeDir::new(dir).append_index_html_on_directories(false)
 }
 
-/// Brotli/gzip compression for every response. The series page and the
-/// stylesheets are highly compressible and ship on every navigation;
-/// a client that doesn't advertise support gets the body unchanged.
-///
-/// Two layers. [`TextCompressLayer`] takes a whole page, JSON body,
-/// stylesheet or script and compresses it off the async workers,
-/// reusing the bytes when the same body comes again. Everything it
-/// leaves alone (other types, bodies of unknown size, ranges) reaches
-/// tower-http's streaming layer outside it, which passes on what the
-/// inner layer already encoded.
+/// Brotli/gzip compression for every response, in two layers.
+/// [`TextCompressLayer`] compresses whole text bodies off the async workers
+/// and reuses the bytes for an identical body. What it leaves alone (other
+/// types, unknown sizes, ranges) reaches tower-http's streaming layer
+/// outside it, which passes on what is already encoded.
 pub fn compression() -> Stack<TextCompressLayer, CompressionLayer<impl Predicate>> {
     Stack::new(TextCompressLayer::new(), streaming_compression())
 }
@@ -50,19 +41,16 @@ pub fn compression() -> Stack<TextCompressLayer, CompressionLayer<impl Predicate
 /// tower-http's streaming compression, for what [`TextCompressLayer`]
 /// leaves alone.
 ///
-/// Archives are already gzip: re-encoding them wastes CPU on the slowest
-/// responses the app serves and, until the download stream was fused,
-/// tripped the layer's end-of-body re-poll into a panic. `font/woff2` is
-/// compressed already too, and compressing it again also drops its
-/// Content-Length. The predicate keeps the defaults (size floor, images,
-/// SSE) and adds those two.
+/// Skips `application/gzip` and `font/woff2` on top of the defaults (size
+/// floor, images, SSE): both are compressed already, re-encoding archives
+/// wastes CPU on the slowest responses, and re-encoding a font drops its
+/// Content-Length.
 fn streaming_compression() -> CompressionLayer<impl Predicate> {
     CompressionLayer::new()
         .br(true)
         .gzip(true)
-        // One quality for every algorithm: brotli 5 is about 18% smaller
-        // than the default 4 on the One Piece page for ~10 ms more, and
-        // gzip moves from 6 to 5, which matters little as browsers ask for br.
+        // One quality for both: brotli 5 is about 18% smaller than the
+        // default 4 on a large page for ~10 ms more. Browsers ask for br.
         .quality(CompressionLevel::Precise(5))
         .compress_when(
             DefaultPredicate::new()
@@ -79,8 +67,7 @@ const TEXT_TYPES: [&str; 5] = [
     "text/javascript",
     "application/javascript",
 ];
-/// tower-http's own floor. Above it its streaming brotli took a fresh
-/// 1.2 MB of buffers for every response, a 947-byte stylesheet included.
+/// tower-http's own size floor.
 const MIN_TEXT: usize = 32;
 /// The largest body collected whole (One Piece's page is about 3.4 MB).
 const MAX_TEXT: usize = 8 << 20;
@@ -181,22 +168,18 @@ fn negotiate(headers: &HeaderMap) -> Option<Coding> {
     }
 }
 
-/// Compresses a whole text body (a page, JSON, a stylesheet, a script)
-/// in one go and keeps the result for the next identical body.
+/// Compresses a whole text body in one go and keeps the result for the
+/// next identical body.
 ///
-/// tower-http's streaming brotli zero-filled about 200 MB of growing
-/// buffers for One Piece's page and ran 25 to 35 ms on a Tokio worker on
-/// every view; static files were brotli-encoded again on every request
-/// and left their buffers in the allocator. Here the encoder is sized to
-/// the body (window, size hint) and runs on a thread of its own
-/// ([`Encoder`]), and a body rendered byte for byte again (a page viewed
-/// twice, every stylesheet) is answered from [`TextCache`]. The page is
-/// still rendered for every request, so a kept entry is never stale.
+/// tower-http's streaming brotli grows its buffers to hundreds of MB on a
+/// large page and runs tens of ms on a Tokio worker. Here the encoder is
+/// sized to the body and runs on its own thread ([`Encoder`]), and a body
+/// rendered byte for byte again is answered from [`TextCache`]. The page
+/// is still rendered for every request, so a kept entry is never stale.
 ///
 /// Acts on GET 200 responses with no Content-Encoding or Content-Range,
-/// one of [`TEXT_TYPES`], a known size from 32 bytes to 8 MiB, and a
-/// request whose Accept-Encoding takes br or gzip. Anything else passes
-/// through untouched.
+/// one of [`TEXT_TYPES`], a known size from [`MIN_TEXT`] to [`MAX_TEXT`],
+/// and a request whose Accept-Encoding takes br or gzip.
 #[derive(Clone)]
 pub struct TextCompressLayer {
     cache: Arc<TextCache>,
@@ -311,9 +294,7 @@ async fn compress_whole(response: Response, coding: Coding, layer: &TextCompress
                 pieces.push(piece);
             }
             Err(error) => {
-                // The body failed part way (a file read error): the
-                // client sees the failure, as it would have without this
-                // layer.
+                // A body that fails part way fails for the client too.
                 parts.headers.remove(header::CONTENT_LENGTH);
                 let failed = futures_util::stream::once(std::future::ready(Err::<Bytes, _>(error)));
                 return Response::from_parts(parts, Body::from_stream(failed));
@@ -334,8 +315,7 @@ async fn compress_whole(response: Response, coding: Coding, layer: &TextCompress
         None => layer.encoder.encode(key, raw()).await,
     };
     let Some(encoded) = found else {
-        // The encoder failed: send the body as it came, and tower-http's
-        // layer compresses it as before.
+        // The encoder failed: tower-http's layer compresses it instead.
         return Response::from_parts(parts, Body::from(raw()));
     };
     // What tower-http does to a response it compresses, except that the
@@ -357,12 +337,9 @@ async fn compress_whole(response: Response, coding: Coding, layer: &TextCompress
 }
 
 /// The thread every [`TextCompressLayer`] miss is encoded on, one body at
-/// a time. On `spawn_blocking` the encoders' buffers landed in the
-/// allocator arenas of whichever blocking threads ran them, and stayed
-/// there: a first load of the stylesheets over six connections kept
-/// 17 to 28 MB. One thread keeps that to one encoder's worth. A miss is
-/// rare (once per stylesheet, once per change of a page), so queueing
-/// costs little.
+/// a time. Not `spawn_blocking`: encoder buffers stay in the allocator
+/// arena of every blocking thread that ran one (tens of MB). One thread
+/// keeps that to one encoder's worth, and misses are rare.
 #[derive(Clone)]
 struct Encoder {
     jobs: tokio::sync::mpsc::Sender<Job>,
@@ -416,11 +393,10 @@ fn window_bits(len: usize) -> i32 {
 }
 
 /// A body longer than this goes to brotli in pieces of this size, with a
-/// flush after each. The encoder sizes its per-metablock buffers to the
-/// input it holds and regrows them for every 64 KiB it is given, so the
-/// One Piece page (3.4 MB, one metablock) allocated 200 MB in growing
-/// buffers. Ending a metablock every 512 KiB keeps that to about 20 MB,
-/// for about 0.4% more output.
+/// flush after each. Brotli regrows its per-metablock buffers for every
+/// 64 KiB of input, so a 3.4 MB page in one metablock allocated 200 MB.
+/// Ending a metablock every 512 KiB keeps that near 20 MB for about 0.4%
+/// more output.
 const BROTLI_PIECE: usize = 512 << 10;
 
 /// The body encoded at [`LEVEL`]. Blocking: [`Encoder`]'s thread runs it.
@@ -468,14 +444,11 @@ fn encode(raw: &[u8], coding: Coding) -> Option<Bytes> {
 /// drawn at random per process, so nobody can aim a collision), its
 /// length and the coding.
 ///
-/// Bounded at [`TextCache::MAX_ENTRIES`] entries and
-/// [`TextCache::MAX_BYTES`] of encoded bytes, an entry larger than
-/// [`TextCache::MAX_ENTRY`] is not kept, and past a bound the least
-/// recently used entry is dropped. A body under
-/// [`TextCache::MIN_KEPT`] is encoded again each time, which is quick:
-/// kept, a polled fragment that changes would push out entries worth
-/// keeping. One per [`TextCompressLayer`], which
-/// `main.rs` builds once, so one for the process.
+/// Bounded by [`TextCache::MAX_ENTRIES`] and [`TextCache::MAX_BYTES`],
+/// least recently used dropped first. An entry over
+/// [`TextCache::MAX_ENTRY`] is not kept, nor a body under
+/// [`TextCache::MIN_KEPT`]: small bodies encode quickly, and a changing
+/// polled fragment would push out entries worth keeping.
 struct TextCache {
     keys: RandomState,
     entries: Mutex<Entries>,
@@ -603,8 +576,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_folder_is_a_404_whatever_its_query_holds() {
-        // With `ServeDir`'s own redirect for a folder, the third of
-        // these panicked under `http` 1.6 (see `static_files`).
+        // The third panicked under `ServeDir`'s folder redirect (see
+        // `static_files`).
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("css")).unwrap();
         std::fs::write(dir.path().join("css/app.css"), "a{}").unwrap();

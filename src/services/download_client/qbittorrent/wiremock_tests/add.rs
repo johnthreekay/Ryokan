@@ -1,8 +1,6 @@
-//! `add_torrent` wire-level coverage. Two load-bearing qBit quirks
-//! land here: the v5.x `200 "Fails."` duplicate disambiguation via
-//! `/torrents/info` (silent on 4.x; 5.x returns `"Fails."` whether
-//! the magnet is malformed OR already in the session), and the
-//! form-body shape (`urls` + `category` keys).
+//! `add_torrent`: qBit 5.x answers `200 "Fails."` both for a malformed
+//! magnet and for one already in the session, so the impl looks the
+//! hash up in `/torrents/info`. Also the form shape (`urls`, `category`).
 
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -28,9 +26,6 @@ async fn happy_path_returns_added_on_ok_body() {
 
 #[tokio::test]
 async fn fails_body_with_hash_present_in_info_returns_already_present() {
-    // qBit 5.x's silent-duplicate path: `200 "Fails."` on a hash the
-    // session already holds. The impl disambiguates by looking up
-    // `/torrents/info?hashes=<hash>` — present → AlreadyPresent.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/add"))
@@ -65,10 +60,7 @@ async fn fails_body_with_hash_present_in_info_returns_already_present() {
 
 #[tokio::test]
 async fn fails_body_with_hash_absent_from_info_surfaces_as_error() {
-    // Same `Fails.` body but the hash is NOT in the session — this
-    // is a genuinely-malformed magnet or tracker-rejected URL.
-    // Surfacing as error lets auto-search back off instead of
-    // assuming the torrent is already being downloaded.
+    // `Fails.` and the hash isn't in the session: a real rejection.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/add"))
@@ -104,11 +96,8 @@ async fn non_2xx_response_returns_error() {
 
 #[tokio::test]
 async fn form_body_contains_urls_and_category_keys() {
-    // Pin the form shape — if a refactor stopped sending `category`
-    // (load-bearing for `list_scoped`'s filter), every grab would
-    // land outside Ryokan's filter and appear lost. `new_fixture()`
-    // defaults to `ryokan-test` as the category, so the same client
-    // it returns already has the right category baked in.
+    // Without `category` every grab lands outside `list_scoped`'s
+    // filter and looks lost.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/add"))
@@ -119,8 +108,6 @@ async fn form_body_contains_urls_and_category_keys() {
         .mount(&server)
         .await;
     client.add_torrent(MAGNET, HASH).await.expect("add");
-    // Dropping `server` here runs Mock's `expect(1)` check — panics
-    // if the matcher wasn't hit exactly once.
 }
 
 #[tokio::test]
@@ -134,9 +121,9 @@ async fn refuses_a_non_url_release_before_any_request() {
 
 #[tokio::test]
 async fn a_hash_already_in_the_client_is_never_reported_as_added() {
-    // qBittorrent 4.x answers `Ok.` to a duplicate add, and the file
-    // picker read `Added` as "ours", so its cancel deleted the existing
-    // torrent with its data. The client asks first and never adds.
+    // qBittorrent 4.x answers `Ok.` to a duplicate add, and an `Added`
+    // would let the file picker's cancel delete the existing torrent
+    // with its data. The client asks first and never adds.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/torrents/add"))
@@ -183,13 +170,10 @@ fn held_under(category: &str) -> serde_json::Value {
     }])
 }
 
-/// o08: the release is already in qBittorrent under another category
-/// (added by hand, another app's, or Ryokan's own category renamed
-/// since). The add answered "already there", the grab was recorded,
-/// and since the list only shows Ryokan's category the grab was marked
-/// removed a minute later: "grabbed", then missing again, on every
-/// search. The grab is refused with the category named, and the torrent
-/// is not touched: it may be another app's.
+/// A release already held under another category is refused with the
+/// category named, and the torrent is left alone (it may be another
+/// app's). Taken as "already there", the grab would be marked removed a
+/// minute later, since the list shows Ryokan's category only.
 #[tokio::test]
 async fn a_release_held_under_another_category_is_refused_and_left_alone() {
     let (server, client) = new_fixture().await;

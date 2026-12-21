@@ -1,19 +1,8 @@
-//! Direct-handler integration tests for the modal-form endpoints
-//! that landed alongside the SAB cleanup PR. Same pattern as
-//! `tests/htmx_settings_delete.rs`: invoke the handler with a
-//! constructed `State + Form` (or via the test-app router for
-//! header-bearing responses), assert on the response shape.
-//!
-//! Why direct-handler instead of browser-e2e: the browser-e2e
-//! variants we tried (now `tests/browser/settings-modals.spec.js`)
-//! were observably flaky against geckodriver — in-page `fetch`
-//! occasionally dropped the response body, and Firefox's plaintext
-//! render of an empty 200 short-circuited the assertion. These
-//! handlers don't exercise JS-driven interactions (no click handler,
-//! no `htmx.ajax`, no in-page modal toggle) — they're plain
-//! `Form<T>` POST / `State<AppState>` GET handlers. Direct invocation
-//! covers the wire shape deterministically and is what the existing
-//! `tests/htmx_settings_delete.rs` file uses for similar reasons.
+//! Direct-handler tests for the settings modal-form endpoints: invoke the
+//! handler with `State + Form` (or the test-app router for header-bearing
+//! responses) and assert on the response shape. Not browser tests: these
+//! are plain form POST / GET handlers with no JS interaction, and the
+//! browser variants were flaky in Firefox.
 
 use axum::body::to_bytes;
 use axum::extract::{Form, State};
@@ -30,12 +19,9 @@ use ryokan::handlers::settings::indexers::{
 use ryokan::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use ryokan::test_support::{build_test_app_state, in_memory_pool};
 
-/// `POST /api/indexers/test` with empty kind / unknown kind / invalid
-/// URL is the fast-fail path. The handler must still return 200 with
-/// an `HX-Trigger: {"ryokan-indexer-test-result": ...}` header so the
-/// toast helper in `static/js/settings.js` fires. A regression that
-/// drops the trigger header on the validation paths would leave the
-/// user staring at a hung Test button with no feedback.
+/// `POST /api/indexers/test`'s validation failures still answer 200 with
+/// `HX-Trigger: {"ryokan-indexer-test-result": ...}`, or the Test button
+/// gives no feedback.
 #[tokio::test]
 async fn indexer_stateless_test_empty_url_returns_hx_trigger() {
     let db = in_memory_pool().await;
@@ -68,10 +54,8 @@ async fn indexer_stateless_test_empty_url_returns_hx_trigger() {
     );
 }
 
-/// Same shape, an invalid `kind` value goes through a different
-/// validation branch. Both branches share the same trigger-emit code
-/// (`indexer_test_trigger`) but pin both to catch a future refactor
-/// that splits the response paths.
+/// An invalid `kind` takes a different validation branch to the same
+/// trigger.
 #[tokio::test]
 async fn indexer_stateless_test_unknown_kind_returns_hx_trigger() {
     let db = in_memory_pool().await;
@@ -100,14 +84,10 @@ async fn indexer_stateless_test_unknown_kind_returns_hx_trigger() {
     );
 }
 
-/// `GET /api/download-clients/add-form` renders the partial with
-/// `data-first-torrent` / `data-first-usenet` attributes computed from
-/// the current pool. When a torrent client already exists but no
-/// usenet does, the SAB row's Default checkbox should be pre-checked
-/// (first-of-protocol). The `data-first-*` attrs in the rendered
-/// markup are the wire-level pin: the JS in `static/js/settings.js`
-/// reads them at modal-open time to decide whether to flip the
-/// checkbox. A typo on either side breaks the UX silently.
+/// `GET /api/download-clients/add-form` sets `data-first-torrent` /
+/// `data-first-usenet` from the pool; `static/js/settings.js` reads them
+/// to pre-check Default for the first client of a protocol. With a
+/// torrent client and no usenet one, only usenet is first.
 #[tokio::test]
 async fn add_dl_client_form_marks_first_of_protocol_correctly() {
     let db = in_memory_pool().await;
@@ -149,10 +129,7 @@ async fn add_dl_client_form_marks_first_of_protocol_correctly() {
     );
 }
 
-/// Empty pool — both per-protocol "no current default" probes return
-/// `true`, so both data-* attributes should be `"1"`. Pin so a
-/// regression that swaps the `is_default` filter for `enabled` (or
-/// similar) doesn't silently flip the first-row default behavior.
+/// Empty pool: both `data-first-*` attributes are `"1"`.
 #[tokio::test]
 async fn add_dl_client_form_marks_first_of_both_protocols_when_pool_empty() {
     let db = in_memory_pool().await;
@@ -171,17 +148,9 @@ async fn add_dl_client_form_marks_first_of_both_protocols_when_pool_empty() {
 }
 
 /// `GET /settings/download-clients/{id}/edit-form` for an unknown id
-/// must return **200** with an inline error partial — NOT a 404.
-///
-/// Why: the JS-side `openDcEditModal` invokes `htmx.ajax()` to swap the
-/// response into `#dc-modal-body`. htmx 2.x's default error policy
-/// skips the swap on any non-2xx, so a 404 leaves the modal showing
-/// the *previous* form body while the modal title reads "Editing
-/// FooClient" — silent breakage with no error indicator.
-///
-/// The handler now returns `ModalErrorPartial` (a 200 with a visible
-/// error blurb in the modal body); this test pins that contract so a
-/// future refactor can't reintroduce the 404 path.
+/// answers 200 with `ModalErrorPartial`, not a 404: htmx skips the swap
+/// on an error status, which would leave the previous client's form in
+/// the modal with no error shown.
 #[tokio::test]
 async fn dc_edit_form_unknown_id_returns_200_with_error_partial() {
     let db = in_memory_pool().await;
@@ -205,10 +174,7 @@ async fn dc_edit_form_unknown_id_returns_200_with_error_partial() {
     );
 }
 
-/// Symmetric coverage for `GET /settings/indexers/{id}/edit-form` —
-/// same htmx-swap-on-non-2xx silent-failure shape, same fix
-/// (`ModalErrorPartial` returned with status 200), same regression
-/// guard.
+/// The same for `GET /settings/indexers/{id}/edit-form`.
 #[tokio::test]
 async fn indexer_edit_form_unknown_id_returns_200_with_error_partial() {
     let db = in_memory_pool().await;

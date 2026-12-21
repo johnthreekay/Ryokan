@@ -1,11 +1,6 @@
-//! Where an import lands and which files it replaces (bug hunt
-//! 2026-12-17, second round). Like `import_guards.rs`, each test
-//! drives `run_once` over a real temp filesystem with only the
-//! download client mocked:
-//!
-//!   * a media root that is not there is never created;
-//!   * an upgrade retires the episode's old file wherever it sits in
-//!     the series folder, and nothing that is not that episode's.
+//! Where an import lands and which files it replaces. Each test drives
+//! `run_once` over a real temp filesystem with only the download client
+//! mocked.
 
 use crate::services::download_client::{DownloadClient, DownloadItemState};
 use crate::services::post_processing;
@@ -78,9 +73,8 @@ async fn the_import_and_series_sidecars_check_the_last_regular_episode_for_tmdb(
 
 // ── The media root ───────────────────────────────────────────────────
 
-/// The library share was not mounted: the mount point was there, the
-/// folder under it was not. The import made the whole path on the
-/// local disk and landed the episode in it.
+/// An unmounted library share (the mount point there, the folder under it
+/// not): the import waits rather than making the path on the local disk.
 #[tokio::test]
 async fn a_missing_media_root_is_never_created() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -116,9 +110,8 @@ async fn a_missing_media_root_is_never_created() {
     );
 }
 
-/// The library stayed unmounted for longer than the stall timer allows.
-/// What was waiting was failed and blocklisted, though nothing was
-/// wrong with the releases, and the folder coming back changed nothing.
+/// A library unmounted for longer than the stall timer allows: the wait
+/// never counts toward the stall, since the release did nothing wrong.
 #[tokio::test]
 async fn a_missing_media_root_never_fails_what_waits_for_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -161,11 +154,9 @@ async fn a_missing_media_root_never_fails_what_waits_for_it() {
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
 }
 
-/// The root is looked for before a pass files anything. A share that
-/// dropped while a pack was being imported was made again on the local
-/// disk by the next file's own folder creation, and the rest of the
-/// pack landed there, hidden as soon as the share was back. Here the
-/// root is moved away as soon as the first file has landed.
+/// The root is looked for before each file. A share that drops mid-pack is
+/// not made again on the local disk. Here the root goes away once the
+/// first file has landed.
 #[tokio::test]
 async fn a_media_root_that_goes_away_mid_pack_is_not_made_again() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -216,8 +207,8 @@ async fn a_media_root_that_goes_away_mid_pack_is_not_made_again() {
                 .count()
         })
         .unwrap_or(0);
-    // What landed before the share went stays landed, and the rest is
-    // still in the download, which is therefore kept.
+    // What landed stays, and the rest is still in the download, which is
+    // kept.
     if placed < files.len() {
         assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
         assert_eq!(
@@ -238,9 +229,8 @@ async fn import_episode_5(hash: &str) -> ImportFixture {
     fx
 }
 
-/// A library kept flat: the episode's file sits in the series folder
-/// itself. The import looked for the old file in the season folder
-/// only, found none, and left two files for one episode.
+/// A library kept flat: the old file in the series folder itself is found
+/// and replaced, not left beside the new one.
 #[tokio::test]
 async fn an_upgrade_replaces_the_old_file_in_the_series_folder_itself() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -294,11 +284,9 @@ async fn an_upgrade_leaves_every_file_that_is_not_the_episodes() {
 
 // ── A pack handed to a sibling series ────────────────────────────────
 
-/// A pack grabbed for one series that also holds a sibling's episodes
-/// (auto-expand's routes). The series it was grabbed for is removed,
-/// and the grab's row goes to the sibling. The files no route names
-/// any more were the removed series': they are not filed under the
-/// sibling, where they used to fall back to as "the grab's series".
+/// A pack holding a sibling's episodes (auto-expand's routes) whose own
+/// series is removed: the row goes to the sibling, and files no route
+/// names were the removed series'. They are not filed under the sibling.
 #[tokio::test]
 async fn a_pack_handed_to_a_sibling_imports_only_the_siblings_files() {
     use crate::models::{grabbed_torrents, series};
@@ -352,11 +340,10 @@ async fn a_pack_handed_to_a_sibling_imports_only_the_siblings_files() {
 const TWO_SERIES_PACK: &str = "[G] Show Title + Other Show (BD 1080p)";
 const TWO_SERIES_FILES: [&str; 2] = ["[G] Show Title - 01.mkv", "[G] Other Show - 02.mkv"];
 
-/// A pack grabbed for the fixture's series that auto-expand also routes
-/// to "Other Show": file 0 is Show Title's episode 1, file 1 is Other
-/// Show's episode 2. Move mode with Remove Completed on, so a pack that
-/// counts as imported whole leaves its client, with its data, at once.
-/// Answers with Other Show's id.
+/// A pack of the fixture's series that auto-expand also routes to "Other
+/// Show": file 0 is Show Title's episode 1, file 1 Other Show's episode 2.
+/// Move mode with Remove Completed on, so a whole import leaves the client
+/// with its data at once. Returns Other Show's id.
 async fn two_series_pack(hash: &str) -> (ImportFixture, i64) {
     use crate::models::grabbed_torrents::{GrabSeriesRoute, record_grab_series_routes};
 
@@ -396,9 +383,8 @@ async fn import_mode(fx: &ImportFixture) -> Option<String> {
     crate::models::grabbed_torrents::import_mode(&fx.db, fx.grab_id).await
 }
 
-/// The case next to every one below: with both series in the library
-/// and both folders writable, the pack files each series' episode, is
-/// imported whole, and leaves the client.
+/// The baseline: both series present and writable, the pack imports
+/// whole and leaves the client.
 #[tokio::test]
 async fn a_pack_of_two_series_is_imported_whole_when_every_file_is_filed() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -412,11 +398,8 @@ async fn a_pack_of_two_series_is_imported_whole_when_every_file_is_filed() {
     assert_eq!(deleted, vec!["bothland".to_string()]);
 }
 
-/// The series the pack was grabbed for is removed while it downloads,
-/// and the pack goes to the sibling. The removed series' file is filed
-/// nowhere, so the download is all there is of it. The import counted
-/// as whole all the same, and the pack was deleted from the client with
-/// that file in it.
+/// The pack's own series is removed while it downloads. Its file is
+/// filed nowhere, so the import is partial and the download stays.
 #[tokio::test]
 async fn a_pack_handed_to_a_sibling_keeps_its_download() {
     use crate::models::{episode_tags, grabbed_torrents, series};
@@ -458,11 +441,9 @@ async fn a_pack_handed_to_a_sibling_keeps_its_download() {
     );
 }
 
-/// A sibling's series folder cannot be made (something that is no
-/// folder sits at its path; a folder of another user's or a name too
-/// long does the same). Its file was skipped with an error row and
-/// counted as nothing, so the pack was imported whole and deleted with
-/// the file.
+/// A sibling's series folder can't be made (a file sits at its path).
+/// Its file is left behind, so the import is partial and the download
+/// stays.
 #[tokio::test]
 async fn a_pack_whose_siblings_folder_cannot_be_made_keeps_its_download() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -485,12 +466,9 @@ async fn a_pack_whose_siblings_folder_cannot_be_made_keeps_its_download() {
     assert_eq!(deleted, Vec::<String>::new());
 }
 
-/// A partial import is written down as one in the same statement that
-/// calls the grab imported. As two writes, a stop of Ryokan between
-/// them (or the second one failing, as here) left the row `imported`
-/// with no mode, which the finished-seed sweep reads as a whole import:
-/// once the client called the seeding done, it deleted the download
-/// with the file that was never filed.
+/// A partial import is recorded in the same statement that marks the grab
+/// imported. As two writes, a failure between them left `imported` with
+/// no mode, which the finished-seed sweep reads as whole.
 #[tokio::test]
 async fn a_partial_import_is_never_on_record_as_a_whole_one() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -535,8 +513,8 @@ async fn a_partial_import_is_never_on_record_as_a_whole_one() {
     let _ = post_processing::sweep_finished_seeds_now(&fx.state).await;
     assert_eq!(client.deleted(), Vec::<String>::new());
 
-    // The next pass finds the landed file in place and writes the
-    // outcome whole.
+    // The next pass finds the landed file in place and records the whole
+    // outcome.
     sqlx::query("DROP TRIGGER cut")
         .execute(&fx.db)
         .await
@@ -552,10 +530,8 @@ async fn a_partial_import_is_never_on_record_as_a_whole_one() {
     );
 }
 
-/// The sibling is removed while the pack downloads. Its route went with
-/// it and the pack's own route stayed, so siblings were not looked for
-/// again, and the sibling's file fell back to "the grab's series": it
-/// was filed as that series' episode 2 over the one it had.
+/// The sibling is removed while the pack downloads. Its file must not
+/// fall back to the grab's series and replace that series' episode 2.
 #[tokio::test]
 async fn a_removed_siblings_file_does_not_replace_the_packs_own_series_episode() {
     use crate::models::{grabbed_torrents, series};
@@ -593,9 +569,8 @@ async fn a_removed_siblings_file_does_not_replace_the_packs_own_series_episode()
     );
 }
 
-/// The same removal where both files read as episode 1: two files for
-/// one slot failed the whole pack, nothing landed, and the release was
-/// blocklisted.
+/// The same removal where both files read as episode 1: the departed
+/// sibling's file must not tie with the series' own and fail the pack.
 #[tokio::test]
 async fn a_removed_sibling_does_not_fail_the_pack_that_also_fed_it() {
     use crate::models::{grabbed_torrents, series};
@@ -689,13 +664,10 @@ async fn a_pack_whose_only_sibling_left_does_not_add_it_back() {
     assert_eq!(series_left, 1);
 }
 
-/// A two-series pack taken through the file picker with one file left
-/// unticked ahead of the sibling's (a README). The commit handed
-/// auto-expand the ticked names alone, auto-expand recorded each routed
-/// file by its place in that list, and the import read those places as
-/// the client's file indices: every route was one off, the sibling's
-/// last file had none, fell back to the pack's own series, and replaced
-/// that series' episode 4.
+/// A two-series pack through the file picker with a README unticked ahead
+/// of the sibling's files. Route indices are the client's, so auto-expand
+/// must get the whole list with unticked files as empty names, or every
+/// route is one off.
 #[tokio::test]
 async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
     use crate::handlers::grab::{GrabConfirmForm, grab_confirm};
@@ -836,10 +808,9 @@ async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
 
 // ── A verdict given without a file list ──────────────────────────────
 
-/// A pack of a second and a third season, numbered through from the
-/// first (`13` on, after twelve episodes), grabbed for the second with
-/// the third in the library. All of it was filed under the second, the
-/// third's files as its episodes past the end.
+/// A pack of a second and third season numbered through from the first
+/// (`13` on), grabbed for the second with the third in the library: the
+/// third's files go to the third, not past the second's end.
 #[tokio::test]
 async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
     use crate::models::{metadata_cache, series};
@@ -892,8 +863,8 @@ async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
     metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
         .await
         .unwrap();
-    // Auto-expand asks for the neighbors' details on the way; nothing
-    // here reaches the network.
+    // Auto-expand asks for the neighbors' details. Nothing here reaches
+    // the network.
     unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
 
     post_processing::run_once(&fx.state).await;
@@ -934,10 +905,8 @@ async fn stamp_unverifiable(fx: &ImportFixture, reason: &str, file_count: usize)
     .unwrap();
 }
 
-/// A magnet whose metadata took longer than the sweep waits for. The
-/// sweep's "no metadata within the grace period" was stored like any
-/// verdict, the import judges only a grab nobody has judged, and so
-/// the files were never looked at: another show's episode was imported.
+/// A magnet whose metadata outlasted the sweep's wait. That "no metadata"
+/// outcome is not a verdict, so the import still judges the files.
 #[tokio::test]
 async fn a_grab_the_sweep_gave_up_on_is_judged_when_its_files_are_there() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1007,15 +976,14 @@ async fn mark_first_season(fx: &ImportFixture) {
         .unwrap();
 }
 
-/// A season 2 release grabbed for the first season (a pack, and a lone
-/// file). `S02E01` was read as episode 1 of the series the grab named
-/// and replaced the first season's own episode 1.
+/// A season 2 release grabbed for a first season (a pack, and a lone
+/// file): `S02E01` is not its episode 1.
 #[tokio::test]
 async fn a_later_seasons_files_never_land_on_a_first_seasons_episodes() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let pack = [
-        "[Judas] Show Title - S02E01.mkv",
-        "[Judas] Show Title - S02E02.mkv",
+        "[Group] Show Title - S02E01.mkv",
+        "[Group] Show Title - S02E02.mkv",
     ];
     for (hash, files, batch) in [
         ("seasontwopack", &pack[..], true),
@@ -1024,7 +992,7 @@ async fn a_later_seasons_files_never_land_on_a_first_seasons_episodes() {
         let episodes: Vec<i32> = (1..=files.len() as i32).collect();
         let fx = seed_import_fixture(
             hash,
-            "[Judas] Show Title (Season 2)",
+            "[Group] Show Title (Season 2)",
             &episodes,
             batch,
             files,
@@ -1049,15 +1017,15 @@ async fn a_later_seasons_files_never_land_on_a_first_seasons_episodes() {
     }
 }
 
-/// A series that may be a later season (its offset is not worked out
-/// yet) reads a tag within its season, as before.
+/// A series that may be a later season (offset not worked out yet) reads
+/// a tag within its season.
 #[tokio::test]
 async fn a_tag_still_counts_within_its_season_for_a_series_that_may_be_a_sequel() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let files = ["[Judas] Show Title - S02E01.mkv"];
+    let files = ["[Group] Show Title - S02E01.mkv"];
     let fx = seed_import_fixture(
         "maybesequel",
-        "[Judas] Show Title - S02E01",
+        "[Group] Show Title - S02E01",
         &[1],
         false,
         &files,
@@ -1071,11 +1039,9 @@ async fn a_tag_still_counts_within_its_season_for_a_series_that_may_be_a_sequel(
     assert_eq!(landed(&fx), vec!["Show Title - S01E01.mkv".to_string()]);
 }
 
-/// Made in Abyss: Retsujitsu no Ougonkyou is the show's second season,
-/// and the one entry before it on AniList is a film. Nothing in its
-/// names says season 2, and its offset is 0, since that counts TV
-/// seasons. It was taken for a first season, and its own release was
-/// skipped until the grab stalled and the release was blocklisted.
+/// Made in Abyss: Retsujitsu no Ougonkyou is season 2, after a film. Its
+/// names don't say so and its offset (TV seasons only) is 0, but its
+/// PREQUEL or its TVDB place keeps it from reading as a first season.
 #[tokio::test]
 async fn a_season_that_follows_a_film_keeps_its_own_season_tag() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1118,8 +1084,8 @@ async fn a_season_that_follows_a_film_keeps_its_own_season_tag() {
     post_processing::run_once(&fx.state).await;
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
 
-    // With neither it is a first season, and the file is left, which the
-    // log says once and not on every tick.
+    // With neither it is a first season, and the file is left, logged
+    // once rather than every tick.
     let fx = grabbed("nothingbefore").await;
     post_processing::run_once(&fx.state).await;
     post_processing::run_once(&fx.state).await;
@@ -1133,10 +1099,8 @@ async fn a_season_that_follows_a_film_keeps_its_own_season_tag() {
     assert_eq!(said, 1);
 }
 
-/// What a pack holds of another season is left in the download folder,
-/// and the download is all there is of it. The import counted as whole,
-/// and the torrent was deleted with those files in it: at once in move
-/// mode, otherwise once it had seeded.
+/// Another season's files are left in the download folder, their only
+/// copy, so the import is partial and the torrent stays.
 #[tokio::test]
 async fn a_pack_with_another_seasons_files_keeps_its_download() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1210,11 +1174,9 @@ async fn a_pack_holding_the_next_seasons_run_outlives_its_seeding() {
 
 // ── Which release the file came from ─────────────────────────────────
 
-/// `[G] Show - 01` and its `01v2` downloading side by side, which RSS
-/// allows on purpose. The first to finish was the `v1`, and the import
-/// completed the episode's newest grab, the `v2`'s: nothing said which
-/// release the file was, and the `v2`, whose group it then could not
-/// tell from the file's, was refused as no upgrade and blocklisted.
+/// `[G] Show - 01` and its `01v2` downloading side by side (RSS allows
+/// it). The `v1` lands first and completes its own rows, not the newest
+/// grab's, so the `v2` is still judged against the right release.
 #[tokio::test]
 async fn a_v2_replaces_the_v1_that_finished_first() {
     use crate::models::{episode_tags, grabbed_torrents};
@@ -1351,10 +1313,9 @@ async fn a_failed_grab_gives_the_tag_back_to_a_file_that_landed_meanwhile() {
     );
 }
 
-/// A pack picked in the file picker writes no row for an episode with a
-/// file on disk, so nothing named the release the new file came from.
-/// The one row naming the file was the replaced one's, and Reclassify
-/// and Undo tagged a Blu-ray file as the web release it had replaced.
+/// A picker pack writes no grab-time row for an episode with a file on
+/// disk. The import still records the new file's release, so Reclassify
+/// and Undo don't tag it as the release it replaced.
 #[tokio::test]
 async fn a_picked_packs_file_is_the_packs_and_not_the_one_it_replaced() {
     use crate::models::episode_tags;
@@ -1477,30 +1438,29 @@ async fn a_file_is_named_after_the_release_that_is_on_disk_now() {
 
 // ── Samples ──────────────────────────────────────────────────────────
 
-/// A release that ships a sample beside its episode. Two videos made
-/// even a one-episode grab a pack, both names read as the same episode,
-/// and the tie failed the grab and blocklisted the release.
+/// A sample beside the episode is left out, or the two would tie on one
+/// slot and fail the grab.
 #[tokio::test]
 async fn a_sample_beside_the_episode_is_left_out_of_the_import() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     for (hash, sample) in [
         (
             "samplefolder",
-            "Sample/[Okay-Subs] Show Title - 02 (BD 1080p).sample.mkv",
+            "Sample/[Group] Show Title - 02 (BD 1080p).sample.mkv",
         ),
         (
             "samplename",
-            "[Okay-Subs] Show Title - 02 (BD 1080p)-sample.mkv",
+            "[Group] Show Title - 02 (BD 1080p)-sample.mkv",
         ),
         (
             "samplefolderonly",
-            "Sample/[Okay-Subs] Show Title - 02 (BD 1080p).mkv",
+            "Sample/[Group] Show Title - 02 (BD 1080p).mkv",
         ),
     ] {
-        let files = ["[Okay-Subs] Show Title - 02 (BD 1080p).mkv", sample];
+        let files = ["[Group] Show Title - 02 (BD 1080p).mkv", sample];
         let fx = seed_import_fixture(
             hash,
-            "[Okay-Subs] Show Title - 02 (BD 1080p)",
+            "[Group] Show Title - 02 (BD 1080p)",
             &[2],
             false,
             &files,
@@ -1543,10 +1503,9 @@ async fn a_lone_file_named_sample_still_imports() {
 
 // ── A file that is in the library already ────────────────────────────
 
-/// The same release grabbed again while its file is still in the
-/// library (a hard link of the download). The import took the library
-/// file for an old one to replace: it went to the recycle bin as a
-/// "deleted" episode and the same file was linked in again.
+/// The same release grabbed again while its file (a hard link of the
+/// download) is still in the library: no upgrade of itself, so nothing
+/// is recycled.
 #[tokio::test]
 async fn a_file_the_library_already_holds_is_not_upgraded_over_itself() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1592,17 +1551,16 @@ async fn a_file_the_library_already_holds_is_not_upgraded_over_itself() {
 
 // ── A special grabbed from an episode's row ──────────────────────────
 
-/// `Show - OVA` picked from episode 3's interactive list. The grab
-/// took episode 3's tag row over, the OVA was filed under Specials, and
-/// the cleanup of "rows a special never fills" then deleted the row:
-/// episode 3's file was still on disk with no quality left.
+/// `Show - OVA` picked from episode 3's list takes episode 3's tag row
+/// over. Filed under Specials, it clears only its own rows, so episode 3's
+/// file keeps its row.
 #[tokio::test]
 async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back() {
     use crate::models::episode_tags;
     use crate::services::source;
 
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let ova = "[SubsPlease] Show Title - OVA (1080p) [BH10K001].mkv";
+    let ova = "[A] Show Title - OVA (1080p) [BH10K001].mkv";
     let fx = seed_import_fixture("ovafromrow", ova, &[3], false, &[ova]).await;
     write_sources(&fx, &[ova]);
     sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
@@ -1612,9 +1570,9 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
         .unwrap();
     // Episode 3 as an earlier import left it.
     write_library_episode(&fx, 3);
-    let own = "[ASW] Show Title - 03 [1080p HEVC][BH10D003].mkv";
+    let own = "[B] Show Title - 03 [1080p HEVC][BH10D003].mkv";
     let class = source::classify_release_sync(own, Some("1080p"));
-    episode_tags::record_grab(&fx.db, fx.series_id, 3, &class, own, "ASW", 13, false)
+    episode_tags::record_grab(&fx.db, fx.series_id, 3, &class, own, "B", 13, false)
         .await
         .unwrap();
     episode_tags::mark_completed(&fx.db, fx.series_id, &[3])
@@ -1631,18 +1589,9 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
     .unwrap();
     // The grab-time write of the interactive grab.
     let ova_class = source::classify_release_sync(ova, Some("1080p"));
-    episode_tags::record_grab(
-        &fx.db,
-        fx.series_id,
-        3,
-        &ova_class,
-        ova,
-        "SubsPlease",
-        13,
-        false,
-    )
-    .await
-    .unwrap();
+    episode_tags::record_grab(&fx.db, fx.series_id, 3, &ova_class, ova, "A", 13, false)
+        .await
+        .unwrap();
 
     post_processing::run_once(&fx.state).await;
 
@@ -1678,9 +1627,8 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
             (ova.to_string(), "removed".to_string()),
         ]
     );
-    // Nor is the special's grab the episode's any more. Found by its
-    // list, it was what a later upgrade of episode 3 replaced, and its
-    // torrent was taken out of the client.
+    // The special's grab no longer lists the episode, or a later upgrade
+    // of episode 3 would remove its torrent.
     let of_episode_3 =
         crate::models::grabbed_torrents::find_imported_for_episode(&fx.db, fx.series_id, 3)
             .await
@@ -1698,7 +1646,7 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
     use post_processing::ReleaseNames;
 
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let ova = "[SubsPlease] Show Title - OVA (1080p) [BH10K001].mkv";
+    let ova = "[A] Show Title - OVA (1080p) [BH10K001].mkv";
     let fx = seed_import_fixture("ovanolist", ova, &[], false, &[]).await;
     grabbed_torrents::mark_imported(&fx.db, fx.grab_id)
         .await

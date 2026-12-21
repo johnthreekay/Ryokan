@@ -1,11 +1,6 @@
-//! Library CRUD handlers: add/remove series, set folder/monitoring/upgrades,
-//! per-series search overrides, episode manual-override, list media folders,
-//! and the MAL-fallback reconciliation endpoint.
-//!
-//! Split out of `handlers::library::mod` — these handlers all mutate the
-//! `series`/`episode_tags` tables (or inspect the media root) and share the
-//! same request flow shape: form-extract → validate → DB write → log → JSON
-//! response.
+//! Library CRUD handlers: add and remove series, set folder, monitoring and
+//! upgrades, per-series search overrides, episode manual overrides,
+//! reclassify, and refresh.
 
 use askama::Template;
 use axum::{
@@ -24,13 +19,10 @@ use crate::services::{
     own_season,
 };
 
-/// Per-episode monitor button — used as both an in-loop include in
-/// `templates/series.html` (the parent loop provides `ep`) and as the
-/// standalone HTMX swap response from `set_episode_monitoring`. The two
-/// contexts share field names (`ep.number` / `ep.monitored`) so the
-/// same partial template compiles in both call sites without
-/// divergence. The button names no series: the page's click listener
-/// sends the series id.
+/// Per-episode monitor button: included in `templates/series.html`'s loop
+/// and returned alone by `set_episode_monitoring`, so both use the field
+/// names `ep.number` / `ep.monitored`. The page's click listener sends the
+/// series id.
 #[derive(Template)]
 #[template(path = "partials/series/episode_monitor_button.html")]
 struct EpisodeMonitorButtonPartial {
@@ -42,12 +34,8 @@ struct EpisodeMonitorButtonContext {
     monitored: bool,
 }
 
-/// Inline save-status pill returned by `set_search_overrides` and any
-/// future series-page "POST a value, show a status pill" handler that
-/// fits the same shape. Issue #166 — replaces the JS-driven status
-/// label that lived at `static/js/series_config.js::saveSeriesSearchOverrides`.
-/// `ok=true` renders the success variant (CSS auto-fades after 2s);
-/// `ok=false` renders the message inline so the failure stays visible.
+/// Inline save-status pill. `ok=true` fades out after 2 s (CSS);
+/// `ok=false` keeps the message visible.
 #[derive(Template)]
 #[template(path = "partials/series/save_status_pill.html")]
 struct SaveStatusPillPartial {
@@ -55,7 +43,7 @@ struct SaveStatusPillPartial {
     message: String,
 }
 
-/// #303 — The Episode numbering hint, re-sent out of band after a save.
+/// The Episode numbering hint, re-sent out of band after a save.
 #[derive(Template)]
 #[template(path = "partials/series/numbering_hint.html")]
 struct NumberingHintPartial {
@@ -95,11 +83,10 @@ pub async fn add_series(
     State(state): State<AppState>,
     Json(form): Json<AddSeriesForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    // The monitor choice is checked before anything is written. A
-    // misspelled mode used to be read as Future Episodes and pinned,
-    // and "sync" with no account linked (the pickers disable that row,
-    // but the account can be unlinked after the page was drawn) left a
-    // new series at `none` for good with nothing said.
+    // Check the choice before anything is written: an unknown mode is
+    // refused, and so is "sync" with no account linked (it can be
+    // unlinked after the page was drawn), which would leave the series at
+    // `none` for good.
     if let Some(choice) = form
         .monitor_mode
         .as_deref()
@@ -125,9 +112,8 @@ pub async fn add_series(
         }
     }
     let write_failed = |e: String| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e);
-    // An add that names only an id finds the series already there
-    // without asking a provider, and then nothing about it is new: no
-    // row to write and no metadata to fetch again.
+    // An add by id that finds the series already there asks no provider
+    // and writes nothing.
     let mut already_there = false;
     let added = match form
         .body()
@@ -165,25 +151,19 @@ pub async fn add_series(
                 .await;
     }
 
-    // The Add New dialog's monitor choice, in the request that adds
-    // the series: the page used to add first and ask afterwards, which
-    // left a series in the library, in a mode nobody chose, whenever
-    // the dialog was abandoned. It is written before the hydration
-    // starts, because the metadata task reads the mode when it is done
-    // (`library_add::start_hydration`). A failure here is reported
-    // after the hydration has started: the row exists either way.
+    // The Add New dialog's monitor choice, written before the hydration
+    // starts because the metadata task reads the mode when it is done
+    // (`library_add::start_hydration`). A failure is reported after the
+    // hydration has started: the row exists either way.
     let choice = form
         .monitor_mode
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty());
     //
-    // Only for a series this request created. One that was already
-    // here keeps its mode: an add is not a mode change (that is
-    // `POST /api/library/monitoring`). Applied to an existing series,
-    // a script posting its whole list with a mode on every run reset
-    // each series' mode, pinned it, and with "auto-grab on add" started
-    // a search of the whole series each time.
+    // Only for a series this request created: an add is not a mode
+    // change. A script posting its whole list on every run would
+    // otherwise re-pin each series and search it again.
     let chosen = match choice.filter(|_| added.created) {
         Some(choice) => {
             Some(apply_monitor_choice(&state, id, choice, ChoiceOrigin::NewSeries).await)
@@ -194,9 +174,8 @@ pub async fn add_series(
     let tracked = series::get_by_id(&state.db, id).await.ok().flatten();
     if let Some(tracked) = tracked.as_ref().filter(|_| !already_there) {
         let hydrated = library_add::start_hydration_tracked(&state, tracked);
-        // The add's search (and for the sync choice the list pass
-        // before it) waits for the hydration: what is monitored is
-        // only known once the episode count and the air dates are.
+        // The search (and the sync choice's list pass) waits for the
+        // hydration: what is monitored depends on the count and air dates.
         if added.created && matches!(chosen, Some(Ok(_))) {
             follow_new_series(
                 &state,
@@ -207,14 +186,11 @@ pub async fn add_series(
         }
     }
 
-    // The row exists by now, so a mode that could not be saved is a
-    // warning on an add that happened, not a failed add: answered as
-    // an error it read "Series not added" over a series that was.
+    // The row exists, so a mode that failed to save is a warning, not a
+    // failed add.
     let mut warning: Option<String> = None;
-    // With no choice written, a new series gets its default mode's
-    // rows. A series that was already here keeps the rows it has: an
-    // add is not a mode change, and rebuilding them undid every
-    // episode the user had set by hand.
+    // With no choice written, a new series gets its default mode's rows.
+    // An existing series keeps its rows, hand-set episodes included.
     let rows_as_they_stand = async {
         match tracked.as_ref() {
             Some(tracked) if !added.created => {
@@ -240,8 +216,7 @@ pub async fn add_series(
         "ok": true,
         "id": id,
         "created": added.created,
-        // What the row is, for a caller that named only an id. A series
-        // held under MyAnimeList alone has no AniList id to show.
+        // For a caller that named only an id. A MAL-only series has none.
         "anilist_id": tracked.as_ref().map(|t| t.anilist_id).filter(|id| *id > 0),
         "mal_id": tracked.as_ref().and_then(|t| t.mal_id).filter(|id| *id > 0),
         "title": tracked.as_ref().map(|t| t.title.as_str()),
@@ -249,8 +224,7 @@ pub async fn add_series(
         "monitor_mode": monitor.as_ref().map(|m| m.mode.as_str()).unwrap_or("future"),
         "monitored_count": monitor.as_ref().map(|m| m.monitored_count).unwrap_or(0),
         "total_count": monitor.as_ref().map(|m| m.total_count).unwrap_or(0),
-        // False only for an add by id that found the series there:
-        // nothing was fetched for it.
+        // False for an add by id that found the series already there.
         "hydrating": !already_there
     })))
 }
@@ -278,8 +252,8 @@ pub async fn library_contains(
     if query.anilist_id.is_none() && query.mal_id.is_none() {
         return Err(bad_request("Send anilist_id or mal_id."));
     }
-    // The stored AniList id of a series held under MyAnimeList alone is
-    // a negative number of Ryokan's own. A caller asks by `mal_id`.
+    // A negative AniList id is Ryokan's own sentinel for a MAL-only
+    // series; callers ask by `mal_id` instead.
     if query.anilist_id.is_some_and(|id| id <= 0) || query.mal_id.is_some_and(|id| id <= 0) {
         return Err(bad_request("An id is a number above 0."));
     }
@@ -343,8 +317,7 @@ pub async fn library_list(
                 let has = counts.of(&s);
                 LibraryEntry {
                     id: s.id,
-                    // Below zero is Ryokan's own number for a series
-                    // AniList doesn't have.
+                    // Below zero is the MAL-only sentinel.
                     anilist_id: Some(s.anilist_id).filter(|id| *id > 0),
                     mal_id: s.mal_id.filter(|id| *id > 0),
                     title: s.title,
@@ -431,26 +404,15 @@ pub async fn remove_series(
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
     let series_id = form.id;
     let delete_files = form.delete_files.unwrap_or(true);
-    // Captured now, written only after the row is gone: an exclusion
-    // for a series that stayed in the library would be wrong.
+    // Read now, written only once the row is gone.
     let exclusion = if form.add_exclusion.unwrap_or(false) {
         sync_exclusion_snapshot(&state.db, series_id).await
     } else {
         None
     };
 
-    // Centralised error exit for this handler. Before the rss_seen fix,
-    // any failure here (FK violations, stale grabbed_torrents, qBit
-    // misconfiguration) returned a plain-text 500 body that the JS in
-    // series.html silently swallowed, leaving the user staring at a
-    // generic "Error" on the button with nothing in the logs tab. This
-    // helper:
-    //   1. Writes a LogCategory::Library error row so the failure shows
-    //      up in the app's own logs view, not just the devtools network
-    //      tab.
-    //   2. Returns a JSON body `{ok:false, stage, message}` so the
-    //      frontend can display the real reason without having to
-    //      special-case content types.
+    // Every failure is logged and answered as JSON
+    // `{ok:false, stage, message}` the page can show.
     async fn fail_with(
         db: &sqlx::SqlitePool,
         series_id: i64,
@@ -474,20 +436,14 @@ pub async fn remove_series(
         )
     }
 
-    // Look up the series row up front so we have folder_name to delete on
-    // disk and a useful title for the log line. A missing row isn't fatal
-    // — the DB delete below is idempotent — but we have no folder/torrent
-    // cleanup work to do in that case.
+    // For the folder and the log's title. A missing row is not an error
+    // (the delete is idempotent); there is just nothing to clean up.
     let tracked = match series::get_by_id(&state.db, series_id).await {
         Ok(t) => t,
         Err(e) => return Err(fail_with(&state.db, series_id, "lookup", e.to_string()).await),
     };
 
-    // Filesystem + torrent cleanup is shared with `bulk::delete_one_series`
-    // via the `cleanup_series_files` helper. Both paths went out of sync
-    // before — bulk silently bypassed the canonicalize+starts_with
-    // traversal guard and the issue-#28 PT seed-rule check (PR #164
-    // review). Single-helper keeps them in lockstep.
+    // Shared with bulk delete (`cleanup_series_files`).
     let cleanup_report: Option<super::cleanup::SeriesCleanupReport> = if delete_files
         && let Some(ref tracked) = tracked
     {
@@ -519,8 +475,6 @@ pub async fn remove_series(
         None
     };
 
-    // Pull report fields back out for the response/log shape; using
-    // defaults when delete_files=false or `tracked` was None.
     let torrents_removed = cleanup_report
         .as_ref()
         .map(|r| r.torrents_removed)
@@ -542,9 +496,7 @@ pub async fn remove_series(
         .map(|r| r.jellyfin_status)
         .unwrap_or("skipped");
 
-    // Remove the DB tracking rows. This is the irreversible step, so
-    // do it last — if filesystem cleanup blew up the operator can
-    // still inspect the half-cleaned state via the Library page.
+    // The irreversible step, last.
     if let Err(e) = super::cleanup::remove_series_row(&state, series_id, delete_files).await {
         return Err(fail_with(&state.db, series_id, "delete_series", e.to_string()).await);
     }
@@ -552,7 +504,6 @@ pub async fn remove_series(
         record_sync_exclusion(&state.db, snapshot).await;
     }
 
-    // Scrub user-controlled strings for the log line.
     let series_label = tracked
         .as_ref()
         .map(|t| crate::handlers::auth::sanitize_for_log(&t.title))
@@ -580,9 +531,8 @@ pub async fn remove_series(
         },
         jellyfin_status,
     );
-    // The row goes even when the cleanup did not finish (the user asked
-    // for the removal), so what stayed behind has to be findable: a
-    // warn line here, and the page's toast from the fields below.
+    // The row goes even after a partial cleanup, so log what stayed
+    // behind (the page's toast reads the fields below).
     if matches!(folder_status, "error" | "refused") || !torrent_failures.is_empty() {
         logger::warn(
             &state.db,
@@ -633,7 +583,6 @@ pub async fn set_folder(
     State(state): State<AppState>,
     Json(form): Json<SetFolderForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    // Validate the folder name before touching the DB or the filesystem.
     let sanitized = crate::services::media::sanitize_folder_name(&form.folder_name);
     if sanitized.is_empty() || sanitized != form.folder_name {
         return Err((
@@ -652,9 +601,8 @@ pub async fn set_folder(
             "Series not found".to_string(),
         ));
     };
-    // Two series naming one folder read each other's files, and a
-    // delete or an upgrade of one then recycles the other's episodes:
-    // what `series::upsert` picks a unique folder to prevent.
+    // Two series in one folder read each other's files, and deleting or
+    // upgrading one recycles the other's episodes.
     if let Some(other) = series::other_series_in_folder(&state.db, form.series_id, &sanitized)
         .await
         .map_err(db_error)?
@@ -665,38 +613,26 @@ pub async fn set_folder(
         ));
     }
 
-    // Another folder is not another mode: only the episodes that are in
-    // one folder and not in the other are decided again
-    // (`monitoring::folder_changed`).
+    // Not a mode change: only episodes on disk in one folder and not the
+    // other are decided again (`monitoring::folder_changed`).
     let before = monitoring_service::episodes_on_disk(&state.db, &row).await;
     series::update_folder(&state.db, form.series_id, &sanitized)
         .await
         .map_err(db_error)?;
     let _ = monitoring_service::folder_changed(&state.db, form.series_id, &before).await;
-    // Plex's file lists the folder's episode files: the new folder's now.
+    // `.plexmatch` lists the folder's episode files.
     crate::services::plexmatch::sync_series(&state.db, form.series_id).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
-/// Refresh and scan, from the series page's toolbar (Sonarr's "Refresh &
-/// Scan"): everything the periodic tasks would do for this one series,
-/// now. Its metadata is fetched again instead of waiting for the 12-hour
-/// sweep, its upcoming air dates are stamped, and any file in its folder
-/// with no quality tag yet is classified. The page reloads afterwards,
-/// and that reload is what reads the folder itself again.
+/// Refresh and scan (Sonarr's "Refresh & Scan"): fetch the series'
+/// metadata again, stamp its air dates, and classify untagged files.
 ///
-/// The answer covers the metadata and the air dates, which is what the
-/// reload shows. The classify scan is started and left to finish by
-/// itself: it waits its turn behind post-processing (`POST_PROC_LOCK`,
-/// held for a whole import, multi-gigabyte copies and all), and a
-/// request that waited with it outlasted a reverse proxy's read timeout,
-/// so a refresh that had worked reached the browser as a 504.
-///
-/// The metadata and air dates run in their own task that the handler
-/// waits for, so a tab closed mid-refresh does not cut the metadata
-/// write between its steps. A failed metadata fetch is the answer's
-/// error (502, the providers' own message); the scan runs either way,
-/// since the two halves do not depend on each other.
+/// The classify scan is started, not awaited: it queues behind
+/// `POST_PROC_LOCK`, held for a whole import, and waiting would outlast a
+/// reverse proxy's timeout. The metadata and air dates run in their own
+/// awaited task, so a closed tab doesn't cut the write. A failed fetch is
+/// a 502 with the providers' message.
 #[utoipa::path(
     post,
     path = "/api/library/refresh",
@@ -723,20 +659,18 @@ pub async fn refresh_series(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// One series refreshed, for [`refresh_series`] and for the library's
-/// Refresh selected (`bulk::bulk_refresh`): the classify scan started,
-/// the metadata and air dates fetched and waited for, then the files the
-/// media server reads written again where they changed
-/// (`post_processing::refresh_series_sidecars`; the 12-hour sweep and
-/// the library's Refresh all do not). The error is the status and
-/// message `refresh_series` answers with.
+/// One series refreshed, for [`refresh_series`] and the library's Refresh
+/// selected: the scan started, metadata and air dates awaited, then the
+/// media-server files rewritten where they changed
+/// (`post_processing::refresh_series_sidecars`, which the 12-hour sweep
+/// doesn't do).
 pub(super) async fn refresh_one_series(
     state: &AppState,
     tracked: series::Series,
 ) -> Result<(), (StatusCode, String)> {
     let series_id = tracked.id;
     let title = tracked.title.clone();
-    // The scan, on its own: see the doc comment.
+    // Not awaited (see `refresh_series`).
     let scan_state = state.clone();
     let scan_series_id = tracked.id;
     let scan_title = tracked.title.clone();
@@ -767,9 +701,7 @@ pub(super) async fn refresh_one_series(
         let metadata = metadata_sync::refresh_series_metadata(db, &tracked, force_fallback).await;
         match &metadata {
             Ok(detail) => {
-                // Filed under the provider that answered, as the
-                // periodic sweep files it: a refresh served by the MAL
-                // fallback is not an AniList line.
+                // Logged under the provider that answered.
                 logger::info(
                     db,
                     metadata_sync::provider_category_for_detail(&tracked, detail),
@@ -780,14 +712,10 @@ pub(super) async fn refresh_one_series(
                     ),
                 )
                 .await;
-                // The relations were just read again: a Future Seasons
-                // series may have a sequel listed now. A no-op for
-                // every other mode. Not waited for: the check takes
-                // `CHAIN_REFRESH_LOCK` and asks AniList about each
-                // stale chain entry, and while the 12-hour sweep holds
-                // that lock for every series this request sat behind
-                // it for minutes (the classify scan below is started
-                // and not awaited for the same reason).
+                // Fresh relations may list a sequel for a Future
+                // Seasons series (a no-op for other modes). Not awaited:
+                // the check takes `CHAIN_REFRESH_LOCK`, which the 12-hour
+                // sweep can hold for minutes.
                 let check_state = task_state.clone();
                 let checked_id = tracked.id;
                 tokio::spawn(async move {
@@ -804,12 +732,10 @@ pub(super) async fn refresh_one_series(
                 .await;
             }
         }
-        // Air dates are AniList's alone; a series added through the MAL
-        // fallback has none to stamp, and a failure here only delays
-        // the calendar until the next `airing_refresh` tick. Not while
-        // AniList has asked for a pause: the metadata step above then
-        // sent nothing, and a request here would be the one that
-        // extends the pause for every other caller.
+        // Air dates are AniList's alone; a failure only delays the
+        // calendar until the next `airing_refresh`. Skipped during an
+        // AniList cooldown, where a request would extend the pause for
+        // every caller.
         if crate::services::anilist::anilist_cooldown_active() {
             return metadata.map(|_| ());
         }
@@ -833,10 +759,9 @@ pub(super) async fn refresh_one_series(
         )
     })?;
 
-    // The files the media server reads the series by, written again
-    // from what is known now, whether or not the providers answered:
-    // a show already in the library otherwise keeps what an older
-    // version wrote until its next import. Never the refresh's failure.
+    // Rewritten whether or not the providers answered, or a series keeps
+    // what an older version wrote until its next import. A failure here
+    // doesn't fail the refresh.
     if let Err(e) =
         crate::services::post_processing::refresh_series_sidecars(state, series_id).await
     {
@@ -858,25 +783,20 @@ pub(super) async fn refresh_one_series(
     Ok(())
 }
 
-/// Sentinel value a monitor picker sends for "Sync from AL/MAL"
-/// (`models::monitoring::SYNC_CHOICE`). Clears the manual-override
-/// flag without touching `monitor_mode`, then a full watch-list pass
-/// is started in the background (`external_sync::sync_after_choice`)
-/// and writes the mode the list's status maps to. The mode is not
-/// flipped here because the status is only known once the list has
-/// been fetched.
+/// The value a monitor picker sends for "Sync from AL/MAL". Clears the
+/// manual override and leaves `monitor_mode` for the background
+/// watch-list pass (`external_sync::sync_after_choice`) to set, since the
+/// status is only known once the list is fetched.
 pub(crate) const MONITOR_MODE_SYNC_SENTINEL: &str = monitoring::SYNC_CHOICE;
 
-/// The answer to a monitor choice that is none of the pickers'. It used
-/// to be saved as Future Episodes, pinned.
+/// The answer to a monitor choice that is none of the pickers'.
 const UNKNOWN_MONITOR_MODE: &str = "Unknown monitor mode.";
 
 /// Where a monitor choice came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChoiceOrigin {
-    /// A picker on a series that was already in the library.
-    /// `auto_grab` asks for a search of the monitored episodes
-    /// afterwards (`SetMonitoringForm.auto_grab`).
+    /// A picker on a series already in the library. `auto_grab` asks for
+    /// a search of the monitored episodes afterwards.
     Change { auto_grab: bool },
     /// The Add New dialog, for a row this request created.
     NewSeries,
@@ -906,25 +826,20 @@ async fn search_follows_choice(state: &AppState, auto_grab: bool) -> bool {
     (auto_grab && auto_grab_on_add) || search_on_change
 }
 
-/// One monitor picker choice applied to one series, with everything
-/// that follows from it. Shared by `set_monitoring` (the series page's
-/// menu) and `add_series` (the Add New dialog), so the two cannot
-/// drift. The bulk dialog goes through `apply_monitor_mode` below,
-/// which writes the same rows and never searches.
+/// One monitor picker choice applied to one series, with what follows
+/// from it: the one write for `set_monitoring` and `add_series`. The bulk
+/// dialog uses `apply_monitor_mode`, which writes the same rows and never
+/// searches.
 ///
-/// - `sync`: the override is cleared and a full watch-list pass
-///   starts in the background. On a series already in the library the
-///   mode stays what it was until the list answers. On a new series it
-///   starts at `none` (the mode a series that is not on the list ends
-///   up with, as `detect_removals` leaves one that left it), and once
-///   the list has been applied a search runs if it left anything
+/// - `sync`: the override is cleared and a watch-list pass starts in the
+///   background. An existing series keeps its mode until the list
+///   answers; a new one starts at `none` (what a series off the list
+///   ends up with) and is searched once the list leaves anything
 ///   monitored.
-/// - a mode: written with the override set in one UPDATE, so a
-///   partial failure can't leave "new mode without pin", which the
-///   next sync tick would overwrite. Then the search (see below), and
-///   for Future Seasons on a series that was already here the sequel
-///   check. A new series gets that check from its hydration task,
-///   once its relations are cached.
+/// - a mode: written with the override in one UPDATE, so a partial
+///   failure can't leave a mode without its pin for the next sync to
+///   overwrite. Then the search, and for Future Seasons on an existing
+///   series the sequel check (a new one gets it from its hydration).
 pub(crate) async fn apply_monitor_choice(
     state: &AppState,
     series_id: i64,
@@ -946,8 +861,7 @@ pub(crate) async fn apply_monitor_choice(
             .await
             .map_err(service_error)?
         } else {
-            // The mode stays what it was until the list answers, so
-            // the rows stay too: only the pin goes.
+            // Only the pin goes; mode and rows wait for the list.
             series::update_monitor_mode_manual_override(&state.db, series_id, false)
                 .await
                 .map_err(db_error)?;
@@ -979,8 +893,8 @@ pub(crate) async fn apply_monitor_choice(
     let Some(mode) = monitoring::MonitorMode::known(choice) else {
         return Err((StatusCode::BAD_REQUEST, UNKNOWN_MONITOR_MODE.to_string()));
     };
-    // The mode, the pin and the rows in one step: two choices made at
-    // once used to leave one's mode over the other's rows.
+    // Mode, pin and rows in one step, or two choices at once can leave
+    // one's mode over the other's rows.
     let summary = monitoring_service::set_mode(&state.db, series_id, mode, Some(true))
         .await
         .map_err(service_error)?;
@@ -998,37 +912,20 @@ pub(crate) async fn apply_monitor_choice(
     )
     .await;
 
-    // Auto-grab monitored episodes when either:
-    //   1. The caller asked for it (the add flow does this once to
-    //      seed the library), gated on `config.auto_grab_on_add`; or
-    //   2. `config.search_on_monitoring_change` is on (v1.3.0 opt-in
-    //      flag). This fires on every monitoring change so users who
-    //      flip `none → all` get an immediate delta-search without
-    //      needing to click an extra button.
+    // Search the monitored episodes when asked for (`auto_grab_on_add`)
+    // or when `search_on_monitoring_change` is on; never with nothing
+    // monitored or no download client. The search takes only monitored
+    // missing episodes, so narrowing a mode searches nothing.
     //
-    // Either trigger bails when nothing is monitored (`none`, Future
-    // Seasons) or when no download client is configured.
-    // `auto_search_series` internally walks only monitored-and-missing
-    // episodes, so narrowing transitions (`all → missing`) are a
-    // natural no-op.
-    //
-    // Not for a new series: its count and air dates are not here yet
-    // (this runs before the hydration starts), so `monitored_count`
-    // is whatever the search result's card happened to carry. An
-    // airing show's card has no episode count, and Missing Episodes
-    // needs air dates: both came to zero and the add's search never
-    // ran. `follow_new_series` runs it once the hydration is done.
+    // Not for a new series: its count and air dates aren't known yet, so
+    // `follow_new_series` searches after the hydration.
     let auto_grab = match origin {
         ChoiceOrigin::NewSeries => false,
         ChoiceOrigin::Change { auto_grab } => auto_grab,
     };
     if !new_series && summary.monitored_count > 0 && search_follows_choice(state, auto_grab).await {
-        // Only the add flow has metadata hydration in flight, and it
-        // is the caller that passes `auto_grab`. A pure monitoring
-        // toggle on a series already tracked has nothing to wait for,
-        // so it skips the 3s delay and searches at once. Reduces the
-        // "user flips monitoring then closes the tab" race window and
-        // makes the interactive case feel instant.
+        // Only an `auto_grab` caller may have a hydration in flight; a
+        // plain monitoring change searches at once, without the 3 s delay.
         let needs_hydration_delay = auto_grab;
         let state_clone = state.clone();
         tokio::spawn(async move {
@@ -1057,16 +954,11 @@ pub(crate) async fn apply_monitor_choice(
     })
 }
 
-/// What follows the Add New dialog's choice on a series the request
-/// created, once its hydration has finished (`hydrated` is the
-/// metadata task, which ends once the monitor rows are written with the
-/// episode count and air dates in hand): for the sync choice the
-/// watch-list pass that gives the series its mode, then the add's
-/// search of whatever is monitored. It used to be decided at request
-/// time, before any of that was known, which for an airing show under
-/// All Episodes or Missing Episodes meant no search at all. On `dev`
-/// the choice was a second request made seconds after the add, so the
-/// hydration had usually finished first.
+/// What follows the Add New choice on a new series once `hydrated` (the
+/// metadata task, which writes the monitor rows from the count and air
+/// dates) is done: the sync choice's watch-list pass, then the search of
+/// whatever is monitored. Decided earlier, an airing show was never
+/// searched.
 fn follow_new_series(
     state: &AppState,
     series_id: i64,
@@ -1093,26 +985,16 @@ fn follow_new_series(
     });
 }
 
-/// Apply a monitor-mode change to one series + recompute the per-episode
-/// monitoring rows that depend on it. Extracted from `set_monitoring`
-/// (the per-series handler) so `handlers::library::bulk` can reuse the
-/// same write path without duplicating the sentinel-vs-explicit branch.
-///
-/// Returns `Result<(), String>` to fit the bulk-handler aggregation
-/// shape (per-series failures collected into `BulkOutcome.failed`
-/// rather than aborting the batch). The string is user-displayable;
-/// callers may surface it directly in toasts / failure modals.
+/// Apply a monitor mode (or the sync sentinel) to one series and its
+/// rows, with no search. The bulk dialog's write. The error is shown to
+/// the user as is.
 pub(crate) async fn apply_monitor_mode(
     db: &sqlx::SqlitePool,
     series_id: i64,
     mode_str: &str,
 ) -> Result<(), String> {
-    // Preflight existence check. Without this, both the sentinel-
-    // clear and explicit-pin SQL UPDATE paths return Ok(()) for a
-    // non-existent id (sqlite UPDATE-affects-0-rows is not an
-    // error). A stale-tab id from a slow-tab race would silently
-    // land in `BulkOutcome.succeeded` and the user would never see
-    // anything went wrong. Reported by PR #164 review.
+    // An UPDATE of a missing id succeeds, so check first or a stale tab's
+    // id reads as done.
     let exists = series::get_by_id(db, series_id)
         .await
         .map_err(|e| format!("Lookup failed: {e}"))?
@@ -1122,8 +1004,7 @@ pub(crate) async fn apply_monitor_mode(
     }
 
     if mode_str == MONITOR_MODE_SYNC_SENTINEL {
-        // The pin goes and the mode stays until the list answers, so
-        // the rows are left as they are.
+        // Only the pin goes; mode and rows wait for the list.
         series::update_monitor_mode_manual_override(db, series_id, false)
             .await
             .map_err(|e| format!("Failed to clear monitor override: {e}"))?;
@@ -1185,22 +1066,14 @@ pub async fn set_monitoring(
     ))
 }
 
-/// Above this many monitored episodes the HTMX response falls back to
-/// a full refresh rather than carrying the list in a header: browsers
-/// take multi-kilobyte headers fine, but a list that long is unusual
-/// enough that the reload is the honest answer.
+/// Above this many monitored episodes the HTMX response reloads the page
+/// instead of carrying the list in a header.
 const MONITORING_EVENT_MAX_EPISODES: usize = 2000;
 
-/// The HTMX path used to answer with `HX-Refresh: true`, a leftover of
-/// the pre-HTMX `location.reload()`. Nothing about a mode change needs
-/// the reload: what changes on the page is every episode's Yes / No
-/// pill, the "(N monitored)" note, the bookmark button, and the
-/// dropdown, so the response is now an empty 200 with the same
-/// `HX-Trigger: ryokan-monitoring-changed` event the per-episode pill
-/// sends, plus the monitored list (`series_episode_actions.js` applies
-/// it). Numbers, booleans, and the mode slug only, so the header is
-/// ASCII by construction. Non-HTMX callers (`toggleMonitorAll`, which
-/// updates the DOM itself) keep getting the JSON summary.
+/// HTMX: an empty 200 with `HX-Trigger: ryokan-monitoring-changed` and
+/// the monitored list, which `series_episode_actions.js` applies without a
+/// reload. Numbers, booleans and the mode slug only, so the header is
+/// ASCII. Other callers get the JSON summary.
 fn monitoring_response(is_htmx: bool, body: serde_json::Value) -> Response {
     if !is_htmx {
         return Json(body).into_response();
@@ -1265,25 +1138,18 @@ pub async fn set_episode_monitoring(
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // The series' new totals, read back rather than recomputed:
-    // `recompute_series_monitoring` re-applies the mode and would undo
-    // the very toggle that was just made. The page's "(N monitored)"
-    // note and its Monitor-all button follow these without a reload.
-    // The total is the series' episodes, not its rows: under Missing
-    // Episodes an episode has no row until it has aired.
+    // Read back, never recomputed: `recompute_series_monitoring`
+    // re-applies the mode and would undo this toggle. The total is the
+    // series' episodes, not its rows (Missing Episodes has no row for an
+    // unaired episode).
     let summary = monitoring_service::summary(&state.db, form.series_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let total_count = summary.total_count;
     let monitored_count = summary.monitored_count;
     let all_monitored = total_count > 0 && monitored_count >= total_count;
-    // HTMX migration (issue #129) — the per-episode monitor button on
-    // the series detail page is swapped out whole (`outerHTML`, by the
-    // click listener in series_episode_actions.js), so the response
-    // body must be the swapped button HTML. The partial shares the same
-    // template file as the in-loop include so both call sites stay in
-    // sync. JSON-on-non-HTMX path preserves the existing API contract
-    // for any future programmatic caller.
+    // HTMX: the button's HTML, which the click listener swaps in
+    // (`outerHTML`). Otherwise JSON.
     if is_htmx {
         let html = EpisodeMonitorButtonPartial {
             ep: EpisodeMonitorButtonContext {
@@ -1293,10 +1159,8 @@ pub async fn set_episode_monitoring(
         }
         .render()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        // The swap only replaces the button; the rest of the page learns
-        // the new totals from this event (`series_episode_actions.js`).
-        // Numbers and booleans only, so the header is ASCII by
-        // construction (see `episode_delete_trigger` for why).
+        // The rest of the page learns the new totals from this event.
+        // Numbers and booleans only, so the header is ASCII.
         let payload = serde_json::json!({
             "ryokan-monitoring-changed": {
                 "monitored_count": monitored_count,
@@ -1326,8 +1190,8 @@ pub async fn set_episode_monitoring(
     }
 }
 
-/// Toggle the per-series upgrade opt-in. Phase 4 feature — when the user
-/// turns this off for a series, the upgrade scanner skips it entirely.
+/// Toggle the per-series upgrade opt-in. Off, the upgrade sweep skips the
+/// series.
 #[utoipa::path(
     post,
     path = "/api/library/allow-upgrades",
@@ -1358,11 +1222,8 @@ pub async fn set_allow_upgrades(
         "",
     )
     .await;
-    // HTMX checkboxes (#166): the visual state is already what the
-    // user clicked; just acknowledge with empty 200 + `hx-swap="none"`
-    // on the input. The non-HTMX branch returns JSON; note the request
-    // body is form-encoded either way (this is `Form<T>`, so an
-    // `application/json` POST would 415, not reach the JSON branch).
+    // HTMX: an empty 200 (the checkbox already shows the state).
+    // Otherwise JSON; the body is form-encoded either way.
     if is_htmx {
         Ok(StatusCode::OK.into_response())
     } else {
@@ -1375,10 +1236,9 @@ pub async fn set_allow_upgrades(
     }
 }
 
-/// Issue #28 — toggle the per-series PT upgrade opt-in.
-/// Default off; the upgrade sweep won't grab a private-tracker
-/// release as the chosen upgrade for this series unless the
-/// flag is on. Initial grabs and manual searches aren't gated.
+/// Toggle the per-series private-tracker upgrade opt-in (default off).
+/// Off, the upgrade sweep never picks a private-tracker release for the
+/// series. First grabs and manual searches aren't gated.
 #[utoipa::path(
     post,
     path = "/api/library/allow-pt-upgrades",
@@ -1421,9 +1281,9 @@ pub async fn set_allow_pt_upgrades(
     }
 }
 
-/// #23 — Update the per-series search overrides (custom Nyaa tokens +
-/// uploader restriction). Empty strings clear the overrides, which
-/// makes the series fall back to the global `config` defaults.
+/// Save the series Edit dialog: search overrides, aliases, group list,
+/// numbering and the upgrade boxes. An empty string clears an override back to the
+/// global default.
 #[utoipa::path(
     post,
     path = "/api/library/search-overrides",
@@ -1455,9 +1315,7 @@ pub async fn set_search_overrides(
         numbering,
     )
     .await;
-    // The Edit dialog's two upgrade boxes come with the same form. They
-    // were switches that saved as they were flipped, beside fields that
-    // waited for Save: one dialog, two ways of saving.
+    // The upgrade boxes save with the form, like every other field.
     let upgrades = form.upgrades.as_ref().map(|_| {
         (
             form.allow_upgrades.is_some(),
@@ -1503,10 +1361,8 @@ pub async fn set_search_overrides(
             .unwrap_or_default(),
     };
 
-    // HTMX inline-result swap — per templates/CLAUDE.md, always-200
-    // so the partial replaces the status-pill slot regardless of
-    // success/failure. Error pill renders the message instead of
-    // dropping the swap (which would leave a stuck "Saving…" string).
+    // HTMX: always 200 so the pill is swapped on failure too (a dropped
+    // swap leaves "Saving..." stuck).
     if is_htmx {
         if let Err(e) = result {
             let html = SaveStatusPillPartial {
@@ -1586,10 +1442,8 @@ pub async fn set_search_overrides(
     .into_response())
 }
 
-/// Apply (or clear) a user's manual source/resolution override for a single
-/// episode. Phase 4 feature — pins the classification so future re-classifies
-/// (post-download or library scan) won't overwrite it. Passing an empty
-/// `source` clears the override and re-enables automatic re-classification.
+/// Pin (or clear) one episode's source and resolution so no reclassify
+/// overwrites it. An empty `source` clears the pin.
 #[utoipa::path(
     post,
     path = "/api/library/manual-override",
@@ -1610,7 +1464,6 @@ pub async fn set_manual_override(
 ) -> Result<Response, (StatusCode, String)> {
     use crate::services::source::{Resolution, Source, WebKind};
 
-    // Validate + canonicalize the form fields *before* writing.
     let (source_str, resolution_str, web_kind_str) = if form.source.is_empty() {
         (String::new(), String::new(), String::new())
     } else {
@@ -1669,12 +1522,7 @@ pub async fn set_manual_override(
     )
     .await;
 
-    // HTMX path returns empty 200 + `HX-Refresh: true` so htmx triggers
-    // a full `window.location.reload()`. Matches the prior JS behavior
-    // (location.reload() on success in `series_config.js`) without the
-    // imperative fetch wrapper. The override modal is decorative once
-    // the override lands — the row's quality tag re-renders from the
-    // refreshed page state.
+    // HTMX: reload the page to redraw the quality tags.
     if is_htmx {
         return Ok((
             [(
@@ -1697,14 +1545,9 @@ pub async fn set_manual_override(
     .into_response())
 }
 
-/// An override describes a file or a download: the episode needs a tag
-/// row (a grab under way, a file already classified, an earlier pin) or
-/// a file on disk with none yet. With neither the answer is 409.
+/// 409 unless the episode has a tag row or an untagged file on disk.
 /// `episode_tags::set_manual_override` inserts a missing row as
-/// `completed`, which is right for a file the classifier never saw and
-/// made a Missing episode read as downloaded on the series page, the
-/// library card and Wanted. The file is looked for the way
-/// `reclassify_episode_inner` does.
+/// `completed`, which would make a missing episode read as downloaded.
 async fn require_something_to_tag(
     state: &AppState,
     series_id: i64,
@@ -1746,15 +1589,8 @@ async fn require_something_to_tag(
     ))
 }
 
-/// Batch apply manual overrides. The bulk-actions UI on `/library/review`
-/// posts an array of the same shape `set_manual_override` accepts, lets
-/// each row succeed or fail independently, and returns a per-item result
-/// summary so the caller can toast "N of M applied" accurately.
-///
-/// Validation errors on any one item return `ok: false` for that item
-/// without aborting the batch — partial success is the desired semantic
-/// here. For a rollback-on-any-failure semantic, the caller should
-/// check `failed.is_empty()` before treating it as fully applied.
+/// Apply many manual overrides, each succeeding or failing on its own,
+/// with a per-item result.
 #[utoipa::path(
     post,
     path = "/api/library/bulk-manual-override",
@@ -1853,9 +1689,6 @@ pub async fn bulk_manual_override(
         )
         .await;
     } else {
-        // Surface the per-item errors through the logs table so a
-        // partial failure is observable on System → Logs, not only
-        // through the HTTP response body.
         let detail = serde_json::to_string(&failed).unwrap_or_default();
         logger::warn(
             &state.db,
@@ -1879,19 +1712,9 @@ pub async fn bulk_manual_override(
     })))
 }
 
-/// Re-run the full-pipeline classifier against a single episode on demand.
-///
-/// Useful when the user has just edited `group_source_map` or changed a
-/// custom format and wants to see the new verdict without waiting up to
-/// 6 hours for the next `library_classify` sweep. Runs the same
-/// `classify_post_download` + persist path as the sweep, but scoped to
-/// one (series, episode) pair. Respects `manual_override` — returns
-/// 409 if the row is pinned so the caller can decide whether to clear
-/// the override first.
-/// Classify one on-disk episode and persist the tag, the shared core of
-/// the per-episode Reclassify button and the recycle-bin restore path
-/// (a restored file needs its quality tag back; the delete had cleared
-/// it). Errors carry the HTTP status the reclassify endpoint returns.
+/// Classify one on-disk episode and persist the tag, as the classify
+/// sweep does: the Reclassify button and the recycle-bin restore. A
+/// pinned episode is a 409. Errors carry the endpoint's HTTP status.
 pub(crate) async fn reclassify_on_disk_episode(
     state: &AppState,
     series_id: i64,
@@ -1908,10 +1731,8 @@ pub(crate) async fn reclassify_on_disk_episode(
             format!("series {} not found", series_id),
         ))?;
 
-    // Honor user-pinned rows — a re-classify would silently be a no-op
-    // against `manual_override = 1` thanks to the COALESCE guard in
-    // `update_classification`, and that's more confusing than a hard
-    // 409. Caller clears the override first if they want to reclassify.
+    // A pinned row would silently ignore the write (`update_classification`
+    // keeps the override), so refuse it.
     let existing_tags = episode_tags::get_for_series(&state.db, series_id)
         .await
         .unwrap_or_default();
@@ -1966,10 +1787,9 @@ pub(crate) async fn reclassify_on_disk_episode(
         ));
     }
 
-    // Same title as `scan_library_for_unclassified`: the release the
-    // history says this file came from, so the tags stripped from the
-    // library name still feed the filename layer, else the file's own
-    // name. Never another episode's grab (`ReleaseNames::release_of`).
+    // As the scan does: the release this file came from, so the tags
+    // stripped from the library name still count, else the file's name.
+    // Never another episode's grab (`ReleaseNames::release_of`).
     let classify_title = crate::services::post_processing::ReleaseNames::load(&state.db, series_id)
         .await
         .release_of(file)
@@ -1994,11 +1814,8 @@ pub(crate) async fn reclassify_on_disk_episode(
     )
     .await;
 
-    // Persist via the same branching as the post-download / scan paths:
-    // UPDATE when a row exists, UPSERT via record_grab otherwise. One
-    // row per episode the file holds (issue #246); a pinned sibling
-    // episode keeps its override (the requested episode's pin was
-    // refused above).
+    // UPDATE when a row exists, `record_grab` otherwise. One row per
+    // episode the file holds; a pinned sibling episode keeps its pin.
     let file_size = tokio::fs::metadata(&file_path)
         .await
         .map(|m| m.len() as i64)
@@ -2017,10 +1834,6 @@ pub(crate) async fn reclassify_on_disk_episode(
             episode_tags::update_classification(&state.db, series_id, ep, &result)
                 .await
                 .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            // Issue #118 — fire `ClassifierNeedsReview` for the manual
-            // reclassify path (per-episode Reclassify button on the
-            // series page). Same event shape as the sweep + post-
-            // download paths.
             if result.needs_review {
                 let verdict = result.label();
                 crate::services::notifications::emit_classifier_needs_review(
@@ -2048,13 +1861,8 @@ pub(crate) async fn reclassify_on_disk_episode(
             episode_tags::stamp_classification_attempted(&state.db, series_id, ep)
                 .await
                 .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            // `record_grab` hardcodes state='grabbed' for both the tag and
-            // history rows. The file is already on disk (checked above), so
-            // flip both rows to 'completed' the same way the scan path does
-            // in `services/post_processing.rs::scan_for_unclassified`.
-            // Without this the UI renders a freshly-reclassified
-            // externally-imported episode as download-in-progress until
-            // the next 6h sweep corrects the state.
+            // `record_grab` writes `grabbed`, but the file is on disk:
+            // mark it completed, as the scan does.
             episode_tags::mark_completed(&state.db, series_id, &[ep])
                 .await
                 .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -2113,11 +1921,7 @@ pub async fn reclassify_episode(
     let label = result.label();
 
     if is_htmx {
-        // Render the verdict into the save-status pill so the user sees
-        // the new tag + confidence before the page reloads. The 600ms
-        // delay before reload (set in the template's hx-on::after-request)
-        // gives them time to read it. Pill copy mirrors the prior JS
-        // text at series_config.js::reclassifyEpisode.
+        // The verdict in the pill; the template reloads 600 ms later.
         let pill_message = format!(
             "→ {} (conf {:.2}{})",
             label,

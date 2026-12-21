@@ -1,15 +1,15 @@
-//! Watch-list sync exclusions: Sonarr's import-list exclusions. A
-//! series removed with "keep it off my watch-list sync" lands here,
-//! and `external_sync::merge` skips a list entry that matches until
-//! the row is deleted from Settings → Integrations.
+//! Watch-list sync exclusions (Sonarr's import-list exclusions). A series
+//! removed with "keep it off my watch-list sync" lands here, and
+//! `external_sync::merge` skips a matching list entry until the row is
+//! deleted in Settings.
 //!
 //! Keyed by AniList id with a MAL id beside it, since the MAL fallback
-//! path (`merge_jikan_fallback_entries`) only has the MAL id. The AniList
-//! id decides when both sides have one: AniList splits some MAL entries
-//! in two (#292, Steel Ball Run's stages share MAL 61469), so excluding
-//! one must not exclude its sibling. A MAL id matches an AniList entry
-//! only through a row recorded without an AniList id, and a MAL-only
-//! entry through any row of its MAL id.
+//! (`merge_jikan_fallback_entries`) has only the MAL id. The AniList id
+//! decides when both sides have one: AniList splits some MAL entries in two
+//! (Steel Ball Run's stages share MAL 61469), so excluding one must not
+//! exclude its sibling. A MAL id matches an AniList entry only through a row
+//! recorded without an AniList id, and a MAL-only entry through any row of
+//! its MAL id.
 
 use std::collections::HashSet;
 
@@ -24,15 +24,12 @@ pub struct SyncExclusion {
     pub created_at: String,
 }
 
-/// Record an exclusion. A positive AniList id or a MAL id is required
-/// (a MAL-only series carries the negative sentinel as its AniList id,
-/// which is dropped here). Idempotent: a row with both ids is left
-/// alone; a row with only one of them gains the other, so the merge
-/// loop that has only the MAL id (the Jikan fallback) and the one that
-/// has only the AniList id both match it. An AniList row never takes
-/// over another AniList id's row through a shared MAL id. The partial
-/// unique indexes make a concurrent double insert a no-op. `Ok(true)`
-/// when a row was written or completed.
+/// Record an exclusion. Needs a positive AniList id or a MAL id (the
+/// negative MAL sentinel is dropped). Idempotent: a row with only one id
+/// gains the other, so both merge loops match it, but an AniList id never
+/// takes over another AniList id's row through a shared MAL id. The partial
+/// unique indexes make a concurrent double insert a no-op. `Ok(true)` when
+/// a row was written or completed.
 pub async fn add(
     db: &SqlitePool,
     anilist_id: i64,
@@ -68,8 +65,8 @@ pub async fn add(
         }
     }
     if let Some(m) = mal {
-        // An AniList entry completes only a MAL-only row; a MAL-only
-        // entry is already covered by any row of its MAL id.
+        // An AniList entry completes only a MAL-only row. A MAL-only entry
+        // is already covered by any row of its MAL id.
         let by_mal: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM external_sync_exclusions \
              WHERE mal_id = ? AND (? IS NULL OR anilist_id IS NULL) ORDER BY id LIMIT 1",
@@ -163,11 +160,8 @@ impl ExclusionSet {
         self.anilist.is_empty() && self.mal.is_empty()
     }
 
-    /// True when the entry is excluded. An AniList entry matches by
-    /// its AniList id, or by its MAL id through a row recorded without
-    /// one; an entry with no AniList id (`anilist_id` the negative MAL
-    /// sentinel, which never matches itself) matches any row of its MAL
-    /// id.
+    /// Matching rules in the module docs. A negative `anilist_id` (the MAL
+    /// sentinel) never matches by itself.
     pub fn contains(&self, anilist_id: i64, mal_id: Option<i64>) -> bool {
         let mal = mal_id.filter(|m| *m > 0);
         if anilist_id > 0 {
@@ -212,9 +206,7 @@ mod tests {
         assert!(!add(&db, 100, None, "Show").await.unwrap());
         assert!(!add(&db, -1, Some(200), "Show").await.unwrap());
         assert!(!add(&db, 100, Some(200), "Show").await.unwrap());
-        // An AniList-only row gains the MAL id when the series is
-        // removed again with both known, so the MAL fallback merge
-        // loop matches it too.
+        // An AniList-only row gains the MAL id, so the MAL fallback matches.
         assert!(add(&db, 400, None, "Half").await.unwrap());
         assert!(!load_set(&db).await.contains(-400, Some(401)));
         assert!(add(&db, 400, Some(401), "Half").await.unwrap());
@@ -241,8 +233,7 @@ mod tests {
         assert!(delete(&db, show.id).await.unwrap());
         assert!(!delete(&db, show.id).await.unwrap());
         assert!(!load_set(&db).await.contains(100, Some(200)));
-        // A MAL-only row gains the AniList id when the series is
-        // removed again with both known, and delete_for_ids clears by
+        // A MAL-only row gains the AniList id. delete_for_ids clears by
         // either id.
         assert!(add(&db, 500, Some(300), "Other").await.unwrap());
         let set = load_set(&db).await;
@@ -254,8 +245,8 @@ mod tests {
 
     #[tokio::test]
     async fn anilist_entries_sharing_a_mal_id_are_excluded_separately() {
-        // #292: Steel Ball Run's 1st STAGE and 2nd - 3rd STAGE are two
-        // AniList entries on one MAL entry.
+        // Steel Ball Run's 1st STAGE and 2nd - 3rd STAGE are two AniList
+        // entries on one MAL entry.
         let db = in_memory_pool().await;
         assert!(add(&db, 190327, Some(61469), "1st STAGE").await.unwrap());
         let set = load_set(&db).await;

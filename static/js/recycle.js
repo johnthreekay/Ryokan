@@ -1,12 +1,9 @@
-// Recycle Bin page (/library/recycle, issue #123).
+// Recycle Bin page (/library/recycle).
 //
-// Three actions, all plain fetch POSTs against the JSON endpoints in
-// handlers/library/recycle.rs. Rows are removed client-side on success
-// and the summary line is recomputed from the surviving rows'
-// `data-bytes`, so the page never needs a full reload (which would wipe
-// the outcome toast). `var` at module scope: this file re-executes on
-// every hx-boost body swap and `let`/`const` would throw a
-// redeclaration SyntaxError.
+// Plain fetch POSTs against handlers/library/recycle.rs. Rows are removed
+// client-side and the summary is recomputed from the remaining rows'
+// `data-bytes`, so no reload wipes the outcome toast. `var` at module
+// scope: this file re-executes on every boosted swap.
 
 var recycleInFlight = false;
 
@@ -46,14 +43,12 @@ function recycleSetRowBusy(id, busy) {
     row.querySelectorAll('button').forEach(function (b) { b.disabled = busy; });
 }
 
-// Drop a row, collapse its date section when empty, and refresh the
-// summary counts from whatever rows remain.
+// Drop a row (and its date section once empty), then recount.
 function recycleRemoveRow(id) {
     var row = document.getElementById('recycle-' + id);
     if (row) {
         var section = row.closest('.recycle-group');
         row.remove();
-        // Drop the date group once its last entry is gone.
         if (section && !section.querySelector('tbody tr')) section.remove();
     }
     recycleRefreshSummary();
@@ -135,8 +130,8 @@ function recycleDeleteNow(id) {
     });
 }
 
-// The Empty button's words. It is a toolbar button, an icon beside a
-// `.btn-label`, so only the label is rewritten while it works.
+// The Empty button is an icon beside a `.btn-label`: only the label
+// changes while it works.
 function recycleSetEmptyLabel(btn, text) {
     var label = btn.querySelector('.btn-label') || btn;
     label.textContent = text;

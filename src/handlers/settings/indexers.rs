@@ -1,10 +1,5 @@
-//! Settings → Indexers CRUD handlers (issue #28).
-//!
-//! Mirrors the shape of the groups + custom-formats settings
-//! handlers: form-driven upsert + delete that redirect back to
-//! the tab. The "test connection" path lands in a follow-up
-//! commit since it needs the full search-pipeline integration to
-//! be useful.
+//! Settings → Indexers handlers: torznab/newznab rows (upsert, delete,
+//! Test), the built-in Nyaa card, and the modal partials.
 
 use askama::Template;
 use axum::{
@@ -26,24 +21,16 @@ use crate::models::log::LogCategory;
 use crate::services::indexer_catalog::{SEEDED, SeededIndexer, find_seed};
 use crate::services::logger;
 
-/// Per-kind hint text + URL placeholder, surfaced server-side so the
-/// initial Add/Edit form render carries the right copy for the
-/// selected kind. Pre-this-helper the templates hardcoded the torznab
-/// hint and the JS `applyIndexerKindCopy` ran post-paint to swap it
-/// for newznab rows — visible flash on every Edit-on-newznab open.
-/// These are the only copy of the strings: each `<option>` of the
-/// Kind dropdown carries its kind's hint and placeholder as `data-`
-/// attributes ([`kind_options`],
-/// `partials/settings/indexers/kind_options.html`), and
-/// `applyIndexerKindCopy` in `static/js/settings.js` reads them from
-/// there when the user picks another kind. The script used to keep a
-/// second copy (`INDEXER_KIND_COPY`) in step with these by hand.
+/// Per-kind API key hint and URL placeholder, rendered server-side so the
+/// form opens with the right copy. These are the only copy: each Kind
+/// `<option>` carries its pair as `data-` attributes ([`kind_options`])
+/// for `applyIndexerKindCopy` in `static/js/settings.js` to read on a
+/// change. Don't copy them into JS.
 pub const TORZNAB_API_KEY_HINT: &str =
     "In Prowlarr under Settings \u{2192} General, or on Jackett's dashboard.";
 pub const NEWZNAB_API_KEY_HINT: &str = "In Prowlarr under Settings \u{2192} General, or from the indexer's own site when this is its address.";
 
-/// Map a kind string to the matching API-key hint text. Falls back
-/// to the torznab hint for unknown values.
+/// The API key hint for a kind; torznab's for an unknown one.
 pub fn api_key_hint_for_kind(kind: &str) -> &'static str {
     match kind {
         KIND_NEWZNAB => NEWZNAB_API_KEY_HINT,
@@ -51,8 +38,7 @@ pub fn api_key_hint_for_kind(kind: &str) -> &'static str {
     }
 }
 
-/// URL placeholder per-kind. Same pattern as
-/// [`api_key_hint_for_kind`].
+/// The URL placeholder for a kind.
 pub fn url_placeholder_for_kind(kind: &str) -> &'static str {
     match kind {
         KIND_NEWZNAB => "https://nzb.indexer.example/api",
@@ -70,8 +56,7 @@ pub struct IndexerKindOption {
     pub url_placeholder: &'static str,
 }
 
-/// The Kind dropdown, in the order it is shown. Called from the
-/// template.
+/// The Kind dropdown, in display order. Called from the template.
 pub fn kind_options() -> [IndexerKindOption; 2] {
     [(KIND_TORZNAB, "Torznab"), (KIND_NEWZNAB, "Newznab")].map(|(value, label)| IndexerKindOption {
         value,
@@ -81,21 +66,16 @@ pub fn kind_options() -> [IndexerKindOption; 2] {
     })
 }
 
-/// Section partial — the entire Indexers fieldset (catalog grid +
-/// existing-row card grid + shared edit/add modal). Every successful
-/// HTMX action (upsert / delete) returns this so a single swap
-/// re-renders the whole section without a page reload, mirroring the
-/// Download Clients section pattern.
+/// The whole Indexers section (catalog, cards, shared modal), which every
+/// successful upsert and delete returns for one swap.
 #[derive(Template)]
 #[template(path = "partials/settings/indexers/list.html")]
 struct IndexerSectionPartial {
     indexers: Vec<Indexer>,
     download_clients: Vec<DownloadClientRow>,
     indexer_catalog: &'static [SeededIndexer],
-    /// The built-in Nyaa card reads its fields straight off the config
-    /// row (`nyaa_enabled`, `rss_enabled` / `disable_nyaa_rss`,
-    /// `allow_non_english`, `nyaa_download_client_id`,
-    /// `default_restrict_to_uploader`); Nyaa is not an `indexers` row.
+    /// The built-in Nyaa card reads its fields off the config row; Nyaa is
+    /// not an `indexers` row.
     config: config::Config,
 }
 
@@ -105,16 +85,12 @@ impl IndexerSectionPartial {
     }
 }
 
-/// Edit form body — modal content for the Edit flow. Returned by
-/// `GET /settings/indexers/{id}/edit-form` and swapped into
-/// `#indexer-modal-body` (innerHTML) when the user clicks an
-/// existing-indexer card.
+/// The Edit form body, swapped into `#indexer-modal-body`.
 #[derive(Template)]
 #[template(path = "partials/settings/indexers/edit_form_body.html")]
 struct IndexerEditFormPartial {
     row: Indexer,
-    /// What the indexer's cached caps report, rendered as chips under
-    /// the categories field so the user can pick ids by clicking.
+    /// The cached caps' categories, shown as chips the user can click.
     reported_categories: Vec<crate::services::indexers::ReportedCategory>,
     download_clients: Vec<DownloadClientRow>,
 }
@@ -125,11 +101,9 @@ impl IndexerEditFormPartial {
     }
 }
 
-/// Inline error partial rendered into `#indexer-modal-body` when the
-/// edit form fetch fails. Mirrors `ModalErrorPartial` in
-/// `download_clients.rs` for the same reason — htmx 2.x skips the
-/// swap on 4xx/5xx, leaving the user staring at the prior form
-/// while the modal title says "Editing FooIndexer".
+/// Error blurb for `#indexer-modal-body` when the edit form can't load.
+/// A 200, like `download_clients::ModalErrorPartial`, because htmx skips
+/// the swap on an error status.
 #[derive(Template)]
 #[template(path = "partials/settings/modal_error.html")]
 struct ModalErrorPartial {
@@ -142,11 +116,8 @@ impl ModalErrorPartial {
     }
 }
 
-/// Add form body — modal content for the Add flow. Returned by
-/// `GET /settings/indexers/add-form?template=<slug>` and swapped
-/// into `#indexer-modal-body` when the user clicks one of the
-/// catalog seed cards. `seed = None` (no template, or unknown
-/// slug) renders a blank Add form.
+/// The Add form body for `GET /settings/indexers/add-form?template=<slug>`.
+/// No seed (no template, or an unknown slug) is a blank form.
 #[derive(Template)]
 #[template(path = "partials/settings/indexers/add_form_body.html")]
 struct IndexerAddFormPartial {
@@ -160,9 +131,7 @@ impl IndexerAddFormPartial {
     }
 }
 
-/// Helper — load the current rows + download clients and render the
-/// section partial. Used by the success path of upsert/delete and the
-/// `/settings/indexers/section` cancel-edit / refresh route.
+/// Load the rows and download clients and render the section partial.
 async fn render_section(state: &AppState) -> Response {
     let indexers = list_all(&state.db).await.unwrap_or_default();
     let download_clients = crate::models::download_clients::list_all(&state.db)
@@ -184,14 +153,13 @@ async fn render_section(state: &AppState) -> Response {
 
 // ── The built-in Nyaa card ──────────────────────────────────────────
 //
-// Nyaa is not an `indexers` row and never becomes one: the `Indexer`
-// trait is for torznab / newznab, and the source classifier reads
-// Nyaa's description body directly. Its settings live on `config`,
-// and the card on the Indexers tab is rendered from that row. This
-// endpoint is the only writer for those seven columns; every tab form
-// preserves them (`settings_submit`, `settings_general_submit`,
-// `settings_quality_submit`), so a General save can never clobber a
-// Nyaa change made a moment earlier.
+// Nyaa is never an `indexers` row: the `Indexer` trait is for torznab /
+// newznab, and the source classifier reads Nyaa's description body
+// directly. Its settings live on `config`. This endpoint is the only
+// writer of those seven columns; every tab form preserves them
+// (`settings_submit`, `settings_general_submit`,
+// `settings_quality_submit`), so a General save can't clobber a Nyaa
+// change made a moment earlier.
 
 /// Modal body for the built-in Nyaa card.
 #[derive(Template)]
@@ -207,8 +175,8 @@ impl NyaaFormPartial {
     }
 }
 
-/// Form payload for the Nyaa card's modal. Checkboxes POST only when
-/// checked, so every field is optional.
+/// The Nyaa card's form. Checkboxes post only when checked, so every
+/// field is optional.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct NyaaSettingsForm {
     /// The built-in search as a whole.
@@ -221,9 +189,8 @@ pub struct NyaaSettingsForm {
     /// anime category). Anything else reads as `english`.
     #[serde(default)]
     pub categories: Option<String>,
-    /// Skip Japanese, Chinese and Korean titles in automatic searches
-    /// of the English-translated category
-    /// (`config.skip_native_script_queries`).
+    /// Skip Japanese, Chinese and Korean titles in automatic searches of the
+    /// English-translated category.
     #[serde(default)]
     pub skip_native_script_queries: Option<String>,
     /// Torrent client that receives Nyaa grabs. Empty = the default.
@@ -286,12 +253,9 @@ pub async fn settings_indexers_nyaa_save(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<i64>().ok());
-    // Protocol guard: Nyaa surfaces torrent magnets / .torrent URLs. A
-    // usenet pin would resolve at grab time and fail at the client's
-    // add path, so refuse it here. Fail closed on a DB error during
-    // the lookup rather than letting the pin slip through; a client
-    // deleted between page load and submit is allowed (the pin then
-    // falls back to the default at grab time).
+    // Nyaa grabs are torrents: a usenet pin would fail at the client, so
+    // refuse it. A DB error fails closed; a client deleted since page load
+    // is allowed (the pin falls back to the default at grab time).
     if let Some(client_id) = pin {
         let row = match crate::models::download_clients::get_by_id(&state.db, client_id).await {
             Ok(row) => row,
@@ -317,9 +281,8 @@ pub async fn settings_indexers_nyaa_save(
         }
     }
 
-    // Read-modify-write under the same lock the tab forms hold, so a
-    // General save in flight cannot write back the values it read
-    // before this one landed.
+    // Under the tab forms' lock, so a General save in flight can't write
+    // back values it read before this one.
     let _guard = super::CONFIG_WRITE_LOCK.lock().await;
     let mut cfg = match config::get_config(&state.db).await {
         Ok(cfg) => cfg.unwrap_or_default(),
@@ -346,9 +309,9 @@ pub async fn settings_indexers_nyaa_save(
         .unwrap_or_default()
         .trim()
         .to_string();
-    // `save_config` leaves `nyaa_download_client_id` alone on purpose
-    // (the column has always had a single dedicated writer), so the
-    // pin is written separately, still under the lock.
+    // `save_config` deliberately leaves `nyaa_download_client_id` alone
+    // (it has one dedicated writer), so the pin is written here, still
+    // under the lock.
     let saved = match config::save_config(&state.db, &cfg).await {
         Ok(()) => sqlx::query("UPDATE config SET nyaa_download_client_id = ? WHERE id = 1")
             .bind(pin)
@@ -401,8 +364,7 @@ pub async fn settings_indexers_nyaa_save(
     }
 }
 
-/// Form for create/update — `id == None` creates, `id == Some(n)`
-/// updates row `n`. Mirrors CustomFormatUpsertForm shape.
+/// Create (`id` None) or update.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct IndexerUpsertForm {
     pub id: Option<i64>,
@@ -410,27 +372,23 @@ pub struct IndexerUpsertForm {
     pub kind: String,
     pub url: String,
     pub api_key: String,
-    /// Sonarr-convention priority. Range 1-50; out-of-range coerces
-    /// to 25. Empty string also coerces to 25.
+    /// Sonarr's priority, 1 to 50. Empty or out of range is 25.
     pub priority: Option<String>,
-    /// HTML form checkboxes only POST when checked, so the field
-    /// is `Option<String>` and presence-equivalent to true.
+    /// A checkbox: present means true.
     pub enabled: Option<String>,
     pub is_private_tracker: Option<String>,
-    /// Empty string = NULL (use default seed rules).
+    /// Empty means the default seed rules.
     pub seed_ratio: Option<String>,
     pub seed_time_minutes: Option<String>,
     pub min_seeders: Option<String>,
     pub request_timeout_secs: Option<String>,
-    /// Multi-client routing pin — id of the row in
-    /// `download_clients` this indexer routes to. Empty
-    /// string = NULL (use the default client at grab time).
+    /// The download client this indexer routes to. Empty means the default
+    /// client at grab time.
     pub download_client_id: Option<String>,
     /// Comma-separated torznab category ids; blank means automatic.
     #[serde(default)]
     pub categories: Option<String>,
-    /// Multi-RSS — opt this indexer into the RSS sync
-    /// fan-out. Checkbox; presence-equivalent to true.
+    /// Include this indexer in RSS sync. A checkbox.
     pub rss_enabled: Option<String>,
 }
 
@@ -468,19 +426,16 @@ pub async fn settings_indexers_upsert(
     if url.is_empty() {
         return error_redirect(is_htmx, "URL+required");
     }
-    // PR #107 review fix #12: catch typos at save time rather
-    // than at the next search. reqwest::Url::parse is what the
-    // client uses internally; round-tripping it here surfaces
-    // missing scheme / malformed host immediately.
+    // Catch a malformed URL at save time, with the parser the client uses,
+    // rather than at the next search.
     if reqwest::Url::parse(url).is_err() {
         return error_redirect(is_htmx, "Invalid+URL+syntax");
     }
     let priority = parse_priority(&form.priority);
     let min_seeders = parse_optional_i32(&form.min_seeders, 1).max(0);
     let request_timeout_secs = parse_optional_secs(&form.request_timeout_secs);
-    // The API key field is write-only (`handlers::secret_field`). A
-    // failed lookup is an error, not "no saved row": read as none, a
-    // blank field resolved to an empty key and the save wiped it.
+    // The API key is write-only (`handlers::secret_field`). A failed lookup
+    // is an error, not "no saved row", or a blank field would wipe the key.
     let stored = match form.id {
         Some(id) => match crate::models::indexers::get_by_id(&state.db, id).await {
             Ok(row) => row,
@@ -491,8 +446,8 @@ pub async fn settings_indexers_upsert(
         },
         None => None,
     };
-    // An edit of a row that is gone (deleted in another tab) is refused
-    // in words. It used to answer "updated" with nothing written.
+    // An edit of a row deleted in another tab is refused, not answered
+    // "updated" with nothing written.
     if form.id.is_some() && stored.is_none() {
         return error_redirect(is_htmx, "This+indexer+was+deleted.+Nothing+was+saved.");
     }
@@ -509,20 +464,10 @@ pub async fn settings_indexers_upsert(
     let api_key = api_key.as_str();
     let download_client_id = parse_optional_i64(&form.download_client_id);
 
-    // Protocol guard — torznab indexers route torrent magnets /
-    // .torrent URLs; newznab indexers route NZB URLs. Pinning a
-    // newznab indexer to a BT client (or vice versa, torznab → SAB)
-    // surfaces at grab time as "client rejected URL" with no upfront
-    // signal — better to refuse the save with a clear toast. Mirrors
-    // Sonarr's per-indexer Protocol enum check.
-    //
-    // PR 112 review #1 (4th pass) — fail closed on transient DB
-    // error. The earlier `if let Ok(Some(row))` shape silently
-    // skipped the gate when get_by_id returned Err, which would
-    // let a torznab→SAB pin slip through under a hiccup at save
-    // time. Match Err explicitly with a "DB error: ...; please
-    // retry" toast. Ok(None) still permits (row deleted between
-    // page-load and submit is intentional).
+    // Torznab routes torrents and newznab NZBs: a pin to the other
+    // protocol's client would only fail at grab time, so refuse the save
+    // (Sonarr checks the same). A DB error fails closed; a client deleted
+    // since page load is allowed.
     if let Some(client_id) = download_client_id {
         let row = match crate::models::download_clients::get_by_id(&state.db, client_id).await {
             Ok(Some(row)) => Some(row),
@@ -589,14 +534,9 @@ pub async fn settings_indexers_upsert(
                 &format!("id={id}, priority={priority}"),
             )
             .await;
-            // PR #107 review fix #4: rebuild the IndexerCache so
-            // the next search picks up the new/edited row without
-            // a process restart.
+            // Rebuild the indexer cache so the next search sees the row.
             crate::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
-            // HTMX redesign — re-render the whole #indexer-section so
-            // the new/edited card surfaces and the modal goes back to
-            // display:none with the default body, all in one swap.
-            // Mirrors the DC upsert handler.
+            // The whole section: the card and the reset modal in one swap.
             if is_htmx {
                 render_section(&state).await
             } else {
@@ -617,10 +557,8 @@ pub async fn settings_indexers_upsert(
     }
 }
 
-/// Send the user back to the Indexers tab with `&err=<msg>` flashed.
-/// Thin wrapper around [`crate::handlers::responses::htmx_aware_redirect`]
-/// — kept for the prefix-encoded ergonomic at the existing call
-/// sites. The shared helper handles the HX-Redirect-vs-303 split.
+/// Back to the Indexers tab with `&err=<msg>` (through
+/// `htmx_aware_redirect`).
 fn error_redirect(is_htmx: bool, encoded_msg: &str) -> Response {
     let url = format!("/settings?tab=indexers&err={encoded_msg}");
     crate::handlers::responses::htmx_aware_redirect(is_htmx, &url)
@@ -641,15 +579,9 @@ pub async fn settings_indexers_delete(
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<IndexerDeleteForm>,
 ) -> Response {
-    // PR #107 round-3 review fixes #2+#3: the SET-NULL UPDATEs
-    // for grabbed_torrents.indexer_id + pending_grabs.indexer_id
-    // are now folded into models::indexers::delete as a transaction
-    // so all three statements succeed or fail atomically; previously
-    // the handler ran them with `let _ = …` and a partial-NULL-out
-    // could ride out a transient I/O error silently.
-    // Capture the name before delete so the success toast can name
-    // the row that was removed. A failed lookup falls back to the
-    // numeric id; the delete itself is the source of truth.
+    // The name first, for the toast; a failed lookup falls back to the
+    // id. The delete also nulls `grabbed_torrents.indexer_id` and
+    // `pending_grabs.indexer_id` in one transaction.
     let display_name = crate::models::indexers::get_by_id(&state.db, form.id)
         .await
         .ok()
@@ -665,12 +597,8 @@ pub async fn settings_indexers_delete(
                 "",
             )
             .await;
-            // PR #107 review fix #4: same cache refresh as upsert.
             crate::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
-            // Card-redesign — delete also re-renders the whole
-            // #indexer-section so the empty-state path renders when
-            // the last row goes away, and the modal stays at
-            // display:none. Mirrors the DC delete handler.
+            // The whole section, so the empty state appears at zero rows.
             if is_htmx {
                 render_section(&state).await
             } else {
@@ -687,12 +615,8 @@ pub async fn settings_indexers_delete(
                 &e.to_string(),
             )
             .await;
-            // PR #107 round-4 review fix #3: surface the failure
-            // via `&err=` so the user sees an inline banner instead
-            // of a quiet success-looking redirect. Mirrors the
-            // upsert handler's "Save failed" pattern. For HTMX,
-            // return a 5xx so `htmx:responseError` fires and the
-            // row stays put; the toast helper picks up the status.
+            // A failure is a banner (a 5xx for htmx, so the row stays put),
+            // never a quiet success-looking redirect.
             if is_htmx {
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             } else {
@@ -702,20 +626,17 @@ pub async fn settings_indexers_delete(
     }
 }
 
-// ── multi-rss commit G — Test RSS feed endpoint for indexers ────────
+// ── Test RSS feed for indexers ──────────────────────────────────────
 
-/// Body of the indexer-RSS Test request. Mirrors the direct-feed
-/// shape — caller passes the indexer row id, handler runs a
-/// single empty-`q` `?t=tvsearch` against it and returns the
-/// item count + first title.
+/// The indexer-RSS Test request: one empty-`q` `?t=tvsearch` against the
+/// saved row, answering the item count and first title.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct IndexerRssTestForm {
     pub id: i64,
 }
 
-/// JSON envelope for the indexer-RSS Test response. Same shape
-/// as the direct-feed Test response so the frontend toast can
-/// share the rendering helper.
+/// The indexer-RSS Test answer, shaped like the direct feeds' so the
+/// toast shares its renderer.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct IndexerRssTestResponse {
     pub ok: bool,
@@ -741,9 +662,8 @@ pub async fn settings_indexers_test_rss(
     State(state): State<AppState>,
     Json(form): Json<IndexerRssTestForm>,
 ) -> Json<IndexerRssTestResponse> {
-    // Look up the live `Arc<dyn Indexer>` from the in-memory
-    // cache so the test fetch reuses the same reqwest client +
-    // cooldown state the sync path uses.
+    // The cached indexer, so the test reuses the sync path's client and
+    // cooldown state.
     let snapshot = state.indexers.read().await.clone();
     let Some(indexer) = snapshot.iter().find(|i| i.id() == form.id).cloned() else {
         return Json(IndexerRssTestResponse {
@@ -780,12 +700,8 @@ pub async fn settings_indexers_test_rss(
 
 // ── Modal-form GET endpoints ──────────────────────────────────────
 //
-// These three read-only endpoints back the card-redesign modal flow.
-// `/settings/indexers/section` re-renders the whole section (used by
-// any caller that wants to reset the UI without a full page reload —
-// currently no callers, but symmetric with DC and useful for future
-// Cancel-button wiring). The two form-body endpoints are what the
-// modal opens fetch into `#indexer-modal-body`.
+// `/settings/indexers/section` re-renders the whole section; the two
+// form-body endpoints fill `#indexer-modal-body`.
 
 #[utoipa::path(
     get,
@@ -842,10 +758,8 @@ pub async fn settings_indexers_edit_form(
 
 #[derive(Deserialize)]
 pub struct AddFormQuery {
-    /// Catalog seed slug. When set + recognized, the form pre-fills
-    /// from the matched seed (name / kind / private flag / priority /
-    /// min seeders / suggested seed-ratio). Empty / unrecognized →
-    /// blank form.
+    /// A catalog seed slug. A known one pre-fills the form (name, kind,
+    /// private flag, priority, min seeders, suggested seed ratio).
     pub template: Option<String>,
 }
 
@@ -874,14 +788,10 @@ pub async fn settings_indexers_add_form(
     .into_html_ok()
 }
 
-/// Form payload for the stateless `/api/indexers/test` endpoint —
-/// probes a transient TorznabIndexer built from form fields, without
-/// requiring a save first. Lets the Add/Edit modal verify URL +
-/// API key before persisting; complements the existing id-based
-/// `/settings/indexers/test-rss` which only works for already-saved
-/// rows. `#[serde(default)]` on every field because `hx-include=
-/// "closest form"` pulls in extras (priority, min_seeders, etc.) the
-/// test path doesn't care about.
+/// The stateless `/api/indexers/test`: probes the form's settings
+/// without a save (`/settings/indexers/test-rss` needs a saved row).
+/// Every field defaults because `hx-include="closest form"` posts the
+/// whole form.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct IndexerStatelessTestForm {
     #[serde(default)]
@@ -890,9 +800,7 @@ pub struct IndexerStatelessTestForm {
     pub url: String,
     #[serde(default)]
     pub api_key: String,
-    /// Optional — when set the response uses the matching cache
-    /// entry (re-uses the warm reqwest client + cooldown state).
-    /// When unset, a transient TorznabIndexer is built per request.
+    /// The saved row being edited, if any.
     #[serde(default)]
     pub id: Option<i64>,
 }
@@ -912,9 +820,8 @@ pub async fn settings_indexers_test_stateless(
     State(state): State<AppState>,
     Form(form): Form<IndexerStatelessTestForm>,
 ) -> Response {
-    // Validate the basics before building anything. Empty URL or
-    // unknown kind would just produce a confusing builder error
-    // downstream; surface those upfront.
+    // An empty URL or unknown kind would only give a confusing builder
+    // error later.
     let kind = form.kind.trim();
     if !matches!(kind, "torznab" | "newznab") {
         return indexer_test_trigger(
@@ -954,9 +861,8 @@ pub async fn settings_indexers_test_stateless(
         Ok(key) => key,
         Err(e) => return indexer_test_trigger(false, &e),
     };
-    // The cached client (warm reqwest client, cooldown state) only when
-    // the form still names exactly what is saved; an edited URL or key
-    // is tested as typed, which the cached client would have ignored.
+    // The cached client only when the form names exactly what is saved: an
+    // edited URL or key is tested as typed.
     let unchanged = stored
         .as_ref()
         .is_some_and(|r| r.url == url && r.api_key == api_key && r.kind == kind);
@@ -984,11 +890,9 @@ pub async fn settings_indexers_test_stateless(
     let categories = crate::services::indexers::rss_categories_for_library(&state.db).await;
     match crate::services::indexers::fetch_indexer_rss(&*indexer, &categories).await {
         Ok(items) => {
-            // The first item's title confirms that something is being
-            // parsed. Groups put kanji in titles all the time, and the
-            // `HX-Trigger` header is the transport, so the payload goes
-            // out escaped to ASCII (`responses::hx_trigger_value`). Sent
-            // as raw UTF-8, the title reached the toast as mojibake.
+            // The first item's title confirms something parses. Titles often
+            // hold kanji, so the payload is escaped to ASCII for the header
+            // (`responses::hx_trigger_value`).
             let msg = if items.is_empty() {
                 "Connected. 0 items returned (try a real query to confirm grabs work).".to_string()
             } else {
@@ -1004,13 +908,9 @@ pub async fn settings_indexers_test_stateless(
     }
 }
 
-/// Build the HTMX response for the indexer Test probe. Same shape
-/// as the DC `test_result_response` helper — empty body + an
-/// `HX-Trigger` header carrying the result. The frontend listener
-/// in `static/js/settings.js` (`ryokan-indexer-test-result`) reads
-/// the trigger payload and fires a toast. Empty body keeps the
-/// modal-footer button row at a stable height regardless of result
-/// text length.
+/// The Test answer: an empty body, with the result in `HX-Trigger`
+/// (`ryokan-indexer-test-result`) for the toast listener in
+/// `static/js/settings.js`.
 fn indexer_test_trigger(ok: bool, message: &str) -> Response {
     let payload = serde_json::json!({
         "ryokan-indexer-test-result": {
@@ -1020,8 +920,8 @@ fn indexer_test_trigger(ok: bool, message: &str) -> Response {
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::OK;
-    // The message is a client's or an indexer's own text (an error, a
-    // release title), so it is escaped to ASCII for the header.
+    // The message is the indexer's own text, so it is escaped to ASCII for
+    // the header.
     resp.headers_mut().insert(
         "HX-Trigger",
         crate::handlers::responses::hx_trigger_value(&payload),
@@ -1029,13 +929,10 @@ fn indexer_test_trigger(ok: bool, message: &str) -> Response {
     resp
 }
 
-/// The id an unsaved indexer is tested under, which is the key of its
-/// 429 cooldown (`services::indexers::cooldown`): negative, so never a
-/// saved row's, and derived from what is being tested. They all used
-/// `0`, so one 429 from any address put the Test of every other unsaved
-/// address into "rate-limited (cooldown ...)" for up to five minutes
-/// without contacting it. The same address still meets its own
-/// cooldown, which is what a cooldown is for.
+/// The id an unsaved indexer is tested under, which keys its 429
+/// cooldown (`services::indexers::cooldown`): negative, so never a saved
+/// row's, and derived from what is tested, so one address's 429 doesn't
+/// block the Test of another.
 fn transient_indexer_id(kind: &str, url: &str) -> i64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1043,11 +940,9 @@ fn transient_indexer_id(kind: &str, url: &str) -> i64 {
     -((hasher.finish() >> 1) as i64) - 1
 }
 
-/// Build a transient TorznabIndexer for the stateless test path.
-/// Mirrors the production `from_row` constructor, but synthesizes
-/// the `Indexer` row in-memory from the form fields so unsaved
-/// configurations can be probed. The id is [`transient_indexer_id`];
-/// this indexer never goes through the dedup pass.
+/// A transient TorznabIndexer built from the form, like `from_row`, so an
+/// unsaved configuration can be probed. Its id is
+/// [`transient_indexer_id`]; it never goes through the dedup pass.
 fn build_transient_indexer(
     id: i64,
     kind: &str,
@@ -1081,10 +976,8 @@ fn build_transient_indexer(
     crate::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
 }
 
-/// Coerce the priority form field into the Sonarr-convention
-/// range. Anything out of [1, 50] (or unparseable) lands at 25 —
-/// the default — rather than rejecting the submission. Matches
-/// the validate_* helpers in the parent settings module.
+/// The priority field, 1 to 50. Anything else (or unparseable) is the
+/// default 25 rather than a refused save.
 pub(crate) fn parse_priority(raw: &Option<String>) -> i32 {
     let parsed = raw
         .as_deref()
@@ -1128,10 +1021,8 @@ fn parse_optional_f64(raw: &Option<String>) -> Option<f64> {
     })
 }
 
-/// Per-indexer search timeout. Stored as `Option<i64>` (NULL =
-/// use default). Out-of-range values (< 1s or > 600s) coerce to
-/// None rather than persist a value that would force every
-/// search to immediately timeout or block forever.
+/// Per-indexer search timeout, `None` for the default. Under 1 s or over
+/// 600 s is `None`: either would fail or stall every search.
 fn parse_optional_secs(raw: &Option<String>) -> Option<i64> {
     parse_optional_i64(raw).filter(|n| (1..=600).contains(n))
 }
@@ -1142,11 +1033,9 @@ mod tests {
 
     #[test]
     fn a_test_result_naming_a_japanese_title_reaches_the_toast_whole() {
-        // "First:" is the indexer's newest release, which for anime is
-        // often not ASCII. Raw UTF-8 in the header reached the toast as
-        // mojibake, and under `http` 1.6 the header fell back to a bare
-        // event name, so the toast said nothing.
-        let message = "Connected. 3 item(s). First: [SubsPlease] 葬送のフリーレン - 01";
+        // "First:" is the indexer's newest release, often not ASCII. It must
+        // reach the toast intact.
+        let message = "Connected. 3 item(s). First: [Group] 葬送のフリーレン - 01";
         let resp = indexer_test_trigger(true, message);
         let header = resp
             .headers()
@@ -1161,8 +1050,7 @@ mod tests {
 
     #[test]
     fn unsaved_indexers_under_test_do_not_share_a_cooldown() {
-        // Dogfood a6: every unsaved indexer was tested as id 0, so a
-        // 429 from one address rate-limited the Test of all the others.
+        // One address's 429 must not rate-limit the Test of another.
         use crate::services::indexers::cooldown;
         let limited = transient_indexer_id("torznab", "http://one.example/429/api");
         let other = transient_indexer_id("torznab", "http://two.example/ok/api");
@@ -1202,9 +1090,7 @@ mod tests {
 
     #[test]
     fn parse_optional_secs_filters_out_of_range_values() {
-        // <1 or >600 → None (defensive: prevents a typo persisting
-        // a 0s timeout that fails every search instantly, or a
-        // 30000s value that blocks the auto-search loop forever).
+        // Under 1 or over 600 is None.
         assert_eq!(parse_optional_secs(&Some("0".into())), None);
         assert_eq!(parse_optional_secs(&Some("601".into())), None);
         assert_eq!(parse_optional_secs(&Some("30".into())), Some(30));
@@ -1223,13 +1109,8 @@ mod tests {
         assert_eq!(parse_optional_f64(&Some("2.5".into())), Some(2.5));
     }
 
-    /// protocol-mismatch validation on the indexer
-    /// upsert path. Pinning a torznab indexer to a SAB client (or a
-    /// newznab indexer to a BT client) used to silently save the row
-    /// and only fail at grab time when the client rejected the URL.
-    /// These tests pin the upfront-rejection shape so a future
-    /// refactor can't drop the guard and re-introduce the silent-
-    /// fail surface.
+    /// A pin to the other protocol's client is refused at save time, not
+    /// left to fail at grab time.
     mod protocol_guard {
         use super::super::*;
         use crate::models::download_clients::{DownloadClientForm, insert as insert_dc};
@@ -1351,7 +1232,7 @@ mod tests {
 
         #[tokio::test]
         async fn torznab_pinned_to_qbit_succeeds() {
-            // Positive test — same-protocol pair must save through.
+            // A same-protocol pair saves.
             let db = in_memory_pool().await;
             let (qbit, _sab) = seed_clients(&db).await;
             let state = build_test_app_state(db.clone(), None);
@@ -1394,10 +1275,7 @@ mod tests {
 
         #[tokio::test]
         async fn no_pin_skips_validation() {
-            // The "(use default)" path — empty download_client_id —
-            // bypasses the protocol guard since there's no client
-            // to validate against. Default-routing happens at grab
-            // time per the existing pin-resolution chain.
+            // An empty pin (use default) has no client to check against.
             let db = in_memory_pool().await;
             let _ = seed_clients(&db).await;
             let state = build_test_app_state(db.clone(), None);
@@ -1414,11 +1292,8 @@ mod tests {
 
         #[tokio::test]
         async fn db_error_during_pin_lookup_fails_closed() {
-            // PR 112 review #1 (4th pass) — a transient DB error on
-            // the protocol-pin lookup must NOT silently skip the
-            // gate (the prior `if let Ok(Some(row))` shape did this).
-            // Provoke the error by closing the pool, then confirm
-            // upsert returns a "DB error" toast and refuses the save.
+            // A DB error on the pin lookup must not skip the gate. Closing
+            // the pool provokes one.
             let db = in_memory_pool().await;
             let (_qbit, sab) = seed_clients(&db).await;
             let state = build_test_app_state(db.clone(), None);
@@ -1439,14 +1314,9 @@ mod tests {
 
         #[tokio::test]
         async fn htmx_protocol_mismatch_returns_hx_redirect_not_303() {
-            // Regression guard for the modal-redesign nesting bug:
-            // an HTMX upsert that hits a validation error MUST return
-            // 200 + `HX-Redirect: …` so htmx does a real client-side
-            // navigation. A 303 Location redirect would silently get
-            // followed by htmx's fetch and the resulting full-page
-            // HTML would be swapped into the form's hx-target
-            // (#indexer-section), producing a duplicate "Settings"
-            // h2 + nested tabs inside the fieldset.
+            // An htmx upsert with a validation error must answer 200 with
+            // `HX-Redirect`. A 303 would be followed by htmx and the whole
+            // page swapped into `#indexer-section`.
             let db = in_memory_pool().await;
             let (_qbit, sab) = seed_clients(&db).await;
             let state = build_test_app_state(db.clone(), None);
@@ -1481,13 +1351,8 @@ mod tests {
         }
     }
 
-    /// Toast wording is user-facing — `?msg=Saved` was the
-    /// pre-PR-108 default and didn't tell the user what
-    /// happened. The current handler emits
-    /// `Indexer '<name>' added` / `... updated` / `... deleted`
-    /// so the toast reads naturally. These tests pin that
-    /// surface in case a future refactor shortens or reformats
-    /// the message.
+    /// The toasts name the indexer: `Indexer '<name>' added` / `updated` /
+    /// `deleted`.
     mod toast_format {
         use super::super::*;
         use crate::models::indexers::{IndexerForm, KIND_TORZNAB, insert};
@@ -1541,8 +1406,7 @@ mod tests {
             );
         }
 
-        /// o17: a save for an indexer deleted in another tab said
-        /// "updated" with nothing written.
+        /// A save for an indexer deleted in another tab is refused.
         #[tokio::test]
         async fn a_save_for_an_indexer_that_was_deleted_says_so() {
             let db = in_memory_pool().await;
@@ -1630,8 +1494,6 @@ mod tests {
                 Form(IndexerDeleteForm { id: row_id }),
             )
             .await;
-            // `delete` returns Redirect (not Response); `IntoResponse`
-            // turns it into a Response that has the Location header.
             use axum::response::IntoResponse;
             let resp = resp.into_response();
             let location = extract_location(resp);
@@ -1644,18 +1506,8 @@ mod tests {
 
         #[tokio::test]
         async fn delete_toast_falls_back_to_id_for_missing_row() {
-            // A delete for a row that no longer exists (race or
-            // stale tab) reaches the success path because SQLite's
-            // `DELETE WHERE id = ?` is a no-op success on a
-            // missing row, not an error. The handler's
-            // pre-delete `get_by_id(...)` returns None, so
-            // `display_name` falls back to `format!("id={}", id)`
-            // and the toast becomes "Indexer 'id=9999' deleted".
-            // The positive assertion below pins that fallback —
-            // a future change that returned `Err(NotFound)`
-            // for a missing row, or that dropped the id-fallback,
-            // would surface here instead of slipping by under a
-            // weaker `!contains("''")` check.
+            // A delete of a missing row succeeds (SQLite's DELETE is a no-op)
+            // and the toast falls back to the id: "Indexer 'id=9999' deleted".
             let db = in_memory_pool().await;
             let state = build_test_app_state(db, None);
             let resp = settings_indexers_delete(
@@ -1667,9 +1519,7 @@ mod tests {
             use axum::response::IntoResponse;
             let resp = resp.into_response();
             let location = extract_location(resp);
-            // `=` percent-encodes to `%3D` (uppercase via
-            // `urlencoding::encode`); accept lowercase too in
-            // case the encoder ever changes.
+            // `=` encodes to `%3D`; accept lowercase too.
             assert!(
                 location.contains("Indexer%20%27id%3D9999%27%20deleted")
                     || location.contains("Indexer+%27id%3D9999%27+deleted")
@@ -1805,9 +1655,7 @@ mod tests {
             assert_eq!(saved.default_restrict_to_uploader, "Erai-raws");
         }
 
-        /// Nyaa surfaces torrent magnets, so pinning it to a SAB (usenet)
-        /// client would resolve at grab time and fail at SAB's
-        /// `mode=addurl`. Reject the save with a clear toast.
+        /// Nyaa's torrents can't go to a SAB client: the save is refused.
         #[tokio::test]
         async fn usenet_pin_is_refused_and_nothing_is_written() {
             let db = in_memory_pool().await;
@@ -2012,11 +1860,10 @@ mod write_only_secret_tests {
 
     #[tokio::test]
     async fn a_failed_lookup_never_blanks_the_saved_key() {
-        // The lookup error read as "no saved row", so a blank field
-        // resolved to an empty key and the save wrote it.
+        // A failed lookup must not read as "no saved row" and wipe it.
         let (db, state, id) = seeded().await;
-        // A column only the lookup reads: its SELECT fails, the UPDATE
-        // the save runs would not.
+        // A column only the lookup reads: its SELECT fails, the save's
+        // UPDATE would not.
         sqlx::query("ALTER TABLE indexers RENAME COLUMN caps_refreshed_at TO caps_refreshed_gone")
             .execute(&db)
             .await
@@ -2065,10 +1912,9 @@ mod write_only_secret_tests {
 
 #[cfg(test)]
 mod kind_copy_tests {
-    //! The API key hint and URL placeholder per kind have one home,
-    //! the helpers at the top of this file. Each option of the Kind
-    //! dropdown carries its kind's pair for the script to read when
-    //! the user picks the other kind.
+    //! The API key hint and URL placeholder have one home, the helpers at
+    //! the top of this file; each Kind option carries its pair for the
+    //! script.
     use super::*;
     use crate::test_support::{build_test_app_state, in_memory_pool};
 

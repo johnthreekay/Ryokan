@@ -1,7 +1,4 @@
-//! Radarr shim API-key middleware coverage. Parallel to the
-//! Sonarr auth tests, but asserts the Radarr-specific paths are
-//! independently gated — enabling the Sonarr shim doesn't
-//! accidentally enable Radarr and vice versa.
+//! Radarr shim API-key middleware, gated apart from the Sonarr shim's.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -66,10 +63,7 @@ async fn accepts_valid_radarr_key() {
 
 #[tokio::test]
 async fn sonarr_key_does_not_unlock_radarr_shim() {
-    // Property under test: the two shims are independently gated
-    // by their own `enabled` + `api_key` fields. Enabling Sonarr
-    // with its own key must not open the Radarr gate, even when
-    // the caller attacks with the Sonarr key.
+    // The Sonarr key must not open the Radarr shim.
     let db = in_memory_pool().await;
     let sonarr_key = "sonarr-only-key";
     seed_sonarr_enabled(&db, sonarr_key).await;
@@ -86,8 +80,7 @@ async fn sonarr_key_does_not_unlock_radarr_shim() {
 
 #[tokio::test]
 async fn case_variant_quality_profile_route_accepts_same_key() {
-    // Parallel to Sonarr's alias test — Seerr ships both casings
-    // and the Radarr shim handles them identically.
+    // Seerr sends both casings.
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);

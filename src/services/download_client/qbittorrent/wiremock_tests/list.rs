@@ -1,5 +1,4 @@
-//! `list_scoped` — JSON array decode, category query param,
-//! state-string mapping at the trait boundary.
+//! `list_scoped`: the category query, decoding, state mapping.
 
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
@@ -38,10 +37,7 @@ fn seeded_torrents() -> serde_json::Value {
 
 #[tokio::test]
 async fn sends_category_as_query_param() {
-    // The `category` filter is how `list_scoped` limits the response
-    // to Ryokan-owned torrents — a missing or mistyped value would
-    // return every torrent in the client, which post-processing
-    // would then treat as lost and try to import.
+    // Without the category filter every torrent in the client is listed.
     let (server, client) = new_with_category("my-custom-cat").await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
@@ -56,8 +52,8 @@ async fn sends_category_as_query_param() {
 
 #[tokio::test]
 async fn sends_a_category_with_reserved_characters_whole() {
-    // Dogfood a4: `&`, `+` and `#` in the label cut the query short,
-    // and the list came back for category `Anime`.
+    // Unencoded, `&`, `+` and `#` in the label cut the query short and
+    // list category `Anime`.
     let (server, client) = new_with_category("Anime & Co+1#x").await;
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/info"))
@@ -96,8 +92,6 @@ async fn maps_state_strings_via_to_download_item() {
         .mount(&server)
         .await;
     let items = client.list_scoped().await.expect("list_scoped");
-    // stalledUP → normalized Seeding-family (complete). downloading
-    // → Downloading (not complete).
     assert!(items[0].state_kind.is_complete());
     assert_eq!(items[1].state_kind, DownloadItemState::Downloading);
 }
@@ -131,10 +125,8 @@ async fn malformed_json_surfaces_parse_error() {
 
 #[tokio::test]
 async fn seeding_done_reads_the_effective_share_limits() {
-    // Issue #228: a torrent qBit stopped at its ratio limit reports
-    // `seeding_done`; one still uploading past the limit, or stopped
-    // below it, does not. The fields are the effective per-torrent
-    // values qBit resolves against its global limits.
+    // Stopped at its ratio limit is `seeding_done`; still uploading past
+    // the limit, or stopped below it, is not.
     let (server, client) = new_fixture().await;
     let body = serde_json::json!([
         {

@@ -1,39 +1,25 @@
-// grab_picker.js — interactive file-picker modal (issue #83).
+// grab_picker.js: the interactive file-picker dialog.
 //
-// Exposes `window.openGrabPicker(url, ctx)` for callers that want to
-// open a pending-grab preview and let the user pick files before the
-// torrent starts downloading. The modal lives in search.html; the JS
-// polls the preview/poll/confirm endpoints (POST /api/grab/preview, GET
-// /api/grab/preview/{id}, POST /api/grab/heartbeat/{id}, POST
-// /api/grab/confirm) to drive the lifecycle.
+// `window.openGrabPicker(url, ctx)` adds the release paused as a pending
+// preview, lists its files, and lets the user pick before it downloads.
+// The dialog is templates/partials/grab_picker_modal.html; the endpoints
+// are /api/grab/{preview, preview/{id}, heartbeat/{id}, selection/{id},
+// confirm, cancel}.
 //
-// Scope notes:
-//   * What a file is (an episode, or which kind of extra) is the
-//     server's answer, `PreviewFile.extra`, read from the file's name
-//     by the parser the import uses. The first selection leaves out
-//     what is plainly not the show (an opening or ending, a preview,
-//     a sample, a readme or NFO), never a file that is an extra only
-//     by its folder.
-//   * No "Wait another 30s" / "Grab with defaults" dialog on metadata
-//     timeout — deferred (needs a retry endpoint + a
-//     commit-with-empty-file-list path). Error state surfaces the
-//     message and a Close button; the TTL sweep handles cleanup if
-//     metadata never arrives.
-//   * Only Confirm grabs. Closing the dialog any other way (the X,
-//     Escape, a click outside), closing the tab or leaving the
-//     page cancels the preview (POST /api/grab/cancel): the paused
-//     torrent is removed when the preview added it and nothing is
-//     grabbed. It used to be the other way round (plan decision #4):
-//     a closed picker was grabbed about two minutes later, and the
-//     docs carried a warning box to say so.
-//   * The tick state is still posted as it changes (POST
-//     /api/grab/selection/{id}), for the one case left where the
-//     server hears nothing: a browser that died or lost the network
-//     with the picker open. The sweep then commits that selection,
-//     or every file when none was posted.
-//   * Same-hash dedup's "show current priorities" path (decision #6)
-//     is deferred — the dedup only covers the Tab 1 / Tab 2
-//     concurrency case via the server-side pre-flight check.
+// What a file is (episode or kind of extra) is the server's answer,
+// `PreviewFile.extra`. The first selection leaves out what is plainly not
+// the show, never a file that is an extra only by its folder.
+//
+// Only Confirm grabs. Any other close, closing the tab or leaving the
+// page cancels the preview: the paused torrent is removed if the preview
+// added it.
+//
+// The tick state is still posted as it changes, for a browser that died
+// or lost the network with the picker open: the walkaway sweep then
+// commits that selection (every file when none was posted).
+//
+// On a metadata error the dialog shows it with Close, and the TTL sweep
+// cleans up.
 
 (function () {
     'use strict';
@@ -41,22 +27,17 @@
     const POLL_INTERVAL_MS = 750;
     const HEARTBEAT_INTERVAL_MS = 30_000;
 
-    // Active session state — one modal at a time. Nested calls during
-    // an open session are a no-op so a double-click on Grab doesn't
-    // spawn two preview rows.
+    // One dialog at a time: a call during an open session is a no-op,
+    // so a double-click on Grab doesn't make two previews.
     let session = null;
-    // The attempt whose preview has been asked for and not answered
-    // yet (see `openGrabPicker`); null otherwise.
+    // The attempt whose preview request hasn't answered yet, else null.
     let opening = null;
 
     function $(id) { return document.getElementById(id); }
 
-    // The one HTML escaper is base.js's (quotes included, for attribute
-    // values). This is its name in this file.
     const escHtml = window.ryokanEscapeHtml;
 
-    // Counted in 1024s, so named that way (GiB, as Nyaa's own size in
-    // the header is), not GB.
+    // Binary units, named GiB as Nyaa's own size is.
     function formatBytes(bytes) {
         const n = Number(bytes) || 0;
         if (n <= 0) return '0 B';
@@ -68,11 +49,9 @@
         return v.toFixed(decimals) + ' ' + units[i];
     }
 
-    // Extract the 40-char v1 infohash from a magnet URI. Mirrors the
-    // server's `services::nyaa::extract_hash` but client-side so we
-    // can pass it verbatim to /api/grab/preview (required field). For
-    // `.torrent` HTTP URLs we return empty — the server re-derives on
-    // its end, and the browser side doesn't need to hash .torrent files in-browser.
+    // The 40-char v1 infohash from a magnet (as the server's
+    // `services::nyaa::extract_hash`). Empty for a `.torrent` URL: the
+    // caller passes `ctx.infoHash` then.
     function extractInfoHash(url) {
         if (!url) return '';
         const m = /xt=urn:btih:([a-fA-F0-9]{40})/.exec(url);
@@ -81,13 +60,7 @@
 
     // What a file is comes from the server (`PreviewFile.extra`,
     // `handlers::grab::file_extra_tags`): no tags for the show's own
-    // files, else one or more of the kinds below. This file used to
-    // decide with patterns of its own, and `\bNC(OP|ED)\b` never
-    // matched `NCOP1`: a numbered creditless file was ticked at first
-    // and "Uncheck NCOPs/NCEDs" left it ticked.
-    //
-    // The kinds of extra, in the order the Select and Deselect menus
-    // list them, each with its row's label.
+    // files, else one or more of these kinds, in menu order with labels.
     const EXTRA_KINDS = [
         ['credits', 'Openings and endings'],
         ['promo', 'Previews, trailers and menus'],
@@ -104,9 +77,8 @@
         return extraTags(file).length > 0;
     }
 
-    // Left out of the first selection: what is plainly not the show.
-    // A file that is an extra only by its folder stays ticked, as
-    // before; Deselect takes those out too.
+    // Left out of the first selection: what is plainly not the show. A
+    // file that is an extra only by its folder stays ticked.
     function looksUnwanted(file) {
         return extraTags(file).some(tag => tag !== 'folder');
     }
@@ -127,13 +99,10 @@
         return pad(eps[0]) + '-' + pad(eps[eps.length - 1]);
     }
 
-    // Wanted-page batch grabs: keep only the files whose parsed
-    // episodes (`PreviewFile.episodes`, parsed server-side) include one
-    // the caller wants, so a twelve-episode pack for two missing
-    // episodes downloads two files, and the commit records those two.
-    // When no file matches (a pack whose names carry no numbers), the
-    // default selection stands and the note says so; the user can still
-    // pick by hand.
+    // Wanted-page batch grabs: tick only the files whose parsed episodes
+    // include a wanted one, so a twelve-episode pack for two missing
+    // episodes downloads two files. With no match (names without numbers)
+    // the default selection stands and the note says so.
     function applyWantedEpisodes() {
         if (!session || !session.wantedEpisodes.length) return;
         const want = new Set(session.wantedEpisodes);
@@ -150,9 +119,8 @@
         }
         session.wanted = new Set(matching.filter(i => !looksUnwanted(session.files[i])));
         if (session.wanted.size === 0) {
-            // Every match looks like an extra (a sample, an NCOP).
-            // Nothing is ticked, Confirm is off, and a walkaway
-            // cancels; the user picks by hand.
+            // Every match looks like an extra: nothing is ticked and
+            // the user picks by hand.
             session.preselectNote = 'The files for ' + label
                 + ' look like extras, so none is selected. Tick what you want.';
             return;
@@ -171,22 +139,20 @@
         session = null;
     }
 
-    // Tell the server a preview is off: it removes the paused torrent
-    // (when the preview added it) and drops the row, so nothing is
-    // grabbed. A beacon when the page itself is going away, since a
-    // fetch would be cancelled with it.
+    // Cancel a preview: the server removes the paused torrent (if the
+    // preview added it) and drops the row. A beacon when the page is
+    // going away, since a fetch would be cancelled with it.
     function cancelPreview(previewId, useBeacon) {
         if (!previewId) return;
         postCancel(JSON.stringify({ preview_id: previewId }), useBeacon);
     }
 
-    // The same for a preview whose request has not answered yet, so
-    // there is no id to name it by: the server finds it by the
-    // release's info hash. Only the page going away needs it. A
-    // dialog closed during the wait, or a boosted navigation, leaves
-    // this script running, and the answer cancels by id when it comes
-    // (`openGrabPicker`); a closed or reloaded tab hears no answer, and
-    // the preview it left was grabbed whole by the walkaway sweep.
+    // Cancel a preview whose request hasn't answered (no id yet): the
+    // server finds it by info hash. Only needed when the page goes away.
+    // A dialog closed during the wait, or a boosted navigation, leaves
+    // this script alive to cancel by id when the answer comes; a closed
+    // or reloaded tab never hears it, and the walkaway sweep would grab
+    // the preview whole.
     function cancelPreviewByHash(infoHash, useBeacon) {
         if (!infoHash) return;
         postCancel(JSON.stringify({ info_hash: infoHash }), useBeacon);
@@ -206,37 +172,31 @@
         }).catch(() => {/* the sweep clears a row the server still holds */});
     }
 
-    // The session ends without a Confirm: cancel it, unless Confirm was
-    // pressed and its answer is still on the way (`confirmGrab` then
-    // settles it) or has already come.
+    // End without Confirm: cancel, unless Confirm was pressed (its
+    // answer settles the preview).
     function abandonSession(useBeacon) {
         if (session && !session.confirming && !session.confirmed) {
             cancelPreview(session.previewId, useBeacon);
         }
     }
 
-    // A boosted navigation away from a page that holds the picker: the
-    // modal's markup is gone, so the session ends the way a close does.
+    // A boosted navigation away: the dialog's markup is gone, so the
+    // session ends as a close does.
     function unmountGrabPicker() {
         opening = null;
         abandonSession(false);
         resetSession();
     }
 
-    // What closing means for the session, however the dialog was
-    // closed (the X, Escape, a click outside, or `closeModal`
-    // below): bound to the dialog's close event in
-    // `bindGrabPickerHandlers`.
+    // However the dialog closed (X, Escape, click outside, `closeModal`).
     function onPickerClosed() {
-        // A preview still on its way has nothing to open into; its
-        // answer cancels it (`openGrabPicker`).
+        // A preview still on its way is cancelled by its answer.
         opening = null;
         abandonSession(false);
         resetSession();
     }
 
-    // Showing and hiding is the dialog controller's (base.js). If the
-    // dialog was not open there is no close event, so tidy up here.
+    // If the dialog wasn't open there is no close event, so tidy up here.
     function closeModal() {
         if (!window.ryokanModal.close($('grab-picker-modal'))) onPickerClosed();
     }
@@ -248,11 +208,8 @@
             return false;
         }
         window.ryokanModal.open(modal);
-        // Reset the confirm button shape explicitly on open. A prior
-        // session's `confirmGrab` sets the button to "Sending…" +
-        // disabled, and closeModal doesn't undo it; without this,
-        // the next modal open inherits the stale "Sending…" state
-        // and the user can't click through.
+        // A previous session's `confirmGrab` left the button "Sending…"
+        // and disabled.
         const confirmBtn = $('grab-picker-confirm');
         if (confirmBtn) {
             confirmBtn.disabled = false;
@@ -347,10 +304,8 @@
         }
     }
 
-    // The default view: every file under its own name, one line each.
-    // Where a file sits is the Tree view's to show. A line with the
-    // file's folder used to stand under each name here, and for most
-    // releases it was the release's own folder on every row.
+    // The default view: one line per file, by base name. Folders are the
+    // Tree view's.
     function renderFlatView() {
         const rows = session.files.map((f, idx) => {
             const checked = session.wanted.has(idx) ? 'checked' : '';
@@ -377,14 +332,11 @@
         `;
     }
 
-    // The Tree view: the release's folders as they are. Every row has
-    // the same three columns (an arrow for a folder, a box, the name),
-    // a folder's contents sit one column further in with a line down
-    // their left edge, and a folder's own files come before its
-    // subfolders, so what follows a folder's row is what is in it.
-    // A folder's box stands for every file under it. <details> does
-    // the folding; `session.collapsed` remembers which folders are
-    // shut, since the menus and the box above redraw the list.
+    // The Tree view: the release's folders as they are, a folder's own
+    // files before its subfolders, so what follows a folder's row is what
+    // is in it. A folder's box stands for every file under it. <details>
+    // does the folding; `session.collapsed` remembers shut folders across
+    // redraws.
     function renderTreeView() {
         const root = { subdirs: new Map(), files: [] };
         session.files.forEach((f, idx) => {
@@ -444,8 +396,8 @@
         return `<div class="grab-picker-file-list"><div class="grab-picker-tree">${renderNode(root, '')}</div></div>`;
     }
 
-    // A folder's box from its files' boxes: ticked with all of them,
-    // part-ticked (the dash, forms.css `[data-partial]`) with some.
+    // A folder's box: ticked with all its files, part-ticked (forms.css
+    // `[data-partial]`) with some.
     function syncFolderBoxes() {
         const body = $('grab-picker-body');
         if (!body) return;
@@ -460,8 +412,7 @@
         });
     }
 
-    // The selection changed by hand: the preselect note describes one
-    // the user has now left, and its count would be stale.
+    // A hand edit makes the preselect note and its count stale.
     function selectionChangedByHand() {
         const body = $('grab-picker-body');
         if (session.preselectNote) {
@@ -477,8 +428,8 @@
     function attachRowHandlers() {
         const body = $('grab-picker-body');
         if (!body) return;
-        // A file's box. The row's strike-through follows in place, with
-        // no redraw, so the list stays scrolled where it is.
+        // The strike-through follows in place, with no redraw, so the
+        // list keeps its scroll.
         const setFile = (cb, on) => {
             const idx = Number(cb.dataset.idx);
             cb.checked = on;
@@ -533,11 +484,9 @@
         totalEl.innerHTML = `Selected <strong>${escHtml(formatBytes(selected))}</strong>
             of ${escHtml(formatBytes(total))}
             (${session.wanted.size} of ${session.files.length} files)`;
-        // Nothing ticked is nothing to grab: Confirm would add a
-        // torrent with every file skipped, and the walkaway sweep
-        // reads a posted empty selection as a cancel.
-        // Not while Confirm's answer is on its way: the button is
-        // "Sending…" and off until that settles.
+        // Nothing ticked: Confirm would add a torrent with every file
+        // skipped, and the walkaway sweep reads an empty selection as a
+        // cancel. Left alone while Confirm's answer is on its way.
         const confirmBtn = $('grab-picker-confirm');
         if (confirmBtn && !session.confirming) {
             const none = session.wanted.size === 0;
@@ -547,10 +496,8 @@
         updateToolbar();
     }
 
-    // Whether a file is of a menu row's kind: `episodes` is the show's
-    // own files (no tag), `extras` every file with one, anything else
-    // a tag. A file with two tags (a creditless opening in an extras
-    // folder) is of both kinds.
+    // `episodes` is the show's own files (no tag), `extras` any tagged
+    // file, anything else one tag. A file with two tags is of both kinds.
     function isOfKind(file, kind) {
         const tags = extraTags(file);
         if (kind === 'episodes') return tags.length === 0;
@@ -558,13 +505,8 @@
         return tags.includes(kind);
     }
 
-    // The bar follows the selection. The box is ticked with every file
-    // and part-ticked (a dash, forms.css `[data-partial]`) with some.
-    // Select and Deselect are there only for a release that has
-    // extras: with none, every row would be "every file", which the
-    // box already is. A row is off when it would change nothing
-    // (Select: all of its files are ticked; Deselect: none is), and a
-    // button once all of its rows are.
+    // Select and Deselect appear only for a release with extras. A row is
+    // off when it would change nothing, a button once all its rows are.
     function updateToolbar() {
         if (!session) return;
         const all = $('grab-picker-all');
@@ -576,8 +518,8 @@
             all.toggleAttribute('data-partial', some);
         }
         const kinds = EXTRA_KINDS.filter(([tag]) => session.files.some(f => isOfKind(f, tag)));
-        // Episodes first, then every extra at once (the same as the
-        // one kind when there is only one), then each kind.
+        // Episodes, then all extras (only when there are several kinds),
+        // then each kind.
         const rows = [['episodes', 'Episodes']];
         if (kinds.length > 1) rows.push(['extras', 'All extras']);
         const counts = new Map();
@@ -597,10 +539,9 @@
             const trigger = menu.querySelector('[data-menu-trigger]');
             if (!panel || !trigger) return;
             menu.hidden = kinds.length === 0;
-            // The rows are written once per file list and only switched
-            // on and off after that, so a click's own row is still in
-            // the page when base.js closes the menu and hands the focus
-            // back.
+            // Rows are written once per file list and only toggled after,
+            // so a clicked row is still in the page when base.js closes
+            // the menu and hands focus back.
             if (panel.dataset.kinds !== signature) {
                 panel.dataset.kinds = signature;
                 const row = ([kind, label]) => `<button type="button" class="dropdown-item" data-grab-picker-kind="${kind}" data-menu-close>${escHtml(label)}</button>`;
@@ -645,8 +586,7 @@
         queueSelectionSync();
     }
 
-    // A row of Select or Deselect: tick or untick every file of that
-    // kind, and leave the rest of the selection as it is.
+    // Tick or untick every file of a kind, leaving the rest.
     function pickKind(kind, select) {
         if (!session) return;
         session.preselectNote = '';
@@ -667,9 +607,7 @@
         fetch(`/api/grab/preview/${encodeURIComponent(forId)}`)
             .then(r => {
                 if (r.status === 404) {
-                    // The sweep committed or a cancel fired. The text
-                    // used to say the release was downloading, which a
-                    // cancel made untrue.
+                    // The sweep committed it or a cancel fired.
                     previewGone(forId);
                     return null;
                 }
@@ -679,9 +617,7 @@
             .then(data => {
                 if (!data || !session) return;
                 if (data.status === 'error') {
-                    // Terminal for now — the two-button retry dialog
-                    // needs backend endpoints that aren't implemented yet.
-                    // User's action is Close; sweep handles cleanup.
+                    // Terminal: the user closes and the sweep cleans up.
                     renderStatus(data.error || 'Metadata fetch failed', {
                         error: true,
                         hint: 'The tracker may be slow or the release may have no seeders yet. Close this modal to let the background sweep handle it, or open the Downloads page to manage the paused torrent directly.',
@@ -699,30 +635,27 @@
                     unwanted.forEach(i => session.wanted.delete(i));
                     applyWantedEpisodes();
                     renderFileList();
-                    // The walkaway sweep must know the pre-selection
-                    // from the first moment the list is on screen.
+                    // The walkaway sweep must know the preselection
+                    // from the first moment the list is shown.
                     flushSelectionSync();
                     return;
                 }
-                // Still fetching_metadata — keep polling.
+                // Still fetching_metadata.
                 session.pollTimer = setTimeout(pollPreview, POLL_INTERVAL_MS);
             })
             .catch(err => {
                 console.error('[grab-picker] poll failed:', err);
                 if (!session) return;
-                // Network blip — don't give up. Retry at the normal cadence.
+                // Network blip: retry, slower.
                 session.pollTimer = setTimeout(pollPreview, POLL_INTERVAL_MS * 2);
             });
     }
 
-    // The server no longer holds this preview: the walkaway sweep took
-    // it (a tab left in the background long enough has its timers
-    // slowed past the heartbeat window), or another tab on the same
-    // release confirmed or cancelled it. Say so and take Confirm away.
-    // The heartbeat used to only stop itself here, on the word of a
-    // comment that the next poll would show the message, but polling
-    // ends once the list is on screen: the picker stayed up with a
-    // live Confirm over a grab that had already gone through.
+    // The server no longer holds this preview: the walkaway sweep took it
+    // (a background tab's timers can be slowed past the heartbeat window),
+    // or another tab confirmed or cancelled it. Say so and take Confirm
+    // away. Polling has ended once the list is shown, so this is the only
+    // place that finds out.
     function previewGone(forId) {
         if (!session || session.previewId !== forId) return;
         if (session.pollTimer) { clearTimeout(session.pollTimer); session.pollTimer = null; }
@@ -752,12 +685,9 @@
 
     // ─── Selection sync (the walkaway auto-commit's input) ─────────
     //
-    // The sweep that commits an abandoned picker used to mark every
-    // file wanted; from the Wanted page that meant a whole season pack
-    // for one ticked episode. The modal now posts its tick state so
-    // the sweep commits that instead: debounced after a change, at
-    // once when the list arrives, on close, and from pagehide through
-    // sendBeacon (a fetch would be cancelled with the page).
+    // Posted debounced after a change, and at once when the list arrives,
+    // so a dead browser's picker commits what was ticked rather than the
+    // whole release.
     const SELECTION_DEBOUNCE_MS = 400;
 
     function selectionPayload() {
@@ -800,15 +730,13 @@
         sendSelection(!!useBeacon);
     }
 
-    // The window hook below is reassigned on every execution of this
-    // script (each boosted visit), so the once-bound window listener
-    // always reaches the instance that owns `session`
-    // (`window.openGrabPicker` is reassigned the same way) rather
-    // than the first visit's stale closure.
+    // Reassigned on every run of this script (each boosted visit), so the
+    // once-bound pagehide listener reaches the instance that owns
+    // `session`, not the first visit's stale closure.
     window.__ryokanGrabPickerFlush = function () {
         if (!session) {
-            // Still waiting for the preview to answer: there is no id
-            // yet, and this page will not be here for the answer.
+            // Still waiting for the preview: no id yet, and this page
+            // won't be here for the answer.
             if (opening) {
                 cancelPreviewByHash(opening.infoHash, true);
                 opening = null;
@@ -817,8 +745,8 @@
         }
         abandonSession(true);
         resetSession();
-        // A page the browser brings back from its cache must not show
-        // the picker of a preview that is gone.
+        // A page restored from the back-forward cache must not show the
+        // picker of a preview that is gone.
         const modal = $('grab-picker-modal');
         if (modal) window.ryokanModal.close(modal);
     };
@@ -830,8 +758,8 @@
         });
     }
 
-    // While Confirm's answer is on its way the list is not to be
-    // changed: what was ticked at the press is what was sent.
+    // While Confirm's answer is on its way the list is frozen: what was
+    // ticked at the press is what was sent.
     function setListInert(on) {
         ['grab-picker-body', 'grab-picker-toolbar'].forEach(id => {
             const el = $(id);
@@ -845,14 +773,12 @@
         if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Sending…'; }
         setListInert(true);
         const wantedIndices = Array.from(session.wanted).sort((a, b) => a - b);
-        // Read now: the dialog can be closed while this is being sent,
-        // which drops the session, and the answer still has to be
-        // reported and handed to the page that asked.
+        // Read now: the dialog can be closed while this is out, which
+        // drops the session.
         const fileCount = session.files.length;
         const onConfirm = session.onConfirm;
         const previewId = session.previewId;
-        // Closing the dialog from here on is not a cancel: the grab
-        // was asked for.
+        // From here a close is not a cancel: the grab was asked for.
         session.confirming = true;
         fetch('/api/grab/confirm', {
             method: 'POST',
@@ -860,19 +786,14 @@
             body: JSON.stringify({
                 preview_id: session.previewId,
                 wanted_indices: wantedIndices,
-                // Carry the user's acknowledgement of the inline
-                // blocklist warning through to the backend so it can
-                // flip the old failed rows to `replaced` alongside
-                // the fresh grab write.
+                // The user acknowledged the blocklist warning: the server
+                // flips the old failed rows to `replaced`.
                 unblock: !!session.unblockAcked,
             }),
         })
         .then(async r => {
-            // A refusal is plain text (nothing selected, or the client
-            // rejected the selection: nothing was grabbed and the
-            // preview is still there, so the picker stays open for
-            // another try). Read as JSON it came out as "confirm
-            // failed (502)" with the reason dropped.
+            // A refusal is plain text. Nothing was grabbed and the
+            // preview is still there, so the picker stays open.
             const text = await r.text().catch(() => '');
             if (!r.ok) {
                 throw new Error(text || `confirm failed (${r.status})`);
@@ -894,10 +815,9 @@
                     body: `${wantedIndices.length} of ${fileCount} files queued`,
                 });
             }
-            // Only this session's dialog is closed. The dialog can be
-            // shut while this was being sent and another release's
-            // picker opened since: closing "the" dialog then shut that
-            // one and cancelled its preview.
+            // Close only this session's dialog: another release's picker
+            // may have been opened since, and closing it would cancel its
+            // preview.
             if (session && session.previewId === previewId) {
                 session.confirmed = true;
                 setListInert(false);
@@ -909,10 +829,9 @@
         })
         .catch(err => {
             if (session && session.previewId === previewId) {
-                // Still open: Confirm can be pressed again, and a
-                // close is a cancel again. The button is this
-                // session's to give back; after a close it may be
-                // another picker's.
+                // Still open: Confirm can be pressed again and a close is
+                // a cancel again. After a close the button may be another
+                // picker's, so it is only restored here.
                 session.confirming = false;
                 setListInert(false);
                 if (confirmBtn) {
@@ -920,9 +839,8 @@
                     confirmBtn.disabled = session.wanted.size === 0;
                 }
             } else {
-                // The dialog was closed while this was being sent.
-                // The message below says the grab failed, so the
-                // preview must not be left for the sweep to commit.
+                // Closed while sending, and the toast says it failed, so
+                // the sweep must not commit the preview.
                 cancelPreview(previewId, false);
             }
             window.ryokanToast && window.ryokanToast({
@@ -935,13 +853,10 @@
 
     // ─── Public entry point ────────────────────────────────────────
 
-    // Open the picker for a given release. `ctx` is optional metadata
-    // that feeds the header — `title`, `size` (human string),
-    // `seeders`, `group`, `infoHash`, and `indexerId` for a result that
-    // came from an indexer. When `infoHash` is omitted we
-    // derive it from the magnet URL; a `.torrent` HTTP URL without a
-    // hash in the ctx is rejected — the caller must pre-compute it
-    // (search results carry `info_hash` in their row data).
+    // Open the picker for a release. `ctx` (optional): `title`, `size`
+    // (human string), `seeders`, `group`, `infoHash`, `indexerId`,
+    // `seriesId`, `isBatch`, `wantedEpisodes`, `onConfirm`. Without
+    // `infoHash` it is read from the magnet; a `.torrent` URL then fails.
     window.openGrabPicker = function openGrabPicker(url, ctx) {
         ctx = ctx || {};
         if (session || opening) return; // one modal at a time
@@ -957,13 +872,11 @@
         }
 
         if (!openModal()) return;
-        // This attempt, until its preview answers. Closing the dialog
-        // first clears it (`onPickerClosed`), and the answer then finds
-        // it is no longer the one being waited for. Without this a
-        // dialog closed during the wait still got a session when the
-        // answer came: a heartbeat with no dialog, which kept the
-        // pending grab alive and made every later Grab on the page
-        // return at "one modal at a time".
+        // This attempt, until its preview answers. A close clears it
+        // (`onPickerClosed`), so a late answer knows it is no longer
+        // wanted. Otherwise the answer made a session with no dialog,
+        // whose heartbeat kept the pending grab alive and blocked every
+        // later Grab at "one modal at a time".
         const attempt = { infoHash };
         opening = attempt;
         renderHeader(ctx);
@@ -977,17 +890,14 @@
                 size: ctx.size || '',
                 seeders: ctx.seeders != null ? Number(ctx.seeders) : null,
                 group: ctx.group || '',
-                // Forward the search-hit's batch flag so the backend's
-                // grab-row write picks it up verbatim instead of
-                // inferring from file count.
+                // The search hit's batch flag, taken verbatim instead of
+                // inferred from the file count.
                 is_batch: !!ctx.isBatch,
             },
         };
         if (ctx.seriesId) body.series_id = Number(ctx.seriesId);
-        // The indexer the result came from, so the preview goes to that
-        // indexer's download client and the grab gets its seed rules.
-        // Left out, every picker grab was routed and recorded as a
-        // Nyaa one.
+        // The source indexer, so the preview goes to that indexer's
+        // download client and the grab gets its seed rules.
         if (ctx.indexerId != null && ctx.indexerId !== '') body.indexer_id = Number(ctx.indexerId);
 
         fetch('/api/grab/preview', {
@@ -996,10 +906,9 @@
             body: JSON.stringify(body),
         })
         .then(async r => {
-            // A refusal is plain text (the release is another series'
-            // download, no client is set up). Read as JSON it came out
-            // as "preview failed (409)" with the reason dropped. A page
-            // of markup (a proxy's error page) is not a sentence.
+            // A refusal is plain text (another series' download, no
+            // client set up). A page of markup (a proxy's error page) is
+            // not a sentence.
             const text = await r.text().catch(() => '');
             let data = {};
             try { data = JSON.parse(text); } catch (_) {}
@@ -1014,13 +923,10 @@
             return data;
         })
         .then(data => {
-            // Closed meanwhile: the preview that has just been made
-            // is cancelled like one closed a moment later. Unless the
-            // same release has been opened again since: the server
-            // hands a second request for a release the first one's
-            // preview, so this late answer names the live picker's
-            // own id, and cancelling it took the torrent from under
-            // the list on screen.
+            // Closed meanwhile: cancel the new preview, unless the same
+            // release has been opened again. The server hands a repeat
+            // request the first one's preview, so this late answer can
+            // name the live picker's own id.
             if (opening !== attempt) {
                 const id = data && data.preview_id;
                 const live = (session && (session.previewId === id || session.infoHash === attempt.infoHash))
@@ -1041,16 +947,14 @@
                 heartbeatTimer: null,
                 selectionTimer: null,
                 onConfirm: typeof ctx.onConfirm === 'function' ? ctx.onConfirm : null,
-                // Episodes the caller is after (the Wanted page's batch
-                // grab): once the file list arrives, only their files
-                // start checked. See applyWantedEpisodes.
+                // The caller's wanted episodes (applyWantedEpisodes).
                 wantedEpisodes: Array.isArray(ctx.wantedEpisodes)
                     ? ctx.wantedEpisodes.map(Number).filter(n => n > 0)
                     : [],
                 preselectNote: '',
             };
-            // Heartbeat immediately so a slow-metadata case doesn't
-            // trip the TTL sweep before the first 30s interval fires.
+            // At once, so slow metadata doesn't trip the TTL sweep
+            // before the first interval.
             sendHeartbeat();
             session.heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
             pollPreview();
@@ -1058,8 +962,8 @@
         .catch(err => {
             if (opening !== attempt) return;
             opening = null;
-            // A release that is somebody's download already is no
-            // fault of the client's.
+            // A 409 (someone's download already) is not the client's
+            // fault, so no hint.
             renderStatus((err && err.message) || 'Failed to open grab preview', {
                 error: true,
                 hint: err && err.status === 409 ? '' : 'Check that the download client is configured and reachable in Settings.',
@@ -1069,16 +973,8 @@
 
     // ─── Global handlers ───────────────────────────────────────────
     //
-    // hx-boost re-runs this script on every nav-back, but
-    // DOMContentLoaded only fires on the very first full page load —
-    // after that, a listener attached to it never executes. Without
-    // the readyState check the grab-picker modal's confirm / view /
-    // filter handlers and its close teardown would fail to bind on
-    // every revisit and the modal would be unresponsive.
-    //
-    // Per-element `dataset.bound` guards prevent the per-button
-    // listeners from accumulating. Closing itself (the X, Escape, a
-    // click outside) is the dialog controller's (base.js).
+    // `gpBound` guards keep repeated mounts from stacking listeners.
+    // Closing itself (X, Escape, click outside) is base.js's.
     function bindGrabPickerHandlers() {
         const backdrop = $('grab-picker-modal');
         const confirm = $('grab-picker-confirm');
@@ -1089,19 +985,18 @@
             el.dataset.gpBound = '1';
             el.addEventListener(ev, handler);
         }
-        // The dialog's element is new on every page and this script
-        // runs again with it. The page lifecycle calls this for each
-        // new page with the newest copy's functions, so the handlers
-        // bound here belong to the instance that owns `session`.
+        // The dialog element is new on every page and this script runs
+        // again with it, so the handlers bound here belong to the instance
+        // that owns `session`.
         bindOnce(backdrop, 'ryokan:modal-close', onPickerClosed);
         bindOnce(confirm, 'click', confirmGrab);
-        // A part-ticked box turns ticked when clicked, so some files
-        // becomes every file, and a second click none.
+        // A part-ticked box turns ticked when clicked: some files become
+        // every file, and a second click none.
         bindOnce(selectAll, 'change', () => {
             applyFilter(selectAll.checked ? 'check-all' : 'uncheck-all');
         });
-        // The rows of Select and Deselect come and go with the file
-        // list, so each panel listens for its own.
+        // Select and Deselect rows come and go with the file list, so each
+        // panel delegates.
         document.querySelectorAll('[data-grab-picker-kinds]').forEach(menu => {
             const select = menu.dataset.grabPickerKinds === 'select';
             bindOnce(menu.querySelector('.dropdown-menu'), 'click', evt => {
@@ -1111,9 +1006,8 @@
                 if (row && !row.disabled) pickKind(row.dataset.grabPickerKind, select);
             });
         });
-        // The View menu's rows. base.js closes the menu
-        // (`data-menu-close`); the per-element guard keeps a second
-        // mount from binding a row twice.
+        // The View menu's rows; base.js closes the menu
+        // (`data-menu-close`).
         document.querySelectorAll('[data-grab-picker-view]').forEach(row => {
             bindOnce(row, 'click', () => {
                 if (!session) return;
@@ -1122,19 +1016,10 @@
             });
         });
     }
-    // Wire through the page-lifecycle helper so the bind fires
-    // AFTER htmx settles each body swap. Direct script-execution-time
-    // binding was racy under boost — the modal element wasn't always
-    // queryable yet when the script reached the binding code, so on
-    // a boost-nav from another page the close / confirm / view /
-    // Escape / filter handlers never attached and the picker was
-    // unresponsive. Lifecycle helper wires through `htmx.onLoad`,
-    // which fires after the swap completes.
-    //
-    // The per-element `dataset.gpBound` guards in
-    // `bindGrabPickerHandlers` make the mount idempotent, so
-    // re-firing on every htmx.onLoad (including in-place refreshes
-    // of just the modal markup) doesn't accumulate listeners.
+    // Bound through the page lifecycle (`htmx.onLoad`, after the swap
+    // completes): binding at script execution raced the boosted swap and
+    // the dialog's element was not always there yet. DOMContentLoaded
+    // fires only on the first full load, hence the readyState fallback.
     if (typeof window.ryokanRegisterPageInit === 'function') {
         window.ryokanRegisterPageInit('grab-picker', {
             check: function () { return !!document.getElementById('grab-picker-modal'); },

@@ -1,19 +1,13 @@
 {% import "ui.html" as ui %}
-{# `id="indexer-section"` sits on the card root, NOT on an inner
-   element, so when an HTMX upsert or delete returns this same
-   partial via `hx-swap="outerHTML"` the response replaces the card
-   1:1. A previous version put the id on an inner wrapper; the
-   outerHTML swap then nested a fresh card inside the old one and
-   produced a duplicate "Indexers" heading after the first save. The
-   modal-rebind logic in `static/js/settings.js` listens for
-   `htmx:after:swap` on `#indexer-section`. #}
+{# The id is on the card root so an outerHTML swap of this partial replaces the
+   card one for one. On an inner element the swap nests a second card inside the
+   old one. #}
 <div class="cf-section" id="indexer-section">
     <h3>Indexers</h3>
         <h3 class="settings-subheading" style="margin-top:0;">Add indexer</h3>
 
-        {# Catalog grid — each tile opens the shared modal with the
-           matching seed pre-filled. The trailing "+ Add" tile opens
-           a blank Add form for users who want to skip the picker. #}
+        {# Catalog: each tile opens the modal pre-filled with its seed; the Add
+           tile opens a blank form. #}
         <div class="indexer-catalog-grid">
             {% for seed in indexer_catalog %}
             <div class="indexer-catalog-card{% if seed.is_generic %} indexer-catalog-card-generic{% endif %}"
@@ -39,16 +33,11 @@
 
         <h3 class="settings-subheading">Configured indexers</h3>
 
-        {# Existing-indexer cards — clickable body opens the Edit
-           modal; corner × deletes the row. Empty-state spans the
-           grid so the empty section reads as an instruction rather
-           than a blank panel. #}
+        {# Existing indexers: the body opens Edit, the corner × deletes. #}
         <div class="dc-card-grid">
-            {# The built-in Nyaa search, rendered from the config row
-               rather than an `indexers` row. It cannot be deleted,
-               only turned off; the modal it opens posts to
-               `/settings/indexers/nyaa`, the one writer for its
-               fields. #}
+            {# The built-in Nyaa search, rendered from the config row, not an
+               `indexers` row. It can be turned off but not deleted; its modal
+               posts to `/settings/indexers/nyaa`, the one writer of its fields. #}
             <article class="dc-card dc-card-builtin" id="indexer-card-nyaa">
                 <div class="dc-card-body"
                      role="button"
@@ -60,10 +49,8 @@
                         <div class="dc-card-title">
                             <strong class="dc-card-name">Nyaa</strong>
                         </div>
-                        {# No delete button on this card, so the pills
-                           take the corner: the status pill sits where
-                           the × is on the other cards, BUILT-IN beside
-                           it (`.dc-card-pills` in settings.css). #}
+                        {# No delete button here, so the pills take the corner
+                           (`.dc-card-pills`). #}
                         <div class="dc-card-pills">
                             <span class="dc-default-pill{% if !config.nyaa_enabled %} dc-default-pill-off{% endif %}" title="Ships with Ryokan">BUILT-IN</span>
                             {% if !config.nyaa_enabled %}
@@ -127,11 +114,8 @@
                             <span class="dc-default-pill" style="background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red);" title="Private tracker">PT</span>
                             {% endif %}
                         </div>
-                        {# Status pill — server-rendered from the row.
-                           Disabled wins over RSS state; otherwise the
-                           pill reflects the most recent RSS poll
-                           (off / error / ok / idle). Same taxonomy
-                           the old table used. #}
+                        {# Disabled wins; otherwise the last RSS poll (off,
+                           error, ok, idle). #}
                         {% if !idx.enabled %}
                         <span class="dc-status-pill dc-status-pill-disabled">Disabled</span>
                         {% else if !idx.rss_enabled %}
@@ -166,13 +150,6 @@
                     </dl>
                 </div>
                 <div class="dc-card-actions" onclick="event.stopPropagation()">
-                    {# Test button moved into the Edit modal only —
-                       a per-card Test surface added clutter (and was
-                       rendering as an oversized white button while
-                       the per-icon-button scaling was unsettled).
-                       Users who want to test an existing indexer
-                       click the card, which opens the Edit modal,
-                       which carries the Test button in its footer. #}
                     <form method="post" action="/settings/indexers/delete"
                           hx-post="/settings/indexers/delete"
                           hx-target="#indexer-section"
@@ -191,20 +168,12 @@
             {% endfor %}
         </div>
 
-        {# Shared modal — body content is replaced by HTMX on each
-           open (Add or Edit). Initial render is the blank Add form
-           so a section-partial swap (after a successful save) leaves
-           the modal at display:none with the right body for the
-           next Add click. #}
+        {# The body is replaced on each open (Add or Edit). #}
         {% call ui::modal("indexer-modal", "Add indexer", box_class = "modal-lg") %}
-                {# Empty on initial render — `openIndexerAddModal` /
-                   `openIndexerEditModal` fetch the right body via
-                   htmx.ajax on first click. Different from the DC
-                   modal (which pre-renders the Add form) because we
-                   want catalog-card clicks to land on a seed-pre-
-                   filled body, and pre-rendering one specific
-                   variant in the section partial would still need
-                   a swap on every other click anyway. #}
+                {# Empty until `openIndexerAddModal` / `openIndexerEditModal`
+                   fetch a body: a catalog tile needs a seed-filled one, so
+                   pre-rendering a blank Add form (as the download client modal
+                   does) would save nothing. #}
                 <div id="indexer-modal-body"></div>
         {% endcall %}
 </div>

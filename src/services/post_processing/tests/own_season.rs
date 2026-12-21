@@ -29,9 +29,8 @@ async fn with_a_season_2_file(hash: &str, series: &str) -> (ImportFixture, std::
     (fx, old)
 }
 
-/// The file is the series' own episode 5, so the upgrade takes its
-/// place. It was left beside the new one, and the next upgrade search
-/// found it below the cutoff again.
+/// The file is the series' own episode 5, so the upgrade replaces it
+/// rather than landing beside it.
 #[tokio::test]
 async fn an_upgrade_replaces_a_sequel_s_file_under_its_own_season() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -58,10 +57,8 @@ async fn an_upgrade_leaves_a_file_that_is_or_may_be_another_seasons() {
     }
 }
 
-/// The classify sweep writes a tag row for every file it finds, and the
-/// card, Wanted and the calendar read a row as the episode being here. A
-/// first season's episode 5 was downloaded for all three of them because
-/// the second season's was in the folder.
+/// A tag row reads as the episode being here, so the classify sweep writes
+/// none for another season's file in the folder.
 #[tokio::test]
 async fn the_classify_sweep_tags_no_episode_from_another_seasons_file() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

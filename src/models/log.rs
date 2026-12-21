@@ -33,10 +33,7 @@ impl LogLevel {
         }
     }
 
-    /// Ordinal severity (0–4) for comparison. Higher = more severe.
-    /// Used by the write-side min-level filter on the `logs` table so
-    /// a LogLevel::Debug emission is dropped when the configured floor
-    /// is Info or above.
+    /// Severity 0 (trace) to 4 (error), for the `logs` table's write floor.
     pub fn severity(&self) -> u8 {
         match self {
             LogLevel::Trace => 0,
@@ -58,20 +55,10 @@ pub enum LogCategory {
     Nyaa,
     AniList,
     Jikan,
-    /// Kitsu metadata provider — third in the AL → Jikan → Kitsu
-    /// fallback chain. Used by `metadata_sync` to attribute per-series
-    /// fallback rows to whichever provider actually carried the load,
-    /// instead of stuffing every fallback success into AniList. Both
-    /// the by-mal-id lookup and the title-fuzz path emit under this
-    /// category.
+    /// Kitsu, the last metadata fallback.
     Kitsu,
-    /// Download-client family — qBittorrent, Deluge, Transmission,
-    /// rTorrent, SAB. Was previously `QBit` (and persisted as the
-    /// `qbit` category string) when qBittorrent was the only client;
-    /// after the multi-client refactor it became a misleading name.
-    /// Renamed to `DownloadClient` and persisted as `download_client`;
-    /// the migration in `migrations::migrate` rewrites existing
-    /// `category = 'qbit'` log rows to `category = 'download_client'`.
+    /// Every download client. Stored as `download_client`; the legacy
+    /// `qbit` string still parses to it.
     DownloadClient,
     Jellyfin,
     Media,
@@ -79,35 +66,15 @@ pub enum LogCategory {
     Auth,
     System,
     PostProcess,
-    /// Quality-tag classification pipeline (`source*` modules). Per-decision
-    /// debug records emit under this category so the logs page can be
-    /// filtered to just classification trace output.
+    /// Source and quality classification.
     Quality,
-    /// Per-candidate release scoring breakdown (`services/auto_search.rs`).
-    /// Emits one debug row per scored candidate with the CF breakdown so
-    /// users can introspect "why did release X win over release Y" — see
-    /// plan §6.3 of `ryokan-custom-formats.md`.
+    /// Per-candidate release scoring breakdowns.
     Scoring,
-    /// External-account integration (issue #62). OAuth link / unlink
-    /// lifecycle, token refresh, per-tick sync telemetry, mapping
-    /// failures on MAL → AL lookups. Users read this category on the
-    /// System → Logs page to diagnose "my AL sync stopped working"
-    /// or "a MAL entry didn't import."
+    /// AniList / MAL account linking, token refresh and watch-list sync.
     ExternalSync,
-    /// multi-rss commit H — RSS sync telemetry across Nyaa,
-    /// indexer-RSS, and direct feeds. Replaces the old
-    /// `LogCategory::System` rows that legacy RSS code wrote, so
-    /// users diagnosing "is my SubsPlease feed actually polling"
-    /// filter on `Rss` rather than wading through general System
-    /// chatter. Plan decisions #10 and #11.
+    /// RSS sync across Nyaa, indexer feeds and direct feeds.
     Rss,
-    /// Outbound notification dispatch (issue #118). Per-provider send
-    /// outcomes — successful sends emit at info, send-side failures
-    /// (timeout, transport error, receiver-returned-error) emit at warn
-    /// with the provider name + event kind. Distinct from `System`
-    /// because users diagnosing "did my Discord webhook fire" want to
-    /// filter to just the dispatch chatter rather than wade through
-    /// startup / migration / supervisor noise.
+    /// Outbound notification sends.
     Notifications,
 }
 
@@ -145,9 +112,7 @@ impl LogCategory {
             "anilist" => Some(LogCategory::AniList),
             "jikan" => Some(LogCategory::Jikan),
             "kitsu" => Some(LogCategory::Kitsu),
-            // Accept the legacy "qbit" string so any pre-rename URL
-            // params (bookmarks, deep links) still resolve to the
-            // renamed variant. New rows persist as "download_client".
+            // Legacy name, kept so old bookmarked filter URLs resolve.
             "qbit" | "download_client" => Some(LogCategory::DownloadClient),
             "jellyfin" => Some(LogCategory::Jellyfin),
             "media" => Some(LogCategory::Media),
@@ -220,22 +185,18 @@ pub struct LogQuery {
     pub from: Option<String>,
     pub to: Option<String>,
     pub limit: i64,
-    /// Rows to skip before `limit` applies: the Logs page's numbered
-    /// pages are `(page - 1) * page_size`. `0` for the first page.
+    /// Rows to skip before `limit`: `(page - 1) * page_size`.
     pub offset: i64,
     pub before_id: Option<i64>,
 }
 
-/// One end of the Logs page's time range, in the form the timestamps
-/// are stored in (`YYYY-MM-DD HH:MM:SS`, UTC, which is also what the
-/// page's Time column shows).
+/// One end of the Logs page's time range, in the stored timestamp form
+/// (`YYYY-MM-DD HH:MM:SS`, UTC).
 ///
-/// Takes a date (`2026-12-09`) or a date and a time, to the minute or
-/// to the second, with a space or a `T` between them (a
-/// `datetime-local` field posts `2026-12-09T19:30`). What is left out
-/// is rounded outward: a date alone is the whole day and a time to the
-/// minute the whole minute, so `end` picks which edge. Anything else
-/// is `None`, and the range has no such end.
+/// Takes a date, or a date and a time to the minute or second with a space
+/// or a `T` between (a `datetime-local` field posts `2026-12-09T19:30`).
+/// What is left out is rounded outward: to the start of the day or minute,
+/// or its end when `end` is set. Anything else is `None` (no bound).
 pub fn time_bound(text: &str, end: bool) -> Option<String> {
     let text = text.trim().replace('T', " ");
     let full = match text.len() {
@@ -280,27 +241,21 @@ pub async fn insert(
     Ok(())
 }
 
-/// A single dynamically-bound parameter. Keeps numeric bindings
-/// (`i64`) in their native type instead of round-tripping through
-/// `String`, which matters for SQLite index usage: an integer column
-/// compared against a text-bound value goes through NUMERIC-affinity
-/// coercion and can lose its index, while a native `i64` bind is a
-/// straight `INTEGER == INTEGER` compare. `LIMIT ?` and `id > ?` are
-/// the two call sites that care.
+/// A dynamically bound parameter. Integers stay `i64`: an integer column
+/// compared against a text bind goes through affinity coercion and can
+/// lose its index.
 enum BindValue {
     Int(i64),
     Text(String),
 }
 
-/// The `WHERE` tail (level, category, search, cursor) shared by
-/// [`query`] and [`count_filtered`], so the page and its count can
-/// never disagree about what a filter means.
+/// The `WHERE` tail shared by [`query`] and [`count_filtered`], so a page
+/// and its count never disagree about a filter.
 fn filter_clause(params: &LogQuery) -> (String, Vec<BindValue>) {
     let mut sql = String::new();
     let mut binds: Vec<BindValue> = Vec::new();
 
     if let Some(ref level) = params.level {
-        // Filter to this level and above.
         let levels = levels_at_or_above(level);
         if !levels.is_empty() {
             let placeholders: Vec<&str> = levels.iter().map(|_| "?").collect();
@@ -341,8 +296,7 @@ fn filter_clause(params: &LogQuery) -> (String, Vec<BindValue>) {
     (sql, binds)
 }
 
-/// How many entries match the query's filters (limit and offset
-/// ignored): the Logs page's "N entries" and its page count.
+/// How many entries match the query's filters, ignoring limit and offset.
 pub async fn count_filtered(db: &SqlitePool, params: &LogQuery) -> Result<i64, sqlx::Error> {
     let (clause, binds) = filter_clause(params);
     let sql = format!("SELECT COUNT(*) FROM logs WHERE 1=1{clause}");
@@ -367,8 +321,6 @@ pub async fn query(db: &SqlitePool, params: &LogQuery) -> Result<Vec<LogEntry>, 
     binds.push(BindValue::Int(params.limit));
     binds.push(BindValue::Int(params.offset.max(0)));
 
-    // sqlx doesn't support dynamic bind lists easily, so we use query_as with raw SQL.
-    // Build the query manually.
     let rows: Vec<(i64, String, String, String, String, String)> =
         build_dynamic_query(&sql, &binds, db).await?;
 
@@ -388,7 +340,7 @@ pub async fn query(db: &SqlitePool, params: &LogQuery) -> Result<Vec<LogEntry>, 
         .collect())
 }
 
-/// Delete logs older than `days` days. Returns number of deleted rows.
+/// Delete logs older than `days` days. Returns the rows deleted.
 pub async fn cleanup(db: &SqlitePool, days: i64) -> Result<u64, sqlx::Error> {
     let result = sqlx::query("DELETE FROM logs WHERE timestamp < datetime('now', ?)")
         .bind(format!("-{} days", days))
@@ -397,7 +349,7 @@ pub async fn cleanup(db: &SqlitePool, days: i64) -> Result<u64, sqlx::Error> {
     Ok(result.rows_affected())
 }
 
-/// Get total log count (for the UI).
+/// Total log count.
 pub async fn count(db: &SqlitePool) -> Result<i64, sqlx::Error> {
     let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM logs")
         .fetch_one(db)
@@ -405,9 +357,7 @@ pub async fn count(db: &SqlitePool) -> Result<i64, sqlx::Error> {
     Ok(row.0)
 }
 
-/// Most recent log ID — only consumed by `handlers::system::endpoint_tests`
-/// as a cursor before seeding more rows; `#[allow(dead_code)]` because
-/// non-test builds don't compile the test module.
+/// Most recent log id, 0 when empty. Only tests use it.
 #[allow(dead_code)]
 pub async fn latest_id(db: &SqlitePool) -> Result<i64, sqlx::Error> {
     let row: Option<(i64,)> = sqlx::query_as("SELECT MAX(id) FROM logs")
@@ -416,18 +366,9 @@ pub async fn latest_id(db: &SqlitePool) -> Result<i64, sqlx::Error> {
     Ok(row.map(|r| r.0).unwrap_or(0))
 }
 
-/// Get new entries after a given ID (for live polling).
-///
-/// `level` applies "at or above" semantics (matching the logs page
-/// dropdown — "warn" means warn + error). `category`, if supplied and
-/// non-empty, is an exact match; `search`, likewise, is the page's
-/// message / detail substring filter, so a filtered page only ever
-/// receives rows it would have shown. All three are pushed into the SQL query
-/// so SQLite does the filtering and the round trip carries only
-/// matching rows. Previously the poll handler fetched 100 unfiltered
-/// rows every 3s and dropped the misses in-memory — cheap per row
-/// but wasteful when a user had (say) `level=error, category=grab`
-/// set and nothing was going wrong at the moment.
+/// Entries newer than `after_id`, for the live poll, filtered as the
+/// page is so it only receives rows it would show. `level` means "at or
+/// above"; an empty `category` or `search` is no filter.
 pub async fn entries_after(
     db: &SqlitePool,
     after_id: i64,
@@ -465,9 +406,8 @@ pub async fn entries_after(
         binds.push(BindValue::Text(pattern));
     }
 
-    // The page's time range ([`time_bound`] values): with an end in
-    // the past the poll finds nothing, which is right, since a new
-    // entry is outside what the page is showing.
+    // With the range's end in the past the poll finds nothing, which is
+    // right: a new entry is outside what the page shows.
     if let Some(from) = range.0 {
         sql.push_str(" AND timestamp >= ?");
         binds.push(BindValue::Text(from.to_string()));
@@ -507,10 +447,7 @@ fn levels_at_or_above(level: &str) -> Vec<String> {
     all[idx..].iter().map(|s| s.to_string()).collect()
 }
 
-/// Execute a dynamically-bound query. We chain `.bind()` calls in a
-/// loop, dispatching on each bind's native type so that `i64` values
-/// stay `INTEGER`-typed at the sqlite protocol level instead of being
-/// stringified.
+/// Run a query with [`BindValue`] binds, each in its native type.
 async fn build_dynamic_query(
     sql: &str,
     binds: &[BindValue],
@@ -537,10 +474,7 @@ mod tests {
 
     #[test]
     fn log_level_round_trips_through_as_str_and_from_str() {
-        // The taxonomy is the canonical wire format on the `logs.level`
-        // column, so as_str ↔ from_str must be a true round-trip for
-        // every variant — a renamed variant that only updated one side
-        // would silently turn writes into the from_str default of Info.
+        // A variant renamed on one side only would read back as Info.
         for lvl in [
             LogLevel::Trace,
             LogLevel::Debug,
@@ -561,11 +495,6 @@ mod tests {
 
     #[test]
     fn log_level_from_str_unknown_value_coerces_to_info() {
-        // Per CLAUDE.md: `RYOKAN_DB_LOG_LEVEL` defaults to Info on an
-        // unknown value, and from_str is the read-side helper. Any
-        // future variant addition that updates `as_str` but forgets
-        // `from_str` would silently regress to this default — pinned
-        // here so the diff is loud.
         assert_eq!(LogLevel::from_str(""), LogLevel::Info);
         assert_eq!(LogLevel::from_str("verbose"), LogLevel::Info);
         assert_eq!(LogLevel::from_str("info"), LogLevel::Info);
@@ -573,8 +502,6 @@ mod tests {
 
     #[test]
     fn log_level_severity_is_strictly_increasing() {
-        // The write-side floor compares severities, so a non-monotonic
-        // ordering would let `Trace` writes through past a `Warn` floor.
         let chain = [
             LogLevel::Trace,
             LogLevel::Debug,
@@ -620,11 +547,6 @@ mod tests {
 
     #[test]
     fn log_category_round_trips_through_as_str_and_from_str() {
-        // Same invariant as LogLevel: every variant's wire string
-        // must parse back to itself. Adding a new variant requires
-        // updating both arms or this test fails — pinned per
-        // CLAUDE.md "Adding a new variant requires updating all
-        // three of the as_str / from_str / display-name match arms."
         for cat in all_categories() {
             assert_eq!(LogCategory::from_str(cat.as_str()), Some(cat));
         }
@@ -632,9 +554,7 @@ mod tests {
 
     #[test]
     fn log_category_from_str_unknown_returns_none() {
-        // Distinct from LogLevel — a bad category isn't coerced to a
-        // default, it's rejected. The handler-side filter then no-ops
-        // rather than silently filtering on the wrong column value.
+        // Unlike LogLevel, an unknown category is rejected, not coerced.
         assert!(LogCategory::from_str("not_a_category").is_none());
         assert!(LogCategory::from_str("").is_none());
     }
@@ -650,12 +570,6 @@ mod tests {
 
     #[test]
     fn log_category_download_client_renames_from_qbit() {
-        // The `QBit` variant was renamed to `DownloadClient` after the
-        // multi-client refactor since it covers Deluge / Transmission
-        // / rTorrent / SAB too. Persisted wire string flipped from
-        // "qbit" to "download_client" with a one-shot migration in
-        // `migrations::migrate` rewriting existing rows; the legacy
-        // string still parses for backward-compat URL params.
         assert_eq!(LogCategory::DownloadClient.label(), "Download Client");
         assert_eq!(LogCategory::DownloadClient.as_str(), "download_client");
         assert_eq!(
@@ -667,10 +581,6 @@ mod tests {
 
     #[test]
     fn log_category_labels_are_human_readable_for_each_variant() {
-        // Every variant must have a non-empty UI label — a missing
-        // arm in `label()` would cause a Rust compile-time
-        // exhaustiveness error on the match, but a regression where
-        // someone renames a label to "" wouldn't. Pin every label.
         for cat in all_categories() {
             let label = cat.label();
             assert!(!label.is_empty(), "{:?} label must be non-empty", cat);
@@ -791,8 +701,6 @@ mod tests {
             let db = db.clone();
             async move {
                 let rows = query(&db, &q).await.unwrap();
-                // The count the page sizes its pager by is over the
-                // same range.
                 assert_eq!(count_filtered(&db, &q).await.unwrap(), rows.len() as i64);
                 rows.into_iter().map(|r| r.message).collect::<Vec<_>>()
             }
@@ -807,9 +715,6 @@ mod tests {
         assert!(messages(Some("2026-12-10 00:00:00"), None).await.is_empty());
     }
 
-    /// The live poll asks for what is newer than the top row. With the
-    /// range's end in the past it gets nothing, so the page is not
-    /// given an entry it is not showing.
     #[tokio::test]
     async fn the_poll_keeps_to_the_time_range() {
         let db = in_memory_pool().await;
@@ -852,7 +757,6 @@ mod tests {
         let db = in_memory_pool().await;
         seed_three_levels(&db).await;
         let rows = query(&db, &LogQuery::default()).await.unwrap();
-        // ORDER BY id DESC — last insert (Error) wins.
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].level, "error");
         assert_eq!(rows[2].level, "debug");
@@ -860,7 +764,6 @@ mod tests {
 
     #[tokio::test]
     async fn query_level_filter_uses_at_or_above_semantics() {
-        // level=warn ⇒ warn + error pass through, info/debug/trace are dropped.
         let db = in_memory_pool().await;
         seed_three_levels(&db).await;
         let q = LogQuery {
@@ -942,7 +845,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // All `next` ids must be strictly less than the cursor.
         assert!(next.iter().all(|r| r.id < cursor));
     }
 
@@ -980,7 +882,6 @@ mod tests {
             .await
             .unwrap();
 
-        // level=warn + category=grab ⇒ only the second row.
         let rows = entries_after(&db, 0, 100, Some("warn"), Some("grab"), None, (None, None))
             .await
             .unwrap();
@@ -990,10 +891,6 @@ mod tests {
 
     #[tokio::test]
     async fn entries_after_treats_empty_category_as_unfiltered() {
-        // The `filter(|c| !c.is_empty())` arm makes an empty-string
-        // category equivalent to None — the handler passes "" when
-        // the user clears the dropdown rather than re-stringifying
-        // `Option<String>` into None at every layer.
         let db = in_memory_pool().await;
         insert(&db, LogLevel::Info, LogCategory::Search, "s", "")
             .await
@@ -1018,7 +915,6 @@ mod tests {
         insert(&db, LogLevel::Info, LogCategory::Search, "old", "")
             .await
             .unwrap();
-        // Roll the second row's timestamp 60 days into the past.
         sqlx::query(
             "UPDATE logs SET timestamp = datetime('now', '-60 days') WHERE message = 'old'",
         )
@@ -1048,10 +944,7 @@ mod tests {
 
     #[test]
     fn levels_at_or_above_unknown_falls_back_to_all_levels() {
-        // `position()` returning None ⇒ idx = 0 ⇒ all five levels.
-        // Pinned so a future change to "drop everything on unknown
-        // input" doesn't slip through silently and silently drop
-        // every log row past the filter.
+        // Dropping everything on an unknown level would hide every row.
         assert_eq!(
             levels_at_or_above("garbage"),
             vec!["trace", "debug", "info", "warn", "error"]
@@ -1060,11 +953,6 @@ mod tests {
 
     #[tokio::test]
     async fn count_filtered_and_offset_page_the_same_filter() {
-        // The Logs page asks for page N of a filter with `offset` and
-        // sizes its pagination from `count_filtered`; both must read
-        // the filter the same way, and the poll's `search` must be the
-        // same substring match so a filtered page only receives rows
-        // it would show.
         let db = crate::test_support::in_memory_pool().await;
         for i in 0..7 {
             insert(

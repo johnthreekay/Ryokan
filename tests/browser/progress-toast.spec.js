@@ -1,33 +1,12 @@
-// The SSE-driven progress toast (`ryokanProgressToast` in
-// `static/js/base.js`). Locks the JS-side wiring shipped in `746dd5c`
-// against the SSE endpoint at `/api/progress/{job_id}/stream` shipped
-// in the same commit.
-//
-// Per `feedback_migration_discipline`: SSE migrations need a browser
-// test because handler-level tests can't observe the JS-side
-// `EventSource` / message-listener / toast.update / toast.finalize
-// wiring. A handler test would catch a wire-shape regression but not a
-// JS regression that, e.g., never opens the EventSource, ignores the
-// `progress` event name, or fails to flip `lastTerminal` on the
-// terminal event.
-//
-// The first test:
-//   1. Pre-seeds 3 events into the registry via the fixture
-//      `__test/progress-emit` endpoint (info, info, success terminal).
-//   2. Opens the fixture page; `ryokanProgressToast` runs at
-//      DOMContentLoaded and connects to the SSE stream.
-//   3. Waits for the toast title to flip to the terminal event's title
-//      ("All done"). That confirms: EventSource opened, all 3 events
-//      arrived, terminal triggered finalize, the toast's content
-//      reflects the final event's title/body.
+// The SSE progress toast (`ryokanProgressToast` in `static/js/base.js`)
+// against `/api/progress/{id}/stream`. Handler tests can't see the
+// EventSource, the `progress` listener or update / finalize; this can.
 
 import { test, expect, exec, fixtureErrors } from './harness.js';
 
 /**
- * Pre-seed the fixture's 3-event sequence (info, info, success
- * terminal) into the app's progress registry under `progressId`.
- * POSTs without Origin / Referer are rejected by the same-origin CSRF
- * check.
+ * Pre-seed info, info, success (terminal) under `progressId` through
+ * `__test/progress-emit`. The POST needs an Origin for the CSRF check.
  */
 function emitProgress(app, progressId) {
   return fetch(`${app.baseURL}/__test/progress-emit?progress_id=${progressId}`, {
@@ -37,9 +16,8 @@ function emitProgress(app, progressId) {
 }
 
 /**
- * Read `read()` up to `tries` times, `intervalMs` apart, until its text
- * satisfies `done`. Resolves to whether it did; asserts nothing, like
- * the bounded loops the Rust tests ran before their `assert!`.
+ * Read `read()` up to `tries` times, `intervalMs` apart, until `done`
+ * holds. Resolves to whether it did; asserts nothing.
  */
 async function sawWithin(page, tries, intervalMs, read, done) {
   for (let i = 0; i < tries; i++) {
@@ -50,36 +28,20 @@ async function sawWithin(page, tries, intervalMs, read, done) {
   return false;
 }
 
-// SSE happy path: 3 events buffered, the toast walks through all three,
-// and the terminal one triggers finalize. Pins the *visible* terminal
-// title rather than the intermediate ones because intermediate events
-// can race the EventSource handshake (they may arrive in one batch or
-// in sequence depending on the browser's HTTP/1.1 chunk buffering); the
-// terminal title is the load-bearing assertion that tells us the toast
-// actually finished updating.
+// Three buffered events reach the toast and the terminal one finalizes it.
+// Only the terminal title is checked: intermediate ones may arrive batched
+// depending on the browser's chunk buffering.
 test('progress_toast_streams_buffered_events_and_finalizes_on_terminal', async ({ app, page }) => {
-  // Mint a unique progress id per test run so concurrent tests can't
-  // collide on the registry.
   const progressId = `p_test_${Date.now()}`;
 
-  // Pre-seed events into the registry. This pre-emits the entire
-  // 3-event sequence (terminal included) so by the time the EventSource
-  // handshake completes, the buffer is full and the stream drains
-  // synchronously then closes. That eliminates timing flakiness vs an
-  // emit-as-you-go shape.
+  // Emit everything first so the stream drains and closes at once, with
+  // no timing to race.
   const resp = await emitProgress(app, progressId);
   expect(resp.status, 'fixture pre-seed must succeed').toBe(200);
 
-  // Open the fixture page with the progress_id baked in. The page's
-  // inline script calls `ryokanProgressToast` at DOMContentLoaded,
-  // which opens an EventSource against
-  // `/api/progress/{progress_id}/stream`.
+  // The fixture calls `ryokanProgressToast` at DOMContentLoaded.
   await page.goto(`/__test/progress-toast-fixture?progress_id=${progressId}`);
 
-  // The toast lives in `#ryokan-toast-stack` (created by base.js's
-  // ryokanToast helper). Wait for the toast title to reach the terminal
-  // event's title: proves all 3 events landed and the terminal
-  // triggered toast.finalize().
   const stack = page.locator('#ryokan-toast-stack');
   await stack.waitFor({ state: 'attached', timeout: 5000 });
 
@@ -99,22 +61,10 @@ test('progress_toast_streams_buffered_events_and_finalizes_on_terminal', async (
   ).toBe(true);
 });
 
-// Boost-revisit safety: open the toast, navigate away, come back. No
-// orphan EventSource still firing, no listener accumulation. Catches
-// the same regression class the lifecycle-helper dedup fix (`c91bb0f`)
-// addressed for other modules: if the EventSource stays open after the
-// page is gone or fires events into a stale closure, the symptom would
-// be a second toast spawning on the new page.
-//
-// Skipped under boost specifically (which the fixture page doesn't have
-// anyway, no `<body hx-boost>`) so this asserts the simpler "old toast
-// stays gone after a fresh page load" property.
 test('finished_progress_toast_follows_a_full_navigation_exactly_once', async ({ app, page }) => {
-  // The toast runtime records live toasts in sessionStorage and
-  // rebuilds them on the next full page load. A finished toast with
-  // time left on its auto-dismiss must appear once on the next page
-  // (not twice: the old follower is gone with the document, and the
-  // record is consumed on restore).
+  // Live toasts are recorded in sessionStorage and rebuilt on the next
+  // full load. A finished one with time left appears exactly once: the
+  // old follower dies with the document and restore consumes the record.
   const progressId = `p_follow_${process.hrtime.bigint()}`;
 
   const resp = await emitProgress(app, progressId);
@@ -167,10 +117,8 @@ test('finished_progress_toast_follows_a_full_navigation_exactly_once', async ({ 
 });
 
 test('running_progress_toast_survives_a_boosted_swap_with_its_follower', async ({ app, page }) => {
-  // A job still running when the user follows a boosted link: the
-  // spinner toast is carried into the new body, its EventSource stays
-  // open, and the events that arrive afterwards land on the carried
-  // toast, which then finishes and drops the spinner.
+  // A running toast is carried across a boosted swap with its
+  // EventSource open, and later events finish it there.
   const progressId = `p_boost_${process.hrtime.bigint()}`;
 
   // Not seeded yet: the toast opens on "Initializing" with the spinner
@@ -203,8 +151,6 @@ test('running_progress_toast_survives_a_boosted_swap_with_its_follower', async (
     `the running toast is still on screen after the swap; got: ${JSON.stringify(text)}`,
   ).toBe(true);
 
-  // Now the job produces its events; the carried follower must see
-  // them.
   const resp = await emitProgress(app, progressId);
   expect(resp.status).toBe(200);
 

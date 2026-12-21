@@ -1,17 +1,12 @@
-/* pages/downloads.css: the Activity pages (Queue, History, Blocklist).
-
-   Each is a results table set on the page (`.results-table`,
-   pages/search.css): no card around it, the heading row pinned under
-   the page toolbar, the page itself scrolling. They were tables in a
-   panel that scrolled sideways inside it. The layout follows the room
-   the page column has, not the window (the docked sidebar takes 240px
-   of that), so the rules below measure this container. */
+/* Activity pages (Queue, History, Blocklist): a `.results-table`
+   (pages/search.css) set on the page, heading row pinned under the
+   toolbar. Layout follows the page column, not the window (the docked
+   sidebar takes 240px), so the rules below query this container. */
 .activity-page {
     container: activity / inline-size;
 }
 
-/* History's box and its one list: the box takes the line. Search
-   width, as on Logs; the table under it uses the whole page. */
+/* History's search box: the same width as on Logs. */
 .activity-search {
     display: grid;
     max-width: 1052px;
@@ -23,8 +18,8 @@
     min-width: 0;
 }
 
-/* Columns. The table's layout is fixed, so each width carries its
-   padding; the release name has none and takes what is left. */
+/* Fixed table layout: each width includes its padding. The release
+   name has no width and takes what is left. */
 .activity-table .act-col-when {
     width: 130px;
     white-space: nowrap;
@@ -38,8 +33,7 @@
     width: 150px;
 }
 
-/* A grab's episodes: the Wanted page's and the Calendar's labels, one
-   a run, wrapping in the column. */
+/* A grab's episode labels, one per run, wrapping in the column. */
 .act-eps {
     display: inline-flex;
     flex-wrap: wrap;
@@ -75,8 +69,7 @@
     width: 116px;
 }
 
-/* A series' name links to its page: the accent color, underlined only
-   under the pointer, as the old table had it. */
+/* Series link: accent color, underlined on hover. */
 .activity-table td a {
     color: var(--accent);
     text-decoration: none;
@@ -87,13 +80,11 @@
     text-decoration: underline;
 }
 
-/* A release name wraps in its column, as on the Search page. It was
-   cut at 420px with an ellipsis, in a table that grew to fit it. */
+/* A release name wraps in its column, as on the Search page. */
 .dl-torrent-name {
     overflow-wrap: anywhere;
 }
 
-/* A queue row's icon buttons, at the row's right end. */
 .dl-actions {
     display: inline-flex;
     gap: 2px;
@@ -103,9 +94,8 @@
     display: inline;
 }
 
-/* The blocklist's "nothing here" line is always in the page, after
-   the table when there is one: shown when the table has no rows,
-   which is also what is left when the last row is removed in place. */
+/* The blocklist's empty line is always in the page and shows when the
+   table has no rows, including after the last row is removed in place. */
 .blocklist-table:not(:has(tbody tr)) {
     display: none;
 }
@@ -114,11 +104,8 @@
     display: none;
 }
 
-/* Secondary info line under a History row's torrent name, used for
-   upgrade-chain hints. `.dl-replaced-note` is the generic "this row
-   was superseded" style; `.dl-replaced-note-upgrade` colors the other
-   side of the chain (the replacing row's "upgraded N" summary) so the
-   two kinds of note are told apart at a glance. */
+/* Upgrade-chain note under a History row's name. `-upgrade` colors the
+   replacing row's side so the two kinds of note are told apart. */
 .dl-replaced-note {
     font-size: 11px;
     color: var(--text-dim);
@@ -138,10 +125,9 @@
     color: var(--text);
 }
 
-/* Without the room for the columns a row is a block: the release on
-   top, what belongs to it under it. Seven columns in 700px left the
-   name a few characters wide. The heading row is gone there, so a
-   cell whose value would not say what it is says so itself. */
+/* Without room for the columns a row becomes a block: the release on
+   top, its details under it. The heading row is hidden, so a cell whose
+   value doesn't say what it is labels itself. */
 @container activity (max-width: 759px) {
     .activity-table thead {
         display: none;
@@ -164,9 +150,8 @@
         border-radius: var(--radius);
     }
 
-    /* Both classes, to outrank the results table's own cell rule
-       (padding and the line under each row), which comes later in the
-       page's stylesheets. */
+    /* Both classes, to outrank the results table's cell rule, which
+       loads later. */
     .results-table.activity-table td {
         width: auto;
         padding: 0;
@@ -191,8 +176,7 @@
         content: 'Grabbed ';
     }
 
-    /* No word before the episodes: their labels (`E05`) say what they
-       are, where a bare "5" needed "Episodes" in front of it. */
+    /* No label before the episodes: `E05` says what it is. */
 
     /* History: the series and its status, then when and which. */
     .history-table .act-col-release { order: 1; }

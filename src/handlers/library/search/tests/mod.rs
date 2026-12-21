@@ -64,18 +64,9 @@ fn related_entry(id: i64, title_english: &str, episodes: Option<i32>) -> anilist
     }
 }
 
-/// End-to-end exercise of the Phase 2 auto-expand route writer.
-/// Mirrors the real JoJo S1-S3 megapack case: the parent entry
-/// ("JoJo's Bizarre Adventure") owns the Phantom Blood / Battle
-/// Tendency files and a sibling relation ("Stardust Crusaders")
-/// owns the S3 files. After the pure inner fn runs, we expect two
-/// route rows to land in `grabbed_torrent_series` — one per series
-/// — with the unclaimed (parent) files routing to the franchise
-/// root.
-///
-/// The fn is split into outer (qBit metadata wait) + inner
-/// (`_with_files`) precisely so this test can feed synthetic
-/// filenames without spinning up qBittorrent.
+/// The JoJo S1-S3 megapack: the sibling relation ("Stardust Crusaders")
+/// claims the S3 files, and the unclaimed files route to the parent. One
+/// route row per series.
 #[tokio::test]
 async fn auto_expand_routes_sibling_and_parent_files() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -83,8 +74,6 @@ async fn auto_expand_routes_sibling_and_parent_files() {
         .expect("in-memory sqlite");
     crate::models::migrate(&db).await.expect("migrate");
 
-    // Seed the parent series row. The real grab path calls
-    // series::upsert first, so this matches production flow.
     let (parent_id, _) = series::upsert(
         &db,
         series::SeriesCore {
@@ -105,8 +94,6 @@ async fn auto_expand_routes_sibling_and_parent_files() {
     .await
     .expect("parent upsert");
 
-    // Record a grab row so there's a grab_id for the routes to
-    // attach to. `record_grab` returns Ok(Some(id)) on fresh insert.
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "dummyhash0000000000000000000000000000000",
@@ -119,10 +106,7 @@ async fn auto_expand_routes_sibling_and_parent_files() {
     .expect("record_grab")
     .expect("grab row inserted");
 
-    // Construct a parent AnimeDetail with one sibling relation.
-    // The sibling title must carry an extractable trailing
-    // subtitle ("Stardust Crusaders") for detect_sibling_entries
-    // to find a needle to match.
+    // The sibling title needs an extractable trailing subtitle.
     let mut parent_detail = empty_anime_detail(801, "JoJo's Bizarre Adventure");
     parent_detail.relations.push(related_entry(
         802,
@@ -130,8 +114,6 @@ async fn auto_expand_routes_sibling_and_parent_files() {
         Some(24),
     ));
 
-    // Two sibling files (match the Stardust Crusaders needle) and
-    // two parent files (bare franchise title, no sibling subtitle).
     let filenames = vec![
         "[Group] JoJo no Kimyou na Bouken - Stardust Crusaders - 01 [BD 1080p].mkv".to_string(),
         "[Group] JoJo no Kimyou na Bouken - Stardust Crusaders - 02 [BD 1080p].mkv".to_string(),
@@ -159,39 +141,30 @@ async fn auto_expand_routes_sibling_and_parent_files() {
         .expect("get_series_routes");
     assert_eq!(routes.len(), 2, "sibling route + parent route expected");
 
-    // The sibling route: claims file indices 0 and 1, its series_id
-    // differs from the parent, and the matched subtitle is the one
-    // trailing_subtitle_of extracted from the relation title.
     let sibling_route = routes
         .iter()
         .find(|r| r.series_id != parent_id)
         .expect("sibling route present");
     assert_eq!(sibling_route.file_indices, vec![0, 1]);
     assert_eq!(sibling_route.matched_subtitle, "Stardust Crusaders");
-    // Arc-local numbering (files E01, E02) → min_ep=1 ≤
-    // parent_cap=26 → offset=0, and stored episode_numbers
-    // equal the raw parsed values.
+    // Arc-local numbering (E01, E02): offset 0.
     assert_eq!(sibling_route.episode_offset, 0);
     assert_eq!(sibling_route.episode_numbers, vec![1, 2]);
 
-    // The parent route: claims the unclaimed media files (2 and 3)
-    // and reuses the caller-supplied episode numbers verbatim.
+    // The parent route takes the unclaimed files and the caller's
+    // episode numbers.
     let parent_route = routes
         .iter()
         .find(|r| r.series_id == parent_id)
         .expect("parent route present");
     assert_eq!(parent_route.file_indices, vec![2, 3]);
     assert_eq!(parent_route.episode_numbers, vec![1, 2]);
-    // Parent routes always carry offset 0.
     assert_eq!(parent_route.episode_offset, 0);
 }
 
-/// Smol Monogatari-style batch: absolute episode numbering runs
-/// across parent + sibling (E13 = last parent ep, E14 = first
-/// sibling ep). The fallback path detects Owarimonogatari Second
-/// Season via title-prefix matching AND the per-sibling offset
-/// pass sets offset=13 so the route row's episode_numbers store
-/// the effective (arc-local) 1..=7 instead of the raw 14..=20.
+/// Absolute numbering across parent and sibling (E14 is the sibling's
+/// first): the title-prefix fallback finds Owarimonogatari Second Season,
+/// and its route stores the arc-local 1..=7 with offset 13.
 #[tokio::test]
 async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -222,7 +195,7 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "owarismolhash00000000000000000000000000",
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         parent_id,
         &[],
         true,
@@ -231,10 +204,8 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
     .expect("record_grab")
     .expect("grab inserted");
 
-    // Parent AnimeDetail with a continuation relation. Use the
-    // real title "Owarimonogatari Second Season" — no delimiter,
-    // no 2-token trailing subtitle — so the subtitle path cannot
-    // match and the fallback path's title-prefix rule must fire.
+    // No delimiter or two-token subtitle in the title, so only the
+    // title-prefix fallback can match.
     let mut parent_detail = empty_anime_detail(21320, "Owarimonogatari");
     parent_detail.episodes = Some(13);
     parent_detail.relations.push(related_entry(
@@ -247,13 +218,13 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
     let mut filenames: Vec<String> = Vec::new();
     for n in 1..=13 {
         filenames.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
             n
         ));
     }
     for n in 14..=20 {
         filenames.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
             n
         ));
     }
@@ -267,7 +238,7 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
         parent_id,
         &parent_episode_numbers,
         grab_id,
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         &grab_ctx,
     )
     .await;
@@ -283,20 +254,15 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
         .iter()
         .find(|r| r.series_id != parent_id)
         .expect("sibling route present");
-    // Files 13..=19 (0-based indices) correspond to S07E14..E20.
     assert_eq!(sibling_route.file_indices, vec![13, 14, 15, 16, 17, 18, 19]);
-    // The matched subtitle records the detection method for
-    // operator inspection.
     assert!(
         sibling_route
             .matched_subtitle
             .starts_with("episode-range fallback")
     );
-    // Absolute numbering → offset = parent_cap = 13.
     assert_eq!(sibling_route.episode_offset, 13);
-    // Stored episode_numbers are effective (post-offset) values,
-    // so a later `find_imported_for_episode(sibling, 1)` upgrade
-    // query hits this route row correctly.
+    // Stored post-offset, so `find_imported_for_episode(sibling, 1)`
+    // finds this route.
     assert_eq!(sibling_route.episode_numbers, vec![1, 2, 3, 4, 5, 6, 7]);
 
     let parent_route = routes
@@ -309,13 +275,8 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
     );
     assert_eq!(parent_route.episode_offset, 0);
 
-    // Regression guard: auto-expand must also write per-episode
-    // `episode_quality_tags` + `episode_grab_history` rows for the
-    // newly-upserted sibling. Without these the sibling's series
-    // page renders UNKNOWN with no progress bar until post-
-    // processing backfills them (which, if the user has PP
-    // disabled, never happens). Uses the effective (post-offset)
-    // local episode numbers the route already stores.
+    // The new sibling gets its tag and history rows (post-offset
+    // numbers); with post-processing off nothing else writes them.
     let sibling_id = sibling_route.series_id;
     let sibling_tags = episode_tags::get_for_series(&db, sibling_id)
         .await
@@ -342,12 +303,7 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
     }
 }
 
-/// When the file list has no sibling matches, the inner fn is a
-/// no-op: no sibling series get upserted and no route rows get
-/// written. This exercises the early-return after
-/// `detect_sibling_entries_in_pack` returns an empty vec — the
-/// production path relies on that branch to avoid polluting the
-/// library with ghost rows for regular single-series grabs.
+/// No sibling in the file list: no series added, no route written.
 #[tokio::test]
 async fn auto_expand_noop_when_no_siblings_detected() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -387,8 +343,7 @@ async fn auto_expand_noop_when_no_siblings_detected() {
     .expect("record_grab")
     .expect("grab row inserted");
 
-    // No relations on the parent detail → no sibling candidates
-    // even though the file list is full of media files.
+    // No relations, so no sibling candidates.
     let parent_detail = empty_anime_detail(901, "My Dress-Up Darling");
     let filenames = vec![
         "[Group] My Dress-Up Darling - 01 [BD 1080p].mkv".to_string(),
@@ -418,17 +373,9 @@ async fn auto_expand_noop_when_no_siblings_detected() {
     );
 }
 
-/// #26 — Grab-time hydration gate must NOT fire when a series'
-/// only PREQUEL is a movie (format = "MOVIE"). JJK S1's only
-/// AL prequel is the JJK 0 movie; since absolute-numbered TV
-/// releases don't count movies, the existing cumulative = 0 is
-/// correct and we must not trigger an AL refresh on every
-/// auto-search.
-///
-/// Verifies the gate returns the series unchanged (cumulative
-/// still 0) WITHOUT attempting network I/O — if the gate were
-/// wrong, refresh_series_metadata would be called and the test
-/// would hit AL (and fail with a flaky network error).
+/// A series whose only prequel is a movie (JJK S1 and JJK 0) keeps offset
+/// 0 with no AniList refresh: absolute TV numbering doesn't count movies.
+/// A wrong gate would reach the network and fail.
 #[tokio::test]
 async fn cumulative_hydration_skips_movie_only_prequel() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -476,10 +423,7 @@ async fn cumulative_hydration_skips_movie_only_prequel() {
     );
 }
 
-/// #26 — Gate must short-circuit when cumulative is already
-/// non-zero: a series that's been hydrated before (e.g. by the
-/// periodic metadata_refresh sweep) should not re-hydrate on
-/// every auto-search.
+/// A series with an offset already is not hydrated again.
 #[tokio::test]
 async fn cumulative_hydration_skips_already_populated_series() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -537,11 +481,9 @@ async fn cumulative_hydration_skips_already_populated_series() {
     );
 }
 
-/// #206 — A curated anime-relations rule sets the offset without any
-/// AniList walk, and it fires even when the detail lists no TV prequel
-/// (Kai 2014's only prequel is a SPECIAL; that gap is what the rules
-/// are for). The rule's source entry is already cached here, so the
-/// hydration touches no network.
+/// A curated anime-relations rule sets the offset with no AniList walk,
+/// even when the detail lists no TV prequel (Kai 2014's only prequel is a
+/// SPECIAL).
 #[tokio::test]
 async fn cumulative_hydration_takes_the_anime_relations_rule_first() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -594,19 +536,10 @@ async fn cumulative_hydration_takes_the_anime_relations_rule_first() {
     );
 }
 
-/// Issue #45: full-scale JoJo Part 3 case. 48-episode BD megapack
-/// with absolute continuous numbering (no per-cour arc markers in
-/// the filenames) and Egypt-hen as a sibling of Stardust Crusaders
-/// on AniList. Egypt-hen's trailing "subtitle" is a single token
-/// ("Egypt-hen") so the subtitle path can't match — the
-/// episode-range fallback picks it up via title-prefix matching.
-///
-/// Verifies that:
-///   1. detection fires once (Egypt-hen sibling).
-///   2. the sibling route carries files 24..=47 (0-based) = E25..E48.
-///   3. episode_offset = 24 (parent_cap) so those map to local 1..=24.
-///   4. the sibling gets 24 quality-tag + grab-history rows (not 0).
-///   5. the parent route carries files 0..=23 = E01..=E24, offset 0.
+/// JoJo Part 3's 48-episode BD pack, numbered straight through, with
+/// Egypt-hen as Stardust Crusaders' sibling. Its one-token subtitle can't
+/// match, so the title-prefix fallback finds it: files E25-E48 route to
+/// it at offset 24 with their tag and history rows, E01-E24 to the parent.
 #[tokio::test]
 async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -647,11 +580,8 @@ async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
     .expect("record_grab")
     .expect("grab inserted");
 
-    // Parent AnimeDetail with Egypt-hen as a sibling relation. Use
-    // the real AL title form "... Stardust Crusaders - Egypt-hen";
-    // the trailing single-token subtitle can't be extracted, so
-    // detection falls through to the episode-range + title-prefix
-    // path.
+    // AniList's real title form; its one-token subtitle can't be
+    // extracted.
     let mut parent_detail =
         empty_anime_detail(20899, "JoJo's Bizarre Adventure: Stardust Crusaders");
     parent_detail.episodes = Some(24);
@@ -736,21 +666,9 @@ async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
     }
 }
 
-/// Issue #45: Owarimonogatari BD with an AL/BD episode-count
-/// disagreement. AL reports S1 = 12 eps (the aired ep 1 was a
-/// 48-min merged episode) but the [smol] BD splits that back into
-/// two ~24-min files, so the pack has 13 Owari S1 files + 7 Owari
-/// S2 files.
-///
-/// This is the case the user flagged as "frustrating" in issue #45.
-/// Verifies that:
-///   1. the sibling side is unaffected by the mismatch — Owari S2
-///      gets 7 files mapped to local 1..=7 via offset 13.
-///   2. the parent side gets all 13 files (including the "extra"
-///      ep 13 that AL doesn't know about), routed with offset 0.
-///
-/// The complementary UI fix lives in `pages::build_episodes` — see
-/// `build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count`.
+/// Owarimonogatari BD: AniList counts 12 episodes (the aired first was a
+/// merged double), the BD splits it, so the pack has 13 S1 files and 7 S2
+/// files. The sibling still gets its 7 at offset 13, and the parent all 13.
 #[tokio::test]
 async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -758,8 +676,7 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
         .expect("in-memory sqlite");
     crate::models::migrate(&db).await.expect("migrate");
 
-    // Parent: Owarimonogatari. Use AL's reported count (12), NOT
-    // the BD's file count (13). This is the whole point of the test.
+    // AniList's count (12), not the BD's (13).
     let (parent_id, _) = series::upsert(
         &db,
         series::SeriesCore {
@@ -783,7 +700,7 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "owarialmismatch000000000000000000000000000",
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         parent_id,
         &[],
         true,
@@ -801,18 +718,16 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
     ));
 
     // 13 parent files (S07E01..E13) + 7 sibling files (S07E14..E20).
-    // The parent's file 12 (E13) exists despite AL saying S1 has
-    // only 12 episodes — this is the mismatch we're testing.
     let mut filenames: Vec<String> = Vec::new();
     for n in 1..=13 {
         filenames.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
             n
         ));
     }
     for n in 14..=20 {
         filenames.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
             n
         ));
     }
@@ -825,7 +740,7 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
         parent_id,
         &(1..=12).collect::<Vec<_>>(),
         grab_id,
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         &grab_ctx,
     )
     .await;
@@ -837,9 +752,8 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
         .expect("get_series_routes");
     assert_eq!(routes.len(), 2, "sibling + parent route expected");
 
-    // Sibling route: 7 files (S07E14..E20) mapped to local 1..=7.
-    // `min_ep = 14`, parent_cap = 12 → offset = min_ep - 1 = 13.
-    // Local = raw - offset: 14→1, 15→2, ..., 20→7.
+    // Offset is the first sibling episode minus one (13), not the
+    // parent's count (12).
     let sibling_route = routes
         .iter()
         .find(|r| r.series_id != parent_id)
@@ -855,9 +769,7 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
     );
     assert_eq!(sibling_route.episode_numbers, vec![1, 2, 3, 4, 5, 6, 7]);
 
-    // Parent route: all 13 files including the "extra" E13 that
-    // AL doesn't know about. Offset stays 0 — parent files use
-    // their own local numbering.
+    // The parent keeps the E13 AniList doesn't know about.
     let parent_route = routes
         .iter()
         .find(|r| r.series_id == parent_id)
@@ -870,12 +782,7 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
     assert_eq!(parent_route.episode_offset, 0);
 }
 
-// ── Pure-helper coverage ─────────────────────────────────────────────
-//
-// Tests below cover the small pure helpers in `auto_search.rs` that
-// don't need a DB or a download client. The async/DB-backed
-// auto-expand tests above remain the load-bearing checks; these pin
-// the small functions that feed them.
+// ── Pure helpers ─────────────────────────────────────────────────────
 
 mod pure_helpers {
     use super::super::auto_search::display_title_for_progress;
@@ -901,8 +808,6 @@ mod pure_helpers {
 
     #[test]
     fn display_title_for_progress_returns_empty_when_both_empty() {
-        // Defensive — neither title is populated. The progress toast
-        // gets an empty body but the call doesn't panic.
         let mut detail = empty_anime_detail(1, "Show");
         detail.title_english = String::new();
         detail.title_romaji = String::new();
@@ -910,12 +815,7 @@ mod pure_helpers {
     }
 }
 
-// ── series_still_in_library (issue #102) ──────────────────────────────
-//
-// The cascade-stop guard at the top of run_auto_search_targets_with_
-// upgrades' per-target loop. Tests pin the three states the guard
-// distinguishes: no-series-bound, present, and removed. Without the
-// guard, removing a series mid-loop kept queueing per-episode grabs.
+// ── series_still_in_library ──────────────────────────────────────────
 
 #[cfg(test)]
 mod cascade_stop_tests {
@@ -949,10 +849,7 @@ mod cascade_stop_tests {
 
     #[tokio::test]
     async fn none_series_id_short_circuits_to_true() {
-        // The search-before-add flow doesn't bind a series_id; the
-        // guard must let it through unchanged. Otherwise every
-        // anonymous "preview search" call would terminate after the
-        // first target.
+        // A search with no series bound always goes on.
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         assert!(series_still_in_library(&db, None).await);
@@ -968,9 +865,6 @@ mod cascade_stop_tests {
 
     #[tokio::test]
     async fn removed_series_returns_false_so_loop_breaks() {
-        // The load-bearing case: user removes the series mid-loop.
-        // The next iteration's guard call must return false so the
-        // outer loop stops queueing per-episode grabs.
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         let id = seed_series(&db, 12345, "Removed Show").await;
@@ -980,25 +874,14 @@ mod cascade_stop_tests {
 
     #[tokio::test]
     async fn nonexistent_series_id_returns_false() {
-        // Defensive: if the caller passes a bogus id (race between
-        // `series_id_for_grab` resolution and the loop entry), the
-        // guard should treat it as "not in library" rather than
-        // erroring out.
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::models::migrate(&db).await.unwrap();
         assert!(!series_still_in_library(&db, Some(999_999)).await);
     }
 }
 
-// ─── Handler-level coverage for the four endpoints in mod.rs +
-//     interactive.rs that don't need a full Nyaa wiremock harness:
-//     the `api_series_detail` cache hit, the `anilist_search`
-//     400-on-invalid-source branch, and the cache-hit short circuit
-//     in both `interactive_search_*` endpoints. The Nyaa-backed
-//     non-cached paths in interactive_* are covered indirectly by
-//     `tests/auto_search_e2e.rs` (which tests `find_all_for_target`
-//     directly with the same RYOKAN_NYAA_API_BASE seam); the handler
-//     surface above that is just resolver + cache wiring.
+// ─── Handlers that need no Nyaa harness. The Nyaa-backed paths are in
+//     `tests/auto_search_e2e.rs`.
 
 #[cfg(test)]
 mod handler_endpoints {
@@ -1050,10 +933,7 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn api_series_detail_returns_cached_metadata_without_network() {
-        // Cache hit short-circuits resolve_series_context inline at
-        // line 263 of reconcile.rs without hitting AniList. Pin the
-        // happy path: `(_, _, detail)` unpacks to the cached
-        // AnimeDetail and the JSON body round-trips.
+        // A cache hit answers without AniList.
         let db = in_memory_pool().await;
         let anilist_id: i64 = 600;
         let series_id = seed_series(&db, anilist_id, "Cached Detail Show").await;
@@ -1079,9 +959,8 @@ mod handler_endpoints {
 
     #[test]
     fn a_failed_title_search_is_said_in_the_results_area() {
-        // Dogfood a2 #1. The Add Series modal swaps the response into
-        // its results area; a plain-text 500 is never swapped, so a
-        // failed search left the area blank, like one still running.
+        // htmx never swaps a 500, so a failed search must answer a 200
+        // fragment that says so.
         use askama::Template;
         let html = super::super::AnilistSearchResultsPartial {
             entries: Vec::new(),
@@ -1106,12 +985,7 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn anilist_search_returns_400_for_unrecognized_source_override() {
-        // `?source=` accepts only "al", "mal", or omitted. A typo
-        // (`?source=anilist`) should be a hard 400 — silently
-        // falling through to the config default would mask the bug
-        // and the toggle in the Add Series modal would look broken.
-        // The 400 fires BEFORE any AniList HTTP call so this test
-        // doesn't need network or wiremock.
+        // A typo in `?source=` is a 400, before any AniList call.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let result = anilist_search(
@@ -1186,7 +1060,7 @@ mod handler_endpoints {
         let html = super::super::interactive::test_helpers::build_partial_for_test(
             vec![
                 row(
-                    "[Leopard-Raws] Fruits Basket (2019) - 05",
+                    "[G] Fruits Basket (2019) - 05",
                     Some(note(IdentityVerdict::Rival)),
                 ),
                 row(
@@ -1208,10 +1082,8 @@ mod handler_endpoints {
         );
     }
 
-    /// #330 — A release the series' group filter refuses keeps its row
-    /// and says so: "blocked group" for the Blocked list, "outside group
-    /// filter" for a group the allowed list leaves out, with the reason
-    /// in the tooltip.
+    /// A release the group filter refuses keeps its row and says so:
+    /// "blocked group" or "outside group filter", the reason in the tooltip.
     #[test]
     fn interactive_partial_marks_releases_the_group_filter_refuses() {
         use askama::Template;
@@ -1221,15 +1093,15 @@ mod handler_endpoints {
             ..empty_search_result(title, "")
         };
         let cfg = crate::models::config::Config {
-            blocked_groups: "EMBER".into(),
+            blocked_groups: "GroupC".into(),
             ..Default::default()
         };
-        let filter = crate::services::group_filter::GroupFilter::new(&cfg, "Judas");
+        let filter = crate::services::group_filter::GroupFilter::new(&cfg, "GroupA");
         let html = super::super::interactive::test_helpers::build_filtered_partial_for_test(
             vec![
-                row("[Judas] Show - 01", "Judas"),
-                row("[SubsPlease] Show - 01", "SubsPlease"),
-                row("[EMBER] Show - 01", "EMBER"),
+                row("[GroupA] Show - 01", "GroupA"),
+                row("[GroupB] Show - 01", "GroupB"),
+                row("[GroupC] Show - 01", "GroupC"),
             ],
             &filter,
         )
@@ -1239,20 +1111,16 @@ mod handler_endpoints {
         assert_eq!(html.matches(">outside group filter<").count(), 1, "{html}");
         assert_eq!(html.matches(">blocked group<").count(), 1, "{html}");
         assert!(
-            html.contains("title=\"Group not in the group filter: SubsPlease."),
+            html.contains("title=\"Group not in the group filter: GroupB."),
             "{html}"
         );
-        assert!(html.contains("title=\"Blocked group: EMBER."), "{html}");
+        assert!(html.contains("title=\"Blocked group: GroupC."), "{html}");
     }
 
-    // ─── Interactive-search partial render (issue #166) ─────────
+    // ─── Interactive-search partial render ──────────────────────
 
-    /// HTMX path on `interactive_search_episode` returns a rendered
-    /// partial; this test exercises the build+render directly so it
-    /// doesn't need Nyaa or AL upstreams. Mirrors the AL-search test
-    /// shape: assert each load-bearing field reaches the rendered
-    /// HTML, then round-trip the `data-result` JSON to confirm the
-    /// per-row Grab button can read its full SearchResult payload.
+    /// Each field reaches the rendered row, and `data-result` parses back
+    /// to the full result.
     #[test]
     fn interactive_search_partial_renders_table_and_data_result() {
         use crate::services::nyaa::SearchResult;
@@ -1290,7 +1158,6 @@ mod handler_endpoints {
             indexer_id: Some(7),
             indexer_name: "Example-Indexer".into(),
         };
-        // Force a low-score row to confirm the score-class threshold.
         let mut low = hit.clone();
         low.score = 12;
         low.title = "[NoGroup] Show - 03.mkv".into();
@@ -1382,39 +1249,29 @@ mod handler_endpoints {
             assert_eq!(labels(&[3, 7]), "E03, E07");
         }
 
-        // High-score row class + the score badge value visible.
         assert!(
             html.contains("score-high"),
             "score>=80 must render the high band\n{html}"
         );
-        // Low-score row class.
         assert!(
             html.contains("score-low"),
             "score<40 must render the low band\n{html}"
         );
-        // Per-row Grab button uses the per-episode handler with the
-        // episode number from grab_episode_number.
         assert!(
             html.contains("grabInteractiveResult(3, this)"),
             "per-episode flow must wire the Grab button to the episode handler\n{html}"
         );
-        // Trusted tag rendered for the trusted hit.
         assert!(
             html.contains("trusted"),
             "is_trusted=true must surface the trusted tag\n{html}"
         );
-        // Empty `indexer_name` falls back to "Nyaa" so the column never
-        // renders blank.
+        // Empty `indexer_name` reads "Nyaa".
         assert!(
             html.contains(">Nyaa<"),
             "empty indexer_name must fall back to Nyaa\n{html}"
         );
 
-        // The Grab button's `data-result` carries the full SearchResult
-        // JSON. Round-trip parse it to confirm `grabInteractiveResult`
-        // can reconstruct the metadata it needs (url, title, group,
-        // info_hash, indexer_id) without the prior `_isearchResults`
-        // module-scope array.
+        // `data-result` carries what `grabInteractiveResult` posts.
         let needle = r#"data-result=""#;
         let start = html.find(needle).expect("data-result attr present") + needle.len();
         let end = start
@@ -1437,14 +1294,10 @@ mod handler_endpoints {
         );
     }
 
-    /// Batch flow: same partial, `grab_episode_number = None` →
-    /// Grab button calls the batch handler instead. Empty result
-    /// list renders the batch-specific copy.
     #[tokio::test]
     async fn an_empty_search_during_a_nyaa_failure_says_so() {
-        // Nothing found while Nyaa was failing: the modal is told
-        // so in the table's place (a 200, so htmx swaps it), an API
-        // caller gets the upstream error.
+        // The modal is told in the table's place (a 200, so htmx swaps
+        // it); an API caller gets the upstream error.
         let failed = super::super::interactive::test_helpers::search_failed_response;
         let modal = failed("Nyaa request failed: HTTP 503 Service Unavailable", true)
             .expect("the modal gets a page fragment");
@@ -1477,25 +1330,11 @@ mod handler_endpoints {
         );
     }
 
-    // ─── HTMX partial render (issue #166) ────────────────────────
+    // ─── Add New results partial ─────────────────────────────────
 
-    /// The HxRequest branch in `anilist_search` calls
-    /// `build_search_results_partial` with the AL hits and renders the
-    /// `partials/library/anilist_search_results.html` template. This
-    /// test exercises the build+render directly so it doesn't need an
-    /// AL upstream — the upstream call is what `anilist_search` does
-    /// before this code path runs, and its behavior is independent.
-    ///
-    /// Asserts every load-bearing field reaches the rendered HTML:
-    ///   - title chosen by language (english here),
-    ///   - external href shape (AL vs MAL → different host + id),
-    ///   - format / episode / status badges,
-    ///   - the `data-entry` JSON parses back to the same `id`, which
-    ///     is what `addSeries(id, this)` in `static/js/index.js` reads.
-    /// A result that is already in the library links to its page; it
-    /// has no Add button. Adding it again went through the monitor
-    /// picker, whose preselected "All episodes" pinned the series'
-    /// monitoring over whatever it had been set to.
+    /// A result already in the library links to its page instead of
+    /// opening the monitor dialog, whose choice would replace the
+    /// series' monitoring.
     #[tokio::test]
     async fn a_result_already_in_the_library_links_to_it() {
         use crate::services::anilist::AnimeEntry;
@@ -1549,9 +1388,8 @@ mod handler_endpoints {
             "{html}"
         );
         assert_eq!(html.matches("In library").count(), 2, "{html}");
-        // The poster is the one control: it adds a result that is not
-        // in the library, and is a link for one that is. No card has a
-        // button under it.
+        // The poster is the one control: add, or a link when in the
+        // library.
         assert_eq!(
             html.matches("addSeries(").count(),
             1,
@@ -1575,11 +1413,9 @@ mod handler_endpoints {
         );
     }
 
-    /// #292: AniList splits some MAL entries in two, so a MAL id names
-    /// two series. One part in the library must not mark the other as
-    /// "In library" (it linked to the first part's page and could not
-    /// be added). A MAL-sourced result has only its MAL id, and still
-    /// finds the row that holds it.
+    /// AniList splits some MAL entries in two: one part in the library
+    /// must not mark the other "In library". A MAL-sourced result, with
+    /// only its MAL id, still finds the row that holds it.
     #[tokio::test]
     async fn a_split_sibling_sharing_a_mal_id_is_not_in_the_library() {
         use crate::services::anilist::AnimeEntry;
@@ -1685,10 +1521,8 @@ mod handler_endpoints {
         );
         let html = partial.render().expect("partial renders");
 
-        // AL card: external link to anilist.co with the AL id, and the
-        // series page's tag boxes for format (underscore as a space),
-        // episode count and year, in that order. The airing status is
-        // in the strip under the poster.
+        // AL card: anilist.co link, then format (underscore as a space),
+        // episode count and year. The status is in the poster's strip.
         assert!(
             html.contains(r#"href="https://anilist.co/anime/21""#),
             "AL card must link to anilist.co with the entry id\n{html}"
@@ -1711,10 +1545,8 @@ mod handler_endpoints {
             "{html}"
         );
 
-        // MAL card: external link uses myanimelist.net + id_mal. What
-        // the provider does not know (no year, no format, no episode
-        // count) gets no box, not one reading "?" or "TBA", and the
-        // status falls back to the raw enum.
+        // MAL card: myanimelist.net link. What the provider does not
+        // know gets no box, and the status falls back to the raw enum.
         assert!(
             html.contains(r#"href="https://myanimelist.net/anime/9876""#),
             "MAL card must link to MAL with id_mal\n{html}"
@@ -1731,9 +1563,7 @@ mod handler_endpoints {
             "{html}"
         );
 
-        // The AL card's `data-entry` attribute must round-trip the JSON
-        // `addSeries` reads. Askama auto-escapes `"` to `&quot;`, so
-        // strip-then-parse to confirm the embedded payload is intact.
+        // `data-entry` must round-trip the JSON `addSeries` reads.
         let needle = r#"data-entry=""#;
         let start = html.find(needle).expect("data-entry attr present") + needle.len();
         let end = start
@@ -1741,10 +1571,7 @@ mod handler_endpoints {
                 .find('"')
                 .expect("data-entry attr is double-quoted");
         let escaped = &html[start..end];
-        // Askama 0.16 escapes `"` as `&#34;` (numeric character
-        // reference, not the named `&quot;` entity). Both forms are
-        // valid HTML; pinning to `&#34;` here keeps the test honest if
-        // a future Askama major flips back.
+        // Askama 0.16 escapes `"` as `&#34;`, not `&quot;`.
         let unescaped = escaped.replace("&#34;", "\"").replace("&amp;", "&");
         let parsed: serde_json::Value =
             serde_json::from_str(&unescaped).expect("data-entry JSON parses");
@@ -1759,12 +1586,8 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn interactive_search_episode_returns_cached_results_when_present() {
-        // Pre-populate the cache; the handler must short-circuit at
-        // line 339 of interactive.rs and return without touching
-        // the resolver, the config, or Nyaa. Pin the contract — a
-        // refactor that flipped the cache-key shape (e.g. to
-        // `(series_id, ep)` instead of `(request_id, Some(ep))`)
-        // would break the lookup and silently re-fetch every poll.
+        // A cache hit answers without the resolver, the config or Nyaa.
+        // Pins the key shape `(request_id, Some(ep))`.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
 
@@ -1798,22 +1621,16 @@ mod handler_endpoints {
         assert_eq!(results[0].title, "[Group] Cached Show - 05.mkv");
     }
 
-    // ─── grab_interactive_result + grab_batch_result happy path ──
+    // ─── grab_interactive_result + grab_batch_result ─────────────
     //
-    // The two grab handlers gate on `resolve_series_context` (cache-
-    // seeded so no AL traffic), then dispatch through
-    // `client_for_nyaa_with_id` -> torrent default -> the recording
-    // mock client below. Both write a `grabbed_torrents` row and
-    // per-episode `episode_quality_tags` rows. These tests pin the
-    // full handler chain end-to-end.
+    // Cache-seeded series (no AniList traffic), dispatched to the
+    // recording client below as the torrent default.
 
     use async_trait::async_trait;
     use std::sync::{Arc, Mutex};
 
-    /// Minimal recording client for the grab tests. Captures every
-    /// `add_torrent_returning_id` call and reports back via
-    /// `add_calls()`. Other trait methods are no-ops since the grab
-    /// handlers only touch the add path.
+    /// Records every `add_torrent_returning_id` call; everything else is
+    /// a no-op.
     struct GrabRecordingClient {
         add_calls: Mutex<Vec<(String, String)>>, // (url, info_hash)
     }
@@ -1905,13 +1722,8 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn grab_interactive_result_records_grab_and_writes_episode_tag() {
-        // Cache-seeded series + recording torrent default -> the
-        // handler resolves series context without network, picks the
-        // torrent default for Nyaa-flavored grabs, calls
-        // add_torrent_returning_id, persists a grabbed_torrents row,
-        // writes the per-episode quality tag, and returns Json{ok}.
-        // Pins the full happy-path chain. Pre-this-test grab.rs was
-        // 0% covered.
+        // A Nyaa grab goes to the torrent default, writes the grab row
+        // and the episode's tag, and answers ok.
         use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
         let db = in_memory_pool().await;
@@ -1930,9 +1742,7 @@ mod handler_endpoints {
         )
         .await;
 
-        // Empty info_hash so wants_selective short-circuits to false
-        // and we go straight through add_torrent_returning_id —
-        // exercises the dominant path, not the rare selective one.
+        // Empty info_hash: the plain add, not the selective one.
         let body = serde_json::json!({
             "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
             "title": "[Group] Grab Show - 03 (1080p) [WEB].mkv",
@@ -1950,7 +1760,6 @@ mod handler_endpoints {
         let axum::response::Json(resp) = result.expect("grab must succeed");
         assert_eq!(resp["ok"], true);
 
-        // The recording client saw exactly one add_torrent call.
         let calls = client.add_calls();
         assert_eq!(calls.len(), 1, "exactly one add_torrent call expected");
         assert!(
@@ -1958,8 +1767,6 @@ mod handler_endpoints {
             "url passed through verbatim"
         );
 
-        // grabbed_torrents row exists, scoped to the series, with the
-        // expected episode list and download_client_id stamp.
         let row: (i64, String, i64) = sqlx::query_as(
             "SELECT series_id, episode_numbers, download_client_id FROM grabbed_torrents WHERE torrent_name = ?",
         )
@@ -1971,7 +1778,6 @@ mod handler_endpoints {
         assert_eq!(row.1, "[3]");
         assert_eq!(row.2, 1, "stamped with the resolved client id");
 
-        // episode_quality_tags row was written for the grabbed episode.
         let tag_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ? AND episode_number = ?",
         )
@@ -1983,10 +1789,9 @@ mod handler_endpoints {
         assert_eq!(tag_count, 1);
     }
 
-    /// A page open on a series that was then removed sends its library
-    /// id. No library series answered it, and the number was still read
-    /// as an AniList id: the page of removed series 21 searched for One
-    /// Piece, and a pick went to the download client.
+    /// A page open on a removed series sends its library id, which must
+    /// not be read as an AniList id (removed series 21 would search One
+    /// Piece).
     #[tokio::test]
     async fn a_removed_series_page_reaches_no_other_anime() {
         use super::super::super::reconcile;
@@ -2060,11 +1865,7 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn grab_interactive_result_returns_400_when_url_is_empty() {
-        // The handler's url-empty guard is BEFORE the cache /
-        // resolve / client resolution chain, but cache-seeded so we
-        // can isolate the 400 surface. Pinning this branch protects
-        // against a refactor that swallowed the empty-URL case as a
-        // silent success.
+        // An empty URL is a 400, not a silent success.
         use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
         let db = in_memory_pool().await;
@@ -2097,10 +1898,7 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn grab_interactive_result_returns_400_when_no_download_client_configured() {
-        // Cache hit + empty pool -> client_for_nyaa_with_id returns
-        // None -> handler 400s with "Download client not configured".
-        // Pins the resolved-client.ok_or branch which previously had
-        // no direct test.
+        // No client: 400 "Download client not configured".
         use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
         let db = in_memory_pool().await;
@@ -2134,13 +1932,8 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn grab_batch_result_records_per_episode_tags_with_anilist_count_fallback() {
-        // Realistic complete-batch shape — title carries `(BD 1080p)`
-        // but no episode range, so batch_episode_numbers falls back
-        // to AnimeDetail.episodes (the AniList-reported count).
-        // empty_anime_detail seeds episodes: Some(26), so the
-        // handler fans out 26 per-episode quality tags. Pins the
-        // fallback path that real-world batches actually exercise —
-        // most release groups don't tag the range in the title.
+        // Most batch titles name no range (`(BD 1080p)`): the episode
+        // list falls back to the detail's count, 26 here.
         use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
         let db = in_memory_pool().await;
@@ -2185,9 +1978,6 @@ mod handler_endpoints {
                 .unwrap();
         assert_eq!(is_batch, 1, "batch grab must mark is_batch=true");
 
-        // 26 per-episode quality tags written — empty_anime_detail
-        // seeds episodes: Some(26), and the no-range title falls
-        // through to that AL count.
         let tag_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
                 .bind(series_id)
@@ -2203,10 +1993,8 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn grab_batch_result_records_no_episodes_for_an_unnumbered_pack() {
-        // The same title posted from a row the batch list marked
-        // unnumbered (no info-hash, so the picker could not open): its
-        // episodes are unknown until its files are read, so none are
-        // recorded. A lone movie file must not be filed as the series.
+        // The same title from a row marked unnumbered records no
+        // episodes: a lone movie file must not be filed as the series.
         use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
         let db = in_memory_pool().await;
@@ -2311,10 +2099,8 @@ mod handler_endpoints {
     #[tokio::test]
     async fn a_release_already_downloading_takes_on_another_episode_of_its_series() {
         // The same release picked from episode 2's list while it
-        // downloads for episode 1. The answer was OK and episode 2 was
-        // marked grabbed, but the grab's row went on claiming episode 1
-        // alone: the import skipped episode 2's file, and nothing ever
-        // cleared its tag.
+        // downloads for episode 1: the grab's row takes episode 2 on, or
+        // the import skips its file and its tag is never cleared.
         use crate::test_support::{build_test_app_state, in_memory_pool};
 
         let db = in_memory_pool().await;
@@ -2343,9 +2129,8 @@ mod handler_endpoints {
     #[tokio::test]
     async fn a_release_downloading_for_another_series_is_not_answered_with_ok() {
         // The same release grabbed on a second series while it
-        // downloads for the first. The one row is the first series';
-        // the answer was OK all the same, and the second series'
-        // episode read as downloading with no grab behind it.
+        // downloads for the first: refused, or the second series'
+        // episode reads as downloading with no grab behind it.
         use crate::test_support::{build_test_app_state, in_memory_pool};
 
         let db = in_memory_pool().await;
@@ -2378,11 +2163,13 @@ mod handler_endpoints {
     }
 
     /// A client that writes down each add it is asked for: the plain
-    /// ones and the selective ones, which narrow a torrent to a pick.
+    /// ones and the selective ones, which narrow a torrent to a pick, and
+    /// the URL of each.
     #[derive(Default)]
     struct AddRecorder {
         plain: Mutex<Vec<String>>,
         selective: Mutex<Vec<String>>,
+        urls: Mutex<Vec<String>>,
     }
 
     impl AddRecorder {
@@ -2401,19 +2188,21 @@ mod handler_endpoints {
         }
         async fn add_torrent(
             &self,
-            _url: &str,
+            url: &str,
             hash: &str,
         ) -> Result<crate::services::download_client::AddOutcome, String> {
             self.plain.lock().unwrap().push(hash.to_string());
+            self.urls.lock().unwrap().push(url.to_string());
             Ok(crate::services::download_client::AddOutcome::Added)
         }
         async fn add_torrent_with_file_filter(
             &self,
-            _url: &str,
+            url: &str,
             hash: &str,
             _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
         ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
             self.selective.lock().unwrap().push(hash.to_string());
+            self.urls.lock().unwrap().push(url.to_string());
             Ok(crate::services::download_client::SelectiveOutcome::Filtered(vec![0]))
         }
         async fn list_scoped(
@@ -2449,11 +2238,8 @@ mod handler_endpoints {
         }
     }
 
-    /// A release that is another series' download is refused before
-    /// the client is asked. The refusal used to come after the add, and
-    /// for a series with a part of its own that add is selective: it
-    /// set every file of the first series' pack that the second does
-    /// not want to skip, and then answered that nothing was grabbed.
+    /// Another series' download is refused before the client is asked:
+    /// a selective add would set the first series' files to skip.
     #[tokio::test]
     async fn a_grab_refused_for_another_series_asks_the_client_for_nothing() {
         use crate::test_support::{build_test_app_state, in_memory_pool};
@@ -2480,10 +2266,8 @@ mod handler_endpoints {
         assert_eq!(client.asked(), (1, 0), "(plain adds, selective adds)");
     }
 
-    /// The same release picked again for the series it is already
-    /// downloading for joins that grab, and narrows nothing: the files
-    /// the first grab chose, and those a pack routes to a sibling
-    /// series, are not the second pick's to skip.
+    /// The same release picked again for its own series joins that grab
+    /// and narrows nothing.
     #[tokio::test]
     async fn a_second_grab_of_a_series_own_download_narrows_nothing() {
         use crate::test_support::{build_test_app_state, in_memory_pool};
@@ -2507,12 +2291,59 @@ mod handler_endpoints {
         assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
     }
 
+    /// A grab that narrows a pack sends the `.torrent` link the page
+    /// passes beside the magnet: the file carries the file list, which a
+    /// magnet waits on peers for (Transmission never fetches it for a
+    /// paused one). A grab that adds the whole release keeps the magnet.
+    #[tokio::test]
+    async fn a_narrowing_grab_sends_the_torrent_link_and_a_plain_one_the_magnet() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        grab_fixture(&db, 824, "Second Show Part 2").await;
+        grab_fixture(&db, 825, "Plain Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder::default());
+        install_grab_pool(&state, client.clone()).await;
+
+        let grab = |anilist_id: i64, hash: &'static str| {
+            let state = state.clone();
+            async move {
+                super::super::grab::grab_interactive_result(
+                    axum::extract::State(state),
+                    axum::extract::Path((anilist_id, 1)),
+                    axum::extract::Json(serde_json::json!({
+                        "url": format!("magnet:?xt=urn:btih:{hash}"),
+                        "torrent": "https://nyaa.example/download/1.torrent",
+                        "title": "[Group] Collection Pack (1080p)",
+                        "group": "Group",
+                        "resolution": "1080p",
+                        "info_hash": hash,
+                        "size_bytes": 1_400_000_000_i64,
+                    })),
+                )
+                .await
+                .expect("grab")
+            }
+        };
+        let _ = grab(824, "1123456789abcdef0123456789abcdef01234567").await;
+        let _ = grab(825, "2123456789abcdef0123456789abcdef01234567").await;
+
+        assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
+        assert_eq!(
+            *client.urls.lock().unwrap(),
+            vec![
+                "https://nyaa.example/download/1.torrent".to_string(),
+                "magnet:?xt=urn:btih:2123456789abcdef0123456789abcdef01234567".to_string(),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn interactive_batch_rows_mark_unnumbered_packs_and_force_the_picker() {
-        // The batch collector offers a title that names no episodes
-        // (`[UTW] Show [BD]`) as a batch; its row says so and its Grab
-        // carries `data-unnumbered`, which opens the file picker even
-        // when grab previews are off. A titled batch carries neither.
+        // A batch whose title names no episodes (`[Grp] Show [BD]`)
+        // carries `data-unnumbered`, which opens the file picker. A
+        // titled batch doesn't.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let request_id: i64 = 702;
@@ -2522,7 +2353,7 @@ mod handler_endpoints {
         );
         titled.is_batch = true;
         let mut unnumbered = empty_search_result(
-            "[UTW] Show [BD][h264-720p AC3]",
+            "[Grp] Show [BD][h264-720p AC3]",
             "fedcba9876543210fedcba9876543210fedcba98",
         );
         unnumbered.is_batch = true;
@@ -2557,20 +2388,20 @@ mod handler_endpoints {
             assert_eq!(html.matches("data-unnumbered=\"1\"").count(), 1, "{html}");
             let row = html
                 .split("<tr>")
-                .find(|r| r.contains("[UTW] Show"))
+                .find(|r| r.contains("[Grp] Show"))
                 .expect("the pack's row");
             assert!(row.contains("data-unnumbered=\"1\""), "{row}");
         }
     }
 
-    /// The same pack in one episode's list, where its Grab used to send
-    /// it as that episode's release.
+    /// The same pack in one episode's list, so its Grab doesn't send it
+    /// as that episode's release.
     #[tokio::test]
     async fn an_episodes_rows_mark_unnumbered_packs_too() {
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let mut pack = empty_search_result(
-            "[UTW] Show [BD][h264-720p AC3]",
+            "[Grp] Show [BD][h264-720p AC3]",
             "fedcba9876543210fedcba9876543210fedcba98",
         );
         pack.is_batch = true;
@@ -2607,10 +2438,7 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn interactive_search_batches_returns_cached_results_when_present() {
-        // Same shape as the per-episode test above, but the batch
-        // variant uses `(request_id, None)` as the cache key. Pin
-        // the None slot so a refactor that defaulted to `Some(0)`
-        // wouldn't silently confuse batch and episode-1 caches.
+        // The batch key is `(request_id, None)`, apart from any episode.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
 
@@ -2652,10 +2480,8 @@ mod handler_endpoints {
 
     // ─── a search source that fails while an interactive search runs ─
     //
-    // The built-in Nyaa search is off in these, so nothing leaves the
-    // machine: the only sources are wiremock'd torznab indexers. The
-    // Nyaa half is in `tests/auto_search_e2e.rs`, which owns the
-    // `RYOKAN_NYAA_API_BASE` seam.
+    // Nyaa is off here; the sources are wiremock torznab indexers. The
+    // Nyaa half is in `tests/auto_search_e2e.rs`.
 
     use super::super::interactive::{EpisodeSetQuery, interactive_search_episodes};
     use crate::services::indexers::Indexer;
@@ -2664,9 +2490,8 @@ mod handler_endpoints {
 
     const EMPTY_FEED: &str = r#"<?xml version="1.0"?><rss><channel/></rss>"#;
 
-    /// A torznab indexer pointed at `server`. Every test picks its own
-    /// ids: the failure record in `services::indexers` is keyed by the
-    /// id, and under plain `cargo test` all tests share one process.
+    /// A torznab indexer pointed at `server`. Each test uses its own ids:
+    /// the failure record is keyed by id and shared across the process.
     fn torznab_indexer(id: i64, name: &str, server: &MockServer) -> Arc<dyn Indexer> {
         let row = crate::models::indexers::Indexer {
             id,
@@ -2705,9 +2530,8 @@ mod handler_endpoints {
             .await;
     }
 
-    /// A library series with cached metadata (so no AniList traffic),
-    /// the built-in Nyaa search switched off, and `indexers` as the
-    /// only search sources. Returns the state and the series' id.
+    /// A library series with cached metadata, Nyaa off, and `indexers` as
+    /// the only sources. Returns the state and the series' id.
     async fn state_with_indexers_only(
         anilist_id: i64,
         title: &str,
@@ -2765,11 +2589,8 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn an_indexer_outage_with_nyaa_off_is_reported_and_not_cached() {
-        // 2026-12-11, a scratch instance with Nyaa off and one torznab
-        // indexer whose server was down: every interactive search said
-        // "No results found.", and the empty list sat in the 5-minute
-        // cache, so the same search still found nothing once the
-        // indexer was back.
+        // Nyaa off and the one indexer down: the search names the
+        // failure and doesn't cache the empty list.
         let server = MockServer::start().await;
         answer(&server, ResponseTemplate::new(503)).await;
         let (state, series_id) = state_with_indexers_only(
@@ -2842,8 +2663,7 @@ mod handler_endpoints {
             interactive_search_cache::Key::EpisodeSet(series_id, vec![1, 2])
         ));
 
-        // The indexer is back. The same search asks it again and lists
-        // its release, and that list is cached.
+        // The indexer is back: asked again, listed, and cached.
         answer(
             &server,
             ResponseTemplate::new(200).set_body_string(
@@ -2877,10 +2697,8 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn one_indexer_down_beside_one_that_found_nothing_is_reported_and_not_cached() {
-        // The empty list is the healthy indexer's answer only. The
-        // modal names the one that failed and says the rest found
-        // nothing; caching it would hide the failed indexer's releases
-        // for five minutes after it recovers.
+        // The empty list is the healthy indexer's answer only: the modal
+        // names the failed one, and the list is not cached.
         let down = MockServer::start().await;
         answer(&down, ResponseTemplate::new(503)).await;
         let quiet = MockServer::start().await;
@@ -2997,8 +2815,7 @@ mod handler_endpoints {
         // a second time.
         assert!(!html.contains("Nyaa: Nyaa"), "{html}");
 
-        // An indexer's error carries a body excerpt and, for a 429, a
-        // debug-formatted wait. Neither is shown.
+        // An indexer's body excerpt and 429 wait are not shown.
         let noisy = [
             (
                 "Tosho",
@@ -3029,10 +2846,8 @@ mod handler_endpoints {
              Tosho: indexer request failed: error sending request"
         );
 
-        // One error shared by every source (the indexers behind one
-        // Prowlarr that is down) is given once. Past three names the
-        // heading counts the rest, and an error's trailing colon (an
-        // empty error body) is not shown.
+        // One error shared by every source is given once. Past three
+        // names the rest are counted, and a trailing colon is dropped.
         let alike = [
             ("A", "Indexer returned HTTP 502 Bad Gateway: "),
             ("B", "Indexer returned HTTP 502 Bad Gateway: "),

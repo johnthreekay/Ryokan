@@ -131,9 +131,9 @@ Under htmx 2 a link inside a form with `hx-target` (the per-tab Settings subform
 
 Use `background-color: var(--bg)` (longhand) instead. The global `select` rule has `!important` on its `background-*` properties as defense-in-depth, but that's a guard, not a license.
 
-## HX-Trigger payloads must be ASCII
+## HX-Trigger payloads
 
-Non-ASCII bytes mojibake into Latin-1 (em-dash → `â\u{80}\u{94}`). Use ASCII punctuation in HX-Trigger JSON envelopes.
+Build with `hx_trigger_value`, never `HeaderValue::from_str`: http 1.x refuses non-ASCII values. Keep non-ASCII text: it is sent as `\uXXXX`.
 
 ## Toast helpers (defined in `static/js/base.js`)
 

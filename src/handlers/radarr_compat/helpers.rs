@@ -8,13 +8,8 @@ use crate::services::{anibridge, anilist, media};
 
 use super::types::{RadarrImage, RadarrMovie, RadarrRatingValue, RadarrRatings};
 
-// ── Helpers ────────────────────────────────────────────────────────────────
-
-/// AL 0-100 / Jikan-x10 → Radarr's nested `RadarrRatings`. Radarr's
-/// shape carries an `imdb` and a `tmdb` slot, both with the same
-/// 0-10 scale Sonarr's flat shape uses; we populate both with the
-/// same value so Seerr renders a rating regardless of which slot it
-/// reads. `None` → zeroed; matches Sonarr's `ratings_from_score`.
+/// A 0-100 score as Radarr's `RadarrRatings` (0-10). Both the `imdb` and
+/// the `tmdb` slot get it, since Seerr reads either. `None` is zeroed.
 pub(super) fn ratings_from_score(score: Option<i32>) -> RadarrRatings {
     let value = match score {
         Some(s) if s > 0 => f64::from(s) / 10.0,
@@ -34,10 +29,8 @@ pub(super) fn ratings_from_score(score: Option<i32>) -> RadarrRatings {
     }
 }
 
-/// Mirror of `sonarr_compat::cached_detail_for`. Pulls the cached
-/// `AnimeDetail` for a tracked series so callers that need the
-/// average_score (or other metadata) can recover it without
-/// duplicating the cache-miss handling at every call site.
+/// The cached `AnimeDetail` of a library series, as
+/// `sonarr_compat::cached_detail_for`.
 pub(super) async fn cached_detail_for(
     db: &sqlx::SqlitePool,
     series_id: i64,
@@ -66,10 +59,7 @@ pub(super) async fn lookup_by_tmdb_id(
         return Ok(Json(vec![build_stub_movie(tmdb_id, cfg)]));
     }
 
-    // Pre-batch every AniList id into one `Page(media(id_in:[]))` call
-    // so the per-entry loop hits DETAIL_CACHE instead of issuing N
-    // sequential GraphQL queries. A 7-entry TMDB fan-out becomes 1
-    // round-trip + 7 cache hits instead of 7 throttled-serial round-trips.
+    // One batched AniList request warms DETAIL_CACHE for the loop below.
     let prefetch_ids: Vec<i64> = anime_ids
         .iter()
         .filter_map(|ids| ids.anilist_id.filter(|id| *id > 0))
@@ -80,9 +70,7 @@ pub(super) async fn lookup_by_tmdb_id(
         tracing::debug!("Radarr fan-out: AL batch prefetch failed (per-id loop will retry): {e}");
     }
 
-    // Same shape as the AL prefetch: one batched DB read keyed on every
-    // AL id we'll look up below. Without this the per-id loop hits SQLite
-    // N times for what is structurally a single `IN (…)` query.
+    // One batched library read for the same ids.
     let db_by_id = series::get_by_anilist_ids(&state.db, &prefetch_ids)
         .await
         .unwrap_or_default();

@@ -1,27 +1,21 @@
-//! File-name mode: what one file's name holds, for the import, the
-//! scanner and every other reader of a file name (`services::media`
-//! re-exports this module, so their call sites read `media::`).
+//! File-name mode: what one file's name holds, for every reader of a file
+//! name (`services::media` re-exports this module).
 //!
 //! `parse_episode_span` is `ParsedTitle::file_span` (the release-title
-//! rules with the file-name shape rules: a loose range keeps its first
-//! number or names nothing, a run longer than [`MAX_FILE_SPAN`] is no
-//! file, only a tag sets a season, a title-word `Special` is the name),
-//! then two residual shapes the title rules leave open, then the
-//! special-marker regexes; extras are the title rules' own `extra` (the
-//! anitomy `AnimeType` gate went in phase 12b). It replaced the old branch
-//! regexes (phase 11b of the parser plan); every difference over the
-//! corpora was reviewed (the filename corpus notes each change).
+//! rules plus file shape rules: a loose range keeps its first number or
+//! names nothing, a run longer than [`MAX_FILE_SPAN`] is no file, only a
+//! tag sets a season, a title-word `Special` is the name), then two
+//! residual shapes the title rules leave open, then the special-marker
+//! regexes. Extras are the title rules' own `extra`.
 
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use serde::Serialize;
 
-/// Sonarr's shape: the episode number followed by the marker
-/// (`- 01 OVA [1080p]`, `05 Special`). The marker has to end the
-/// segment (a bracket, a ` - `, the extension, or the end) so an
-/// episode title that starts with the word (`- 01 - Special Training`)
-/// is not one.
+/// Sonarr's shape: the episode number, then the marker (`- 01 OVA
+/// [1080p]`, `05 Special`). The marker must end the segment, so an episode
+/// title starting with the word (`- 01 - Special Training`) is not one.
 pub(crate) static RE_NUM_THEN_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?:^|[\s._\-])\d{1,3}(?:v\d)?[\s._\-]+(?:ova|oad|sp|specials?)(?:\s*[\[\(]|\s*-\s|\.[a-z0-9]{2,4}$|$)",
@@ -30,11 +24,9 @@ pub(crate) static RE_NUM_THEN_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A bare marker segment with no number (`Show - OVA (BD 1080p)`,
-/// `Show - OVA.mkv`, `Show [OVA]`). Only counted past the first ` - `
-/// or inside brackets, so a title that starts with the word (`Special
-/// A - 01`) keeps its name. The two-letter `sp` counts only as a
-/// dash segment: `[SP]` / `(SP)` is a subtitle-track tag on plenty of
-/// ordinary episodes.
+/// `Show [OVA]`). Only past the first ` - ` or in brackets, so `Special
+/// A - 01` keeps its name. `sp` counts only as a dash segment: `[SP]` is a
+/// subtitle-track tag on plenty of ordinary episodes.
 pub(crate) static RE_BARE_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?:\s-\s(?:ova|oad|sp|specials?)|[\[\(](?:ova|oad|specials?))(?:\s*[\]\)\[\(]|\s*-\s|\.[a-z0-9]{2,4}$|$)",
@@ -43,22 +35,17 @@ pub(crate) static RE_BARE_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(crate) static RE_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    // Release version: glued to the episode digits (`05v2`, `S02E10v2`,
-    // `023v2`) or a standalone token (`(v2)`, `[v2]`, `.V2.`, ` v2 `).
-    // The left edge is a digit or a delimiter so codec / audio tokens
-    // like `AV1` never read as a version.
+    // Glued to the episode digits (`05v2`) or a standalone token (`[v2]`,
+    // `.V2.`). The left edge is a digit or a delimiter so `AV1` is no
+    // version.
     Regex::new(r"(?:\d|^|[\s._\-\(\[])v(\d{1,2})(?:[\s._\-\)\]]|$)").expect("RE_VERSION compiles")
 });
 
-/// Scene-style revision words. Matched against the **original-case**
-/// name, never the lowercased one: release titles carry `PROPER` /
-/// `REPACK` / `RERIP` in capitals by convention, while a Title Case
-/// `Proper` is an episode title word (`A Proper Goodbye`), which
-/// Ryokan's own renamed library files contain. Sonarr matches these
-/// case-insensitively and lives with the false positive; Ryokan's
-/// tag rows keep the release title, so the library file name is never
-/// what gets parsed, but the interactive picker and the disk fallback
-/// still see file names.
+/// Scene revision words, matched case-sensitively on the original name on
+/// purpose: releases write `PROPER` / `REPACK` / `RERIP` in capitals,
+/// while a Title Case `Proper` is an episode-title word (`A Proper
+/// Goodbye`) in Ryokan's own library names. Sonarr matches them
+/// case-insensitively and lives with the false positive.
 pub(crate) static RE_PROPER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bPROPER\b").expect("RE_PROPER compiles"));
 
@@ -68,15 +55,13 @@ pub(crate) static RE_REPACK: LazyLock<Regex> =
 /// Parse the rightmost bare two- or three-digit dot-delimited token.
 ///
 /// Rightmost is deliberate: numeric title tokens such as `86.Eighty.Six`
-/// precede the episode token (`86.Eighty.Six.023...`). Four-digit years and
-/// resolutions, one-digit audio channel tokens, and alphanumeric codec tokens
-/// remain ineligible. A glued revision suffix (`023v2`) is accepted.
+/// precede the episode token (`86.Eighty.Six.023...`). Years, resolutions,
+/// one-digit audio channels and codec tokens are ineligible. A glued
+/// revision (`023v2`) is accepted.
 ///
-/// Dotted codec spellings (`H.264`, `x.265`, `MPEG.2`) put a bare digit
-/// token immediately right of a codec marker; without the marker guard the
-/// rightmost scan would return 264/265 as the episode number. The marker
-/// check looks at the last word of the preceding token so mixed-delimiter
-/// names (`Title 023 1080p H.264.mkv`, `[BD 1080p x.264]`) are covered too.
+/// A digit token right after a codec marker (`H.264`, `x.265`, `MPEG.2`) is
+/// skipped. The guard reads the last word of the preceding token, so
+/// `Title 023 1080p H.264.mkv` is covered too.
 pub(crate) fn parse_dot_delimited_episode(lower: &str) -> Option<i32> {
     let tokens: Vec<&str> = lower.split('.').collect();
     tokens.iter().enumerate().rev().find_map(|(i, token)| {
@@ -102,35 +87,23 @@ pub(crate) fn parse_dot_delimited_episode(lower: &str) -> Option<i32> {
     })
 }
 
-/// Parse episode (and optionally season) number from a filename: the
-/// first episode of [`parse_episode_span`] and the season a tag names.
-/// `S01E05`, `- 05v2`, `E05`, `Episode 05`, `OVA 01`, `[05]`, a bare
-/// number after the title (`Title 05 (1080p)`, `[EA]Title_05_`), a dash
-/// episode before episode-title words, and a dot-delimited scene name
-/// all read; creditless and preview extras, half episodes (`- 07.5`) and
-/// a bare special marker with no number read as `None`.
-///
-/// A multi-episode file name (`S01E05-E06`) yields its **first** episode
-/// here; [`parse_episode_span`] is the full answer.
+/// The first episode of [`parse_episode_span`] and the season a tag
+/// names. Extras, half episodes (`- 07.5`) and a bare special marker with
+/// no number read as `None`.
 pub fn parse_episode_number(lower: &str) -> Option<(Option<i32>, i32)> {
     parse_episode_span(lower).map(|span| (span.season, span.first))
 }
 
-/// The episode slot(s) a file name claims (issue #246). `first == last`
-/// for the ordinary one-episode file; a multi-episode name spans
-/// `first..=last`.
+/// The episodes a file name claims, `first..=last`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct EpisodeSpan {
     pub season: Option<i32>,
     pub first: i32,
     pub last: i32,
-    /// The name marks the file as a special: `OVA 01` / `SP1` (the
-    /// number came from the marker branch), `01 Special`, a bare
-    /// `- OVA` segment, or season 0. What that means depends on the
-    /// series: for a TV entry the file goes to the Specials folder,
-    /// for an entry that *is* the OVA / special the marker is part of
-    /// its identity and the file is an ordinary episode. See
-    /// [`is_tv_format`].
+    /// The name marks a special: `OVA 01`, `SP1`, `01 Special`, a bare
+    /// `- OVA` segment, or season 0. For a TV entry the file is a special;
+    /// for an OVA / special entry the marker is its name and the file an
+    /// ordinary episode ([`is_tv_format`]).
     pub special: bool,
 }
 
@@ -144,12 +117,10 @@ impl EpisodeSpan {
         }
     }
 
-    /// True for a multi-episode span.
     pub fn is_multi(&self) -> bool {
         self.last > self.first
     }
 
-    /// Number of episodes in the span (1 for a single).
     pub fn count(&self) -> i32 {
         self.last - self.first + 1
     }
@@ -169,15 +140,14 @@ impl EpisodeSpan {
     }
 }
 
-/// Longest span a single file name may claim. Real multi-episode files
-/// hold two or three episodes, a few OVA collections four; six bounds
-/// what a mis-read range can silently mark as present. A longer tail is
-/// not a range (the name parses as its first episode, as before #246).
+/// Longest span one file name may claim. Real multi-episode files hold two
+/// to four. Six bounds what a misread range can mark as present. A longer
+/// tail is not a range: the name reads as its first episode.
 pub const MAX_FILE_SPAN: i32 = 6;
 
-/// [`parse_episode_number`] with the multi-episode tail kept. The
-/// branch order and every guard are the ones documented on that
-/// function; only the return shape differs.
+/// What a file name claims: `S01E05`, `- 05v2`, `E05`, `Episode 05`,
+/// `OVA 01`, `[05]`, a bare number after the title (`[EA]Title_05_`), a
+/// dash episode before episode-title words, a dot-delimited scene name.
 pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
     let mut parsed = file_reading(lower)?;
     if !parsed.special && (parsed.season == Some(0) || has_special_marker(lower)) {
@@ -186,11 +156,10 @@ pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
     Some(parsed)
 }
 
-/// [`parse_episode_span`] for a file whose series is known: a number
-/// its own name holds is never the episode (`Mob Psycho 100 (BD).mkv`),
-/// and where the name is found, a bare reading is the number right after
-/// it. The extras rule and the special markers decide first, as without
-/// the series.
+/// [`parse_episode_span`] for a file whose series is known: a number its
+/// own name holds is never the episode (`Mob Psycho 100 (BD).mkv`), and a
+/// bare reading is the number right after the name. The extras rule and
+/// the special markers decide first.
 pub fn parse_episode_span_for(lower: &str, anchors: &super::SeriesAnchors) -> Option<EpisodeSpan> {
     let span = parse_episode_span(lower)?;
     match super::parse(lower).name_reading(anchors, span.first) {
@@ -205,11 +174,9 @@ pub fn parse_episode_span_for(lower: &str, anchors: &super::SeriesAnchors) -> Op
 }
 
 /// Folder names that hold a pack's extras: a file under one is never an
-/// episode, whatever it is called (`Extras/Previews/Preview 01.mkv`,
-/// `Extra/Preview/Ep. 1.mkv`, `特典映像/[...][Tokuten][07].mkv`). Only a
+/// episode, whatever it is called (`Extra/Preview/Ep. 1.mkv`). Only a
 /// folder named exactly this counts, so `[Group] Show (BD) + Extras/` is
-/// still a show's folder. `Specials/` is the import's own rule
-/// (`media::path_names_specials`).
+/// still the show's. `Specials/` is `media::path_names_specials`.
 const EXTRAS_FOLDERS: &[&str] = &[
     "extra",
     "extras",
@@ -282,11 +249,9 @@ pub fn path_names_extras(path: &str) -> bool {
     })
 }
 
-/// [`parse_episode_span`] for a file in a download or a library folder,
-/// given its path: only the file's own name is read (a folder's `01-12`
-/// is no file's), and a file under an extras folder holds no episode
-/// unless its name says it is a special (`Extras/Show - OVA 01.mkv` is
-/// still the special a TV series files under `Specials/`).
+/// [`parse_episode_span`] given a path: only the file's own name is read
+/// (a folder's `01-12` is no file's), and a file under an extras folder
+/// holds no episode unless its name marks a special.
 pub fn parse_file_path(path: &str) -> Option<EpisodeSpan> {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     parse_episode_span(&base.to_lowercase()).filter(|s| s.special || !path_names_extras(path))
@@ -299,13 +264,11 @@ pub fn parse_file_path_for(path: &str, anchors: &super::SeriesAnchors) -> Option
         .filter(|s| s.special || !path_names_extras(path))
 }
 
-/// True when the name carries a special marker in a shape that does
-/// not itself supply the episode number: Sonarr's `01 OVA` / `05
-/// Special`, or a bare `- OVA` segment. The marker-then-number shapes
-/// (`OVA 01`, `SP1`) are read by the episode parser's own branch and
-/// flag the span there, so an episode title that merely starts with
-/// the word (`- S01E05 - Special 2`) is not one. Underscores are read
-/// as spaces the way the episode parser does.
+/// True when the name carries a special marker in a shape that doesn't
+/// supply the number: `01 OVA`, `05 Special`, a bare `- OVA` segment.
+/// `OVA 01` / `SP1` are flagged by the episode parser itself, so an
+/// episode title starting with the word (`- S01E05 - Special 2`) is not
+/// one. Underscores read as spaces.
 pub fn has_special_marker(lower: &str) -> bool {
     let normalized = if lower.contains('_') {
         Some(lower.replace('_', " "))
@@ -316,12 +279,9 @@ pub fn has_special_marker(lower: &str) -> bool {
     RE_NUM_THEN_SPECIAL.is_match(lower) || RE_BARE_SPECIAL.is_match(lower)
 }
 
-/// True for a release title or file name that names a special of a
-/// series rather than one of its episodes: the parsed span is flagged,
-/// or a bare marker segment is present with no number at all. The
-/// automatic paths reject these for a TV series (the special is never
-/// the episode they are looking for); the interactive picker keeps
-/// them, since a grab from there imports into the Specials folder.
+/// True for a release title or file name that names a special rather than
+/// an episode: the parsed span is flagged, or a bare marker segment has no
+/// number.
 pub fn is_special_release(title: &str) -> bool {
     let lower = title.to_lowercase();
     match parse_episode_span(&lower) {
@@ -336,14 +296,12 @@ static RE_DASH_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r" - (\d{1,4})(?:v\d)?(?:\s|\.|\[|\(|$)").expect("RE_DASH_SINGLE compiles")
 });
 
-/// The release-title reading of a file name (`ParsedTitle::file_span`),
-/// then, only when that reading neither finds an episode nor says the
-/// name holds none (a claim it refused, an extra, a half episode, a
-/// special, a season or volume pack), the two old shapes the title rules
-/// leave open: a dash
-/// episode followed by episode-title words (`- 39 Fanart Corner`,
-/// `- 05 Episode Title`) and a dot-delimited scene name
-/// (`Series.103.hdtv-lol`).
+/// The release-title reading of a file name (`ParsedTitle::file_span`).
+/// Only when it neither finds an episode nor says the name holds none (a
+/// refused claim, an extra, a half episode, a special, a season or volume
+/// pack) come the two shapes the title rules leave open: a dash episode
+/// before episode-title words (`- 39 Fanart Corner`) and a dot-delimited
+/// scene name (`Series.103.hdtv-lol`).
 fn file_reading(lower: &str) -> Option<EpisodeSpan> {
     let title = super::parse(lower);
     if let Some(span) = title.file_span() {
@@ -382,16 +340,12 @@ fn file_reading(lower: &str) -> Option<EpisodeSpan> {
     })
 }
 
-/// Release version carried by a filename (`05v2` → 2, `[v2]` → 2,
-/// `S02E10v2` → 2, `.V2.` → 2). `None` when no version token is
-/// present; callers treat that as v1. Issue #204 uses it to prefer the
-/// highest version when a batch ships `E05` and `E05v2`.
+/// Release version in a file name (`05v2`, `[v2]`, `.V2.` are 2). `None`
+/// when absent, which callers treat as v1.
 ///
-/// Leftmost match, not episode-adjacent: a `vN` token in a group tag
-/// or title (`[Group v2] Show - 05v3`) wins over the real one. Both
-/// files in a colliding pair share that prefix in practice, so they
-/// read the same wrong version, tie, and the preflight fails closed
-/// rather than picking wrongly.
+/// Leftmost match: a `vN` in a group tag (`[Group v2] Show - 05v3`) wins
+/// over the real one. Both files of a colliding pair share that prefix, so
+/// they tie and the batch preflight fails closed rather than pick wrongly.
 pub fn parse_release_version(lower: &str) -> Option<u32> {
     RE_VERSION
         .captures(lower)
@@ -399,12 +353,10 @@ pub fn parse_release_version(lower: &str) -> Option<u32> {
         .and_then(|m| m.as_str().parse().ok())
 }
 
-/// A release's revision, Sonarr's `Revision` without the `REAL`
-/// counter (a scene TV convention anime never uses). `version` is 1
-/// for a plain release, the `vN` number when the name carries one,
-/// and 2 for a `PROPER` / `REPACK` / `RERIP` with no explicit number.
-/// `repack` records the REPACK / RERIP word on its own so a caller can
-/// tell a fixed re-release from a fansub `v2`; both rank the same.
+/// A release's revision, Sonarr's `Revision` without the `REAL` counter
+/// (unused in anime). `version` is 1 plain, the `vN` number, or 2 for a
+/// `PROPER` / `REPACK` / `RERIP` with no number. `repack` tells a scene
+/// re-release from a fansub `v2`; both rank the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseRevision {
     pub version: u32,
@@ -421,18 +373,15 @@ impl Default for ReleaseRevision {
 }
 
 impl ReleaseRevision {
-    /// True when `self` is a later revision of the same release than
-    /// `other`. Only the version number orders revisions; a REPACK is
-    /// a v2 and a `v3` beats it.
+    /// Only the version number orders revisions: a REPACK is a v2 and a
+    /// `v3` beats it.
     pub fn is_newer_than(self, other: ReleaseRevision) -> bool {
         self.version > other.version
     }
 }
 
-/// Parse the revision off a release title or file name. Takes the
-/// original-case name: the `vN` token is read case-insensitively
-/// through [`parse_release_version`], the scene words only in
-/// capitals (see `RE_PROPER`).
+/// Parse the revision off a release title or file name, given in its
+/// original case: the scene words count only in capitals (`RE_PROPER`).
 pub fn parse_release_revision(name: &str) -> ReleaseRevision {
     let repack = RE_REPACK.is_match(name);
     let proper = repack || RE_PROPER.is_match(name);
@@ -468,18 +417,14 @@ mod tests {
         );
         // A dash episode equal to the title's number is still the episode.
         assert_eq!(
-            first(
-                "[SubsPlease] Kaiju No. 8 - 08 (1080p).mkv",
-                &["Kaiju No. 8"]
-            ),
+            first("[Group] Kaiju No. 8 - 08 (1080p).mkv", &["Kaiju No. 8"]),
             Some(8)
         );
     }
 
     #[test]
     fn an_episode_title_after_a_bare_number_leaves_it_the_episode() {
-        // From the 29k-title corpus' file lists, which neither the old
-        // parser nor the new one read.
+        // From the AnimeTosho corpus' file lists.
         let first = |name: &str| parse_episode_span(&name.to_lowercase()).map(|s| s.first);
         assert_eq!(first("Ep-04 Blood Line Fever.mkv"), Some(4));
         assert_eq!(
@@ -510,7 +455,10 @@ mod tests {
             first("Mobile Suit Gundam 0083 Stardust Memory [BD].mkv"),
             None
         );
-        assert_eq!(first("[CW] 009 Re-Cyborg (2012) [BD 1080p].mkv"), None);
+        assert_eq!(
+            first("[CW] 009 Re-Cyborg (2012) [BD 1080p REMUX][TrueHD 5.1][Dual Audio][AVC]"),
+            None
+        );
         assert_eq!(first("Cyborg 009 Call of Justice [BD].mkv"), None);
         // An episode written with a mark leaves the title's `0` the title's.
         assert_eq!(
@@ -559,7 +507,7 @@ mod tests {
             Some((Some(4), 23, false))
         );
         assert_eq!(
-            read("[Delta] Show - 23 [1080p CR-WEB-MINI AAC-192 HEVC VMAF-93.5].mkv"),
+            read("[Group] Show - 23 [1080p CR-WEB-MINI AAC-192 HEVC VMAF-93.5].mkv"),
             Some((None, 23, false))
         );
         // A half episode is still one, after a dash number that is the
@@ -582,7 +530,7 @@ mod tests {
     #[test]
     fn a_number_before_final_is_the_episode() {
         let plain = |name: &str| parse_episode_span(&name.to_lowercase()).map(|s| s.first);
-        // Issue #296's own pack ends on `_25_Final_`; the import dropped it.
+        // A pack's last file ends on `_25_Final_`.
         assert_eq!(
             plain("[EA]Dark_Gathering_25_Final_[1920x1080][BDRIP][HEVC][5C730C8C].mkv"),
             Some(25)
@@ -611,8 +559,7 @@ mod tests {
     #[test]
     fn a_file_under_an_extras_folder_holds_no_episode() {
         use super::{parse_file_path, path_names_extras};
-        // From the 29k-title corpus' file lists: the folder is the only
-        // sign these are extras.
+        // The folder is the only sign these are extras.
         for path in [
             "Extras/Previews/Preview 01.mkv",
             "Extra/Preview/Ep. 1.mkv",

@@ -1,4 +1,4 @@
-//! Manual import wizard (#122).
+//! Manual import wizard.
 //!
 //! `GET /library/import` renders the wizard: the start form when no
 //! session is in the URL, the scanning / failed states while the
@@ -122,9 +122,9 @@ struct CandidateView {
     is_current: bool,
 }
 
-/// The picker's result list, swapped into the card by the
-/// search-as-you-type input. `g` mirrors the fields the include reads
-/// off a `GroupCard` so one partial serves both renders.
+/// The picker's result list, swapped in by the search-as-you-type input.
+/// `g` carries the fields the partial reads off a `GroupCard`, so one
+/// partial serves both.
 struct PickerCtx {
     idx: usize,
     query: String,
@@ -195,9 +195,8 @@ struct FolderView {
     status: String,
 }
 
-/// What the review's bar counts: the series that can be ticked, and
-/// how many are. (What kind each is, and how many need a look, is the
-/// summary strip's to say.)
+/// What the review's bar counts: the series that can be ticked, and how
+/// many are.
 #[derive(Clone, Default)]
 struct Selection {
     /// Series with a match, ticked or not.
@@ -370,8 +369,7 @@ fn confirm_bar(
 }
 
 /// The two out-of-band blocks for a Ready session, from a fresh
-/// projection of every group (cheap: pure, no I/O beyond the render
-/// context the caller already built).
+/// projection of every group (pure, no I/O).
 fn oob_totals(session: &ImportSession, ctx: &RenderContext) -> String {
     let views = project_views(session, ctx);
     let summary = preview::summarize(session, &views);
@@ -691,10 +689,8 @@ fn session_url(id: &str) -> String {
     format!("/library/import?session={id}")
 }
 
-/// `GET /system/import`: where the wizard lived until it moved under
-/// Library. A bookmark, or a link to a session still in a browser's
-/// history, goes on to the new address with its query (`?session=`)
-/// as it was.
+/// `GET /system/import`, the wizard's old address: redirects to
+/// `/library/import` with the query (`?session=`) kept, for bookmarks.
 pub async fn moved(HxRequest(is_htmx): HxRequest, RawQuery(query): RawQuery) -> Response {
     let url = match query.filter(|q| !q.is_empty()) {
         Some(q) => format!("/library/import?{q}"),
@@ -733,14 +729,11 @@ fn browse_vals(path: &str) -> String {
     serde_json::json!({ "path": path }).to_string()
 }
 
-/// `POST /library/import/browse`: the Browse button beside "Folder to
-/// scan", and every row inside the picker it opens. Answers with the
-/// folders in `path` (or in the nearest folder above it that exists,
-/// with a line saying so), always 200: a folder that cannot be read is
-/// a note in the dialog, not an error htmx would decline to swap in.
-/// A POST so a path is never in a URL. The Browse button sits inside
-/// the start form, so the form's other fields ride along and are
-/// ignored.
+/// `POST /library/import/browse`: the folder picker. Answers with the
+/// folders in `path` (or the nearest existing folder above it, saying
+/// so), always 200: an unreadable folder is a note in the dialog, not an
+/// error htmx would refuse to swap in. A POST so a path is never in a
+/// URL. The start form's other fields ride along and are ignored.
 pub async fn browse(Form(form): Form<BrowseForm>) -> Html<String> {
     let requested = form.path;
     let listing =
@@ -907,9 +900,8 @@ fn checkbox_on(v: &Option<String>) -> bool {
         .is_some_and(|s| matches!(s, "1" | "on" | "true"))
 }
 
-/// Start-form validation. Returns the session to start or the message
-/// to show. Path checks are a couple of `stat`s; fine on the request
-/// path.
+/// Start-form validation: the session to start, or the message to show.
+/// Its path checks are a couple of `stat`s, fine on the request thread.
 fn validate_start(form: &StartForm, media_root: &str) -> Result<ImportSession, String> {
     let path = form.path.trim();
     if media_root.is_empty() {
@@ -1010,13 +1002,11 @@ async fn apply_group_action(
         })
         .unwrap_or_else(|| Err("Preview session not found".to_string()))
     };
-    // A row with no match has no monitor choice of its own yet: the
-    // bar's "set every ticked series" passed it by. When it gets its
-    // first match it takes what the bar shows, so the bar never names
-    // a mode the row beside it was not given. A row that was unticked
-    // while the bar was set is another matter: it keeps the choice it
-    // had, on purpose (`the_bar_ticks_every_row_and_sets_their_defaults`
-    // in the browser suite pins it), and its own select shows it.
+    // A row with no match was passed by the bar's "set every ticked
+    // series", so on its first match it takes what the bar shows. A row
+    // unticked while the bar was set keeps its own choice, on purpose
+    // (pinned by `the_bar_ticks_every_row_and_sets_their_defaults` in the
+    // browser suite).
     let first_match = matches!(form.action.as_str(), "pick" | "pick_id")
         && session::get(&state.import_sessions, session_id)
             .and_then(|s| s.groups.get(idx).map(|g| g.pick.is_none()))
@@ -1131,13 +1121,11 @@ fn apply_bulk_action(
     }
 }
 
-/// `POST /library/import/{session}/bulk`: the review's bar. Select
-/// all or none, give every selected series a monitor choice, or change
-/// how files reach the media root (which used to be fixed before the
-/// scan: the cross-filesystem warning told the user to discard the
-/// preview and scan again to pick another). Under htmx the answer is
-/// the review's list again, since any of these touches many rows, plus
-/// the summary and the bar out of band. A refusal goes into the bar.
+/// `POST /library/import/{session}/bulk`: the review's bar. Select all or
+/// none, give every selected series a monitor choice, or change how files
+/// reach the media root. Under htmx the answer is the whole list (these
+/// touch many rows) plus the summary and the bar out of band. A refusal
+/// goes into the bar.
 pub async fn bulk_action(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
@@ -1207,9 +1195,9 @@ pub async fn group_action(
     Path((session_id, idx)): Path<(String, usize)>,
     Form(form): Form<GroupActionForm>,
 ) -> Response {
-    // A malformed id never reaches a URL (the plain-POST redirect
-    // would panic on a control character); an expired one goes to
-    // the page, which explains and offers a fresh start.
+    // A malformed id never reaches a URL (the plain-POST redirect would
+    // panic on a control character). An expired one goes to the page,
+    // which offers a fresh start.
     if !session::is_valid_id(&session_id) {
         return htmx_aware_redirect(is_htmx, "/library/import");
     }
@@ -1324,10 +1312,9 @@ pub async fn picker_candidates(
     Html(partial.render().unwrap_or_default())
 }
 
-/// Confirm: start the import job for a Ready preview with something
-/// to write. A refusal goes back into the confirm bar under HTMX (the
-/// form targets it), or re-renders the page with the notice for a
-/// plain POST, so the user always sees why nothing started.
+/// Confirm: start the import job for a Ready preview with something to
+/// write. A refusal goes into the confirm bar under htmx, or into the
+/// re-rendered page for a plain POST.
 pub async fn confirm(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,

@@ -1,16 +1,12 @@
 //! Write-only secret fields. A settings form never sends a stored
-//! password, API key or token back to the browser: the field renders
-//! empty with [`KEEP_PLACEHOLDER`], and what comes back decides the
-//! stored value ([`resolve`]). The page used to carry every credential
-//! Ryokan holds for other systems, in `value=` attributes and hidden
-//! inputs, for anything that could read it (a stolen session, an
-//! extension, a script injected anywhere on the page).
+//! password, API key or token back to the browser (a stolen session, an
+//! extension or injected script could read it): the field renders empty
+//! with [`KEEP_PLACEHOLDER`], and what comes back decides the stored value
+//! ([`resolve`]).
 //!
-//! A stored secret is kept only while the address it is sent to keeps
-//! its scheme, host and port. Otherwise a blank password beside an
-//! edited URL would send the stored password to whatever host the form
-//! names, on Save or on Test, and reading it back out would be one
-//! click away again.
+//! A stored secret is kept only while its address keeps its scheme, host
+//! and port. Otherwise a blank password beside an edited URL would send
+//! the secret to whatever host the form names, on Save or on Test.
 
 /// What the Clear button posts (blank means keep). The notification
 /// providers' HMAC secret uses the same value.
@@ -51,10 +47,8 @@ pub(crate) fn resolve(
 
 /// Scheme, host and port of a URL, read the way the clients read it: a
 /// scheme-less `host:port` is `http://` for a local address and
-/// `https://` for anything else (each client's `normalize_base_url`).
-/// Reading every scheme-less address as `http://` kept a secret saved
-/// for `seedbox.example.com:8080` (sent over https) when the form named
-/// `http://seedbox.example.com:8080`, and it then went out in the clear.
+/// `https://` otherwise (each client's `normalize_base_url`). Reading all
+/// of them as `http://` would let an `https` secret go out in the clear.
 fn destination(url: &str) -> Option<(String, String, Option<u16>)> {
     let url = url.trim();
     let parsed = reqwest::Url::parse(url)
@@ -123,9 +117,8 @@ mod tests {
 
     #[test]
     fn a_scheme_less_address_has_the_scheme_the_clients_give_it() {
-        // The clients send `seedbox.example.com:8080` over https; reading
-        // it as http kept its secret for `http://seedbox.example.com:8080`,
-        // which sent it in the clear.
+        // The clients send `seedbox.example.com:8080` over https, so an
+        // edit to `http://` must not keep the secret.
         let remote = Some(("hunter2", "seedbox.example.com:8080"));
         assert!(resolve("", remote, "http://seedbox.example.com:8080").is_err());
         assert_eq!(

@@ -1,6 +1,5 @@
-//! `GET /api/v3/queue` (#325): what is downloading, in Sonarr's shape,
-//! for Seerr's download-sync job. The join against the download clients
-//! and the reasons behind it are in `handlers::arr_queue`.
+//! `GET /api/v3/queue`: what is downloading, in Sonarr's shape, for
+//! Seerr's download-sync job. The client join is `handlers::arr_queue`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -48,14 +47,12 @@ pub struct SonarrQueueEpisode {
 
 /// The TVDB season and episode of the entry's own episode `own`.
 ///
-/// An AniList entry is not always one TVDB season. A second cour often
-/// starts at `s01e13` (offset 12), and one long entry can be several
-/// seasons: Gintama is seasons 1 to 4 of its TVDB show, with offsets 0,
-/// -49, -99 and -150. Each placement turns `own` into a number in its
-/// season, and the season the episode is in is the one where that
-/// number is positive and smallest. With no usable placement on the
-/// row's show it is the season the row is listed under, numbered as the
-/// entry numbers it.
+/// An AniList entry is not always one TVDB season: a second cour often
+/// starts at `s01e13` (offset 12), and Gintama is seasons 1 to 4 of its
+/// show (offsets 0, -49, -99, -150). Each placement turns `own` into a
+/// number in its season; the episode is in the season where that number is
+/// positive and smallest. With no usable placement, it is the row's listed
+/// season and the entry's own number.
 fn tvdb_slot(own: i32, ids: &ShimIds, placements: &[TvdbPlacement]) -> (i32, i32) {
     placements
         .iter()
@@ -78,10 +75,9 @@ pub async fn queue(
         return Ok(Json(query.page(Vec::new())));
     }
 
-    // Every row's ids exactly as `list_series` reports them, so a
-    // record's `seriesId` is an id Seerr has seen. Without the mappings
-    // a row with no stored TVDB id shares with nothing and its download
-    // is still listed under its own id.
+    // Every row's ids exactly as `list_series` reports them, so a record's
+    // `seriesId` is one Seerr has seen. Without the mappings, a row with no
+    // stored TVDB id shares with nothing and is listed under its own id.
     anibridge::ensure_loaded().await;
     let tracked = series::get_all(&state.db)
         .await
@@ -104,9 +100,8 @@ pub async fn queue(
         };
         let base = entry.base(now);
         let placements = anibridge::tvdb_placements(series.anilist_id).await;
-        // The same episodes under every row of the show: the season and
-        // episode say what is downloading, the `seriesId` only which of
-        // Ryokan's entries Seerr happens to hold for the show.
+        // Listed under every row of the show: Seerr keeps one row per
+        // show, and the season and episode say what is downloading.
         for row in arr_queue::rows_sharing_show(series.id, &show_by_row) {
             if entry.grab.episode_numbers.is_empty() {
                 records.push(SonarrQueueRecord {

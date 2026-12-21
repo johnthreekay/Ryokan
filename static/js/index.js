@@ -1,26 +1,16 @@
-// Library page (templates/index.html): the toolbar's Refresh all and
-// the bulk-select mode. Sorting and filtering are plain links in the
-// toolbar's menus (the handler builds them), and finding a series is
-// the top bar search box's job, so neither needs script here.
+// Library page (templates/index.html): Refresh all and bulk select. Sort
+// and filter are plain links the handler builds.
 
-// Toolbar "Refresh all": run the metadata refresh for every series now,
-// the same task System > Scheduled Tasks runs. While series are
-// selected the same button is "Refresh selected" and refreshes those
-// only (`/api/library/bulk/refresh`: what Refresh and scan does on a
-// series page, for each of them in turn).
+// Toolbar "Refresh all": the metadata refresh task System > Scheduled
+// Tasks runs. With series selected it is "Refresh selected"
+// (`refreshSelectedSeries`).
 //
-// Refresh selected is a background job followed on a progress toast
-// (`refreshSelectedSeries`). The Refresh all request stays open until
-// the sweep ends, which can be many minutes; leaving the page does not
-// stop it (the handler runs it detached). Two things follow from how
-// long it runs. A full page load
-// in the middle (F5, Add New's Confirm) would bring the busy toast back
-// with nothing left to finish it, so on the way out the toast is
-// turned into a plain note and the request dropped, as `forceRunTask`
-// in system.js does. And the toolbar can be drawn again while it runs
-// (a sort or filter choice, a visit to another page and back), so the
-// "running" state is kept on `window` and every new button takes it
-// from there (`syncRefreshAllButton`).
+// The request stays open until the sweep ends (minutes); the handler runs
+// it detached, so leaving doesn't stop it. A full page load mid-run would
+// bring the busy toast back with nothing to finish it, so on the way out
+// the toast becomes a plain note and the request is dropped (as
+// `forceRunTask` in system.js). The toolbar can be redrawn while it runs,
+// so the running state is on `window` (`syncRefreshAllButton`).
 function refreshAllSeries(btn) {
     if (!btn || btn.disabled || window.__ryokanRefreshAllRunning) return;
     var ids = bulkSelectMode ? Array.from(bulkSelectedIds) : [];
@@ -56,9 +46,8 @@ function refreshAllSeries(btn) {
                 .catch(function () { return { ok: r.ok, data: null }; });
         })
         .then(function (res) {
-            // A 200 with `ok: false` means the sweep was skipped (one
-            // is already running) or partly failed: a warning, not a
-            // success.
+            // A 200 with `ok: false`: skipped (one already running) or
+            // partly failed.
             var good = res.ok && !(res.data && res.data.ok === false);
             toast.finalize({
                 kind: good ? 'success' : (res.ok ? 'warn' : 'error'),
@@ -78,15 +67,12 @@ function refreshAllSeries(btn) {
         });
 }
 
-// Refresh selected: the server runs it as a background job
-// (`POST /api/library/bulk/refresh`, answered at once) and reports on
-// a progress id, which the shared progress toast follows: a line per
-// series, then how it went. It used to be one request held open for
-// the whole list, which a reverse proxy cut off on a long selection;
-// the page then said the refresh had failed while it carried on.
-// When every series was refreshed the mode ends and the grid is drawn
-// again, since a refresh can change a title, a poster or what has
-// aired. With a failure the selection is left as it is, to try again.
+// Refresh selected: a background job (`POST /api/library/bulk/refresh`,
+// answered at once) followed on the progress toast. Held open as one
+// request, a reverse proxy cut off long selections. When every series
+// refreshed, the mode ends and the grid is redrawn (titles, posters and
+// aired counts can change); after a failure the selection stays for a
+// retry.
 function refreshSelectedSeries(ids) {
     window.__ryokanRefreshAllRunning = true;
     syncRefreshAllButton();
@@ -128,9 +114,8 @@ function refreshSelectedSeries(ids) {
         .catch(function () { notStarted('The request did not reach the server.'); });
 }
 
-// The Refresh all button as it should be now: disabled while a refresh
-// started from this tab is running, whichever copy of the button this
-// is.
+// Disabled while a refresh from this tab runs, whichever copy of the
+// button this is.
 function syncRefreshAllButton() {
     var btn = document.getElementById('library-refresh-all');
     if (!btn) return;
@@ -144,12 +129,10 @@ function syncRefreshAllButton() {
         : 'Refresh metadata for every series';
 }
 
-// The top bar's search form carries this page's sort, list and filter
-// as hidden fields, written when the page was rendered. A Sort or
-// Filter choice swaps `#library-page` only and puts the new choice in
-// the address, so the fields went stale: a search from the top bar
-// after sorting by title came back sorted by Recent. They follow the
-// address from here on (the address is pushed before the swap).
+// The top bar's search form carries the page's sort, list and filter as
+// hidden fields from render time. A Sort or Filter pick swaps only
+// `#library-page` and changes the address, so the fields follow the
+// address (pushed before the swap).
 function syncTopbarSearchScope() {
     var box = document.getElementById('topbar-search-input');
     var form = box && box.form;
@@ -172,16 +155,14 @@ function syncTopbarSearchScope() {
     });
 }
 
-// Draw the grid again from the server with the page's current choices,
-// the same in-place swap the Sort and Filter menus do.
+// Redraw the grid from the server with the page's current choices.
 function refreshLibraryGrid() {
     var page = document.getElementById('library-page');
     if (!window.htmx || !page) return;
-    // `#library-page` is the request's source, and the newest request
-    // for it replaces one still out: the menus' links name the same
-    // queue (`hx-sync` in index.html). With no source it waited in
-    // `document.body`'s queue, where Back and Forward waited behind it
-    // (static/js/AGENTS.md).
+    // With `#library-page` as source, the newest request replaces one
+    // still out, in the queue the menus' links name (`hx-sync` in
+    // index.html). With no source it queued on `document.body`, where
+    // Back and Forward waited behind it (static/js/AGENTS.md).
     page.setAttribute('hx-sync', 'this:replace');
     window.htmx.ajax('GET', window.location.pathname + window.location.search, {
         source: page,
@@ -191,39 +172,22 @@ function refreshLibraryGrid() {
     });
 }
 
-// The add-series flow (search, add, choose what to monitor) lives on
-// the Add New page now: templates/add.html and static/js/add_series.js.
-
-// ── Bulk select (issue #125) ────────────────────────────────────────
+// ── Bulk select ─────────────────────────────────────────────────────
 //
-// Sonarr-style "edit mode" pattern. The "Select" toggle in the filter
-// row enters bulk-select mode, which makes every card a checkbox
-// target instead of a navigation link. Default browsing is unaffected;
-// the toolbar + checkboxes only appear when the user explicitly opts
-// in. Selection state lives client-side; mode exit clears it.
-//
-// Keyed by integer series id; the card's `.selected` class is the
-// visual projection of membership.
+// The "Select" toggle enters a mode where every card is a checkbox
+// instead of a link. Selection is client-side, keyed by integer series
+// id, and cleared when the mode ends.
 
 var bulkSelectMode = false;
 var bulkSelectedIds = new Set();
 var bulkPendingMode = null;
 
-// This file re-executes when the library is swapped back in, and the
-// lines above reset its state; the body, which survives the swap, may
-// still carry the mode's marker from before. Drop it so the two agree.
+// This file re-executes when the library is swapped back in, resetting
+// the state above, while the body may still carry the mode's class.
 document.body.classList.remove('bulk-selecting');
-// And the Refresh button as it should be for this page: after the
-// state above is back to "nothing selected", not before, or a return
-// to the library mid-selection left it reading "Refresh selected".
+// After the reset, or a return mid-selection reads "Refresh selected".
 syncRefreshAllButton();
 
-// Enter / exit bulk-select mode. The mode flag drives:
-//   - .library-grid.selecting class (CSS shows the chip on every card,
-//     suppresses the card-hover transform).
-//   - The "Select" toggle's appearance (becomes mauve-active when on).
-//   - The bottom toolbar's visibility.
-//   - The delegated click handler's preventDefault behavior on cards.
 function toggleBulkSelectMode() {
     if (bulkSelectMode) {
         exitBulkSelectMode();
@@ -232,9 +196,8 @@ function toggleBulkSelectMode() {
     }
 }
 
-// One card's selected state, everywhere it shows: the class the
-// stylesheet reads, the chip's own box, and `aria-checked` on the card
-// itself, which is the element the keyboard is on (the chip is out of
+// One card's selected state: its class, its chip's box, and
+// `aria-checked` on the card (the focusable element; the chip is out of
 // the tab order).
 function setCardSelected(card, on) {
     card.classList.toggle('selected', on);
@@ -245,8 +208,7 @@ function setCardSelected(card, on) {
     }
 }
 
-// While selecting, a card is not a link: Enter and Space tick it. Say
-// so to a screen reader, and take it back when the mode ends.
+// While selecting, a card is a checkbox to a screen reader, not a link.
 function setCardsSelectable(on) {
     document.querySelectorAll('#library-grid .series-card').forEach(function (card) {
         if (on) {
@@ -264,7 +226,6 @@ function enterBulkSelectMode() {
     var grid = document.getElementById('library-grid');
     if (grid) grid.classList.add('selecting');
     setCardsSelectable(true);
-    // Marks the mode on the body for the page's own handlers.
     document.body.classList.add('bulk-selecting');
     var toggle = document.getElementById('bulk-select-toggle');
     if (toggle) {
@@ -272,7 +233,6 @@ function enterBulkSelectMode() {
         var label = toggle.querySelector('.bulk-select-toggle-label');
         if (label) label.textContent = 'Cancel';
     }
-    // Select all appears beside the button that started the mode.
     var selectAll = document.getElementById('bulk-select-all');
     if (selectAll) selectAll.hidden = false;
     renderBulkToolbar();
@@ -296,9 +256,8 @@ function exitBulkSelectMode() {
     renderBulkToolbar();
 }
 
-// Toggle one series's selection state. Called from the delegated
-// click handler on the library grid (which preventDefaults the
-// card's <a> navigation while in selecting mode).
+// Called from the capture-phase click handler, which prevents the card
+// link's navigation while selecting.
 function toggleSeriesSelectById(seriesId) {
     var card = document.getElementById('series-' + seriesId);
     if (!card) return;
@@ -323,8 +282,7 @@ function selectAllVisibleSeries() {
     renderBulkToolbar();
 }
 
-// True when every visible card is in the selected set (and there's at
-// least one visible card). Drives the Select-all toggle's label.
+// True when every visible card is selected (and at least one is visible).
 function areAllVisibleSelected() {
     var anyVisible = false;
     var allSelected = true;
@@ -342,9 +300,7 @@ function areAllVisibleSelected() {
     return anyVisible && allSelected;
 }
 
-// Toggle the Select-all action: if every visible card is already
-// selected, deselect all visible. Otherwise select all visible.
-// Bound to the page toolbar's #bulk-select-all.
+// Deselect all visible if all are selected, else select all visible.
 function toggleSelectAllVisible() {
     if (!bulkSelectMode) return;
     if (areAllVisibleSelected()) {
@@ -370,9 +326,8 @@ function renderBulkToolbar() {
     var selectAllLabel = document.getElementById('bulk-select-all-label');
     if (!bar || !num) return;
     num.textContent = String(bulkSelectedIds.size);
-    // Toolbar visibility tracks selecting MODE, not selection count —
-    // the user wants context that they're in select mode even with
-    // nothing selected yet. Action buttons disable when N == 0.
+    // Visible for the whole mode, even with nothing selected; the action
+    // buttons disable at zero.
     if (bulkSelectMode) {
         bar.hidden = false;
         bar.classList.add('visible');
@@ -383,9 +338,8 @@ function renderBulkToolbar() {
     var hasSelection = bulkSelectedIds.size > 0;
     if (monitorBtn) monitorBtn.disabled = !hasSelection;
     if (deleteBtn) deleteBtn.disabled = !hasSelection;
-    // Refresh all is Refresh selected while there is a selection.
     syncRefreshAllButton();
-    // The page toolbar's Select all says what its next click does.
+    // Select all says what its next click does.
     if (selectAllLabel) {
         selectAllLabel.textContent = areAllVisibleSelected() ? 'Unselect all' : 'Select all';
     }
@@ -407,10 +361,7 @@ function openBulkMonitorModal() {
     var confirmBtn = document.getElementById('bulk-monitor-confirm-btn');
     if (count) count.textContent = String(bulkSelectedIds.size);
     bulkPendingMode = null;
-    // Reset both `disabled` AND `textContent` because a previous Apply
-    // that succeeded left textContent at "Applying…" and the modal
-    // close didn't reset it. Without this the second open shows the
-    // stale text.
+    // A previous successful Apply left the text at "Applying…".
     if (confirmBtn) {
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Apply';
@@ -432,11 +383,10 @@ function selectBulkMonitorMode(btn) {
     if (confirmBtn) confirmBtn.disabled = false;
 }
 
-// Whether a dialog still shows what a request was sent from: asked as
-// the request goes out, answered when it comes back. A bulk delete can
-// take minutes, and by then its dialog may have been closed and this
-// one or the other opened for another selection. Only the opening that
-// sent a request is closed by its answer, or given its button back.
+// Whether the dialog opening a request was sent from is still the one
+// shown. A bulk delete can take minutes, and the dialog may have been
+// closed and reopened for another selection; only the sending opening is
+// closed by the answer or gets its button back.
 function bulkDialogShown(id) {
     var opening = window.ryokanModal.opening(id);
     return function () {
@@ -463,11 +413,9 @@ function confirmBulkMonitor() {
     .then(function (outcome) {
         if (shown()) window.ryokanModal.close('bulk-monitor-modal');
         renderBulkOutcome(outcome, 'Monitor mode updated');
-        // A card's bar says whether its missing episodes are monitored
-        // (red or orange), and the Monitored / Unmonitored filters go
-        // by the mode, so the grid is drawn again. Not when some
-        // failed: those stay selected for the user to see, and a new
-        // grid would drop the selection.
+        // Redraw: a card's bar and the Monitored filters depend on the
+        // mode. Not after a failure: the failed series stay selected, and
+        // a new grid would drop the selection.
         if (!(outcome.failed || []).length) refreshLibraryGrid();
     })
     .catch(function (e) {
@@ -481,37 +429,24 @@ function confirmBulkMonitor() {
     });
 }
 
-// Render a BulkOutcome ({ succeeded: [], failed: [{series_id, reason}] })
-// as a toast. All-success → success toast. All-failure → error toast,
-// selection preserved so the user can retry without re-selecting.
-// Partial → warn toast; succeeded IDs cleared from selection,
-// failed IDs remain selected so the user sees which ones to address.
-//
-// Reused across all bulk actions; the `verb` argument is the user-
-// facing summary noun ("Monitor mode updated" / "Series deleted" / etc.).
+// A BulkOutcome ({ succeeded: [], failed: [{series_id, reason}] }) as a
+// toast. All succeeded: the mode ends. All failed: mode and selection
+// stay for a retry. Partial: only the failed ids stay selected. The
+// caller closes its own dialog (`bulkDialogShown`).
 function renderBulkOutcome(outcome, verb, action) {
     var ok = (outcome.succeeded || []).length;
     var bad = (outcome.failed || []).length;
-    // The dialog is closed by the caller, which knows the one its
-    // request was sent from (`bulkDialogShown`). Each dialog's button
-    // is put right when it next opens.
     if (!window.ryokanToast) return;
 
     if (bad === 0) {
-        // All succeeded: toast + exit mode (which clears selection).
         window.ryokanToast({ kind: 'success', title: verb, body: ok + ' succeeded', log: false, duration: action ? 6000 : 3000, action: action });
         exitBulkSelectMode();
     } else if (ok === 0) {
-        // All failed: keep mode open + selection intact so the user
-        // can retry without re-selecting.
         var first = outcome.failed[0];
         var summary = bad + ' failed';
         if (first) summary += '; ' + (first.reason || 'unknown error');
         window.ryokanToast({ kind: 'error', title: verb + ' failed', body: summary, log: true });
     } else {
-        // Partial: succeeded IDs cleared from selection, failed IDs
-        // remain so the user sees what still needs attention. Mode
-        // stays on.
         var failedSet = new Set(outcome.failed.map(function (f) { return f.series_id; }));
         var stillSelected = new Set();
         bulkSelectedIds.forEach(function (id) {
@@ -534,45 +469,25 @@ function renderBulkOutcome(outcome, verb, action) {
     }
 }
 
-// One-shot global listeners. The `__ryokan*` boot guard pattern keeps
-// hx-boost re-execs of this file from accumulating duplicate handlers
-// on every nav-back into /. Delegated click + keydown listeners are
-// attached to `document` rather than the library grid because the
-// grid element gets replaced on hx-boost navigation; document-level
-// listeners survive the swap.
+// Bound once (this file re-runs on each visit to /). Listeners are on
+// `document` because the grid is replaced on swaps.
 if (!window.__ryokanBulkSelectInit) {
     window.__ryokanBulkSelectInit = true;
 
-    // Document-level capture-phase click delegation. In selecting
-    // mode, intercepts every click that lands inside a .series-card
-    // (chip OR card body), preventDefaults the parent <a>'s
-    // navigation, and toggles selection.
-    //
-    // Capture phase (third arg `true`) is load-bearing: HTMX's body-
-    // wide hx-boost listener handles clicks in the bubble phase, so
-    // a bubble-phase listener here would race with HTMX. Capture
-    // fires outermost-in (document → body → ... → target), so our
-    // capture listener runs BEFORE any element-level listener,
-    // including HTMX's body-level one. preventDefault + stopPropagation
-    // here means the click never reaches HTMX or the <a>'s default
-    // navigation — the chip click works regardless of what happened
-    // before us.
+    // While selecting, a click inside a library card toggles it instead
+    // of navigating. Capture phase is load-bearing: htmx's boost handler
+    // listens in the bubble phase, and stopPropagation here keeps the
+    // click from reaching it.
     document.addEventListener('click', function (ev) {
         if (!bulkSelectMode) return;
-        // The library's own cards only. This listener lives for the
-        // whole tab, and the flag stays set when the library is left
-        // with select mode on (this script does not run on other
-        // pages to reset it). Add New's results are `.series-card`s
-        // too, with no id: every click on one was swallowed here, so
-        // its posters did nothing until a reload.
+        // The library's own cards only: the mode flag survives leaving the
+        // library, and Add New's results are `.series-card`s too.
         var card = ev.target.closest && ev.target.closest('#library-grid .series-card');
         if (!card) return;
-        // A click on the box itself is left to tick the box: a
-        // cancelled click on a checkbox is put back by the browser to
-        // what it was before, after this listener has set it, so the
-        // card was selected with its box empty. The box, not the link
-        // around it, is what such a click activates, so nothing
-        // navigates.
+        // A click on the box itself is left to tick it: the browser puts
+        // a cancelled checkbox click back after this listener has set it,
+        // so the card ended up selected with its box empty. Clicking the
+        // box activates the box, not the link, so nothing navigates.
         var onBox = ev.target.matches && ev.target.matches('.series-card-select');
         if (!onBox) ev.preventDefault();
         ev.stopPropagation();
@@ -581,10 +496,8 @@ if (!window.__ryokanBulkSelectInit) {
         toggleSeriesSelectById(id);
     }, true);
 
-    // Which toolbar menu a Sort or Filter pick came from, by its
-    // button's id, until the swap that pick starts has landed. A click
-    // that opens the link somewhere else (a modifier key, the middle
-    // button) swaps nothing here.
+    // Which toolbar menu a Sort or Filter pick came from, until its swap
+    // lands. A modified or middle click swaps nothing here.
     document.addEventListener('click', function (ev) {
         if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
         var item = ev.target.closest && ev.target.closest('#library-page [data-menu] .dropdown-item');
@@ -593,20 +506,16 @@ if (!window.__ryokanBulkSelectInit) {
         window.__ryokanLibraryMenuPick = trigger ? trigger.id : '';
     });
 
-    // A sort or filter choice swaps #library-page in place, which
-    // re-renders the toolbar and the grid and so drops any selection.
-    // Leave select mode with it, or the floating bar would count
-    // cards that are no longer marked.
+    // A sort or filter swap redraws toolbar and grid, dropping the
+    // selection: leave select mode with it.
     document.addEventListener('htmx:after:swap', function (ev) {
         var id = typeof window.ryokanSwapTargetId === 'function' ? window.ryokanSwapTargetId(ev) : '';
         if (id !== 'library-page') return;
-        // The toolbar is new too.
         syncRefreshAllButton();
         syncTopbarSearchScope();
         if (bulkSelectMode) exitBulkSelectMode();
-        // The link that was picked went with the old toolbar, and the
-        // focus with it: the next Tab started from the top of the
-        // page. It goes to the button of the menu the pick came from.
+        // The picked link went with the old toolbar, and the focus with
+        // it: return focus to that menu's button.
         var picked = window.__ryokanLibraryMenuPick;
         window.__ryokanLibraryMenuPick = '';
         var trigger = picked ? document.getElementById(picked) : null;
@@ -615,17 +524,12 @@ if (!window.__ryokanBulkSelectInit) {
         }
     });
 
-    // Esc leaves selecting mode (clearing the selection on the way
-    // out), unless the key already had another job. A toolbar menu,
-    // the sidebar drawer and the search dropdown close on Escape and
-    // claim it (`defaultPrevented`; base.js's handlers are registered
-    // before this one), and an open dialog is the dialog controller's
-    // to close. In both cases the selection stays.
+    // Esc leaves selecting mode, unless something else claimed it: a menu,
+    // the drawer or the search dropdown (`defaultPrevented`; base.js's
+    // handlers are registered first), or an open dialog.
     document.addEventListener('keydown', function (ev) {
-        // Space on a card ticks it while selecting, as Enter does (a
-        // link takes Enter as a click, which the listener above turns
-        // into a tick). A link does nothing with Space, so the key
-        // scrolled the page instead.
+        // Space ticks a card while selecting, as Enter does (a link takes
+        // Enter as a click). A link ignores Space, so it scrolled.
         if (ev.key === ' ' && bulkSelectMode && !ev.defaultPrevented
             && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
             var card = ev.target.closest && ev.target.closest('#library-grid .series-card');
@@ -650,10 +554,9 @@ function openBulkDeleteModal() {
     var modal = document.getElementById('bulk-delete-modal');
     var heading = document.getElementById('bulk-delete-modal-title');
     if (heading) heading.textContent = 'Delete ' + bulkSelectedIds.size + ' series';
-    // Each opening starts from the same choice: out of the library,
-    // files left where they are, no exclusion. The page never reloads
-    // between bulk deletes, so a tick from the last one would
-    // otherwise ride along onto the next set without a word.
+    // Each opening starts from the same choice (remove, keep files, no
+    // exclusion): the page never reloads between bulk deletes, so a tick
+    // would ride along onto the next set.
     var remove = document.getElementById('bulk-delete-remove');
     var files = document.getElementById('bulk-delete-files');
     var exclude = document.getElementById('bulk-delete-exclude');
@@ -679,9 +582,8 @@ function bulkDeleteLabel(choice, running) {
     return running ? 'Removing…' : 'Remove';
 }
 
-// Keeps the rest of the dialog in step with those two: the button
-// names what it will do and is off when nothing is chosen, and the
-// list exclusion is only on offer for series that are being removed.
+// The button names what it will do and is off when nothing is chosen;
+// the list exclusion is only offered when series are removed.
 function syncBulkDeleteChoices() {
     var choice = bulkDeleteChoices();
     var confirmBtn = document.getElementById('bulk-delete-confirm-btn');
@@ -706,8 +608,7 @@ function confirmBulkDelete() {
         confirmBtn.disabled = true;
         confirmBtn.textContent = bulkDeleteLabel(choice, true);
     }
-    // Recycle bin (#123): when files went to the bin, the toast gets a
-    // way there.
+    // Files sent to the recycle bin: the toast links there.
     var modal = document.getElementById('bulk-delete-modal');
     var recycleOn = !!(modal && modal.dataset.recycleEnabled === 'true');
     var action = (choice.files && recycleOn)
@@ -728,23 +629,16 @@ function confirmBulkDelete() {
     .then(function (outcome) {
         if (shown()) window.ryokanModal.close('bulk-delete-modal');
         if (!choice.remove) {
-            // Files only: every series is still in the library, so no
-            // card goes. The grid is drawn again for the bars, which
-            // now count those episodes as missing; with a failure
-            // among them it is left alone, so the failed ones stay
-            // selected (a new grid would drop the selection).
+            // Files only: every series stays, so no card goes. Redraw for
+            // the bars (now missing episodes) unless something failed,
+            // which keeps the failed ones selected.
             renderBulkOutcome(outcome, 'Files deleted', action);
             if (!(outcome.failed || []).length) refreshLibraryGrid();
             return;
         }
-        // Remove succeeded cards from the DOM directly — they're
-        // gone server-side, so leaving them in the grid would be
-        // misleading. Failed cards stay (per renderBulkOutcome's
-        // partial-failure logic), except a failure flagged `removed`:
-        // that series is gone too, only its files or a download were
-        // left behind, so its card goes and a toast of its own says
-        // what stayed. Kept as a selected "failure" it was a card for
-        // a series that no longer exists.
+        // Drop removed cards directly. A failure flagged `removed` is
+        // gone too (only its files or a download were left behind): its
+        // card goes and a toast of its own says what stayed.
         var gone = (outcome.succeeded || []).slice();
         var leftovers = [];
         var stillThere = [];
@@ -773,10 +667,8 @@ function confirmBulkDelete() {
             });
         }
         renderBulkOutcome(outcome, 'Removed from library', action);
-        // Drawn again by the server, as after the other bulk actions:
-        // with every card on screen removed, the page was an empty
-        // grid without its "Your library is empty" or "No series
-        // match" line, which sits outside the cards.
+        // Redraw, or removing every card leaves an empty grid without its
+        // "library is empty" / "No series match" line.
         if (!stillThere.length) refreshLibraryGrid();
     })
     .catch(function (e) {

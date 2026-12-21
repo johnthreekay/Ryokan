@@ -1,15 +1,10 @@
 //! Every all-caps constant a page script uses must be defined somewhere.
 //!
-//! The static scripts are plain files that share one global scope per
-//! page, with no bundler or type checker in front of them, so a
-//! constant deleted in one place and still used in another only fails
-//! when that code path runs in a browser. 65b545e dropped
-//! `STATUS_ICON_HAVE` / `_MISSING` / `_UNAIRED` and
-//! `DL_PROGRESS_HTML_ZERO` from series.js while five uses stayed: every
-//! import left its episode row on "Importing…" and every delete threw
-//! before its Undo toast. This test reads static/js and the templates
-//! and fails on any `UPPER_SNAKE` name that is used but never declared
-//! (`var` / `let` / `const` / `function`, or `window.NAME =`).
+//! The static scripts share one global scope per page with no bundler or
+//! type checker, so a deleted constant that is still used only fails when
+//! that code path runs in a browser. This test reads static/js and the
+//! templates and fails on any `UPPER_SNAKE` name that is used but never
+//! declared (`var` / `let` / `const` / `function`, or `window.NAME =`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -61,8 +56,8 @@ fn regex_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// inside them (`SQLite CURRENT_TIMESTAMP`, `URL_BASE set`) are not read
 /// as uses, and so a quote inside a regex (`.replace(/"/g, ...)`) does
 /// not open a string that swallows the rest of the file. Template
-/// literals are blanked whole, `${...}` included: no use of a constant
-/// hides there today, and the scanner stays simple.
+/// literals are blanked whole, `${...}` included, to keep the scanner
+/// simple.
 fn code_only(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());

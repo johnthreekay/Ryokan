@@ -24,13 +24,10 @@ fn body_minimal(indexer: &str) -> String {
 
 #[tokio::test]
 async fn webhook_disabled_when_api_key_empty() {
-    // Default-config row with empty autobrr_api_key. The handler
-    // must reject with 503 + a descriptive body so autobrr's
-    // "test webhook" button surfaces the gap clearly.
+    // 503 with a body that says why, for autobrr's "test webhook" button.
+    // A saved default row (empty key) hits the disabled branch, not the
+    // config-missing one.
     let db = in_memory_pool().await;
-    // Save a default config row (empty autobrr_api_key) so the
-    // handler hits the disabled-key branch rather than the
-    // config-missing branch.
     crate::models::config::save_config(&db, &crate::models::config::Config::default())
         .await
         .expect("seed default config");
@@ -91,9 +88,7 @@ async fn wrong_api_key_returns_401() {
 
 #[tokio::test]
 async fn correct_api_key_via_header_passes_auth() {
-    // No tracked series in the DB — handler will skip after auth
-    // passes, but the response is 200 (status="skipped") rather
-    // than 401, which is what we're asserting.
+    // No series, so the push is skipped after auth: 200, not 401.
     let db = in_memory_pool().await;
     seed_autobrr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);

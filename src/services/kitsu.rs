@@ -10,10 +10,8 @@ use crate::services::http_body::CappedBody;
 
 const KITSU_API_DEFAULT: &str = "https://kitsu.io/api/edge";
 
-/// Kitsu API base URL, with a `RYOKAN_KITSU_API_BASE` override the same
-/// shape as `RYOKAN_ANILIST_API_BASE` / `JIKAN_API_BASE`. Re-read on
-/// every call rather than cached so wiremock fixtures can flip it
-/// per-fixture without process restart.
+/// Kitsu API base, or `RYOKAN_KITSU_API_BASE`. Re-read on every call so
+/// a wiremock fixture can set it per test.
 fn kitsu_api_base() -> String {
     std::env::var("RYOKAN_KITSU_API_BASE")
         .ok()
@@ -21,10 +19,8 @@ fn kitsu_api_base() -> String {
         .unwrap_or_else(|| KITSU_API_DEFAULT.to_string())
 }
 
-/// Shared reqwest client. Replaces a per-call `Client::new()` so the
-/// connection pool is reused across the search/detail fetch helpers.
-/// Timeouts (10s connect, 30s overall) bound a hung connection so it
-/// can't pin a pool slot for hours waiting on TCP keepalive.
+/// One shared client. The timeouts keep a hung connection from holding
+/// a pool slot.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -36,14 +32,11 @@ const CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 const NEGATIVE_CACHE_SENTINEL: &str = "__RYOKAN_EMPTY__";
 
 /// The episode-title fallback's MAL id → Kitsu id answers, "no mapping"
-/// (`None`) included, so a sweep does not ask `/mappings` again for an
-/// answer it already has. Only answers are stored: a failed lookup is
-/// never recorded as "no mapping" (#235), and a 200 with no mapping
-/// list is a failed lookup (`candidate_by_mal_id`). A mapping is kept
-/// as long as the episode list it names (`CACHE_TTL_SECS`); "no
-/// mapping" for three days, so one Kitsu adds later is picked up
-/// within that, or at once by "Rebuild metadata cache"
-/// (`forget_mal_mapping`).
+/// (`None`) included. Only answers are stored: a failed lookup, or a 200
+/// with no mapping list, is never recorded as "no mapping". A mapping is
+/// kept as long as its episode list (`CACHE_TTL_SECS`), "no mapping" for
+/// three days so one Kitsu adds later is picked up ("Rebuild metadata
+/// cache" forgets it at once: `forget_mal_mapping`).
 static MAL_TO_KITSU: LazyLock<std::sync::Mutex<HashMap<i64, MappingAnswer>>> =
     LazyLock::new(Default::default);
 /// When the answer was had, and the Kitsu id (`None`: no mapping).
@@ -84,8 +77,7 @@ fn remember_kitsu_id(mal_id: i64, kitsu_id: Option<i64>) {
 }
 
 /// Forgets Kitsu's answer for `mal_id`, so the next episode-title
-/// fallback asks `/mappings` again. "Rebuild metadata cache" calls it
-/// for each series' MAL id (`metadata_sync`).
+/// fallback asks `/mappings` again.
 pub fn forget_mal_mapping(mal_id: i64) {
     MAL_TO_KITSU.lock().unwrap().remove(&mal_id);
 }
@@ -356,9 +348,8 @@ async fn best_candidate(
         }
     }
 
-    // A search that could not be made is not a search that found
-    // nothing: during an outage "no matching anime" told the user the
-    // show does not exist.
+    // A failed search is not "no matching anime": during an outage
+    // that tells the user the show doesn't exist.
     match (best, failed) {
         (None, Some(e)) => Err(e),
         (best, _) => Ok(best.map(|(c, _)| c)),
@@ -430,40 +421,27 @@ pub async fn get_anime_detail_by_titles(
     Ok(to_anime_detail(candidate))
 }
 
-/// Resolve Kitsu detail by MAL id via the dedicated `/mappings`
-/// endpoint. One round-trip, exact match — collapses what
-/// `best_candidate` does across 1–4 fuzzy title queries when the
-/// caller already has the MAL id (the AniList → Jikan path always
-/// does). Returns `Ok(None)` when no Kitsu mapping exists for this
-/// MAL id, so the caller can fall through to the title-fuzz path.
+/// Kitsu detail by MAL id: one exact request instead of
+/// `best_candidate`'s fuzzy title queries. `Ok(None)` when Kitsu has no
+/// mapping, so the caller can fall back to titles.
 ///
-/// Endpoint shape (verified live 2026-04-19):
-/// `GET /mappings?filter[externalSite]=myanimelist/anime
-///       &filter[externalId]={mal_id}&include=item`
-/// returns a mapping resource plus the linked anime in the JSON:API
-/// `included` array — so we get both the mapping confirmation and
-/// the full anime attributes in a single request.
-///
-/// Note: filtering on `/anime?filter[mappings.externalSite]=…` is
-/// rejected by Kitsu (`Filter not allowed`); the dedicated
-/// `/mappings` endpoint with a top-level `filter[externalSite]` is
-/// the supported shape.
+/// `GET /mappings?filter[externalSite]=myanimelist/anime&filter[externalId]={mal_id}&include=item`
+/// returns the mapping with the anime in `included`.
+/// `/anime?filter[mappings.externalSite]=...` is refused by Kitsu
+/// (`Filter not allowed`).
 pub async fn get_anime_detail_by_mal_id(mal_id: i64) -> Result<Option<AnimeDetail>, String> {
     Ok(candidate_by_mal_id(mal_id).await?.map(|candidate| {
         let mut detail = to_anime_detail(candidate);
-        // The mapping IS the MAL identity, so carry it on the detail:
-        // `build_episode_cache` (and the series page) read `id_mal`
-        // to ask Jikan, then Kitsu, for episode titles by id instead
-        // of by title. `to_anime_detail` leaves it `None` because the
-        // title-fuzz path has no id to stamp.
+        // The mapping is the MAL identity: carry it, so episode titles
+        // are asked for by id. `to_anime_detail` has no id to stamp.
         detail.id_mal = Some(mal_id);
         detail
     }))
 }
 
 /// The Kitsu anime mapped to `mal_id`, or `None` when Kitsu has no
-/// mapping. Shared by the detail fallback above and the episode-title
-/// fallback, so both resolve the same entry for the same MAL id.
+/// mapping. Both the detail and the episode-title fallbacks use it, so
+/// they resolve one entry.
 async fn candidate_by_mal_id(mal_id: i64) -> Result<Option<Candidate>, String> {
     let mal_id_str = mal_id.to_string();
     let url = format!("{}/mappings", kitsu_api_base());
@@ -488,9 +466,9 @@ async fn candidate_by_mal_id(mal_id: i64) -> Result<Option<Candidate>, String> {
         .json_capped()
         .await
         .map_err(|e| format!("Failed to parse Kitsu mapping response: {}", e))?;
-    // Only a `data` list says whether there is a mapping (an empty one:
-    // there is none). A 200 without one (`{}`, an `errors` object) said
-    // nothing, and read as "no mapping" it was remembered for days.
+    // Only a `data` list answers (empty: no mapping). A 200 without one
+    // (`{}`, an `errors` object) is a failure, or "no mapping" would be
+    // remembered for days.
     if body.data.is_none() {
         return Err("Kitsu mapping response carried no mapping list".to_string());
     }
@@ -500,10 +478,6 @@ async fn candidate_by_mal_id(mal_id: i64) -> Result<Option<Candidate>, String> {
         .into_iter()
         .find(|r| r.item_type == "anime")
         .and_then(|r| {
-            // Reuse `to_candidate` by adapting the mapping-included
-            // resource into the same `Resource<AnimeAttributes>` shape
-            // — `to_candidate` parses the id string and pulls fields
-            // off `attributes`.
             to_candidate(Resource {
                 id: r.id,
                 attributes: r.attributes,
@@ -511,10 +485,7 @@ async fn candidate_by_mal_id(mal_id: i64) -> Result<Option<Candidate>, String> {
         }))
 }
 
-/// JSON:API response shape for `GET /mappings?...&include=item`.
-/// The mapping resources themselves live in `data`, which is read only
-/// for whether it is there; the linked anime resource is in
-/// `included`, which is what we want.
+/// `GET /mappings?...&include=item`: the anime is in `included`.
 #[derive(Debug, Deserialize)]
 struct MappingLookupResponse {
     /// Read only to tell a mappings answer (a list, empty when there is
@@ -525,10 +496,7 @@ struct MappingLookupResponse {
     included: Vec<MappingIncludedItem>,
 }
 
-/// One item from the `included` array. `type` lets us filter to
-/// anime resources only — manga mappings would land here too if
-/// some future caller asked for `myanimelist/manga`, and we don't
-/// want to feed manga attributes into `to_candidate`.
+/// One `included` item. `type` keeps out anything but anime.
 #[derive(Debug, Deserialize)]
 struct MappingIncludedItem {
     id: String,
@@ -644,21 +612,12 @@ async fn cache_kitsu_episodes(
 
 /// Episode titles and air dates from Kitsu, the fallback behind Jikan.
 ///
-/// **By identity only.** The entry is resolved through Kitsu's
-/// `/mappings` lookup for the series' MAL id; the title search is never
-/// consulted for episode titles. No MAL id, no Kitsu mapping, or a
-/// failed lookup yields nothing rather than a guess. The mapping is a
-/// Kitsu endpoint, so this still works while MAL itself is down, which
-/// is what the fallback is for.
-///
-/// Issue #235 is why: Kitsu's text search does not surface its NSFW
-/// entries, so for "Dropout" (MAL 31886) the fuzz scored "Gabriel
-/// DropOut Specials" as the best of what it did return (two episodes,
-/// a year apart, title contained twice), and that show's episode
-/// titles were stamped onto the series. A wrong title from another
-/// show is worse than a blank one, and blanks still get the
-/// "Episode N" treatment downstream. `best_candidate` remains the
-/// *detail* fallback for a series with no MAL id (`get_anime_detail_by_titles`).
+/// By identity only: the entry comes from Kitsu's `/mappings` for the
+/// series' MAL id (a Kitsu endpoint, so it works while MAL is down).
+/// No MAL id, no mapping or a failed lookup gives nothing, never a
+/// title-search guess: Kitsu's search hides its NSFW entries, so the
+/// fuzz once stamped "Gabriel DropOut Specials" titles onto "Dropout".
+/// Another show's titles are worse than blanks, which read "Episode N".
 pub async fn fetch_episode_titles_fallback(
     db: &SqlitePool,
     mal_id: Option<i64>,
@@ -763,9 +722,8 @@ pub async fn fetch_episode_titles_fallback(
         offset += 20;
     }
 
-    // A failed page is no answer (#235, as Jikan): what was read is
-    // served and nothing is cached, so the next call asks again. The
-    // empty-list sentinel is written only after a page that answered.
+    // As in Jikan: a failed page serves what was read and caches
+    // nothing. The empty sentinel is written only after a page answered.
     if !failed {
         let _ = cache_kitsu_episodes(db, kitsu_id, &out).await;
     }
@@ -840,10 +798,6 @@ mod tests {
 
     #[test]
     fn normalize_title_lowercases_and_strips_punctuation() {
-        // Kitsu's title matching has to survive apostrophes, colons,
-        // and smart-quote variants — all replaced with a space so
-        // downstream token equality matches across punctuation
-        // styles.
         assert_eq!(normalize_title("Your Name."), "your name");
         assert_eq!(
             normalize_title("A.I.C.O.: Incarnation"),
@@ -858,9 +812,7 @@ mod tests {
 
     #[test]
     fn normalize_title_replaces_smart_quote_apostrophe() {
-        // Provider responses mix `'` and `’` (U+2019). Both must
-        // normalize to the same token or otherwise-identical titles
-        // won't match.
+        // Providers mix `'` and `’` (U+2019).
         assert_eq!(normalize_title("don't"), normalize_title("don’t"));
     }
 
@@ -880,12 +832,10 @@ mod tests {
 
     #[test]
     fn nonempty_dedupes_by_normalized_form() {
-        // "Attack on Titan" and "Attack on Titan!" normalize to the
-        // same token — the second one should drop.
         let inputs = vec!["Attack on Titan".into(), "Attack on Titan!".into()];
         let result = nonempty(inputs);
         assert_eq!(result.len(), 1);
-        // First wins — the exclamation-point variant is the dup.
+        // They normalize alike; the first wins.
         assert_eq!(result[0], "Attack on Titan");
     }
 
@@ -924,10 +874,8 @@ mod tests {
 
     #[test]
     fn score_candidate_awards_exact_title_match_highest() {
-        // Exact-token match is worth 220 — substantially more than a
-        // partial-contains match (120). If the two ever collapse to
-        // similar weights, the wrong candidate wins on ambiguous
-        // series titles.
+        // Exact (220) must stay well above contains (120), or the wrong
+        // candidate wins on ambiguous titles.
         let c = test_candidate("Your Name", &[], None, None, "TV");
         let wanted = vec!["Your Name".to_string()];
         let score = score_candidate(&c, &wanted, None, None);
@@ -966,19 +914,16 @@ mod tests {
 
     #[test]
     fn score_candidate_ignores_empty_wanted_title() {
-        // Empty wanted entry must not blow up or score weirdly —
-        // the normalized-empty guard in the impl returns an empty
-        // string and the per-candidate loop skips it.
         let c = test_candidate("Show", &[], None, None, "TV");
         let wanted = vec!["".to_string(), "   ".to_string()];
         let score = score_candidate(&c, &wanted, None, None);
-        // Score still picks up the TV-subtype bonus but no title match.
+        // The TV-subtype bonus only.
         assert_eq!(score, 10);
     }
 
     #[test]
     fn score_candidate_episode_count_delta_tiers() {
-        // Bands per impl: exact=40, ±1-2=18, ±3-6=8, else=0.
+        // exact 40, ±1-2 18, ±3-6 8, else 0.
         let c = test_candidate("Show", &[], None, Some(12), "TV");
         let wanted = vec!["Show".to_string()];
         let exact = score_candidate(&c, &wanted, None, Some(12));

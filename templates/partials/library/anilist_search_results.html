@@ -1,24 +1,14 @@
-{# Add New's search results, rendered by `anilist_search` for HTMX
-   callers: posters in the library's grid (`.library-grid`, so ten
-   across on a desktop window), each with a strip under it, the title,
-   and the series page's tag boxes for format, episode count and year.
+{# Add New's search results (`anilist_search`): library cards in
+   `.library-grid`, each with a strip, the title, and format, episode count and
+   year tags. The poster is the only control; a click elsewhere on the card is
+   passed to it (add_series.js). Not in the library, it opens the monitor dialog
+   (`addSeries`; nothing is added until it is confirmed) and the strip shows the
+   airing status. In the library, it links to the series page and the strip
+   reads "In library". The poster has no text, so it carries a label and a
+   tooltip. The title opens the provider's page in a new tab.
 
-   A result is a library card (`.series-card`), so pointing at it looks
-   as it does in the library. The poster is the control, and the only
-   one: a card has no button, and a click elsewhere on the card is
-   passed on to the poster (add_series.js).
-   On a result that is not in the library it opens the monitor dialog
-   (add_series.js `addSeries`; nothing is added until the dialog is
-   confirmed), and the strip under it names the airing status. On a
-   result already in the library it links to the series' page, and the
-   strip reads "In library" in its place, which is how the two are told
-   apart. The poster has no text of its own, so it carries a label for
-   screen readers and a tooltip. The title opens the provider's page in
-   a new tab, as it did when the results were rows.
-
-   `data-entry` on the card is the entry as JSON, pre-serialized in the
-   handler; `addSeries` reads it from the card, so the request needs no
-   second fetch. #}
+   `data-entry` is the entry as JSON, serialized in the handler, so `addSeries`
+   needs no second fetch. #}
 {% if !error.is_empty() %}
 <p class="loading-text" role="alert">Search failed: {{ error }}. Try again in a moment.</p>
 {% else if entries.is_empty() %}

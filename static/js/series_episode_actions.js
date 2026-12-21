@@ -1,22 +1,15 @@
-// Per-episode action buttons (monitor toggle, auto-search) + the
-// shared button-state helpers they all use. Split out from series.js
-// 2026-05-08 to address the "find one of 51 functions" complaint
-// (PR #164 frontend review): each per-feature file is small enough
-// to grep through. Cross-file references resolve at invocation time
-// against globals (function declarations hoist), so the split is
-// behavior-preserving.
+// Per-episode action buttons (monitor toggle, auto search) and the shared
+// button-state helpers.
 
-// The "N monitored" line at the top of the toolbar's Episode monitoring
-// menu. Only the count span changes; the "pinned" note beside it is
-// the server's.
+// The "N monitored" line in the Episode monitoring menu. The "pinned"
+// note beside it is the server's.
 function setMonitoredCount(text) {
     const count = document.getElementById('monitor-count') || document.getElementById('monitor-summary');
     if (count) count.textContent = text;
 }
 
-// The bookmark the Monitor all button draws: filled while every
-// episode is monitored, an outline while not. An episode row's bookmark
-// is a mask that pages/series.css picks by its class, so it has no SVG.
+// The Monitor all button's bookmark, filled while every episode is
+// monitored. Row bookmarks are CSS masks (pages/series.css), not SVG.
 var MONITOR_BOOKMARK_PATH = 'M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z';
 
 function monitorBookmarkSvg(filled) {
@@ -25,11 +18,10 @@ function monitorBookmarkSvg(filled) {
         : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="${MONITOR_BOOKMARK_PATH}"/></svg>`;
 }
 
-// One episode's monitor bookmark: icon, state and tooltip. Same markup
-// as templates/partials/series/episode_monitor_button.html. What its
-// next click sends follows from the class (the listener below), so
-// nothing else needs keeping in step. A value already there is not
-// written again: a whole-series change touches only the rows it moves.
+// One episode's bookmark, as in
+// templates/partials/series/episode_monitor_button.html. Its next click
+// follows from the class. Unchanged values aren't rewritten, so a
+// whole-series change touches only the rows it moves.
 function setEpisodePill(btn, monitored) {
     const cls = 'ep-mon-btn ' + (monitored ? 'ep-mon-yes' : 'ep-mon-no');
     const pressed = monitored ? 'true' : 'false';
@@ -39,14 +31,11 @@ function setEpisodePill(btn, monitored) {
     if (btn.title !== title) btn.title = title;
 }
 
-// A click on a bookmark posts the opposite of what it shows and swaps
-// in the handler's answer (the same partial, in its new state). One
-// listener for the page instead of hx-* attributes on every row's
-// button: htmx set up each of One Piece's 1,180 bookmarks on its own.
-// Through `htmx.ajax`, so the answer's `HX-Trigger` (the count and the
-// Monitor-all button) and htmx's error toasts work as they did. Bound
-// once per document: hx-boost runs this script again on every visit to
-// a series page.
+// A bookmark click posts the opposite of what it shows and swaps in the
+// answer. One page listener instead of hx-* on every row: htmx set up
+// each of One Piece's 1,180 bookmarks on its own. Through `htmx.ajax` so
+// the answer's `HX-Trigger` and htmx's error toasts still apply. Bound
+// once per document (this script re-runs on every boosted visit).
 if (!window.__ryokanMonitorClick) {
     window.__ryokanMonitorClick = true;
     document.addEventListener('click', function (ev) {
@@ -69,14 +58,12 @@ if (!window.__ryokanMonitorClick) {
     });
 }
 
-// The row's other buttons (the title, auto search, interactive search
-// and the tag override) carry no onclick either: on One Piece the four
-// handlers were 214 KB of the page. This listener reads the episode
-// number off the row, as the bookmark's does, and the override's
-// prefill off its `data-class` (source|resolution|remux|bdmv|web kind;
-// absent with no tag, which prefills as an empty classification). A
-// key that presses a button sends it a click too. Bound once per
-// document, for the same reason.
+// The row's other buttons (title, auto search, interactive search, tag
+// override) carry no onclick either: on One Piece those handlers were
+// 214 KB of the page. The episode number comes from the row, the
+// override's prefill from `data-class` (source|resolution|remux|bdmv|web
+// kind; absent with no tag). Keyboard presses arrive as clicks. Bound
+// once per document.
 if (!window.__ryokanEpisodeRowClick) {
     window.__ryokanEpisodeRowClick = true;
     document.addEventListener('click', function (ev) {
@@ -100,9 +87,8 @@ if (!window.__ryokanEpisodeRowClick) {
     });
 }
 
-// Which mode the Episode monitoring menu shows as chosen. The menu
-// (`#monitor-mode`) keeps the value in `data-value`, and its rows carry
-// `data-monitor-mode`.
+// The menu (`#monitor-mode`) keeps the chosen mode in `data-value`; its
+// rows carry `data-monitor-mode`.
 function setMonitorModeValue(value) {
     const menu = document.getElementById('monitor-mode');
     if (!menu || !value) return;
@@ -113,9 +99,8 @@ function setMonitorModeValue(value) {
     nameMonitorMode(menu);
 }
 
-// The mode in force, in the menu button's tooltip: the mode itself is
-// only shown inside the menu, so this is how to see it without opening
-// one on every series.
+// The mode in force, in the menu button's tooltip, so it shows without
+// opening the menu.
 function nameMonitorMode(menu) {
     const trigger = menu.querySelector('[data-menu-trigger]');
     const active = menu.querySelector('[data-monitor-mode].active');
@@ -126,13 +111,10 @@ function nameMonitorMode(menu) {
     if (menu) nameMonitorMode(menu);
 })();
 
-// True when the menu's "Sync from" row can be picked: an account is
-// linked. With none the row is there but disabled.
-// While the Sync row is the chosen one, the row of the mode the series
-// has at this moment says "in force": following a list does not say
-// which episodes are monitored now, and a series the list does not
-// hold keeps the mode it had. The server draws the same mark
-// (templates/series.html).
+// While Sync is chosen, the row of the series' current mode says "in
+// force": following a list doesn't say which episodes are monitored now,
+// and a series the list doesn't hold keeps its mode. series.html draws
+// the same mark.
 function showModeInForce(mode, chosen) {
     const menu = document.getElementById('monitor-mode');
     if (!menu) return;
@@ -147,15 +129,14 @@ function showModeInForce(mode, chosen) {
     row.appendChild(hint);
 }
 
+// The "Sync from" row is enabled only when an account is linked.
 function monitorModeCanSync() {
     return !!document.querySelector('#monitor-mode [data-monitor-mode="sync"]:not([disabled])');
 }
 
 // Apply the server's view of a whole series after a mode change: every
-// bookmark from the monitored list, the count, the Monitor-all button,
-// the "pinned" note (only meaningful when the series can follow a
-// linked list, i.e. the "Sync from" row can be picked), and the menu
-// itself.
+// bookmark, the count, Monitor all, the "pinned" note (meaningful only
+// when a linked list can be followed), and the menu.
 function applyMonitoringState(detail) {
     if (Array.isArray(detail.monitored_episodes)) {
         const monitored = new Set(detail.monitored_episodes.map(Number));
@@ -173,16 +154,14 @@ function applyMonitoringState(detail) {
         const canSync = monitorModeCanSync();
         if (pinned) pinned.hidden = !(detail.monitor_mode_manual_override && canSync);
         // A cleared override means "follow the linked list": the menu
-        // shows Sync, not the mode the list last derived. With no
-        // account linked there is no list, and the mode is shown.
+        // shows Sync. With no account linked, the mode itself.
         const chosen = detail.monitor_mode_manual_override || !canSync ? detail.monitor_mode : 'sync';
         setMonitorModeValue(chosen);
         showModeInForce(detail.monitor_mode, chosen);
     }
 }
 
-// The bookmark button in the season header: filled when every episode
-// is monitored, outlined otherwise, and its click flips the whole set.
+// The season header's bookmark: its click flips the whole set.
 function setMonitorAllButton(dbId, allMonitored) {
     const btn = document.getElementById('btn-monitor-all');
     if (!btn) return;
@@ -199,14 +178,8 @@ function toggleMonitorAll(dbId, currentlyAllMonitored) {
     const newMode = currentlyAllMonitored ? 'none' : 'all';
     if (btn) btn.disabled = true;
     setMonitoredCount('Updating…');
-    // Issue #166 — `/api/library/monitoring` switched from a Json<>
-    // extractor to Form<> when the dropdown + add-modal callers
-    // migrated to declarative HTMX. This call site keeps imperative
-    // DOM updates (the bookmark toggle changes many .ep-mon-btn
-    // elements at once, which doesn't fit HTMX's per-element swap),
-    // so we send URL-encoded form data and read JSON back from the
-    // handler's non-HTMX path. No `HX-Request` header → server picks
-    // the JSON branch unchanged.
+    // Imperative, since one change flips many bookmarks. Form-encoded
+    // without `HX-Request`, so the handler answers JSON.
     fetch('/api/library/monitoring', {
         method: 'POST',
         headers: {'Content-Type': 'application/x-www-form-urlencoded'},
@@ -219,9 +192,7 @@ function toggleMonitorAll(dbId, currentlyAllMonitored) {
         setMonitorAllButton(dbId, newState);
         setMonitoredCount(`${data.monitored_count || 0} monitored`);
         setMonitorModeValue(newMode);
-        // The menu's "in force" hint belongs to the sync choice. This
-        // is a mode chosen by hand, so it goes: it used to stay on its
-        // old row beside the newly active one.
+        // A hand-picked mode: the sync choice's "in force" hint goes.
         showModeInForce(newMode, newMode);
         const pinned = document.getElementById('monitor-pinned');
         if (pinned) pinned.hidden = !monitorModeCanSync();
@@ -232,13 +203,10 @@ function toggleMonitorAll(dbId, currentlyAllMonitored) {
     });
 }
 
-// Both monitoring writes answer with `HX-Trigger: ryokan-monitoring-
-// changed`. A per-episode pill swaps only itself and sends the new
-// count and all-monitored flag; the mode dropdown swaps nothing and
-// sends the whole monitored list as well, so every pill, the count,
-// the bookmark button, and the pinned note follow without a reload.
-// One-shot guard, like the other module-scope listeners: hx-boost
-// re-runs this script on every visit to a series page.
+// Both monitoring writes answer with `HX-Trigger:
+// ryokan-monitoring-changed`. A single bookmark sends the count and the
+// all-monitored flag; the mode menu also sends the whole monitored list,
+// so everything follows without a reload. Bound once.
 if (!window.__ryokanMonitoringListener) {
     window.__ryokanMonitoringListener = true;
     document.body.addEventListener('ryokan-monitoring-changed', function (ev) {
@@ -246,24 +214,10 @@ if (!window.__ryokanMonitoringListener) {
     });
 }
 
-// HTMX migration (issue #129) — toggleEpisodeMonitor() removed; the
-// per-episode monitor button posts through the click listener above.
-// The handler at `/api/library/episode-monitoring` returns the swapped
-// button HTML for HX-Request, JSON otherwise (preserving the API
-// contract).
-
-// Restore a footer button (Delete File / Cancel Pending) to its
-// ready-to-click shape on every modal open. The fetch success path
-// intentionally leaves the button with `disabled = true` + loading
-// text so a double-click can't fire a second request in flight; but
-// the modal closes immediately and the button lives on in the DOM
-// (it's a singleton footer element, not re-rendered per episode),
-// so without this reset the next modal opens with a stuck
-// "Deleting…" / "Cancelling…" label and disabled state.
-//
-// The initial HTML snapshot is captured on first use via
-// `dataset.defaultHtml` — avoids having to re-declare the SVG +
-// label inline in the JS.
+// Restore a footer button (Delete File / Cancel) on each modal open. The
+// success path leaves it disabled with its busy label to block a second
+// request, and the singleton footer button outlives the modal. The
+// default markup is snapshotted on first use.
 function resetFooterButton(btn) {
     if (!btn) return;
     if (!btn.dataset.defaultHtml) {
@@ -284,36 +238,26 @@ function setBusyButton(btn, busy, busyLabel) {
     }
 }
 
-// How long to leave the success/error icon up before reverting to
-// the default search icon. Picked to roughly match the toast
-// auto-dismiss feel — long enough for the user to register the
-// outcome, short enough that the button doesn't look "stuck" on a
-// long-lived series page where they grabbed something an hour ago.
-// Errors get a longer window so the user can read the tooltip.
+// How long the success or error icon stays before reverting. Errors stay
+// longer so the tooltip can be read.
 var EPISODE_BTN_REVERT_SUCCESS_MS = 2500;
 var EPISODE_BTN_REVERT_ERROR_MS = 4000;
 
 function setEpisodeButtonState(btn, state, title) {
     if (!btn) return;
-    // series.html names the button by its title alone (no aria-label in
-    // the row). The states below rewrite the title, so the first one
-    // keeps that name as the label, as the row used to carry it.
+    // series.html names the button by its title alone; the states below
+    // rewrite it, so keep the first title as the aria-label.
     if (!btn.hasAttribute('aria-label') && btn.title) btn.setAttribute('aria-label', btn.title);
-    // Cancel any pending auto-revert from a prior terminal state —
-    // the new state takes over the button, and a leftover revert
-    // would otherwise stomp it mid-display (e.g. user grabbed,
-    // success → revert-pending; user grabs again 1s later → loading
-    // briefly, then the original revert fires and resets back to
-    // default while the new request is still in flight).
+    // A pending revert from a previous state would reset this one
+    // mid-flight.
     if (btn._ryokanRevertTimer) {
         clearTimeout(btn._ryokanRevertTimer);
         btn._ryokanRevertTimer = null;
     }
     btn.disabled = state === 'loading';
     btn.classList.remove('is-loading', 'is-success', 'is-error');
-    // The search, tick and cross icons are masks pages/series.css picks
-    // by these classes, on a button as empty as series.html renders it.
-    // Only the spinner is an element.
+    // The search, tick and cross icons are CSS masks picked by these
+    // classes (pages/series.css); only the spinner is an element.
     btn.textContent = '';
     if (state === 'loading') {
         btn.classList.add('is-loading');
@@ -322,13 +266,6 @@ function setEpisodeButtonState(btn, state, title) {
     } else if (state === 'success') {
         btn.classList.add('is-success');
         btn.title = title || 'Queued';
-        // Auto-revert: without this, the success checkmark sat on
-        // the button forever (until F5). The persistence looked
-        // intentional in a brief test session but felt stuck on a
-        // page kept open across multiple grab cycles — user report
-        // 2026-05-02. Stash the timer id on the element so the
-        // top-of-function clear can cancel it on the next state
-        // change.
         btn._ryokanRevertTimer = setTimeout(() => {
             btn._ryokanRevertTimer = null;
             setEpisodeButtonState(btn, 'default');
@@ -337,9 +274,6 @@ function setEpisodeButtonState(btn, state, title) {
         btn.classList.add('is-error');
         btn.title = title || 'Search failed';
         setBusyButton(btn, false);
-        // Same auto-revert as success but with a longer window so
-        // the user has time to read the tooltip explaining what
-        // went wrong before the icon flips back to "search".
         btn._ryokanRevertTimer = setTimeout(() => {
             btn._ryokanRevertTimer = null;
             setEpisodeButtonState(btn, 'default');
@@ -372,7 +306,7 @@ function autoSearchEpisode(episodeNumber, btn) {
         const first = Array.isArray(data.grabbed) ? data.grabbed[0] : null;
         if (first) {
             setEpisodeButtonState(btn, 'success', `Queued: ${first.release_title}`);
-            // The rows are this series' only while its page is showing.
+            // The rows are this series' only while its page shows.
             if (seriesPage() !== page) return;
             updateEpisodeRow(episodeNumber, 'grabbed', first.release_group);
             ensureDlPollRunning();
@@ -413,9 +347,9 @@ function autoSearchSeries(btn) {
         const grabbed = Array.isArray(data.grabbed) ? data.grabbed.length : 0;
         setBusyButton(btn, false);
         if (grabbed > 0 && seriesPage() === page) {
-            // A series that was not in the library is added when its
-            // search takes a release: load its page as the library's.
-            // The search's toast is restored on the new page.
+            // A series not in the library is added when its search takes
+            // a release: reload as the library's page (the toast is
+            // restored there).
             if (!SD.dbId) {
                 window.location.reload();
                 return;

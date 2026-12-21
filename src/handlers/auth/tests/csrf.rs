@@ -1,12 +1,5 @@
-//! CSRF coverage — `verify_same_origin_with_trust` across the
-//! Origin / Referer / missing-both paths, plus the
-//! `X-Forwarded-Host` allowed-hosts expansion gated on trust.
-//!
-//! Pure function tests — full middleware wiring (what happens when
-//! `csrf_public` rejects) is covered by the integration test suite
-//! under `tests/`. Here we pin the decision function itself so the
-//! middleware calling it can't silently change policy without a test
-//! failure.
+//! `verify_same_origin_with_trust` and its parsing helpers: Origin,
+//! Referer, neither, ports, and `X-Forwarded-Host` under proxy trust.
 
 use axum::body::Body;
 use axum::http::{Method, Request, header};
@@ -49,10 +42,7 @@ fn url_host_lowercases_for_case_insensitive_compare() {
 
 #[test]
 fn url_host_returns_none_when_scheme_separator_missing() {
-    // `url_host` is designed around `scheme://host` — without the
-    // `://` separator it can't locate the host and returns None.
-    // The downstream CSRF check rejects None as "malformed Origin
-    // header", so any input that takes this branch is a rejection.
+    // The CSRF check rejects `None` as a malformed header.
     assert_eq!(url_host("not-a-url"), None);
     assert_eq!(url_host("ryokan.local/login"), None);
     assert_eq!(url_host(""), None);
@@ -60,9 +50,6 @@ fn url_host_returns_none_when_scheme_separator_missing() {
 
 #[test]
 fn url_host_returns_none_when_host_segment_is_empty() {
-    // `https:///path` — scheme separator is present but host is
-    // empty. Returning None here matches the "no anchor to compare"
-    // semantics the CSRF caller expects.
     assert_eq!(url_host("https:///path"), None);
 }
 
@@ -105,8 +92,7 @@ fn matching_origin_passes() {
 
 #[test]
 fn matching_origin_with_port_passes() {
-    // Browser's Origin carries a port; Host header may too. Either
-    // way the host comparison strips ports on both sides.
+    // The same non-default port on both sides.
     let req = post_request("ryokan.local:8978", Some("http://ryokan.local:8978"), None);
     assert!(verify_same_origin_with_trust(&req, false).is_ok());
 }
@@ -159,9 +145,7 @@ fn both_headers_missing_rejects() {
 
 #[test]
 fn missing_host_header_rejects_even_with_matching_origin() {
-    // Without Host we have no anchor to compare Origin against.
-    // An absent Host is unusual but the defense-in-depth policy
-    // is to reject rather than assume.
+    // Nothing to compare the Origin against: reject rather than assume.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/login")
@@ -175,10 +159,8 @@ fn missing_host_header_rejects_even_with_matching_origin() {
 
 #[test]
 fn origin_matches_xfh_only_when_trust_is_on() {
-    // Reverse proxy rewrites Host to its internal upstream name
-    // (common for header-scrubbing proxies). Browser sends the
-    // externally-visible host in Origin. The backend sees the
-    // internal Host. Without trust, this is a mismatch.
+    // A proxy rewrote Host to its upstream name; the browser's Origin
+    // names the public host.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/login")
@@ -187,9 +169,7 @@ fn origin_matches_xfh_only_when_trust_is_on() {
         .header("x-forwarded-host", "ryokan.example.com")
         .body(Body::empty())
         .unwrap();
-    // With trust=false → X-Forwarded-Host is ignored → rejection.
     assert!(verify_same_origin_with_trust(&req, false).is_err());
-    // With trust=true → X-Forwarded-Host expands the allowed set → accept.
     assert!(verify_same_origin_with_trust(&req, true).is_ok());
 }
 
@@ -208,8 +188,7 @@ fn xfh_with_port_still_matches_the_host_only_origin() {
 
 #[test]
 fn xfh_multiple_hosts_all_recognized_under_trust() {
-    // Some proxies concatenate hostnames as "a, b, c" — all should
-    // join the allowed set.
+    // Some proxies join hosts as "a, b, c"; each one counts.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/login")
@@ -249,8 +228,7 @@ fn a_default_port_matches_an_origin_that_omits_it() {
 #[test]
 fn a_proxy_default_port_in_host_matches_the_other_default_port() {
     // A proxy forwarding `$host:$server_port` behind a TLS edge sends
-    // `:80` while the browser's origin is https (443); every POST was
-    // refused.
+    // `:80` while the browser's origin is https (443).
     let req = post_request("ryokan.example:80", Some("https://ryokan.example"), None);
     assert!(verify_same_origin_with_trust(&req, false).is_ok());
     let req = post_request(

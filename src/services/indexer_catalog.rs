@@ -1,85 +1,48 @@
-//! Seeded indexer catalog for the Settings → Indexers picker
-//! (issue #28 follow-up).
+//! Seeded indexer catalog for the Settings → Indexers picker.
 //!
-//! Sonarr / autobrr both ship a curated indexer list so users
-//! pick from named cards instead of typing into a blank form.
-//! Ryokan does the same, but every indexer reaches Ryokan
-//! through Prowlarr or Jackett (Ryokan doesn't speak any
-//! tracker's native API directly), so the catalog entries
-//! pre-fill *defaults* — the row's display name, the private-
-//! tracker flag, sensible priority + min-seeders — and leave
-//! the URL + API key for the user to paste from their Prowlarr
-//! / Jackett instance. Per-tracker seed ratio / seed time stay
-//! blank by default because the right value depends on each
-//! tracker's specific HnR / ratio policy and the user's
-//! buffer goals; baking a number in would be wrong as often
-//! as it's right.
-//!
-//! The grid sits above the form on the Add path; clicking a
-//! card sends `?tab=indexers&template=<slug>` and the handler
-//! re-renders the form with `IndexerSeed` populated from the
-//! matched entry. Generic Torznab / Generic Newznab serve as
-//! the fall-throughs for anything not in the curated list.
+//! Every indexer reaches Ryokan through Prowlarr or Jackett (or a
+//! newznab endpoint), so an entry pre-fills defaults (name, private flag,
+//! priority, min seeders) and leaves the URL and API key to the user.
+//! Seed ratio and seed time stay `None`: the right value depends on each
+//! tracker's rules and the user's buffer, so a baked-in number is wrong
+//! as often as right. Picking a card sends `?tab=indexers&template=<slug>`
+//! and the form re-renders pre-filled.
 
-/// One curated indexer template. The grid renders a card per
-/// entry; the form pre-fills from whichever entry the user
-/// clicked.
+/// One curated indexer template: a card on the grid, and the form's
+/// defaults when picked.
 pub struct SeededIndexer {
-    /// URL-safe identifier, used as the `template=<slug>` query
-    /// param when the user picks this card. Must be unique.
+    /// The `template=<slug>` query value. Unique and URL-safe.
     pub slug: &'static str,
-    /// Card heading + default `name` field on the form.
+    /// Card heading and the form's default name.
     pub display_name: &'static str,
-    /// One-line description shown under the heading on the
-    /// card. Generic per-category text — keep it short enough
-    /// to fit on one line at the picker grid's narrowest
+    /// One line under the heading; must fit the grid's narrowest
     /// breakpoint.
     pub blurb: &'static str,
-    /// Optional notes shown above the form once the user picks
-    /// this template. Reserved for *real* gotchas (e.g. when
-    /// two cards point at the same tracker via different
-    /// protocols and the user needs to pick the right side).
-    /// Empty string renders no panel — that's the default.
+    /// Notes shown above the form once picked, for real gotchas only.
+    /// Empty renders no panel.
     pub notes: &'static str,
-    /// Marks the indexer as a private tracker, which flips the
-    /// per-series upgrade-opt-in default and may affect future
-    /// seed-rule defaults.
+    /// Private tracker: the upgrade sweep skips its releases unless the
+    /// series opts in to private-tracker upgrades.
     pub is_private_tracker: bool,
-    /// Sonarr-convention priority floor. Lower = preferred.
-    /// Range 1..=50, default 25.
+    /// Sonarr-style priority, lower preferred. Range 1..=50, default 25.
     pub default_priority: i64,
-    /// Floor for releases the indexer is allowed to surface;
-    /// scoring runs only on releases above this seeder count.
+    /// Seeder floor for the indexer's releases. 0 for Usenet, which has
+    /// no peers.
     pub default_min_seeders: i64,
-    /// Suggested seed ratio passed to the download client at
-    /// add time. `None` is the right answer for almost every
-    /// tracker — site rules vary widely and the user knows
-    /// their own buffer goals better than the catalog does.
     pub default_seed_ratio: Option<f64>,
-    /// Suggested seed time floor in minutes. Same `None`-by-
-    /// default reasoning as `default_seed_ratio`.
+    /// Minutes.
     pub default_seed_time_minutes: Option<i64>,
-    /// Default protocol kind for the indexer (`torznab` or
-    /// `newznab`). The Add Indexer form defaults its Kind
-    /// dropdown to this value when the user picks the seed,
-    /// since most curated entries are torznab-shaped (private
-    /// and public anime trackers) and the Generic Newznab
-    /// seed is the only entry that defaults to newznab.
+    /// `torznab` or `newznab`: the form's Kind default.
     pub default_kind: &'static str,
-    /// Hint shown in the URL field when the user picks this
-    /// card. Should look like a real Prowlarr / Jackett URL so
-    /// the user can pattern-match their own.
+    /// URL field placeholder, shaped like a real Prowlarr / Jackett URL.
     pub url_placeholder: &'static str,
-    /// `true` for the catch-all entries at the bottom of the
-    /// grid (Generic Torznab / Generic Newznab). Renders with
-    /// a different visual treatment so the picker doesn't
-    /// suggest the user always belongs in the curated list.
+    /// The catch-all Generic Torznab / Newznab cards, drawn apart from
+    /// the curated ones.
     pub is_generic: bool,
 }
 
-/// Curated seed list. Order is the render order on the picker
-/// grid; the two `is_generic` entries always go last per the
-/// Sonarr convention.
+/// The picker's cards in render order. Generic entries go last, as in
+/// Sonarr.
 pub const SEEDED: &[SeededIndexer] = &[
     SeededIndexer {
         slug: "animebytes",
@@ -137,10 +100,8 @@ pub const SEEDED: &[SeededIndexer] = &[
         url_placeholder: "https://prowlarr.local/{N}/api",
         is_generic: false,
     },
-    // Sukebei is Nyaa's adult side; Ryokan's built-in Nyaa search
-    // never touches it, so this tile is how an adult title (the
-    // series page's 18+ banner) gets an indexer at all. Prowlarr and
-    // Jackett both ship a definition for it.
+    // Nyaa's adult side. The built-in Nyaa search never touches it, so
+    // this is how an adult title gets an indexer at all.
     SeededIndexer {
         slug: "sukebei",
         display_name: "Sukebei",
@@ -169,12 +130,7 @@ pub const SEEDED: &[SeededIndexer] = &[
         url_placeholder: "https://prowlarr.local/{N}/api",
         is_generic: false,
     },
-    // NZBGeek — paid newznab Usenet indexer. Carries anime as a
-    // side effect of being a general-purpose Usenet source, but
-    // it's the most widely-used paid indexer in the *arr ecosystem
-    // and shipping a curated entry saves users a Prowlarr trip
-    // for the URL pattern. `default_min_seeders` is 0 because
-    // Usenet has no peer concept — the field is torrent-only.
+    // The most used paid Usenet indexer in the *arr world.
     SeededIndexer {
         slug: "nzbgeek",
         display_name: "NZBGeek",
@@ -186,9 +142,8 @@ pub const SEEDED: &[SeededIndexer] = &[
         default_seed_ratio: None,
         default_seed_time_minutes: None,
         default_kind: "newznab",
-        // NZBGeek's own newznab endpoint (Sonarr's preset: base
-        // `https://api.nzbgeek.info`, path `/api`), not a Prowlarr
-        // address: this entry is for adding it without Prowlarr.
+        // NZBGeek's own endpoint (Sonarr's preset), for adding it
+        // without Prowlarr.
         url_placeholder: "https://api.nzbgeek.info/api",
         is_generic: false,
     },
@@ -206,9 +161,6 @@ pub const SEEDED: &[SeededIndexer] = &[
         url_placeholder: "https://prowlarr.local/{N}/api",
         is_generic: true,
     },
-    // Generic newznab fall-through for indexers not in the
-    // curated list (NZB.cat, NZBPlanet, DrunkenSlug, …). AnimeTosho
-    // left the catalog entirely when the site shut down in 2026.
     SeededIndexer {
         slug: "generic-newznab",
         display_name: "Generic Newznab",
@@ -225,8 +177,7 @@ pub const SEEDED: &[SeededIndexer] = &[
     },
 ];
 
-/// Look up a seed by slug. `None` for unknown slugs; the
-/// caller treats that the same as no template selected.
+/// A seed by slug (case-sensitive). `None` reads as no template.
 pub fn find_seed(slug: &str) -> Option<&'static SeededIndexer> {
     SEEDED.iter().find(|s| s.slug == slug)
 }
@@ -236,9 +187,8 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// Slug uniqueness is load-bearing — `find_seed` returns the
-    /// first match, so a duplicate would silently shadow the
-    /// later entry on the picker.
+    /// `find_seed` returns the first match, so a duplicate would shadow
+    /// the later entry.
     #[test]
     fn slugs_are_unique() {
         let mut seen: HashSet<&'static str> = HashSet::new();
@@ -247,9 +197,7 @@ mod tests {
         }
     }
 
-    /// Slugs land in a `?template=<slug>` query param, so they
-    /// must be URL-safe without escaping. ASCII alnum + `-` is
-    /// the safe set.
+    /// Slugs go into a query param unescaped.
     #[test]
     fn slugs_are_url_safe() {
         for s in SEEDED {
@@ -264,8 +212,6 @@ mod tests {
         }
     }
 
-    /// Display names are user-facing — empty would render a
-    /// blank card heading.
     #[test]
     fn display_names_are_non_empty() {
         for s in SEEDED {
@@ -277,10 +223,6 @@ mod tests {
         }
     }
 
-    /// Picker convention (mirrors Sonarr): `is_generic` entries
-    /// always sit at the end of the grid so the curated list
-    /// reads first. A reorder that buried Generic Torznab in
-    /// the middle would break the picker UX.
     #[test]
     fn generic_entries_come_last() {
         let mut seen_generic = false;
@@ -302,9 +244,6 @@ mod tests {
         );
     }
 
-    /// The picker grid renders both PRIVATE and PUBLIC pills;
-    /// having neither would mean a tester wouldn't exercise the
-    /// pill-class branch.
     #[test]
     fn catalog_covers_private_and_public_and_generic() {
         let private_count = SEEDED
@@ -321,9 +260,7 @@ mod tests {
         assert!(generic_count >= 2, "expected the two generic fall-throughs");
     }
 
-    /// `default_kind` must be `torznab` or `newznab` — the
-    /// upsert handler validates the same enum, so a catalog
-    /// entry with another value would fail the form roundtrip.
+    /// The upsert handler accepts only these two kinds.
     #[test]
     fn default_kind_is_torznab_or_newznab() {
         for s in SEEDED {
@@ -336,9 +273,7 @@ mod tests {
         }
     }
 
-    /// `default_priority` must fall in the form's accepted
-    /// range (1..=50) — same validation the handler applies on
-    /// upsert.
+    /// The handler's accepted range.
     #[test]
     fn default_priority_in_range() {
         for s in SEEDED {
@@ -359,14 +294,9 @@ mod tests {
         assert!(!ab.is_generic);
 
         let nekobt = find_seed("nekobt").expect("nekobt seed exists");
-        // nekoBT is the only catalog entry whose public/private
-        // status doesn't match a widely-cited source — the
-        // upstream classification was set per the project owner's
-        // direct knowledge of the tracker. If the assertion fails,
-        // verify nekoBT's current registration model (open vs
-        // invite-only) before flipping the catalog entry; the
-        // is_private_tracker flag drives the per-series upgrade-
-        // opt-in default and shouldn't toggle on a stale rumor.
+        // Public per the owner's own knowledge of the tracker, against
+        // some published lists. Check its registration model before
+        // flipping this: the flag gates private-tracker upgrades.
         assert!(!nekobt.is_private_tracker, "nekoBT is public");
 
         let generic = find_seed("generic-torznab").expect("generic torznab seed exists");
@@ -382,10 +312,7 @@ mod tests {
     fn find_seed_returns_none_for_unknown_slug() {
         assert!(find_seed("does-not-exist").is_none());
         assert!(find_seed("").is_none());
-        // Case-sensitive — slugs are URL-safe lowercase by
-        // convention. A user hand-typing `?template=AnimeBytes`
-        // (capital) should fall through to the picker rather
-        // than silently match.
+        // Case-sensitive: a hand-typed `AnimeBytes` falls through.
         assert!(find_seed("AnimeBytes").is_none());
     }
 }

@@ -1,25 +1,22 @@
 //! A color is named in one place: a theme.
 //!
 //! The stylesheets draw everything in the tokens of the theme block at
-//! the top of `static/css/base.css`, and a theme is a file that gives
-//! those tokens other values (`services::theme`, `docs/themes.md`).
-//! That only holds while no rule anywhere else writes a color of its
-//! own: one literal `#fff` in a page file is a white patch in every
-//! dark theme and nobody's fault in particular. This test reads the
-//! stylesheets, the templates and the scripts and fails on:
+//! the top of `static/css/base.css`, and a theme gives those tokens other
+//! values. One literal `#fff` in a page file is a white patch in every
+//! dark theme. This test reads the stylesheets, the templates and the
+//! scripts and fails on:
 //!
 //! - a color written out anywhere but the theme block and the theme
 //!   files (a hex, an `rgb()` / `hsl()` / `oklch()` and friends, or the
 //!   words `white` and `black` as a value);
-//! - the old pair convention (`--accent-rgb`, `rgba(var(--x-rgb), a)`),
-//!   which is gone: a tint is `color-mix(in srgb, var(--x) 12%,
-//!   transparent)`, mixed from the color's one value;
+//! - the `--x-rgb` pair convention (`--accent-rgb`,
+//!   `rgba(var(--x-rgb), a)`): a tint is `color-mix(in srgb, var(--x) 12%,
+//!   transparent)`;
 //! - a shipped theme that sets a name the theme block does not have (a
 //!   typo sets nothing and says nothing), or that holds anything but
 //!   its one `:root` rule.
 //!
-//! What a theme has to set, and that each one reads, is checked beside
-//! the code that loads them (`services::theme::tests`).
+//! What a theme must set is checked in `services::theme::tests`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

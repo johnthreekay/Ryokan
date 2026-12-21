@@ -1,8 +1,7 @@
-//! #330 — The release group filter inside the RSS sync loop
-//! (`services::rss::sync_once`), driven through a real direct feed as
-//! `rss_sync_blocklist_e2e.rs` drives the blocklist. Four items for four
-//! episodes of one series, one per group (`Group`, `Other`, `EMBER`, and
-//! one that names no group), so every outcome of
+//! The release group filter inside the RSS sync loop
+//! (`services::rss::sync_once`), driven through a direct feed. Four items
+//! for four episodes of one series, one per group (`Group`, `Other`,
+//! `Third`, and one with no group), so every outcome of
 //! `group_filter::GroupFilter::check` shows in the decisions.
 
 use async_trait::async_trait;
@@ -24,7 +23,7 @@ static SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const FROM_GROUP: &str = "[Group] Group Filter Feed Show - 01 (1080p) [WEB].mkv";
 const FROM_OTHER: &str = "[Other] Group Filter Feed Show - 02 (1080p) [WEB].mkv";
-const FROM_EMBER: &str = "[EMBER] Group Filter Feed Show - 03 (1080p) [WEB].mkv";
+const FROM_THIRD: &str = "[Third] Group Filter Feed Show - 03 (1080p) [WEB].mkv";
 const NO_GROUP: &str = "Group Filter Feed Show - 04 (1080p) [WEB].mkv";
 
 fn feed_body() -> String {
@@ -41,7 +40,7 @@ fn feed_body() -> String {
 <rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa"><channel>{}{}{}{}</channel></rss>"#,
         item(1, FROM_GROUP),
         item(2, FROM_OTHER),
-        item(3, FROM_EMBER),
+        item(3, FROM_THIRD),
         item(4, NO_GROUP),
     )
 }
@@ -185,7 +184,7 @@ async fn strict_preferred_list_grabs_only_its_groups() {
         Config {
             preferred_groups: "Group".into(),
             strict_preferred_groups: true,
-            blocked_groups: "EMBER".into(),
+            blocked_groups: "Third".into(),
             ..Default::default()
         },
         "",
@@ -197,7 +196,7 @@ async fn strict_preferred_list_grabs_only_its_groups() {
             FROM_OTHER.to_string(),
             "Group not in the group filter: Other".to_string(),
         ),
-        (FROM_EMBER.to_string(), "Blocked group: EMBER".to_string()),
+        (FROM_THIRD.to_string(), "Blocked group: Third".to_string()),
         (
             NO_GROUP.to_string(),
             "Release names no group, and the group filter is on".to_string(),
@@ -209,13 +208,13 @@ async fn strict_preferred_list_grabs_only_its_groups() {
 
 #[tokio::test]
 async fn preferred_list_without_the_switch_only_scores() {
-    // Before #330 a non-empty list was strict in RSS. With the switch off
-    // it is a preference: every group but the blocked one is grabbed.
+    // With the switch off a non-empty list is a preference: every group
+    // but the blocked one is grabbed.
     let (grabbed, rejected) = sync_with(
         Config {
             preferred_groups: "Group".into(),
             strict_preferred_groups: false,
-            blocked_groups: "EMBER".into(),
+            blocked_groups: "Third".into(),
             ..Default::default()
         },
         "",
@@ -224,7 +223,7 @@ async fn preferred_list_without_the_switch_only_scores() {
     assert_eq!(grabbed, sorted(&[FROM_GROUP, FROM_OTHER, NO_GROUP]));
     assert_eq!(
         rejected,
-        vec![(FROM_EMBER.to_string(), "Blocked group: EMBER".to_string())]
+        vec![(FROM_THIRD.to_string(), "Blocked group: Third".to_string())]
     );
 }
 
@@ -234,13 +233,13 @@ async fn series_list_replaces_the_global_list_and_lifts_its_block() {
         Config {
             preferred_groups: "Group".into(),
             strict_preferred_groups: true,
-            blocked_groups: "EMBER".into(),
+            blocked_groups: "Third".into(),
             ..Default::default()
         },
-        "Other, EMBER",
+        "Other, Third",
     )
     .await;
-    assert_eq!(grabbed, sorted(&[FROM_OTHER, FROM_EMBER]));
+    assert_eq!(grabbed, sorted(&[FROM_OTHER, FROM_THIRD]));
     let mut want = vec![
         (
             FROM_GROUP.to_string(),

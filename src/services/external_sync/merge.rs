@@ -1,15 +1,6 @@
-//! Merge engine: per-entry library writes for both the AL-detail and
-//! the Jikan-fallback paths, plus the small `stamp_*` helpers that
-//! keep the per-account cross-cutting state (synced_from FK, user
-//! score, custom-list memberships) in sync as a side effect of every
-//! merge.
-//!
-//! This module is deliberately the busy one — the merge step is where
-//! the sync engine touches the most schema and where every "what
-//! happens when X already exists?" decision is made. Each branch in
-//! `merge_one_anilist_entry` / `merge_one_jikan_entry` is a load-
-//! bearing invariant; the test suite under `tests/merge.rs` pins
-//! roughly one assertion per branch.
+//! Merge: the library writes for each list entry, on the AniList-detail and
+//! the Jikan-fallback paths, plus the per-account stamps (synced-from
+//! account, user score, custom lists) every merge refreshes.
 
 use std::collections::HashMap;
 
@@ -24,29 +15,13 @@ use crate::services::{anilist, jikan, monitoring as monitoring_service};
 use super::normalize::{import_status, monitor_mode_for};
 use super::types::{MergeAction, MergeOutcome, NewArtworkSpec, SyncEntry};
 
-/// Merge a batch of [`SyncEntry`] into the local `series` table.
+/// Merges entries with a positive AniList id into the library.
+/// `detail_map` must hold every id the merge would create; series already
+/// in the library only take the monitor mode. Sentinel ids (`<= 0`) are
+/// counted as `deferred_jikan` and left to [`merge_jikan_fallback_entries`].
 ///
-/// Caller is responsible for fetching `detail_map` (typically via
-/// `anilist::get_anime_details_batch`) for every NEW positive AL id
-/// in `entries`. Existing series don't need a detail entry — the
-/// merge only updates `monitor_mode`, leaving cached metadata alone.
-///
-/// Decision flow per entry:
-///   1. anilist_id <= 0  → deferred_jikan += 1, skip (Jikan path TBD).
-///   2. series exists and monitor_mode == target → unchanged.
-///   3. series exists and monitor_mode != target → apply_monitor_mode,
-///      monitor_mode_updated += 1.
-///   4. series doesn't exist + detail_map has it → upsert with full
-///      core, then apply target monitor_mode. created += 1.
-///   5. series doesn't exist + no detail in map → failed entry.
-///
-/// `apply_monitor_mode` runs `recompute_series_monitoring` as a side
-/// effect, so monitoring rows get rebuilt for both new and changed
-/// entries. The metadata-cache hydration + per-series classify scan
-/// that the interactive add path triggers are intentionally NOT
-/// triggered here — bulk-mode coalescing in a follow-up commit will
-/// batch them so a 200-series first sync doesn't fan out 200 spawned
-/// background tasks.
+/// Unlike an interactive add, no classify scan or per-series hydration task
+/// is started; artwork is cached by the pass's one background task.
 pub async fn merge_into_library(
     db: &SqlitePool,
     entries: &[SyncEntry],
@@ -55,9 +30,7 @@ pub async fn merge_into_library(
     account_id: Option<i64>,
 ) -> MergeOutcome {
     let mut outcome = MergeOutcome::default();
-    // Loaded once per sync: a removed series the user wants kept off
-    // the list is skipped before any lookup or add (Sonarr's
-    // "Rejected due to list exclusion").
+    // Sonarr's "Rejected due to list exclusion".
     let exclusions = crate::models::sync_exclusions::load_set(db).await;
 
     for entry in entries {
@@ -65,11 +38,9 @@ pub async fn merge_into_library(
             outcome.deferred_jikan += 1;
             continue;
         }
-        // An exclusion keeps a removed series out; one the user added
-        // back by hand keeps syncing (add_series clears the row too).
-        // The MAL id rides on the detail (fetched for every new entry):
-        // a series removed while it was a MAL-fallback row stored only
-        // its MAL id, and the AniList list names it by both.
+        // An excluded series the user added back by hand keeps syncing. The
+        // MAL id comes from the detail: a series excluded as a MAL-fallback
+        // row was stored by its MAL id only.
         let mal_id = detail_map.get(&entry.anilist_id).and_then(|d| d.id_mal);
         if exclusions.contains(entry.anilist_id, mal_id)
             && !matches!(
@@ -96,13 +67,8 @@ pub async fn merge_into_library(
     outcome
 }
 
-/// Stamp `series.synced_from_external_account_id` if the caller
-/// passed an `account_id` (live sync) and skip silently when `None`
-/// (unit tests and theoretical batch-merge paths that don't have a
-/// real account). Best-effort write — a failure is logged but does
-/// not fail the merge, since the marker is only used by the removal-
-/// detection pass and missing it just means the series stays out of
-/// removal candidates (safer than the alternative).
+/// Best effort: a missing marker only keeps the series out of removal
+/// detection, the safe direction. `None` (tests) skips the stamp.
 async fn stamp_synced_from_if_set(db: &SqlitePool, series_id: i64, account_id: Option<i64>) {
     if let Some(aid) = account_id
         && let Err(e) = series::stamp_synced_from(db, series_id, aid).await
@@ -111,17 +77,8 @@ async fn stamp_synced_from_if_set(db: &SqlitePool, series_id: i64, account_id: O
     }
 }
 
-/// #62 — write the user's personal score from the sync entry
-/// onto `series.user_score`. Skips silently when `account_id` is
-/// `None` (unit-test pathway with no live account). Normalizes AL's
-/// `0.0` "unrated" sentinel to `NULL` so the schema unambiguously
-/// means "rated" when the column is non-null; the render helper
-/// still handles 0.0 defensively for any rows that pre-date the
-/// normalization.
-///
-/// Best-effort write, same rationale as `stamp_synced_from_if_set`:
-/// a failure logs but doesn't fail the merge. A missing score just
-/// means the "You: X" badge won't render until the next tick.
+/// Writes the user's score, best effort. A score of 0 means unrated and is
+/// stored as `NULL`.
 async fn stamp_user_score_if_set(
     db: &SqlitePool,
     series_id: i64,
@@ -137,29 +94,10 @@ async fn stamp_user_score_if_set(
     }
 }
 
-/// #62 — replace the series's AL custom-list memberships from
-/// `entry.custom_lists`. Skips when `account_id` is `None` (unit-
-/// test pathway) and when `provider` isn't AniList (MAL never emits
-/// custom-list memberships, so the call would just clear a never-
-/// populated set every tick).
-///
-/// Called from BOTH the AL-detail and Jikan-fallback merge paths.
-/// The Jikan path is dead-by-data today — `entries_from_mal` always
-/// returns an empty `custom_lists` and the provider check short-
-/// circuits before any DB write — but keeping the call symmetric
-/// across both paths means a hypothetical future provider added to
-/// the Jikan-fallback path inherits the namespace-skip automatically
-/// instead of silently clobbering AL's rows. Two cheap branch-and-
-/// returns per Jikan merge is a fine tax for that invariant.
-///
-/// Replace-on-merge rather than incremental: the GraphQL response
-/// carries the full membership map per entry, so clear+insert is
-/// the right shape for "user moved this out of Hidden Gems" — an
-/// upsert path would leak stale rows.
-///
-/// Best-effort: a failure logs but doesn't fail the merge. A
-/// missing membership row just means the badge / filter doesn't
-/// reflect the latest state until the next tick.
+/// Replaces the series' AniList custom-list memberships, best effort. Only
+/// AniList has custom lists; for another provider this is a no-op, so it
+/// never clears AniList's rows. Replaced whole because each entry carries
+/// its full membership, and a list the user took it out of must go.
 async fn stamp_custom_lists_if_set(
     db: &SqlitePool,
     series_id: i64,
@@ -182,18 +120,10 @@ async fn stamp_custom_lists_if_set(
     }
 }
 
-/// Walk negated-id [`SyncEntry`]s (the ones `merge_into_library`
-/// counted as `deferred_jikan`) and merge each via Jikan-fetched
-/// metadata. Used by the MAL sync path so entries whose anibridge
-/// MAL→AL lookup missed still land in the library — they sit under
-/// the `series.anilist_id = -mal_id` sentinel that the existing
-/// reconcile-fallbacks flow already understands.
-///
-/// Walks one entry at a time rather than fanning out: Jikan is rate-
-/// limited at 3 req/s, and `get_anime_detail_cached` carries its own
-/// negative-cache + rate-limit state. A failure for any single entry
-/// records into `failed` and does not abort the loop, so one
-/// upstream-deleted MAL id doesn't block the others from importing.
+/// Merges the sentinel-id entries `merge_into_library` deferred (MAL ids
+/// anibridge couldn't map) from Jikan-shaped MAL data, under
+/// `series.anilist_id = -mal_id`. One at a time, since the MAL provider is
+/// rate-limited; a failed entry doesn't stop the rest.
 pub async fn merge_jikan_fallback_entries(
     db: &SqlitePool,
     entries: &[SyncEntry],
@@ -201,15 +131,8 @@ pub async fn merge_jikan_fallback_entries(
     account_id: Option<i64>,
 ) -> MergeOutcome {
     let mut outcome = MergeOutcome::default();
-    // Loaded once per sync: a removed series the user wants kept off
-    // the list is skipped before any lookup or add (Sonarr's
-    // "Rejected due to list exclusion").
     let exclusions = crate::models::sync_exclusions::load_set(db).await;
     for entry in entries.iter().filter(|e| e.anilist_id < 0) {
-        // Recover the original MAL id by negating the sentinel back.
-        // `provider_media_id` carries the same value but going through
-        // the sentinel keeps the AL-merge path and Jikan-merge path
-        // consistent: each derives the upstream id from `anilist_id`.
         let mal_id = -entry.anilist_id;
         if exclusions.contains(entry.anilist_id, Some(mal_id))
             && !matches!(series::get_by_mal_id(db, mal_id).await, Ok(Some(_)))
@@ -241,13 +164,9 @@ async fn merge_one_jikan_entry(
     prefs: &ImportPreferences,
     account_id: Option<i64>,
 ) -> Result<MergeAction, String> {
-    // Two lookup paths because the row may already exist under either
-    // identity. anilist_id (negated sentinel) is canonical for sync-
-    // sourced rows; mal_id covers the case where a previous
-    // reconcile-fallbacks run promoted the row to a real AL id (and
-    // the negated sentinel no longer matches). A MAL entry AniList
-    // split in several (#292) can be several library rows, and the
-    // list status is about every one of them.
+    // The row may be under the sentinel or, once promoted to a real
+    // AniList id, found by MAL id. A MAL entry AniList split in several is
+    // several rows, and the status applies to each.
     let existing = existing_rows(db, entry.anilist_id, Some(mal_id)).await?;
     if !existing.is_empty() {
         return update_existing_rows(db, entry, &existing, target_mode, account_id).await;
@@ -258,9 +177,6 @@ async fn merge_one_jikan_entry(
         return Ok(MergeAction::SkippedByPreference);
     }
 
-    // Fetch metadata from Jikan (cached). The cached helper handles
-    // the 15-minute TTL + rate-limit pacing internally; we just call
-    // it and trust its output.
     let detail = jikan::get_anime_detail_cached(mal_id)
         .await
         .map_err(|e| format!("Jikan detail fetch failed for mal_id {mal_id}: {e}"))?;
@@ -273,10 +189,7 @@ async fn merge_one_jikan_entry(
     let (series_id, _created) = series::upsert(
         db,
         series::SeriesCore {
-            // Preserve the negated sentinel so the existing > 0 filters
-            // throughout the AL call sites continue to skip this row,
-            // matching how Jikan-fallback entries already behave when
-            // added through the interactive search flow.
+            // The sentinel keeps every AniList call site (`id > 0`) off it.
             anilist_id: entry.anilist_id,
             mal_id: detail.id_mal.or(Some(mal_id)),
             title: primary_title,
@@ -294,9 +207,6 @@ async fn merge_one_jikan_entry(
     .await
     .map_err(|e| format!("series upsert failed: {e}"))?;
 
-    // Same metadata_cache write as the AL path so a Jikan-fallback
-    // entry's UI looks the same as an AL one (description, relations
-    // — Jikan supplies most of them via /anime/{id}/full).
     if let Err(e) = metadata_cache::upsert(
         db,
         series_id,
@@ -311,7 +221,6 @@ async fn merge_one_jikan_entry(
         );
     }
 
-    // #62 — populate genre side table from Jikan-supplied genres.
     if let Err(e) = series_genres::replace_for_series(db, series_id, &detail.genres).await {
         tracing::warn!(
             "series_genres::replace_for_series failed for series_id={series_id} during Jikan sync: {e}"
@@ -362,14 +271,11 @@ async fn existing_rows(
     Ok(rows)
 }
 
-/// Apply a list entry to rows already in the library. The monitor mode
-/// follows the list whatever the import preferences say: a status
-/// transition (Watching → Dropped) must downgrade local monitoring even
-/// when the new status's import flag is off, or the series keeps
-/// grabbing for a show the user dropped. A row the user pinned through
-/// the UI keeps its mode until they clear the pin with "Sync from
-/// AL/MAL". Reported as one action: updated if any row changed, else
-/// pinned if any row is pinned.
+/// Applies a list entry to rows already in the library. The monitor mode
+/// follows the list whatever the import preferences say, so a show the user
+/// dropped stops grabbing even with Dropped imports off. A row pinned in the
+/// UI keeps its mode until "Sync from AL/MAL" clears the pin. Reported as
+/// one action: updated if any row changed, else pinned if any is pinned.
 async fn update_existing_rows(
     db: &SqlitePool,
     entry: &SyncEntry,
@@ -405,10 +311,9 @@ async fn merge_one_anilist_entry(
     prefs: &ImportPreferences,
     account_id: Option<i64>,
 ) -> Result<MergeAction, String> {
-    // A MAL list entry names a MAL entry, which can be several library
-    // rows: AniList splits some MAL entries in two (#292) and anibridge
-    // maps the MAL id to only one of them. Every row of it takes the
-    // status, and none is created next to them.
+    // AniList splits some MAL entries in two and anibridge maps the MAL id
+    // to one of them: every row of the MAL entry takes the status, and none
+    // is created beside them.
     let mal_entry =
         (entry.provider == external_accounts::PROVIDER_MAL).then_some(entry.provider_media_id);
     let existing = existing_rows(db, entry.anilist_id, mal_entry).await?;
@@ -422,9 +327,7 @@ async fn merge_one_anilist_entry(
     }
 
     let detail = detail_map.get(&entry.anilist_id).ok_or_else(|| {
-        // Most common cause: AL deleted/merged the entry but the
-        // user's list still references it. Surface explicitly so the
-        // operator knows it isn't a DB error.
+        // Usually an entry AniList deleted or merged that the list still holds.
         "no AniList detail returned for this id (deleted upstream?)".to_string()
     })?;
 
@@ -453,18 +356,14 @@ async fn merge_one_anilist_entry(
     .await
     .map_err(|e| format!("series upsert failed: {e}"))?;
 
-    // Populate the cached AnimeDetail inline so the UI sees full
-    // metadata (description, genres, relations) immediately on next
-    // page load — without this the row would render with bare
-    // series-table fields until the next 12h metadata_refresh sweep.
-    // Best-effort: a failure logs but doesn't fail the merge.
+    // Cached now so the series page has full metadata before the next
+    // metadata sweep.
     if let Err(e) =
         metadata_cache::upsert(db, series_id, entry.anilist_id, detail.id_mal, detail).await
     {
         tracing::warn!("metadata_cache::upsert failed for series_id={series_id} during sync: {e}");
     }
 
-    // #62 — populate genre side table from AL-supplied genres.
     if let Err(e) = series_genres::replace_for_series(db, series_id, &detail.genres).await {
         tracing::warn!(
             "series_genres::replace_for_series failed for series_id={series_id} during AL sync: {e}"

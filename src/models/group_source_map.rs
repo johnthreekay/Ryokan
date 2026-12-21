@@ -1,20 +1,15 @@
-//! Release group → source classification map.
+//! Release group to source map, the group-prior layer of source
+//! classification: evidence for groups whose file names carry no source
+//! keyword.
 //!
-//! Backs Layer 3 of the classification pipeline: when Layer 1 (filename
-//! parsing) can't determine a source because the release group's naming
-//! convention doesn't carry source keywords (SubsPlease, HorribleSubs,
-//! VCB-Studio, …), look up the group in this table and emit its known
-//! source as evidence.
-//!
-//! The table is seeded on migration with well-known groups and is also
-//! user-editable via the settings UI. User edits set `is_user_edit = 1` so
-//! re-running `seed_defaults` doesn't clobber them.
+//! Seeded on every migration and editable in Settings. User edits set
+//! `is_user_edit = 1`, which the seed passes never touch.
 
 use sqlx::{Row, SqlitePool};
 
 use crate::services::source::{Source, WebKind};
 
-/// A single group → source mapping.
+/// A group to source mapping.
 #[derive(Debug, Clone)]
 pub struct GroupSourceEntry {
     pub group_name: String,
@@ -22,43 +17,18 @@ pub struct GroupSourceEntry {
     pub confidence: f32,
     pub is_user_edit: bool,
     pub notes: String,
-    /// Optional Web sub-tier hint. Set on groups that ship **exclusively**
-    /// re-encoded WEB releases (WEB-Rip). Ignored unless
-    /// `source == Source::Web`.
-    ///
-    /// Since issue #48 the aggregator's label layer no longer
-    /// distinguishes `WEBDL` from bare `WEB` — both render as
-    /// `WEB-1080p`. The only remaining role of `web_kind = WebDl` on
-    /// a group is CF `SourceSpecification` value-3 matching, and
-    /// since the post-#48 predicate widened value 3 to match any
-    /// `Source::Web && !WebRip`, even that hint isn't load-bearing
-    /// for CFs — bare-Web releases already match. The column is kept
-    /// for the `WebRip` side (groups that consistently ship re-
-    /// encoded WEB) so the value-4 CF path can still gate on group
-    /// identity without a filename token, and for future re-
-    /// introduction of sub-tier-specific behavior.
+    /// Web sub-tier hint, ignored unless `source == Source::Web`. Only
+    /// `WebRip` matters: it lets a CF `SourceSpecification` value 4 match
+    /// a group that ships re-encoded WEB without a file-name token.
     pub web_kind: WebKind,
 }
 
-/// Known-WEB-Rip groups, layered on top of `SEED_DEFAULTS` by the seed
-/// pass. A group only appears here when its output is consistently one
-/// sub-tier.
-///
-/// WebDl seeding was dropped (issue #48): the classifier's output
-/// didn't change behavior enough to justify the UI asymmetry between
-/// "WEBDL-1080p" (for seeded groups) and plain "WEB-1080p" (for
-/// everyone else), and the group-map seeding was the only path that
-/// produced WebDl without an explicit title token. Explicit-token
-/// detection still fires in `source_filename.rs`; this slice is just
-/// for groups whose filenames omit the token but whose sub-tier is
-/// known. Currently empty — add WebRip-only groups here if needed.
+/// WEB-Rip-only groups, layered onto `SEED_DEFAULTS` by the seed pass.
+/// Don't seed `WebDl`: it would label seeded groups "WEBDL-1080p" and
+/// everyone else "WEB-1080p".
 pub const SEED_WEB_KIND: &[(&str, WebKind)] = &[
-    // EMBER almost exclusively ships re-encoded WebRips, so when the group
-    // prior fires we should resolve to the WebRip sub-tier rather than
-    // leaving it as plain WEB. Confirmed from EMBER's Wajutsushi batch
-    // (released 2024-12-20, four days after the show finished airing on
-    // 2024-12-16) where ffprobe observed E-AC-3 audio (a WEB fingerprint)
-    // on every episode.
+    // ffprobe found E-AC-3 audio (a WEB fingerprint) on every episode of
+    // EMBER's Wajutsushi batch.
     ("EMBER", WebKind::WebRip),
 ];
 
@@ -68,32 +38,16 @@ pub const SEED_WEB_KIND: &[(&str, WebKind)] = &[
 
 /// Built-in seed mappings applied on every migration.
 ///
-/// Sourced from TRaSH Guides' Sonarr anime custom formats
-/// (<https://github.com/TRaSH-Guides/Guides>), specifically the
-/// `anime-bd-tier-*`, `anime-web-tier-*`, and `anime-raws` CF lists. A group
-/// is only included here if it appears **exclusively** in the BD tiers or
-/// **exclusively** in the WEB tiers — groups that show up in both (sam, FLE,
-/// LYS1TH3A, LostYears, Arg0, Arid, Vodes, MTBB, Okay-Subs, Foxtrot, Pizza,
-/// Reza, SCY, Baws, McBalls, Asakura, Commie, GJM, Chihiro, Dae, Judas, …)
-/// are source-ambiguous and are left out so Layer 3 falls through to other
-/// evidence instead of guessing. Groups from TRaSH's `anime-lq-groups`
-/// blocklist (ASW, bonkai77, Trix, …) are intentionally omitted. That list
-/// governs scoring, not source classification.
+/// From TRaSH Guides' Sonarr anime CFs (<https://github.com/TRaSH-Guides/Guides>):
+/// `anime-bd-tier-*`, `anime-web-tier-*` and `anime-raws`. A group is
+/// listed only if it appears exclusively in the BD tiers or exclusively in
+/// the WEB tiers. Groups in both (sam, FLE, Vodes, MTBB, Commie, Judas, ...)
+/// are left out so other evidence decides instead of a guess. TRaSH's
+/// `anime-lq-groups` list governs scoring, not source, and is omitted.
 ///
-/// Confidence is 0.95 for single-source groups: a group's tier ranking
-/// reflects encoding quality, not how reliably the source can be inferred,
-/// but when a group works exclusively in one source the name alone is a
-/// strong signal.
-///
-/// Entries are inserted with `INSERT OR IGNORE`, so user edits (which set
-/// `is_user_edit = 1`) are never overwritten by the seed pass. One-shot
-/// corrections to non-user-edited rows (e.g. "Judas was seeded at 0.95
-/// before we realised it was mixed-source") live in `reconcile_seed_drift`
-/// and run once per migration.
+/// Confidence is 0.95: a single-source group's name is a strong signal.
 pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
-    // ── Legacy BD encoders ────────────────────────────────────────────────
-    // Well-known BD-only encoders that predate or sit outside the current
-    // TRaSH custom formats but are still widely seeded.
+    // ── Legacy BD encoders (outside the current TRaSH CFs) ───────────────
     (
         "VCB-Studio",
         Source::BluRay,
@@ -261,23 +215,10 @@ pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
     ("AkihitoSubs", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("Arukoru", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("EDGE", Source::BluRay, 0.95, "TRaSH BD tier 08"),
-    // EMBER was previously seeded as TRaSH BD tier 08, but empirically they
-    // almost exclusively ship re-encoded WebRips. EMBER's Wajutsushi batch
-    // (released 2024-12-20, after the show finished airing on 2024-12-16)
-    // was the trigger — every episode came back from ffprobe as Web
-    // (E-AC-3 audio). Reclassified to WEB and matched into SEED_WEB_KIND
-    // with WebRip above so the prior produces `Web (WebRip)` instead of
-    // `BluRay`. `reconcile_episode_seed_drift` resets existing user rows
-    // that had been stamped under the old BD prior.
-    //
-    // Confidence sits at 0.85 rather than the 0.95 we use for
-    // single-source groups: EMBER has shipped occasional BD rips in the
-    // past (most recent 2025-11-14), so a high-confidence BD fingerprint
-    // from ffprobe — FLAC / PGS subs / native DVD dimensions, all 0.90
-    // in source_ffprobe.rs — should out-rank the WEB prior. 0.85 still
-    // comfortably beats the 0.80 WEB ffprobe fingerprint (same verdict
-    // anyway) and a filename-layer Web hint, which is what we want for
-    // the common case.
+    // TRaSH lists EMBER as BD tier 08, but it almost always ships WebRip
+    // re-encodes (see SEED_WEB_KIND). 0.85, not 0.95: EMBER's occasional
+    // BD rips must let a 0.90 ffprobe BD fingerprint (FLAC, PGS subs, DVD
+    // dimensions) out-rank this prior.
     (
         "EMBER",
         Source::Web,
@@ -285,16 +226,12 @@ pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
         "WebRip re-encoder (occasional BD)",
     ),
     ("GHOST", Source::BluRay, 0.95, "TRaSH BD tier 08"),
-    // Judas is TRaSH BD tier 08 but also ships weekly WEB rips during airing,
-    // so per the mixed-source rule in the module docs above we leave them out
-    // entirely and let filename/ffprobe/temporal decide per release.
+    // Judas (BD tier 08) also ships weekly WEB rips, so it is left out.
     ("naiyas", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("Nep_Blanc", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("Prof", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("Shiro", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     // ── TRaSH anime-raws (Japanese BD raw encoders) ───────────────────────
-    // BD-only raw encoding specialists from the `anime-raws` CF. Confidence
-    // is 0.95 because these groups exclusively work from Blu-ray sources.
     ("Asuka-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
     ("Daddy-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
     ("Fumi-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
@@ -366,16 +303,12 @@ pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
 // Migration + seeding
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Create the `group_source_map` table if it doesn't exist, then refresh the
-/// seed defaults. Idempotent — safe to call on every startup.
+/// Create the table and refresh the seeds. Runs on every startup.
 ///
-/// `COLLATE NOCASE` on the primary key lets lookups be case-insensitive
-/// without us having to normalize strings at every call site.
-///
-/// Non-user rows (`is_user_edit = 0`) are cleared before re-seeding so
-/// [`SEED_DEFAULTS`] stays the single source of truth — groups we remove or
-/// re-classify in code automatically propagate on the next startup. User
-/// edits made via the settings UI are untouched.
+/// The primary key is `COLLATE NOCASE`, so lookups are case-insensitive.
+/// Non-user rows are cleared before re-seeding so [`SEED_DEFAULTS`] is the
+/// single source of truth: removals and reclassifications in code take
+/// effect on the next startup.
 pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
@@ -392,9 +325,6 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await?;
 
-    // ADD COLUMN on existing DBs; CREATE TABLE above already has the
-    // column for fresh installs. `.ok()` silently absorbs "duplicate
-    // column" on upgrade paths where the column is already present.
     sqlx::query("ALTER TABLE group_source_map ADD COLUMN web_kind TEXT NOT NULL DEFAULT ''")
         .execute(db)
         .await
@@ -410,12 +340,9 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Insert any missing built-in seed rows. Existing rows (including
-/// user-edited ones) are left untouched thanks to `INSERT OR IGNORE`.
-///
-/// Wrapped in a single transaction so the 256 INSERTs commit as one
-/// fsync at boot — used to be one fsync per row, blocking the very
-/// first incoming request behind ~256 sequential disk syncs.
+/// Insert any missing seed rows. Existing rows, user edits included, are
+/// left alone (`INSERT OR IGNORE`). One transaction, so boot pays one fsync
+/// instead of one per row.
 pub async fn seed_defaults(db: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     for (name, source, confidence, notes) in SEED_DEFAULTS {
@@ -430,11 +357,7 @@ pub async fn seed_defaults(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(&mut *tx)
         .await?;
     }
-    // Layer the Web sub-tier hints on top. Separate pass (instead of
-    // widening the SEED_DEFAULTS tuple) because only a handful of
-    // groups carry a stable WEB-DL vs WEB-Rip signal, and threading a
-    // fifth column through every one of the ~100 source-only rows
-    // would be noise. Update-only so user-edited rows are left alone.
+    // Web sub-tier hints. Update-only, so user edits are left alone.
     for (name, web_kind) in SEED_WEB_KIND {
         sqlx::query(
             "UPDATE group_source_map
@@ -450,50 +373,23 @@ pub async fn seed_defaults(db: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Episode rows to wipe back to "unknown" so the next library_classify
-/// sweep re-runs the full pipeline against them. Used when `SEED_DEFAULTS`
-/// flips a group's source classification (the group_source_map row gets
-/// realigned by [`reconcile_seed_drift`], but `episode_quality_tags` rows
-/// already stamped under the old prior would otherwise stay wrong forever
-/// — `manual_override = 0` rows aren't user-pinned but our #53 sweep skip
-/// rule never re-attempts a non-empty source).
-///
-/// Format: `(group_name, prior_source_to_match)`. A row matches when its
-/// `release_group` equals the group (case-insensitive), its `source`
-/// equals the listed prior, and `manual_override = 0`. Manual overrides
-/// are always preserved.
+/// `(group_name, prior_source)` pairs whose episode rows are wiped back to
+/// unclassified after a seed flip, so the library sweep re-runs them (it
+/// never retries a row that already has a source). A row matches on group
+/// (case-insensitive), `source == prior_source` and `manual_override = 0`.
 const SEED_DRIFT_EPISODE_RESETS: &[(&str, &str)] = &[
-    // EMBER was seeded as BD tier 08 in earlier releases; reclassified
-    // 2026-04-20 to WEB / WebRip after empirical confirmation that they
-    // ship WebRip re-encodes (their Wajutsushi batch released 2024-12-20,
-    // four days after the show finished airing on 2024-12-16). Reset
-    // BluRay-stamped EMBER rows so the next sweep re-runs them under the
-    // corrected prior.
+    // EMBER was seeded as BD before it was moved to WEB / WebRip.
     ("EMBER", "BluRay"),
 ];
 
-/// One-shot corrections for seed rows whose built-in value has changed
-/// since an earlier release. `seed_defaults` uses `INSERT OR IGNORE`, so
-/// an existing row keeps whatever value it was first seeded with — which
-/// means a bad default (e.g. a group seeded with the wrong source or
-/// confidence before we corrected it) never self-corrects on upgrade.
+/// Realign non-user rows to the current `SEED_DEFAULTS` and
+/// `SEED_WEB_KIND`, since `seed_defaults` never updates an existing row.
+/// Idempotent; user edits are kept.
 ///
-/// This pass realigns non-user-edited rows (`is_user_edit = 0`) to the
-/// current `SEED_DEFAULTS` and `SEED_WEB_KIND` values. User edits are
-/// preserved: anyone who deliberately set their own confidence for a
-/// group keeps it. The update is idempotent — rows that already match
-/// the seed are a no-op.
-///
-/// `episode_quality_tags` rows affected by a seed flip are reset later
-/// in `models::mod::migrate` via [`reconcile_episode_seed_drift`], which
-/// runs *after* the Phase 1b `ALTER TABLE` passes that add the `source`
-/// / `resolution` / etc. columns this crate references. Keeping the
-/// episode reset out of this function means [`reconcile_seed_drift`]
-/// stays callable from inside `group_source_map::migrate` (where those
-/// columns may not exist yet on a fresh database) without tripping a
-/// "no such column: source" error on boot.
+/// The matching episode reset is [`reconcile_episode_seed_drift`], kept
+/// apart because the `episode_quality_tags` columns it touches may not
+/// exist yet when [`migrate`] runs on a fresh database.
 pub async fn reconcile_seed_drift(db: &SqlitePool) -> Result<(), sqlx::Error> {
-    // See seed_defaults — same fsync-coalesce reason for the tx wrap.
     let mut tx = db.begin().await?;
     for (name, source, confidence, notes) in SEED_DEFAULTS {
         sqlx::query(
@@ -508,9 +404,6 @@ pub async fn reconcile_seed_drift(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(&mut *tx)
         .await?;
     }
-    // web_kind isn't part of SEED_DEFAULTS — sync it from SEED_WEB_KIND
-    // so a group that flipped from `BluRay` to `Web` (e.g. EMBER) lands
-    // with the right WebRip / WebDl sub-tier instead of an empty string.
     for (name, web_kind) in SEED_WEB_KIND {
         sqlx::query(
             "UPDATE group_source_map
@@ -526,19 +419,9 @@ pub async fn reconcile_seed_drift(db: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Schema-migration ledger: one row per one-shot migration that we
-/// need to run exactly once across the installed base. `id` is a
-/// stable string key (e.g. `"seed_drift_episode_v1"`); `applied_at`
-/// records the first successful run. Idempotent by virtue of
-/// `INSERT OR IGNORE` on the primary key — existing rows aren't
-/// touched, and the lookup gate returns `true` as soon as the row
-/// exists.
-///
-/// Kept deliberately minimal (no tooling around it, no CLI) because
-/// one-shot migrations are rare in Ryokan — the usual pattern is
-/// idempotent `ALTER TABLE ADD COLUMN ... .ok()`. This exists solely
-/// so a repeat-on-every-boot migration can guard itself without each
-/// one inventing its own config flag.
+/// Ledger of one-shot migrations: one row per stable id (for example
+/// `"seed_drift_episode_v1"`), written after the migration runs. Most
+/// migrations are idempotent `ALTER TABLE ... .ok()` and don't need it.
 pub(crate) async fn ensure_schema_migrations_table(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -573,35 +456,18 @@ pub(crate) async fn mark_migration_applied(
     Ok(())
 }
 
-/// Stable ID for the EMBER BluRay→Web seed-drift episode reset. If a
-/// future EMBER recalibration wants to reset rows again, bump the
-/// version suffix (`_v2`) so the new reset runs once.
+/// Ledger id of the episode reset. Bump the suffix (`_v2`) to run a new
+/// reset once.
 const SEED_DRIFT_EPISODE_V1_MIGRATION_ID: &str = "seed_drift_episode_v1";
 
-/// Companion to [`reconcile_seed_drift`]: wipe `episode_quality_tags`
-/// rows whose group was reclassified by a seed flip so the next library
-/// sweep re-runs the full pipeline against them under the corrected
-/// prior. The #53 sweep skip rule normally leaves a row alone once
-/// `classification_attempted_at` is set, so this reset must clear that
-/// timestamp as well.
+/// Wipe the episode rows listed in [`SEED_DRIFT_EPISODE_RESETS`],
+/// `classification_attempted_at` included, so the library sweep
+/// reclassifies them. Call after the `episode_quality_tags` columns exist.
+/// Manual overrides are kept.
 ///
-/// Split from `reconcile_seed_drift` because it touches columns added
-/// later in `models::mod::migrate` (`source`, `resolution`,
-/// `classification_attempted_at`, etc.). Call this once, after the
-/// Phase 1b `ALTER TABLE episode_quality_tags ADD COLUMN ...` block
-/// has run. User-edited group_source_map entries and `manual_override`
-/// episode rows are both preserved.
-///
-/// **Gated on a one-shot migration ID.** This matters because the
-/// reset targets `release_group = X AND source = Y AND
-/// manual_override = 0` — which is *also* the shape of legitimate
-/// ffprobe-stamped rows for groups that ship occasional releases in
-/// their non-default source (e.g. EMBER's rare BD rips, classified
-/// correctly at 0.90 ffprobe confidence out-ranking the 0.85 group
-/// prior). Without a migration gate, every boot would re-wipe those
-/// legit rows and only the next library sweep (≤6h later) would
-/// restore them; a one-shot guard makes the reset fire exactly once
-/// per (install, seed change) pair.
+/// Gated on a one-shot ledger id: the match also fits correct ffprobe
+/// verdicts (EMBER's rare BD rips), which a reset on every boot would keep
+/// wiping.
 pub async fn reconcile_episode_seed_drift(db: &SqlitePool) -> Result<(), sqlx::Error> {
     ensure_schema_migrations_table(db).await?;
     if migration_already_applied(db, SEED_DRIFT_EPISODE_V1_MIGRATION_ID).await? {
@@ -611,12 +477,8 @@ pub async fn reconcile_episode_seed_drift(db: &SqlitePool) -> Result<(), sqlx::E
     let mut tx = db.begin().await?;
     for (group, prior_source) in SEED_DRIFT_EPISODE_RESETS {
         sqlx::query(
-            // Clear `quality_tag` too — it's the legacy label string
-            // (e.g. "BluRay-1080p") that the UI renders alongside the
-            // structured columns. Without this, a reset row briefly
-            // shows the old BD tag against an empty internal source
-            // until the next library_classify sweep re-stamps it, which
-            // can be up to 6h after boot.
+            // Clear `quality_tag` too, or the page shows the old label
+            // until the next sweep re-stamps the row.
             "UPDATE episode_quality_tags
              SET source = '',
                  resolution = '',
@@ -646,8 +508,7 @@ pub async fn reconcile_episode_seed_drift(db: &SqlitePool) -> Result<(), sqlx::E
 // CRUD
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Look up a single group by name. Case-insensitive thanks to the table's
-/// `COLLATE NOCASE` primary key.
+/// Look up a group by name, case-insensitively.
 pub async fn get(
     db: &SqlitePool,
     group_name: &str,
@@ -664,7 +525,7 @@ pub async fn get(
     Ok(row.map(row_to_entry))
 }
 
-/// List all entries, alphabetically sorted.
+/// All entries, alphabetically.
 pub async fn list_all(db: &SqlitePool) -> Result<Vec<GroupSourceEntry>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT group_name, source, confidence, is_user_edit, notes,
@@ -677,8 +538,7 @@ pub async fn list_all(db: &SqlitePool) -> Result<Vec<GroupSourceEntry>, sqlx::Er
     Ok(rows.into_iter().map(row_to_entry).collect())
 }
 
-/// Insert or update a user-edited entry. Always marks the row as
-/// `is_user_edit = 1` so subsequent `seed_defaults` calls won't revert it.
+/// Insert or update an entry as a user edit, which the seeds never revert.
 pub async fn upsert_user_edit(
     db: &SqlitePool,
     group_name: &str,
@@ -705,7 +565,6 @@ pub async fn upsert_user_edit(
     Ok(())
 }
 
-/// Delete an entry by group name.
 pub async fn delete(db: &SqlitePool, group_name: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM group_source_map WHERE group_name = ?")
         .bind(group_name)
@@ -732,51 +591,28 @@ fn row_to_entry(row: sqlx::sqlite::SqliteRow) -> GroupSourceEntry {
 // Manual-override feedback loop
 // ─────────────────────────────────────────────────────────────────────────
 
-/// A suggested new group → source mapping inferred from the user's manual
-/// overrides. Surfaced on the settings "Release Groups" tab with an
-/// "Accept" button that calls the regular upsert endpoint.
+/// A group to source mapping inferred from the user's manual overrides,
+/// offered on Settings' Release Groups tab.
 #[derive(Debug, Clone)]
 pub struct GroupSuggestion {
     pub group_name: String,
     pub source: Source,
-    /// How many distinct episodes the user has manually pinned to this
-    /// (group, source) pair. Used to sort suggestions and justify them in
-    /// the UI ("3 manual overrides say …").
+    /// Episodes the user pinned to this (group, source) pair.
     pub episode_count: i64,
-    /// The existing mapping's source if this group is already in
-    /// `group_source_map` but with a *different* source than the user's
-    /// overrides agree on. `None` means the group is brand new and we're
-    /// suggesting a fresh entry.
+    /// The mapped source when it disagrees with the overrides. `None` for
+    /// a group with no mapping.
     pub existing_source: Option<Source>,
 }
 
-/// Walk `episode_quality_tags` for manually-overridden rows, group by
-/// (release_group, source), and surface combinations with ≥ `min_count`
-/// matching overrides that either (a) aren't in `group_source_map` at all
-/// or (b) are mapped to a *different* source than the user's overrides
-/// agree on.
-///
-/// Requires the override row to carry a non-empty `release_group`, which
-/// is only populated when the file was actually grabbed via Ryokan (so we
-/// know which group produced it). Pure-import overrides — where the user
-/// pinned a classification on a file that the grab pipeline never saw —
-/// have empty `release_group` and are skipped: there's nothing to attribute
-/// the signal to.
-///
-/// Suggestions are returned sorted by descending episode_count so the
-/// most-supported inferences render first. `min_count` of 2 is the
-/// smallest defensible threshold — a single override is noise, two
-/// matching overrides on the same group is a pattern worth surfacing.
+/// (group, source) pairs with at least `min_count` manual overrides that
+/// are unmapped or mapped to another source, most-supported first. Rows
+/// with no `release_group` (files Ryokan never grabbed) are skipped. Two
+/// is the smallest sensible `min_count`: one override is noise.
 pub async fn compute_suggestions(
     db: &SqlitePool,
     min_count: i64,
 ) -> Result<Vec<GroupSuggestion>, sqlx::Error> {
-    // Tally manual overrides per (release_group, source) and LEFT JOIN the
-    // existing `group_source_map` so we can distinguish "brand-new group"
-    // from "existing mapping disagrees" in one round trip instead of N+1
-    // `get()` calls. `COLLATE NOCASE` on the GROUP BY and the join predicate
-    // so "subsplease" and "SubsPlease" coalesce the way the existing lookup
-    // table does.
+    // NOCASE on the GROUP BY and the join, matching the table's own key.
     let rows = sqlx::query(
         "SELECT t.release_group AS release_group,
                 t.source         AS source,
@@ -808,11 +644,8 @@ pub async fn compute_suggestions(
             continue;
         }
 
-        // Map the joined column onto the same three-way fate the old
-        // per-row `get()` call produced:
-        //   - no row in group_source_map → brand-new suggestion
-        //   - existing row agrees with the override → nothing to suggest, skip
-        //   - existing row disagrees → suggestion flagged with existing_source
+        // No mapping: new suggestion. Agreeing mapping: skip.
+        // Disagreeing mapping: suggestion with `existing_source`.
         let existing_source = match existing_source_str {
             Some(s) => {
                 let parsed = Source::from_str(&s);
@@ -844,9 +677,6 @@ mod tests {
         let db = SqlitePool::connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        // `group_source_map` owns its own CREATE TABLE, but the
-        // `schema_migrations` table is created on demand by the
-        // helpers under test — no pre-seeding needed.
         migrate(&db).await.expect("group_source_map::migrate");
         db
     }
@@ -855,10 +685,6 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_schema_migrations_table_is_idempotent() {
-        // Running the setup twice must not error — the `CREATE TABLE
-        // IF NOT EXISTS` is the documented idempotency knob and a
-        // refactor that swapped to the non-`IF NOT EXISTS` variant
-        // would break every second startup.
         let db = fresh_db().await;
         ensure_schema_migrations_table(&db)
             .await
@@ -882,9 +708,6 @@ mod tests {
 
     #[tokio::test]
     async fn mark_then_check_round_trip() {
-        // mark → check: mark a stable id, verify check returns true.
-        // The mark path uses INSERT OR IGNORE so a second mark is a
-        // no-op (exercised by the next test).
         let db = fresh_db().await;
         ensure_schema_migrations_table(&db).await.unwrap();
         let mut tx = db.begin().await.unwrap();
@@ -902,10 +725,6 @@ mod tests {
 
     #[tokio::test]
     async fn mark_migration_applied_is_idempotent_via_insert_or_ignore() {
-        // INSERT OR IGNORE on the primary key means a second mark of
-        // the same id is a no-op — not an error, not a duplicate
-        // row. Property: the count of ledger rows for a given id
-        // never exceeds 1 regardless of how many times mark fires.
         let db = fresh_db().await;
         ensure_schema_migrations_table(&db).await.unwrap();
         for _ in 0..3 {

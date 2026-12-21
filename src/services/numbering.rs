@@ -1,16 +1,14 @@
-//! How a series' release numbers map onto its own episodes (#303).
+//! How a series' release numbers map onto its own episodes.
 //!
 //! AniList numbers every entry from 1. Release groups often don't: a
 //! sequel cour is `Jujutsu Kaisen - 56`, and an entry AniList split out of
 //! one MAL entry keeps the MAL entry's numbering (`Steel Ball Run - 07` is
 //! 2nd - 3rd STAGE's episode 6, because 1st STAGE was episode 1). The
 //! series row carries the offset (`cumulative_prior_episodes`, written
-//! only through `anime_relations::cumulative_prior_episodes`), where it
-//! came from (`cumulative_offset_source`) and the user's choice
-//! (`episode_numbering`). [`Numbering`] is the three resolved into the one
-//! rule every reader of a release title or download file name applies:
-//! the search gate, scoring, the episode-set pick, the grab commit, the
-//! picker, the import and RSS.
+//! only through `anime_relations::cumulative_prior_episodes`), its source
+//! (`cumulative_offset_source`) and the user's choice
+//! (`episode_numbering`). [`Numbering`] resolves the three into the one
+//! rule every reader of a release title or download file name applies.
 //!
 //! Library files are never read through it: Ryokan names them in the
 //! series' own numbering (`naming::validate` parses every template back),
@@ -91,8 +89,8 @@ impl NumberingSetting {
 /// Which numbers of a release stand for an episode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reading {
-    /// The episode's own number or that number plus the offset (#30):
-    /// a TV sequel's releases come both ways.
+    /// The episode's own number or that number plus the offset: a TV
+    /// sequel's releases come both ways.
     Either,
     /// The episode's own number only.
     Relative,
@@ -121,8 +119,8 @@ impl Default for Numbering {
     }
 }
 
-/// A bare offset reads the way Ryokan read one before #303: either
-/// numbering. Callers with a series row use [`crate::models::series::Series::numbering`].
+/// A bare offset reads as [`Reading::Either`]. Callers with a series row
+/// use [`crate::models::series::Series::numbering`].
 impl From<i32> for Numbering {
     fn from(offset: i32) -> Self {
         Numbering::either(offset)
@@ -158,7 +156,7 @@ pub fn setting_hint(offset: i32, source: OffsetSource, setting: NumberingSetting
 /// The season of the title's episode claim when it is a real season tag
 /// (`S01E07`, `1x07`), the claim [`Numbering::for_tag`] reads within its
 /// season. A season marker before a bare number (`S2 - 05`) is not one:
-/// the import has always read those as bare numbers.
+/// the import reads those as bare numbers.
 pub fn season_tag(parsed: &crate::services::release_title::ParsedTitle) -> Option<i32> {
     parsed
         .episodes
@@ -177,8 +175,7 @@ impl Numbering {
         }
     }
 
-    /// Today's reading for an offset with no source to go by: either
-    /// numbering when there is an offset.
+    /// The reading for an offset with no known source.
     pub fn either(offset: i32) -> Self {
         Numbering::resolve(offset, OffsetSource::Unknown, NumberingSetting::Automatic)
     }
@@ -225,9 +222,8 @@ impl Numbering {
     /// The reading for the numbers of a release whose claim is a real
     /// season tag of season `tag_season` (`S01E07`), `None` for every
     /// other claim. A tag counts within its season, so under
-    /// [`Reading::Absolute`] it reads relative, as the import and the grab
-    /// commit have always read tags; the one exception is the TVDB season
-    /// the split was confirmed in ([`Numbering::tag_season`]).
+    /// [`Reading::Absolute`] it reads relative, except a tag of the TVDB
+    /// season the split was confirmed in ([`Numbering::tag_season`]).
     pub fn for_tag(self, tag_season: Option<i32>) -> Self {
         match tag_season {
             Some(season)
@@ -313,8 +309,8 @@ impl Numbering {
 
     /// The offset a bare run starting at `first` is read with when
     /// nothing else says which numbering it uses: under
-    /// [`Reading::Either`] a run past the offset is absolute (#30's
-    /// `fallback_ep_offset`), under the other two the reading decides.
+    /// [`Reading::Either`] a run past the offset is absolute, under the
+    /// other two the reading decides.
     /// The caller drops a number that comes out at or below 0.
     pub fn run_offset(&self, first: i32) -> i32 {
         match self.reading {

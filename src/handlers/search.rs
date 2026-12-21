@@ -10,11 +10,8 @@ use crate::models::log::LogCategory;
 use crate::services::{logger, nyaa, scoring};
 
 /// The orders the Search page offers. `Score` is Ryokan's own: Nyaa's
-/// newest results, each page of them ranked by score, which is what the
-/// page always did. The rest are Nyaa's, sorted across the whole result
-/// set before it is cut into pages (`nyaa::ListingSort`), so "Seeders"
-/// is the most seeded release there is and not the most seeded of one
-/// page.
+/// newest results, each page ranked by score. The rest are Nyaa's, sorted
+/// across the whole result set before paging (`nyaa::ListingSort`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchSort {
     Score,
@@ -25,8 +22,7 @@ pub enum SearchSort {
     Size,
 }
 
-/// One row of a Sort list: the Search page's, and the default-order
-/// setting's on the built-in Nyaa card.
+/// One row of the default search order setting's list.
 pub struct SortChoice {
     pub slug: &'static str,
     pub label: &'static str,
@@ -83,21 +79,16 @@ impl SearchSort {
             .collect()
     }
 
-    /// The direction an order starts in when it is picked while
-    /// another is in force, from a column heading or the Sort menu:
-    /// the end a release is better for (the owner's choice). The
-    /// highest score, the newest upload, the most seeders and the most
-    /// downloads come first, so those start descending; the fewest
-    /// leechers and the smallest size come first, so those two start
-    /// ascending. Picking the order in force turns it around.
+    /// The direction a newly picked order starts in: the end a release is
+    /// better for (the owner's choice). Fewest leechers and smallest size
+    /// come first, so those start ascending; the rest descending.
     fn first_pick_ascending(self) -> bool {
         matches!(self, SearchSort::Leechers | SearchSort::Size)
     }
 
-    /// What Nyaa is asked for. A score is not Nyaa's to sort by: it
-    /// ranks the page of Nyaa's newest results once they are read
-    /// (`SearchTemplate::results`), in either direction, so Nyaa's own
-    /// order stays newest first under it.
+    /// What Nyaa is asked for. Nyaa can't sort by score, so a score order
+    /// asks for newest first and ranks the page afterwards
+    /// (`SearchTemplate::results`).
     fn order(self, ascending: bool) -> nyaa::ListingOrder {
         let sort = match self {
             SearchSort::Score | SearchSort::Date => nyaa::ListingSort::Date,
@@ -118,8 +109,8 @@ impl SearchSort {
 const MAX_PAGE: i32 = 100;
 
 /// `GET /search`'s query string. Every part is optional and read
-/// leniently, so an odd value is the default and never a 400: these
-/// addresses get bookmarked and passed around.
+/// leniently (an odd value is the default, never a 400): these addresses
+/// get bookmarked and shared.
 #[derive(Deserialize, Default)]
 pub struct SearchQuery {
     /// The text searched for. Absent is the empty page; present and
@@ -143,11 +134,9 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
-    /// The query string as its pairs, the first value of each key. The
-    /// handler takes the pairs and not this struct, because a derived
-    /// `Deserialize` refuses a key that comes twice (`?query=a&query=b`
-    /// was a 400, "duplicate field"), and these addresses are never to
-    /// answer with one. A key this page does not know is ignored.
+    /// Built from the raw pairs, first value of each key wins, because a
+    /// derived `Deserialize` answers a repeated key with a 400. Unknown
+    /// keys are ignored.
     fn from_pairs(pairs: Vec<(String, String)>) -> Self {
         let mut q = Self::default();
         let mut seen = std::collections::HashSet::new();
@@ -170,8 +159,8 @@ impl SearchQuery {
     }
 }
 
-/// One search as its address states it: what `SearchQuery` reads into,
-/// and what every link on the results page is built from.
+/// One search as its address states it, and what every link on the
+/// results page is built from.
 struct SearchRequest {
     query: String,
     category: String,
@@ -186,8 +175,7 @@ impl SearchRequest {
     /// `None` when the address asks for no search.
     fn from_query(q: SearchQuery, default_sort: SearchSort) -> Option<Self> {
         let query = q.query?.trim().to_string();
-        // Nyaa's own values, or its defaults. Both go into the request
-        // to Nyaa and back into the form.
+        // Nyaa's own values, or its defaults.
         let category = match q.category.as_str() {
             "1_0" | "1_2" | "1_4" => q.category,
             _ => "1_0".to_string(),
@@ -196,10 +184,8 @@ impl SearchRequest {
             "0" | "1" | "2" => q.filter,
             _ => "0".to_string(),
         };
-        // A search for nothing is Nyaa's front page for the category:
-        // the newest uploads. Ranking those by score would order
-        // unrelated releases against each other, so with no order named
-        // it is the upload date whatever the owner's default.
+        // An empty search is Nyaa's front page (newest uploads), where a
+        // score ranks unrelated releases. Default it to upload date.
         let default_sort = if query.is_empty() {
             SearchSort::Date
         } else {
@@ -218,8 +204,7 @@ impl SearchRequest {
     }
 
     /// The address of this search in another order or on another page.
-    /// The order is always named, so a link keeps meaning what it meant
-    /// when the default changes.
+    /// The order is always named, so a link survives a change of default.
     fn url(&self, sort: SearchSort, ascending: bool, page: i32) -> String {
         let mut url = format!(
             "/search?query={}&category={}&filter={}",
@@ -244,9 +229,8 @@ impl SearchRequest {
     }
 }
 
-/// A column heading that sorts: where a click goes, the class that
-/// draws its arrow (empty when the column is not the order in force)
-/// and what `aria-sort` says.
+/// A sorting column heading: its link, the arrow class (empty when not
+/// the order in force) and its `aria-sort`.
 struct SortColumn {
     url: String,
     class: &'static str,
@@ -254,9 +238,8 @@ struct SortColumn {
 }
 
 impl SortColumn {
-    /// A click on the column in force turns it around; on another,
-    /// sorts by that one from its better end
-    /// ([`SearchSort::first_pick_ascending`]).
+    /// The column in force links to its reverse; another to itself from
+    /// its better end ([`SearchSort::first_pick_ascending`]).
     fn new(req: &SearchRequest, column: SearchSort) -> Self {
         if column != req.sort {
             return Self {
@@ -298,10 +281,9 @@ struct SortColumns {
     downloads: SortColumn,
 }
 
-/// A row of the Sort menu, which does what the headings do for a page
-/// too narrow to show them: a pick sorts by it, and picking the one in
-/// force turns it around. `hint` says which way that one runs now, in
-/// Nyaa's own words for its `o=` (`Asc`, `Desc`).
+/// A row of the Sort menu, the headings' links for a page too narrow to
+/// show them. `hint` is the active order's direction in Nyaa's words for
+/// its `o=` (`Asc`, `Desc`).
 struct SortLink {
     label: &'static str,
     href: String,
@@ -348,18 +330,14 @@ struct Pager {
 }
 
 impl Pager {
-    /// The links under a results page, or `None` when the search fits
-    /// on one. The numbers are the ones Nyaa's own page links show
-    /// (read off nyaa.si, December 2026), so a page is where a Nyaa
-    /// user looks for it:
+    /// The links under a results page, or `None` when the search fits on
+    /// one. The numbers match Nyaa's own page links:
     ///
-    /// - a search, whose total Nyaa gives: the first two pages, the
-    ///   last two, and five around this one (two either side; at
-    ///   either end of the search, the first or last five), with a gap
-    ///   wherever a page is left out, even one;
-    /// - a listing with no total (Nyaa's front page): the first two,
-    ///   then from six before this page to five after it, which is as
-    ///   far as Nyaa itself offers, and no last page.
+    /// - a search with a total: the first two pages, the last two, and
+    ///   five around this one (the first or last five at either end), with
+    ///   a gap wherever a page is left out, even one;
+    /// - a listing with no total (Nyaa's front page): the first two, then
+    ///   from six before this page to five after it, and no last page.
     fn new(req: &SearchRequest, has_next: bool, total: Option<i32>) -> Option<Self> {
         let page = req.page;
         let last = total
@@ -425,10 +403,9 @@ impl Pager {
     }
 }
 
-/// What the library has already done with a release in the results:
-/// the tag its row carries. The row of one still on its way also gets
-/// its Grab button as Cancel (`search.js`), as it is right after a
-/// grab, so a reload or another page does not make it look untouched.
+/// The tag a result's row carries when the library has a grab for it. A
+/// `pending` one also shows its Grab button as Cancel (`search.js`), as
+/// right after a grab.
 struct GrabMark {
     /// `grabbed_torrents.state`: `pending`, `imported` or `failed`.
     state: &'static str,
@@ -459,10 +436,9 @@ impl GrabMark {
     }
 }
 
-/// "Results 76 to 150 of 1,000", or as much of that as is known. A
-/// page that is one of several with no total on it (Nyaa's front page
-/// gives none) says which results it holds and stops there: "75
-/// results" would read as the whole search.
+/// "Results 76 to 150 of 1,000", or as much as is known. One of several
+/// pages with no total says "Results 76 to 150": "75 results" would read
+/// as the whole search.
 fn range_label(page: i32, count: usize, total: Option<i32>, has_next: bool) -> String {
     let digits = scoring::group_digits;
     let count = count as i32;
@@ -490,36 +466,31 @@ struct SearchTemplate {
     results: Vec<nyaa::SearchResult>,
     query: String,
     searched: bool,
-    /// Issue #83 — `batches_only` (default) or `never`. Threaded
-    /// through to search.js via window.searchState so the Grab button
-    /// can bypass the modal when the user's set it to `never`.
+    /// `batches_only` (default) or `never`: whether search.js's Grab
+    /// button opens the file picker.
     grab_preview_mode: String,
     title_language: String,
-    /// Why the search has no results when Nyaa did not answer it; the
-    /// page says so instead of "No results". Empty otherwise.
+    /// Why Nyaa did not answer, shown instead of "No results". Empty
+    /// otherwise.
     search_error: String,
-    /// The search's own category, filter and uploader, rendered back
-    /// into the form, so the form on a results page states the search
-    /// the results are for.
+    /// The search's own category, filter and uploader, rendered back into
+    /// the form.
     category: String,
     filter: String,
     uploader: String,
     /// The Sort menu's rows, the order in force marked.
     sort_links: Vec<SortLink>,
-    /// The order in force, for the form's hidden fields: a new search
-    /// keeps it. Empty before any search, where the default applies.
+    /// The order in force, for the form's hidden fields so a new search
+    /// keeps it. Empty before any search.
     sort_slug: &'static str,
     ascending: bool,
     columns: SortColumns,
     /// "Results 76 to 150 of 1,000".
     range: String,
     pager: Option<Pager>,
-    /// The page of results asked for, and the first page's address
-    /// when this is a later one (empty on the first). A later page
-    /// with nothing on it says so and links back: the page links are
-    /// drawn with the results, so an address past the end (a bookmark,
-    /// a search whose results shrank) read "No results for ..." with
-    /// no way to the ones there are.
+    /// The page asked for, and the first page's address when this is a
+    /// later one (empty on the first). An empty later page (a stale
+    /// bookmark) links back, since it has no page links of its own.
     result_page: i32,
     first_page_url: String,
     /// The results the library has already taken, by info hash in
@@ -588,8 +559,7 @@ impl SearchTemplate {
                 error,
             ),
         };
-        // A score order ranks the page by the score shown, which the
-        // Custom Formats have been added to since Nyaa's rows were read.
+        // Ranked by the score shown, Custom Formats included.
         if req.sort == SearchSort::Score {
             if req.ascending {
                 response.results.sort_by_key(|r| r.score);
@@ -672,33 +642,24 @@ fn default_page() -> i32 {
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct GrabForm {
     url: String,
-    /// Optional release title — used for library linkage (v1.3.0 plan
-    /// item 6d). When supplied, the grab handler tries to match it
-    /// against an existing library series; on match, the grab lands
-    /// in `grabbed_torrents` linked to that series and (for batches)
-    /// auto_expand runs for sibling-series detection. Empty / absent
-    /// = behave like the original grab endpoint (fire-and-forget).
+    /// The release title, for linking the grab to a library series (and
+    /// auto-expand for a batch). Absent: the grab is sent and not recorded.
     #[serde(default)]
     title: Option<String>,
-    /// Optional info_hash from the frontend. Used both to key the
-    /// download-client add and (when matched) as the grabbed_torrents
-    /// primary key. Frontend sends it when known.
+    /// The info hash when known: keys the client add.
     #[serde(default)]
     info_hash: Option<String>,
-    /// Whether the release was flagged as a batch by the search UI.
-    /// Gates auto_expand at grab time.
+    /// Whether the search UI flagged the release as a batch. Gates
+    /// auto-expand.
     #[serde(default)]
     is_batch: Option<bool>,
-    /// Multi-client routing — id of the indexer that surfaced this
-    /// release. `None` for Nyaa-direct hits (which route via the
-    /// Nyaa pin), `Some(id)` for torznab/newznab fan-out hits (which
-    /// route via the indexer's per-row pin). Frontend reads this
-    /// from `SearchResult.indexer_id` and round-trips it on grab.
+    /// The indexer that found the release (`SearchResult.indexer_id`), for
+    /// its client pin. `None` is Nyaa, which routes through the Nyaa pin.
     #[serde(default)]
     indexer_id: Option<i64>,
 }
 
-/// Helper to build SearchOptions from config.
+/// The search options, with the scoring preferences from config.
 async fn build_opts(
     state: &AppState,
     query: String,
@@ -747,11 +708,8 @@ async fn build_opts(
         } else {
             filter
         },
-        // `nyaa::SearchOptions.user` is the wire-API field name —
-        // it's the Nyaa URL parameter `?u=<name>`. The form field
-        // ships as `uploader` to dodge browser autofill heuristics
-        // that pool every `name="user"` text input across sites
-        // (banking, login, etc.).
+        // Nyaa's `?u=`. The form calls it `uploader` because browsers
+        // autofill any `name="user"` input with saved logins.
         user: uploader,
         preferred_groups,
         preferred_resolution: preferred_res,
@@ -760,13 +718,10 @@ async fn build_opts(
     }
 }
 
-/// `GET /search`: the page, and with a `query` in the address the
-/// results of that search. The search used to be a form post: a
-/// refresh asked to send it again, Back lost the results, and nothing
-/// could be linked. Everything a results page shows is in its address
-/// now (the text, the filters, the order, the page), and the order
-/// falls back to the owner's default (`config::get_search_default_sort`)
-/// when the address names none.
+/// `GET /search`: the page, and with a `query` in the address the results
+/// of that search. Everything a results page shows is in its address, so
+/// refresh, Back and links work. With no order named, the owner's default
+/// applies (`config::get_search_default_sort`).
 pub async fn search_page(
     State(state): State<AppState>,
     Query(pairs): Query<Vec<(String, String)>>,
@@ -818,12 +773,9 @@ pub async fn search_page(
                 "",
             )
             .await;
-            // v1.3.0 — augment the base-score breakdown with Custom Format
-            // contributions so the search-page expander shows both the base
-            // rules and the CF deltas. SeaDex specs never fire here (no
-            // series context = empty hash set), which is deliberate: the
-            // manual search page is a generic Nyaa search surface, not a
-            // per-series auto-grab path.
+            // Add Custom Format deltas to the score breakdown. SeaDex specs
+            // never fire here (no series, empty hash set): deliberate, this
+            // is a generic search, not a per-series grab path.
             let cfs = state.custom_formats.read().await.clone();
             scoring::apply_cf_breakdown(
                 &mut response.results,
@@ -909,8 +861,7 @@ pub async fn search_page_api(
         .await
         .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
 
-    // Mirror search_submit, so the scores and their breakdown are the
-    // same on page 1 and on every later page.
+    // Same scoring as `search_page`.
     let cfs = state.custom_formats.read().await.clone();
     scoring::apply_cf_breakdown(
         &mut response.results,
@@ -947,11 +898,8 @@ pub async fn grab_release(
             "info_hash must be a 40- or 64-character hex info-hash".to_string(),
         ))?,
     };
-    // Pin chain: indexer_id (when the result came from a torznab/newznab
-    // fan-out) > Nyaa pin (Nyaa-direct results) > default. The manual-
-    // search page only invokes `nyaa::search` today, so any form arriving
-    // here without `indexer_id` is implicitly Nyaa-direct and routes
-    // through the Nyaa pin. Pre-PR-F-followup this always hit the default.
+    // The indexer's pin, else (no `indexer_id` means Nyaa) the Nyaa pin,
+    // else the default.
     let resolved = if form.indexer_id.is_some() {
         state.client_for_indexer_with_id(form.indexer_id).await
     } else {
@@ -974,11 +922,9 @@ pub async fn grab_release(
     } else {
         crate::services::nyaa::extract_hash(&form.url)
     };
-    // Every other grab writes its row before this call
-    // (`grabbed_torrents::AheadGrab`). This one cannot: which series
-    // the release belongs to is only worked out below, and that can add
-    // a series to the library, which must not happen for a release the
-    // client then refuses.
+    // Not `AheadGrab`, deliberately: the series is only resolved below,
+    // which can add one to the library, and that must not happen for a
+    // release the client then refuses.
     let (_outcome, canonical_id) = client
         .add_torrent_returning_id(&form.url, &info_hash)
         .await
@@ -1005,20 +951,11 @@ pub async fn grab_release(
     )
     .await;
 
-    // Library linkage. Pre-1.7 this was a fire-and-forget spawn that
-    // only matched against the existing library via the RSS-style
-    // fuzzy title matcher and silently no-op'd on miss. Now resolved
-    // synchronously through `library_link::resolve_or_add_series_for_grab`
-    // so the response can carry the linked / auto-added series title
-    // for the search-page toast. The chain is fuzzy-match → title
-    // parse → AL search → AL-ID lookup → auto-add (gated by
-    // `config.manual_search_auto_add`, default ON). See module docs.
+    // Link to a library series (possibly auto-adding it) before
+    // answering, so the toast can name the series.
     //
-    // The canonical id is the client-returned hash (BT: equals
-    // info_hash; SAB: nzo_id) so post-processing's `list_scoped`
-    // matching works for both protocols. Pre-add `info_hash` is only
-    // the pre-computed BT shape; SAB grabs would silently never
-    // import if we recorded that instead of the returned id.
+    // Record the client's returned id (BT: the info hash; SAB: the
+    // nzo_id), never the pre-add hash, or a SAB grab never imports.
     let title = form.title.clone().unwrap_or_default();
     let is_batch = form.is_batch.unwrap_or(false);
     let hash = canonical_id.clone();
@@ -1028,10 +965,8 @@ pub async fn grab_release(
             crate::services::library_link::resolve_or_add_series_for_grab(&state, &title, is_batch)
                 .await;
 
-        // Apply linkage side effects on the three "linked" branches.
-        // Ambiguous / disabled / no-match get logged but produce no
-        // grabbed_torrents row — that's the right behavior for the
-        // user's "auto-add toggle off" / "AL match too weak" cases.
+        // Only the three linked outcomes record a grab. The rest are
+        // logged.
         match &outcome {
             crate::services::library_link::LibraryLinkOutcome::LinkedExisting {
                 series,
@@ -1073,11 +1008,7 @@ pub async fn grab_release(
                         Some(dispatch_client_id),
                     )
                     .await;
-                    // Issue #118 — fire `Grabbed` for the manual
-                    // search-page path. Nyaa-direct (no indexer
-                    // attribution); the search page doesn't run a
-                    // scoring pass so `score = None`. `client_kind`
-                    // pulled from the resolved client handle.
+                    // No indexer and no score on this path.
                     crate::services::notifications::emit_grabbed(
                         &state,
                         series.id,
@@ -1090,9 +1021,8 @@ pub async fn grab_release(
                     .await;
                 }
 
-                // Populate episode_quality_tags so the series page
-                // shows each grabbed episode in 'grabbed' state right
-                // away (don't wait for post-processing).
+                // Tag rows now, so the series page shows the episodes as
+                // grabbed before post-processing.
                 let classification = crate::services::source::classify_release(
                     &state.db,
                     &title,
@@ -1142,12 +1072,9 @@ pub async fn grab_release(
                 )
                 .await;
 
-                // Batch grabs get sibling-series detection via
-                // auto_expand at metadata-available time — same path
-                // RSS + auto-search use. Skipped when the series's
-                // provider_id is negative (Jikan-fallback sentinel,
-                // no AL graph to walk). The 180s metadata wait is
-                // why this stays in a `tokio::spawn`.
+                // A batch gets auto-expand once the client lists its files
+                // (up to 180 s, hence the spawn). Not for a MAL-only series
+                // (negative id): there is no AniList graph to walk.
                 if is_batch
                     && series.anilist_id > 0
                     && let Some(grab_id) = grab_id
@@ -1263,22 +1190,15 @@ pub async fn grab_release(
         link_outcome = Some(outcome);
     }
 
-    // Build the response so the frontend toast can surface the
-    // linkage outcome with the resolved series title. New `tag()`
-    // strings on `LibraryLinkOutcome` MUST be matched in
-    // `static/js/search.js` or the toast falls back to "Sent".
+    // A new `LibraryLinkOutcome::tag()` string needs a case in
+    // `static/js/search.js`, or the toast falls back to "Sent".
     let link_status = link_outcome
         .as_ref()
         .map(|o| o.tag())
         .unwrap_or("not_attempted");
-    // Derive the toast's series title from the user's CURRENT
-    // `config.title_language` preference, picking from
-    // `series.title_english` / `_romaji` / `_native` rather than the
-    // `series.title` column (which was frozen in whatever language
-    // was active at series-add time and doesn't update on later
-    // preference changes). For the AL-only branches the
-    // `al_title` was already derived with the current pref inside
-    // the resolver, so no second pick is needed there.
+    // The title in the current language preference, not `series.title`,
+    // which keeps the language active when the series was added. The
+    // resolver already picked `al_title` by the current preference.
     let title_pref = crate::services::library_link::title_language(&state.db).await;
     let series_title: Option<String> = match &link_outcome {
         Some(crate::services::library_link::LibraryLinkOutcome::LinkedExisting {
@@ -1294,9 +1214,7 @@ pub async fn grab_release(
                 &series.title_romaji,
                 &series.title_native,
             );
-            // pick_title can return "" only when all three slots are
-            // empty — degenerate; fall back to the persisted
-            // series.title rather than emitting an empty toast.
+            // Empty only when all three titles are.
             Some(if picked.is_empty() {
                 series.title.clone()
             } else {
@@ -1354,13 +1272,9 @@ pub async fn grab_release(
         "link_status": link_status,
         "series_title": series_title,
         "detail": detail,
-        // Canonical id from the download client (BT: info_hash; SAB:
-        // nzo_id). The frontend stores it on the Grab button so the
-        // post-grab "Cancel" action knows what to delete via
-        // /api/downloads/delete. Without this, manual-search SAB
-        // grabs (when newznab indexers are wired up to the search
-        // page) couldn't cancel — `row.dataset.infoHash` is the
-        // pre-add BT hash, useless for SAB queue lookups.
+        // The client's id (BT: info hash; SAB: nzo_id), which the Grab
+        // button's Cancel deletes by. The pre-add hash means nothing to
+        // SAB.
         "hash": canonical_id,
     })))
 }
@@ -1383,8 +1297,7 @@ pub const QUEUE_WARNING_HEADER: &str = "x-ryokan-queue-warning";
     ),
 )]
 pub async fn get_torrents(State(state): State<AppState>) -> Response {
-    // The same loader the server-rendered queue tab uses
-    // (`handlers::downloads`), so the page and its poll agree.
+    // The queue tab's own loader, so the page and its poll agree.
     let loaded = crate::handlers::downloads::load_queue(&state).await;
     if loaded.nothing_loaded {
         let status = if state.download_clients.read().await.clients.is_empty() {
@@ -1908,8 +1821,8 @@ mod page_tests {
         let html = page(
             &request(&[]),
             vec![
-                result("[SubsPlease] Show - 01", 72),
-                result("[SubsPlease] Show - 02", 72),
+                result("[Group] Show - 01", 72),
+                result("[Group] Show - 02", 72),
             ],
             false,
             None,
@@ -1971,7 +1884,7 @@ mod page_tests {
                 "no plain {tag} tag: {html}"
             );
         }
-        // The group no longer has a color of its own.
+        // The group has no color of its own.
         assert!(!html.contains("tag-group\""), "{html}");
     }
 
@@ -2063,10 +1976,8 @@ mod page_tests {
         assert!(!html.contains("results-table"), "{html}");
     }
 
-    /// The notes promise an address is never a 400. A key that comes
-    /// twice was one ("duplicate field"), because the handler took the
-    /// struct and a derived `Deserialize` refuses the repeat. It takes
-    /// the pairs now, read through the same extractor here.
+    /// An address is never a 400, a repeated key included. Read through
+    /// the handler's own extractor.
     #[test]
     fn a_repeated_key_is_read_once_and_never_refused() {
         let uri: axum::http::Uri = "/search?query=a&query=b&p=2&p=9&junk=1&sort=size"
@@ -2089,10 +2000,8 @@ mod page_tests {
         );
     }
 
-    /// A page past the last one has no rows, and so no page links
-    /// (they are drawn with the results). It says which page it is and
-    /// links to the first, where the search's results are; the first
-    /// page with nothing on it keeps the "No results" wording.
+    /// A page past the last one says which page it is and links to the
+    /// first. An empty first page keeps the "No results" wording.
     #[test]
     fn a_page_past_the_end_links_back_to_the_first() {
         let req = request(&[("p", "40"), ("sort", "size")]);

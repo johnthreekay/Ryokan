@@ -1,20 +1,14 @@
-//! On-disk manifest for one recycle-bin entry (#123).
-//!
-//! The manifest is the single source of truth for restore. Encoding the
-//! original path into the entry's directory name was rejected because it
-//! fails on long paths and on characters the recycle filesystem can't
-//! carry; a JSON sidecar is portable and extensible (future fields land
-//! without a layout change).
+//! On-disk manifest for one recycle-bin entry, the single source of truth
+//! for restore. Not the original path in the directory name: that fails on
+//! long paths and on characters the bin's filesystem can't carry.
 
 use serde::{Deserialize, Serialize};
 
-/// What a recycle entry holds. Drives both the companion-file sweep at
-/// recycle time and the restore strategy.
+/// What a recycle entry holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecycleKind {
-    /// A single episode video plus its companions (`.nfo`, subtitles,
-    /// thumbnails) discovered next to it.
+    /// One episode file plus its companions.
     Episode,
     /// An entire series folder moved as one unit.
     SeriesFolder,
@@ -33,14 +27,11 @@ impl RecycleKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecycleManifest {
     pub kind: RecycleKind,
-    /// `None` when the series row was already gone at recycle time (or
-    /// the caller had no row to hand us). Restore never depends on it.
+    /// `None` when there was no series row. Restore never depends on it.
     pub series_id: Option<i64>,
-    /// Carried in the manifest so the recycle list renders correctly
-    /// after the series row is deleted.
+    /// Kept so the list renders after the series row is deleted.
     pub series_title: String,
-    /// Absolute path of the original file (`Episode`) or directory
-    /// (`SeriesFolder`). Restore reconstructs from this.
+    /// Absolute path of the original file or directory.
     pub original_path: String,
     /// Unix seconds.
     pub recycled_at: i64,

@@ -1,26 +1,9 @@
-//! Throttle tier + failure-bookkeeping coverage for `login_check`,
-//! `login_record_failure`, `login_clear`, and `sweep_login_failures`.
+//! Login and API-key throttle: tiers, bookkeeping, the sweep, class
+//! caps and device cookies.
 //!
-//! `LOGIN_FAILURES` is a process-global `Mutex<HashMap<String, _>>`.
-//! Parallel tests can safely share it as long as each test uses its
-//! own unique key namespace for the MUTATIONS — the keys are
-//! strings, buckets are created on demand, and per-key operations
-//! don't affect other keys.
-//!
-//! The one wrinkle: `sweep_login_failures()` iterates EVERY bucket
-//! in the map and prunes stale entries regardless of key. So any
-//! test that calls `sweep_login_failures()` races against other
-//! concurrent tests that happen to hold stale entries in their own
-//! buckets mid-setup. Observed in CI (2026-04-24) on the dev branch
-//! where `sweep_login_failures_drops_buckets_that_fully_expire`
-//! running in parallel swept the partial-buckets test's stale entry
-//! between its two `seed_login_failure_for_test` calls, making its
-//! post-seed count assertion fail with 1 instead of 2.
-//!
-//! Fix: `SWEEP_TEST_LOCK`. Every test that either calls sweep OR
-//! seeds a stale-time-stamped entry acquires this lock for its
-//! duration. Tests that only touch fresh entries / their own
-//! record-count paths still run in parallel.
+//! `LOGIN_FAILURES` is process-wide, so each test uses its own keys.
+//! `sweep_login_failures()` prunes every bucket, though, and would race a
+//! test that is seeding stale entries: such tests hold `SWEEP_TEST_LOCK`.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -31,11 +14,9 @@ use crate::handlers::auth::{
     sweep_login_failures,
 };
 
-/// Serializes tests that touch sweep-visible state (stale entries or
-/// `sweep_login_failures()` calls). See module docstring for the CI
-/// race that motivated this. `unwrap_or_else(|p| p.into_inner())`
-/// recovers from a prior test's panic so one failure doesn't poison
-/// the lock for every subsequent run.
+/// Held by tests that seed stale entries or call the sweep. Taken with
+/// `unwrap_or_else(|p| p.into_inner())` so one failed test doesn't
+/// poison it for the rest.
 static SWEEP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // ─── login_check tier thresholds ───────────────────────────────────
@@ -145,11 +126,10 @@ fn clearing_one_key_does_not_clear_another() {
 fn login_check_prunes_entries_older_than_the_window() {
     let _guard = SWEEP_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let key = "test:login_check_prunes_entries_older_than_the_window";
-    // Seed a failure at "60s + 1ms ago" — past the cutoff.
+    // Just past the cutoff.
     let stale = Instant::now() - LOGIN_WINDOW - Duration::from_millis(1);
     seed_login_failure_for_test(key, stale);
     assert_eq!(login_failure_count_for_test(key), 1);
-    // login_check's per-key sweep should drop the stale entry.
     assert_eq!(login_check(key), LoginCheck::Allow);
     assert_eq!(
         login_failure_count_for_test(key),
@@ -161,7 +141,7 @@ fn login_check_prunes_entries_older_than_the_window() {
 #[test]
 fn login_check_keeps_entries_inside_the_window() {
     let key = "test:login_check_keeps_entries_inside_the_window";
-    // Seed at "30s ago" — well inside the 60s window.
+    // Well inside the window.
     let fresh = Instant::now() - Duration::from_secs(30);
     seed_login_failure_for_test(key, fresh);
     assert_eq!(login_check(key), LoginCheck::Allow);
@@ -209,9 +189,8 @@ fn sweep_login_failures_preserves_partial_buckets() {
 
 #[test]
 fn login_attempt_counts_each_attempt_as_it_starts() {
-    // A burst of parallel logins used to pass the check before any
-    // failure was recorded (the record came after bcrypt). Each attempt
-    // now reserves its slot under the lock.
+    // Each attempt counts as it starts, so a parallel burst can't all
+    // pass the check before bcrypt finishes.
     let key = "test:reserve:burst";
     login_clear(key);
     let tiers: Vec<LoginCheck> = (0..LOGIN_MAX_FAILURES + 2)
@@ -239,9 +218,8 @@ fn login_attempt_stops_growing_a_bucket_at_the_hard_cap() {
 
 #[test]
 fn a_throttled_client_cycling_usernames_adds_no_buckets() {
-    // Each request with a fresh username used to create a bucket even
-    // once the client's own bucket was throttled, so the map grew by a
-    // bucket per request until the hourly sweep.
+    // A throttled client sending a fresh username per request must not
+    // grow the map by a bucket per request.
     let ip = "test:cycle:ip".to_string();
     login_clear(&ip);
     let users: Vec<String> = (0..LOGIN_HARD_CAP * 2)
@@ -375,8 +353,7 @@ async fn someone_elses_failed_logins_do_not_lock_out_a_known_device() {
 
 #[tokio::test]
 async fn only_a_successful_login_marks_a_device_used() {
-    // The device lookup used to be an UPDATE, so every login carrying
-    // the cookie (throttled ones included) cost a write.
+    // The lookup is a read: a throttled attempt costs no write.
     let user = "touch-admin";
     let db = crate::test_support::in_memory_pool().await;
     let user_id = crate::models::user::create_user(&db, user, "correct-horse-1")
@@ -427,8 +404,7 @@ async fn only_a_successful_login_marks_a_device_used() {
 
 #[tokio::test]
 async fn a_throttled_username_logs_once_per_window_whatever_the_client() {
-    // The damping was keyed on the client address, so a username
-    // throttled by attempts from many addresses logged a row for each.
+    // Keyed on the bucket, not the client: one row, not one per address.
     let user = "damped-admin";
     let db = crate::test_support::in_memory_pool().await;
     crate::models::user::create_user(&db, user, "correct-horse-1")
@@ -517,8 +493,7 @@ async fn a_first_login_from_a_browser_sets_the_device_cookie() {
 
 #[tokio::test]
 async fn a_stale_radarr_key_does_not_throttle_sonarr_calls() {
-    // Seerr calls both shims from one address, and they shared one
-    // `key:<ip>` bucket.
+    // Seerr calls both shims from one address: one bucket per shim.
     use tower::ServiceExt;
     let db = crate::test_support::in_memory_pool().await;
     let cfg = crate::models::config::Config {
@@ -674,10 +649,8 @@ fn a_full_class_drops_expired_buckets_before_evicting_a_live_one() {
     assert!((2..MAX_API_KEY_BUCKETS).all(|i| holds(&mut buckets, &wrong_key(i))));
 }
 
-/// o18: setup stores the name trimmed, and the login looked it up as
-/// typed and by exact case. A phone's keyboard adds a space after a
-/// completed word and capitalizes the first letter, so the right
-/// password was refused, and each try counted against the throttle.
+/// A phone keyboard adds a trailing space and capitalizes the first
+/// letter; the login reads the name trimmed and ignoring case.
 #[tokio::test]
 async fn login_takes_the_name_with_a_trailing_space_or_other_capitals() {
     let db = crate::test_support::in_memory_pool().await;
@@ -705,10 +678,8 @@ async fn login_takes_the_name_with_a_trailing_space_or_other_capitals() {
     assert_eq!(res.status(), axum::http::StatusCode::OK);
 }
 
-/// o18: the device cookie was set once, for 400 days. Later logins
-/// restarted the 400 days in the table and sent no cookie, so the
-/// browser dropped it 400 days after the first login however often it
-/// signed in, and was a stranger to the throttle again.
+/// Every login re-sends the device cookie, or the browser drops it 400
+/// days after the first login however often it signs in.
 #[tokio::test]
 async fn a_known_device_gets_its_cookie_again_on_login() {
     let user = "returning-admin";

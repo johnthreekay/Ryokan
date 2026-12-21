@@ -1,8 +1,7 @@
-//! The library's entry points in the app shell: the top bar's search
-//! dropdown (`GET /shell/search`) and the Add New page
-//! (`GET /library/add`), which the dropdown's "Search for ..." row opens
-//! with the query already filled in. Sonarr's header search works the
-//! same way: series you have first, then a way to add one you don't.
+//! The top bar's search dropdown (`GET /shell/search`) and the Add New
+//! page (`GET /library/add`), which the dropdown's last row opens with the
+//! query filled in. Library series first, then a way to add one, as in
+//! Sonarr's header search.
 
 use askama::Template;
 use axum::extract::{Query, State};
@@ -14,18 +13,14 @@ use crate::models::{config, series};
 
 use super::reconcile::populate_series_cover_urls;
 
-/// Rows the dropdown lists under "In library". It is a way to jump
-/// to one series, not a second library page: the box's own Enter still
-/// opens the library filtered by the same text, with every match.
+/// Rows the dropdown lists under "In library". Enter in the box opens the
+/// library filtered by the same text, with every match.
 const MAX_MATCHES: usize = 8;
 
-/// Whether `needle` (already trimmed and lowercased) is in one of the
-/// series' titles: the three languages, and the stored `title`, which
-/// is all a row has when its provider gave one title and no language
-/// for it (the dropdown and the card both fall back to it for display,
-/// so a series shown under that name has to be findable by it). The
-/// library page's `?search=` and the dropdown share this, so the two
-/// never disagree about what matches.
+/// Whether `needle` (trimmed, lowercased) is in one of the series' titles:
+/// the three languages and the stored `title`, which a row from a provider
+/// with one unlabeled title shows. The library page's `?search=` shares
+/// this, so the two agree on what matches.
 pub(crate) fn title_matches(s: &series::Series, needle: &str) -> bool {
     s.title_english.to_lowercase().contains(needle)
         || s.title_romaji.to_lowercase().contains(needle)
@@ -50,19 +45,16 @@ fn match_rank(s: &series::Series, needle: &str) -> u8 {
 
 #[derive(Debug, Deserialize)]
 pub struct ShellSearchQuery {
-    /// The search box's text. Named after the box (`name="search"`),
-    /// which is also the library page's parameter, so the same form
-    /// works as a plain GET with scripts off.
+    /// The box's text. `search` is also the library page's parameter, so
+    /// the form works as a plain GET with scripts off.
     #[serde(default)]
     pub search: String,
 }
 
-/// One "Existing series" row. The page picks a title language in the
-/// browser (`html[data-title-language]`), so every language's line is
-/// rendered and CSS shows one: `english` / `romaji` / `native` are the
-/// first line with the library card's fallbacks, and `alt_*` the second
-/// line shown beside it, which is another of the series' titles or
-/// empty when there is none that differs.
+/// One "Existing series" row. CSS picks the title language
+/// (`html[data-title-language]`), so every language is rendered:
+/// `english` / `romaji` / `native` are the first line with the library
+/// card's fallbacks, `alt_*` a differing second title or empty.
 #[derive(Debug, PartialEq)]
 struct SearchMatch {
     id: i64,
@@ -120,11 +112,9 @@ struct SearchResultsPartial {
     matches: Vec<SearchMatch>,
 }
 
-/// `GET /shell/search?search=<text>`: the dropdown under the top bar's
-/// search box. Blank text answers with an empty body, which the page
-/// shows as no dropdown at all. Anything else lists the library's
-/// matches and always ends with the row that opens Add New for the
-/// same text.
+/// `GET /shell/search?search=<text>`: the top bar's dropdown. Blank text
+/// answers an empty body (no dropdown); otherwise the library's matches,
+/// then the row that opens Add New for the same text.
 pub async fn search(
     State(state): State<AppState>,
     Query(q): Query<ShellSearchQuery>,
@@ -136,10 +126,8 @@ pub async fn search(
     let needle = query.to_lowercase();
     let mut library = series::get_all(&state.db).await.unwrap_or_default();
     library.retain(|s| title_matches(s, &needle));
-    // Best match first, then the library's own order (newest added):
-    // with more matches than rows, a title that is the text, or starts
-    // with it, must not be the one cut off behind eight newer series
-    // that merely contain it.
+    // Best match first, then newest added, so an exact or prefix match
+    // isn't cut off behind newer series that merely contain the text.
     library.sort_by_key(|s| match_rank(s, &needle));
     library.truncate(MAX_MATCHES);
     populate_series_cover_urls(
@@ -161,10 +149,9 @@ pub struct AddPageQuery {
     /// Text to search for as the page opens (`/library/add?q=toaru`).
     #[serde(default)]
     pub q: String,
-    /// `mal` when the search is to ask MyAnimeList; anything else is
-    /// AniList. The page keeps both in its address as the box and the
-    /// source buttons change (add_series.js), so a refresh, Back or a
-    /// shared link shows the same results.
+    /// `mal` to ask MyAnimeList; anything else is AniList. The page keeps
+    /// both in its address, so a refresh, Back or a link shows the same
+    /// results.
     #[serde(default)]
     pub source: String,
 }
@@ -181,9 +168,7 @@ struct AddTemplate {
     monitor_choices: Vec<crate::models::monitoring::MonitorChoice>,
 }
 
-/// `GET /library/add`: the Add New page, a sub-page of Library. It is
-/// the Add Series dialog's search as a page of its own, so a search has
-/// a URL: a refresh repeats it and Back leaves it.
+/// `GET /library/add`: the Add New page, a sub-page of Library.
 pub async fn add_page(
     State(state): State<AppState>,
     Query(q): Query<AddPageQuery>,
@@ -195,8 +180,7 @@ pub async fn add_page(
         .map(|c| c.title_language)
         .unwrap_or_else(|| "english".to_string());
     let template = AddTemplate {
-        // Its own `page` value: base.html lists it under Library and
-        // marks the entry active from this.
+        // base.html marks the sidebar entry active from this.
         page: "library_add".to_string(),
         title_language,
         query: q.q.trim().to_string(),
@@ -413,9 +397,8 @@ mod tests {
 
     #[tokio::test]
     async fn add_page_is_drawn_for_the_source_in_its_address() {
-        // `?source=mal` is what the page writes while MyAnimeList is
-        // the source, so a refresh has to come back drawn that way and
-        // not flash AniList until the script has run.
+        // A refresh with `?source=mal` is drawn for MyAnimeList, not
+        // AniList until the script runs.
         for (source, mal) in [
             ("mal", true),
             (" MAL ", true),

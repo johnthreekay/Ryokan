@@ -1,10 +1,7 @@
 //! The within-sweep bucket (`logical_bucket_key`) and its winner
-//! (`compare_candidates`): a `v1` and its `v2` deliver the same logical
-//! item, so they share a bucket and one feed window listing both grabs
-//! one, the later revision at equal score. The history
-//! (`CanonicalHistory`) keeps the revision per release, so a `v2` that
-//! arrives after the `v1` was grabbed is not swallowed as already
-//! grabbed, and the `v1` is still there for the queue check.
+//! (`compare_candidates`): a `v1` and its `v2` share a bucket, the later
+//! revision winning at equal score. `CanonicalHistory` keeps the revision
+//! per release, so a later `v2` is not swallowed as already grabbed.
 
 use super::super::*;
 use crate::services::source::{DecisionRule, Resolution, Source};
@@ -101,9 +98,8 @@ fn a_v1_and_its_v2_share_a_bucket_and_the_v2_wins_at_equal_score() {
     // Score still comes first: a better-scored v1 beats the v2.
     let better_v1 = candidate("[Group] Test Series - 05 (1080p)", 200);
     assert_eq!(compare_candidates(&better_v1, &v2), Ordering::Greater);
-    // The history keeps them apart, so a later v2 is not "already
-    // grabbed" once the v1 is in the history, and it still finds the
-    // v1 for the queue check.
+    // The history keeps them apart: a later v2 is not "already grabbed",
+    // and the v1 is still there for the queue check.
     let mut history = CanonicalHistory::default();
     history.insert(&v1.found, &v1.item.title);
     assert!(history.contains(&v1.found, 1));

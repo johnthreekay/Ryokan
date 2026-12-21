@@ -1,9 +1,6 @@
-//! Sonarr shim response-shape snapshots. Seerr depends on the
-//! exact JSON structure of every response — a silently-dropped
-//! field or renamed key breaks its indexer detection and the only
-//! signal is "indexer offline" in Seerr's UI. `insta` snapshots
-//! pin the full shape; `cargo insta review` is the explicit
-//! update path when we intentionally change the schema.
+//! Snapshots of the Sonarr shim's responses. Seerr depends on their
+//! exact shape, and a dropped or renamed field shows only as "indexer
+//! offline" there. `cargo insta review` updates them on purpose.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -43,8 +40,6 @@ async fn system_status_shape_matches_seerr_expectations() {
     let state = build_test_app_state(db, None);
     let app = sonarr_router(state);
     let body = get_json(app, "/api/v3/system/status").await;
-    // Full snapshot — every field matters for Seerr's validator.
-    // Any drift lands as a snapshot diff in review.
     insta::assert_json_snapshot!("sonarr_system_status", body);
 }
 
@@ -55,19 +50,15 @@ async fn system_status_reports_app_name_sonarr() {
     let state = build_test_app_state(db, None);
     let app = sonarr_router(state);
     let body = get_json(app, "/api/v3/system/status").await;
-    // `appName` is the field Seerr uses for the indicator pill in
-    // its UI. Pinning here so a rename of the shim doesn't silently
-    // break the UX.
+    // Seerr's status pill shows `appName`.
     assert_eq!(body["appName"], "Ryokan");
 }
 
 #[tokio::test]
 async fn system_status_reports_linux_os_for_seerr_path_separator() {
-    // Seerr picks the path separator for `rootFolderPath` validation
-    // from `osName` — if we reported "Windows" here, Seerr would
-    // backslash-split linux paths and every rootfolder check would
-    // fail. The shim returns "linux" as a fixed string because
-    // Docker bind-mounts behave like linux paths regardless of host.
+    // Seerr picks the path separator from `osName`; "Windows" would make
+    // it split Linux paths with backslashes and fail every root folder.
+    // Fixed at "linux": Docker paths are Linux paths whatever the host.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
@@ -95,8 +86,7 @@ async fn quality_profile_list_snapshot() {
 
 #[tokio::test]
 async fn root_folder_uses_default_path_when_media_root_unset() {
-    // `rootFolders` reads `config.media_root`; on a fresh config
-    // that field is empty and the shim substitutes `/media`.
+    // An empty media root reports `/media`.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
@@ -152,8 +142,8 @@ async fn tag_list_returns_empty_array() {
 
 #[tokio::test]
 async fn download_client_returns_empty_when_no_client_configured() {
-    // No client in `state.download_client` → the shim returns an
-    // empty list (Sonarr's behavior for an unset client slot).
+    // No default client: an empty list, as Sonarr answers for an unset
+    // slot.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);

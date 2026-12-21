@@ -1,6 +1,5 @@
-//! `list_scoped` wire shape: `core.get_torrents_status` with a
-//! `{label: ...}` filter, response keyed by infohash, defensive
-//! injection when Deluge omits the inner `hash` field.
+//! `list_scoped`: `core.get_torrents_status` with a label filter, the
+//! answer keyed by infohash.
 
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
@@ -33,10 +32,7 @@ fn torrent_dict(include_inner_hash: bool) -> serde_json::Value {
 
 #[tokio::test]
 async fn list_scoped_sends_label_filter_to_get_torrents_status() {
-    // The `{"label": "ryokan-test"}` filter is load-bearing — it's
-    // the server-side partition that scopes the listing to
-    // Ryokan-owned torrents. A missing filter would return every
-    // torrent on the daemon, which Ryokan would then try to import.
+    // Without the label filter every torrent on the daemon is listed.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/json"))
@@ -64,8 +60,7 @@ async fn list_scoped_parses_torrent_fields() {
     assert_eq!(items[0].hash, "aabbcc0011223344");
     assert_eq!(items[0].name, "Test Release");
     assert_eq!(items[0].size, 1_000_000_000);
-    // Deluge's progress field is 0..100, not 0..1 — normalized to
-    // 0..1 by the conversion. Pin the normalization.
+    // Deluge's 0 to 100 becomes a fraction.
     assert!(
         items[0].progress > 0.49 && items[0].progress < 0.51,
         "progress should be normalized 0..1, got {}",
@@ -76,11 +71,8 @@ async fn list_scoped_parses_torrent_fields() {
 
 #[tokio::test]
 async fn list_scoped_injects_key_when_inner_hash_is_empty() {
-    // Defensive branch: Deluge's status dict may omit `hash` in
-    // future fork builds or when a reduced key set is requested.
-    // The outer dict key carries the infohash; the impl injects it
-    // into the inner struct so post-processing's grab→torrent
-    // match via by_hash doesn't silently break.
+    // A status without `hash` takes the dict key, or post-processing
+    // can't match the grab.
     let (server, client) = new_fixture().await;
     install_rpc(&server, "core.get_torrents_status", torrent_dict(false)).await;
     let items = client.list_scoped().await.expect("list_scoped");
@@ -149,8 +141,8 @@ async fn list_scoped_maps_deluge_states_to_normalized_enum() {
         by_hash[&"hash2".to_string()].is_complete(),
         "Seeding should be complete"
     );
-    // Deluge's Error is a warning (Sonarr never fails a Deluge item):
-    // post-processing waits rather than blocklisting and deleting.
+    // Deluge's Error is a warning, as in Sonarr: post-processing waits
+    // rather than blocklisting and deleting.
     assert_eq!(
         by_hash[&"hash3".to_string()],
         DownloadItemState::Warning,
@@ -169,8 +161,7 @@ async fn list_scoped_empty_dict_returns_empty_vec() {
 
 #[tokio::test]
 async fn list_scoped_reports_seeding_done_from_the_ratio_stop_keys() {
-    // Issue #228: `core.get_torrents_status` with an empty key list
-    // returns every key, including `stop_at_ratio`, `stop_ratio`, and
+    // The empty key list brings `stop_at_ratio`, `stop_ratio` and
     // `ratio`, which decide `seeding_done`.
     let (server, client) = new_fixture().await;
     install_rpc(

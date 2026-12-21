@@ -1,39 +1,19 @@
-// The indexer Edit-card -> modal flow. That flow is JS-driven
-// (`openIndexerEditModal` calls `htmx.ajax`), so the browser layer adds
-// value: a typo in the JS, a missing data attribute on the card, or htmx
-// itself failing to load would all break this in production but pass at
-// the handler layer.
-//
-// The two non-JS-interactive checks that were here (indexer Test
-// endpoint HX-Trigger header + DC add-form data-first-* attributes)
-// moved to `tests/htmx_settings_modal_handlers.rs` since they validate
-// server-rendered output and don't benefit from a real browser. The
-// browser variants were observably flaky against geckodriver (in-page
-// `fetch` and `goto`-then-`source` both intermittently returned empty
-// bodies under parallel test execution); the handler-direct variant is
-// deterministic.
+// The Settings dialogs whose forms are fetched and rewired by script
+// (`openIndexerEditModal` calls `htmx.ajax`): a JS typo or a missing data
+// attribute breaks them while handler tests pass. Checks of server-rendered
+// output alone belong in `tests/htmx_settings_modal_handlers.rs`.
 
 import { test, expect, exec, assertHtmxLoaded } from './harness.js';
 
-// Clicking the Edit button on an indexer card fires an
-// `hx-get="/settings/indexers/{id}/edit-form"` that swaps the modal
-// body. The handler must return a populated form (Name, URL, API Key,
-// Priority, etc.) bound to the row's existing values, not a blank
-// shell. Pin the wire shape so a regex-replace refactor of the partial
-// doesn't silently nullify the populated values.
+// Clicking an indexer card loads its edit form into the modal, filled with
+// the row's values rather than a blank shell.
 test('indexer_edit_modal_loads_populated_form', async ({ app, page }) => {
   const indexerId = await app.seed('indexer', { name: 'Test Indexer Alpha', api_key: 'k' });
 
   await page.goto('/settings?tab=indexers');
-  // The Rust original computed this and threw the result away
-  // (`let _ =`). Enforced here: the card click below goes through
-  // `htmx.ajax`, so the test cannot pass without htmx anyway.
   await assertHtmxLoaded(page);
 
-  // Click the indexer card body: the whole card is a click target
-  // (`role="button"` on the body div with `data-indexer-id`), and
-  // `openIndexerEditModal` fetches the edit-form partial via `htmx.ajax`
-  // into `#indexer-modal-body`.
+  // The whole card body is the click target (`data-indexer-id`).
   const cardBody = page.locator(`[data-indexer-id="${indexerId}"]`).first();
   await cardBody.waitFor({ state: 'attached', timeout: 5000 });
   await cardBody.click();
@@ -48,37 +28,17 @@ test('indexer_edit_modal_loads_populated_form', async ({ app, page }) => {
   ).toBe('Test Indexer Alpha');
 });
 
-// A stale-id edit-form fetch must render the inline modal-error
-// partial, NOT silently leave the modal body unchanged. Pins the
-// browser-side observable behavior of the "always-200 with error
-// rendered inline" pattern shipped in PR `0b1757c`.
-//
-// Why browser-driven: handler-level tests (in
-// `tests/htmx_settings_modal_handlers.rs`) already pin the response
-// wire shape (200 + error string in body). The browser test adds value
-// by verifying that:
-//   1. the JS-driven `htmx.ajax()` call from `openIndexerEditModal`
-//      actually swaps the response into `#indexer-modal-body` (htmx 2.x's
-//      default policy skips the swap on non-2xx: a future regression that
-//      puts the handler back to 404 would surface here as "modal body
-//      unchanged" while the handler test passes if it checks only the
-//      wire shape on 200).
-//   2. the swap target id (`#indexer-modal-body`) actually exists in the
-//      rendered settings page; a typo in either side would break the
-//      test deterministically.
+// A stale id's edit form answers 200 with an inline error, and the
+// `htmx.ajax` call actually swaps it into `#indexer-modal-body` instead of
+// leaving the modal unchanged. The handler tests pin the response; this
+// pins the swap and the target id.
 test('indexer_edit_modal_stale_id_renders_error_partial', async ({ app, page }) => {
-  // Seed a real indexer so the page has something to render; the
-  // stale-id modal trigger uses a hardcoded 99999 below.
   await app.seed('indexer', { name: 'Real Indexer', api_key: 'k' });
 
   await page.goto('/settings?tab=indexers');
-  // Enforced, as above.
   await assertHtmxLoaded(page);
 
-  // Bypass the card click and JS-trigger the edit-modal opener directly
-  // with a known-stale id (99999). Functionally equivalent to the user
-  // clicking Edit on a card that was deleted in another tab before their
-  // click landed: the row no longer exists.
+  // As if the card was deleted in another tab before the click landed.
   const opened = await exec(
     page,
     `
@@ -94,15 +54,9 @@ test('indexer_edit_modal_stale_id_renders_error_partial', async ({ app, page }) 
     `openIndexerEditModal entry-point must exist; got: ${JSON.stringify(opened)}`,
   ).toBe(true);
 
-  // Wait for the modal body to populate with the error partial. The
-  // error blurb's copy comes from the handler in
-  // `src/handlers/settings/indexers.rs`; the first sentence is the
-  // load-bearing user-visible string we pin.
   const modalBody = page.locator('#indexer-modal-body');
   await modalBody.waitFor({ state: 'attached', timeout: 5000 });
-  // Poll the body's text until the error blurb arrives: the htmx.ajax()
-  // round trip is async and the test must not race against it. The
-  // original polled 20 times, 100 ms apart.
+  // The htmx.ajax round trip is async: poll, don't read once.
   await expect
     .poll(() => modalBody.innerText().catch(() => ''), {
       timeout: 2000,
@@ -114,15 +68,10 @@ test('indexer_edit_modal_stale_id_renders_error_partial', async ({ app, page }) 
     .toContain('no longer exists');
 });
 
-// The Download Client dropdown in the indexer form offers only clients
-// of the indexer's protocol: a newznab indexer cannot be pinned to a
-// torrent client. The handler refuses a mismatch on save anyway; the
-// filter in settings.js is there so the doomed option cannot be picked.
-//
-// It has to be wired when the form arrives in the dialog, since the
-// form is fetched on demand. It used to be wired once at page load, to
-// forms that were no longer on the page, and so did nothing at all,
-// with no error anywhere. Only a browser shows whether it runs.
+// The indexer form's Download Client dropdown offers only clients of the
+// indexer's protocol (the handler also refuses a mismatch on save). The
+// filter must be wired when the fetched form arrives, not at page load,
+// where it silently binds to nothing.
 test('indexer_form_offers_only_clients_of_its_protocol', async ({ app, page }) => {
   const clientId = await app.seed('download_client', { name: 'Torrent Box', is_default: true });
 
@@ -136,8 +85,7 @@ test('indexer_form_offers_only_clients_of_its_protocol', async ({ app, page }) =
   await kind.waitFor({ state: 'attached', timeout: 5000 });
   const state = () => option.evaluate((el) => ({ disabled: el.disabled, hidden: el.hidden }));
 
-  // A torznab indexer (the form's default kind) can use the torrent
-  // client, and pin to it.
+  // Torznab (the default kind) can pin to the torrent client.
   await expect(kind).toHaveValue('torznab');
   expect(await state(), 'a torrent client is offered to a torznab indexer').toEqual({
     disabled: false,
@@ -145,8 +93,7 @@ test('indexer_form_offers_only_clients_of_its_protocol', async ({ app, page }) =
   });
   await clients.selectOption(String(clientId));
 
-  // Switch to newznab: the torrent client is no longer offered, and
-  // the pin to it falls back to the default.
+  // Newznab: the torrent client is gone and the pin falls back to default.
   await kind.selectOption('newznab');
   expect(await state(), 'a torrent client is not offered to a newznab indexer').toEqual({
     disabled: true,
@@ -162,14 +109,10 @@ test('indexer_form_offers_only_clients_of_its_protocol', async ({ app, page }) =
   });
 });
 
-// The download client form changes shape with its Kind: SABnzbd takes
-// an API key and no username, Deluge a password and no username, and
-// the names and hints of the fields follow. The form arrives rendered
-// for its kind; when the user picks another one, settings.js rewrites
-// it from `data-` attributes the server put on the picked option.
-// There is one copy of that text, in the handler. The script used to
-// hold a second one, so the handler tests cannot show that the two
-// agree on screen; this does.
+// The download client form changes shape with its Kind (SABnzbd: API key,
+// no username; Deluge: password, no username). On a Kind change
+// settings.js rewrites labels and hints from `data-` attributes on the
+// picked option; the handler holds the only copy of that text.
 test('download_client_form_follows_its_kind', async ({ page }) => {
   await page.goto('/settings?tab=downloads');
   await assertHtmxLoaded(page);
@@ -187,24 +130,20 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(secretLabel).toHaveText('Password');
   await expect(secret).toHaveAttribute('type', 'password');
   await expect(username).toBeVisible();
-  // No torrent client reports a download as failed, so the box for it
-  // is SABnzbd's alone. It is ticked all the same, and saved so.
+  // Only SABnzbd reports failed downloads, so the box shows for it alone,
+  // but it stays ticked and is saved so.
   const removeFailed = form.locator('input[name="remove_failed"]');
   await expect(removeFailed).toBeHidden();
   await expect(removeFailed).toBeChecked();
   await expect(form.locator('[data-dc-label-label]')).toHaveText('Category');
-  // A field whose name says it all has no line under it: qBittorrent's
-  // URL and password have nothing to add, and an empty hint takes no
-  // room (it used to be a sentence under every field).
-  // (`display`, since an empty inline element counts as hidden to
-  // Playwright whatever the stylesheet says.)
+  // An empty hint takes no room. Checked by `display`: Playwright counts
+  // an empty inline element as hidden whatever the stylesheet says.
   await expect(form.locator('[data-dc-url-hint]')).toHaveCSS('display', 'none');
   await expect(form.locator('[data-dc-password-hint]')).toHaveCSS('display', 'none');
   await expect(form.locator('[data-dc-label-hint]')).toContainText('every torrent in qBittorrent');
 
-  // SABnzbd: the secret is an API key, typed in the open, and there is
-  // no username. The words come from the option, so "undefined" here
-  // would mean an attribute the script reads is not being rendered.
+  // SABnzbd: an API key typed in the open, no username. "undefined"
+  // here means an attribute the script reads is not rendered.
   await kind.selectOption('sabnzbd');
   await expect(secretLabel).toHaveText('API key');
   await expect(secret).toHaveAttribute('type', 'text');
@@ -234,12 +173,9 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(form).not.toContainText('undefined');
 });
 
-// These dialogs are rows, as a Settings card is: the name with its
-// description under it at the left, the control at the right, one
-// shape for a field and a tick box alike. They were a caption over a
-// full-width field, two side by side where they were short, then tick
-// box rows. A phone's sheet has no room beside a field, so there the
-// name goes over it.
+// These dialogs use Settings card rows: name and description left, control
+// right, for fields and tick boxes alike. On a phone the name goes over
+// the field.
 test('provider_dialogs_are_rows', async ({ page }) => {
   const rows = () =>
     page.evaluate(() => {
@@ -298,10 +234,9 @@ test('provider_dialogs_are_rows', async ({ page }) => {
   expect(narrow.ticks.every((t) => t.beside), 'a tick box stays beside its name').toBe(true);
 });
 
-// The same for the indexer form's two types: the API key's hint says
-// where each keeps its key, the URL placeholder follows, and what only
-// means something for a torrent (seeders, how long to seed, a private
-// tracker) is shown for torznab alone.
+// The indexer form by type: the API key hint and URL placeholder follow
+// it, and torrent-only fields (seeders, seed time, private tracker) show
+// for torznab alone.
 test('indexer_form_copy_follows_its_kind', async ({ page }) => {
   await page.goto('/settings?tab=indexers');
   await assertHtmxLoaded(page);

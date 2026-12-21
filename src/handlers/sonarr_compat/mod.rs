@@ -1,6 +1,4 @@
-//! Sonarr v3 API compatibility layer for Seerr integration.
-//!
-//! Split per Phase 4: types / system / series / helpers submodules.
+//! Sonarr v3 API compatibility layer for Seerr.
 
 use axum::{extract::State, http::Request, middleware::Next, response::Response};
 
@@ -23,10 +21,7 @@ pub use system::{
 
 // ── Authentication middleware ──────────────────────────────────────────────
 
-/// Thin wrapper over [`crate::handlers::arr_auth::check_api_key`] that pins
-/// the config-field selector to the Sonarr slots. The shared helper carries
-/// the rationale for the 503/401 split, percent-decoding, and constant-time
-/// compare.
+/// [`crate::handlers::arr_auth::check_api_key`] against the Sonarr key.
 pub async fn require_api_key(
     State(state): State<AppState>,
     req: Request<axum::body::Body>,

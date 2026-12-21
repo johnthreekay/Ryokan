@@ -1,8 +1,6 @@
 {% import "ui.html" as ui %}
-{# The dialog's body for editing an indexer. Returned by `GET
-   /settings/indexers/{id}/edit-form` into `#indexer-modal-body` when
-   a card is pressed. add_form_body.html with the row's values, and a
-   hidden `id` so the save is an update. #}
+{# The Edit indexer dialog's body (`GET /settings/indexers/{id}/edit-form`):
+   add_form_body.html with the row's values and a hidden `id`. #}
 <form method="post" action="/settings/indexers/upsert"
       class="dc-modal-form"
       hx-post="/settings/indexers/upsert"
@@ -16,8 +14,8 @@
         </div>
         <div class="form-group">
             <label for="indexer-edit-kind-{{ row.id }}">Type</label>
-            {# `data-indexer-kind-select` is how settings.js finds the
-               list in either form. #}
+            {# `data-indexer-kind-select` is how settings.js finds the list in
+               either form. #}
             <select id="indexer-edit-kind-{{ row.id }}" name="kind" data-indexer-kind-select>
                 {%- let indexer_selected_kind = row.kind.as_str() %}
                 {% include "partials/settings/indexers/kind_options.html" %}
@@ -29,8 +27,7 @@
         </div>
         <div class="form-group">
             <label for="indexer-edit-key-{{ row.id }}">API key</label>
-            {# Write-only once saved (`handlers::secret_field`), like a
-               download client's password. #}
+            {# Write-only once saved (`handlers::secret_field`). #}
             <div class="field-with-actions">
                 <input id="indexer-edit-key-{{ row.id }}" type="password" name="api_key" autocomplete="new-password" placeholder="{% if !row.api_key.is_empty() %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% endif %}">
                 {% if !row.api_key.is_empty() %}
@@ -47,8 +44,8 @@
             <input id="indexer-edit-categories-{{ row.id }}" type="text" name="categories" value="{{ row.categories }}" placeholder="automatic" data-indexer-categories-input>
             <span class="form-hint">Comma separated ids. Blank asks for what each series needs.</span>
             {% if !reported_categories.is_empty() %}
-            {# What the indexer's capabilities list, folded away; a chip
-               puts its id in the field or takes it out (settings.js). #}
+            {# The categories the indexer's capabilities list, folded away; a
+               chip puts its id in the field or takes it out (settings.js). #}
             <details class="cat-report">
                 <summary>What this indexer offers ({{ reported_categories.len() }})</summary>
                 <div class="cat-chips">
@@ -62,8 +59,8 @@
         <div class="form-group">
             <label for="indexer-edit-dc-{{ row.id }}">Download client</label>
             {# Only clients of the indexer's protocol can be picked
-               (`data-protocol`; `applyIndexerProtocolFilter`,
-               settings.js). The handler refuses any other. #}
+               (`applyIndexerProtocolFilter`, settings.js); the handler refuses
+               any other. #}
             <select id="indexer-edit-dc-{{ row.id }}" name="download_client_id">
                 <option value="">Default</option>
                 {% for dc in download_clients %}
@@ -106,14 +103,13 @@
             <input id="indexer-edit-timeout-{{ row.id }}" type="number" name="request_timeout_secs" value="{% if let Some(secs) = row.request_timeout_secs %}{{ secs }}{% endif %}" min="1" max="600" placeholder="30">
             <span class="form-hint"></span>
         </div>
-        {# There is no Enabled box (an indexer is turned off by
-           deleting it); the field is still posted, so a save keeps
-           the row on. #}
+        {# No Enabled box (an indexer is turned off by deleting it); the field
+           still posts so a save keeps the row on. #}
         <input type="hidden" name="enabled" value="on">
     </div>
     <div class="modal-footer">
-        {# Test sends the row's id with the fields, so a saved key
-           need not be typed again. #}
+        {# Test sends the row's id with the fields, so a saved key need not be
+           typed again. #}
         <button type="button" class="btn btn-secondary"
                 hx-post="/api/indexers/test"
                 hx-include="closest form"

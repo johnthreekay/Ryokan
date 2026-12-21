@@ -1,9 +1,5 @@
 //! Custom Format CRUD, import/export, and bundled-defaults handlers.
-//!
-//! Split out of `handlers::settings::mod` because CF-specific code dominated
-//! ~1200 of the 2400 lines there. The surface is re-exported from the parent
-//! `mod.rs` so `handlers::settings::settings_custom_formats_*` still resolves
-//! for main.rs router wiring and utoipa.
+//! Re-exported from `handlers::settings` for the router and utoipa.
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,19 +26,16 @@ use super::build_settings_template;
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct CustomFormatUpsertForm {
-    /// `None` = create a new row; `Some(n)` = update existing row `n`.
-    /// Hidden input on the edit form prefill.
+    /// `None` creates a row; `Some(n)` updates row `n`.
     id: Option<i64>,
-    /// The editor no longer asks for a name: a format's name is its
-    /// JSON's own `name`, which is the one scoring, export and import
-    /// already went by. A separate field could only disagree with it
-    /// (cards showed one name, score breakdowns the other). A caller
-    /// that still posts one is taken at its word.
+    /// A format's name is its JSON's own `name`, which scoring, export and
+    /// import go by, so the editor doesn't ask for one. A caller that still
+    /// posts one is taken at its word.
     #[serde(default)]
     name: Option<String>,
     score: i32,
-    /// As for `name`: read from the JSON's `trash_id` when not posted,
-    /// and an update with neither keeps the stored one.
+    /// As for `name`: read from the JSON's `trash_id` when not posted, and an
+    /// update with neither keeps the stored one.
     #[serde(default)]
     trash_id: Option<String>,
     json: String,
@@ -55,55 +48,41 @@ pub struct CustomFormatDeleteForm {
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct CustomFormatImportForm {
-    /// Pasted Sonarr v4 CF JSON export — either a single CF object or
-    /// an array of them. Each entry compiles through the same
-    /// `compile_from_json` path as the create form; failures are
-    /// counted and reported but don't abort the whole import.
+    /// A pasted Sonarr v4 CF JSON export, one object or an array. A failing
+    /// entry is counted and reported without aborting the import.
     payload: String,
 }
 
-/// Form for the import-resolve step. Carries the original payload
-/// verbatim (echoed from a hidden field) plus two parallel lists of
-/// actions and rename targets, each keyed by the collision's entry
-/// index inside the parsed payload.
+/// The import-resolve step: the original payload (echoed from a hidden
+/// field) plus the per-collision decisions, keyed by entry index.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct CustomFormatImportResolveForm {
     payload: String,
-    /// One entry per collision: `"<index>:<action>"` where action is
-    /// `skip`, `overwrite`, or `rename`. Serialized as a newline-
-    /// delimited string to avoid the axum Form-extractor's complicated
-    /// multi-value handling. Filled by the page's script from the
-    /// radios below; empty when the form is posted without it.
+    /// One line per collision, `"<index>:<action>"`, action `skip`,
+    /// `overwrite` or `rename`. Newline-delimited to keep clear of the Form
+    /// extractor's multi-value handling. Filled by the page's script from the
+    /// radios; empty when posted without it.
     #[serde(default)]
     decisions: String,
-    /// One entry per rename collision: `"<index>:<new_name>"`. Only
-    /// read when the corresponding `decisions` line has action `rename`.
-    /// Also newline-delimited.
+    /// One line per rename, `"<index>:<new_name>"`, read only for a `rename`
+    /// decision.
     #[serde(default)]
     renames: String,
-    /// The review table's own fields, as a plain form post sends them:
-    /// `cf_action_<index>` (the radio: `skip` / `overwrite` / `rename`)
-    /// and `cf_rename_<index>` (the new name).
+    /// The review table's own fields as a plain form post sends them:
+    /// `cf_action_<index>` (the radio) and `cf_rename_<index>`.
     #[serde(flatten)]
     #[schema(value_type = Object)]
     fields: HashMap<String, String>,
 }
 
-/// Query parameters for the CF export endpoint. `mode` selects between
-/// the default Ryokan-compatible export (keeps `Ryokan.`-namespaced
-/// specs verbatim) and the Sonarr-safe variant (drops entire CFs that
-/// contain any Ryokan-only spec so the file imports cleanly into a
-/// vanilla Sonarr v4 instance). See plan §5.7.5.
+/// Query parameters for the CF export.
 #[derive(Deserialize)]
 pub struct CfExportQuery {
-    /// `"sonarr-safe"` triggers the Sonarr-safe branch; anything else
-    /// (or absent) falls through to the default Ryokan-compatible mode.
+    /// `sonarr-safe` drops every CF holding a Ryokan-only spec, so the file
+    /// imports into a vanilla Sonarr v4. Anything else keeps them.
     mode: Option<String>,
-    /// Comma-separated row IDs to include. `None` or empty string =
-    /// export all rows (backwards-compatible with curl-based scripts
-    /// that just call `/settings/custom-formats/export`). Non-numeric
-    /// tokens are skipped silently. #11.4 — the UI populates this
-    /// from the per-CF checkbox list; unchecked CFs drop out here.
+    /// Comma-separated row ids to include. Absent or empty exports every row
+    /// (scripts call the bare URL). Non-numeric tokens are skipped.
     ids: Option<String>,
 }
 
@@ -111,18 +90,15 @@ pub struct CfExportQuery {
 // View types shared with SettingsTemplate (rendered by the CF tab)
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Per-collision entry shown on the import review block. `index` is
-/// the position of the CF inside the parsed payload so the resolve
-/// handler can find the right entry after re-parsing the payload.
+/// One collision on the import review. `index` is the CF's position in
+/// the parsed payload.
 pub struct ImportCollision {
     pub index: usize,
     pub name: String,
 }
 
-/// One row of the import preview panel (#11.3). Status is one of
-/// `"new"` / `"collision"` / `"invalid"`; `error` is populated for the
-/// `"invalid"` case so the UI can surface the parse reason inline.
-/// `specs_count` renders as "N specs" next to the name.
+/// One row of the import preview. `status` is `"new"`, `"collision"` or
+/// `"invalid"`; `error` holds the parse reason for `"invalid"`.
 pub struct ImportPreviewEntry {
     pub name: String,
     pub score: i32,
@@ -131,10 +107,9 @@ pub struct ImportPreviewEntry {
     pub error: Option<String>,
 }
 
-/// View model for the import review block. Holds the original payload
-/// (echoed back into a hidden field so the resolve handler can re-parse
-/// it) plus the full entries list (for the preview panel) and the
-/// collisions subset (for the resolve form).
+/// The import review: the original payload (echoed into a hidden field
+/// for the resolve step), every entry for the preview, and the
+/// collisions for the resolve form.
 pub struct ImportReviewView {
     pub payload: String,
     pub collisions: Vec<ImportCollision>,
@@ -142,10 +117,8 @@ pub struct ImportReviewView {
     pub has_invalid: bool,
 }
 
-/// Per-import decision on a name collision (plan §6.2). Derived from
-/// the review form's radio-button values. `Skip` keeps the existing
-/// row untouched; `Overwrite` replaces it in place; `Rename` writes a
-/// new row under the user-supplied rename_to value.
+/// What to do with an imported CF whose name already exists. `Rename`
+/// writes a new row under `rename_to`.
 #[derive(Clone, Debug)]
 enum CollisionDecision {
     Skip,
@@ -153,9 +126,7 @@ enum CollisionDecision {
     Rename(String),
 }
 
-/// Counts returned by `install_default_cfs_core`. Shared between the
-/// install-defaults and reset-defaults handlers so the summary-string
-/// construction can live in one place.
+/// Counts from `install_default_cfs_core`, shared by install and reset.
 struct InstallDefaultsReport {
     installed: usize,
     skipped: usize,
@@ -163,22 +134,18 @@ struct InstallDefaultsReport {
     first_error: Option<String>,
 }
 
-/// The raw bundled-defaults JSON baked into the binary at compile time
-/// via `include_str!`. Parsed once per install/reset click rather than
-/// at startup — the payload is a few KB, the user rarely clicks this,
-/// and compile-time validation doesn't catch field-level typos anyway.
+/// The bundled defaults JSON, parsed on each install or reset click
+/// rather than at startup.
 const DEFAULTS_JSON: &str = include_str!("../../../static/default_custom_formats.json");
 
 // ─────────────────────────────────────────────────────────────────────────
 // Handlers
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Create or update a Custom Format row. Validates the supplied JSON
-/// via `compile_from_json` before touching the database — if the parse
-/// fails, the user is bounced back to the CF tab with the error and
-/// the edit form re-prefilled from the attempted id so their work
-/// isn't lost. On success, rebuilds the compiled-CF cache so the next
-/// scoring pass sees the change.
+/// Create or update a Custom Format row. The JSON is compiled before the
+/// database is touched; a failure returns to the CF tab with the edit form
+/// re-opened so the work isn't lost. A success rebuilds the compiled-CF
+/// cache.
 #[utoipa::path(
     post,
     path = "/settings/custom-formats/upsert",
@@ -285,8 +252,8 @@ pub async fn settings_custom_formats_upsert(
     }
 }
 
-/// Delete a Custom Format row by id. Score row is dropped automatically
-/// via the `ON DELETE CASCADE` on `custom_format_scores`.
+/// Delete a Custom Format row by id. Its score row goes by
+/// `ON DELETE CASCADE`.
 #[utoipa::path(
     post,
     path = "/settings/custom-formats/delete",
@@ -313,26 +280,10 @@ pub async fn settings_custom_formats_delete(
                 "",
             )
             .await;
-            // HTMX migration (issue #129) — empty 200 lets the card form's
-            // `hx-target="closest .cf-card" hx-swap="outerHTML"` remove
-            // the card from the grid without a full page reload.
-            //
-            // Exception: when this delete leaves the table empty, the
-            // "Install bundled defaults" empty-state CTA lives inside an
-            // `{% if custom_formats.is_empty() %}` block in the template
-            // — so it's not in the DOM until the page renders with an
-            // empty list. The per-row swap can't bring it in. Send
-            // `HX-Refresh: true` so the page reloads and the empty state
-            // renders. Costs one full reload on the LAST delete only,
-            // which is justified — the page transitions to a
-            // fundamentally different state (populated grid → empty +
-            // CTA) and a smooth swap-to-empty would lose the CTA the
-            // user needs to see.
+            // An empty 200 lets the card's hx-swap remove it. The last delete
+            // sends `HX-Refresh` instead: the "Install bundled defaults" empty
+            // state is only rendered by a full page with an empty list.
             if is_htmx {
-                // Cheap COUNT(*) — we only care whether ANY row remains,
-                // not what's in them. `cf_model` doesn't expose a
-                // dedicated `count()` helper and `list_with_scores`
-                // would fetch full rows + score joins for nothing.
                 let remaining_count: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM custom_formats")
                         .fetch_one(&state.db)
@@ -369,10 +320,9 @@ pub async fn settings_custom_formats_delete(
     }
 }
 
-/// Loop body shared between the no-collision fast path and the resolve
-/// handler. Takes a set of (entry, decision) pairs plus the existing
-/// name → id map, and performs the insert / update / skip for each.
-/// Returns (imported, skipped_for_collision, failed, first_error).
+/// Inserts, updates or skips each (entry, decision) pair against the
+/// existing name-to-id map. Shared by the no-collision path and the
+/// resolve handler. Returns (imported, skipped, failed, first_error).
 async fn apply_import_entries(
     state: &AppState,
     entries: Vec<(serde_json::Value, CollisionDecision)>,
@@ -492,20 +442,15 @@ async fn apply_import_entries(
     (imported, skipped, failed, first_error)
 }
 
-/// Build a summary flash message from the four counters produced by
-/// `apply_import_entries`.
+/// The summary flash message for `apply_import_entries`' counters.
 fn import_summary(
     imported: usize,
     skipped: usize,
     failed: usize,
     first_error: Option<String>,
 ) -> String {
-    // Arm order matters: the (0, 0, f) "all-rejected" arm must come
-    // BEFORE the general (n, s, f) arm, and it must *not* swallow the
-    // skipped count — an earlier version had a `(0, _, f)` arm that
-    // silently dropped `skipped` when imported=0 and both skipped and
-    // failed were non-zero. The arms below break that case out so
-    // every counter combination shows every non-zero counter.
+    // Every non-zero counter is shown: `(0, 0, f)` must come before
+    // `(n, s, f)` and must not match a non-zero `skipped`.
     match (imported, skipped, failed) {
         (0, 0, 0) => "Nothing to import.".to_string(),
         (n, 0, 0) => format!("Imported {n} Custom Format(s)."),
@@ -525,8 +470,8 @@ fn import_summary(
     }
 }
 
-/// Import a Sonarr v4 CF JSON export. Accepts a single object, a bare
-/// array, or a `{custom_formats: [...]}` wrapper (plan §6.2).
+/// Import a Sonarr v4 CF JSON export: a single object, a bare array, or
+/// a `{custom_formats: [...]}` wrapper.
 #[utoipa::path(
     post,
     path = "/settings/custom-formats/import",
@@ -683,14 +628,9 @@ pub async fn settings_custom_formats_import(
 
 /// The decision for each collision the review form carried one for.
 ///
-/// The choice is a radio per collision (`cf_action_<index>`, with
-/// `cf_rename_<index>` beside it), and the page's script copies them
-/// into the `decisions` / `renames` fields on submit. Only those two
-/// were read here, so a post made without the script (or by hand)
-/// arrived with no decision at all, and the missing-decision default,
-/// overwrite, replaced every Custom Format the user had left on Skip.
-/// The radios are read directly now; the script's fields, when they
-/// are filled, say the same thing and win.
+/// The radios (`cf_action_<index>`, `cf_rename_<index>`) are read
+/// directly, so a post without the page's script still honors Skip.
+/// The script's `decisions` / `renames` fields, when filled, win.
 fn collision_decisions(form: &CustomFormatImportResolveForm) -> HashMap<usize, CollisionDecision> {
     let mut out: HashMap<usize, CollisionDecision> = HashMap::new();
     for (field, action) in &form.fields {
@@ -716,9 +656,8 @@ fn collision_decisions(form: &CustomFormatImportResolveForm) -> HashMap<usize, C
     out
 }
 
-/// Parse the newline-delimited decisions string into a HashMap keyed
-/// by entry index. Unknown actions are mapped to `Skip` (the safest
-/// default) and unknown indices are silently dropped.
+/// Parse the newline-delimited decisions by entry index. An unknown
+/// action is `Skip` (the safe default); an unknown index is dropped.
 fn parse_collision_decisions(decisions: &str, renames: &str) -> HashMap<usize, CollisionDecision> {
     let mut rename_map: HashMap<usize, String> = HashMap::new();
     for line in renames.lines() {
@@ -758,8 +697,7 @@ fn parse_collision_decisions(decisions: &str, renames: &str) -> HashMap<usize, C
     out
 }
 
-/// Resolve a staged CF import by applying the user's per-collision
-/// decisions to the original payload.
+/// Resolve a staged CF import with the user's per-collision decisions.
 #[utoipa::path(
     post,
     path = "/settings/custom-formats/import-resolve",
@@ -831,11 +769,9 @@ pub async fn settings_custom_formats_import_resolve(
         .enumerate()
         .map(|(idx, entry)| {
             let decision = decisions_map.get(&idx).cloned().unwrap_or_else(|| {
-                // No decision for this entry. For a new name that is a
-                // plain insert (`Overwrite` with no row to overwrite).
-                // For a name that exists it is the review form's own
-                // default, Skip: replacing a Custom Format nobody
-                // chose to replace is the one outcome that loses data.
+                // No decision: a new name is a plain insert. An existing name
+                // defaults to Skip, as the review form does: replacing a format
+                // nobody chose to replace loses data.
                 let collides = entry
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -871,9 +807,8 @@ pub async fn settings_custom_formats_import_resolve(
     }
 }
 
-/// Parse the bundled `static/default_custom_formats.json` into a Vec of
-/// CF entry values. Shared by install-defaults and reset-defaults so
-/// they fail the same way on a malformed defaults file.
+/// Parse the bundled defaults file into CF entries. Shared by install
+/// and reset so both fail the same way.
 fn parse_default_cf_entries() -> Result<Vec<serde_json::Value>, String> {
     let value: serde_json::Value = serde_json::from_str(DEFAULTS_JSON)
         .map_err(|e| format!("Defaults file is malformed: {e}"))?;
@@ -883,8 +818,8 @@ fn parse_default_cf_entries() -> Result<Vec<serde_json::Value>, String> {
     }
 }
 
-/// Loop over parsed defaults entries and insert each one with
-/// `ORIGIN_DEFAULTS` within the caller's transaction.
+/// Insert each defaults entry with `ORIGIN_DEFAULTS` in the caller's
+/// transaction.
 async fn install_defaults_entries_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     entries: Vec<serde_json::Value>,
@@ -939,8 +874,7 @@ async fn install_defaults_entries_tx(
     Ok(())
 }
 
-/// Do the heavy lifting of loading the bundled defaults file, looping
-/// over entries, and inserting each one with `ORIGIN_DEFAULTS`.
+/// Load the bundled defaults and insert each with `ORIGIN_DEFAULTS`.
 async fn install_default_cfs_core(state: &AppState) -> Result<InstallDefaultsReport, String> {
     let entries = parse_default_cf_entries()?;
 
@@ -973,9 +907,8 @@ async fn install_default_cfs_core(state: &AppState) -> Result<InstallDefaultsRep
     Ok(report)
 }
 
-/// Drop every `defaults`-origin row and reinstall the bundled set in
-/// the SAME transaction, so a mid-loop sqlx error rolls the delete
-/// back too.
+/// Drop every `defaults`-origin row and reinstall the bundled set in one
+/// transaction, so a failure rolls the delete back too.
 async fn reset_defaults_core(state: &AppState) -> Result<(u64, InstallDefaultsReport), String> {
     let entries = parse_default_cf_entries()?;
 
@@ -1015,7 +948,7 @@ async fn reset_defaults_core(state: &AppState) -> Result<(u64, InstallDefaultsRe
     Ok((deleted, report))
 }
 
-/// Install the bundled default Custom Format set (plan §7.2).
+/// Install the bundled default Custom Format set.
 #[utoipa::path(
     post,
     path = "/settings/custom-formats/install-defaults",
@@ -1143,9 +1076,8 @@ pub async fn settings_custom_formats_reset_defaults(
     }
 }
 
-/// Normalize a parsed CF import payload into a flat list of per-CF
-/// entries. Plan §6.2 requires that every shape Sonarr v4 might emit
-/// imports cleanly.
+/// Flatten a CF import payload into per-CF entries, accepting every shape
+/// Sonarr v4 emits.
 fn normalize_cf_import_entries(value: serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
     match value {
         serde_json::Value::Array(items) => Ok(items),
@@ -1166,9 +1098,8 @@ fn normalize_cf_import_entries(value: serde_json::Value) -> Result<Vec<serde_jso
     }
 }
 
-/// Returns `true` if this CF's `specifications` array contains any spec
-/// whose `implementation` begins with `"Ryokan."` — i.e. a Ryokan-only
-/// kind that a vanilla Sonarr v4 install wouldn't recognize.
+/// Whether a spec's `implementation` starts with `"Ryokan."`, a kind
+/// vanilla Sonarr v4 doesn't know.
 fn cf_has_ryokan_spec(cf: &serde_json::Value) -> bool {
     let Some(specs) = cf.get("specifications").and_then(|v| v.as_array()) else {
         return false;
@@ -1303,7 +1234,7 @@ fn cf_redirect(edit_id: Option<i64>, msg: Option<&str>, err: Option<&str>) -> St
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// CF test box (#18) — paste a release title, see which CFs match + score
+// CF test box: paste a release title, see which CFs match and the score
 // ─────────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -1311,28 +1242,17 @@ pub struct CfTestRequest {
     pub release_title: String,
 }
 
-/// Test a release title against the current Custom Format set. Returns a
-/// per-CF verdict (matched / not-matched) plus the summed score of
-/// matching CFs.
+/// Test a release title against the current Custom Formats: a verdict per
+/// CF and the summed score of the matches.
 ///
-/// **Scope limitation:** evaluates `ReleaseTitle` / `ReleaseGroup` /
-/// `Resolution` / `Source` specs only, using what `classify_filename`
-/// extracts from the title string. `Size` and `SeaDexBest` specs are
-/// not testable from a title alone (no torrent size, no SeaDex lookup
-/// without an AniList ID) — CFs that depend on them will always report
-/// not-matched under this endpoint. The UI note on the test box calls
-/// this out so users don't chase a phantom mismatch.
+/// Only `ReleaseTitle`, `ReleaseGroup`, `Resolution` and `Source` specs
+/// can match: `Size` and `SeaDexBest` need a torrent or an AniList id.
 ///
-/// **Classification divergence:** the Source verdict comes solely from
-/// the filename layer (`classify_filename` + `source::aggregate` over
-/// its evidence). The real scoring path also consults the description-
-/// body, temporal, group-map, directory, and ffprobe layers — so for a
-/// given title this test may land on a slightly different Source than
-/// production classification does. Deliberate: filename-only keeps the
-/// test box fast and local, and the layers that diverge most often
-/// (ffprobe, directory) aren't available without the downloaded files
-/// anyway. Users comparing test-box output to a real grab should treat
-/// the CF match set as authoritative and the Source field as advisory.
+/// Source comes from the filename layer alone; real classification also
+/// reads the description, group map, directory and ffprobe, so it can
+/// differ. Deliberate: this stays fast and local, and the layers that
+/// differ most need downloaded files. The CF match set is authoritative,
+/// Source advisory.
 #[utoipa::path(
     post,
     path = "/api/custom-formats/test",
@@ -1366,19 +1286,16 @@ pub async fn settings_custom_formats_test(
         }));
     }
 
-    // Parse the title via the existing filename layer to extract as much
-    // classification as a title alone can yield. Source is derived by
-    // running the filename evidence through the aggregator — same path
-    // production classification uses at layer 1.
+    // Source from the filename evidence through the aggregator, as
+    // classification's first layer does.
     let fc = classify_filename(&title);
     let classification = ClassificationResult {
         source: {
             let agg = crate::services::source::aggregate(&fc.evidence);
-            // aggregate() doesn't carry resolution/is_remux/is_bdmv/web_kind
-            // forward — they come from `fc`.
+            // Resolution, remux, BDMV and web kind come from `fc`.
             if agg.source == Source::Unknown && !fc.evidence.is_empty() {
-                // Fall back to the strongest single piece of evidence on
-                // the rare case aggregate ties everything to Unknown.
+                // Aggregate tied everything to Unknown: take the strongest
+                // single piece of evidence.
                 fc.evidence
                     .iter()
                     .max_by(|a, b| {
@@ -1503,9 +1420,7 @@ mod tests {
         cf_model::list_with_scores(db).await.unwrap()
     }
 
-    /// The editor asks for a score and the format's JSON. Its name and
-    /// TRaSH id are the JSON's own; the fields it had for them could
-    /// only disagree with it.
+    /// A format's name and TRaSH id are its JSON's own.
     #[tokio::test]
     async fn a_format_is_named_by_its_json() {
         let db = crate::test_support::in_memory_pool().await;
@@ -1516,8 +1431,8 @@ mod tests {
         assert_eq!(rows[0].trash_id.as_deref(), Some("abc123"));
         let id = rows[0].id;
 
-        // Renamed in the JSON: the row follows. The JSON no longer
-        // carries the id, and an update keeps the one it has.
+        // Renamed in the JSON: the row follows. A JSON without the id
+        // keeps the stored one.
         let renamed = FORMAT
             .replace("Dual audio", "Dual audio only")
             .replace(r#""trash_id":"abc123","#, "");
@@ -1700,10 +1615,10 @@ mod tests {
         }
     }
 
-    // ── import-resolve end to end (dogfood a6) ───────────────────────
+    // ── import-resolve end to end ────────────────────────────────────
     //
-    // The review step posted without the page's script carries only the
-    // radios. Every collision was then overwritten, whatever was ticked.
+    // A review posted without the page's script carries only the radios,
+    // which must be honored.
 
     const EXISTING_JSON: &str = r#"{"name":"T1","specifications":[{"name":"a","implementation":"ReleaseTitleSpecification","fields":{"value":"foo"}}]}"#;
     /// Two entries: index 0 collides with `T1`, index 1 is new.
@@ -1717,9 +1632,8 @@ mod tests {
         crate::test_support::build_test_app_state(db, None)
     }
 
-    /// Post `extra` (urlencoded pairs) to import-resolve the way a
-    /// browser form does, through the real `Form` decoding, and return
-    /// the stored Custom Formats as `name → json`.
+    /// Post `extra` (urlencoded pairs) to import-resolve through the real
+    /// `Form` decoding, and return the stored formats as `name → json`.
     async fn resolve_with(state: &AppState, extra: &[(&str, &str)]) -> HashMap<String, String> {
         use axum::extract::FromRequest;
         let mut pairs = vec![("payload", IMPORT_PAYLOAD)];
@@ -1765,7 +1679,7 @@ mod tests {
 
     #[tokio::test]
     async fn import_resolve_skips_a_collision_nobody_decided() {
-        // The a6 reproduction: no radios, empty lists.
+        // No radios, empty lists.
         let state = state_with_t1().await;
         let stored = resolve_with(&state, &[("decisions", ""), ("renames", "")]).await;
         assert!(stored["T1"].contains("foo"), "{stored:?}");
@@ -1793,9 +1707,8 @@ mod tests {
 
     #[tokio::test]
     async fn import_resolve_takes_the_scripts_lists_over_the_radios() {
-        // With the script the two say the same; if they ever differ,
-        // the lists are what the user saw validated (an empty rename
-        // is caught there).
+        // With the script the two agree; if they differ, the lists win
+        // (they are what the page validated).
         let state = state_with_t1().await;
         let stored = resolve_with(
             &state,
@@ -1846,9 +1759,7 @@ mod tests {
 
     #[test]
     fn cf_redirect_minimal_just_returns_tab_url() {
-        // The base shape — no params at all means a clean redirect
-        // to the CF tab. Used after a delete-no-confirm that
-        // shouldn't surface a flash.
+        // No params: a clean redirect to the CF tab.
         assert_eq!(
             cf_redirect(None, None, None),
             "/settings?tab=custom_formats"
@@ -1857,8 +1768,7 @@ mod tests {
 
     #[test]
     fn cf_redirect_with_edit_id_appends_query_param() {
-        // The edit drawer's redirect on save: send the user back to
-        // the same row they were editing.
+        // The edit drawer's save returns to the row being edited.
         assert_eq!(
             cf_redirect(Some(42), None, None),
             "/settings?tab=custom_formats&edit_id=42"
@@ -1867,13 +1777,10 @@ mod tests {
 
     #[test]
     fn cf_redirect_url_encodes_msg_and_err() {
-        // A message like "Imported 2, skipped 1." has commas + a
-        // space that must be percent-encoded so the resulting URL
-        // parses correctly. A naive concat would produce a broken
-        // querystring on the receiving page.
+        // Commas and spaces in a message must be percent-encoded.
         let url = cf_redirect(None, Some("imported 2 of 3"), None);
         assert!(url.contains("&msg="));
-        // Spaces are percent-encoded — `urlencoding` uses %20 (not '+').
+        // Spaces encode as %20, not `+`.
         assert!(url.contains("%20") || url.contains("imported%202%20of%203"));
 
         // Err side encodes identically.
@@ -1884,8 +1791,7 @@ mod tests {
 
     #[test]
     fn cf_redirect_includes_edit_id_msg_and_err_simultaneously() {
-        // Edit-drawer save + flash + warning: all three params land
-        // on the same redirect when present.
+        // Edit, flash and warning together.
         let url = cf_redirect(Some(7), Some("saved"), Some("warning"));
         assert!(url.contains("edit_id=7"));
         assert!(url.contains("&msg=saved"));
@@ -1896,19 +1802,14 @@ mod tests {
 
     #[test]
     fn parse_default_cf_entries_returns_nonempty_array() {
-        // The bundled `static/default_custom_formats.json` is wired
-        // in via `include_str!` and must always parse — a syntax
-        // error there breaks the "Install defaults" / "Reset
-        // defaults" buttons silently. Pin both that it parses and
-        // that it has entries.
+        // The bundled defaults are `include_str!`'d: a syntax error would
+        // silently break Install and Reset defaults.
         let entries = parse_default_cf_entries().expect("default CFs must parse");
         assert!(
             !entries.is_empty(),
             "bundled default CFs must contain at least one entry"
         );
-        // Every entry should be an object with at least a `name`
-        // field — defends against a future commit replacing the
-        // content with an array of strings or similar.
+        // Every entry is an object with a `name`.
         for entry in &entries {
             assert!(entry.is_object(), "default CF entry must be an object");
             assert!(

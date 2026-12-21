@@ -4,7 +4,7 @@
 //! underscore, dot, or nothing) and how deep in brackets it sits. That is
 //! what lets the rules tell `07.5` from `07 5`, `_-_` from `8-gou`, and a
 //! bracketed `[03]` from title text, without the `\b` anchors that break
-//! beside `_` (issue #296).
+//! beside `_`.
 //!
 //! - `_` and whitespace separate. `.` separates too, except inside a
 //!   decimal: digits, a dot, and exactly one digit (`07.5`, `2.0`, `5.1`,

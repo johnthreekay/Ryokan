@@ -1,7 +1,6 @@
-//! The tag row and the file it describes (bug hunt 2026-12-17, second
-//! round): which release a library file is classified under, and what
-//! the classify scan does when the file a row describes is no longer
-//! the one on disk, or is gone. Real temp folders, no download client.
+//! The tag row and the file it describes: which release a library file is
+//! classified under, and what the classify scan does when the row's file
+//! was replaced or is gone. Real temp folders, no download client.
 
 use crate::models::{episode_tags, grabbed_torrents};
 use crate::services::post_processing;
@@ -130,16 +129,14 @@ impl Library {
 const BD_10: &str = "[BH25bd] Show Title - 10 (BD 1080p FLAC) [EEEE0001].mkv";
 
 /// Files put in the series folder by hand, beside one episode Ryokan
-/// grabbed. Each took the series' newest grab as "the torrent it came
-/// from": three web episodes came out BD-1080p, confident, under
-/// episode 10's release.
+/// grabbed, are classified by their own names, not under that grab.
 #[tokio::test]
 async fn a_file_ryokan_did_not_grab_is_not_tagged_from_another_episodes_grab() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let lib = Library::new().await;
     lib.put("Season 01/Show Title - S01E10.mkv", 10);
     lib.imported(10, BD_10, "Show Title - S01E10.mkv", 10).await;
-    let own = "[SubsPlease] Show Title - 07 (1080p) [ABCD1207].mkv";
+    let own = "[Group] Show Title - 07 (1080p) [ABCD1207].mkv";
     lib.put(own, 7);
 
     lib.scan().await;
@@ -150,17 +147,15 @@ async fn a_file_ryokan_did_not_grab_is_not_tagged_from_another_episodes_grab() {
     assert_ne!(source, "BluRay");
 }
 
-/// Episode 11 came from a web release. The user deleted that file and
-/// put a BD remux in its place. Nothing tied the tag row to a file, so
-/// it went on describing the file that was gone, and the remux read as
-/// below the cutoff.
+/// Episode 11's web file was replaced by hand with a BD remux. The row is
+/// written again from the remux, not left describing the gone file.
 #[tokio::test]
 async fn a_file_put_in_place_of_a_grabbed_one_is_tagged_for_itself() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let lib = Library::new().await;
     let web = "[BH25] Show Title - 11 (WEB 1080p) [FFFF0011].mkv";
     lib.imported(11, web, "Show Title - S01E11.mkv", 11).await;
-    let remux = "[Kawaiika-Raws] Show Title - 11 [BDRemux 1920x1080 HEVC FLAC].mkv";
+    let remux = "[Group] Show Title - 11 [BDRemux 1920x1080 HEVC FLAC].mkv";
     lib.put(&format!("Season 01/{remux}"), 40);
 
     lib.scan().await;
@@ -204,9 +199,8 @@ async fn a_renamed_or_remuxed_file_keeps_its_tag() {
     }
 }
 
-/// An imported episode whose file was deleted outside Ryokan kept its
-/// `completed` row for good: the library card counted it, Wanted left
-/// it out, and the page said "Downloaded" over a file that was gone.
+/// An imported episode whose file was deleted outside Ryokan loses its
+/// `completed` row, so it counts as missing again.
 #[tokio::test]
 async fn an_imported_episode_whose_file_is_gone_stops_counting_as_downloaded() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -223,17 +217,15 @@ async fn an_imported_episode_whose_file_is_gone_stops_counting_as_downloaded() {
     assert_eq!(lib.history(2).await[0].0, "removed");
 }
 
-/// What the scan cannot tell is kept: a download that finished with
-/// post-processing off has a `completed` row and no library file by
-/// design, and a series folder that is not there may be a share that
-/// is not mounted.
+/// What the scan can't tell is kept: a download finished with
+/// post-processing off has no library file by design, and a missing series
+/// folder may be an unmounted share.
 #[tokio::test]
 async fn a_completed_row_is_kept_when_nothing_shows_its_file_was_deleted() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let lib = Library::new().await;
     let release = "[BH25] Show Title - 03 (1080p)";
-    // Finished, never imported: the tag is completed, the history row
-    // was never given a library file.
+    // Finished, never imported: no library file on the history row.
     let class = source::classify_release_sync(release, None);
     episode_tags::record_grab(&lib.db, lib.series_id, 3, &class, release, "", 5, false)
         .await
@@ -255,10 +247,8 @@ async fn a_completed_row_is_kept_when_nothing_shows_its_file_was_deleted() {
     assert_eq!(lib.tag(2).await.unwrap().0, "completed");
 }
 
-/// Delete, then Undo. The delete marked the episode's grab and history
-/// row removed, and the re-tag of the restored file then borrowed the
-/// series' newest imported grab: a BD episode came back tagged as its
-/// neighbor's web release.
+/// Delete, then Undo: the restored file is tagged under its own release,
+/// not the series' newest imported grab.
 #[tokio::test]
 async fn a_restored_file_is_tagged_as_the_release_it_came_from() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -291,12 +281,9 @@ async fn a_restored_file_is_tagged_as_the_release_it_came_from() {
     assert_eq!(source, "BluRay");
 }
 
-/// Episode 5 was imported and its file deleted since. A sequel's
-/// `S02E05` sits in the same folder, in a series known to be a first
-/// season: that file is another season's (`own_season`), so no search
-/// counts it as episode 5 and no tag row is written from it. It went on
-/// keeping the gone file's row all the same, and with it the episode
-/// off Wanted.
+/// Episode 5's imported file is gone. A sequel's `S02E05` in the folder of
+/// a known first season is another season's (`own_season`), so it doesn't
+/// keep the gone file's row.
 #[tokio::test]
 async fn another_seasons_file_does_not_keep_a_gone_episodes_row() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -315,9 +302,8 @@ async fn another_seasons_file_does_not_keep_a_gone_episodes_row() {
     assert_eq!(lib.history(5).await[0].0, "removed");
 }
 
-/// The same folder under a series whose season is not known: the file
-/// may be its own episode 5, so the row stays, as the searches go on
-/// counting the episode as on disk.
+/// The same folder under a series whose season is not known: the file may
+/// be its own episode 5, so the row stays.
 #[tokio::test]
 async fn a_file_whose_season_is_unclear_keeps_the_episodes_row() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -333,16 +319,14 @@ async fn a_file_whose_season_is_unclear_keeps_the_episodes_row() {
 
 // ── `grabbed` rows with nothing downloading ──────────────────────────
 //
-// Every search, Wanted and the upgrade sweep skip an episode whose row
-// is `grabbed`. A row left that way with no download behind it keeps
-// its episode from being looked for again, and only the folder says
-// what it should read instead.
+// Every search skips an episode whose row is `grabbed`. With no download
+// behind it, only the folder says what the row should read instead.
 
 const PACK: &str = "[BH25] Show Title [BD 1080p]";
 
 impl Library {
-    /// The rows a grab of `PACK` writes at grab time for `episodes`, as
-    /// old as a grab that has long since ended.
+    /// The grab-time rows of a grab of `PACK` for `episodes`, written
+    /// long ago.
     async fn grabbed(&self, episodes: &[i32]) {
         let class = source::classify_release_sync(PACK, None);
         for ep in episodes {
@@ -377,10 +361,9 @@ impl Library {
     }
 }
 
-/// A disc volume whose title names no range: the grab-time rows cover
-/// the series, the pack held episodes 1 and 2 and imported in full.
-/// Episode 3 read as downloading for good. Episode 4 has a file of its
-/// own from before, whose row the grab took over: it gets that row back.
+/// A disc volume whose title names no range: the grab-time rows cover the
+/// series, and the pack held episodes 1 and 2. Episode 3's row is settled.
+/// Episode 4's file gets back the row the grab took over.
 #[tokio::test]
 async fn a_row_behind_an_imported_pack_that_never_held_the_episode_is_settled() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -423,9 +406,8 @@ async fn a_row_behind_an_imported_pack_that_never_held_the_episode_is_settled() 
     );
 }
 
-/// A pack that failed, or was removed, after writing rows for a series
-/// that has no folder yet (a sibling series nothing has landed in): the
-/// rows end as the grab did.
+/// A pack that failed or was removed after writing rows for a series with
+/// no folder yet: the rows end as the grab did.
 #[tokio::test]
 async fn rows_of_a_grab_that_is_over_are_settled_for_a_series_with_no_folder() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -452,9 +434,8 @@ async fn rows_of_a_grab_that_is_over_are_settled_for_a_series_with_no_folder() {
     assert_eq!(lib.history(3).await[0].0, "removed");
 }
 
-/// What the scan must not touch: a row a download still stands behind,
-/// one written a moment ago, and anything while the folder cannot say
-/// what is on disk.
+/// What the scan must not touch: a row a download stands behind, one
+/// written a moment ago, and anything while the folder can't be read.
 #[tokio::test]
 async fn a_grabbed_row_is_left_alone_while_anything_may_stand_behind_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -480,10 +461,9 @@ async fn a_grabbed_row_is_left_alone_while_anything_may_stand_behind_it() {
     lib.scan().await;
     assert_eq!(states(&lib).await, ["grabbed", "grabbed"]);
 
-    // Another release is under way for the series and names the episode
-    // (a grab joined under another title), or names none yet (a row
-    // written ahead of the client's answer). Episode 2, which it does
-    // not name, has nothing behind it and is undone.
+    // Another release under way names the episode, or names none yet (a
+    // row written ahead of the client's answer). Episode 2, which it does
+    // not name, is undone.
     sqlx::query("UPDATE grabbed_torrents SET torrent_name = 'another title' WHERE id = ?")
         .bind(pack)
         .execute(&lib.db)
@@ -500,9 +480,8 @@ async fn a_grabbed_row_is_left_alone_while_anything_may_stand_behind_it() {
     lib.scan().await;
     assert_eq!(states(&lib).await, ["grabbed", "grabbed"]);
 
-    // Nothing is under way, and the row was written a moment ago: the
-    // classify scan and Library Import write a row as `grabbed` and
-    // complete it a statement later.
+    // Written a moment ago: the scan and Library Import write `grabbed`
+    // and complete it a statement later.
     sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE id = ?")
         .bind(pack)
         .execute(&lib.db)
@@ -515,8 +494,7 @@ async fn a_grabbed_row_is_left_alone_while_anything_may_stand_behind_it() {
     lib.scan().await;
     assert_eq!(states(&lib).await, ["grabbed", "grabbed"]);
 
-    // Old enough, but the media root is not there (a share that is not
-    // mounted): the folder says nothing.
+    // Old enough, but the media root is missing: the folder says nothing.
     lib.age_rows().await;
     let away = lib.media_root.path().with_extension("away");
     std::fs::rename(lib.media_root.path(), &away).unwrap();
@@ -524,8 +502,8 @@ async fn a_grabbed_row_is_left_alone_while_anything_may_stand_behind_it() {
     assert_eq!(states(&lib).await, ["grabbed", "grabbed"]);
     std::fs::rename(&away, lib.media_root.path()).unwrap();
 
-    // Behind an imported grab with post-processing off: a download that
-    // finished then has no library file by design.
+    // Behind an imported grab with post-processing off: no library file
+    // by design.
     sqlx::query("UPDATE grabbed_torrents SET state = 'imported' WHERE id = ?")
         .bind(pack)
         .execute(&lib.db)

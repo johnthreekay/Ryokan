@@ -1,28 +1,14 @@
-//! Local cache of AniList airing schedules.
+//! Local cache of AniList airing schedules: one row per upcoming or
+//! recent episode of a library series, written by
+//! `services::airing_refresh` and read by `services::calendar`.
 //!
-//! Each row is one upcoming-or-recent episode for a Ryokan series,
-//! stamped from AL's `Page.airingSchedules` query. The
-//! `services::airing_refresh` supervised task writes these every
-//! 12h; the `services::calendar` reader joins them against `series`
-//! to render the in-app calendar + the iCal feed without round-
-//! tripping to AL per-request.
-//!
-//! Schema lives in `models/migrations/mod.rs` (the table + the
-//! `idx_episode_airings_at` range-scan index). FK on `series_id`
-//! is `ON DELETE CASCADE` so deleting a series automatically purges
-//! its stamped airings.
-//!
-//! ## Why a local table
-//!
-//! Sonarr's `Episode.AirDateUtc` shape: refresh once, serve from
-//! the DB forever (until the next refresh tick). Saves the per-
-//! request AL cost — load-bearing because AL's degraded
-//! airingSchedules budget is 30/min, easy for a popping-off iCal
-//! poller fleet to drain.
+//! Serving the calendar and the iCal feed from this table instead of
+//! asking AniList per request matters: AniList's degraded
+//! `airingSchedules` budget is 30 requests a minute, which a few iCal
+//! pollers would drain. The FK on `series_id` is `ON DELETE CASCADE`.
 
 use sqlx::SqlitePool;
 
-/// One upserted row. Mirrors the columns 1:1.
 #[derive(Debug, Clone)]
 pub struct EpisodeAiring {
     pub series_id: i64,
@@ -31,14 +17,10 @@ pub struct EpisodeAiring {
     pub duration_minutes: i32,
 }
 
-/// Upsert a batch of airings for a single series. Caller is
-/// responsible for chunking by series — this lets us run one
-/// transaction per series so a partial-failure on series N+1 leaves
-/// series 1..N already-stamped rows intact.
-///
-/// On conflict (series_id, episode) the existing row is overwritten
-/// — AL is the source of truth and the new row's `airing_at` /
-/// `duration_minutes` may differ (a series shifted its air date).
+/// Upsert one series' airings in one transaction, so a failure on a
+/// later series leaves earlier ones stamped. An existing
+/// `(series_id, episode)` row is overwritten: AniList is the source of
+/// truth and air dates shift.
 pub async fn upsert_for_series(
     db: &SqlitePool,
     series_id: i64,
@@ -154,11 +136,8 @@ pub async fn delete_ahead_of(
     Ok(result.rows_affected())
 }
 
-/// Drop airings whose `airing_at` is more than `older_than_secs`
-/// seconds in the past. Called from the refresh task to keep the
-/// table from growing unbounded — there's no value in retaining
-/// last-month's episodes once the calendar's "this week" / "this
-/// month" windows have moved past them.
+/// Drop airings whose `airing_at` is before `older_than_unix`, so the
+/// table doesn't grow without bound.
 pub async fn prune_older_than(db: &SqlitePool, older_than_unix: i64) -> Result<u64, sqlx::Error> {
     let result = sqlx::query("DELETE FROM episode_airings WHERE airing_at < ?")
         .bind(older_than_unix)
@@ -200,8 +179,8 @@ mod tests {
         }];
         upsert_for_series(&pool, series_id, &rows).await.unwrap();
 
-        // Same (series_id, episode) but a shifted airing_at — the
-        // upsert must overwrite, not duplicate or fail.
+        // Same (series_id, episode), shifted airing_at: overwrite, not
+        // duplicate or fail.
         let rows = vec![EpisodeAiring {
             series_id,
             episode: 1,

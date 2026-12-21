@@ -1,10 +1,7 @@
 // ── Endpoint coverage ──────────────────────────────────────────────
 //
-// Direct-call coverage for the smaller `/api/*` system endpoints —
-// no router needed because each handler takes `State<AppState>` and
-// returns its own response. Targets the mostly-DB-only paths
-// (logs, cleanup, library-classify, upgrade-search dispatch) and
-// the rate-limited client-log ingest.
+// The smaller `/api/*` system handlers, called directly with
+// `State<AppState>` (no router).
 use super::*;
 use crate::test_support::{build_test_app_state, in_memory_pool};
 
@@ -47,8 +44,8 @@ async fn the_live_poll_s_rows_are_the_logs_tab_s_own_rows() {
     };
     let Html(rows) = logs_rows(axum::extract::State(state.clone()), query(cursor)).await;
 
-    // One row, the newer entry's, carrying what the poll's cursor and
-    // the table's styling read: the id, the level class, the label.
+    // One row, the newer one, with what the poll cursor and styling read:
+    // the id, the level class, the label.
     assert_eq!(rows.matches("<tr").count(), 1, "{rows}");
     assert!(
         rows.contains(&format!(
@@ -189,10 +186,8 @@ async fn api_logs_clear_drops_all_rows_and_logs_a_replacement_marker() {
         .expect("ok");
     assert_eq!(resp.0["ok"], true);
 
-    // The handler logs "Logs cleared by user" *before* the
-    // DELETE, but that row is part of what gets cleared (the
-    // DELETE has no WHERE clause). Net effect: the table is
-    // empty after a successful clear.
+    // The "Logs cleared by user" row is written before the unfiltered
+    // DELETE, so it goes too.
     let count = log::count(&db).await.unwrap();
     assert_eq!(count, 0);
 }
@@ -272,7 +267,6 @@ async fn api_logs_client_rejects_oversized_title_and_body() {
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-    // Nothing should have been persisted on either oversize.
     assert_eq!(log::count(&db).await.unwrap(), 0);
 }
 
@@ -281,8 +275,6 @@ async fn api_logs_client_rejects_oversized_title_and_body() {
 #[tokio::test]
 async fn api_force_cleanup_deletes_aged_logs_and_rss_decisions() {
     let db = in_memory_pool().await;
-    // Seed a 60-day-old log + a 60-day-old RSS decision; both
-    // should be gone after cleanup.
     log::insert(
         &db,
         log::LogLevel::Info,
@@ -334,9 +326,7 @@ async fn api_force_cleanup_deletes_aged_logs_and_rss_decisions() {
 
 #[tokio::test]
 async fn api_force_library_classify_returns_zero_report_for_empty_library() {
-    // Empty config (no media_root) → scan_library_for_unclassified
-    // early-returns and the report is all zeros. Verifies the
-    // handler wraps the report into the expected JSON shape.
+    // No media root: the scan returns early and the report is all zeros.
     let db = in_memory_pool().await;
     let state = build_test_app_state(db, None);
     let resp = api_force_library_classify(axum::extract::State(state))
@@ -353,10 +343,8 @@ async fn api_force_library_classify_returns_zero_report_for_empty_library() {
 
 #[tokio::test]
 async fn api_force_upgrade_search_translates_summary_into_response() {
-    // Default config = no quality cutoff configured (after
-    // Config::default() resets to "" / ""), so upgrade::run_once
-    // returns the "No quality cutoff" branch as Ok summary. The
-    // handler wraps the summary fields into the JSON envelope.
+    // The default config has no quality cutoff, so `upgrade::run_once`
+    // returns its "No quality cutoff" summary as Ok.
     let db = in_memory_pool().await;
     sqlx::query(
         "INSERT INTO config (id, media_root, post_processing_mode, cutoff_source, cutoff_resolution) \
@@ -438,7 +426,6 @@ async fn api_logs_export_returns_tab_separated_with_header_row() {
         body.starts_with("timestamp\tlevel\tcategory\tmessage\tdetail\n"),
         "first line must be the TSV header row; got: {body}"
     );
-    // Newline-terminated header + at least one data row.
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines.len(), 2, "expected header + 1 entry; got {lines:?}");
     assert!(
@@ -450,9 +437,7 @@ async fn api_logs_export_returns_tab_separated_with_header_row() {
 
 #[tokio::test]
 async fn api_logs_export_unknown_range_falls_back_to_all() {
-    // A typo in the `range` query param shouldn't return an empty
-    // file — that would silently lose data. Fall through to the
-    // unbounded "all" branch.
+    // An unknown `range` exports everything rather than an empty file.
     let db = in_memory_pool().await;
     log::insert(
         &db,
@@ -483,8 +468,6 @@ async fn api_logs_export_unknown_range_falls_back_to_all() {
 
 #[tokio::test]
 async fn api_logs_export_today_range_excludes_old_entries() {
-    // Insert a row with an explicit timestamp from 8 days ago,
-    // verify the `today` range filter excludes it.
     let db = in_memory_pool().await;
     sqlx::query(
         "INSERT INTO logs (timestamp, level, category, message, detail) \
@@ -521,15 +504,10 @@ async fn api_logs_export_today_range_excludes_old_entries() {
     );
 }
 
-// ── truncate_to_page (PR 132 review follow-up) ──────────────────
+// ── truncate_to_page ────────────────────────────────────────────
 //
-// The handler's `+1`-fetch cursor logic is shared between the
-// logs and RSS tabs. The model-level tests pin the `id < cursor`
-// contract (`recent_decisions_paginated_skips_entries_at_or_above_cursor`)
-// but the handler-side "is there an older page?" decision lives
-// here. A regression where the comparison flips to `>=` would
-// emit a non-empty cursor on the last page → user clicks Older
-// → empty page → confused. These three tests pin the boundaries.
+// The handler fetches one row past the page to know whether an older page
+// exists. A flipped comparison would offer an Older link to an empty page.
 
 #[derive(Clone)]
 struct Row {
@@ -538,9 +516,7 @@ struct Row {
 
 #[test]
 fn truncate_to_page_returns_none_at_exact_page_size() {
-    // Model returned exactly `page_size` rows — no extra row,
-    // therefore no older page. Cursor must be None so the
-    // template skips the "Older →" link.
+    // Exactly `page_size` rows: no older page, no cursor.
     let entries: Vec<Row> = (1..=200).map(|id| Row { id }).collect();
     let (kept, older) = truncate_to_page(entries, 200, |r| r.id);
     assert_eq!(kept.len(), 200);
@@ -552,9 +528,8 @@ fn truncate_to_page_returns_none_at_exact_page_size() {
 
 #[test]
 fn truncate_to_page_returns_some_when_extra_row_present() {
-    // Model returned page_size + 1 (the canonical "more pages"
-    // signal). Truncate to page_size, return the now-last row's
-    // id as the next cursor.
+    // `page_size + 1` rows: truncate, and the last kept row's id is the
+    // cursor.
     let entries: Vec<Row> = (1..=201).map(|id| Row { id }).collect();
     let (kept, older) = truncate_to_page(entries, 200, |r| r.id);
     assert_eq!(kept.len(), 200);
@@ -567,15 +542,9 @@ fn truncate_to_page_returns_some_when_extra_row_present() {
 
 #[tokio::test]
 async fn api_force_external_sync_no_account_returns_friendly_message() {
-    // The Run-now button on the Scheduled Tasks tab hits this
-    // endpoint. With no AL/MAL account linked, the underlying
-    // `tick_once_or_busy` returns Ok(empty summary) — confusing
-    // for the user since the toast would say "Sync complete." Pin
-    // the explicit 400 + "no account linked" message so future
-    // refactors can't silently regress to the no-op-success shape.
-    // Status (vs body) is what `system.js` keys "Task failed" toast
-    // off of (`r.ok`), so a green-toast regression would surface
-    // here as the wrong status.
+    // With no account linked the sync would succeed with nothing done and
+    // the toast would say "Sync complete." It must be a 400 with the
+    // reason: `system.js` picks the failure toast by status (`r.ok`).
     let db = in_memory_pool().await;
     let state = build_test_app_state(db, None);
     let resp = api_force_external_sync(axum::extract::State(state)).await;
@@ -589,7 +558,6 @@ async fn api_force_external_sync_no_account_returns_friendly_message() {
 
 #[test]
 fn truncate_to_page_returns_none_for_short_page() {
-    // Empty / partial page → no older page either.
     let (kept, older) = truncate_to_page::<Row, _>(vec![], 200, |r| r.id);
     assert_eq!(kept.len(), 0);
     assert_eq!(older, None);
@@ -600,10 +568,8 @@ fn truncate_to_page_returns_none_for_short_page() {
     assert_eq!(older, None);
 }
 
-// `mark_finished` is an UPDATE so it's a no-op without a pre-existing
-// row. Production seeds these at boot via `touch_definition`; tests
-// that assert on the audit row need to do the same setup. Helper to
-// keep the test bodies focused.
+// `mark_finished` is an UPDATE, so the task row must exist first, as
+// `touch_definition` makes it at boot.
 async fn seed_task_definition(db: &sqlx::SqlitePool, key: &str) {
     scheduled_tasks::touch_definition(db, key, key, "Manual", true)
         .await
@@ -614,10 +580,7 @@ async fn seed_task_definition(db: &sqlx::SqlitePool, key: &str) {
 
 #[tokio::test]
 async fn api_force_metadata_refresh_with_empty_library_reports_zero_zero() {
-    // Empty `series` table → run_metadata_sweep iterates nothing
-    // and returns (0, 0). The handler wraps the tuple into the
-    // user-facing JSON envelope. Pins the (refreshed, failed)
-    // unpacking + the `ok = failed == 0` boolean.
+    // Empty `series` table: the sweep returns (0, 0).
     let db = in_memory_pool().await;
     seed_task_definition(&db, "metadata_refresh").await;
     let state = build_test_app_state(db.clone(), None);
@@ -631,11 +594,7 @@ async fn api_force_metadata_refresh_with_empty_library_reports_zero_zero() {
         "message must surface both counts; got {msg}"
     );
 
-    // Audit-trail row was written: scheduled_task_runs.metadata_refresh
-    // exits with `last_status = 'ok'`. Without this assertion, a
-    // refactor that drops the `mark_finished` call would leave the
-    // status row stuck at 'running' forever and System → Tasks would
-    // misreport task health.
+    // The task row ends `ok`, not stuck at `running`.
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT last_status, last_detail FROM scheduled_task_runs WHERE task_key = 'metadata_refresh'",
     )
@@ -651,9 +610,7 @@ async fn api_force_metadata_refresh_with_empty_library_reports_zero_zero() {
 
 #[tokio::test]
 async fn api_force_post_processing_runs_to_completion_with_no_pending_grabs() {
-    // Empty `grabbed_torrents` + no media_root → run_once is a fast
-    // no-op that bails at the early-return path. We just need to pin
-    // the handler's wrapper: ok=true, friendly message, audit row.
+    // Nothing grabbed and no media root: `run_once` returns at once.
     let db = in_memory_pool().await;
     seed_task_definition(&db, "post_processing").await;
     let state = build_test_app_state(db.clone(), None);
@@ -681,12 +638,8 @@ async fn api_force_post_processing_runs_to_completion_with_no_pending_grabs() {
 
 #[tokio::test]
 async fn api_rss_clear_history_deletes_only_grabbed_rows_and_reports_count() {
-    // The model-side test (`clear_grab_history_only_removes_grabbed_rows`)
-    // pins the SQL filter. This test pins the handler's *response
-    // shape* — `deleted` count rendered into the message and an
-    // audit log written into `logs`. A regression where the handler
-    // re-emits `Cleared 0` regardless of model output (e.g. a swap
-    // to `let _ = clear_grab_history(...);`) would surface here.
+    // The SQL filter is tested in the model. This pins the response: the
+    // real `deleted` count in the message, and a log row.
     let db = in_memory_pool().await;
     rss::record_decision(
         &db,
@@ -736,7 +689,6 @@ async fn api_rss_clear_history_deletes_only_grabbed_rows_and_reports_count() {
         "message must surface the deleted-row count; got {msg}"
     );
 
-    // `skipped` row survives.
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rss_seen")
         .fetch_one(&db)
         .await
@@ -755,10 +707,7 @@ async fn api_rss_clear_history_deletes_only_grabbed_rows_and_reports_count() {
 
 #[tokio::test]
 async fn api_rebuild_cached_metadata_with_empty_library_reports_all_zeros() {
-    // Empty series table → run_metadata_sweep returns (0, 0) which
-    // rebuild_cached_metadata_for_all wraps to (0, 0, 0). Pins the
-    // outer/middle/inner spawn orchestration's happy-path unwrap and
-    // the `ok = failed == 0` boolean.
+    // Empty series table: the rebuild returns (0, 0, 0).
     let db = in_memory_pool().await;
     seed_task_definition(&db, "metadata_rebuild").await;
     let state = build_test_app_state(db.clone(), None);
@@ -770,8 +719,7 @@ async fn api_rebuild_cached_metadata_with_empty_library_reports_all_zeros() {
     assert_eq!(resp.0["skipped"], 0);
     assert_eq!(resp.0["failed"], 0);
 
-    // Distinct task key from `metadata_refresh` — semantically
-    // different operations need separate audit rows.
+    // Its own task key, not `metadata_refresh`.
     let row: Option<String> = sqlx::query_scalar(
         "SELECT last_status FROM scheduled_task_runs WHERE task_key = 'metadata_rebuild'",
     )
@@ -787,9 +735,8 @@ async fn api_rebuild_cached_metadata_with_empty_library_reports_all_zeros() {
 /// shared under plain `cargo test`.
 static RSS_SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// o04: a Sync now during the scheduled sync marked the task started,
-/// was refused the lock, and wrote `error` over the row of the sync
-/// still going.
+/// A Sync now during the scheduled sync must not mark the task started or
+/// write `error` over the running sync's row.
 #[tokio::test]
 async fn api_rss_sync_during_a_running_sync_leaves_its_row_alone() {
     let _serial = RSS_SYNC_SERIAL.lock().await;
@@ -825,11 +772,8 @@ async fn api_rss_sync_during_a_running_sync_leaves_its_row_alone() {
 #[tokio::test]
 async fn api_rss_sync_with_master_switch_off_returns_friendly_no_op_summary() {
     let _serial = RSS_SYNC_SERIAL.lock().await;
-    // PR 112 review #3: when rss_master_enabled is false, the
-    // sync_once early-exits with a SyncSummary whose `detail`
-    // explains the kill switch. Pins the handler's success-wrapping
-    // of that branch (no rss_runs row, no log noise) and the
-    // `summary` field is preserved on the outbound JSON.
+    // RSS master switch off: `sync_once` returns a summary whose `detail`
+    // says so, and the handler passes it on as success.
     let db = in_memory_pool().await;
     sqlx::query(
         "INSERT INTO config (id, rss_master_enabled, post_processing_mode, cutoff_source, cutoff_resolution) \
@@ -848,7 +792,6 @@ async fn api_rss_sync_with_master_switch_off_returns_friendly_no_op_summary() {
         msg.contains("master switch is off"),
         "message must surface the kill-switch reason; got {msg}"
     );
-    // Summary block round-trips so the toast can render the counts.
     let summary = &resp.0["summary"];
     assert_eq!(summary["items_seen"], 0);
     assert_eq!(summary["matched"], 0);
@@ -867,13 +810,8 @@ async fn api_rss_sync_with_master_switch_off_returns_friendly_no_op_summary() {
 
 #[tokio::test]
 async fn api_anibridge_reload_returns_502_when_mappings_endpoint_5xxes() {
-    // Point the mappings URL at a wiremock that 503s; the underlying
-    // `reload()` returns false → handler returns 502 + "Failed to
-    // reload" + writes scheduled_task_runs.anibridge_refresh = error.
-    // Without this test, a refactor that drops the `mark_finished
-    // status='error'` branch (e.g. silently `_ = ...` on the failure
-    // arm) would still 502 the user but stick the audit row at
-    // `running` forever.
+    // A mappings URL that answers 503: the handler returns 502 and the
+    // task row ends `error`, not stuck at `running`.
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -884,15 +822,12 @@ async fn api_anibridge_reload_returns_502_when_mappings_endpoint_5xxes() {
         .await;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    // Hold the same ENV_LOCK that anibridge.rs's tests use so a
-    // concurrent run under `cargo test` (and therefore `cargo
-    // llvm-cov`, which uses `cargo test` internally) can't race
-    // on RYOKAN_ANIBRIDGE_MAPPINGS_URL with anibridge's own
-    // wiremock tests. nextest gives each test its own process so
-    // the lock is a no-op there.
+    // `ENV_LOCK` keeps plain `cargo test` (and `cargo llvm-cov`) from
+    // racing anibridge's own tests on these env vars; nextest runs each
+    // test in its own process.
     let _guard = crate::services::anibridge::ENV_LOCK.lock().await;
-    // SAFETY: serialized via ENV_LOCK; no concurrent reader/writer
-    // racing on these process-global env vars.
+    // SAFETY: serialized via ENV_LOCK; nothing else reads or writes these
+    // env vars meanwhile.
     unsafe {
         std::env::set_var("RYOKAN_ANIBRIDGE_CACHE_DIR", tmp.path());
         std::env::set_var(
@@ -970,10 +905,9 @@ async fn a_link_from_another_site_never_puts_text_in_the_banner() {
 
 // ── an address naming a section that does not exist ──────────────
 
-/// `/system?tab=general` showed Logs under that address. It goes on
-/// to the address of the section shown: a 303 for a plain request, an
-/// `HX-Redirect` for a boosted one. A real section, and no `tab` at
-/// all, answer with the page.
+/// An unknown section redirects to the address of the section shown: a
+/// 303 for a plain request, `HX-Redirect` for a boosted one. A real
+/// section, and no `tab` at all, answer with the page.
 #[tokio::test]
 async fn an_unknown_section_goes_on_to_the_one_shown() {
     let state = build_test_app_state(in_memory_pool().await, None);

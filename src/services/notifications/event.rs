@@ -1,16 +1,10 @@
-//! `NotificationEvent` — the closed taxonomy of things that fire
-//! outbound notifications. Stable across receivers because the
-//! webhook provider serializes this verbatim and the Discord
-//! provider reads the discriminator to pick embed colors.
+//! `NotificationEvent`: the closed set of things that fire outbound
+//! notifications. The webhook provider serializes it verbatim, so its
+//! shape is a wire contract.
 //!
-//! `#[serde(tag = "kind", content = "data")]` produces JSON like
-//! `{"kind": "Grabbed", "data": {...}}`. `#[derive(ToSchema)]`
-//! puts the event shape into the OpenAPI schema for free so users
-//! wiring custom webhook receivers can grep the spec rather than
-//! reverse-engineer the payload.
-//!
-//! See `services/notifications/CLAUDE.md` (or issue #118 if it's
-//! still open) for the per-variant call-site list.
+//! `#[serde(tag = "kind", content = "data")]` produces
+//! `{"kind": "Grabbed", "data": {...}}`, and `ToSchema` puts the shape in
+//! the OpenAPI spec for people writing webhook receivers.
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -18,12 +12,9 @@ use utoipa::ToSchema;
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", content = "data")]
 pub enum NotificationEvent {
-    /// Fired after `record_grab` returns successfully at each of the
-    /// five call sites (auto_search → grab_commit, auto_expand siblings,
-    /// rss, manual /api/grab, download-client chained-add).
-    /// `indexer` is None for the Nyaa-direct path; `score` is None for
-    /// RSS / autobrr push (no scoring pass runs there) and inherited
-    /// from the parent grab for sibling-series rows.
+    /// A grab was recorded. `indexer` is None for Nyaa; `score` is None
+    /// for RSS and autobrr (no scoring pass runs there) and inherited from
+    /// the parent grab for sibling-series rows.
     Grabbed {
         series_id: i64,
         series_title: String,
@@ -33,8 +24,7 @@ pub enum NotificationEvent {
         score: Option<i32>,
         client_kind: Option<String>,
     },
-    /// Per-file, fired in `post_processing::do_file_op` after a
-    /// successful copy/hardlink/move. `quality_tag` is read from
+    /// Per imported file. `quality_tag` is read from
     /// `episode_quality_tags` for the resolved episode.
     Imported {
         series_id: i64,
@@ -44,10 +34,8 @@ pub enum NotificationEvent {
         dest_path: String,
         quality_tag: String,
     },
-    /// Per-file, fired when post-processing's per-file outcome is an
-    /// error or when a precondition check (parse failure, not a video
-    /// file, missing series context) skips the file. `episode_number`
-    /// is None when the filename couldn't be parsed.
+    /// Per file that failed to import or was skipped by a precondition
+    /// check. `episode_number` is None when the file name didn't parse.
     ImportFailed {
         series_id: i64,
         series_title: String,
@@ -67,11 +55,7 @@ pub enum NotificationEvent {
         files: Vec<String>,
         action: String,
     },
-    /// Fired from `models::episode_tags::update_classification` when
-    /// the row being written has `needs_review = true`. One write,
-    /// one event — multiple classifier paths (initial classify,
-    /// reclassify sweep, manual reclassify) all flow through the
-    /// same write site.
+    /// A classification was written with `needs_review = true`.
     ClassifierNeedsReview {
         series_id: i64,
         series_title: String,
@@ -79,36 +63,26 @@ pub enum NotificationEvent {
         confidence: i32,
         verdict_summary: String,
     },
-    /// Fired from the RSS-tick indexer poll when `Indexer::search()`
-    /// returns Err. Wired with per-indexer-id 1h dedup in
-    /// `services::notifications::emit_indexer_down`; rate-limit cooldown
-    /// errors are suppressed since the upstream is already signaling
-    /// its own backoff.
+    /// An indexer search failed. Deduplicated per indexer for an hour
+    /// (`emit_indexer_down`); rate-limit cooldown errors are suppressed.
     IndexerDown {
         indexer_name: String,
         reason: String,
     },
-    /// Fired from the Settings → Connections status probe handler when
-    /// `client.test()` returns Err. Wired with per-client-id 1h dedup
-    /// in `services::notifications::emit_download_client_unreachable`.
+    /// A download client's status probe failed. Deduplicated per client
+    /// for an hour (`emit_download_client_unreachable`).
     DownloadClientUnreachable { client_kind: String, reason: String },
-    /// Fired in `services/external_sync/mod.rs` at the same point that
-    /// flips the sticky `last_sync_auth_failed` flag. `provider` is
-    /// `"anilist"` or `"mal"`. Default-on — this is something a user
-    /// genuinely needs to know.
+    /// Watch-list sync lost its authorization (with the sticky
+    /// `last_sync_auth_failed` flag). `provider` is `"anilist"` or `"mal"`.
     ExternalSyncReLinkRequired { provider: String },
-    /// Catch-all + powers the `POST /api/notifications/{id}/test`
-    /// endpoint that the webhook / Discord provider issues will add.
-    /// Not fired by any production path on its own.
+    /// Used by Send test. Not fired by any production path.
     Health { kind: String, message: String },
 }
 
 impl NotificationEvent {
-    /// The `event_kind` discriminator string written into
-    /// `notification_settings.event_kind`. Stable across schema
-    /// changes — the column is TEXT precisely so a future Rust-side
-    /// rename doesn't silently flip every existing matrix row to
-    /// "no opinion."
+    /// The `notification_settings.event_kind` string. Stored as text, so
+    /// renaming a variant must not change it, or every existing matrix
+    /// row silently becomes "no opinion".
     pub fn kind(&self) -> &'static str {
         match self {
             NotificationEvent::Grabbed { .. } => "Grabbed",
@@ -124,11 +98,8 @@ impl NotificationEvent {
     }
 }
 
-/// The full set of `event_kind` strings the dispatcher recognizes.
-/// Used by the settings layer to seed default rows for a freshly-
-/// created provider and by tests to exhaustively walk the matrix.
-/// Order is the natural priority for a user-facing per-event
-/// settings table (operationally interesting first).
+/// Every `event_kind` string the dispatcher recognizes, in the order the
+/// settings table lists them (most interesting first).
 pub const ALL_EVENT_KINDS: &[&str] = &[
     "Grabbed",
     "Imported",
@@ -141,13 +112,9 @@ pub const ALL_EVENT_KINDS: &[&str] = &[
     "Health",
 ];
 
-/// Default-on event kinds for a freshly-created provider. Conservative
-/// so a brand-new Webhook / Discord setup doesn't fire 200
-/// `ClassifierNeedsReview` pings during a user's first library
-/// reclassify pass. The settings handler reads this to seed
-/// `notification_settings` rows; everything else either gets
-/// `enabled = 0` or simply isn't seeded — both shapes mean
-/// "don't fire."
+/// Default-on event kinds for a new provider. Conservative, so a new
+/// provider isn't flooded with `ClassifierNeedsReview` during a first
+/// reclassify pass. Anything else is off.
 pub const DEFAULT_ON_EVENT_KINDS: &[&str] = &[
     "Grabbed",
     "Imported",
@@ -160,10 +127,8 @@ pub const DEFAULT_ON_EVENT_KINDS: &[&str] = &[
 mod tests {
     use super::*;
 
-    /// Every variant's `kind()` discriminator must round-trip through
-    /// `ALL_EVENT_KINDS` — a renamed variant or a missing entry would
-    /// cause the per-event matrix to silently flip to "no opinion"
-    /// for that variant.
+    /// Every variant's `kind()` must be in `ALL_EVENT_KINDS`, or its matrix
+    /// row silently becomes "no opinion".
     #[test]
     fn event_kind_strings_match_all_event_kinds_set() {
         let kinds = [
@@ -256,9 +221,7 @@ mod tests {
 
     #[test]
     fn serialization_uses_externally_tagged_shape() {
-        // Receivers depend on the {"kind": "...", "data": {...}}
-        // envelope. A non-default serde shape (internally tagged,
-        // adjacent, untagged) would break every webhook subscriber.
+        // Receivers depend on the {"kind": "...", "data": {...}} envelope.
         let ev = NotificationEvent::Health {
             kind: "test".into(),
             message: "hello".into(),

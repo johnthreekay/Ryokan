@@ -1,22 +1,13 @@
-//! Layer 2 — Nyaa description parsing.
+//! Layer 2: Nyaa description parsing.
 //!
-//! Only runs when Layers 1 (filename) and 3 (group identity) come back with
-//! a low-confidence verdict. Fetches the full Nyaa listing at
-//! `https://nyaa.si/view/{id}`, extracts the markdown-rendered description
-//! body, and scans it for structured source metadata that wasn't in the
-//! filename or release group fingerprint.
+//! Runs only when Layers 1 (filename) and 3 (group identity) are not
+//! confident. Fetches `https://nyaa.si/view/{id}`, extracts the description
+//! body and scans it for source metadata. Nyaa tarpits sustained scraping,
+//! so live fetches are limited to one a second process-wide and results are
+//! cached by `info_hash`.
 //!
-//! The classifier triggers this layer only for the ambiguous tail —
-//! confident L1+L3 hits skip the fetch entirely. That's deliberate: Nyaa
-//! doesn't publish rate limits, but sustained fast scraping will get you
-//! tarpitted, so we cap this layer at one live request per second process-
-//! wide and cache results indefinitely keyed by `info_hash`. A typical
-//! classification sweep touches a few dozen releases at most, and the cache
-//! means re-scoring the same listing (RSS polling, upgrade detection) never
-//! hits the network.
-//!
-//! Confidence budget (capped at 0.85 so post-download ffprobe can still
-//! override a misleading description):
+//! Confidence is capped at 0.85 so post-download ffprobe can still override
+//! a misleading description:
 //!
 //! | Signal                                           | Confidence |
 //! |--------------------------------------------------|------------|
@@ -24,9 +15,7 @@
 //! | Known product name (Dragon Box, UHD BD, …)       | 0.80       |
 //! | Free-text source keyword in description body    | 0.70       |
 //!
-//! This module does NOT fold evidence into a final decision — that's the
-//! job of [`crate::services::source::aggregate`]. It just emits every piece
-//! of evidence it finds.
+//! Evidence is folded into a verdict by [`crate::services::source::aggregate`].
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -41,25 +30,15 @@ use crate::services::source::{Origin, Source, SourceEvidence};
 
 const ORIGIN: Origin = Origin::Description;
 
-/// Minimum spacing between live Nyaa fetches. Nyaa doesn't publish a rate
-/// limit, but an unsolicited-scrape-looking pattern gets IPs tarpitted fast.
-/// One request per second is what the plan doc specifies and is
-/// comfortably below what a human browsing the site would generate.
+/// Minimum spacing between live Nyaa fetches.
 const MIN_FETCH_INTERVAL: Duration = Duration::from_millis(1000);
 
-/// Process-global throttle state for live Nyaa description fetches. Holding
-/// this mutex across the sleep serializes all fetches: if two classifier
-/// calls hit the network at the same moment, one waits while the other
-/// completes its interval.
+/// Time of the last live description fetch. Held across the sleep in
+/// [`rate_limit`], which serializes all fetches.
 static LAST_FETCH: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Process-global `reqwest::Client` for Nyaa description fetches. `Client`
-/// wraps an internal connection pool and is designed to be shared — creating
-/// a new one per request throws away any established keepalive connections
-/// and forces a fresh TCP (and TLS) handshake every time. Build it once and
-/// reuse it for the life of the process. Redirects are followed only
-/// within the host they started on, so a redirect can't carry the fetch
-/// off Nyaa.
+/// Client for description fetches. Redirects are followed only on the host
+/// they started on, so a redirect can't carry the fetch off Nyaa.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
@@ -84,12 +63,9 @@ const DESCRIPTION_BODY_CAP: usize = 2 << 20;
 
 /// Classify a torrent by scraping its Nyaa description body.
 ///
-/// `info_hash` is the cache key (stable and content-addressed). `view_url`
-/// is the result's own link, consulted only on a cache miss and only when
-/// [`nyaa_view_url`] maps it to a Nyaa listing page; any other link is no
-/// evidence. A cached empty string is a valid "we fetched it and the
-/// description was blank" state and produces no evidence; a cache miss
-/// plus a failed fetch also produces no evidence (logged warn).
+/// `info_hash` is the cache key. `view_url` is the result's own link, read
+/// only on a cache miss and only when [`nyaa_view_url`] maps it to a Nyaa
+/// listing page. A cached empty string means the description was blank.
 pub async fn classify_description(
     db: &SqlitePool,
     info_hash: &str,
@@ -99,8 +75,6 @@ pub async fn classify_description(
         return Vec::new();
     }
 
-    // Cache lookup first so repeated classifications of the same torrent
-    // never cost a round trip, even under the rate limit.
     let cached = nyaa_description_cache::get(db, info_hash).await;
     let description_text = match cached {
         Some(text) => text,
@@ -127,11 +101,10 @@ pub async fn classify_description(
     scan_description_for_signals(&description_text)
 }
 
-/// Fetch the listing `page` and cache its description under
-/// `info_hash`. `None`, with nothing cached, when Nyaa is cooling down
-/// after a throttle (`cooling`, [`crate::services::nyaa::cooling_down`])
-/// or the fetch failed: a throttle or error page used to be cached as a
-/// blank description for 90 days.
+/// Fetch the listing `page` and cache its description under `info_hash`.
+/// `None`, with nothing cached, when Nyaa is cooling down after a throttle
+/// (`cooling`, [`crate::services::nyaa::cooling_down`]) or the fetch failed,
+/// so a throttle or error page is never cached as a blank description.
 async fn fetch_and_cache(
     db: &SqlitePool,
     info_hash: &str,
@@ -152,8 +125,8 @@ async fn fetch_and_cache(
             Some(text)
         }
         Err(err) => {
-            // The page built from the link's id, not the link,
-            // whose query string is the result's own.
+            // The page built from the link's id, not the link, whose query
+            // string may carry a key.
             tracing::warn!(
                 target: "ryokan::classify",
                 url = %page,
@@ -185,11 +158,10 @@ fn nyaa_view_url_on(base: &str, link: &str) -> Option<String> {
     crate::services::nyaa::view_page_url_on(base, link)
 }
 
-/// Fetch `view_url`, parse the response as HTML, and return the plain-text
-/// rendering of the `#torrent-description` block. All live fetches pass
-/// through the global rate limiter. A 404 or 410 (the torrent is gone)
-/// is an empty description; any other non-2xx answer, or a page with no
-/// description block (a challenge page), is an error.
+/// Fetch `view_url` (rate limited) and return the text of its
+/// `#torrent-description` block. A 404 or 410 (torrent gone) is an empty
+/// description. Any other non-2xx answer, or a page with no description
+/// block (a challenge page), is an error.
 async fn fetch_description(view_url: &str) -> Result<String, String> {
     rate_limit().await;
 
@@ -211,10 +183,8 @@ async fn fetch_description(view_url: &str) -> Result<String, String> {
         .ok_or_else(|| "no description block on the page".to_string())
 }
 
-/// Sleep until at least `MIN_FETCH_INTERVAL` has elapsed since the previous
-/// live fetch. Holding the mutex across the sleep serializes requests, so a
-/// burst of classifier calls spaces out cleanly at one-per-second rather
-/// than all firing simultaneously.
+/// Sleep until `MIN_FETCH_INTERVAL` has passed since the previous live
+/// fetch. Holding the mutex across the sleep spaces a burst out one a second.
 async fn rate_limit() {
     let mut guard = LAST_FETCH.lock().await;
     if let Some(last) = *guard {
@@ -226,18 +196,14 @@ async fn rate_limit() {
     *guard = Some(Instant::now());
 }
 
-/// Parse a Nyaa view-page HTML response and return the plain-text content
-/// of the description block. Nyaa renders submitted markdown into
-/// `<div id="torrent-description">`; everything else is chrome. `None`
-/// when the page has no such block.
+/// The plain text of a Nyaa view page's `<div id="torrent-description">`,
+/// or `None` when the page has no such block.
 fn extract_description_text(html: &str) -> Option<String> {
     let document = Html::parse_document(html);
     let selector = Selector::parse("#torrent-description").ok()?;
     let node = document.select(&selector).next()?;
-    // `text()` yields the rendered text nodes in document order with
-    // whitespace normalized to single-character gaps by the parser. We join
-    // them with newlines so the line-oriented "Source:" matcher still sees
-    // each logical line as a distinct unit.
+    // Join text nodes with newlines so the line-oriented "Source:" matcher
+    // sees each logical line on its own.
     let mut out = String::new();
     for chunk in node.text() {
         let trimmed = chunk.trim_end_matches('\n');
@@ -254,12 +220,8 @@ fn extract_description_text(html: &str) -> Option<String> {
 // Pure scanner
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Scan plain-text description content for source-classification evidence.
-///
-/// This is the pure, deterministic half of the Layer 2 pipeline — all
-/// fetching, caching, and rate-limiting is layered above it. Tests exercise
-/// this function directly with realistic description bodies copied from
-/// real Nyaa listings.
+/// Scan plain-text description content for source evidence. Pure: fetching,
+/// caching and rate limiting sit above it.
 ///
 /// Rules, applied in order:
 /// 1. Scan line-by-line for `Source:`/`Video Source:` labels and map the
@@ -270,10 +232,8 @@ fn extract_description_text(html: &str) -> Option<String> {
 /// 3. Scan the full body for raw source keywords (BDRip, WEB-DL, …) as a
 ///    fallback. Emits at 0.70.
 ///
-/// Multiple signals can be emitted — the aggregator handles conflict
-/// resolution. Duplicate signals pointing at the same source are suppressed
-/// so a description that says both "Source: BDMV" and "BluRay" only
-/// contributes one BluRay evidence record.
+/// Conflicting signals are all emitted for the aggregator to resolve. Each
+/// source appears at most once, from the strongest rule that found it.
 pub fn scan_description_for_signals(text: &str) -> Vec<SourceEvidence> {
     let mut evidence: Vec<SourceEvidence> = Vec::new();
     if text.trim().is_empty() {
@@ -287,11 +247,9 @@ pub fn scan_description_for_signals(text: &str) -> Vec<SourceEvidence> {
         let Some((label, value)) = split_label(line) else {
             continue;
         };
-        // Accept any label that ends with "source" — covers "source",
-        // "video source", "audio source", "main source", "raw source". We
-        // treat the audio/video split as a single source signal because
-        // hybrid releases are rare and the aggregator already flags
-        // conflicts as needs_review.
+        // Any label ending in "source" ("video source", "audio source", ...).
+        // Audio and video are not told apart: hybrids are rare and the
+        // aggregator flags a conflict for review.
         if !label.ends_with("source") {
             continue;
         }
@@ -313,9 +271,7 @@ pub fn scan_description_for_signals(text: &str) -> Vec<SourceEvidence> {
         }
     }
 
-    // Rule 3: free-text keyword fallback — only emits when we didn't
-    // already log evidence for that source from a stronger rule. Keeps
-    // confidence at 0.70.
+    // Rule 3: free-text keywords, only for a source no stronger rule found.
     for (needle, src) in FREE_TEXT_KEYWORDS {
         if evidence.iter().any(|e| e.source == *src) {
             continue;
@@ -331,19 +287,15 @@ pub fn scan_description_for_signals(text: &str) -> Vec<SourceEvidence> {
     evidence
 }
 
-/// Split a line on its first colon into (label, value). Trims both sides
-/// and returns `None` if there's no colon or the label contains non-label
-/// characters (avoiding false hits on URLs like `https://...` which contain
-/// a colon but no label).
+/// Split a line on its first colon into (trimmed label, value). `None` when
+/// there's no colon or the label isn't label-like (so `https://...` is
+/// not read as one).
 fn split_label(line: &str) -> Option<(String, &str)> {
     let (label, value) = line.split_once(':')?;
     let label_trim = label.trim();
     if label_trim.is_empty() || label_trim.len() > 32 {
         return None;
     }
-    // Labels are letters, digits, spaces, or hyphens. Anything else —
-    // slashes, dots, query params — almost certainly means this isn't a
-    // metadata line.
     if !label_trim
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-')
@@ -353,17 +305,14 @@ fn split_label(line: &str) -> Option<(String, &str)> {
     Some((label_trim.to_string(), value))
 }
 
-/// Map a captured source value (the right-hand side of a `Source:` line)
-/// to a concrete source enum. Accepts a variety of phrasings — `BDMV`,
-/// `Blu-ray Disc`, `BD25`, `WEB-DL`, `Amazon WEB-DL`, `Dragon Box DVD`, …
-/// Returns `None` if the value doesn't match any known fingerprint.
+/// Map the value of a `Source:` line (`BDMV`, `Blu-ray Disc`, `Amazon
+/// WEB-DL`, `Dragon Box DVD`, ...) to a [`Source`].
 fn map_source_phrase(value: &str) -> Option<Source> {
     let clean = value.trim();
     if clean.is_empty() {
         return None;
     }
-    // Order matters — check the most specific fingerprints first so
-    // "BD-Remux" matches the BluRay rule before the generic "remux" one.
+    // First match wins, so the most specific fingerprints come first.
     const PHRASES: &[(&str, Source)] = &[
         ("bdmv", Source::BluRay),
         ("bd25", Source::BluRay),
@@ -415,8 +364,7 @@ fn map_source_phrase(value: &str) -> Option<Source> {
     None
 }
 
-/// Product and physical-media names that imply a specific source without
-/// needing a structured metadata line. Matched as whole phrases.
+/// Product and physical-media names that imply a source anywhere in the body.
 const PRODUCT_NAMES: &[(&str, Source, &str)] = &[
     ("dragon box", Source::Dvd, "product: Dragon Box (DVD set)"),
     ("uhd bd", Source::BluRay, "product: UHD BD"),
@@ -428,8 +376,8 @@ const PRODUCT_NAMES: &[(&str, Source, &str)] = &[
     ("bd-box", Source::BluRay, "product: BD-Box"),
 ];
 
-/// Free-text fallback keywords. These are only consulted if stronger rules
-/// didn't already contribute a signal for the corresponding source.
+/// Free-text fallback keywords, consulted only for a source no stronger rule
+/// found.
 const FREE_TEXT_KEYWORDS: &[(&str, Source)] = &[
     ("bdrip", Source::BluRay),
     ("bd-rip", Source::BluRay),
@@ -444,18 +392,13 @@ const FREE_TEXT_KEYWORDS: &[(&str, Source)] = &[
     ("hdtv", Source::Hdtv),
 ];
 
-/// Case-insensitive phrase search. `needle` is already lowercase; `haystack`
-/// is assumed to have been lowercased by the caller. Used as a cheap
-/// substring search — we don't need word boundaries because the constants
-/// are long enough to avoid false positives ("bluray" won't land inside
-/// another English word).
+/// Substring search on lowercased text. No word boundaries: the needles are
+/// long enough not to occur inside ordinary words.
 fn contains_phrase(haystack: &str, needle: &str) -> bool {
     !needle.is_empty() && haystack.contains(needle)
 }
 
-/// Append an evidence record only if no prior record already matches on
-/// `(source, origin)`. Keeps the evidence list de-duplicated per-layer so
-/// a description that mentions "BDRip" three times doesn't triple-count.
+/// Append unless a record with the same `(source, origin)` is already there.
 fn push_unique(list: &mut Vec<SourceEvidence>, item: SourceEvidence) {
     if list
         .iter()
@@ -497,7 +440,6 @@ Subtitles: ASS/SSA
 ";
         let evidence = scan_description_for_signals(text);
         assert!(evidence.iter().any(|e| e.source == Source::BluRay));
-        // 0.85 because it was a structured Source: line.
         let bd = evidence
             .iter()
             .find(|e| e.source == Source::BluRay)
@@ -533,14 +475,12 @@ Video Codec: H.264
 
     #[test]
     fn product_name_dragon_box_without_label() {
-        // Plain mention in a paragraph, not a structured metadata line.
         let text = "Sourced from the Dragon Box release with upscale from 480p.";
         let evidence = scan_description_for_signals(text);
         let dvd = evidence
             .iter()
             .find(|e| e.source == Source::Dvd)
             .expect("expected Dragon Box to be detected");
-        // Product-name match gets 0.80.
         assert!((dvd.confidence - 0.80).abs() < 1e-4);
     }
 
@@ -552,8 +492,6 @@ Video Codec: H.264
 
     #[test]
     fn free_text_bdrip_falls_through_to_keyword_rule() {
-        // No structured label, no product name — just BDRip mentioned in
-        // the body. Should still emit a BluRay signal at 0.70.
         let text = "This is a BDRip with HEVC encoding from the Japanese BD.";
         let evidence = scan_description_for_signals(text);
         let bd = evidence
@@ -565,9 +503,7 @@ Video Codec: H.264
 
     #[test]
     fn structured_rule_beats_free_text_rule() {
-        // If there's both a "Source: BDMV" line AND stray "bdrip" text,
-        // only one BluRay signal should be emitted (the structured one,
-        // which is considered first).
+        // One BluRay signal, at the structured line's confidence.
         let text = "\
 Source: BDMV
 Notes: not a bdrip
@@ -578,15 +514,11 @@ Notes: not a bdrip
             .filter(|e| e.source == Source::BluRay)
             .collect();
         assert_eq!(bluray.len(), 1, "expected a single BluRay signal");
-        // And that signal's confidence should be the structured one.
         assert!((bluray[0].confidence - 0.85).abs() < 1e-4);
     }
 
     #[test]
     fn structured_audio_and_video_source_dedup_to_single_signal() {
-        // Hybrid-source releases list both Video Source: and Audio Source:
-        // — we treat them as one signal each, but because they agree
-        // (both BluRay), only one evidence record should land.
         let text = "\
 Video Source: Blu-ray Disc
 Audio Source: Blu-ray Disc
@@ -601,8 +533,7 @@ Audio Source: Blu-ray Disc
 
     #[test]
     fn structured_audio_video_source_disagreement_emits_conflict() {
-        // When video and audio sources disagree, emit both — the aggregator
-        // will detect the strong conflict and flag the release for review.
+        // Both are emitted for the aggregator to flag as a conflict.
         let text = "\
 Video Source: Blu-ray Disc
 Audio Source: Amazon WEB-DL
@@ -626,9 +557,6 @@ Audio Source: Amazon WEB-DL
 
     #[test]
     fn unrelated_colons_are_not_mistaken_for_metadata() {
-        // URLs and timestamps contain colons. The label-validation step
-        // should reject them so we don't emit bogus evidence from a
-        // "https://..." line.
         let text = "\
 See https://example.com/anime/12345 for details.
 Runtime: 23:52
@@ -639,7 +567,6 @@ Episodes: 12
 
     #[test]
     fn duplicate_keyword_hits_dedup() {
-        // Multiple mentions of the same keyword → single evidence record.
         let text = "A BDRip. Also a BDRip. Still a BDRip. BDRip BDRip BDRip.";
         let evidence = scan_description_for_signals(text);
         let bd_count = evidence
@@ -748,9 +675,8 @@ Video: 1080p HEVC
 
     #[tokio::test]
     async fn only_an_answer_about_the_torrent_is_cached() {
-        // A 429, a 503 or a challenge page used to be cached as a blank
-        // description for 90 days. Now only Nyaa's answer about the
-        // torrent is: its description, or "gone" (404 / 410) as blank.
+        // A 429, a 503 or a challenge page is not cached. Only the
+        // description, or "gone" (404 / 410) as blank, is.
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;

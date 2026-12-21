@@ -1,19 +1,14 @@
-//! Where Ryokan keeps its own state (issue #259).
+//! Where Ryokan keeps its own state.
 //!
-//! Everything Ryokan writes for itself (the SQLite database, the AEAD
-//! key file, the artwork and anibridge caches, backups, and the
-//! reset-auth sentinel) lives under one data directory:
-//! `RYOKAN_DATA_DIR`, else the CWD-relative `data` that `cargo run`
-//! has always used. The Docker image sets `RYOKAN_DATA_DIR=/data`, so
-//! moving the state elsewhere (`/config`, freeing `/data` for a shared
-//! media mount) is one variable plus the matching volume.
+//! Everything Ryokan writes for itself (database, key file, artwork and
+//! anibridge caches, backups, reset-auth sentinel) lives under one data
+//! directory: `RYOKAN_DATA_DIR`, else the CWD-relative `data`. The
+//! per-path variables (`DATABASE_URL`, `RYOKAN_KEY_FILE_PATH`,
+//! `RYOKAN_MEDIA_CACHE_DIR`, `RYOKAN_ANIBRIDGE_CACHE_DIR`) override single
+//! paths.
 //!
-//! The per-path variables (`DATABASE_URL`, `RYOKAN_KEY_FILE_PATH`,
-//! `RYOKAN_MEDIA_CACHE_DIR`, `RYOKAN_ANIBRIDGE_CACHE_DIR`) still win
-//! over the derived defaults, so an install that set them keeps its
-//! layout. The resolvers below are pure over their inputs and read the
-//! environment only in the thin wrappers, which keeps them testable
-//! without touching process-wide env state.
+//! The resolvers are pure over their inputs; only the thin wrappers read
+//! the environment, so tests never touch process-wide env state.
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub const DATA_DIR_DEFAULT: &str = "data";
 /// Database file name inside the data directory.
 pub const DB_FILE_NAME: &str = "ryokan.db";
-/// Password-recovery sentinel, next to the database (#22).
+/// Password-recovery sentinel, next to the database.
 pub const RESET_AUTH_SENTINEL: &str = ".reset-auth";
 
 /// A set, non-blank environment variable. Blank counts as unset so a
@@ -54,8 +49,7 @@ pub fn default_db_path() -> PathBuf {
 
 /// The live database path: the file part of `DATABASE_URL` when it is
 /// a plain `sqlite://<path>` URL (query string stripped), else
-/// [`default_db_path`]. Shared by backup / restore and the
-/// `--sanitize-db-for-debug` CLI.
+/// [`default_db_path`].
 pub fn live_db_path() -> PathBuf {
     resolve_live_db_path(database_url().as_deref(), &data_dir())
 }
@@ -75,9 +69,9 @@ fn resolve_live_db_path(database_url: Option<&str>, data_dir: &Path) -> PathBuf 
 }
 
 /// The directory holding the live database. Backup work dirs, the
-/// pending-restore dir, the default backup folder, and the reset-auth
-/// sentinel live here, so they share the database's filesystem even
-/// when `DATABASE_URL` points somewhere other than the data directory.
+/// pending restore, the default backup folder and the reset-auth
+/// sentinel live here, on the database's filesystem even when
+/// `DATABASE_URL` points outside the data directory.
 pub fn db_dir() -> PathBuf {
     parent_or(&live_db_path(), data_dir())
 }
@@ -191,15 +185,12 @@ pub fn opening_creates_db(database_url: Option<&str>) -> bool {
         .is_some_and(|(_, query)| query.split('&').any(|pair| pair == "mode=rwc"))
 }
 
-/// Keep the database and its `-wal` / `-shm` files private to Ryokan's
-/// user (0600). SQLite created them with the umask's mode (0644 on most
-/// systems), and they hold session hashes, download-client passwords,
-/// indexer and *arr keys: anyone else on a shared host could read them.
-/// When opening will create the database anyway (`create`, see
-/// [`opening_creates_db`]), a missing one is created 0600 here first so
-/// SQLite inherits the mode for its WAL files; existing ones are
-/// tightened either way. Best effort: a failure is logged and boot
-/// continues.
+/// Keep the database and its `-wal` / `-shm` files 0600: they hold
+/// session hashes, client passwords and API keys, and SQLite creates
+/// them with the umask's mode (often 0644). When opening will create the
+/// database anyway (`create`, [`opening_creates_db`]), a missing one is
+/// created 0600 here first so SQLite's WAL files inherit the mode;
+/// existing files are tightened. Best effort: a failure is logged.
 #[cfg(unix)]
 pub fn make_db_private(db_path: &Path, create: bool) {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -263,9 +254,8 @@ mod db_private_tests {
 
     #[test]
     fn a_database_url_that_does_not_create_gets_no_file() {
-        // Pre-creating it booted an explicit `DATABASE_URL` on a fresh
-        // empty database (with `/setup` open) where sqlx would have
-        // refused a missing file.
+        // Pre-creating it would boot an explicit `DATABASE_URL` on an
+        // empty database (with `/setup` open) where sqlx refuses.
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("ryokan.db");
         make_db_private(&db, false);

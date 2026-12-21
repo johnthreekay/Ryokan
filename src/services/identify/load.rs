@@ -94,10 +94,8 @@ pub async fn load_franchises_for_series(
     load_franchises_for_details(db, rows, &details).await
 }
 
-/// Every library row's cached detail (`series_metadata_cache`), keyed by
-/// series id, in one query. A read error or a blob that does not parse
-/// reads as no detail. RSS reads it once per sweep for both the
-/// franchises and its own aliases.
+/// Every library row's cached detail (`series_metadata_cache`) by series
+/// id, in one query. A read error or an unparseable blob reads as no detail.
 pub async fn cached_series_details(db: &SqlitePool) -> HashMap<i64, AnimeDetail> {
     sqlx::query("SELECT series_id, detail_json FROM series_metadata_cache")
         .fetch_all(db)
@@ -303,11 +301,10 @@ impl Walk {
 }
 
 impl FranchiseGraph {
-    /// The part of this graph [`load_graph`] would walk from `root` had
-    /// the caches held exactly this graph: for cutting one entry's
-    /// franchise out of a graph of many (the corpus tests). `None` when
-    /// `root` is not a node. [`FranchiseGraph::index`] once, then
-    /// [`GraphIndex::around`], for many roots.
+    /// The part of this graph [`load_graph`] would walk from `root` had the
+    /// caches held exactly this graph, for cutting one franchise out of many
+    /// (the corpus tests). `None` when `root` is not a node. For many roots,
+    /// [`FranchiseGraph::index`] once, then [`GraphIndex::around`].
     pub fn around(&self, root: i64) -> Option<FranchiseGraph> {
         self.index().around(root)
     }
@@ -848,7 +845,7 @@ mod tests {
         let franchise = load_franchise(&db, &s1, 0, &[]).await;
         let verdict = super::super::identify(
             &franchise,
-            "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)",
+            "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08 [1080p CR WEB-DL AVC AAC][MultiSub][96DFDC37]",
         );
         assert!(verdict.is_veto(), "{verdict:?}");
         // A change to the caches rebuilds. (A hit under the same

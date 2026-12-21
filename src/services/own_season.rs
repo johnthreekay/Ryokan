@@ -11,12 +11,12 @@
 //! under, and the season a split part counts in
 //! (`series.cumulative_offset_season`). A file is then one of three:
 //!
-//! - **Own**: no season in its name, season 1 (Ryokan's own naming), or a
+//! - Own: no season in its name, season 1 (Ryokan's own naming), or a
 //!   season known to be the series'.
-//! - **Another season's**: any other tag, once the series' season is
+//! - Another season's: any other tag, once the series' season is
 //!   known. A series is known to be a first season when nothing comes
 //!   before it ([`is_first_season`]).
-//! - **Unclear**: a later season's tag where that is not known, or where
+//! - Unclear: a later season's tag where that is not known, or where
 //!   the season is shared with an earlier part, whose episodes it may
 //!   number (`S03E05` beside "Season 3 Part 2").
 //!
@@ -26,15 +26,13 @@
 //! download the episode again. And it is never replaced: an import only
 //! takes the place of an own file.
 //!
-//! **While the mappings are not loaded** (the first seconds after a
-//! start, and for as long as their download fails with no copy on disk)
-//! what they would say is not known, and they can take any season away.
-//! Every later season's tag is then unclear: neither replaced as the
-//! series' own nor dropped as another's, which downloaded its episode
-//! again. A season the series' names or stored ids give it is still on
-//! the pages for that time ([`OwnSeason::unconfirmed`]), so a library
-//! kept under season folders does not lose its files there at every
-//! start.
+//! While the mappings are not loaded (the first seconds after a
+//! start, or while their download fails with no copy on disk) they could
+//! take any season away, so every later season's tag is unclear: neither
+//! replaced as the series' own nor dropped as another's (which would
+//! download its episode again). A season the series' names or stored ids
+//! give is still shown meanwhile ([`OwnSeason::unconfirmed`]), so a
+//! library kept under season folders keeps its files on the pages.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -219,9 +217,8 @@ impl OwnSeason {
     }
 
     /// A folder scan read by the series' season. With no episode count
-    /// (`known_total` 0) there is no list to hold a file against: every
-    /// file is shown and counts, as before there was any rule, but only
-    /// an own file is ever replaced.
+    /// (`known_total` 0) every file is shown and counts, but only an own
+    /// file is ever replaced.
     pub fn read(&self, files: Vec<EpisodeFile>, known_total: i64) -> SeriesFiles {
         let mut read = SeriesFiles {
             shows_all: known_total <= 0,
@@ -341,8 +338,8 @@ impl SeriesFiles {
     }
 }
 
-/// The episodes of `files`, every one of a multi-episode file's (#246). A
-/// file numbered 0 or below holds none.
+/// The episodes of `files`, every one of a multi-episode file's. A file
+/// numbered 0 or below holds none.
 fn episodes<'a>(files: impl Iterator<Item = &'a EpisodeFile>) -> HashSet<i32> {
     files
         .filter(|f| f.episode_number > 0)
@@ -510,13 +507,9 @@ mod tests {
         anibridge::clear_cache_for_tests().await;
     }
 
-    /// The mappings are not in for the first seconds after a start, and
-    /// for as long as their download fails with no copy on disk. What
-    /// they would say was read as "the entry is not in them": a sequel
-    /// TVDB has seven episodes into its season 2 had `S02E05` as its own
-    /// episode 5 (an upgrade target, replaced by an import), and one TVDB
-    /// files as season 4 had `S04E05` as another season's, so its
-    /// episode 5 was missing and downloaded again.
+    /// Mappings not loaded must not read as "the entry is not in them":
+    /// `S02E05` would be taken as the series' own (and replaced), or
+    /// `S04E05` as another season's (and downloaded again).
     #[tokio::test]
     async fn until_the_mappings_load_a_later_season_s_tag_is_unclear() {
         let db = in_memory_pool().await;

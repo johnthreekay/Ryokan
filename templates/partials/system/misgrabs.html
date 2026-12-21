@@ -1,18 +1,14 @@
 {% import "ui.html" as ui %}
-{# System → Misgrabs. Same shape as Downloads → Blocklist: an
-   `rss-panel` card around an `rss-table`. A successful Restore or
-   Dismiss swaps its own row away (static/js/misgrabs.js), so the empty
-   state is always rendered and only hidden while rows exist; the JS
-   reveals it once the table drains without a reload. #}
+{# System, Misgrabs. A Restore or Dismiss removes its own row (misgrabs.js), so
+   the empty state is always rendered and hidden while rows exist. #}
 <div class="rss-panel">
     {# No title: the page toolbar names the section. #}
     <div class="cf-section">
         <div class="logs-empty" id="misgrab-empty-state" {% if !misgrab_entries.is_empty() %}hidden{% endif %}>No misgrabs.</div>
         <div class="rss-table-wrap" id="misgrab-table" {% if misgrab_entries.is_empty() %}hidden{% endif %}>
             <table class="rss-table misgrab-table table-stacks">
-                {# Fixed layout: the card is ~880px wide with the sidebar, so
-                   the columns share it by share instead of letting a long
-                   file name push the actions off the edge. #}
+                {# Fixed layout so a long file name can't push the actions off
+                   the card. #}
                 <colgroup>
                     <col style="width:9%">
                     <col style="width:18%">

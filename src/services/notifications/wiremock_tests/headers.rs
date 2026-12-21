@@ -1,7 +1,5 @@
-//! Custom-header pass-through. User-configured headers must reach
-//! the receiver verbatim, in insertion order, and must be added
-//! after the load-bearing `X-Ryokan-*` envelope so a user who
-//! deliberately overrides (say) `User-Agent` can.
+//! User headers reach the receiver as configured and override the
+//! built-in ones, except `Content-Type` and the signature.
 
 use super::fixture::{make_provider_with_headers, sample_event};
 use crate::services::notifications::NotificationProvider;
@@ -31,13 +29,7 @@ async fn custom_headers_reach_the_receiver() {
 
 #[tokio::test]
 async fn custom_headers_can_override_x_ryokan_event_but_not_signature() {
-    // Custom headers are added last so users can override anything
-    // except `Content-Type` and `X-Ryokan-Signature` (the two
-    // load-bearing wire-contract headers). Pinned so a refactor
-    // that flips the header-add order can't silently break the
-    // override use case (e.g., a user wants a constant correlation
-    // id under the `X-Ryokan-Event` slot for downstream log
-    // routing).
+    // A user's `X-Ryokan-Event` replaces the built-in one.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))
@@ -55,11 +47,7 @@ async fn custom_headers_can_override_x_ryokan_event_but_not_signature() {
 
 #[tokio::test]
 async fn user_override_of_x_ryokan_signature_is_silently_dropped() {
-    // A user who configured `X-Ryokan-Signature` as a custom header
-    // would otherwise overwrite the computed HMAC, breaking
-    // receiver-side verification with no obvious cause from
-    // Ryokan's side. The build_request layer skips the override
-    // and the legitimate signature still reaches the receiver.
+    // A user `X-Ryokan-Signature` is skipped; the computed one goes out.
     use super::fixture::sample_event;
     use crate::services::notifications::NotificationProvider;
     use crate::services::notifications::webhook::{WebhookConfig, WebhookProvider};
@@ -85,11 +73,8 @@ async fn user_override_of_x_ryokan_signature_is_silently_dropped() {
             headers: vec![("X-Ryokan-Signature".into(), "sha256=00deadbeef".into())],
         },
     );
-    // The forged-signature mock returns 404 (the matcher requires
-    // the malicious value); the real-signature mock returns 200.
-    // If the override was honored the request would 404, and `send`
-    // would surface Err. Reaching `Ok` proves the override was
-    // dropped and the legitimate sha256=<real-hex> went on the wire.
+    // Only the real signature matches the 200 mock, so `Ok` proves the
+    // forged one was dropped.
     provider
         .send(&sample_event())
         .await
@@ -98,9 +83,7 @@ async fn user_override_of_x_ryokan_signature_is_silently_dropped() {
 
 #[tokio::test]
 async fn user_override_of_content_type_is_silently_dropped() {
-    // Same defense as the signature case — a user who configured
-    // `Content-Type: text/plain` would force receivers expecting
-    // JSON into a parse failure path. Skip the override.
+    // A user `Content-Type` is skipped: receivers expect JSON.
     use super::fixture::sample_event;
     use crate::services::notifications::NotificationProvider;
     use crate::services::notifications::webhook::{WebhookConfig, WebhookProvider};

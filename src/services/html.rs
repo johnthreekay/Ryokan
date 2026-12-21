@@ -16,12 +16,10 @@ fn escape_html(input: &str) -> String {
     escaped
 }
 
-/// `url` for an `href`, or `""` when it isn't http(s) or magnet.
-/// Release links come from indexers and feeds, and a `javascript:` (or
-/// `data:`) link rendered into an `href` runs in Ryokan's origin when
-/// clicked. Every release link is rendered by a template through this
-/// (the Search page's later pages were once built in script, with a
-/// copy of this rule there).
+/// `url` for an `href`, or `""` when it isn't http(s) or magnet. Release
+/// links come from indexers and feeds, and a `javascript:` or `data:` link
+/// in an `href` runs in Ryokan's origin when clicked. Every release link is
+/// rendered through this.
 pub fn safe_href(url: &str) -> &str {
     let trimmed = url.trim();
     let lower = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
@@ -65,13 +63,11 @@ pub fn sanitize_rich_description(raw: &str, treat_as_html: bool) -> String {
     collapse_breaks(&Builder::default().tags(tags).clean(&fragment).to_string())
 }
 
-/// `html` with every run of two or more `<br>` (nothing but whitespace
-/// between them) cut to one blank line, and none left at either end.
-/// AniList parts a synopsis from its source credit with four, which is
-/// three empty lines on the series page, and a stylesheet cannot size a
-/// `<br>`: Chromium ignores everything on one but `display: none`.
-/// Takes the sanitizer's output, where a break is spelled `<br>` and
-/// nothing else. The series page calls it again when it renders, for
+/// `html` with every run of two or more `<br>` (only whitespace between) cut
+/// to one blank line, and none at either end. AniList separates a synopsis
+/// from its credit with four, and CSS can't size a `<br>` (Chromium ignores
+/// everything on one but `display: none`). Expects the sanitizer's output,
+/// where a break is spelled `<br>`. The series page runs it again for
 /// descriptions cached before the sanitizer did.
 pub fn collapse_breaks(html: &str) -> String {
     const BR: &str = "<br>";

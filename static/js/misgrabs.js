@@ -1,9 +1,8 @@
-// System > Misgrabs. The Restore and Dismiss forms are plain hx-post
-// rows: a successful response is an empty 200 that swaps the row away,
-// and the outcome rides in an HX-Trigger event so one listener can
-// toast it and reveal the empty state once the table drains. A failed
-// action comes back with HX-Reswap: none, so the row stays and only the
-// toast fires.
+// System > Misgrabs. Restore and Dismiss are plain hx-post rows: success
+// is an empty 200 that swaps the row away, with the outcome in an
+// HX-Trigger event that one listener toasts (and shows the empty state
+// once the table drains). A failure comes back with HX-Reswap: none, so
+// the row stays and only the toast fires.
 (function () {
     if (window.__ryokanMisgrabDocListeners) return;
     window.__ryokanMisgrabDocListeners = true;

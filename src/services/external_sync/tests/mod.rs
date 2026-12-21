@@ -7,17 +7,12 @@ use crate::models::series_custom_lists;
 use crate::services::{anibridge, anilist, jikan, mal};
 use std::collections::HashMap;
 
-/// The anibridge CACHE is process-global, so the three async
-/// resolver tests below have to serialize their seed→lookup→clear
-/// sequences or they race each other. A static Mutex held for the
-/// duration of each test is the simplest reliable guard; using
-/// `tokio::sync::Mutex` (not std) so awaits inside the critical
-/// section don't deadlock on a parking-lot lock.
+/// The anibridge cache is process-global: the resolver tests hold this for
+/// their whole seed, lookup, clear sequence.
 static ANIBRIDGE_CACHE_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn prefs_default() -> ImportPreferences {
-    // Watching + Planning on, the rest off — the plan-doc-decided
-    // shape that fresh installs land at.
+    // Watching and Planning on: a fresh install's defaults.
     ImportPreferences {
         import_watching: true,
         import_planning: true,
@@ -61,9 +56,7 @@ fn anilist_status_strings_map_to_normalized() {
         NormalizedStatus::from_anilist("REPEATING"),
         NormalizedStatus::Repeating
     );
-    // Unknown values fall through to the safe Planning default
-    // so a future AL enum addition doesn't accidentally route
-    // entries to a destructive monitor mode.
+    // Unknown values read as Planning.
     assert_eq!(
         NormalizedStatus::from_anilist("hypothetical_new_value"),
         NormalizedStatus::Planning
@@ -92,8 +85,7 @@ fn mal_status_strings_map_to_normalized() {
         NormalizedStatus::from_mal("completed"),
         NormalizedStatus::Completed
     );
-    // MAL has no `repeating` value; unknown strings fall through
-    // to the safe Planning default.
+    // MAL has no `repeating`; unknown strings read as Planning.
     assert_eq!(
         NormalizedStatus::from_mal("garbage"),
         NormalizedStatus::Planning
@@ -102,8 +94,6 @@ fn mal_status_strings_map_to_normalized() {
 
 #[test]
 fn monitor_mode_for_status_follows_the_owners_mapping() {
-    // Watching and Planning are wanted whole. Paused, Dropped and
-    // Completed are not monitored.
     for status in [
         NormalizedStatus::Watching,
         NormalizedStatus::Repeating,
@@ -130,10 +120,9 @@ fn monitor_mode_for_status_follows_the_owners_mapping() {
 
 #[test]
 fn skip_already_watched_flips_only_watching_to_existing() {
-    // The skip toggle is for someone moving over from streaming: of a
-    // show they are watching they want the new episodes, not the back
-    // catalog. Nothing of a planned show has been watched, so Planning
-    // stays `all`, and the unmonitored statuses stay unmonitored.
+    // Of a show being watched elsewhere the user wants new episodes, not the
+    // back catalog. Nothing of a planned show has been watched, so Planning
+    // stays `all`.
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Watching, true),
         MonitorMode::Existing
@@ -162,23 +151,19 @@ fn skip_already_watched_flips_only_watching_to_existing() {
 #[test]
 fn import_status_filters_by_per_list_preferences() {
     let prefs = prefs_default();
-    // Default-on lists pass through.
     assert!(import_status(NormalizedStatus::Watching, &prefs));
     assert!(import_status(NormalizedStatus::Repeating, &prefs));
     assert!(import_status(NormalizedStatus::Planning, &prefs));
-    // Default-off lists are dropped.
     assert!(!import_status(NormalizedStatus::Paused, &prefs));
     assert!(!import_status(NormalizedStatus::Dropped, &prefs));
     assert!(!import_status(NormalizedStatus::Completed, &prefs));
 
-    // Flip a few flags and re-check.
     let mut prefs = prefs;
     prefs.import_watching = false;
     prefs.import_completed = true;
     assert!(!import_status(NormalizedStatus::Watching, &prefs));
     assert!(import_status(NormalizedStatus::Completed, &prefs));
-    // Repeating tracks Watching's flag — they're the same bucket
-    // for import purposes.
+    // Repeating shares Watching's flag.
     assert!(!import_status(NormalizedStatus::Repeating, &prefs));
 }
 
@@ -196,11 +181,8 @@ fn al_entry(media_id: i64, status: &str) -> anilist::AniListMediaListEntry {
 
 #[test]
 fn entries_from_anilist_passes_all_statuses_through_unfiltered() {
-    // Filter moved from conversion time to merge time so existing
-    // series with a filtered-out status still get monitor_mode
-    // updated (Watching → Dropped on AL must downgrade local
-    // monitor_mode even with import_dropped=false). All four
-    // statuses pass through here regardless of prefs.
+    // Conversion doesn't filter by import preferences: existing series must
+    // follow a status change even when that status's import is off.
     let raw = vec![
         al_entry(1, "CURRENT"),
         al_entry(2, "PLANNING"),
@@ -231,10 +213,8 @@ fn mal_entry(media_id: i64, status: &str) -> mal::MalAnimeListEntry {
 
 #[test]
 fn entries_from_mal_leaves_anilist_id_at_zero_for_resolution() {
-    // The merge engine resolves MAL → AL via anibridge before
-    // writing to series. Until then, anilist_id is the sentinel
-    // 0 so a regression that skips the resolution step writes a
-    // visibly-broken value rather than a silently-wrong one.
+    // MAL entries stay at 0 until resolution, so a skipped resolution shows
+    // as a plainly broken id.
     let raw = vec![mal_entry(101, "watching"), mal_entry(102, "plan_to_watch")];
     let entries = entries_from_mal(raw);
     assert_eq!(entries.len(), 2);
@@ -293,16 +273,13 @@ fn entry(provider: &str, anilist_id: i64, status: NormalizedStatus) -> SyncEntry
 
 #[test]
 fn should_full_resync_when_no_cursor_at_all() {
-    // Fresh link: list_last_synced_at and list_full_resync_at are
-    // both None → first sync MUST be full to populate everything.
+    // Fresh link: the first sync is full.
     assert!(should_full_resync(None, None, 1_700_000_000));
 }
 
 #[test]
 fn should_full_resync_when_only_full_resync_missing() {
-    // Defensive: list_last_synced_at populated but
-    // list_full_resync_at NULL means the cursor schema landed
-    // mid-deployment; treat as "no full sync ever, run one now."
+    // Cursor set but no full resync on record: run one.
     assert!(should_full_resync(Some(1_700_000_000), None, 1_700_000_001));
 }
 
@@ -328,7 +305,6 @@ fn should_full_resync_after_seven_day_window() {
 
 #[test]
 fn drop_entries_before_cursor_passes_all_when_cursor_missing() {
-    // First sync ever: cursor None means every entry merges.
     let mk = |ts| SyncEntry {
         provider: external_accounts::PROVIDER_ANILIST.to_string(),
         provider_media_id: ts,
@@ -346,14 +322,9 @@ fn drop_entries_before_cursor_passes_all_when_cursor_missing() {
 
 #[tokio::test]
 async fn tick_once_or_busy_returns_busy_when_lock_held() {
-    // Hold the sync lock from a separate task and assert that
-    // tick_once_or_busy fails fast with the user-facing message.
-    // Regression for the PR #94 finding: supervised + manual
-    // races used to spawn two concurrent fetches. Works on the
-    // default current_thread runtime because tokio::sync::Mutex
-    // and Notify cooperatively yield — the holder runs to the
-    // lock + notify_one + .notified() suspension point, then
-    // control returns here for the try_lock attempt.
+    // A held lock makes the manual trigger fail at once. Works on the
+    // current-thread runtime: the holder task runs to its `notified()` await
+    // before the `try_lock` here.
     let lock_held = std::sync::Arc::new(tokio::sync::Notify::new());
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let lh = lock_held.clone();
@@ -376,10 +347,7 @@ async fn tick_once_or_busy_returns_busy_when_lock_held() {
 
 #[test]
 fn drop_entries_before_cursor_keeps_boundary_and_newer_entries() {
-    // cursor = 100: entries with updated_at >= 100 survive; only
-    // strictly-older entries drop. Inclusive boundary is the safe
-    // direction — see the doc comment on drop_entries_before_cursor
-    // for the read-after-write / clock-skew rationale.
+    // Inclusive boundary: `updated_at == cursor` survives.
     let mk = |ts| SyncEntry {
         provider: external_accounts::PROVIDER_ANILIST.to_string(),
         provider_media_id: ts,
@@ -418,7 +386,6 @@ async fn merge_creates_new_series_with_resolved_monitor_mode() {
     assert_eq!(outcome.unchanged, 0);
     assert!(outcome.failed.is_empty());
 
-    // Watching + skip_already_watched=false → monitor_mode = "all"
     let row = series::get_by_anilist_id(&db, 12345)
         .await
         .unwrap()
@@ -426,11 +393,7 @@ async fn merge_creates_new_series_with_resolved_monitor_mode() {
     assert_eq!(row.monitor_mode, MonitorMode::All.as_str());
     assert_eq!(row.title_english, "Example");
 
-    // Newly-created series MUST yield an artwork spec so the
-    // post-merge bulk-mode pass has the cover + banner URLs to
-    // fetch. Without this the spec lookup would silently no-op
-    // and the user's library would render via upstream-source
-    // fallback URLs forever.
+    // The artwork spec carries the URLs the post-merge task caches.
     assert_eq!(outcome.new_artwork.len(), 1);
     assert_eq!(
         outcome.new_artwork[0].cover_url,
@@ -441,10 +404,7 @@ async fn merge_creates_new_series_with_resolved_monitor_mode() {
         "https://example/banner.jpg"
     );
 
-    // metadata_cache row is written inline so the UI sees full
-    // metadata immediately on next page load instead of waiting
-    // on the next 12h metadata_refresh sweep. Without this the
-    // newly-imported series page renders bare title + status only.
+    // The metadata cache is written during the merge, not left to the sweep.
     let cached = crate::models::metadata_cache::get_by_series_id(&db, row.id)
         .await
         .unwrap()
@@ -458,8 +418,7 @@ async fn merge_creates_new_series_with_resolved_monitor_mode() {
 async fn merge_updates_existing_series_when_monitor_mode_differs() {
     let db = crate::test_support::in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 12345, "Example").await;
-    // Default seed leaves monitor_mode empty; set it to a known
-    // starting value so we can prove the merge changed it.
+    // The seed leaves monitor_mode empty; start from a known value.
     sqlx::query("UPDATE series SET monitor_mode = ? WHERE id = ?")
         .bind(MonitorMode::Future.as_str())
         .bind(series_id)
@@ -467,7 +426,6 @@ async fn merge_updates_existing_series_when_monitor_mode_differs() {
         .await
         .unwrap();
 
-    // No detail map needed — series already exists.
     let entries = vec![entry(
         external_accounts::PROVIDER_ANILIST,
         12345,
@@ -507,9 +465,7 @@ async fn merge_leaves_existing_series_alone_when_monitor_mode_matches() {
 #[tokio::test]
 async fn merge_defers_negated_id_entries_for_jikan_path() {
     let db = crate::test_support::in_memory_pool().await;
-    // -7777 means anibridge missed; the Jikan-fallback merge path
-    // (next commit) will handle these. For now they're counted
-    // and skipped.
+    // -7777: an anibridge miss, left for the Jikan pass.
     let entries = vec![entry(
         external_accounts::PROVIDER_MAL,
         -7777,
@@ -524,8 +480,7 @@ async fn merge_defers_negated_id_entries_for_jikan_path() {
 #[tokio::test]
 async fn merge_records_failure_when_detail_missing_for_new_id() {
     let db = crate::test_support::in_memory_pool().await;
-    // AL id present in entries but absent from detail_map
-    // (AL deleted the entry upstream is the canonical case).
+    // In entries but not in detail_map: deleted on AniList.
     let entries = vec![entry(
         external_accounts::PROVIDER_ANILIST,
         99999,
@@ -541,9 +496,7 @@ async fn merge_records_failure_when_detail_missing_for_new_id() {
 #[tokio::test]
 async fn merge_jikan_fallback_creates_series_with_negated_sentinel() {
     let db = crate::test_support::in_memory_pool().await;
-    // Seed Jikan's detail cache so the merge call hits the cache
-    // rather than the live Jikan API. mal_id 555 ↔ negated AL id
-    // -555 (the sync-time sentinel).
+    // Seeded MAL detail cache, so no live request. MAL 555 is sentinel -555.
     let detail = make_detail(-555, "Jikan-only Show", "TV", "RELEASING");
     let mut detail = detail;
     detail.id_mal = Some(555);
@@ -558,9 +511,7 @@ async fn merge_jikan_fallback_creates_series_with_negated_sentinel() {
     assert_eq!(outcome.created, 1);
     assert!(outcome.failed.is_empty());
 
-    // The new row carries the negated sentinel — preserves the
-    // existing `> 0` filters on every AL call site so this entry
-    // routes back through Jikan on refresh.
+    // The row keeps the sentinel, so every AniList call site skips it.
     let row = series::get_by_anilist_id(&db, -555)
         .await
         .unwrap()
@@ -574,9 +525,7 @@ async fn merge_jikan_fallback_creates_series_with_negated_sentinel() {
 
 #[tokio::test]
 async fn merge_jikan_fallback_skips_positive_ids() {
-    // The Jikan pass must only touch negated-id entries. A
-    // positive AL id sneaking in would be a logic bug — the AL
-    // pass already handled it.
+    // The Jikan pass takes only sentinel ids.
     let db = crate::test_support::in_memory_pool().await;
     let entries = vec![entry(
         external_accounts::PROVIDER_ANILIST,
@@ -592,8 +541,7 @@ async fn merge_jikan_fallback_skips_positive_ids() {
 
 #[test]
 fn merge_pass_combines_outcomes_and_drains_deferred_counter() {
-    // AL pass deferred 3 entries; Jikan pass merged 2 + failed 1
-    // (3 entries handled). Combined deferred drops to 0.
+    // Three deferred, three handled (two merged, one failed): none left.
     let al = MergeOutcome {
         created: 5,
         monitor_mode_updated: 2,
@@ -637,14 +585,12 @@ fn merge_pass_combines_outcomes_and_drains_deferred_counter() {
     assert_eq!(combined.unchanged, 10);
     assert_eq!(combined.deferred_jikan, 0);
     assert_eq!(combined.failed.len(), 1);
-    // Artwork specs concatenate across passes — the bulk-mode
-    // post-merge task expects the full list of new series.
     assert_eq!(combined.new_artwork.len(), 3);
 }
 
 #[test]
 fn merge_pass_keeps_remaining_deferred_when_jikan_partial() {
-    // AL deferred 5; Jikan only handled 2. 3 still deferred.
+    // Five deferred, two handled: three left.
     let al = MergeOutcome {
         created: 0,
         monitor_mode_updated: 0,
@@ -717,9 +663,7 @@ async fn merge_skip_already_watched_lands_existing_for_watching_only() {
 #[tokio::test]
 async fn resolve_mal_anilist_ids_uses_anibridge_hit() {
     let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
-    // Cache-hit path: MAL 1234 → AL 9999 lives in the seeded
-    // anibridge cache, so the resolver writes the real AL id back
-    // onto the SyncEntry.
+    // MAL 1234 maps to AniList 9999 in the seeded cache.
     let _guard = ANIBRIDGE_CACHE_GUARD.lock().await;
     anibridge::seed_mal_to_anilist_for_tests(&[(1234, 9999)]).await;
 
@@ -746,9 +690,7 @@ async fn resolve_mal_anilist_ids_uses_anibridge_hit() {
 #[tokio::test]
 async fn resolve_mal_anilist_ids_falls_back_to_negated_sentinel_on_miss() {
     let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
-    // Empty cache → every lookup misses, every MAL entry gets
-    // anilist_id = -provider_media_id. This is the reconcile-
-    // path-friendly state from the existing Jikan fallback flow.
+    // Empty cache: every MAL entry gets the `-mal_id` sentinel.
     let _guard = ANIBRIDGE_CACHE_GUARD.lock().await;
     anibridge::seed_mal_to_anilist_for_tests(&[]).await;
 
@@ -784,10 +726,8 @@ async fn resolve_mal_anilist_ids_falls_back_to_negated_sentinel_on_miss() {
 #[tokio::test]
 async fn resolve_mal_anilist_ids_passes_through_anilist_entries_unchanged() {
     let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
-    // AL entries (anilist_id != 0) MUST NOT be touched even if a
-    // MAL ID with the same numeric value happens to live in the
-    // cache. Otherwise an AL entry whose AL id collides with some
-    // MAL id would be silently rewritten.
+    // An AniList entry is never resolved, even when its id is also a mapped
+    // MAL id.
     let _guard = ANIBRIDGE_CACHE_GUARD.lock().await;
     anibridge::seed_mal_to_anilist_for_tests(&[(1234, 9999)]).await;
 
@@ -812,10 +752,6 @@ async fn resolve_mal_anilist_ids_passes_through_anilist_entries_unchanged() {
 
 #[test]
 fn entries_from_mal_passes_all_statuses_through_unfiltered() {
-    // Conversion no longer filters; merge step gates create-only
-    // by import preference. Every status passes through here so
-    // existing series with a filtered-out new status still get
-    // their monitor_mode updated downstream.
     let raw = vec![
         mal_entry(1, "watching"),
         mal_entry(2, "on_hold"),
@@ -829,11 +765,8 @@ fn entries_from_mal_passes_all_statuses_through_unfiltered() {
 
 #[tokio::test]
 async fn merge_updates_existing_when_status_filtered_out() {
-    // Regression for the user-reported case: existing Watching
-    // series, AL transitions it to Dropped, user has
-    // import_dropped=false. The series MUST flip to monitor_mode
-    // = none anyway — otherwise a dropped show keeps grabbing
-    // forever.
+    // An existing Watching series dropped on AniList, with Dropped imports off,
+    // still goes to `none`; otherwise a dropped show keeps grabbing.
     let db = crate::test_support::in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 12345, "Example").await;
     sqlx::query("UPDATE series SET monitor_mode = ? WHERE id = ?")
@@ -843,8 +776,6 @@ async fn merge_updates_existing_when_status_filtered_out() {
         .await
         .unwrap();
 
-    // No detail map needed — series already exists, merge updates
-    // monitor_mode regardless of whether import_dropped is on.
     let entries = vec![entry(
         external_accounts::PROVIDER_ANILIST,
         12345,
@@ -866,13 +797,8 @@ async fn merge_updates_existing_when_status_filtered_out() {
     );
 }
 
-/// Helper: insert a placeholder `external_accounts` row directly,
-/// bypassing the encrypt-then-INSERT path of `link()`. The
-/// removal-detection tests need a real id to satisfy the FK
-/// constraint on `synced_from_external_account_id` but don't care
-/// about the token contents — the tests never decrypt them.
-/// `provider` must be `"anilist"` or `"mal"` (schema CHECK +
-/// UNIQUE(provider)); two-account tests pass one of each.
+/// An `external_accounts` row without going through `link()`'s encryption,
+/// for the FK. `provider` is `"anilist"` or `"mal"` (UNIQUE per provider).
 async fn seed_account_id(db: &sqlx::SqlitePool, id: i64, provider: &str) {
     sqlx::query(
         "INSERT INTO external_accounts \
@@ -889,9 +815,6 @@ async fn seed_account_id(db: &sqlx::SqlitePool, id: i64, provider: &str) {
     .unwrap();
 }
 
-/// Helper: stamp `synced_from_external_account_id` on a series row
-/// so the removal-detection tests can pin which series came from
-/// which account.
 async fn force_synced_from(db: &sqlx::SqlitePool, series_id: i64, account_id: i64) {
     sqlx::query("UPDATE series SET synced_from_external_account_id = ? WHERE id = ?")
         .bind(account_id)
@@ -912,10 +835,8 @@ async fn force_monitor_mode(db: &sqlx::SqlitePool, series_id: i64, mode: Monitor
 
 #[tokio::test]
 async fn detect_removals_downgrades_missing_synced_series() {
-    // The key user-facing behavior: a series that was on AL,
-    // synced into Ryokan with monitor_mode=all, gets removed from
-    // AL → next full-sync downgrades monitor_mode to None so it
-    // stops grabbing.
+    // A synced series removed from the list stops being monitored on the next
+    // full sync.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     let kept_id = crate::test_support::seed_series(&db, 100, "Kept").await;
@@ -925,8 +846,6 @@ async fn detect_removals_downgrades_missing_synced_series() {
     force_monitor_mode(&db, kept_id, MonitorMode::All).await;
     force_monitor_mode(&db, removed_id, MonitorMode::All).await;
 
-    // Current fetch only includes the kept one (anilist_id=100);
-    // 200 is missing → removal detection downgrades it.
     let mut fetch_ids = std::collections::HashSet::new();
     fetch_ids.insert(100);
     let report = detect_removals(&db, 1, &fetch_ids, &std::collections::HashSet::new())
@@ -951,9 +870,7 @@ async fn detect_removals_downgrades_missing_synced_series() {
 
 #[tokio::test]
 async fn detect_removals_leaves_manually_added_series_alone() {
-    // synced_from_external_account_id IS NULL means the user added
-    // this manually. Removal detection MUST NOT touch it even if
-    // it's not in the fetch — the user's library is theirs.
+    // A series added by hand (no synced-from account) is never touched.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     let manual_id = crate::test_support::seed_series(&db, 300, "Manual").await;
@@ -962,13 +879,11 @@ async fn detect_removals_leaves_manually_added_series_alone() {
     force_monitor_mode(&db, manual_id, MonitorMode::All).await;
     force_monitor_mode(&db, synced_id, MonitorMode::All).await;
 
-    // Empty fetch — neither series is on the user's list.
     let fetch_ids = std::collections::HashSet::new();
     let report = detect_removals(&db, 1, &fetch_ids, &std::collections::HashSet::new())
         .await
         .unwrap();
 
-    // Only the synced series gets downgraded.
     assert_eq!(report.removed.len(), 1);
     assert_eq!(report.removed[0], synced_id);
 
@@ -982,9 +897,7 @@ async fn detect_removals_leaves_manually_added_series_alone() {
 
 #[tokio::test]
 async fn detect_removals_skips_already_none_series() {
-    // A series that's already at monitor_mode=none doesn't need a
-    // redundant write. Counter only includes series that actually
-    // changed.
+    // Already `none`: no write, not counted.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     let already_none = crate::test_support::seed_series(&db, 500, "Already None").await;
@@ -1004,8 +917,7 @@ async fn detect_removals_skips_already_none_series() {
 
 #[tokio::test]
 async fn detect_removals_scopes_to_account_id() {
-    // Two accounts, each synced one series. Removal detection
-    // for account=1 must NOT touch account=2's series.
+    // Removal for one account leaves the other account's series alone.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     seed_account_id(&db, 2, "mal").await;
@@ -1016,24 +928,19 @@ async fn detect_removals_scopes_to_account_id() {
     force_monitor_mode(&db, acct1_series, MonitorMode::All).await;
     force_monitor_mode(&db, acct2_series, MonitorMode::All).await;
 
-    // Empty fetch for account 1.
     let fetch_ids = std::collections::HashSet::new();
     let report = detect_removals(&db, 1, &fetch_ids, &std::collections::HashSet::new())
         .await
         .unwrap();
     assert_eq!(report.removed, vec![acct1_series]);
 
-    // Account 2's series is unaffected.
     let acct2 = series::get_by_id(&db, acct2_series).await.unwrap().unwrap();
     assert_eq!(acct2.monitor_mode, MonitorMode::All.as_str());
 }
 
 #[tokio::test]
 async fn merge_writes_user_score_on_existing_series() {
-    // Sync brings in entry.score = 8.5; merge writes it to
-    // series.user_score so the "You: 8.5" badge renders. Doesn't
-    // need to be a status transition — score updates on every
-    // tick regardless of monitor_mode movement.
+    // The score is written on every merge, status change or not.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     let series_id = crate::test_support::seed_series(&db, 12345, "Scored").await;
@@ -1050,9 +957,6 @@ async fn merge_writes_user_score_on_existing_series() {
     }];
     let outcome =
         merge_into_library(&db, &entries, &HashMap::new(), &prefs_default(), Some(1)).await;
-    // Existing series → MonitorUpdated (the seed left monitor_mode
-    // empty so target=All differs); the test pins user_score
-    // regardless of the action variant.
     assert!(outcome.failed.is_empty());
 
     let row = series::get_by_id(&db, series_id).await.unwrap().unwrap();
@@ -1065,9 +969,6 @@ async fn merge_writes_user_score_on_existing_series() {
 
 #[tokio::test]
 async fn merge_writes_custom_list_memberships_for_anilist() {
-    // AL custom-list membership is replaced on every successful
-    // merge action so the detail-page badge row + library filter
-    // stay in lockstep with the user's current AL state.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     let series_id = crate::test_support::seed_series(&db, 12345, "Listed").await;
@@ -1097,14 +998,11 @@ async fn merge_writes_custom_list_memberships_for_anilist() {
 
 #[tokio::test]
 async fn merge_replaces_stale_custom_list_membership() {
-    // The user moved a series out of "Hidden Gems" on AL. The
-    // next sync's replace-on-merge MUST drop the old membership;
-    // an upsert-only path would leak stale rows forever.
+    // A list the user took the series out of must lose it.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     let series_id = crate::test_support::seed_series(&db, 12345, "Moved").await;
 
-    // First sync: in Hidden Gems.
     let entries_v1 = vec![SyncEntry {
         provider: external_accounts::PROVIDER_ANILIST.to_string(),
         provider_media_id: 12345,
@@ -1117,7 +1015,6 @@ async fn merge_replaces_stale_custom_list_membership() {
     }];
     let _ = merge_into_library(&db, &entries_v1, &HashMap::new(), &prefs_default(), Some(1)).await;
 
-    // Second sync: moved to Top 10, no longer in Hidden Gems.
     let entries_v2 = vec![SyncEntry {
         custom_lists: vec!["Top 10".into()],
         ..entries_v1[0].clone()
@@ -1133,14 +1030,10 @@ async fn merge_replaces_stale_custom_list_membership() {
 
 #[tokio::test]
 async fn merge_jikan_path_does_not_write_custom_lists() {
-    // MAL has no custom-list concept; entries_from_mal always
-    // returns empty custom_lists. The Jikan-fallback merge path
-    // MUST also skip the membership write so it can't ever
-    // accidentally clobber AL-side memberships.
+    // A MAL merge never writes custom lists, so it can't clear AniList's.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "mal").await;
-    // Pre-seed a hypothetical AL-side membership for this series
-    // (e.g. user previously had AL linked, then switched to MAL).
+    // An AniList membership left from an earlier AniList link.
     let series_id = crate::test_support::seed_series(&db, -777, "Jikan series").await;
     sqlx::query(
         "INSERT INTO series_custom_lists (series_id, provider, list_name) VALUES (?, ?, ?)",
@@ -1152,7 +1045,6 @@ async fn merge_jikan_path_does_not_write_custom_lists() {
     .await
     .unwrap();
 
-    // Seed a Jikan detail so the merge path actually fires.
     crate::services::jikan::seed_detail_cache_for_tests(
         777,
         make_detail(-777, "Jikan series", "TV", "FINISHED"),
@@ -1171,8 +1063,6 @@ async fn merge_jikan_path_does_not_write_custom_lists() {
     }];
     let _ = merge_jikan_fallback_entries(&db, &entries, &prefs_default(), Some(1)).await;
 
-    // The pre-seeded AL membership stays put — Jikan path's
-    // skip-when-not-anilist guard prevents it from being wiped.
     let memberships = series_custom_lists::list_for_series(&db, series_id)
         .await
         .unwrap();
@@ -1185,15 +1075,11 @@ async fn merge_jikan_path_does_not_write_custom_lists() {
 
 #[tokio::test]
 async fn merge_normalizes_zero_score_to_null() {
-    // AL sends 0.0 for unrated entries. The merge normalizes that
-    // to NULL so `user_score IS NOT NULL` cleanly means "rated"
-    // for any future query. Render helper handles 0.0 defensively
-    // for older rows but new writes never produce it.
+    // 0.0 (unrated) is stored as NULL.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     let series_id = crate::test_support::seed_series(&db, 12345, "Unrated").await;
-    // Pre-condition: user_score is non-null (e.g. user rated 7
-    // last sync, then unrated this sync).
+    // Rated last sync, unrated now.
     sqlx::query("UPDATE series SET user_score = 7.0 WHERE id = ?")
         .bind(series_id)
         .execute(&db)
@@ -1221,10 +1107,7 @@ async fn merge_normalizes_zero_score_to_null() {
 
 #[tokio::test]
 async fn merge_skips_existing_when_manual_override_set() {
-    // The user has pinned monitor_mode through the UI. AL says
-    // their status changed (Watching → Dropped), but the merge
-    // step MUST leave the monitor_mode alone — the user
-    // explicitly chose this.
+    // A mode pinned in the UI survives a status change on the list.
     let db = crate::test_support::in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 12345, "Pinned").await;
     sqlx::query(
@@ -1236,7 +1119,6 @@ async fn merge_skips_existing_when_manual_override_set() {
     .await
     .unwrap();
 
-    // AL says Dropped, which would normally flip to monitor_mode=None.
     let entries = vec![entry(
         external_accounts::PROVIDER_ANILIST,
         12345,
@@ -1256,9 +1138,7 @@ async fn merge_skips_existing_when_manual_override_set() {
 
 #[tokio::test]
 async fn detect_removals_skips_manual_override_pinned_series() {
-    // A series the user pinned is also off-limits to removal
-    // detection — they explicitly want to keep this monitor_mode
-    // even after removing from AL (e.g. their list went private).
+    // A pinned series is also safe from removal detection.
     let db = crate::test_support::in_memory_pool().await;
     seed_account_id(&db, 1, "anilist").await;
     let pinned_id = crate::test_support::seed_series(&db, 800, "Pinned").await;
@@ -1285,18 +1165,12 @@ async fn detect_removals_skips_manual_override_pinned_series() {
 
 #[test]
 fn is_auth_rejection_matches_known_dead_token_strings() {
-    // Each of these is a stable error-prefix the sync engine
-    // emits on a token-dead failure; the Settings UI's
-    // "Re-link required" banner keys off this exact match.
-    // Adding a new wording requires updating the auth-prefix
-    // list — pinning the existing ones here so a refactor that
-    // reshapes a message gets caught.
+    // Each prefix the sync emits for a dead token; the Settings banner keys
+    // off them.
     assert!(is_auth_rejection(
         "AniList rejected the watch-list token (status 401); user may need to re-link"
     ));
-    // OAuth-shaped 400s carry the same prefix so the same matcher
-    // fires. The body excerpt distinguishes invalid_token vs
-    // invalid_grant for the operator log but the prefix is stable.
+    // OAuth-shaped 400s carry the same prefix.
     assert!(is_auth_rejection(
         "AniList rejected the watch-list token (status 400, invalid_token); user may need to re-link"
     ));
@@ -1316,8 +1190,7 @@ fn is_auth_rejection_matches_known_dead_token_strings() {
 
 #[test]
 fn is_auth_rejection_does_not_match_transient_errors() {
-    // Rate-limits, network timeouts, and 5xx-shaped errors are
-    // transient; the Settings banner shouldn't fire for them.
+    // Transient failures don't raise the banner.
     assert!(!is_auth_rejection(
         "AniList rate-limited: too many requests"
     ));
@@ -1333,22 +1206,16 @@ fn is_auth_rejection_does_not_match_transient_errors() {
 
 #[test]
 fn force_full_sync_overrides_should_full_resync_decision() {
-    // A 2-day-old full sync would normally yield is_full_sync=false
-    // (within the 7-day delta window). With the force flag set,
-    // is_full_sync MUST be true regardless — the manual "Sync
-    // now" trigger uses this to make removals apply immediately
-    // instead of waiting up to 7 days for the next boundary.
+    // Within the weekly window a sync is a delta, but the force flag (manual
+    // "Sync now") makes it full.
     let now = 2_000_000_000;
     let two_days_ago = now - 2 * 24 * 60 * 60;
-    // Without force: standard delta logic returns false.
     assert!(!should_full_resync(
         Some(two_days_ago),
         Some(two_days_ago),
         now
     ));
-    // The force-full-sync gate `force || should_full_resync(...)`
-    // is the actual logic in tick_once_inner. Pin the OR so a
-    // refactor doesn't accidentally drop the force path.
+    // `tick_once_inner` uses `force || should_full_resync(...)`.
     let force = true;
     let is_full_sync = force || should_full_resync(Some(two_days_ago), Some(two_days_ago), now);
     assert!(is_full_sync, "force flag must override the delta window");
@@ -1356,18 +1223,14 @@ fn force_full_sync_overrides_should_full_resync_decision() {
 
 #[tokio::test]
 async fn merge_skips_new_entry_when_import_pref_off() {
-    // The other side of the rule: a NEW Dropped entry with
-    // import_dropped=false should NOT create a series row. Stays
-    // out of the library entirely. Counter rolls into
-    // skipped_by_preference so the operator sees the count.
+    // A new Dropped entry with Dropped imports off creates nothing and counts
+    // as skipped_by_preference.
     let db = crate::test_support::in_memory_pool().await;
     let entries = vec![entry(
         external_accounts::PROVIDER_ANILIST,
         99999,
         NormalizedStatus::Dropped,
     )];
-    // Even though detail_map has the entry, the merge should skip
-    // creation because the user doesn't want Dropped imports.
     let mut detail_map = HashMap::new();
     detail_map.insert(
         99999,
@@ -1454,8 +1317,8 @@ async fn merge_honors_a_mal_only_exclusion_for_an_anilist_entry() {
     );
 }
 
-/// Steel Ball Run's two AniList entries on MAL 61469 (#292), both in
-/// the library, synced from account 1 and monitoring everything.
+/// Steel Ball Run's two AniList entries on MAL 61469, both in the library,
+/// synced from account 1 and monitoring everything.
 async fn seed_split_mal_entry(db: &sqlx::SqlitePool) -> (i64, i64) {
     seed_account_id(db, 1, external_accounts::PROVIDER_MAL).await;
     let first = crate::test_support::seed_series(db, 190327, "1st STAGE").await;

@@ -1,9 +1,7 @@
 //! A webhook's address and headers stay with the receiver they were
-//! given for. The address is where ntfy, Gotify and Home Assistant
-//! carry their token (`?token=`), and a custom header is usually a key.
-//! The client followed up to ten redirects to any host: reqwest drops
-//! only `Authorization` and cookies on the way, so an `X-Api-Key` went
-//! along, and it added a `Referer` holding the whole first address.
+//! given for: no redirect to another host or port, no `Referer`. ntfy,
+//! Gotify and Home Assistant carry their token in the address, and a
+//! custom header is usually a key.
 
 use super::fixture::{make_provider_with_headers, sample_event};
 use crate::services::notifications::NotificationProvider;

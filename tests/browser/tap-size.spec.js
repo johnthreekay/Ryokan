@@ -1,39 +1,22 @@
-// The tap size: on a phone-sized window every control is at least 44px
-// tall, and 44px wide when it has no label to make it wider.
+// The tap size (`static/AGENTS.md`, "Tap size"): at phone width or on a
+// touch screen every control is at least 44px tall, and 44px wide when no
+// label widens it. The `--tap` token (`static/css/base.css`) is a floor
+// the recipes read, unset with a mouse on a wide window.
 //
-// The size is one token, `--tap` (`static/css/base.css`), set only on a
-// window 640px wide or less and on a touch screen. The recipes read it
-// as a floor (`min-height: var(--tap, auto)`), so with a mouse it is no
-// floor at all and a control keeps its recipe's size. `static/AGENTS.md`
-// ("Tap size") has the rules; this file holds them:
-//
-// - every page of the fixture app at phone width has no control under
-//   the size, and nothing wider than the screen, the page itself or a
-//   table inside it;
-// - the states a plain load does not show (the drawer, a menu, a
-//   dialog, select mode, an opened file list) have none either;
-// - a mouse-driven desktop window still gets the recipes' own sizes;
-// - the token is set under both conditions, the width and the touch
-//   screen (read from the stylesheet: a test browser is neither a
-//   phone nor a tablet, and only one of the two engines can pretend).
-//
-// What counts as a control's tap box is what a finger can press to
-// work it, which is not always the element's own box:
-// - a tick box or a radio inside a label is pressed through the label;
-// - a control that stays small where it sits (the X on a toast, a
-//   score that opens its breakdown, a tick box with no label) carries
-//   a pseudo-element the tap size around it;
-// - a library card in select mode is pressed anywhere on it.
-// A link in running text is not a control and keeps the text's size,
-// as does a release's name on the Search page.
+// A control's tap box is what a finger presses, not always its own box: a
+// tick box or radio in a label is pressed through the label, a small
+// control (a toast's X, a score, an unlabeled tick box) carries a
+// pseudo-element of the tap size, and a library card in select mode is
+// pressed anywhere. Links in running text and a release's name on Search
+// are not controls.
 
 import fs from 'node:fs';
 import { test, expect, assertHtmxLoaded, withMessage } from './harness.js';
 
 const TAP = 44;
 
-// Every control on the page whose tap box is under the size, as
-// `tag.class WxH "label"` lines, plus how far the page scrolls sideways.
+// Controls whose tap box is under the size, as `tag.class WxH "label"`
+// lines, plus how far the page scrolls sideways.
 async function measure(page) {
   return page.evaluate((TAP) => {
     const small = [];
@@ -93,9 +76,8 @@ async function measure(page) {
           `${Math.round(w)}x${Math.round(h)} "${label}"`,
       );
     }
-    // A table or a panel wider than the screen, scrolled sideways inside
-    // the page: what is past its edge is out of sight (a row's buttons,
-    // on the Release Groups table). A block of code may be.
+    // A table or panel wider than the screen hides what is past its edge
+    // (a row's buttons). A code block may overflow.
     const panels = [];
     for (const el of document.querySelectorAll('main *')) {
       if (el.clientWidth === 0 || el.scrollWidth <= el.clientWidth + 1) continue;
@@ -147,9 +129,8 @@ async function seedAll(app) {
      VALUES (?, 4, strftime('%s', 'now'))`,
     series,
   );
-  // Rows for the three System tables that are empty in a new app. Each
-  // is a table of five or six columns that a phone shows as blocks
-  // (`.table-stacks`); as tables they were wider than the screen.
+  // Rows for three System tables empty in a new app. Too wide as tables,
+  // they show as blocks on a phone (`.table-stacks`).
   await app.sql(
     `INSERT INTO rss_seen (item_key, title, series_id, series_title, group_name, decision, reason)
      VALUES ('tap-1', '[TapGroup] Tap Size Show - 02 (1080p) [ABCD1234].mkv', ?, 'Tap Size Show',
@@ -225,8 +206,7 @@ test('every_control_on_a_phone_is_the_tap_size', async ({ page, app }) => {
   await expect(page.locator('.misgrab-table tbody tr')).toHaveCount(1);
   await page.goto('/system?tab=review');
   await expect(page.locator('.review-table tbody tr')).toHaveCount(1);
-  // And a row is a block there: its last cell starts under its first,
-  // not beside it.
+  // A row is a block: its last cell starts under its first.
   const stacked = await page.evaluate(() => {
     const row = document.querySelector('.review-table tbody tr');
     const cells = [...row.children].filter((td) => td.getBoundingClientRect().height > 0);
@@ -274,8 +254,8 @@ test('what_a_phone_opens_is_the_tap_size_too', async ({ page, app }) => {
   await expect(page.locator('.ryokan-toast-count:visible')).toBeEnabled();
   await expectTapSized(page, 'toasts');
 
-  // Library Import's review, every file list open: its row and file
-  // boxes have no label, and its file table is laid out as blocks.
+  // Library Import's review with every file list open: unlabeled boxes
+  // and a file table laid out as blocks.
   const session = await app.seed('import_review');
   await page.goto(`/library/import?session=${session}`);
   await expect(page.locator('.import-group')).toHaveCount(3);
@@ -283,9 +263,9 @@ test('what_a_phone_opens_is_the_tap_size_too', async ({ page, app }) => {
   await expectTapSized(page, 'the Library Import review');
 });
 
-// The interactive search's table, from its own template with its values
-// filled in: the fixture app has no indexer to search. Every branch of
-// the template is kept, so the row holds all its labels at once.
+// The interactive search's table, from its own template with values
+// filled in (the fixture app has no indexer). Every branch is kept, so the
+// row holds all its labels at once.
 function interactiveSearchTable() {
   const values = {
     title: '[LongGroupName] Interactive Search Show - 01 (BD 1920x1080 HEVC-10bit FLAC) [ABCD1234].mkv',
@@ -313,7 +293,7 @@ test('the_interactive_search_fits_a_phone', async ({ page, app }) => {
   await phone(page);
   await page.goto(`/series/${series}`);
   await page.locator('.btn-episode-isearch').first().click();
-  // As a table it was wider than the screen, with Grab past its edge.
+  // As a table it would be wider than the screen, Grab past its edge.
   const grab = page.locator('#isearch-body .btn-grab').first();
   await expect(grab).toBeInViewport({ ratio: 1 });
   await expect(page.locator('#isearch-body .isearch-release-link')).toBeInViewport({ ratio: 1 });
@@ -350,8 +330,9 @@ test('a_mouse_keeps_the_recipes_own_sizes', async ({ page, app }) => {
 test('the_tap_size_is_set_for_a_narrow_window_and_for_a_touch_screen', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/');
-  // The rule that sets the token, wherever it is: its condition names
-  // both the width and the coarse pointer.
+  // Read from the stylesheet: a test browser is no touch screen, and only
+  // one engine can pretend. The rule's condition names both the width and
+  // the coarse pointer.
   const conditions = await page.evaluate(() => {
     const found = [];
     const walk = (rules, media) => {

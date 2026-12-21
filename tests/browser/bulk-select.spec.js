@@ -1,11 +1,6 @@
-// The library's bulk select: the page toolbar's Select with the Select
-// all it brings out, Refresh all turning into Refresh selected, and
-// the delete dialog's choices.
-//
-// The handler tests cover what each request does to the database. Only
-// a browser shows that the toolbar and the dialog ask for the right
-// thing: which buttons appear, what they are called at each step, and
-// what the dialog sends for each combination of its switches.
+// The library's bulk select: Select and Select all, Refresh all turning
+// into Refresh selected, and what the delete dialog sends for each
+// combination of its switches. Handler tests cover the database side.
 
 import { test, expect, exec, assertHtmxLoaded, withMessage } from './harness.js';
 
@@ -55,10 +50,9 @@ test('select_brings_out_select_all_and_refresh_follows_the_selection', async ({ 
   await expect(refresh).toHaveText('Refresh all');
 });
 
-// A click on the box itself is the same tick as a click on the card.
-// The page's click listener cancelled the click, so the browser put the
-// box back to what it was before: the card was selected with its box
-// empty, and unselected with its box ticked.
+// A click on the box itself ticks like a click on the card. Cancelling
+// that click makes the browser revert the box, leaving it out of step
+// with the selection.
 test('a_click_on_a_cards_box_ticks_that_box', async ({ app, page }) => {
   const { go } = await openLibrary(app, page);
   await page.locator('#bulk-select-toggle').click();
@@ -87,11 +81,9 @@ test('a_click_on_a_cards_box_ticks_that_box', async ({ app, page }) => {
 
 test('refresh_selected_sends_only_the_selected_series', async ({ app, page }) => {
   const { go } = await openLibrary(app, page);
-  // Answered here: the real refresh asks the metadata providers, which
-  // a test must not reach. It is a background job: the request is
-  // answered at once, and the page follows the job on a progress id
-  // it made up, so that stream is answered here too, with the one
-  // line a finished job ends on.
+  // Answered here, since the real refresh asks the providers. It is a
+  // background job followed on a page-made progress id, so that stream
+  // is answered too, with a finished job's last line.
   let sent = null;
   let progressId = null;
   const done = { stage: 'done', kind: 'success', title: '1 series refreshed', body: null, terminal: true };
@@ -143,8 +135,8 @@ test('the_delete_dialog_asks_for_what_its_switches_say', async ({ app, page }) =
   await expect(exclude).not.toBeChecked();
   await expect(confirm).toHaveText('Remove');
 
-  // The button names each combination, and the exclusion is only on
-  // offer while the series are being removed.
+  // The button names each combination; the exclusion is offered only
+  // when removing.
   await files.check();
   await expect(confirm).toHaveText('Remove and delete files');
   await exclude.check();
@@ -155,8 +147,7 @@ test('the_delete_dialog_asks_for_what_its_switches_say', async ({ app, page }) =
   await files.uncheck();
   await expect(confirm, 'nothing chosen, nothing to do').toBeDisabled();
 
-  // Remove only: the request says so, the card goes, the row goes, and
-  // the other series is untouched.
+  // Remove only: card and row go, the other series is untouched.
   await remove.check();
   await expect(confirm).toBeEnabled();
   const posted = page.waitForRequest('**/api/library/bulk/delete');
@@ -189,8 +180,8 @@ test('the_monitor_dialog_offers_the_seven_modes_and_sends_the_one_picked', async
   const rows = page.locator('#bulk-monitor-options .monitor-option-btn');
   const apply = page.locator('#bulk-monitor-confirm-btn');
   let sent = null;
-  // Answered here, so the choice's follow-up (a watch-list sync, the
-  // sequel check) does not start in a test.
+  // Answered here so the follow-up (watch-list sync, sequel check)
+  // doesn't start.
   await page.route('**/api/library/bulk/monitor', async (route) => {
     sent = route.request().postDataJSON();
     await route.fulfill({ json: { succeeded: sent.series_ids, failed: [] } });

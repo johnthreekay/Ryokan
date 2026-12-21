@@ -1,23 +1,16 @@
 {% extends "base.html" %}
 {% import "ui.html" as ui %}
-{# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - System - {{ crate::handlers::system::section_name(tab.as_str()) }}{% endblock %}
 
 {% block content %}
-{# The same shape as Settings (settings.html): a page toolbar that
-   names the section and holds its one action where it has one, then
-   one column of cards in the setting list's look (`.setting-list`,
-   forms.css). The section list is in the app sidebar: the
-   `nav_system_sub` block at the end of this file includes
-   partials/system/sidebar.html. #}
+{# Settings' shape: a page toolbar, then one column of cards. The section
+   list is in the sidebar (`nav_system_sub`). #}
 <div class="page-toolbar settings-toolbar">
     <h2>{{ crate::handlers::system::section_name(tab.as_str()) }}</h2>
     {% if tab == "logs" %}
-    {# The Logs tools, as flat buttons like every page toolbar's. They
-       stood in the content as outlined buttons with a menu of their
-       own. Outside `#logs-panel`, so a filter change or a page jump
-       does not put Live back to its default. #}
+    {# Outside `#logs-panel`, so a filter change or a page jump does not
+       reset Live. #}
     <div class="page-toolbar-end">
         <button type="button" class="btn btn-flat btn-sm" id="poll-toggle" aria-pressed="true"
                 onclick="setLogsLive(this.getAttribute('aria-pressed') !== 'true')"
@@ -25,10 +18,8 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
             <span>Live</span>
         </button>
-        {# Each row is a server-rendered TSV. Anchors, so the browser
-           handles the Content-Disposition: attachment header itself,
-           and `hx-boost="false"`: a boosted click would fetch the file
-           and swap its bytes into the page. #}
+        {# Plain downloads: `hx-boost="false"`, or a boosted click would
+           swap the file's bytes into the page. #}
         <div class="dropdown" data-menu>
             <button type="button" class="btn btn-flat btn-sm" data-menu-trigger aria-haspopup="true" aria-expanded="false">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -55,8 +46,7 @@
     </div>
     {% else if tab == "debug" %}
     <div class="page-toolbar-end">
-        {# Filled in while the form holds an unsaved change, as on
-           Settings (static/js/settings_form.js). #}
+        {# Filled while the form holds an unsaved change (settings_form.js). #}
         <span class="visually-hidden" id="settings-unsaved" role="status"></span>
         <button type="submit" form="settings-debug-form" class="btn btn-flat btn-sm settings-save" id="settings-save">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
@@ -66,10 +56,8 @@
     {% endif %}
 </div>
 
-{# Logs is a results list like the Search page's, so it has that page's
-   shape: `.subpage` drops the centered column (topbar.css) and the
-   table gets the page's width. Scheduled Tasks is one table and
-   nothing else, and has the same. #}
+{# `.subpage` drops the centered column (topbar.css) so the Logs and
+   Tasks tables get the page's width. #}
 <div class="tabbed-page{% if tab == "logs" || tab == "tasks" %} subpage{% endif %}">
 
 {% if recycle_unwritable %}
@@ -82,12 +70,8 @@
 <div class="tabbed-layout">
 <div class="tabbed-content setting-list">
 
-{# Save / delete redirects from any tab that returns a flash message
-   (currently Debug + Notifications) read the same `?message=` /
-   `?error=` keys via SystemQuery. The toast title is per-tab so the
-   user gets context-appropriate copy; the body is the message itself.
-   New tabs that need flash messages should add a `tab == "..."`
-   branch here. #}
+{# A tab's redirect flash (`?message=` / `?error=`). A new tab with a
+   flash message adds its own branch for the toast title. #}
 {% if let Some(msg) = debug_message %}
     {% if tab == "debug" %}<div data-ryokan-toast="success" data-ryokan-toast-title="Debug" hidden>{{ msg }}</div>{% endif %}
     {% if tab == "notifications" %}<div data-ryokan-toast="success" data-ryokan-toast-title="Notifications" hidden>{{ msg }}</div>{% endif %}
@@ -100,23 +84,12 @@
 {% endif %}
 
 {% if tab == "logs" %}
-{# The Search page's shape (templates/search.html, pages/search.css):
-   a search box with its filters, a line that counts the results, the
-   results table, the pager. `.logs-page` is the container the form
-   measures itself against.
-
-   The form is outside `#logs-panel`, which is what a filter change, a
-   page link and the jump box swap (each an hx-get of this page,
-   `hx-select` picking the panel out of the answer, the URL pushed so
-   reload and Back keep the view). The box filters as it is typed in
-   (`filterLogsSoon`, system.js), and a swap that replaced the box
-   would take the caret with it. There is no button to press: Enter
-   submits the form as well.
-
-   `data-page` tells the live poller whether this is the newest page;
-   it only prepends new entries on page 1. `log_filter_qs` is the
-   active filter as an encoded query-string tail, so paging never drops
-   it. #}
+{# The Search page's shape. The form stays outside `#logs-panel`, the
+   region that filters and page links swap (`hx-select`, URL pushed):
+   the box filters as it is typed in (`filterLogsSoon`), and replacing
+   it would take the caret. `data-page` tells the live poller to
+   prepend only on page 1. `log_filter_qs` keeps the filter on every
+   page link. #}
 <div class="logs-page">
 <form method="get" action="/system" class="search-bar logs-search" id="logs-filter-form"
       hx-get="/system" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true"
@@ -139,12 +112,9 @@
             {% endfor %}
         </select>
     </div>
-    {# No fields for the time range yet, though `/system` takes one
-       (`from`, `to`; `models::log::time_bound`) and the page links
-       carry it. The two fields that were here read in UTC, the clock
-       the Time column shows, beside a browser control that speaks
-       local time, and the owner found it did not work properly. It
-       comes back once the log's times are shown in local time. #}
+    {# No time-range fields, though `/system` takes `from` / `to`
+       (`models::log::time_bound`): they return once the log shows
+       local time instead of UTC. #}
 </form>
 
 <div id="logs-panel" data-page="{{ log_page }}">
@@ -172,13 +142,10 @@
     {% endif %}
 </div>
 
-{# Numbered pages, 200 entries each, over the active filter. Every
-   link and the jump box carry `log_filter_qs`. #}
+{# 200 entries a page. #}
 {% if log_pages > 1 %}
 <nav class="pager logs-pager" aria-label="Log pages">
-    {# The app's pager (base.css `.pager`, as on the Search page): an
-       arrow back, the numbers, an arrow on, and here a box to jump to
-       a page. Page 1 is the newest entries. #}
+    {# Page 1 is the newest entries. #}
     {% if let Some(prev) = log_prev_page %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/system?tab=logs&page={{ prev }}{{ log_filter_qs }}" hx-get="/system?tab=logs&page={{ prev }}{{ log_filter_qs }}" hx-target="#logs-panel" hx-select="#logs-panel" hx-swap="outerHTML" hx-push-url="true" rel="prev" aria-label="Newer entries" title="Newer entries"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></span>{% endif %}
     {% for link in log_page_links %}
     {% if link.gap %}<span class="pager-gap" aria-hidden="true">&hellip;</span>
@@ -267,9 +234,7 @@
             </table>
         </div>
         {% endif %}
-        {# Cursor pagination — same shape as the Logs tab. The
-           pagination strip only renders when at least one direction
-           is reachable. #}
+        {# Cursor pagination, shown when either direction is reachable. #}
         {% if rss_older_id.is_some() || rss_before_id.is_some() %}
         <nav class="pager" aria-label="Pages of decisions">
             {% if rss_before_id.is_some() %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/system?tab=rss" aria-label="Newest decisions" title="Newest decisions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></span>{% endif %}
@@ -280,10 +245,6 @@
 </div>
 
 {% else if tab == "tasks" %}
-{# The table is the page: the results table's recipe (pages/search.css)
-   at the page's width, as on Logs, under the toolbar that names the
-   section. It sat in a bordered box inside a card, a panel in a
-   panel. #}
         {% if scheduled_tasks.is_empty() %}
         <div class="empty-state"><p>No scheduled tasks.</p></div>
         {% else %}
@@ -299,16 +260,13 @@
                     </tr>
                 </thead>
                 <tbody>
-                    {# A mark only for what is not the usual: a task that
-                       is off, and a run that failed, warned or is still
-                       going. The table had an "enabled" and an "ok" tag
-                       on nearly every row. #}
+                    {# A mark only for the unusual: off, failed, warned or
+                       still running. #}
                     {% for task in scheduled_tasks %}
                     <tr>
                         <td class="task-name" title="{{ task.task_key }}">{{ task.display_name }}{% if !task.enabled %} <span class="pill pill-off">Disabled</span>{% endif %}</td>
                         <td class="task-schedule">{{ task.schedule_label }}</td>
-                        {# One relative time; the exact UTC stamp is the
-                           tooltip. A task that has started but not
+                        {# The exact UTC stamp is the tooltip. A run not yet
                            finished shows when it started. #}
                         <td class="task-last">{% if let Some(finished) = task.last_finished_at %}<span class="task-time nowrap" title="Finished {{ finished }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(finished) }}</span>{% else if let Some(started) = task.last_started_at %}<span class="task-time nowrap" title="Started {{ started }} UTC">since {{ crate::services::relative_time::humanize_sqlite_short_now(started) }}</span>{% else %}<span class="task-time">Never</span>{% endif %}</td>
                         <td class="task-detail-cell" title="{{ task.last_detail }}">{% if task.last_status == "error" %}<span class="pill pill-err">Failed</span>{% else if task.last_status == "warn" %}<span class="pill pill-warn">Warning</span>{% else if task.last_status == "running" %}<span class="pill pill-info">Running</span>{% endif %}<div class="task-detail-text">{{ task.last_detail }}</div></td>
@@ -322,18 +280,14 @@
 {% else if tab == "review" %}
 <div class="rss-panel">
     <div class="cf-section">
-        {# Empty state always rendered, hidden when there are entries.
-           After a successful bulk apply that empties the table, JS
-           reveals this in place of the table — a full page reload
-           would clobber the success toast mid-display. Server stays
-           the source of truth for the copy. #}
+        {# Always rendered: JS reveals it when a bulk apply empties the
+           table, where a reload would cut off the success toast. #}
         <div class="logs-empty" id="review-empty-state" {% if !review_entries.is_empty() %}hidden{% endif %}>
             <p>No episodes currently flagged for review.</p>
             <p class="form-hint">Episodes land here when Ryokan is unsure of a file's source or resolution.</p>
         </div>
         {% if !review_entries.is_empty() %}
-        {# Bulk bar always visible — rows are pre-selected by default,
-           so the bar is the primary action surface from page load. #}
+        {# Always visible: rows start selected. #}
         <div id="review-bulk-bar" class="review-bulk-bar">
             <span class="review-bulk-count"><span id="review-bulk-count-n">0</span> selected</span>
             <select id="review-bulk-source" class="folder-select">
@@ -389,12 +343,8 @@
                                 {% if !entry.cover_url.is_empty() %}
                                 <img src="{{ entry.cover_url }}" alt="" loading="lazy" style="width:32px;height:46px;object-fit:cover;border-radius:var(--radius-sm)">
                                 {% endif %}
-                                {# Title-switcher pattern (matches library cards
-                                   + relations cards). The active variant is
-                                   shown via the html[data-title-language]
-                                   attribute selector in base.css; default
-                                   fallback is English-then-romaji-then-the
-                                   server-side `series_title` field. #}
+                                {# base.css shows the variant matching
+                                   html[data-title-language]. #}
                                 <p class="title-switcher" style="margin:0">
                                     <span class="title-option" data-title-lang="english">{% if !entry.series_title_english.is_empty() %}{{ entry.series_title_english }}{% else if !entry.series_title_romaji.is_empty() %}{{ entry.series_title_romaji }}{% else if !entry.series_title_native.is_empty() %}{{ entry.series_title_native }}{% else %}{{ entry.series_title }}{% endif %}</span>
                                     <span class="title-option" data-title-lang="romaji">{% if !entry.series_title_romaji.is_empty() %}{{ entry.series_title_romaji }}{% else if !entry.series_title_english.is_empty() %}{{ entry.series_title_english }}{% else if !entry.series_title_native.is_empty() %}{{ entry.series_title_native }}{% else %}{{ entry.series_title }}{% endif %}</span>
@@ -431,12 +381,10 @@
 {%~ include "partials/system/backup.html" ~%}
 {% else if tab == "debug" %}
 <div class="debug-panel">
-    {# The form is the provider-fallback card, saved by the Save in the
-       page toolbar (`form="settings-debug-form"`), as a Settings section
-       is, and follows the same script (`settings_form.js`). The maintenance actions are outside it: each button posts to
-       its own endpoint and runs at once. #}
+    {# Saved by the toolbar's Save, as a Settings section (settings_form.js).
+       The maintenance actions are outside it and run at once. #}
     {# The action names the tab: a boosted post puts its address in the
-       bar, and at plain `/system` a refresh after a save opened Logs. #}
+       bar, and a refresh at plain `/system` would open Logs. #}
     <form id="settings-debug-form" method="post" action="/system?tab=debug" class="settings-form">
         {% call ui::card("Provider fallback") %}
             <p class="cf-section-desc">Skip AniList and use a fallback provider. For testing only.</p>
@@ -451,9 +399,6 @@
         {% endcall %}
     </form>
 
-    {# Each row's button is the small one a Scheduled Tasks row has
-       (Run now): it runs a job at once. Clear deletes something, so it
-       is the quiet red one. #}
     {% call ui::card("Maintenance") %}
         {% call ui::field("Rebuild metadata cache", field_hint = "Fetches fresh metadata for every series.") %}
             <button type="button" class="btn btn-secondary btn-sm" onclick="rebuildAniListCache(this)">Rebuild</button>

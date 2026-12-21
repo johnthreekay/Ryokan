@@ -1,8 +1,6 @@
-{#- A release's score breakdown, under its score badge: the Search
-    page's rows and the interactive search table both include this with
-    `breakdown` set (`scoring::breakdown_by_size`). One line per thing
-    that counted: its points, its name, and the value behind it. No
-    heading: it opens from the score it explains. -#}
+{#- A release's score breakdown under its score badge
+    (`scoring::breakdown_by_size`): one line per thing that counted, with its
+    points, name and value. No heading: it opens from the score it explains. -#}
 <div class="score-components">
     {% if breakdown.is_empty() %}
     <p class="score-components-empty">Nothing counted for or against this release.</p>

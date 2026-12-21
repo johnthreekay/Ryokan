@@ -33,38 +33,21 @@ use custom_formats::ImportReviewView;
 /// Shortest Sonarr / Radarr shim API key a save accepts.
 pub(crate) const MIN_SHIM_KEY_CHARS: usize = 20;
 
-/// Process-wide serializer for `config` row read-modify-write across
-/// every Settings save handler — the per-tab subforms
-/// (`settings_general_submit`, `settings_quality_submit`,
-/// `settings_integrations_submit`) and the legacy bulk
-/// `settings_submit`. Each handler reads `existing_cfg`, builds a new
-/// `Config` via struct-update, and writes it back. Without this lock,
-/// two concurrent saves (the user has Settings open in two tabs and
-/// hits Save in both) can interleave: A reads, B reads, A writes,
-/// B writes — B's write is built on A's pre-modification snapshot,
-/// silently losing A's changes.
-///
-/// Mutex (not transaction with `BEGIN IMMEDIATE`) because Ryokan is
-/// single-process; a `tokio::sync::Mutex` matches the existing
-/// `RSS_SYNC_LOCK` / `EXTERNAL_SYNC_LOCK` / `POST_PROC_LOCK` pattern
-/// for serializing handler-level work that read-modify-writes shared
-/// state. A multi-process deployment (which Ryokan doesn't support
-/// today) would need DB-level locking instead.
+/// Serializes every Settings save's read-modify-write of the `config` row.
+/// Each save reads the row, builds a new `Config` by struct update and
+/// writes it back, so two saves at once (Settings open in two tabs) would
+/// let the second overwrite the first's changes. A process mutex suffices
+/// because Ryokan runs as one process.
 pub(crate) static CONFIG_WRITE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// View-model wrapper rendered on the Custom Formats tab. Surfaces
-/// parse errors (so the user can spot broken CFs without tailing logs)
-/// and carries the per-spec label list used by the card-grid UI to
-/// render condition pills.
+/// A custom format row as the Custom Formats tab shows it: its parse error,
+/// if any, and the condition pills.
 pub struct CustomFormatView {
     pub row: cf_model::CustomFormatRow,
     pub parse_error: Option<String>,
-    /// Sonarr-style condition pills shown on the CF card. Extracted
-    /// directly from the row's JSON `specifications[]` array (the
-    /// compiled form drops the per-spec `name` field, which is exactly
-    /// what the pill needs to render). Empty for parse-error rows; the
-    /// template uses `.len()` for the count display too.
+    /// Read from the row's JSON, since the compiled form drops each
+    /// spec's `name`. Empty for rows that fail to parse.
     pub spec_labels: Vec<SpecLabelView>,
 }
 
@@ -75,12 +58,9 @@ pub struct SpecLabelView {
     pub required: bool,
 }
 
-/// Extract the per-spec labels used by CF card pills. Pulls
-/// `name`/`implementation`/`negate`/`required` straight out of the
-/// JSON — the compiled form at this layer already dropped the `name`
-/// field, so re-parsing as a loose `Value` is the simplest path.
-/// Returns an empty vec on any parse failure; the caller already
-/// surfaces the parse error via `parse_error`.
+/// The condition pills of a stored format, read from its JSON as a loose
+/// `Value` (the compiled form has no `name`). Empty on a parse failure,
+/// which `parse_error` already reports.
 fn extract_spec_labels(json: &str) -> Vec<SpecLabelView> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
@@ -114,23 +94,18 @@ fn extract_spec_labels(json: &str) -> Vec<SpecLabelView> {
         .collect()
 }
 
-/// View-model wrapper rendered when the Custom Formats tab is in edit
-/// mode. Holds the full row plus any `trash_description` extracted
-/// from the row's JSON body. Plan §5.7.6 wants descriptions to persist
-/// through round-trips and surface in the edit drawer so the user
-/// keeps the Trash Guides context that originally shipped the CF.
+/// A custom format row in the editor, with the `trash_description` from
+/// its JSON so the TRaSH Guides context survives an edit.
 pub struct CustomFormatEditView {
     pub row: cf_model::CustomFormatRow,
     pub trash_description: Option<String>,
-    /// The row's JSON laid out over lines for the editor. An import and
-    /// the built-in formats store it on one line, which is what the
-    /// editor used to show.
+    /// The row's JSON over several lines. Imports and the built-in formats
+    /// store it on one line.
     pub json_pretty: String,
 }
 
-/// `json` indented, keys in the order they were written (`serde_json`
-/// is built with `preserve_order`). Text that does not parse is shown
-/// as it is.
+/// `json` indented, keys in their written order (`serde_json` is built
+/// with `preserve_order`). Text that doesn't parse is returned as is.
 fn pretty_json(json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
@@ -147,11 +122,8 @@ pub fn cf_editor_title(edit: Option<&CustomFormatEditView>) -> String {
     }
 }
 
-/// Parse a stored CF's JSON body and return the `trash_description`
-/// string if it's present, non-empty, and a string. Silently returns
-/// `None` on parse error — the row itself still renders via the raw
-/// `edit.json` textarea, so the description is a nice-to-have, not a
-/// blocker.
+/// The JSON body's non-empty `trash_description`, if any. `None` on a parse
+/// error: the raw JSON still renders in the editor.
 fn extract_trash_description(json: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let desc = value.get("trash_description")?.as_str()?.trim();
@@ -168,7 +140,7 @@ struct SettingsTemplate {
     page: String,
     tab: String,
     config: config::Config,
-    /// Settings → General → File naming (#124).
+    /// Settings → General → File naming.
     naming: NamingPanel,
     /// Settings → General → Display → Theme.
     theme_picker: theme::Picker,
@@ -176,100 +148,65 @@ struct SettingsTemplate {
     suggestions: Vec<group_source_map::GroupSuggestion>,
     custom_formats: Vec<CustomFormatView>,
     custom_format_edit: Option<CustomFormatEditView>,
-    /// Pre-rendered string for the minimum-score input (Quality &
-    /// Releases). Empty when the floor is the `i32::MIN` "no floor"
-    /// sentinel. Computed here so the Askama template doesn't need to
-    /// compare against an integer path.
+    /// The minimum-score input's value: empty for the `i32::MIN` "no
+    /// minimum" sentinel.
     custom_format_min_score_display: String,
     /// The Search page order's rows (Quality & Releases), the saved
     /// one marked.
     search_sorts: Vec<crate::handlers::search::SortChoice>,
-    /// What went wrong beside a save that went through (a media root
-    /// Ryokan cannot reach, a media server that did not answer). A
-    /// save's confirmation is a toast and nothing on the page; this
-    /// stays on the page until the next save. General and Connections
-    /// set it, after `build_settings_template`.
+    /// A problem beside a save that went through (a media root Ryokan
+    /// can't reach, a media server that didn't answer). Save confirmations
+    /// are toasts, so this is the only on-page trace and stays until the
+    /// next save. Set by General and Connections after
+    /// `build_settings_template`.
     warning: Option<String>,
-    /// Populated when the import flow hit a name collision. The CF tab
-    /// renders a review block with per-collision radio buttons so the
-    /// user can pick overwrite/rename/skip for each conflicting CF.
-    /// See plan §6.2.
+    /// Set when a custom format import hit name collisions: the tab shows
+    /// an overwrite / rename / skip choice for each.
     custom_format_import_review: Option<ImportReviewView>,
     message: Option<String>,
     error: Option<String>,
     version: &'static str,
-    /// Issue #62 — currently-linked AL or MAL account, if any.
-    /// `None` renders the paired Link buttons; `Some(view)` renders
-    /// the linked-state card with username, preferences checkboxes,
-    /// and Unlink button. The view deliberately excludes tokens —
-    /// plaintext tokens exist only in memory during outbound API
-    /// calls, never in a rendered page.
+    /// The linked AniList or MAL account, if any. Holds no tokens: those
+    /// exist only in memory during outbound calls, never in a page.
     external_account: Option<ExternalAccountView>,
     /// Series kept off the watch-list sync (Settings → Integrations
     /// lists them with an "Allow again" button).
     sync_exclusions: Vec<crate::models::sync_exclusions::SyncExclusion>,
-    /// Mirrors `config.title_language` so `base.html`'s pre-paint FOUC
-    /// guard can bake the user's preference into the rendered page.
-    /// Without this, opening Settings (or any other page) from a fresh
-    /// browser snaps titles back to English even when the saved
-    /// preference is Romaji or Native.
+    /// `config.title_language`, for `base.html`'s pre-paint script, so a
+    /// fresh browser shows titles in the saved language.
     title_language: String,
-    /// Issue #28 — torznab/newznab indexer rows for the
-    /// Settings → Indexers tab placeholder. a follow-up replaces the
-    /// placeholder with add/edit/delete forms and uses the same
-    /// list. Empty on a fresh install since no indexers exist
-    /// until the user adds one.
+    /// Torznab / newznab indexer rows for the Indexers tab.
     indexers: Vec<crate::models::indexers::Indexer>,
-    /// Curated picker grid for the Settings → Indexers tab.
-    /// Always populated from the static catalog so the grid
-    /// renders identically regardless of DB state. Each card
-    /// opens the shared add modal pre-filled with the seed's
-    /// defaults via `openIndexerAddModal(slug, name)` (see
-    /// static/js/settings.js).
+    /// The Indexers tab's picker grid, from the static catalog. Each card
+    /// opens the add modal pre-filled (`openIndexerAddModal` in
+    /// `static/js/settings.js`).
     indexer_catalog: &'static [crate::services::indexer_catalog::SeededIndexer],
-    /// Multi-client refactor — every configured download client
-    /// for the Download Clients tab list. Sorted default-first then
-    /// case-insensitive by name (see `models::download_clients::list_all`).
+    /// Every download client, default first, then by name
+    /// (`models::download_clients::list_all`).
     download_clients: Vec<crate::models::download_clients::DownloadClientRow>,
-    /// Per-protocol "no client of this protocol exists yet" flags.
-    /// Consumed by the inline-included `add_form_body.html` so the
-    /// pre-rendered Add modal pre-checks the Default checkbox per
-    /// protocol on a fresh install. Computed from `download_clients`
-    /// at render time. The section partial
-    /// (`DownloadClientsListPartial`) carries the same fields for
-    /// the HTMX-served partial path.
+    /// True when no client of that protocol exists yet, so the Add modal
+    /// pre-checks Default. `DownloadClientsListPartial` carries the same
+    /// fields for the HTMX partial.
     first_torrent_client: bool,
     first_usenet_client: bool,
-    /// Same shape + role as `DownloadClientsListPartial.cached_status`
-    /// — the included `download_clients/list.html` partial reads
-    /// this map by row id to render the probed pill server-side
-    /// instead of the hx-trigger="load" placeholder. Both render
-    /// paths (full page + section partial) populate from the same
-    /// process-wide cache so they stay in sync.
+    /// Probed status by client id from the shared cache, so the list
+    /// renders each pill server-side, as `DownloadClientsListPartial`
+    /// does.
     cached_status: std::collections::HashMap<i64, crate::DcStatusEntry>,
-    /// Multi-RSS — user-supplied direct RSS feeds (e.g.
-    /// SubsPlease per-quality feeds) rendered on the Indexers tab
-    /// alongside the torznab/newznab indexer rows. Empty until the
-    /// user adds one via the bottom-of-tab form.
+    /// Direct RSS feeds (e.g. SubsPlease), listed on the Indexers tab.
     direct_rss_feeds: Vec<crate::models::direct_rss_feeds::DirectRssFeed>,
-    /// Issue #114 — every existing scoped API key, newest-first. The
-    /// Settings → API Keys tab renders the list server-side; the
-    /// JSON CRUD endpoints under `/api/api-keys/*` handle subsequent
-    /// mutations + the create-key one-time-plaintext flow.
+    /// Scoped API keys, newest first. Later changes go through the JSON
+    /// endpoints under `/api/api-keys/*`.
     api_keys: Vec<crate::models::api_key::ApiKey>,
 }
 
-/// Safe-to-render projection of `ExternalAccount`. Holds everything
-/// the Settings → External Accounts card needs and drops the
-/// plaintext token strings.
+/// The Settings card's view of an `ExternalAccount`, without the tokens.
 pub(crate) struct ExternalAccountView {
     pub provider: String,
     pub provider_label: &'static str,
     pub username: String,
-    /// Raw `score_format` enum string (e.g. `POINT_10_DECIMAL`).
-    /// Kept distinct from `score_format_label` (the humanized form
-    /// the template renders) so a future debug surface can inspect
-    /// the canonical AL value without re-parsing the label.
+    /// Raw AniList `score_format` (e.g. `POINT_10_DECIMAL`);
+    /// `score_format_label` is what the page shows.
     #[allow(dead_code)]
     pub score_format: String,
     pub import_watching: bool,
@@ -278,25 +215,17 @@ pub(crate) struct ExternalAccountView {
     pub import_dropped: bool,
     pub import_completed: bool,
     pub skip_already_watched: bool,
-    /// #62 — count of MAL→AL mapping failures from the most
-    /// recent sync. Surfaces as a "N couldn't be mapped" info banner
-    /// only when > 0 AND the linked provider is MAL (AL never
-    /// produces deferred entries; the column always reads 0 there).
+    /// MAL entries the last sync couldn't map to AniList. Shown only when
+    /// above 0 for a MAL account (AniList never defers).
     pub last_sync_deferred_count: i64,
-    /// #62 — sticky auth-rejection flag. Drives the
-    /// "Re-link required" red banner on the External Accounts card.
-    /// Cleared by the next successful sync.
+    /// Set when the provider rejected the credentials: the card shows
+    /// "Re-link required". Cleared by the next successful sync.
     pub last_sync_auth_failed: bool,
-    /// #62 (redesign) — relative-time label for the most
-    /// recent successful sync. "Never" when `list_last_synced_at`
-    /// is NULL; otherwise the largest reasonable unit ("4 minutes
-    /// ago", "2 hours ago", "3 days ago"). Computed server-side
-    /// once per render so the template doesn't carry the time math.
+    /// "4 minutes ago" style label for the last successful sync, or
+    /// "Never".
     pub last_sync_label: String,
-    /// Raw unix timestamp for the label's `data-ts` attribute, which
-    /// base.js keeps ticking like every other "time ago" in the app.
-    /// `None` when no sync has succeeded yet, and the template then
-    /// renders "Never" with no such element.
+    /// The label's `data-ts`, which base.js keeps ticking. `None` before
+    /// the first successful sync.
     pub last_sync_unix_ts: Option<i64>,
 }
 
@@ -327,12 +256,8 @@ impl ExternalAccountView {
     }
 }
 
-/// "4 minutes ago" / "2 hours ago" / "3 days ago" / "Never" from a
-/// Unix-epoch timestamp. The largest-reasonable-unit policy is the
-/// same one Sonarr/*arr use on their dashboards: pick the unit that
-/// gives a single-digit-or-low-double-digit number and drop fine
-/// granularity (the sync runs every N minutes; second-precision is
-/// noise).
+/// "Just now", "4 minutes ago", "2 hours ago", "3 days ago", or "Never"
+/// for `None`: the largest whole unit, as Sonarr shows it.
 fn humanize_relative_time(unix_ts: Option<i64>) -> String {
     let Some(ts) = unix_ts else {
         return "Never".to_string();
@@ -364,9 +289,8 @@ fn min_score_display(score: i32) -> String {
     }
 }
 
-/// The Search page order's rows for Quality & Releases, the saved one
-/// marked. The column (`config.search_default_sort`) is outside
-/// `Config`, so it is read here and not off the config row.
+/// The Search page order's rows, the saved one marked. The column
+/// (`config.search_default_sort`) is outside `Config`, so it is read here.
 async fn search_sort_choices(db: &sqlx::SqlitePool) -> Vec<crate::handlers::search::SortChoice> {
     use crate::handlers::search::SearchSort;
     let saved = SearchSort::from_slug(&config::get_search_default_sort(db).await)
@@ -377,13 +301,10 @@ async fn search_sort_choices(db: &sqlx::SqlitePool) -> Vec<crate::handlers::sear
 #[derive(Deserialize)]
 pub struct SettingsQuery {
     tab: Option<String>,
-    /// When the Custom Formats tab is active and `edit_id` is set, the
-    /// upsert form prefills from the existing row so the user can fix
-    /// the JSON in place rather than deleting and re-pasting.
+    /// On the Custom Formats tab, the row the editor opens prefilled.
     edit_id: Option<i64>,
-    /// Optional flash message / error surfaced after a POST-redirect.
-    /// Kept minimal — detailed validation errors skip the redirect path
-    /// and re-render inline so the form state is preserved.
+    /// Flash message after a POST-redirect. Validation errors re-render
+    /// inline instead, keeping the form state.
     msg: Option<String>,
     err: Option<String>,
 }
@@ -391,9 +312,8 @@ pub struct SettingsQuery {
 #[derive(Deserialize)]
 pub struct SettingsForm {
     tab: Option<String>,
-    /// #63 — which download client is active. Accepted
-    /// values: "qbittorrent" | "deluge". Settings save branches on
-    /// this to construct the concrete trait impl.
+    /// `qbittorrent` (also any unknown value), `deluge`, `transmission`
+    /// or `rtorrent`.
     #[serde(default)]
     active_client: String,
     qbit_url: String,
@@ -439,11 +359,9 @@ pub struct SettingsForm {
     rss_interval_minutes: i32,
     post_processing_enabled: Option<String>,
     post_processing_mode: String,
-    /// v1.3.0 — opt-in: trigger auto-search when a series's
-    /// monitoring mode changes. Default off. Settings → General.
+    /// Opt-in: auto-search when a series' monitoring mode changes.
     search_on_monitoring_change: Option<String>,
-    /// 1.7 — opt-out for the manual-search-page auto-add path.
-    /// Settings → General.
+    /// Opt-out for the manual Search page's auto-add.
     #[serde(default)]
     manual_search_auto_add: Option<String>,
     #[serde(default)]
@@ -454,13 +372,13 @@ pub struct SettingsForm {
     import_extra_files: Option<String>,
     #[serde(default)]
     extra_file_extensions: String,
-    /// Recycle bin (#123). Settings → General.
+    /// Recycle bin.
     #[serde(default)]
     recycle_bin_path: String,
     #[serde(default = "default_recycle_bin_age_days")]
     recycle_bin_age_days: i64,
-    /// Import robustness (#205): hours a finished download may sit with
-    /// nothing importable before it is marked failed; 0 = never.
+    /// Hours a finished download may sit with nothing importable before
+    /// it is marked failed; 0 = never.
     #[serde(default = "default_import_stall_hours")]
     import_stall_hours: i64,
     prefer_subs: String,
@@ -471,21 +389,16 @@ pub struct SettingsForm {
     upgrade_search_enabled: Option<String>,
     seadex_enabled: Option<String>,
     default_custom_query_tokens: Option<String>,
-    /// Issue #83 — interactive file-picker trigger policy. `batches_only`
-    /// (default) opens the modal for multi-file torrents; `never`
-    /// preserves 1.3.0 one-click behavior. Lives on the General tab
-    /// (Grabbing) since the frontend cleanup; other tabs' saves fall
-    /// back to the existing config value (or default).
+    /// When the interactive file picker opens: `batches_only` (default,
+    /// multi-file torrents) or `never` (one-click grabs). General tab,
+    /// Grabbing; other tabs' saves keep the stored value.
     #[serde(default)]
     grab_preview_mode: Option<String>,
-    /// General tab, Grabbing. Both used to sit on System → Debug.
+    /// General tab, Grabbing.
     #[serde(default)]
     auto_grab_on_add: Option<String>,
-    /// Issue #62 — watch-list sync cadence in minutes. Clamped
-    /// to 15..=10080 (15 minutes .. 7 days) on save per decision #5.
-    /// `None` means "field absent from this form submission" and
-    /// falls through to the existing value, same pattern as
-    /// `grab_preview_mode`.
+    /// Watch-list sync interval in minutes, clamped to 15..=10080 on save.
+    /// `None` (field absent) keeps the stored value.
     #[serde(default)]
     external_sync_interval_minutes: Option<i32>,
 }
@@ -499,33 +412,15 @@ pub struct JellyfinTestForm {
     pub media_server_kind: String,
 }
 
-/// HTMX swap-target partial for connection-test buttons (Phase 1.5
-/// grab-bag, issue #129). Used as the `hx-target` content for
-/// `/api/jellyfin/test`, `/api/jellyfin/refresh`, and the per-row
-/// `/api/download-clients/test` endpoint. Renders a green message
-/// on success and a red one on failure; previously the JS just wrote
-/// plain text into the same element, so the only visible change is
-/// color.
-/// Issue #129 completion — Integrations tab subform. Final
-/// piece of the per-tab split. Largest field set of the three:
-/// includes the legacy single-slot download-client columns (qbit_*,
-/// deluge_*, transmission_*, rtorrent_*) carried through as hidden
-/// inputs in `integrations.html` for one-release rollback compat.
-/// They're persisted verbatim from form input — the new
-/// `download_clients` table is the runtime source of truth, but the
-/// columns stay round-trippable through Save so a stale tab doesn't
-/// blank them.
+/// The Connections tab's form. The legacy single-slot download-client
+/// columns (`qbit_*`, `deluge_*`, `transmission_*`, `rtorrent_*`) ride
+/// along as hidden inputs and are saved verbatim so a save doesn't blank
+/// them; the `download_clients` table is what the app runs on.
 #[derive(Deserialize)]
 pub struct IntegrationsForm {
-    // Every String field carries `#[serde(default)]` so a hand-
-    // crafted POST that omits any of them deserializes as empty
-    // string rather than 422-ing. The legacy single-slot
-    // `qbit_*` columns are populated via the hidden inputs in
-    // `integrations.html` from the existing config row, so a
-    // browser submit always carries them — but the defaults
-    // are belt-and-braces against a `curl` user or any future
-    // template that drops a hidden input. Same shape every
-    // other Option<String> field already uses.
+    // Every String defaults to empty so a POST missing a field (a hand
+    // written request, a template without a hidden input) still parses
+    // instead of answering 422.
     #[serde(default)]
     active_client: String,
     #[serde(default)]
@@ -562,21 +457,18 @@ pub struct IntegrationsForm {
     jellyfin_url: String,
     #[serde(default)]
     jellyfin_api_key: String,
-    /// Absent from a page rendered before #315; the save keeps what is
-    /// stored rather than falling back to Jellyfin.
+    /// Absent from an older page; the save keeps the stored kind rather
+    /// than falling back to Jellyfin.
     #[serde(default)]
     media_server_kind: Option<String>,
-    /// The Media Server card's files switch. `write_nfo_files_shown` is
-    /// a hidden field the page renders beside the box: an unticked box
-    /// posts nothing, so without it a form from a page drawn before the
-    /// switch existed would turn it off.
+    /// The Media Server card's files switch. `write_nfo_files_shown` is a
+    /// hidden field beside it: an unticked box posts nothing, so without
+    /// it a form from an older page would turn the switch off.
     #[serde(default)]
     write_nfo_files: Option<String>,
     #[serde(default)]
     write_nfo_files_shown: Option<String>,
-    /// Checkboxes + their paired API keys — unchecked / unset
-    /// omits the field; `#[serde(default)]` maps the absence to
-    /// `None`.
+    /// Checkboxes and their API keys: absent maps to `None`.
     #[serde(default)]
     sonarr_enabled: Option<String>,
     #[serde(default)]
@@ -585,17 +477,14 @@ pub struct IntegrationsForm {
     radarr_enabled: Option<String>,
     #[serde(default)]
     radarr_api_key: Option<String>,
-    /// #62 — watch-list sync cadence in minutes. `None` means
-    /// the field was absent from this submission (e.g. no account
-    /// linked, so the input wasn't rendered) and the existing
-    /// value is preserved.
+    /// Watch-list sync interval in minutes. `None` (no account linked,
+    /// so no input rendered) keeps the stored value.
     #[serde(default)]
     external_sync_interval_minutes: Option<i32>,
-    /// The linked account's import options (`external_accounts`, not
-    /// the config row). `ext_prefs` is a hidden field the page renders
-    /// with them: an unticked box posts nothing, so without it a form
-    /// from a page with no account linked would read as "every option
-    /// off". They used to save one by one as they were ticked.
+    /// The linked account's import options (`external_accounts`, not the
+    /// config row). `ext_prefs` is a hidden field rendered with them: an
+    /// unticked box posts nothing, so without it a form from a page with
+    /// no account linked would read as every option off.
     #[serde(default)]
     ext_prefs: Option<String>,
     #[serde(default)]
@@ -623,14 +512,12 @@ pub(crate) struct IntegrationsFormPartial {
     pub sync_exclusions: Vec<crate::models::sync_exclusions::SyncExclusion>,
 }
 
-/// Issue #129 completion — Quality tab subform. Companion to
-/// `GeneralForm`; same per-tab-isolation rationale.
+/// The Quality & Releases tab's form.
 #[derive(Deserialize)]
 pub struct QualityForm {
     preferred_groups: String,
     blocked_groups: String,
-    /// #330 — "Only grab from preferred groups" checkbox; unchecked
-    /// omits the field.
+    /// "Only grab from preferred groups".
     #[serde(default)]
     strict_preferred_groups: Option<String>,
     preferred_source: String,
@@ -649,23 +536,20 @@ pub struct QualityForm {
     custom_format_cutoff_score: String,
     #[serde(default)]
     custom_format_upgrade_increment: String,
-    /// "Minimum Custom Format Score", the floor automatic search
-    /// applies. Blank is "no minimum" (`i32::MIN`), unlike the two
-    /// above; a form without the field keeps the stored value. It had
-    /// a form and a Save of its own on the Custom Formats section.
+    /// "Minimum Custom Format Score", the floor automatic search applies.
+    /// Blank means no minimum (`i32::MIN`), unlike the two above; an absent
+    /// field keeps the stored value.
     #[serde(default)]
     custom_format_minimum_score: Option<String>,
-    /// Checkboxes — unchecked omits the field; `#[serde(default)]`
-    /// makes serde_urlencoded map the absence to `None`.
+    /// Checkboxes: absent maps to `None`.
     #[serde(default)]
     upgrade_search_enabled: Option<String>,
     #[serde(default)]
     seadex_enabled: Option<String>,
     #[serde(default)]
     default_custom_query_tokens: Option<String>,
-    /// The Search page's order when its address names none: a
-    /// `SearchSort` slug. Absent or unknown keeps the saved one. It was
-    /// on the Nyaa card.
+    /// The Search page's order when its address names none, as a
+    /// `SearchSort` slug. Absent or unknown keeps the saved one.
     #[serde(default)]
     search_default_sort: Option<String>,
 }
@@ -680,36 +564,25 @@ pub struct QualityFormPartial {
     pub error: Option<String>,
 }
 
-/// Issue #129 completion — General tab subform. Replaces the
-/// bulk-form path through `settings_submit` for the General tab so a
-/// Save click only POSTs General fields (not the previously-bundled
-/// integrations + quality fields too). HTMX path swaps the form
-/// region in place; non-HTMX path falls back to the full
-/// SettingsTemplate render so progressive enhancement holds.
+/// The General tab's form. Its save posts only General fields; an HTMX
+/// request gets the form region back, others the full page.
 #[derive(Deserialize)]
 pub struct GeneralForm {
     media_root: String,
     title_language: String,
-    /// The RSS master switch (every source: Nyaa, indexers, direct
-    /// feeds). Checkbox: unchecked omits the field from the POST
-    /// entirely; `#[serde(default)]` makes serde_urlencoded map the
-    /// absence to `None` rather than failing deserialization. Same
-    /// shape every other Option<String> on the per-tab forms uses.
-    /// The Nyaa feed's own toggle lives on the Nyaa card
-    /// (`/settings/indexers/nyaa`).
+    /// The RSS master switch (Nyaa, indexers and direct feeds). The Nyaa
+    /// feed's own toggle is on the Nyaa card (`/settings/indexers/nyaa`).
     #[serde(default)]
     rss_master_enabled: Option<String>,
     rss_interval_minutes: i32,
     #[serde(default)]
     post_processing_enabled: Option<String>,
     post_processing_mode: String,
-    /// 1.3.0 — opt-in: trigger auto-search when a series's monitoring
-    /// mode changes. Default off.
+    /// Opt-in: auto-search when a series' monitoring mode changes.
     #[serde(default)]
     search_on_monitoring_change: Option<String>,
-    /// 1.7 — opt-out for the manual-search-page auto-add path.
-    /// Default ON; flipped off here keeps the legacy 1.0–1.6 silent
-    /// no-op when a grabbed release isn't in the library yet.
+    /// Opt-out for the manual Search page's auto-add. Off, a grab of a
+    /// release not in the library adds nothing.
     #[serde(default)]
     manual_search_auto_add: Option<String>,
     #[serde(default)]
@@ -720,31 +593,30 @@ pub struct GeneralForm {
     import_extra_files: Option<String>,
     #[serde(default)]
     extra_file_extensions: String,
-    /// Grabbing section: the interactive file picker (#83) and the two
-    /// switches that used to live on System → Debug.
+    /// The Grabbing section.
     #[serde(default)]
     grab_preview_mode: Option<String>,
     #[serde(default)]
     auto_grab_on_add: Option<String>,
-    /// Recycle bin (#123). Empty disables recycle.
+    /// Recycle bin. Empty disables it.
     #[serde(default)]
     recycle_bin_path: String,
     /// Purge horizon in days; 0 = never auto-purge.
     #[serde(default = "default_recycle_bin_age_days")]
     recycle_bin_age_days: i64,
-    /// Import robustness (#205): hours a finished download may sit with
-    /// nothing importable before it is marked failed; 0 = never.
+    /// Hours a finished download may sit with nothing importable before
+    /// it is marked failed; 0 = never.
     #[serde(default = "default_import_stall_hours")]
     import_stall_hours: i64,
-    /// Naming templates (#124). Empty falls back to the default so a
-    /// form that omits them (or a cleared field) never stores a blank.
+    /// Naming templates. Empty falls back to the default, so a blank is
+    /// never stored.
     #[serde(default)]
     series_folder_format: String,
     #[serde(default)]
     season_folder_format: String,
     #[serde(default)]
     episode_file_format: String,
-    /// Scheduled backups (#126).
+    /// Scheduled backups.
     #[serde(default)]
     backup_schedule: String,
     #[serde(default)]
@@ -785,7 +657,7 @@ fn default_import_stall_hours() -> i64 {
 #[template(path = "partials/settings/general_form.html")]
 pub struct GeneralFormPartial {
     pub config: config::Config,
-    /// Settings → General → File naming (#124).
+    /// Settings → General → File naming.
     pub naming: NamingPanel,
     /// Settings → General → Display → Theme.
     pub theme_picker: theme::Picker,
@@ -803,25 +675,17 @@ pub struct ConnectionTestResultPartial {
 }
 
 impl ConnectionTestResultPartial {
-    /// Render to a 200 OK Html response. Intentionally always 200
-    /// (success and failure both render), since HTMX's default error-
-    /// response policy in 2.x is "don't swap into the target" — and we
-    /// *do* want the failure message to land in the target. Returning
-    /// 502 on failure would silently fall through and leave the spinner
-    /// visible.
+    /// Always 200, failure included: htmx doesn't swap an error response
+    /// into its target, so a 502 would leave the spinner showing and the
+    /// message unseen.
     pub fn into_html_ok(self) -> Response {
         Html(self.render().unwrap_or_default()).into_response()
     }
 }
 
-/// Resolve the `grab_preview_mode` value to persist on save.
-///
-/// The picker dropdown lives on the General tab (Grabbing section),
-/// so General saves (and the rare no-tab POST) honor the form value,
-/// while saves from other tabs (Quality, Integrations, etc.) pass
-/// through the existing config value so they can't accidentally reset
-/// the picker. Unknown form values coerce to `batches_only` — the safe
-/// default that matches a fresh install.
+/// The `grab_preview_mode` to save. The picker is on the General tab, so
+/// General saves (and no-tab POSTs) take the form value and other tabs keep
+/// the stored one. Unknown values become `batches_only`.
 pub(crate) fn resolve_grab_preview_mode(
     form_value: Option<&str>,
     tab: Option<&str>,
@@ -837,26 +701,17 @@ pub(crate) fn resolve_grab_preview_mode(
     }
 }
 
-/// Issue #62 — watch-list sync cadence default + bounds.
+/// Watch-list sync interval default and bounds, in minutes.
 pub(crate) const EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN: i32 = 30;
 pub(crate) const EXTERNAL_SYNC_INTERVAL_FLOOR_MIN: i32 = 15;
 pub(crate) const EXTERNAL_SYNC_INTERVAL_CEILING_MIN: i32 = 10080; // 7 days
 
-/// Resolve the watch-list sync interval to persist on save. Same
-/// cross-tab preservation pattern as `resolve_grab_preview_mode`:
-/// the slider lives on the Integrations tab, so Integrations saves
-/// (and no-tab POSTs) honor the form value, while saves from other
-/// tabs pass through the existing value. Out-of-range values coerce
-/// to the 30-minute default rather than the nearest bound — a value
-/// outside `15..=10080` is more likely a hand-crafted POST or a
-/// stale form than a deliberate edge.
-///
-/// Missing-form-value behavior: the integrations template always
-/// emits the field, so the missing case shouldn't arise from the UI.
-/// When it does (a future bug or a scripted POST that omits it), we
-/// preserve the existing persisted value rather than resetting to the
-/// default — losing a configured 7-day cadence to a UI bug would be a
-/// user-visible regression.
+/// The watch-list sync interval to save. Integrations saves (and no-tab
+/// POSTs) take the form value, other tabs keep the stored one, as with
+/// `resolve_grab_preview_mode`. A value outside `15..=10080` becomes the
+/// 30-minute default rather than the nearest bound: it comes from a hand
+/// written or stale form, not a deliberate edge. An absent field keeps the
+/// stored value, so a UI bug can't reset a configured interval.
 pub(crate) fn resolve_external_sync_interval_minutes(
     form_value: Option<i32>,
     tab: Option<&str>,
@@ -870,14 +725,10 @@ pub(crate) fn resolve_external_sync_interval_minutes(
             {
                 v
             }
-            // Out-of-range form value: still resets to default — the
-            // out-of-range submission is a hand-crafted/malicious POST
-            // signal, not a "user accidentally cleared the field"
-            // case. Preserving an out-of-range existing value would
-            // also be wrong (it can't be persisted via normal flow).
+            // Out of range: reset to the default. An out-of-range stored
+            // value can't be kept either, since no normal save writes one.
             Some(_) => EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN,
-            // Field absent from the POST: keep the persisted value.
-            // First-time save (existing = None) falls back to default.
+            // Field absent: keep the stored value (default on first save).
             None => existing.unwrap_or(EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN),
         }
     } else {
@@ -885,10 +736,9 @@ pub(crate) fn resolve_external_sync_interval_minutes(
     }
 }
 
-/// The section a Settings address shows. With none named, or one that
-/// does not exist, it is General: the media root, post-processing and
-/// file naming are the first things an install needs, and Settings
-/// used to open on Connections with General last in the list.
+/// The section a Settings address shows: General when none is named or
+/// the name is unknown, since the media root, post-processing and file
+/// naming are what a new install needs first.
 fn normalize_settings_tab(tab: Option<String>) -> String {
     match tab.as_deref() {
         Some("integrations") => "integrations".to_string(),
@@ -896,20 +746,8 @@ fn normalize_settings_tab(tab: Option<String>) -> String {
         Some("custom_formats") => "custom_formats".to_string(),
         Some("groups") => "groups".to_string(),
         Some("general") => "general".to_string(),
-        // Issue #28 — torznab/newznab indexer registry. Tab
-        // surface scaffolded; CRUD form lands alongside
-        // the TorznabIndexer impl that needs caps probing on save.
         Some("indexers") => "indexers".to_string(),
-        // Phase 7 follow-up — the multi-client picker was promoted
-        // out of the Connections tab into its own page so the cards
-        // grid + add slot has the full width and isn't wedged below
-        // the bulk Save Settings button (HTML5 forbids nested forms,
-        // so the picker has always lived outside the bulk form).
         Some("downloads") => "downloads".to_string(),
-        // Issue #114 — scoped API keys. Tab surfaces the create/list/
-        // delete UI; the actual CRUD goes through the JSON endpoints
-        // at `/api/api-keys/*` since the create flow needs JS to show
-        // the plaintext exactly once.
         Some("api_keys") => "api_keys".to_string(),
         _ => "general".to_string(),
     }
@@ -930,10 +768,8 @@ pub fn section_name(tab: &str) -> &'static str {
     }
 }
 
-/// Load every CF row and annotate each one with its parsed spec count
-/// (or the parse error string, if compilation fails). Used by the
-/// Custom Formats tab to surface broken rows in the list view so the
-/// user can find and fix them without trawling logs.
+/// Every custom format row with its spec count, or its compile error so
+/// the tab shows broken rows.
 async fn load_custom_formats_view(db: &sqlx::SqlitePool) -> Vec<CustomFormatView> {
     let rows = cf_model::list_with_scores(db).await.unwrap_or_default();
     rows.into_iter()
@@ -959,24 +795,18 @@ async fn load_groups(db: &sqlx::SqlitePool) -> Vec<group_source_map::GroupSource
     group_source_map::list_all(db).await.unwrap_or_default()
 }
 
-/// Load group-map suggestions inferred from the user's manual overrides.
-/// Threshold of 2 matches `compute_suggestions`' docstring rationale: a
-/// single override is noise, two matching overrides is the smallest
-/// pattern worth surfacing.
+/// Group-map suggestions from the user's manual overrides. Two matching
+/// overrides is the smallest pattern worth showing; one is noise.
 async fn load_suggestions(db: &sqlx::SqlitePool) -> Vec<group_source_map::GroupSuggestion> {
     group_source_map::compute_suggestions(db, 2)
         .await
         .unwrap_or_default()
 }
 
-/// Sanitize a user-entered download-client scoping label: trim
-/// surrounding whitespace, strip any control characters (newlines,
-/// tabs, NUL, etc.) that could otherwise survive through to the
-/// client's own command parsers (rtorrent's `d.custom1.set="..."`
-/// inline command string is the most vulnerable — a literal newline
-/// in the label would terminate the command early and let the rest
-/// be re-parsed as a separate command). Falls back to `"ryokan"` if
-/// the sanitized value is empty.
+/// Trim a download-client label and strip control characters, falling back
+/// to `"ryokan"` when nothing is left. A newline would end rtorrent's
+/// inline `d.custom1.set="..."` command early and run the rest as another
+/// command.
 fn sanitize_label(raw: &str) -> String {
     let filtered: String = raw.chars().filter(|c| !c.is_control()).collect();
     let trimmed = filtered.trim();
@@ -987,17 +817,15 @@ fn sanitize_label(raw: &str) -> String {
     }
 }
 
-/// Validate a form-submitted source string by round-tripping through
-/// `Source::from_str`. Returns the canonical lowercase form on success, or
-/// the supplied default when the value is unrecognized.
+/// The canonical lowercase form of a submitted source, or `default` when
+/// `Source::from_str` doesn't recognize it.
 fn validate_source(value: &str, default: &str) -> String {
     use crate::services::source::Source;
     let parsed = Source::from_str(value);
     if parsed == Source::Unknown {
         default.to_string()
     } else {
-        // Store the canonical lowercase form (e.g. "bluray", "web") so reads
-        // via Source::from_str always succeed.
+        // Lowercase so later `Source::from_str` reads always succeed.
         parsed.as_str().to_ascii_lowercase()
     }
 }
@@ -1022,10 +850,8 @@ fn parse_optional_int(value: &str, current: i32) -> Result<i32, ()> {
     trimmed.parse::<i32>().map_err(|_| ())
 }
 
-/// Validate a form-submitted cutoff-source string. Like `validate_source`
-/// but also passes through the BluRay sub-tier markers "bluray_remux" and
-/// "bluray_bdmv" so settings can store BD Remux / BD RAW as distinct
-/// cutoffs. Reads go through `source::parse_cutoff_source`.
+/// `validate_source` that also accepts the BluRay sub-tiers `bluray_remux`
+/// and `bluray_bdmv` (read by `source::parse_cutoff_source`).
 fn validate_cutoff_source(value: &str, default: &str) -> String {
     if value == "bluray_remux" || value == "bluray_bdmv" {
         return value.to_string();
@@ -1033,26 +859,22 @@ fn validate_cutoff_source(value: &str, default: &str) -> String {
     validate_source(value, default)
 }
 
-/// Validate a form-submitted resolution string by round-tripping through
-/// `Resolution::from_str`. Returns the bare numeric form ("1080", "720", …)
-/// on success, or the supplied default when unrecognized.
+/// The bare number of a submitted resolution ("1080", "720"), or `default`
+/// when `Resolution::from_str` doesn't recognize it.
 fn validate_resolution(value: &str, default: &str) -> String {
     use crate::services::source::Resolution;
     let parsed = Resolution::from_str(value);
     if parsed == Resolution::Unknown {
         default.to_string()
     } else {
-        // Strip the trailing 'p' for DB consistency ("1080" not "1080p").
+        // Stored without the 'p' ("1080", not "1080p").
         parsed.as_str().trim_end_matches('p').to_string()
     }
 }
 
-/// Build a fully-populated `SettingsTemplate` with the same loading
-/// logic the main settings page uses. Extracted so the CF import
-/// handler can re-render the settings page in place on a name
-/// collision without duplicating every DB query the normal page
-/// renderer runs. Callers override the `tab`, `edit_id`, `msg`, `err`,
-/// and optional import-review fields to tailor the resulting page.
+/// The full Settings page, loaded as the GET handler loads it. Save and
+/// import handlers call it to re-render in place, choosing the tab,
+/// messages and import review.
 #[allow(clippy::too_many_arguments)]
 async fn build_settings_template(
     state: &AppState,
@@ -1063,19 +885,9 @@ async fn build_settings_template(
     import_review: Option<ImportReviewView>,
     cfg_override: Option<config::Config>,
 ) -> SettingsTemplate {
-    // Fan out the five independent lookups — config row, release-group
-    // table, suggestion panel, custom-format list, linked external
-    // account — in parallel. The old code issued them sequentially so
-    // the wall time was the sum of N round trips even though none
-    // depends on the others.
-    //
-    // `cfg_override` skips the config fetch when the caller already
-    // has a freshly-mutated `Config` in hand (the per-tab subform
-    // handlers pass the just-saved cfg through so the rerendered
-    // form reflects the mutation even if the caller got an
-    // intervening write — and on the save-error path so the user's
-    // unsaved input survives the failure render). The remaining 7
-    // lookups still parallelize either way.
+    // The lookups are independent, so they run at once. `cfg_override`
+    // skips the config fetch when the caller holds a just-saved `Config`
+    // (or, on a save error, the user's unsaved input to show again).
     let cfg_load = async {
         if cfg_override.is_some() {
             None
@@ -1105,18 +917,14 @@ async fn build_settings_template(
         crate::models::api_key::list(&state.db),
     );
     let cfg = cfg_override.or(cfg_loaded).unwrap_or_default();
-    // A decrypt failure (tampered blob, key rotation without migration)
-    // surfaces here as `Err` — treat as "nothing linked" for render
-    // and rely on System → Logs to show the real error. The UI path
-    // should never 500 just because the crypto layer hit a snag.
+    // A decrypt failure (tampered blob, rotated key) renders as nothing
+    // linked; the error is in System → Logs. The page must not 500.
     let external_account = external_account_res
         .ok()
         .flatten()
         .map(ExternalAccountView::from_model);
 
-    // Prefill the CF edit form only when the query param points at a row
-    // that actually exists — stale edit links just fall through to the
-    // "Add new" form, which is the safer default.
+    // A stale edit link to a missing row falls through to the Add form.
     let custom_format_edit = match edit_id {
         Some(id) => cf_model::get_by_id(&state.db, id)
             .await
@@ -1186,10 +994,8 @@ pub async fn settings_page(
     headers: axum::http::HeaderMap,
     Query(params): Query<SettingsQuery>,
 ) -> Response {
-    // An address that names a section Settings does not have
-    // (`?tab=api`) goes on to the address of the section it would
-    // show. It used to show General under the wrong address, which a
-    // bookmark or a shared link then kept.
+    // An unknown section (`?tab=api`) redirects to the address of the
+    // section shown, so a bookmark doesn't keep the wrong address.
     if let Some(asked) = params.tab.as_deref() {
         let shown = normalize_settings_tab(Some(asked.to_string()));
         if shown != asked {
@@ -1210,14 +1016,12 @@ pub async fn settings_page(
     Html(template.render().unwrap_or_default()).into_response()
 }
 
-/// The Sonarr / Radarr keys are whatever the user types; a short one
-/// ("seerr") could be guessed. Checked by every handler that writes
-/// them: the Integrations tab and the legacy bulk `POST /settings`.
-///
-/// Only a new or changed key is checked. A short key saved before the
-/// minimum existed is what Seerr holds, and refusing it made every save
-/// of the tab fail until the user rotated it, Jellyfin edits included.
-/// The tab warns about it instead (`shim_key_is_short`).
+/// Shim keys are user-typed, and a short one ("seerr") could be guessed.
+/// Checked by every handler that writes them (the Integrations tab and the
+/// legacy bulk `POST /settings`), but only for a new or changed key: a
+/// short key saved before the minimum existed is what Seerr holds, and
+/// refusing it would fail every save of the tab. The tab warns about it
+/// instead (`shim_key_is_short`).
 fn shim_key_error(
     sonarr: Option<&str>,
     radarr: Option<&str>,
@@ -1239,8 +1043,8 @@ fn shim_key_error(
     })
 }
 
-/// A stored shim key under the minimum, which the Integrations tab
-/// warns about.
+/// A stored shim key under the minimum, which the Integrations tab warns
+/// about.
 pub(crate) fn shim_key_is_short(key: &str) -> bool {
     let key = key.trim();
     !key.is_empty() && key.chars().count() < MIN_SHIM_KEY_CHARS
@@ -1250,21 +1054,9 @@ pub async fn settings_submit(
     State(state): State<AppState>,
     Form(form): Form<SettingsForm>,
 ) -> Html<String> {
-    // Hold `CONFIG_WRITE_LOCK` — the legacy bulk handler does the
-    // same read-modify-write the per-tab subforms do (read existing
-    // cfg, build a merged Config via the per-field tab-aware
-    // preserve logic, save), so it's exposed to the same race.
-    // Even though the UI no longer routes here, an external script
-    // posting to `/settings` would race with a concurrent per-tab
-    // save without this lock.
+    // The legacy bulk handler does the same read-modify-write as the tab
+    // forms. The UI no longer posts here, but a script still can.
     let _guard = CONFIG_WRITE_LOCK.lock().await;
-    // Load the existing config row once and derive every non-form
-    // field from it. The previous code fetched it twice back-to-back
-    // (once for force_mal_fallback, once for the rest), which was
-    // harmless functionally but paid an extra SQLite round trip on
-    // every settings save. `existing_cfg` feeds `force_mal_fallback`,
-    // `force_kitsu_fallback`, the legacy quality tier columns, and
-    // `auto_grab_on_add` / `allow_non_english` below.
     let existing_cfg = config::get_config(&state.db).await.ok().flatten();
     // This handler writes the shim keys too (Integrations or no tab).
     if matches!(form.tab.as_deref(), Some("integrations") | None)
@@ -1314,8 +1106,7 @@ pub async fn settings_submit(
         .unwrap_or(false);
 
     let cfg = config::Config {
-        // Misgrab guardrails: only the General tab owns this checkbox;
-        // any other tab's save preserves the stored value.
+        // Only the General tab owns this checkbox.
         misgrab_auto_remove: if form.tab.as_deref() == Some("general") {
             form.misgrab_auto_remove.is_some()
         } else {
@@ -1352,10 +1143,8 @@ pub async fn settings_submit(
             "deluge" => "deluge".to_string(),
             "transmission" => "transmission".to_string(),
             "rtorrent" => "rtorrent".to_string(),
-            // Any other value (including empty from pre-Phase-2 form
-            // submissions) collapses to qbittorrent — preserves the
-            // Phase 1 default and avoids accidentally switching users
-            // onto a client they haven't configured.
+            // Anything else (an empty value included) is qBittorrent,
+            // so a stray value never switches to an unconfigured client.
             _ => "qbittorrent".to_string(),
         },
         qbit_url: form.qbit_url.trim().to_string(),
@@ -1418,19 +1207,14 @@ pub async fn settings_submit(
                 .map(|c| c.media_server_kind.clone())
                 .unwrap_or_else(|| MediaServerKind::default().as_str().to_string()),
         },
-        // Owned by the Connections subform alone; the legacy bulk form
-        // never posts it, so every save through here keeps it.
+        // Owned by the Connections form; the bulk form never posts it.
         write_nfo_files: existing_cfg
             .as_ref()
             .map(|c| c.write_nfo_files)
             .unwrap_or(true),
-        // Quality-tab fields (preferred_groups, blocked_groups,
-        // preferred_*/cutoff_*, finished_series_quality, prefer_subs)
-        // are now owned by the dedicated `/settings/quality` subform
-        // handler. Same gating shape as the General fields below:
-        // preserve from `existing_cfg` when this isn't a tab=quality
-        // POST so an Integrations save through the legacy bulk form
-        // doesn't blank out Quality knobs.
+        // Quality fields belong to `/settings/quality`. Keep the stored
+        // values unless this is a tab=quality POST, so a bulk Integrations
+        // save doesn't blank them.
         preferred_groups: if form.tab.as_deref() == Some("quality") {
             form.preferred_groups.trim().to_string()
         } else {
@@ -1447,8 +1231,7 @@ pub async fn settings_submit(
                 .map(|c| c.blocked_groups.clone())
                 .unwrap_or_default()
         },
-        // #330 — Owned by the Quality subform alone; the legacy bulk
-        // form never posts it, so every save through here keeps it.
+        // Owned by the Quality form; the bulk form never posts it.
         strict_preferred_groups: existing_cfg
             .as_ref()
             .map(|c| c.strict_preferred_groups)
@@ -1485,8 +1268,7 @@ pub async fn settings_submit(
                 .map(|c| c.cutoff_resolution.clone())
                 .unwrap_or_else(|| "1080".to_string())
         },
-        // Legacy combined tier columns — kept one release for rollback.
-        // No longer user-editable; carried forward from the existing row.
+        // Legacy combined tier columns: no longer editable, carried over.
         quality_profile: existing_cfg
             .as_ref()
             .map(|c| c.quality_profile.clone())
@@ -1506,18 +1288,9 @@ pub async fn settings_submit(
                 .map(|c| c.finished_series_quality.clone())
                 .unwrap_or_else(|| "prefer_bd".to_string())
         },
-        // General-tab fields (media_root, title_language, rss_*, post_processing_*,
-        // search_on_monitoring_change, disable_nyaa_rss) are now owned by the
-        // dedicated `/settings/general` subform handler (issue #129
-        // completion). The legacy bulk form covers integrations + quality
-        // only, so the General fields aren't even in the POST body when
-        // reaching this handler — `Form<SettingsForm>` deserializes them
-        // as empty defaults via `#[serde(default)]`. Preserving them
-        // from `existing_cfg` here when `tab != "general"` keeps the
-        // legacy-bookmark / external-script case working: a POST with
-        // tab=general still flows through the old per-field logic, but
-        // a POST from the new integrations/quality forms doesn't blank
-        // out General-tab values.
+        // General fields belong to `/settings/general`. A POST from another
+        // tab deserializes them as empty defaults, so keep the stored
+        // values unless this is a tab=general POST.
         media_root: if form.tab.as_deref() == Some("general") {
             form.media_root.trim().trim_end_matches('/').to_string()
         } else {
@@ -1554,12 +1327,7 @@ pub async fn settings_submit(
                 .map(|c| c.rss_interval_minutes)
                 .unwrap_or(15)
         },
-        // multi-rss commit E — preserve the existing master flag
-        // through the Settings save. The toggle UI for this flag
-        // is deferred to 1.5.1; until then it can be flipped
-        // directly via SQL on the `config.rss_master_enabled`
-        // column. The save-on-the-main-form path here just keeps
-        // the existing value intact rather than clobbering it.
+        // The RSS master switch is the General tab's; keep it.
         rss_master_enabled: existing_cfg
             .as_ref()
             .map(|cfg| cfg.rss_master_enabled)
@@ -1653,10 +1421,8 @@ pub async fn settings_submit(
                 .map(|c| c.radarr_api_key.clone())
                 .unwrap_or_default()
         },
-        // Issue #28 — autobrr API key. Carried forward from the
-        // existing row; rotated only via the dedicated
-        // /settings/autobrr/regenerate-key handler so a stray POST to
-        // the integrations tab can't silently wipe a working webhook.
+        // Rotated only by `/settings/autobrr/regenerate-key`, so a stray
+        // POST can't break a working webhook.
         autobrr_api_key: existing_cfg
             .as_ref()
             .map(|c| c.autobrr_api_key.clone())
@@ -1669,8 +1435,7 @@ pub async fn settings_submit(
                 .map(|c| c.upgrade_search_enabled)
                 .unwrap_or(false)
         },
-        // Owned by the dedicated Quality subform handler; carried
-        // forward here like the other Quality knobs.
+        // Owned by the Quality form.
         proper_policy: existing_cfg
             .as_ref()
             .map(|c| c.proper_policy.clone())
@@ -1683,8 +1448,7 @@ pub async fn settings_submit(
             .as_ref()
             .map(|c| c.custom_format_upgrade_increment)
             .unwrap_or(1),
-        // Carried forward from the existing row: the Quality &
-        // Releases form saves it, not this one.
+        // Owned by the Quality form.
         custom_format_minimum_score: existing_cfg
             .as_ref()
             .map(|c| c.custom_format_minimum_score)
@@ -1697,8 +1461,7 @@ pub async fn settings_submit(
                 .map(|c| c.seadex_enabled)
                 .unwrap_or(false)
         },
-        // #23 — Search defaults live on the Quality tab alongside the
-        // other search-scoped knobs. Preserve on other-tab saves.
+        // Search defaults belong to the Quality tab.
         default_custom_query_tokens: if form.tab.as_deref() == Some("quality") || form.tab.is_none()
         {
             form.default_custom_query_tokens
@@ -1715,19 +1478,11 @@ pub async fn settings_submit(
             .as_ref()
             .map(|c| c.default_restrict_to_uploader.clone())
             .unwrap_or_default(),
-        // #83 — Interactive file-picker lives on the General tab
-        // (Grabbing). Preserve on other-tab saves. Unknown values
-        // coerce to `batches_only`.
         grab_preview_mode: resolve_grab_preview_mode(
             form.grab_preview_mode.as_deref(),
             form.tab.as_deref(),
             existing_cfg.as_ref().map(|c| c.grab_preview_mode.as_str()),
         ),
-        // #62 — watch-list sync interval. Same Integrations-tab
-        // ownership pattern as grab_preview_mode. Range clamped to
-        // 15..=10080 (15 min .. 7 days) per decision #5; out-of-range
-        // values coerce to the default 30 rather than erroring so a
-        // hand-crafted POST can't break the supervised task.
         external_sync_interval_minutes: resolve_external_sync_interval_minutes(
             form.external_sync_interval_minutes,
             form.tab.as_deref(),
@@ -1735,18 +1490,11 @@ pub async fn settings_submit(
                 .as_ref()
                 .map(|c| c.external_sync_interval_minutes),
         ),
-        // The Nyaa pin is owned by the dedicated `/settings/indexers/nyaa-pin`
-        // endpoint, not the bulk save form. Preserve whatever the existing
-        // row holds so a Settings save on any tab doesn't clobber it.
+        // Owned by `/settings/indexers/nyaa-pin`.
         nyaa_download_client_id: existing_cfg
             .as_ref()
             .and_then(|c| c.nyaa_download_client_id),
-        // Manual-search auto-add toggle is owned by the General tab.
-        // Same submit→bool pattern as `search_on_monitoring_change`:
-        // when the General tab POSTs, an unchecked box is absent from
-        // the form (HTML form semantics for checkboxes); for any
-        // other tab, preserve the existing value so a Quality-tab
-        // save doesn't accidentally flip it off.
+        // Owned by the General tab, where an unticked box is absent.
         manual_search_auto_add: if form.tab.as_deref() == Some("general") {
             form.manual_search_auto_add.is_some()
         } else {
@@ -1755,8 +1503,7 @@ pub async fn settings_submit(
                 .map(|c| c.manual_search_auto_add)
                 .unwrap_or(true)
         },
-        // Naming templates (#124) are owned by the General subform;
-        // the legacy bulk POST preserves whatever is stored.
+        // Naming templates belong to the General form.
         series_folder_format: existing_cfg
             .as_ref()
             .map(|c| c.series_folder_format.clone())
@@ -1769,7 +1516,7 @@ pub async fn settings_submit(
             .as_ref()
             .map(|c| c.episode_file_format.clone())
             .unwrap_or_else(|| config::Config::default().episode_file_format),
-        // Scheduled backups (#126): General subform only.
+        // Scheduled backups belong to the General form.
         backup_schedule: existing_cfg
             .as_ref()
             .map(|c| c.backup_schedule.clone())
@@ -1815,9 +1562,8 @@ pub async fn settings_submit(
         },
     };
 
-    // The legacy bulk post reads a missing tab as Integrations, as it
-    // always has (see the field resolvers above); only the page's own
-    // default section moved to General.
+    // The bulk post reads a missing tab as Integrations; only the page's
+    // own default section is General.
     let active_tab = normalize_settings_tab(
         form.tab
             .clone()
@@ -1895,33 +1641,19 @@ pub async fn settings_submit(
         };
         return Html(template.render().unwrap_or_default());
     }
-    // Drop the write lock now that the read-modify-write is done —
-    // the legacy bulk handler also has a Jellyfin connection-test
-    // side effect (Integrations branch below) that's the slow path.
+    // Release the lock before the slow media-server test below.
     drop(_guard);
 
     logger::info(&state.db, LogCategory::System, "Settings saved", "").await;
     let mut notices: Vec<String> = vec!["Settings saved.".to_string()];
 
-    // Multi-client routing — client switching now happens through
-    // the dedicated `/settings/download-clients/*` CRUD endpoints,
-    // not through the bulk Settings save. Pending-grab cancellation
-    // on row delete / disable lives in those handlers instead.
-    // The legacy single-slot switch detection that used to live
-    // here is gone — `cfg.active_client` is no longer the source
-    // of truth, and the bulk POST doesn't change download-client
-    // routing as a side effect.
+    // Download clients are edited only through
+    // `/settings/download-clients/*`; this save doesn't touch them.
     let _ = &existing_cfg; // legacy compat: still read elsewhere
 
     if active_tab == "integrations" {
-        // Multi-client routing: download-client edits go through
-        // dedicated `/settings/download-clients/*` CRUD endpoints
-        // (which call `rebuild_clients_cache` themselves). The
-        // legacy single-slot test-on-save logic is gone — the
-        // bulk settings POST no longer touches client state. We
-        // keep the legacy `qbit_url` etc. form fields wired so a
-        // user with a stale browser tab doesn't blank them out
-        // on save, but they don't drive runtime behavior.
+        // The legacy `qbit_url`-style fields are saved so a stale tab
+        // doesn't blank them, but nothing runs on them.
 
         let mut failures = Vec::new();
         connect_media_server(&state, &cfg, &mut notices, &mut failures).await;
@@ -1979,11 +1711,8 @@ pub async fn settings_submit(
         search_sorts: search_sort_choices(&state.db).await,
         warning: None,
         custom_format_import_review: None,
-        // Joined with " " — not "<br>" — because the template now
-        // auto-escapes `message`. Each notice is a complete sentence
-        // ending in ".", so a space-joined run reads acceptably as a
-        // single paragraph. Multi-notice POSTs are rare (only when
-        // the user changes integration settings).
+        // Joined with a space, not `<br>`: the template escapes `message`,
+        // and each notice is a full sentence.
         message: Some(notices.join(" ")),
         error: None,
         version: env!("CARGO_PKG_VERSION"),
@@ -2004,38 +1733,27 @@ pub async fn settings_submit(
     Html(template.render().unwrap_or_default())
 }
 
-/// Issue #129 completion — General tab dedicated POST handler.
-/// Owns only General-tab fields (`media_root`, `title_language`, RSS
-/// flags, post-processing flags, monitoring-change auto-search opt-in).
-/// Reads existing config to preserve every other tab's fields,
-/// validates + sanitizes the General fields, persists, and returns
-/// either the General-tab subform partial (HTMX) or the full settings
-/// page (non-HTMX). Mirrors the per-tab split pattern that the bulk
-/// `settings_submit` handler used to do internally via `form.tab` checks.
+/// `POST /settings/general`: saves only the General fields, keeping every
+/// other tab's from the stored row, and returns the form partial (HTMX) or
+/// the full page.
 pub async fn settings_general_submit(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<GeneralForm>,
 ) -> Response {
-    // Hold `CONFIG_WRITE_LOCK` for the full read-modify-write so a
-    // concurrent save through any other Settings handler can't
-    // interleave between our `get_config` and `save_config` and lose
-    // our struct-update merge. The lock spans get_config → save_config
-    // (any post-save side effects can run after we drop it).
+    // Held from `get_config` to `save_config` so another save can't land
+    // in between and be overwritten.
     let _guard = CONFIG_WRITE_LOCK.lock().await;
     let existing_cfg = match config::get_config(&state.db).await {
         Ok(Some(cfg)) => cfg,
-        // No config row yet (first-run): bail with a friendly error
-        // so the operator runs through /setup first instead of getting
-        // a save-into-nothing silent no-op.
+        // No config row yet: send the user to /setup rather than save
+        // into nothing.
         _ => {
             let err = "No config row found — run /setup first.".to_string();
             return general_response(&state, None, None, Some(err), is_htmx).await;
         }
     };
 
-    // Build the merged config: General-tab fields from form, every
-    // other field copied from existing.
     let form_recycle_bin_path_raw = form.recycle_bin_path.clone();
     let cfg = config::Config {
         media_root: form.media_root.trim().trim_end_matches('/').to_string(),
@@ -2092,13 +1810,11 @@ pub async fn settings_general_submit(
             .to_string(),
         backup_retention_count: form.backup_retention_count.clamp(1, 365),
         backup_include_artwork: form.backup_include_artwork.is_some(),
-        // Everything else: preserved verbatim.
         ..existing_cfg
     };
 
-    // Naming templates (#124): the server-side check is the load-bearing
-    // half; the page's live preview calls the same function. A rejected
-    // template re-renders the form with the user's input and saves
+    // The server check is the one that counts; the live preview calls the
+    // same function. A rejected template re-renders the input and saves
     // nothing.
     let naming_error = [
         (
@@ -2135,9 +1851,6 @@ pub async fn settings_general_submit(
         )
         .await;
     }
-    // Drop the write lock now that the read-modify-write is done.
-    // Post-save work (logger, notices, response render) doesn't
-    // need it, and a concurrent saver shouldn't be blocked by it.
     drop(_guard);
 
     logger::info(
@@ -2148,14 +1861,12 @@ pub async fn settings_general_submit(
     )
     .await;
 
-    // `notices` is the confirmation, shown as a toast and gone;
-    // `warnings` is what went wrong beside the save, which stays on the
-    // page. They were one message in one banner.
+    // `notices` is the toast; `warnings` are problems beside the save and
+    // stay on the page.
     let mut notices = vec!["Settings saved.".to_string()];
     let mut warnings: Vec<String> = Vec::new();
-    // The theme, when the form names another than the one in force. A
-    // name that is no theme (its file was taken out of the folder
-    // between the page and the save) is said and the old one stays.
+    // A theme name that no longer exists (its file was removed after the
+    // page loaded) is reported and the current theme stays.
     if let Some(id) = form.theme.as_deref().map(str::trim)
         && !id.is_empty()
         && id != theme::current().id
@@ -2238,9 +1949,8 @@ pub async fn settings_general_submit(
     .await
 }
 
-/// Settings → General → File naming (#124): the three template fields
-/// with their server-rendered sample previews, the combined sample
-/// path, and the token reference.
+/// Settings → General → File naming: the three templates with their sample
+/// previews, the combined sample path and the token reference.
 pub struct NamingPanel {
     pub fields: Vec<NamingField>,
     pub tokens: Vec<NamingToken>,
@@ -2325,9 +2035,9 @@ pub fn naming_panel(cfg: &config::Config) -> NamingPanel {
     }
 }
 
-/// The sample's full relative path plus the Windows 260-character
-/// warning when the media root and the three components exceed it.
-/// Linux paths run to 4096, so this is advice, not a rejection.
+/// The sample's full relative path, plus a warning when it and the media
+/// root pass Windows' 260 characters. Linux allows 4096, so this only
+/// advises.
 pub(crate) fn naming_path_preview(media_root: &str, parts: &[String]) -> (String, Option<String>) {
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
         return (String::new(), None);
@@ -2349,11 +2059,8 @@ pub(crate) fn naming_path_preview(media_root: &str, parts: &[String]) -> (String
     (rel, warning)
 }
 
-/// Render the General response in either HTMX (subform partial) or
-/// non-HTMX (full SettingsTemplate) shape. Factored out so the
-/// success + DB-error paths in `settings_general_submit` share the
-/// same render logic without duplicating the field-load +
-/// template-build code.
+/// The General save's response: the form partial for HTMX, the full page
+/// otherwise.
 async fn general_response(
     state: &AppState,
     cfg: Option<config::Config>,
@@ -2409,12 +2116,8 @@ async fn general_render(
         .into_response();
     }
 
-    // Non-HTMX: render the full settings page through the shared
-    // `build_settings_template` helper. Passes the post-save cfg
-    // through `cfg_override` so the form rerenders with the user's
-    // mutations rather than re-fetching what's in the DB (which on
-    // a save-error path would lose their unsaved input). The other
-    // 7 fan-out queries parallelize via `tokio::join!`.
+    // Non-HTMX: the full page, from the saved `cfg` (`cfg_override`) so it
+    // shows the user's input rather than a fresh read.
     let mut template = build_settings_template(
         state,
         Some("general".to_string()),
@@ -2429,17 +2132,14 @@ async fn general_render(
     Html(template.render().unwrap_or_default()).into_response()
 }
 
-/// Issue #129 completion — Quality tab dedicated POST handler.
-/// Mirrors `settings_general_submit`. Owns only Quality-tab fields;
-/// preserves every other tab's fields via struct-update on existing
-/// config.
+/// `POST /settings/quality`: saves only the Quality & Releases fields, as
+/// `settings_general_submit` does for General.
 pub async fn settings_quality_submit(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<QualityForm>,
 ) -> Response {
-    // Hold `CONFIG_WRITE_LOCK` — see `settings_general_submit` for the
-    // read-modify-write race rationale.
+    // See `CONFIG_WRITE_LOCK`.
     let _guard = CONFIG_WRITE_LOCK.lock().await;
     let existing_cfg = match config::get_config(&state.db).await {
         Ok(Some(cfg)) => cfg,
@@ -2449,10 +2149,8 @@ pub async fn settings_quality_submit(
         }
     };
 
-    // Each number is read on its own. A bad one refuses the save and
-    // hands back the rest of what was typed (the field itself shows its
-    // stored value): the refusal used to re-render the saved settings,
-    // which dropped every other change on the page.
+    // Each number is read on its own. A bad one refuses the save and hands
+    // back everything else that was typed, not the stored settings.
     let mut refused: Vec<&'static str> = Vec::new();
     let custom_format_cutoff_score = match parse_optional_int(
         &form.custom_format_cutoff_score,
@@ -2475,9 +2173,9 @@ pub async fn settings_quality_submit(
             existing_cfg.custom_format_upgrade_increment
         }
     };
-    // Blank is "no minimum" here, where blank keeps the stored value
-    // for the two above. A form without the field (a page left open
-    // across an upgrade) keeps it.
+    // Blank means no minimum here, where blank keeps the stored value for
+    // the two above. An absent field (a page from before an upgrade) keeps
+    // it.
     let custom_format_minimum_score = match form
         .custom_format_minimum_score
         .as_deref()
@@ -2527,10 +2225,8 @@ pub async fn settings_quality_submit(
             .to_string(),
         ..existing_cfg
     };
-    // The order that was picked, for an answer that is not a save: the
-    // rows are otherwise marked from the stored column, so a refused
-    // save put the select back to the saved order and the pick was
-    // lost without a word.
+    // The posted order, for a refused save: the rows are otherwise marked
+    // from the stored column, which would silently drop the pick.
     let typed_sort = form
         .search_default_sort
         .as_deref()
@@ -2551,9 +2247,9 @@ pub async fn settings_quality_submit(
         .await
         .map(|_| ())
         .map_err(|e| e.to_string());
-    // The Search page's order has its own column and writer
-    // (`config::set_search_default_sort`). Only a slug the page knows
-    // is stored, so the column never holds what the page cannot read.
+    // The Search page order has its own column and writer
+    // (`config::set_search_default_sort`). Only a slug the page knows is
+    // stored.
     if saved.is_ok()
         && let Some(sort) = form
             .search_default_sort
@@ -2582,7 +2278,6 @@ pub async fn settings_quality_submit(
         )
         .await;
     }
-    // See `settings_general_submit` for the lock-drop rationale.
     drop(_guard);
 
     logger::info(
@@ -2603,8 +2298,7 @@ pub async fn settings_quality_submit(
     .await
 }
 
-/// Render the Quality response in either HTMX (subform partial) or
-/// non-HTMX (full SettingsTemplate) shape. Mirrors `general_response`.
+/// The Quality save's response, as `general_response`.
 async fn quality_response(
     state: &AppState,
     cfg: Option<config::Config>,
@@ -2615,10 +2309,8 @@ async fn quality_response(
     quality_answer(state, cfg, message, error, is_htmx, None).await
 }
 
-/// `quality_response` for an answer that has to show what was typed
-/// and not what is stored: `typed_sort` is the Search page order the
-/// form posted, which lives outside `Config` and so does not ride in
-/// `cfg`.
+/// `quality_response` showing what was typed rather than what is stored.
+/// `typed_sort` is the posted Search page order, which isn't in `Config`.
 async fn quality_answer(
     state: &AppState,
     cfg: Option<config::Config>,
@@ -2653,8 +2345,7 @@ async fn quality_answer(
         .into_response();
     }
 
-    // Non-HTMX: shared template path. See `general_response` for the
-    // `cfg_override` rationale.
+    // Non-HTMX: the full page, as in `general_response`.
     let template = build_settings_template(
         state,
         Some("quality".to_string()),
@@ -2668,28 +2359,16 @@ async fn quality_answer(
     Html(template.render().unwrap_or_default()).into_response()
 }
 
-/// Issue #129 completion — Integrations tab dedicated POST
-/// handler. Owns Jellyfin URL+key, Sonarr/Radarr API enable+key,
-/// grab_preview_mode, external_sync_interval_minutes, and the legacy
-/// single-slot download-client columns (preserved verbatim through
-/// the hidden inputs in `integrations.html` so a stale tab can't
-/// blank them).
-///
-/// Side effect: when both jellyfin_url and jellyfin_api_key are set,
-/// runs a connection test and surfaces the result in the save toast +
-/// updates `state.jellyfin`. Matches the legacy bulk handler's
-/// `if active_tab == "integrations"` block.
+/// `POST /settings/integrations` (Connections): the media server, the
+/// Sonarr / Radarr shims and the legacy single-slot download-client
+/// columns. Tries the media server after saving and reports the result.
 pub async fn settings_integrations_submit(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<IntegrationsForm>,
 ) -> Response {
-    // Hold `CONFIG_WRITE_LOCK` — see `settings_general_submit` for the
-    // read-modify-write race rationale. We drop the lock explicitly
-    // after `save_config` completes (below) so the Jellyfin
-    // connection-test side effect — which can hang for the full
-    // connect-timeout when the URL points at an unreachable host —
-    // doesn't block other Settings saves on its network round trip.
+    // See `CONFIG_WRITE_LOCK`. Released after `save_config`, before the
+    // media server test, which can wait out a full connect timeout.
     let _guard = CONFIG_WRITE_LOCK.lock().await;
     let existing_cfg = match config::get_config(&state.db).await {
         Ok(Some(cfg)) => cfg,
@@ -2698,19 +2377,16 @@ pub async fn settings_integrations_submit(
             return integrations_response(&state, None, None, Some(err), is_htmx).await;
         }
     };
-    // A refusal is decided here and answered once the form's values are
-    // in `cfg` below, so the answer holds what was typed. It used to
-    // re-render the saved settings, dropping every other change on the
-    // page along with the one that was refused.
+    // A refusal is answered once the form's values are in `cfg` below, so
+    // the answer shows everything that was typed.
     let mut refused = shim_key_error(
         form.sonarr_api_key.as_deref(),
         form.radarr_api_key.as_deref(),
         Some(&existing_cfg),
     );
 
-    // The legacy single-slot client passwords are no longer posted
-    // (nothing reads them since the `download_clients` table); keep
-    // whatever is stored. The Jellyfin key is write-only.
+    // The legacy client passwords are no longer posted; keep what is
+    // stored. The Jellyfin key is write-only.
     let jellyfin_api_key = match crate::handlers::secret_field::resolve(
         form.jellyfin_api_key.trim(),
         Some((
@@ -2787,8 +2463,7 @@ pub async fn settings_integrations_submit(
         sonarr_api_key: form.sonarr_api_key.unwrap_or_default().trim().to_string(),
         radarr_enabled: form.radarr_enabled.is_some(),
         radarr_api_key: form.radarr_api_key.unwrap_or_default().trim().to_string(),
-        // The picker moved to General → Grabbing; an Integrations save
-        // never touches it.
+        // Owned by General → Grabbing.
         grab_preview_mode: existing_cfg.grab_preview_mode.clone(),
         external_sync_interval_minutes: resolve_external_sync_interval_minutes(
             form.external_sync_interval_minutes,
@@ -2797,10 +2472,9 @@ pub async fn settings_integrations_submit(
         ),
         ..existing_cfg
     };
-    // The linked account's options as the form has them, for an answer
-    // that is not a save: they are another table's, so `cfg` does not
-    // carry them, and a refused save used to draw the boxes from the
-    // database, undoing what was ticked without a word.
+    // The account options as posted, for a refused save: they live in
+    // another table, so `cfg` doesn't carry them, and drawing them from
+    // the database would undo what was ticked.
     let typed_prefs =
         form.ext_prefs
             .is_some()
@@ -2829,8 +2503,8 @@ pub async fn settings_integrations_submit(
         .await
         .map(|_| ())
         .map_err(|e| e.to_string());
-    // The linked account's options, when the page showed them. Another
-    // table and another writer (`external_accounts::update_preferences`).
+    // The account options, when the page showed them (another table and
+    // writer: `external_accounts::update_preferences`).
     if let (true, Some(prefs)) = (saved.is_ok(), typed_prefs) {
         saved = match crate::models::external_accounts::get_current(&state.db).await {
             Ok(Some(account)) => {
@@ -2850,9 +2524,8 @@ pub async fn settings_integrations_submit(
             &e,
         )
         .await;
-        // The settings row may have been written before the options
-        // failed (two tables, two writers): the media server client
-        // has to follow what the database now holds either way.
+        // The config row may be saved even though the options failed, so
+        // the media server client still follows the database.
         let mut unused_notices = Vec::new();
         let mut unused_warnings = Vec::new();
         connect_media_server(&state, &cfg, &mut unused_notices, &mut unused_warnings).await;
@@ -2867,10 +2540,6 @@ pub async fn settings_integrations_submit(
         )
         .await;
     }
-    // Drop before the Jellyfin connection-test side effect: that
-    // network probe is the slow path of this handler and there's no
-    // reason to make a concurrent saver on a different tab wait
-    // through it.
     drop(_guard);
 
     logger::info(
@@ -2884,11 +2553,8 @@ pub async fn settings_integrations_submit(
     let mut notices = vec!["Settings saved.".to_string()];
     let mut warnings: Vec<String> = Vec::new();
 
-    // Side effect: the media server is tried on save, so the user hears
-    // at once whether what they entered reaches a server: connected is
-    // part of the confirmation toast, a failure is a warning that stays
-    // on the page. Updates `state.jellyfin` so every other request that
-    // reads it sees the live (or cleared) client.
+    // Try the media server now: connected goes in the toast, a failure is
+    // a warning that stays on the page. Updates `state.jellyfin`.
     connect_media_server(&state, &cfg, &mut notices, &mut warnings).await;
 
     integrations_render(
@@ -2903,11 +2569,8 @@ pub async fn settings_integrations_submit(
     .await
 }
 
-/// Render the Integrations response in either HTMX (subform partial)
-/// or non-HTMX (full SettingsTemplate) shape. Mirrors
-/// `general_response` / `quality_response` but also threads the
-/// external_account through (the partial uses it for the linked-
-/// account legend badges + the prefs section).
+/// The Integrations save's response, as `general_response`, with the
+/// linked account the partial shows.
 async fn integrations_response(
     state: &AppState,
     cfg: Option<config::Config>,
@@ -2918,10 +2581,9 @@ async fn integrations_response(
     integrations_render(state, cfg, message, None, error, is_htmx, None).await
 }
 
-/// `integrations_response` with the warning a save that went through
-/// can carry (see `SettingsTemplate::warning`), and, for an answer
-/// that is not a save, the linked account's import options as the form
-/// posted them (`typed_prefs`), drawn in place of the stored ones.
+/// `integrations_response` with the save's warning, if any
+/// (`SettingsTemplate::warning`), and for a refused save the account
+/// options as posted (`typed_prefs`) in place of the stored ones.
 async fn integrations_render(
     state: &AppState,
     cfg: Option<config::Config>,
@@ -2940,10 +2602,8 @@ async fn integrations_render(
     };
 
     if is_htmx {
-        // The partial needs the linked-account view for its legend
-        // badge + prefs section. Fetch on the HTMX path only — the
-        // non-HTMX path goes through `build_settings_template` which
-        // does this in parallel with the rest of the fan-out.
+        // The partial shows the linked account. The full page loads it
+        // in `build_settings_template` instead.
         let mut external_account = crate::models::external_accounts::get_current(&state.db)
             .await
             .ok()
@@ -2974,8 +2634,7 @@ async fn integrations_render(
         .into_response();
     }
 
-    // Non-HTMX: shared template path. See `general_response` for the
-    // `cfg_override` rationale.
+    // Non-HTMX: the full page, as in `general_response`.
     let mut template = build_settings_template(
         state,
         Some("integrations".to_string()),
@@ -3007,9 +2666,8 @@ pub struct GroupDeleteForm {
     pub group_name: String,
 }
 
-/// Upsert a user-edited row in `group_source_map`. Silently no-ops on an
-/// empty group name or unknown source. Redirects back to the groups tab
-/// regardless so the user sees the updated list.
+/// Upsert a user-edited `group_source_map` row and return to the groups
+/// tab, which reports the outcome.
 pub async fn settings_groups_upsert(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
@@ -3027,8 +2685,6 @@ pub async fn settings_groups_upsert(
     let notes = form.notes.unwrap_or_default();
     let notes = notes.trim();
 
-    // The page it lands on says what happened. A save used to come back
-    // with no word either way, and a failed one was only in the log.
     let outcome = match group_source_map::upsert_user_edit(
         &state.db, name, source, confidence, notes,
     )
@@ -3064,10 +2720,8 @@ pub async fn settings_groups_upsert(
     )
 }
 
-/// Delete a row from `group_source_map` by group name. Works on both seeded
-/// and user-edited rows — seeded rows will be re-inserted on the next
-/// startup via `seed_defaults`, so deletes of seeds are effectively a
-/// one-session reset.
+/// Delete a `group_source_map` row. A seeded row comes back on the next
+/// start (`seed_defaults`), so deleting one only resets it until then.
 pub async fn settings_groups_delete(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
@@ -3076,9 +2730,7 @@ pub async fn settings_groups_delete(
     let name = form.group_name.trim();
     if name.is_empty() {
         return if is_htmx {
-            // Empty name from HTMX is a programmer error (the form
-            // should have a hidden input); 400 makes it visible in
-            // devtools rather than silently no-op'ing the row removal.
+            // The form should always send a name: 400 shows the bug.
             StatusCode::BAD_REQUEST.into_response()
         } else {
             Redirect::to("/settings?tab=groups").into_response()
@@ -3093,8 +2745,8 @@ pub async fn settings_groups_delete(
                 "",
             )
             .await;
-            // HTMX migration (issue #129) — empty 200 lets the row form's
-            // `hx-target="closest tr" hx-swap="outerHTML"` remove the row.
+            // Empty 200: the form's `hx-target="closest tr"` removes the
+            // row.
             if is_htmx {
                 StatusCode::OK.into_response()
             } else {
@@ -3118,16 +2770,11 @@ pub async fn settings_groups_delete(
     }
 }
 
-/// Side effect of a save that can change the media server connection:
-/// test it and say how that went in the save's answer, then make the
-/// live client the saved connection.
-///
-/// **The live client is the saved connection whether the test passed or
-/// not**, as at boot, which installs it untested. It used to be "the
-/// tested one or none": any Connections save while the server was
-/// restarting dropped the client, and every refresh after an import was
-/// skipped until another save or a restart, with a warning that read as
-/// a passing connection problem. Only a cleared address or key
+/// After a save that can change the media server connection: test it,
+/// report the result, then install the saved connection as the live
+/// client whether or not the test passed (as boot does). Dropping the
+/// client on a failed test would skip every post-import refresh after a
+/// save made while the server restarted. Only a cleared address or key
 /// disconnects.
 async fn connect_media_server(
     state: &AppState,
@@ -3171,12 +2818,11 @@ async fn connect_media_server(
     install_saved_media_server(state).await;
 }
 
-/// Make the live media server client the one the saved settings name.
-/// Read from the database after the test, not taken from the save that
-/// asked: the test runs outside `CONFIG_WRITE_LOCK` and can take ten
-/// seconds, and a save that finished its slow test last used to put its
-/// own, older connection over a newer save's. A failed read leaves the
-/// client as it is.
+/// Install the media server client the saved settings name, read from the
+/// database after the test rather than taken from the save: the test runs
+/// outside `CONFIG_WRITE_LOCK` and can take ten seconds, so a slow older
+/// save could otherwise overwrite a newer one's client. A failed read
+/// leaves the client as it is.
 async fn install_saved_media_server(state: &AppState) {
     if let Ok(saved) = config::get_config(&state.db).await {
         *state.jellyfin.write().await = saved.as_ref().and_then(JellyfinClient::from_config);
@@ -3256,11 +2902,8 @@ pub async fn api_health(State(state): State<AppState>) -> Json<serde_json::Value
         let client = state.default_download_client().await;
         match client {
             Some(c) => {
-                // Emit `type` on both Ok and Err so the template JS
-                // can route the Disconnected badge to the right
-                // fieldset when test() fails (daemon down, wrong
-                // creds). Without this, a configured-but-failing
-                // client renders no badge at all.
+                // `type` on Err too, so the page can put the Disconnected
+                // badge in the right fieldset.
                 let impl_name = c.sonarr_impl_name();
                 match c.test().await {
                     Ok(version) => serde_json::json!({
@@ -3369,9 +3012,8 @@ pub async fn sync_exclusion_delete(
     if !is_htmx {
         return integrations_response(&state, None, message, error, is_htmx).await;
     }
-    // The field alone, with what happened as a toast. Swapping the
-    // whole Connections region here drew the saved settings over
-    // whatever the page had unsaved.
+    // Only the field is swapped, with a toast: swapping the whole
+    // Connections region would draw over unsaved edits.
     let linked = crate::models::external_accounts::get_current(&state.db)
         .await
         .ok()

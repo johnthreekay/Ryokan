@@ -1,53 +1,32 @@
-//! Interactive file-picker scratch state (issue #83).
+//! Interactive file-picker state, one row per open picker modal.
 //!
-//! One row per open modal. Lifecycle:
+//! 1. Grab: [`reserve`] inserts the row (hash, client, a JSON snapshot of
+//!    the `SearchResult`), then [`finish_add`] records the paused add's
+//!    answer. `file_list_json` stays empty until metadata arrives, which is
+//!    what separates `fetching_metadata` from `ready` on
+//!    `GET /api/grab/preview/{id}`.
+//! 2. The modal polls that route ([`get`]) and heartbeats about every 30 s
+//!    ([`bump_heartbeat`]).
+//! 3. Confirm applies the selection, resumes the torrent, writes the
+//!    `grabbed_torrents` row and [`delete`]s this one.
+//! 4. Walkaway (the heartbeat stops): the sweep auto-commits the stored
+//!    selection, or every file, and deletes the row. It never deletes the
+//!    torrent: the user pressed Grab, so they want the release.
 //!
-//! 1. User hits Grab → [`create`] inserts a row with the torrent's
-//!    `info_hash`, the active client's `client_kind`, and a serialized
-//!    `release_metadata_json` snapshot of the `SearchResult` the user
-//!    was looking at. `heartbeat_at` is initialized to `created_at`.
-//!    `file_list_json` is empty until the `wait_for_metadata` fetch
-//!    completes — that's what distinguishes `status: fetching_metadata`
-//!    from `status: ready` on `GET /api/grab/preview/{id}`.
-//! 2. Modal polls `GET /api/grab/preview/{id}` → reads the row via
-//!    [`get`]; once `file_list_json` is non-empty, the modal renders
-//!    the file tree.
-//! 3. Modal pings `POST /api/grab/heartbeat/{id}` every ~30s → updates
-//!    `heartbeat_at` via [`bump_heartbeat`]. While the user is
-//!    deliberating, TTL never elapses.
-//! 4. User clicks Confirm → backend applies `set_file_wanted` per the
-//!    user's selection, resumes the torrent, writes the
-//!    `grabbed_torrents` row, and calls [`delete`] to drop this row.
-//! 5. Modal closes without confirm (X in corner, tab close, crash) →
-//!    heartbeat stops → within `HEARTBEAT_TTL + sweep_interval` the
-//!    sweep task catches the stale row, auto-commits with all files
-//!    wanted, and calls [`delete`]. Per decision #3 we NEVER delete
-//!    the underlying torrent on walkaway — the user said "Grab," so
-//!    they wanted the release.
-//!
-//! The only path that deletes the torrent itself is the internal
-//! error-recovery cancel (see `handlers::grab::cancel`) and the
-//! sweep's "metadata never arrived, can't auto-commit" fallback.
+//! Only `handlers::grab::grab_cancel` and the sweep's "metadata never
+//! arrived" fallback delete the torrent itself.
 
 use sqlx::{FromRow, SqlitePool};
 
-/// Heartbeat TTL — time since the last heartbeat at which the TTL sweep
-/// considers a pending grab abandoned and auto-commits it. The picker
-/// sends a heartbeat every 30 s, but a browser slows a background tab's
-/// timers to one a minute, so at 60 s a picker left open in another tab
-/// lapsed between two beats and was committed with nobody pressing
-/// Confirm. 150 s leaves room for two such beats to go missing. With
-/// the 1-minute sweep tick, a preview whose browser really is gone is
-/// committed about three and a half minutes later at worst.
+/// Seconds without a heartbeat before the sweep treats a picker as
+/// abandoned and auto-commits it. The picker beats every 30 s, but a
+/// browser slows a background tab's timers to once a minute, so 150 s
+/// leaves room for two slowed beats to go missing. With the 1-minute sweep
+/// tick, a gone browser's preview commits about 3.5 minutes later at worst.
 pub const HEARTBEAT_TTL_SECS: i64 = 150;
 
 #[derive(Debug, Clone, FromRow)]
-// The struct carries more columns than the handler currently reads;
-// `client_kind` / `indexer_id` / `series_id` / `created_at` /
-// `heartbeat_at` are populated for the sweep's decision-making and
-// for future diagnostics. Struct-level dead-code allow so those
-// fields stay available for their eventual consumers without
-// per-field noise.
+// Not every loaded column has a reader outside tests.
 #[allow(dead_code)]
 pub struct PendingGrab {
     pub preview_id: String,
@@ -57,57 +36,31 @@ pub struct PendingGrab {
     pub series_id: Option<i64>,
     pub created_at: i64,
     pub heartbeat_at: i64,
-    /// JSON-encoded `Vec<DownloadFile>` once metadata has arrived.
-    /// Empty string while `wait_for_metadata` is still polling.
+    /// JSON `Vec<DownloadFile>` once metadata has arrived, empty before.
     pub file_list_json: String,
-    /// JSON-encoded `SearchResult` snapshot captured when the user
-    /// hit Grab — the modal uses it to render the header row
-    /// (title, size, seeders) before the file list arrives.
+    /// JSON `SearchResult` snapshot from the Grab click, for the modal's
+    /// header before the file list arrives.
     pub release_metadata_json: String,
-    /// Populated by the metadata-fetch task on permanent failure
-    /// (add_torrent_paused err, wait_for_files timeout, serialize
-    /// error). Empty string = no error so far; any other value is
-    /// a human-readable failure description. GET preview flips
-    /// `status: "error"` when this is non-empty so the modal can
-    /// surface the retry/defaults dialog immediately rather than
-    /// waiting for the TTL sweep. The ALTER TABLE adds this with
-    /// `DEFAULT ''`, so rows written before the column existed
-    /// load as "no error" without any Rust-side default needed.
+    /// Human-readable permanent failure of the metadata fetch, empty when
+    /// none. Non-empty makes GET preview answer `status: "error"` at once
+    /// instead of waiting for the sweep.
     pub error_message: String,
-    /// The picker's last tick state as a JSON list of file indices,
-    /// posted while the modal is open (`POST /api/grab/selection`), so
-    /// the walkaway auto-commit takes the files the user had selected.
-    /// Empty when nothing was posted: every file, the pre-selection
-    /// behavior.
+    /// The picker's current selection as a JSON list of file indices
+    /// (`POST /api/grab/selection`), for the walkaway auto-commit. Empty
+    /// when nothing was posted, which means every file.
     pub wanted_indices_json: String,
-    /// `true` when `add_torrent_paused` returned `Added` for this
-    /// preview, `false` when it returned `AlreadyPresent`. `grab_cancel`
-    /// gates its destructive `delete(hash, with_files=true)` call on
-    /// this so a cancel on a pre-existing (user-added-earlier) torrent
-    /// doesn't nuke data the user may have partial-downloaded. The
-    /// ALTER TABLE adds this with `DEFAULT 1`, so rows written before
-    /// the column existed take the conservative "yes, we added it"
-    /// path on read without any Rust-side default needed.
+    /// `true` when this preview's `add_torrent_paused` returned `Added`,
+    /// `false` for `AlreadyPresent`. `grab_cancel` deletes the torrent
+    /// with its files only when true, so a cancel never removes a torrent
+    /// that was already in the client.
     pub we_added_torrent: bool,
-    /// Multi-client refactor — the `download_clients.id` the preview's
-    /// `add_torrent_paused` landed on. Confirm reads this back to
-    /// resume the torrent against the same client. NULL on legacy
-    /// rows; the confirm handler then falls back to default.
+    /// The `download_clients.id` the paused add landed on, so confirm
+    /// resumes on the same client. NULL on old rows: the default client.
     pub download_client_id: Option<i64>,
 }
 
-/// Insert a new row. `preview_id` is a caller-supplied opaque string
-/// (hex token generated at the handler layer, same shape as session
-/// cookies). The `indexer_id` field is kept nullable for forward-
-/// compat with issue #28 — current callers (Nyaa-direct only) always
-/// pass `None`.
-///
-/// `we_added_torrent` records whether the preview's backing torrent
-/// was added fresh by this preview's `add_torrent_paused` call
-/// (`true`) or was already in the download client at add time
-/// (`false`, mapped from `AddOutcome::AlreadyPresent`). Used by the
-/// cancel path to decide whether the destructive `delete(..., true)`
-/// is appropriate or whether it would nuke a pre-existing grab.
+/// Insert a row unconditionally. `preview_id` is an opaque hex token from
+/// the handler. The grab handler uses [`reserve`] instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn create(
     db: &SqlitePool,
@@ -148,14 +101,12 @@ const SELECT_COLUMNS: &str = "preview_id, info_hash, client_kind, indexer_id, se
      created_at, heartbeat_at, file_list_json, release_metadata_json, \
      error_message, we_added_torrent, download_client_id, wanted_indices_json";
 
-/// [`create`] unless another preview for `info_hash` is in flight, as
-/// one statement. Returns whether this call got the row. The handler
-/// used to check [`get_by_hash`], then spend up to 10 s on the paused
-/// add, then insert: a second click or tab in that window made a second
-/// row, its heartbeat went unanswered, and the walkaway sweep committed
-/// it with every file wanted, overriding the subset the user picked.
-/// `we_added_torrent` starts false and is set by [`finish_add`] once
-/// the add has answered.
+/// [`create`] unless another live (non-error) preview holds `info_hash`,
+/// as one statement. Returns whether this call got the row. It must be
+/// atomic and come before the paused add (up to 10 s): a second row made
+/// in that window would go unheartbeated and the sweep would commit it
+/// with every file, overriding the user's pick. `we_added_torrent`
+/// starts false until [`finish_add`].
 #[allow(clippy::too_many_arguments)]
 pub async fn reserve(
     db: &SqlitePool,
@@ -193,13 +144,10 @@ pub async fn reserve(
     Ok(res.rows_affected() == 1)
 }
 
-/// Record the add's answer on the row [`reserve`] made: whether this
-/// preview's add created the torrent (so a cancel deletes it), and a
-/// fresh heartbeat. The reserve stamped the heartbeat before the add,
-/// and an add can outlast the TTL (rTorrent waits up to 60 s for
-/// metadata), so without it the walkaway sweep could drop the row
-/// before the modal's first heartbeat. Returns `false` when the row is
-/// already gone.
+/// Record the add's answer on the row [`reserve`] made, with a fresh
+/// heartbeat: an add can outlast the TTL (rTorrent waits up to 60 s for
+/// metadata), and the sweep would otherwise take the row before the
+/// modal's first beat. Returns `false` when the row is already gone.
 pub async fn finish_add(db: &SqlitePool, preview_id: &str, we_added: bool) -> Result<bool, String> {
     let result = sqlx::query(
         "UPDATE pending_grabs SET we_added_torrent = ?, heartbeat_at = ? WHERE preview_id = ?",
@@ -223,21 +171,10 @@ pub async fn get(db: &SqlitePool, preview_id: &str) -> Result<Option<PendingGrab
     .map_err(|e| format!("failed to read pending grab: {}", e))
 }
 
-/// Fetch a pending grab by its backing torrent's `info_hash` — used
-/// by the pre-modal concurrency check ("is there already an open
-/// modal for this release in another tab?"). Returns the most
-/// recently created matching row that is **NOT** in an error state,
-/// or `None` when no live modal holds the hash.
-///
-/// The `error_message = ''` filter exists so Tab 2 opening the
-/// same release after Tab 1's metadata fetch errored doesn't get
-/// stuck on Tab 1's failure — without this, `get_by_hash` would
-/// return the error row and the handler would short-circuit Tab 2
-/// onto `status: "error"` immediately, forcing the user to wait
-/// ~2 min for the TTL sweep to drop the row before a retry can
-/// start. With the filter, Tab 2 falls through to a fresh paused-
-/// add attempt on the same hash — qBit's `AddOutcome::AlreadyPresent`
-/// handling takes over from there, so the retry is cheap.
+/// The newest live preview for `info_hash` ("is this release already open
+/// in another tab?"). Error rows are skipped so a retry after a failed
+/// metadata fetch starts a fresh add instead of showing the old failure
+/// until the sweep drops it.
 pub async fn get_by_hash(db: &SqlitePool, info_hash: &str) -> Result<Option<PendingGrab>, String> {
     if info_hash.is_empty() {
         return Ok(None);
@@ -265,11 +202,8 @@ pub async fn list_for_series(db: &SqlitePool, series_id: i64) -> Result<Vec<Pend
     .map_err(|e| format!("failed to list a series' pending grabs: {}", e))
 }
 
-/// Update only the `file_list_json` column — called once by the
-/// handler-side metadata-fetch task as soon as `wait_for_metadata`
-/// returns. A separate setter (rather than overloading
-/// `bump_heartbeat`) so the metadata task's write doesn't race the
-/// modal's heartbeat write.
+/// Set `file_list_json` alone, so the metadata task's write doesn't race
+/// the modal's heartbeat write.
 pub async fn set_file_list(
     db: &SqlitePool,
     preview_id: &str,
@@ -284,10 +218,7 @@ pub async fn set_file_list(
     Ok(())
 }
 
-/// Record a permanent metadata-fetch failure on this preview. The
-/// GET endpoint promotes a non-empty `error_message` to
-/// `status: "error"` so the modal flips to the retry/defaults
-/// dialog immediately rather than waiting for the TTL sweep.
+/// Record a permanent metadata-fetch failure (see `error_message`).
 pub async fn set_error(
     db: &SqlitePool,
     preview_id: &str,
@@ -319,12 +250,9 @@ pub async fn set_wanted_indices(
     Ok(result.rows_affected() > 0)
 }
 
-/// The stored selection as indices: `None` when nothing was posted or
-/// the text does not parse, `Some(empty)` when the modal posted an
-/// empty selection. The walkaway auto-commit tells the two apart: an
-/// unposted selection means every file (an older modal, metadata that
-/// arrived after the tab closed), a posted empty one is a cancel,
-/// since the user left with nothing ticked.
+/// The stored selection: `None` when nothing was posted or it doesn't
+/// parse (the walkaway commit takes every file), `Some(empty)` when the
+/// user left with nothing ticked (a cancel).
 pub fn wanted_indices(row: &PendingGrab) -> Option<Vec<usize>> {
     if row.wanted_indices_json.is_empty() {
         return None;
@@ -332,9 +260,8 @@ pub fn wanted_indices(row: &PendingGrab) -> Option<Vec<usize>> {
     serde_json::from_str::<Vec<usize>>(&row.wanted_indices_json).ok()
 }
 
-/// Update `heartbeat_at` to the current unix time. Returns `false`
-/// when no row matched (caller should surface 404 to the modal so it
-/// can show "This grab was already committed" gracefully).
+/// Set `heartbeat_at` to now. `false` when no row matched (the grab was
+/// already committed).
 pub async fn bump_heartbeat(db: &SqlitePool, preview_id: &str) -> Result<bool, String> {
     let now = now_unix();
     let result = sqlx::query("UPDATE pending_grabs SET heartbeat_at = ? WHERE preview_id = ?")
@@ -346,9 +273,7 @@ pub async fn bump_heartbeat(db: &SqlitePool, preview_id: &str) -> Result<bool, S
     Ok(result.rows_affected() > 0)
 }
 
-/// Drop the row. Used by the confirm / cancel / sweep paths after
-/// the outcome (grab row written, torrent deleted, etc.) has already
-/// landed.
+/// Drop the row, once the confirm, cancel or sweep outcome has landed.
 pub async fn delete(db: &SqlitePool, preview_id: &str) -> Result<(), String> {
     sqlx::query("DELETE FROM pending_grabs WHERE preview_id = ?")
         .bind(preview_id)
@@ -358,9 +283,7 @@ pub async fn delete(db: &SqlitePool, preview_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Return every pending grab whose `heartbeat_at` is older than
-/// `HEARTBEAT_TTL_SECS` seconds ago. The sweep task iterates this
-/// list and auto-commits each row.
+/// Every row whose heartbeat is older than [`HEARTBEAT_TTL_SECS`].
 pub async fn list_expired(db: &SqlitePool) -> Result<Vec<PendingGrab>, String> {
     let cutoff = now_unix() - HEARTBEAT_TTL_SECS;
     sqlx::query_as::<_, PendingGrab>(sqlx::AssertSqlSafe(format!(
@@ -373,7 +296,6 @@ pub async fn list_expired(db: &SqlitePool) -> Result<Vec<PendingGrab>, String> {
     .map_err(|e| format!("failed to list expired pending grabs: {}", e))
 }
 
-/// Count rows — test helper.
 #[cfg(test)]
 pub async fn count(db: &SqlitePool) -> Result<i64, String> {
     use sqlx::Row;
@@ -450,12 +372,8 @@ mod tests {
         assert_eq!(row.created_at, row.heartbeat_at);
     }
 
-    /// Pre-PR-F-followup regression: confirm/cancel used
-    /// `default_download_client` even when preview had landed on a
-    /// pinned client. The schema column `download_client_id` plus
-    /// `create()`'s 9th arg + the handler's read-back together cover
-    /// the fix; this test pins the round-trip so a future SELECT-list
-    /// refactor can't drop the column and silently regress.
+    /// Confirm and cancel must reach the client the preview landed on,
+    /// not the default, so the column has to survive the SELECT list.
     #[tokio::test]
     async fn download_client_id_round_trips() {
         let db = in_memory_pool().await;
@@ -479,7 +397,7 @@ mod tests {
         assert_eq!(row.download_client_id, Some(2));
         assert_eq!(row.indexer_id, Some(7));
 
-        // Legacy (NULL) shape still works.
+        // NULL still reads back.
         create(
             &db,
             "pid-legacy",
@@ -549,7 +467,6 @@ mod tests {
             .unwrap();
         let row = get(&db, "pid-1").await.unwrap().unwrap();
         assert_eq!(row.error_message, "metadata fetch timed out");
-        // Should not touch file_list_json or other columns.
         assert_eq!(row.file_list_json, "");
     }
 
@@ -570,8 +487,7 @@ mod tests {
         .await
         .unwrap();
         let before = get(&db, "pid-1").await.unwrap().unwrap().heartbeat_at;
-        // Force a clock tick by sleeping 1s — the unix-seconds resolution
-        // needs at least one second to move. Cheap enough for a single test.
+        // Unix-second resolution: wait for the clock to move.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let updated = bump_heartbeat(&db, "pid-1").await.unwrap();
         assert!(updated, "should have updated the row");
@@ -615,9 +531,8 @@ mod tests {
         assert_eq!(row.release_metadata_json, "{\"title\":\"t\"}");
         assert_eq!(row.info_hash, "abc");
         assert_eq!(row.series_id, Some(7));
-        // The picker's selection rides on the row for the walkaway
-        // auto-commit; nothing posted is "every file", a posted empty
-        // list is a cancel, so the two stay apart.
+        // Nothing posted ("every file") and a posted empty list (a cancel)
+        // must stay apart.
         assert_eq!(row.wanted_indices_json, "");
         assert!(wanted_indices(&row).is_none());
         assert!(set_wanted_indices(&db, "pid-1", "[0,2]").await.unwrap());
@@ -710,12 +625,6 @@ mod tests {
 
     #[tokio::test]
     async fn get_by_hash_skips_rows_with_error_message_set() {
-        // PR 89 review fix: an error-flagged row must not be
-        // returned by the pre-modal dedup path, otherwise Tab 2
-        // opening the same release sees Tab 1's failure
-        // immediately and has no retry path except waiting for the
-        // TTL sweep. Invisible-to-dedup means Tab 2 falls through
-        // to a fresh paused-add attempt.
         let db = in_memory_pool().await;
         create(
             &db,
@@ -741,10 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_by_hash_skips_error_row_but_returns_healthy_newer_row() {
-        // Two rows on the same hash: Tab 1 errored, Tab 2 is
-        // healthy. The healthy Tab 2 row — the "newer" one — wins,
-        // which is correct: error-flagged dedup suppression must
-        // not swallow a legitimate parallel session.
+        // An errored row must not hide a healthy one on the same hash.
         let db = in_memory_pool().await;
         create(
             &db,
@@ -784,7 +690,6 @@ mod tests {
     #[tokio::test]
     async fn list_expired_returns_stale_rows_only() {
         let db = in_memory_pool().await;
-        // Fresh row — heartbeat just now.
         create(
             &db,
             "fresh",
@@ -798,7 +703,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Backdate a second row's heartbeat past the TTL.
         create(
             &db,
             "stale",

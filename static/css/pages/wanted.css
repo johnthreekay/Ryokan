@@ -1,6 +1,5 @@
-/* /wanted: Sonarr's Wanted, as two sub-pages in the sidebar (Missing,
-   Quality Cutoff Unmet). Rows share the calendar's list recipe (card
-   fill, cover thumbnail). */
+/* /wanted (Missing, Cutoff Unmet). Rows follow the calendar's list
+   recipe. */
 
 .wanted-rows {
     list-style: none;
@@ -31,9 +30,8 @@
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    /* The label is the tap size around its 16px box, and takes the
-       box's room in the row: the rest lies over the row's padding and
-       the gap. */
+    /* Tap-sized label around the 16px box. The extra lies over the
+       row's padding and gap, so the row's layout doesn't change. */
     min-width: var(--tap, auto);
     min-height: var(--tap, auto);
     margin: calc((16px - max(16px, var(--tap, 0px))) / 2);
@@ -94,7 +92,6 @@
     color: var(--text-dim);
 }
 
-/* The count, then the two icon buttons close together. */
 .wanted-row-actions {
     display: flex;
     align-items: center;
@@ -106,9 +103,8 @@
     margin-right: 8px;
 }
 
-/* Interactive search modal header: title plus the "Search for"
-   dropdown (the server-rendered menu) on one line, wrapping on a
-   phone. */
+/* Interactive search header: title and the "Search for" menu on one
+   line, wrapping on a phone. */
 .wanted-isearch-heading {
     display: flex;
     align-items: center;
@@ -117,8 +113,7 @@
     min-width: 0;
 }
 
-/* The heading wraps to two or three lines on a phone, and the X stays
-   beside the first one. */
+/* Keep the close X beside the heading's first line when it wraps. */
 .modal-header:has(> .wanted-isearch-heading) {
     align-items: flex-start;
 }
@@ -146,8 +141,7 @@
     .wanted-row {
         flex-wrap: wrap;
     }
-    /* A phone's one line shows only the start of a long title, so it
-       takes a second line there (the library card's clamp). */
+    /* Two lines on a phone, where one shows too little of a title. */
     .wanted-row-title {
         white-space: normal;
         display: -webkit-box;

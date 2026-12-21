@@ -1,21 +1,10 @@
-//! Pluggable download-client abstraction.
+//! The `DownloadClient` trait over the BT clients and SABnzbd.
 //!
-//! Ryokan addresses torrents by **v1 infohash** throughout, extracted
-//! client-side from the magnet URL before any download client is
-//! called. All BT clients key torrents by the same v1 infohash, so the
-//! trait uses it as the canonical item ID. Each impl is responsible
-//! for case-normalization (qBit/Deluge/Transmission want lowercase hex;
-//! rtorrent wants uppercase).
-//!
-//! Trait contracts:
-//!   - `info_hash: &str` parameters are **always lowercase hex** (40
-//!     chars). Each impl case-converts internally for its wire format.
-//!     Callers never case-munge.
-//!   - `Result<_, String>` error type matches the existing project
-//!     convention. Precludes caller-side retry policy based on error
-//!     class; accepted until smart retry becomes a real feature.
-//!   - All mutating operations are idempotent against repeated calls
-//!     with the same `info_hash`.
+//! Contracts:
+//!   - A BT `info_hash` argument is lowercase hex. Each impl converts it
+//!     for its wire format (rTorrent wants uppercase). For SABnzbd it is
+//!     the `nzo_id` its add returned.
+//!   - Mutating operations are idempotent for a repeated `info_hash`.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -26,38 +15,21 @@ pub(crate) mod test_helpers;
 
 pub mod qbittorrent;
 
-/// Stub Deluge implementation. Exists during Phase 1 to compile-check
-/// that the `DownloadClient` trait is object-safe and doesn't bake
-/// qBit-specific assumptions into the method shapes. All methods
-/// except `test()` and `sonarr_impl_name()` are `unimplemented!()` —
-/// not wired into `AppState` or Settings UI. Phase 2 replaces with
-/// the real impl.
 pub mod deluge;
 
-/// rtorrent via XML-RPC. See module docs for wire-format quirks
-/// (uppercase hash, `d.update_priorities` flush, silent duplicate-add,
-/// `d.erase` not touching disk, `.meta` sentinel in base_path).
 pub mod rtorrent;
 
 pub mod transmission;
 
 pub mod sabnzbd;
 
-/// Refuse a release URL that isn't `magnet:`, `http://` or `https://`
-/// before it reaches a client. Every client implementation calls this
-/// first in each of its add methods, before any request. The URLs come
-/// from feeds, indexer results and autobrr announces, and the client
-/// fetches them from inside the network; Transmission's `filename` and
-/// rTorrent's `load.start_verbose` also take a path on the client's own
-/// machine, and rTorrent answers success for a string it can't load.
-/// Schemes are matched case-insensitively (RFC 3986).
 /// `raw` as a lowercase info-hash, or `None` unless it is 40 (v1) or
 /// 64 (v2) hex characters. Hashes come from indexers, feeds, autobrr
 /// and the browser, and qBittorrent reads `hashes=` specially: `all`
-/// is every torrent in the client and `a|b` is a list. A stored `all`
-/// turned a later "delete with files" for one grab into deleting every
-/// torrent qBittorrent holds. Sources normalize through this, and the
-/// qBittorrent client refuses anything else ([`check_info_hash`]).
+/// is every torrent in the client and `a|b` is a list, so a stored
+/// `all` would turn one grab's "delete with files" into deleting every
+/// torrent. Sources normalize through this, and the qBittorrent client
+/// refuses anything else ([`check_info_hash`]).
 pub(crate) fn normalize_info_hash(raw: &str) -> Option<String> {
     let hash = raw.trim();
     ((hash.len() == 40 || hash.len() == 64) && hash.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -77,6 +49,12 @@ pub(crate) fn check_info_hash(hash: &str) -> Result<(), String> {
     }
 }
 
+/// Refuse a release URL that isn't `magnet:`, `http://` or `https://`
+/// (case-insensitive). Every add method calls this before any request.
+/// The URLs come from feeds, indexers and autobrr; Transmission's
+/// `filename` and rTorrent's `load.start_verbose` also take a path on
+/// the client's machine, and rTorrent answers success for a string it
+/// can't load.
 pub(crate) fn check_release_url(url: &str) -> Result<(), String> {
     let lowered = url.trim().to_ascii_lowercase();
     if lowered.starts_with("magnet:")
@@ -96,26 +74,17 @@ pub trait DownloadClient: Send + Sync {
     /// Test connection and return the client's version string.
     async fn test(&self) -> Result<String, String>;
 
-    /// Add a torrent by magnet / HTTP `.torrent` URL. `info_hash` is
-    /// the v1 infohash Ryokan pre-computed from the magnet; impls may
-    /// use it for idempotency checks and addressing.
+    /// Add a torrent by magnet or `.torrent` URL. `info_hash` is the
+    /// hash Ryokan already knows for it (may be empty).
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String>;
 
-    /// Adopt-style add that returns the canonical client-side id
-    /// alongside the outcome. Mirrors Sonarr's `Download(...) -> string`:
-    /// the caller doesn't have to know whether the id is a v1 infohash
-    /// or a SAB `nzo_id` — the client tells it. Returned id is what
-    /// Ryokan persists on `grabbed_torrents.hash` and what every
-    /// subsequent op (`list_scoped`, `get_files`, `delete`, etc.)
-    /// receives.
+    /// Add and return the client's id for the item (Sonarr's
+    /// `Download(...) -> string`). The id is stored on
+    /// `grabbed_torrents.hash` and passed to every later call.
     ///
-    /// Default impl: forwards to [`add_torrent`] and returns the
-    /// caller's pre-computed `info_hash`. BT impls (qBit, Deluge,
-    /// Transmission, rtorrent) all use this default — the v1 infohash
-    /// IS the canonical id at the wire level. Only impls whose wire
-    /// id can't be derived from the URL alone need to override —
-    /// SAB returns the `nzo_id` from the queue add response;
-    /// hypothetical NZBGet would return its `NzbId`.
+    /// The default returns `info_hash`, which is the id for every BT
+    /// client. SABnzbd overrides it to return the `nzo_id` its add
+    /// answers with.
     async fn add_torrent_returning_id(
         &self,
         url: &str,
@@ -125,54 +94,28 @@ pub trait DownloadClient: Send + Sync {
         Ok((outcome, info_hash.to_string()))
     }
 
-    /// Add a torrent in a state where **file data does not actively
-    /// download until the caller resumes**. Entry point for the
-    /// interactive file picker (#83) — the handler shows the user the
-    /// file list, the user picks, then the handler calls
-    /// [`set_file_wanted`](Self::set_file_wanted) to mark unwanted
-    /// files as skipped and [`resume`](Self::resume) to start
-    /// downloading the wanted subset.
+    /// Add a torrent that downloads no file data until the caller
+    /// resumes it. The file picker's entry point: it lists the files,
+    /// then calls [`set_file_wanted`](Self::set_file_wanted) and
+    /// [`resume`](Self::resume).
     ///
-    /// Post-condition: the torrent is in the client's "not consuming
-    /// peer bandwidth for file data" state. For Deluge, Transmission,
-    /// and rTorrent this maps cleanly to the native `paused` flag;
-    /// metadata continues to arrive over DHT/peers while the torrent
-    /// is paused.
+    /// qBit 5.x and Deluge fetch no metadata for a torrent added paused,
+    /// so those impls add it running, wait up to 10 s for metadata, then
+    /// skip every file. The call blocks for that wait.
     ///
-    /// **qBit 5.x leaky abstraction:** qBit `v5.x` stopped torrents
-    /// don't publish their file list through `/torrents/files` (the
-    /// "paused → no metadata" quirk documented in
-    /// `qbittorrent.rs`'s `add_torrent_with_file_filter` header). The
-    /// qBit impl works around this by adding running, waiting for
-    /// metadata up to a fixed budget, then calling
-    /// `set_file_wanted(all_indices, wanted=false)` to skip every
-    /// file before returning. From the caller's perspective the
-    /// post-condition holds — no file data is being downloaded — but
-    /// the call blocks for the metadata-fetch duration (typically
-    /// 1-3s for `.torrent` URLs, up to `~10s` for DHT-dependent
-    /// magnets). Callers that want to avoid stalling the request
-    /// thread should run this inside a `tokio::spawn` and surface
-    /// progress separately.
-    ///
-    /// Default implementation provided for compatibility so impls can
-    /// adopt the picker incrementally; the default is best-effort and
-    /// may leave a torrent running with all files downloading on
-    /// impls that haven't overridden it.
+    /// The default is a plain add, which downloads everything.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         self.add_torrent(url, info_hash).await
     }
 
-    /// Add a torrent and narrow it to a subset of its files. The `pick`
-    /// callback receives the file names and returns the indices to
-    /// keep (or `None` for a full grab). Each impl handles its own
-    /// metadata-ready wait internally and must be idempotent: if a
-    /// prior grab left this hash with priorities already set, re-narrow
-    /// must not clobber user edits (use per-file `wanted` readback).
+    /// Add a torrent and narrow it to some of its files. `pick` gets the
+    /// file names and returns the indices to keep (`None` for all).
+    /// Each impl waits for metadata itself and must be idempotent: a
+    /// re-narrow of a torrent an earlier grab narrowed only adds files,
+    /// reading each file's `wanted` back first.
     ///
-    /// The `pick` callback is `&mut dyn FnMut` rather than a generic
-    /// `<F: FnMut>` to keep the trait object-safe — generic trait
-    /// methods break `dyn DownloadClient`. Callers typically bind a
-    /// closure and pass `&mut closure`.
+    /// `pick` is `&mut dyn FnMut`, not generic, to keep the trait
+    /// object-safe.
     async fn add_torrent_with_file_filter(
         &self,
         url: &str,
@@ -180,32 +123,23 @@ pub trait DownloadClient: Send + Sync {
         pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String>;
 
-    /// List torrents scoped to Ryokan's owned set only. Each impl
-    /// defines "owned" — qBit uses `?category=`; Deluge the Label
-    /// plugin; Transmission either native labels (4.x) or a
-    /// save-path prefix; rtorrent the `custom1` field convention.
+    /// Only the items Ryokan added: qBit by category, Deluge by label,
+    /// Transmission by label (4.x) or save-path prefix, rTorrent by
+    /// `custom1`, SABnzbd by category.
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String>;
 
-    /// Files inside a torrent. Returns an empty `Vec` while metadata
-    /// is still being fetched (each impl signals "not ready"
-    /// differently — qBit returns 404; Transmission reports empty
-    /// `files` with `metadataPercentComplete < 1.0`; Deluge has
-    /// `has_metadata == false`). Trait contract normalizes all of
-    /// these to "empty = not ready." See [`wait_for_files`] for the
-    /// corresponding polling helper.
+    /// Files inside a torrent; empty while metadata isn't in yet (qBit
+    /// answers 404, Deluge and Transmission an empty list). See
+    /// [`wait_for_files`].
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String>;
 
     async fn pause(&self, info_hash: &str) -> Result<(), String>;
     async fn resume(&self, info_hash: &str) -> Result<(), String>;
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String>;
 
-    /// Set per-file wanted/unwanted. Binary is sufficient — Ryokan
-    /// only uses priority 0 (skip) and "normal" (include); qBit's
-    /// higher priority levels are never written from Ryokan. Each
-    /// impl maps `wanted: bool` to its native representation
-    /// (qBit: `0` vs `1`; Deluge: `0` vs `4`; Transmission:
-    /// `files-unwanted` vs `files-wanted`; rtorrent: `f.priority.set`
-    /// 0 vs 1 *and* a mandatory `d.update_priorities` call).
+    /// Mark files wanted or skipped. Native values: qBit 1 / 0, Deluge
+    /// 4 / 0, Transmission `files-wanted` / `files-unwanted`, rTorrent
+    /// `f.priority.set` 1 / 0 followed by `d.update_priorities`.
     async fn set_file_wanted(
         &self,
         info_hash: &str,
@@ -213,98 +147,51 @@ pub trait DownloadClient: Send + Sync {
         wanted: bool,
     ) -> Result<(), String>;
 
-    /// Sonarr-canonical implementation name for the
-    /// `/api/v3/downloadclient` shim response. Values:
-    /// `"QBittorrent" | "Deluge" | "Transmission" | "RTorrent"
-    /// | "Sabnzbd"`. Distinct from the `active_client`
-    /// discriminator (lowercase-snake: `"qbittorrent"` etc.).
+    /// Sonarr's implementation name for the `/api/v3/downloadclient`
+    /// shim: `QBittorrent`, `Deluge`, `Transmission`, `RTorrent` or
+    /// `Sabnzbd`.
     fn sonarr_impl_name(&self) -> &'static str;
 
-    /// PR 112 review #2 — protocol of the client. `"torrent"` for
-    /// BT impls (default), `"usenet"` for SAB. The Sonarr/Radarr
-    /// `/api/v3/downloadclient` shim emits this verbatim so a
-    /// SAB-as-default install reports `"usenet"` correctly
-    /// instead of the previously hardcoded `"torrent"`. Mirror
-    /// of the `protocol_for_client_kind` helper at the row-kind
-    /// layer.
+    /// `"torrent"` or `"usenet"`, as the `/api/v3/downloadclient` shim
+    /// reports it.
     fn protocol(&self) -> &'static str {
         "torrent"
     }
 
-    /// Issue #28 — apply per-torrent seed-rule overrides
-    /// after [`add_torrent`]. Caller invokes this immediately after
-    /// the grab when the source indexer has seed rules configured;
-    /// the client enforces the rule on its own (Ryokan doesn't
-    /// poll seed state to decide when to stop).
+    /// Give the torrent the source indexer's seed limits, right after the
+    /// add. The client enforces them; Ryokan doesn't watch seeding.
     ///
-    /// Per-impl wire mapping (issue #228 corrected two of these):
-    /// - **qBit**: `POST /torrents/setShareLimits` with
-    ///   `ratioLimit` (`-2` = use the global limit, `-1` = no limit,
-    ///   float = set) and `seedingTimeLimit` (`-2`/`-1`/minutes).
-    /// - **Deluge**: `core.set_torrent_options` with
-    ///   `stop_at_ratio: true` + `stop_ratio` for ratio; idle-time
-    ///   stop is not supported by Deluge core, time_minutes is a
-    ///   no-op there with a debug log.
-    /// - **Transmission**: `torrent-set` with `seedRatioLimit` +
-    ///   `seedRatioMode: 1` (override global) for ratio,
-    ///   `seedIdleLimit` + `seedIdleMode: 1` for `time_minutes`,
-    ///   which Transmission reads as minutes of inactivity.
-    /// - **rTorrent**: not supported. Its only per-item ratio
-    ///   command is the read-only `d.ratio`; ratios are configured
-    ///   per group in `.rtorrent.rc`. The impl returns `Err` without
-    ///   a wire call so the gap is logged per grab.
+    /// - qBit: `setShareLimits` with `ratioLimit` and `seedingTimeLimit`
+    ///   (minutes); `-2` = the global limit, `-1` = none.
+    /// - Deluge: `stop_at_ratio` + `stop_ratio`. No time-based stop;
+    ///   `time_minutes` is only logged.
+    /// - Transmission: `seedRatioMode: 1` + `seedRatioLimit`, and
+    ///   `seedIdleMode: 1` + `seedIdleLimit`, which counts minutes of
+    ///   inactivity.
+    /// - rTorrent: unsupported (ratios are per group in `.rtorrent.rc`);
+    ///   returns `Err` without a call so each grab logs the gap.
     ///
-    /// `Option`-wrapped fields mean "no rule configured for this
-    /// dimension." Per-impl handling diverges:
-    /// - **Deluge / Transmission** leave the per-torrent setting
-    ///   untouched on `None` — they only write the field they were
-    ///   given.
-    /// - **qBit's `setShareLimits` always writes BOTH `ratioLimit`
-    ///   and `seedingTimeLimit`** in one call (the API takes them
-    ///   as a pair); `None` is translated to `-2` (use the global
-    ///   limit), which means a previously-set per-torrent ratio
-    ///   would be reset to global if `set_seed_rules` is later
-    ///   called with `ratio: None`.
+    /// A `None` field leaves that limit alone on Deluge and Transmission.
+    /// qBit sets both limits in one call, so `None` there resets the
+    /// torrent to the global limit. That is only safe because the one
+    /// caller, [`apply_indexer_seed_rules`], runs once on a fresh add.
     ///
-    /// In practice this is fine because the call site is
-    /// [`apply_indexer_seed_rules`] — invoked exactly once per
-    /// grab, immediately after `add_torrent`, on a torrent that
-    /// has no prior per-torrent overrides. If a future caller
-    /// updates rules on a long-lived torrent, the qBit divergence
-    /// becomes load-bearing and the impl will need a read-then-
-    /// write.
-    ///
-    /// Default impl is a no-op so impls can adopt the trait method
-    /// incrementally and the build doesn't break the moment a new
-    /// client lands. Callers must not assume seed rules took effect
-    /// for clients that haven't overridden this — the
-    /// `respect_seed_rules` grab-row flag exists separately.
+    /// The default does nothing.
     async fn set_seed_rules(&self, _info_hash: &str, _rules: SeedRules) -> Result<(), String> {
         Ok(())
     }
 }
 
-/// Per-torrent seed-rule overrides. Both fields are optional —
-/// `None` means "don't change this rule on the client side."
-/// Issue #28 maps these to the client's native API per the
-/// trait method's per-impl mapping table.
+/// Per-torrent seed limits; see [`DownloadClient::set_seed_rules`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SeedRules {
-    /// Stop seeding when the ratio reaches this value. `None`
-    /// leaves the client's global ratio policy in place.
+    /// Stop seeding at this ratio.
     pub ratio: Option<f64>,
-    /// Stop seeding after this many minutes of seed time. `None`
-    /// leaves the client's global time policy in place. Not all
-    /// clients support this — see the trait method header.
+    /// Stop seeding after this many minutes (not every client can).
     pub time_minutes: Option<u64>,
 }
 
 impl SeedRules {
-    /// Construct from a [`crate::models::indexers::Indexer`] row.
-    /// Maps the row's `seed_ratio` and `seed_time_minutes` columns
-    /// directly. Returns a no-op `SeedRules` (both fields None)
-    /// when the row has no rules configured — callers can call
-    /// [`is_empty`] to skip the wire call entirely.
     pub fn from_indexer_row(row: &crate::models::indexers::Indexer) -> Self {
         Self {
             ratio: row.seed_ratio,
@@ -312,31 +199,19 @@ impl SeedRules {
         }
     }
 
-    /// True when no rules are configured; the caller can skip the
-    /// wire call entirely.
     pub fn is_empty(&self) -> bool {
         self.ratio.is_none() && self.time_minutes.is_none()
     }
 }
 
-/// Issue #28 — apply per-indexer seed rules after a successful
-/// `add_torrent`. Looks up the indexer row by id, builds a
-/// [`SeedRules`], and calls the trait method.
+/// Hand the client the indexer's seed rules after an add.
 ///
-/// Returns `true` when rules were attempted (regardless of wire
-/// success) so the caller can flip `grabbed_torrents.respect_seed_rules
-/// = 1`. The flag tracks "this grab carries indexer-specific seed
-/// rules" — even if the wire call failed, the user-configured intent
-/// stands and the delete-path skip should still respect it.
-///
-/// Returns `false` for Nyaa grabs (`indexer_id == None`), grabs from
-/// indexers without seed rules, or DB read failures. In all three
-/// cases the grab behaves the same as a v1.4 Nyaa grab.
-///
-/// Wire-call failures log at `warn` and DON'T propagate — a
-/// `setShareLimits` glitch shouldn't fail a successful grab. The
-/// upgrade sweep can re-apply rules on the next pass if the user
-/// observes the gap.
+/// Returns `true` when rules were attempted, whether or not the client
+/// took them: that sets `grabbed_torrents.respect_seed_rules`, and the
+/// user's intent stands either way, so Ryokan's own deletes still skip
+/// the torrent. `false` with no indexer (Nyaa), no rules, a newznab
+/// indexer, or a failed read. A client error is logged, never returned:
+/// it must not fail a grab that succeeded.
 pub async fn apply_indexer_seed_rules(
     db: &sqlx::SqlitePool,
     client: &dyn DownloadClient,
@@ -351,8 +226,8 @@ pub async fn apply_indexer_seed_rules(
         _ => return false,
     };
     // Usenet has nothing to seed. A newznab row can still hold values
-    // from before the indexer dialog hid these fields for its type, and
-    // the flag they would set keeps Ryokan from ever removing the job.
+    // the dialog no longer shows, and the flag would keep Ryokan from
+    // ever removing the job.
     if row.kind == crate::models::indexers::KIND_NEWZNAB {
         return false;
     }
@@ -373,18 +248,13 @@ pub async fn apply_indexer_seed_rules(
 }
 
 /// What every grab path does once the client has taken a release and
-/// its row is written: hand the client the source indexer's seed rules
+/// its row is written: hand the client the indexer's seed rules
 /// ([`apply_indexer_seed_rules`]) and stamp the indexer and the
-/// `respect_seed_rules` flag on the row
-/// (`grabbed_torrents::set_indexer_attribution`). Returns the flag.
+/// `respect_seed_rules` flag on the row. Returns the flag.
 ///
-/// One function, because the two steps were written out at only two of
-/// the grab paths (the automatic search and the autobrr webhook). RSS,
-/// the interactive grabs, the file picker, the upgrade search and
-/// misgrab Restore added the same indexer's release with no rules and
-/// no flag, so a ratio set on a private tracker's indexer held or did
-/// not depending on which path happened to grab. A new grab path calls
-/// this, never the two steps on its own.
+/// A new grab path calls this, never the two steps apart, so a
+/// tracker's ratio holds whichever path grabbed
+/// (`tests/grab_paths_audit.rs`).
 pub async fn stamp_seed_rules(
     db: &sqlx::SqlitePool,
     client: &dyn DownloadClient,
@@ -405,36 +275,21 @@ pub async fn stamp_seed_rules(
 pub enum AddOutcome {
     /// Client accepted the torrent fresh.
     Added,
-    /// Client already had this infohash. qBit is silent about this;
-    /// Transmission/Deluge/rtorrent surface a duplicate error that
-    /// each impl catches and converts to this variant. Callers treat
-    /// it as success — the torrent is in the client, which is the
-    /// post-condition [`add_torrent`] promises.
+    /// The client already had this item. Callers treat it as success.
     AlreadyPresent,
 }
 
 /// Outcome of an [`DownloadClient::add_torrent_with_file_filter`] call.
 #[derive(Debug)]
 pub enum SelectiveOutcome {
-    /// Filter narrowed the torrent to specific files. Contains the
-    /// kept file indices (always a strict subset of the file list).
+    /// Narrowed to these file indices (a strict subset).
     Filtered(Vec<usize>),
-    /// No filter applied — the torrent is downloading all files.
-    /// Used when the caller's `pick` returned `None`, when the pick
-    /// matched every file (not a megapack after all), or when
-    /// metadata fetch timed out and the impl resumed the already-
-    /// added torrent unchanged instead of leaving it stuck paused.
+    /// Downloading every file: `pick` returned `None` or every file, or
+    /// metadata never arrived.
     FullDownload,
 }
 
-/// A torrent as seen through the `DownloadClient` trait.
-///
-/// **JSON shape**: `state` is the client-native string (qBit:
-/// `"stalledUP"`, Deluge: `"Downloading"`, Transmission: `"4"`,
-/// rtorrent: computed), kept around for debug / tooltip use.
-/// `state_kind` is the normalized cross-client enum — this is what
-/// UI code should drive off so the Downloads page behaves the same
-/// regardless of which client is active.
+/// A torrent (or usenet job) as seen through the `DownloadClient` trait.
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct DownloadItem {
     pub hash: String,
@@ -442,31 +297,24 @@ pub struct DownloadItem {
     pub size: i64,
     pub progress: f64,
     pub dlspeed: i64,
-    /// Client-native state string. Exposed for diagnostics; UI code
-    /// should prefer `state_kind` for cross-client consistency.
+    /// The client's own state string, shown as is; logic reads
+    /// `state_kind`.
     pub state: String,
     pub category: String,
     pub eta: i64,
     #[serde(default)]
     pub save_path: String,
-    /// Top-level path of the torrent's content (qBit ≥ 2.6.1 native;
-    /// other impls compute from save_path + files' common prefix).
-    /// Empty when metadata isn't ready yet.
+    /// Top-level path of the content (qBit reports it; the others derive
+    /// it with [`compute_content_path`]). Empty until metadata is in.
     #[serde(default)]
     pub content_path: String,
-    /// Normalized state across every download client. Serialized as a
-    /// kebab-case slug (`"downloading"`, `"seeding-stalled"`, etc.) so
-    /// the JS state-label + badge-class maps can live on the
-    /// normalized vocabulary rather than any client's native strings.
+    /// The state in one vocabulary for every client.
     #[serde(default)]
     pub state_kind: DownloadItemState,
-    /// The client has stopped this item because its own seeding rules
-    /// are met (issue #228): qBit paused or stopped it at its effective
-    /// ratio, seeding-time, or inactivity limit; Transmission reports
-    /// `isFinished`; Deluge paused it at `stop_ratio`; rTorrent closed
-    /// a complete item. `false` while seeding, for a user pause the
-    /// client can tell apart, and always for usenet. Post-processing's
-    /// finished-seed sweep removes an imported item once this is true.
+    /// The client stopped this item because its own seeding limits are
+    /// met. Never true for a user's pause, and always false for usenet:
+    /// post-processing's finished-seed sweep deletes the item with its
+    /// files once this is set.
     #[serde(default)]
     pub seeding_done: bool,
 }
@@ -474,27 +322,17 @@ pub struct DownloadItem {
 /// One file inside a torrent.
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct DownloadFile {
-    /// Relative path of the file within the torrent (from save_path).
+    /// Path within the torrent, relative to the save path.
     pub name: String,
     pub size: i64,
     pub progress: f64,
-    /// `true` when this file is actively being downloaded;
-    /// `false` when the client was told to skip it. Used by the
-    /// "already narrowed" idempotency check in
-    /// `add_torrent_with_file_filter` so re-narrow doesn't clobber
-    /// user edits from a prior grab.
+    /// `false` when the client was told to skip the file.
     pub wanted: bool,
 }
 
-/// Normalized torrent state — 11 variants that every download
-/// client impl maps its native state vocabulary into. Serialized as
-/// a kebab-case slug on the wire (`"downloading-stalled"`,
-/// `"paused-complete"`, etc.) so the Downloads-page UI can key label
-/// and badge-class maps off a single cross-client vocabulary rather
-/// than mapping each client's distinct state strings separately.
-/// Each impl maps its native state strings into this enum inside the
-/// client's `list_scoped` implementation; `DownloadItem.state` keeps
-/// the native string around for UI display so Phase 1 is a drop-in.
+/// Every client's states mapped into one vocabulary. Serialized as a
+/// kebab-case slug (`"downloading-stalled"`), which the Downloads page's
+/// label and badge maps key on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum DownloadItemState {
@@ -509,30 +347,24 @@ pub enum DownloadItemState {
     CheckingSeed,
     /// Paused while still incomplete.
     Paused,
-    /// Paused/stopped after completion — treat as complete for
-    /// post-processing purposes.
+    /// Paused or stopped after completion; complete for post-processing.
     PausedComplete,
-    /// The client reports a problem it may recover from on its own or
-    /// with the user's help, and the item is not moving: qBittorrent's
-    /// `error` (a full disk) and `missingFiles` (an unmounted download
-    /// path), a Transmission
-    /// local error, Deluge's `Error`, an rtorrent item stopped with a
-    /// message. Sonarr's `DownloadItemStatus::Warning`. Post-processing
-    /// waits on it (neither complete nor errored), so a dropped mount
-    /// never turns into a blocklisted grab whose data is deleted.
+    /// A problem the client may recover from, with the item not moving:
+    /// qBittorrent's `error` (a full disk) and `missingFiles` (an
+    /// unmounted download path), a Transmission local error, Deluge's
+    /// `Error`, an rTorrent item stopped with a message. Sonarr's
+    /// `Warning`. Post-processing waits on it, so a dropped mount never
+    /// becomes a blocklisted grab whose data is deleted.
     Warning,
-    /// The client's own failed-download verdict (SABnzbd `Failed`,
-    /// no torrent client has one): the grab fails, the release is
-    /// blocklisted, the item is removed with its data, and a
-    /// replacement is searched for. Sonarr's `DownloadItemStatus::
-    /// Failed`; a client state Sonarr does not fail belongs in
-    /// [`Self::Warning`].
+    /// The client's own failed-download verdict (only SABnzbd `Failed`):
+    /// the grab fails, the release is blocklisted, the item is removed
+    /// with its data, and a replacement is searched for. A state Sonarr
+    /// does not fail belongs in [`Self::Warning`].
     Errored,
 }
 
 impl DownloadItemState {
-    /// Downloaded, verified, and safe to import. Post-processing's
-    /// completion check bottoms out here.
+    /// Downloaded, verified, and safe to import.
     pub fn is_complete(self) -> bool {
         matches!(
             self,
@@ -549,42 +381,27 @@ impl DownloadItemState {
     }
 }
 
-/// Return the per-client `<client>_download_path` for whichever
-/// download client is currently active, based on `config.active_client`.
-/// Empty string when the active client has no override configured —
-/// translate_client_path treats that as "no rewrite."
+/// The single-client-era `<client>_download_path` for
+/// `config.active_client`. Empty means no rewrite. Only the episode
+/// delete's fallback still reads it; post-processing uses the
+/// `download_clients` rows.
 pub fn per_client_download_path(config: &crate::models::config::Config) -> &str {
     match config.active_client.as_str() {
         "deluge" => &config.deluge_download_path,
         "transmission" => &config.transmission_download_path,
         "rtorrent" => &config.rtorrent_download_path,
-        // qBittorrent is the default / unknown fallback.
         _ => &config.qbit_download_path,
     }
 }
 
-/// Translate a client-reported path into one Ryokan-on-host can
-/// actually read. Replaces the client's `save_path` prefix with the
-/// user-configured per-client `download_path`.
+/// Swap the client's `client_save_path` prefix on `path` for
+/// `local_download_path`, Ryokan's view of the same folder
+/// (`/downloads/Show.mkv` with `/downloads` and `/mnt/dl` gives
+/// `/mnt/dl/Show.mkv`). Trailing slashes on the prefixes don't matter.
 ///
-/// Examples:
-///   - Deluge in a Docker container sees `/downloads/Show.mkv`; the
-///     host volume is mounted at `/home/user/downloads-deluge`.
-///     User sets `deluge_download_path = /home/user/downloads-deluge`.
-///     Deluge reports `torrent.save_path = /downloads`. Calling this
-///     with `path = /downloads/Show.mkv`, `client_save_path = /downloads`,
-///     `local_download_path = /home/user/downloads-deluge` produces
-///     `/home/user/downloads-deluge/Show.mkv`.
-///   - qBit on the same host as Ryokan with no config override:
-///     `local_download_path` is empty → returns `path` unchanged.
-///
-/// Trailing slashes on either prefix are normalized so
-/// `/downloads` and `/downloads/` behave identically. If
-/// `local_download_path` is empty, the input is returned unchanged
-/// (no-override case). If the path doesn't start with
-/// `client_save_path`, it's also returned unchanged — silently
-/// rewriting an unexpected path is worse than surfacing the
-/// mismatch as a downstream "file not found" error.
+/// An empty prefix, or a path outside `client_save_path`, comes back
+/// unchanged: a silent rewrite of an unexpected path would hide a wrong
+/// setting behind a later "file not found".
 pub fn translate_client_path(
     path: &str,
     client_save_path: &str,
@@ -596,9 +413,6 @@ pub fn translate_client_path(
         return path.to_string();
     }
     if remote.is_empty() {
-        // The client didn't tell us a save_path prefix — all we can
-        // do is return the original. Can happen for edge states
-        // (metadata not yet arrived) but not for completed torrents.
         return path.to_string();
     }
     if let Some(rest) = path.strip_prefix(remote) {
@@ -608,27 +422,10 @@ pub fn translate_client_path(
     }
 }
 
-/// Construct the concrete download-client impl dictated by the
-/// config's `active_client` discriminator. Returns `None` if the
-/// active client's credentials are empty (user hasn't configured it
-/// yet) — the caller leaves `AppState.download_client` at `None` and
-/// the grab path surfaces "Download client not configured" errors.
-///
-/// Single construction point: both startup init (`main.rs`) and
-/// settings save (`handlers::settings`) go through this so the
-/// "which impl do we pick" logic lives in one place and the arm for
-/// each client ships alongside its `mod deluge` / `mod qbittorrent`
-/// etc. as Phase 3+ clients land.
-/// Wire-protocol family a download-client kind handles. Lets the
-/// indexer-pin save path enforce "torznab → torrent client; newznab
-/// → usenet client" without scattering the kind→protocol mapping
-/// across Settings handlers + UI templates. Mirrors the `Protocol`
-/// discriminator Sonarr exposes on `IDownloadClient`.
-///
-/// Returns `None` for an unknown kind — callers treat that as
-/// "permissive" since `rebuild_clients_cache` already rejects
-/// unknown kinds at instantiation time, so an unrecognized kind
-/// here just means the indexer-pin save path won't second-guess.
+/// `"torrent"` or `"usenet"` for a `download_clients.kind`, so an
+/// indexer can only be pinned to a client of its protocol. `None` for an
+/// unknown kind, which callers let through (`rebuild_clients_cache`
+/// already drops it).
 pub fn protocol_for_client_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "qbittorrent" | "deluge" | "transmission" | "rtorrent" => Some("torrent"),
@@ -637,10 +434,7 @@ pub fn protocol_for_client_kind(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// Mirror for `indexers.kind`. Torznab indexers surface torrent
-/// magnets / `.torrent` URLs; newznab indexers surface NZB URLs.
-/// Invalid combos (newznab → BT client, torznab → SAB) are rejected
-/// at the indexer upsert / Nyaa-pin save path with a clear toast.
+/// The same for an `indexers.kind`.
 pub fn protocol_for_indexer_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "torznab" => Some("torrent"),
@@ -649,30 +443,19 @@ pub fn protocol_for_indexer_kind(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// Multi-client routing — materialize every enabled row in
-/// `download_clients` into a live `Arc<dyn DownloadClient>`,
-/// keyed by row id. Used at startup and on Settings → Downloads
-/// add/edit/delete to rebuild the cache.
-///
-/// Failed instantiations (bad URL, reqwest::Client build failure)
-/// log + drop. The default client id is captured separately so
-/// [`AppState::client_for_indexer`] can fall through to it
-/// without re-querying the DB.
+/// Build a client for every enabled `download_clients` row, keyed by
+/// row id, with the per-protocol defaults, and swap the pool in. Call it
+/// after any change to the table. A row that can't be built is logged
+/// and dropped.
 pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sqlx::SqlitePool) {
     use crate::DownloadClientPool;
     use crate::models::download_clients;
     use std::collections::HashMap;
     use std::sync::Arc;
-    // One rebuild at a time, from the table read to the swap. Two saves
-    // a moment apart each rebuilt on their own, and the first one's
-    // rebuild, which had read the table before the second save
-    // committed, could swap its pool in last: the page showed the
-    // second save and every grab used the first until the next save or
-    // a restart. Held in order, the last rebuild to start reads the
-    // table after every save that came before it. The other
-    // swap-on-write caches do the same (`custom_formats::rebuild_cf_cache`,
-    // `indexers::refresh_cache_in_place`,
-    // `notifications::rebuild_notification_providers_cache`).
+    // One rebuild at a time, from the table read to the swap. Otherwise
+    // an earlier save's rebuild, which read the table before a later
+    // save committed, can swap in last, and grabs use the stale pool
+    // until the next save or a restart.
     static REBUILD_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _in_order = REBUILD_ORDER.lock().await;
     let rows = match download_clients::list_enabled(db).await {
@@ -683,11 +466,7 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
         }
     };
     let mut clients: HashMap<i64, Arc<dyn DownloadClient>> = HashMap::new();
-    // Per-protocol defaults — at most one of each. Captured during
-    // the row iteration below, then patched up post-loop with a
-    // lowest-id fallback per protocol so a manual DB edit that left
-    // a protocol without an explicit default still routes somewhere
-    // (matching the prior single-default behavior, just per-bucket).
+    // At most one default per protocol; see the lowest-id fallback below.
     let mut default_torrent_id: Option<i64> = None;
     let mut default_usenet_id: Option<i64> = None;
     let mut all_torrent_ids: Vec<i64> = Vec::new();
@@ -719,13 +498,8 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
                 &row.password,
                 &row.label,
             ))),
-            // SAB takes (url, username, api_key, category).
-            // The `download_clients.password` column carries the SAB
-            // API key for usenet rows (SAB has no per-user auth at
-            // the API layer; the API key is the only credential).
-            // Naming is awkward but reusing the column avoids a
-            // schema change and the form already labels it "API key"
-            // for the Usenet kind.
+            // The `password` column holds SABnzbd's API key, its only
+            // credential.
             "sabnzbd" if !row.url.is_empty() => Some(Arc::new(sabnzbd::SabClient::new(
                 &row.url,
                 &row.username,
@@ -743,9 +517,6 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
             }
         };
         if let Some(c) = client {
-            // Bucket by protocol so the per-protocol fallback below
-            // can pick a lowest-id replacement when no row of that
-            // protocol carries `is_default = 1`.
             match protocol_for_client_kind(&row.kind) {
                 Some("torrent") => {
                     all_torrent_ids.push(row.id);
@@ -764,13 +535,9 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
             clients.insert(row.id, c);
         }
     }
-    // Per-protocol fall-through: if rows of a protocol exist but none
-    // carries `is_default = 1` (e.g. the user marked a kind+URL combo
-    // as default but it failed to instantiate, or a manual DB edit
-    // cleared every flag), pick the lowest surviving row id of that
-    // protocol so the grab path isn't surprised by a present-but-
-    // empty pool. Surface this in logs so a "I marked X as default
-    // but grabs are landing on Y" report has an obvious culprit.
+    // When no built row of a protocol is the default (the default failed
+    // to build, or every flag was cleared), the lowest id stands in, with
+    // a warning so "grabs land on the wrong client" has a trail.
     if default_torrent_id.is_none()
         && let Some(min) = all_torrent_ids.iter().min().copied()
     {
@@ -797,13 +564,8 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
     *cache.write().await = pool;
 }
 
-/// Poll `get_files` until non-empty or `timeout` elapses. 500ms
-/// initial interval, doubling up to a 2s cap. Used by callers that
-/// need the file list before proceeding (e.g. the 180s background
-/// auto-expand wait in `handlers::library::search`). Impls that need
-/// a wait internally (inside `add_torrent_with_file_filter`) may use
-/// this or write their own — it's just a convenience over the trait
-/// method.
+/// Poll `get_files` until it lists files or `timeout` passes, from
+/// 500 ms doubling to 2 s.
 pub async fn wait_for_files(
     client: &dyn DownloadClient,
     info_hash: &str,
@@ -829,25 +591,9 @@ pub async fn wait_for_files(
     }
 }
 
-/// Compute a torrent's `content_path` from its `save_path` and file
-/// list, for clients (Deluge/Transmission/rtorrent) that don't expose
-/// it natively the way qBit ≥ 2.6.1 does. Handles the three cases:
-///
-///   1. **Single-file torrent** (`files.len() == 1`, no `/` in the
-///      name): `save_path + "/" + files[0].name`. Points at the
-///      file itself.
-///   2. **Multi-file with wrapping directory** (all `files[i].name`
-///      share a non-empty prefix ending in `/`):
-///      `save_path + "/" + common_prefix_dir`. Points at the folder.
-///   3. **Multi-file dumped at save root** (no common prefix):
-///      `content_path == save_path`.
-///
-/// Returns an empty string if `files` is empty (metadata not yet
-/// known) — caller should check and retry.
-///
-/// qBit uses its native `content_path` field; the Deluge and
-/// Transmission impls call this to derive the equivalent
-/// client-agnostic path from `save_path` + the file list.
+/// A torrent's content path for a client that doesn't report one: the
+/// file of a single-file torrent, the shared top folder of a multi-file
+/// one, else `save_path` itself. Empty while `files` is empty.
 pub fn compute_content_path(save_path: &str, files: &[DownloadFile]) -> String {
     if files.is_empty() {
         return String::new();
@@ -887,13 +633,8 @@ mod rebuild_order_tests {
         }
     }
 
-    /// f23: two saves of one client a moment apart. Each rebuild read
-    /// the table and then swapped its pool in, with nothing ordering
-    /// the two, so the first save's rebuild could swap last: the page
-    /// showed the second save and every grab used the first, until the
-    /// next save or a restart. Here one save turns the client off and
-    /// the other on; whichever committed last, the pool has to agree
-    /// with the table.
+    /// Two saves of one client a moment apart, one turning it off and the
+    /// other on: whichever committed last, the pool agrees with the table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_pool_is_never_older_than_the_table() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1013,10 +754,8 @@ mod tests {
         }
     }
 
-    /// The step every grab path ends on: the indexer's seed rules go to
-    /// the client, and the grab's row says where it came from and
-    /// whether the client was given a limit of its own (which keeps
-    /// Ryokan from removing the torrent itself).
+    /// The indexer's seed rules go to the client, and the row records the
+    /// indexer and whether a limit was given.
     #[tokio::test]
     async fn a_grab_is_stamped_with_its_indexers_seed_rules() {
         use crate::models::indexers::{IndexerForm, KIND_NEWZNAB, KIND_TORZNAB, insert};
@@ -1050,9 +789,7 @@ mod tests {
         };
         let tracker = indexer("tracker", KIND_TORZNAB, Some(1.5)).await;
         let plain = indexer("plain", KIND_TORZNAB, None).await;
-        // A usenet row can hold values from before the dialog hid the
-        // fields for its type. There is nothing to seed, and the flag
-        // would keep Ryokan from ever removing the job.
+        // Usenet: nothing to seed, whatever the row holds.
         let usenet = indexer("usenet", KIND_NEWZNAB, Some(1.5)).await;
 
         let client = SeedRecorder::default();
@@ -1078,8 +815,6 @@ mod tests {
             .unwrap();
             assert_eq!(row, (indexer_id, expected), "the row for {indexer_id:?}");
         }
-        // Only the tracker's torrent was given a limit, and it is the
-        // indexer's own.
         assert_eq!(
             *client.rules.lock().unwrap(),
             vec![("a".repeat(40), Some(1.5), Some(90))]
@@ -1175,9 +910,6 @@ mod tests {
 
     #[test]
     fn translate_client_path_trims_trailing_slashes() {
-        // Trailing-slash normalization on both sides should produce
-        // identical output — prevents the /downloads vs /downloads/
-        // foot-gun that bites every Sonarr remote-path setup.
         assert_eq!(
             translate_client_path("/downloads/x.mkv", "/downloads/", "/mnt/seedbox/"),
             "/mnt/seedbox/x.mkv"
@@ -1190,8 +922,6 @@ mod tests {
 
     #[test]
     fn translate_client_path_empty_local_passes_through() {
-        // No override configured = no rewrite. The "local client,
-        // no Docker, Ryokan reads client's save_path directly" case.
         assert_eq!(
             translate_client_path("/downloads/x.mkv", "/downloads", ""),
             "/downloads/x.mkv"
@@ -1200,8 +930,6 @@ mod tests {
 
     #[test]
     fn translate_client_path_non_matching_prefix_unchanged() {
-        // If the path isn't under the client's save_path, don't
-        // silently rewrite — could indicate user mis-config.
         assert_eq!(
             translate_client_path("/other/path.mkv", "/downloads", "/mnt/seedbox"),
             "/other/path.mkv"
@@ -1210,9 +938,6 @@ mod tests {
 
     #[test]
     fn translate_client_path_empty_remote_passes_through() {
-        // Client hasn't reported a save_path yet (e.g. metadata not
-        // arrived). Return the input verbatim rather than turning
-        // `path` into `local/path` which would usually be wrong.
         assert_eq!(
             translate_client_path("/downloads/x.mkv", "", "/mnt/seedbox"),
             "/downloads/x.mkv"
@@ -1221,17 +946,10 @@ mod tests {
 
     #[test]
     fn translate_client_path_exact_match_collapses_to_local() {
-        // `path == client_save_path` is the common case when
-        // post-processing asks for the translated save_path itself
-        // (not a content_path under it). `strip_prefix` returns
-        // `Some("")`, so the concatenation becomes `local + ""` —
-        // we just return `local`.
         assert_eq!(
             translate_client_path("/downloads", "/downloads", "/mnt/seedbox"),
             "/mnt/seedbox"
         );
-        // Trailing slash on input is also handled — trimmed to the
-        // same canonical form.
         assert_eq!(
             translate_client_path("/downloads/", "/downloads", "/mnt/seedbox"),
             "/mnt/seedbox/"
@@ -1279,11 +997,8 @@ mod tests {
         }
     }
 
-    // The exhaustive match inside this helper is the one and only
-    // place new `DownloadItemState` variants have to be registered
-    // for cross-layer tests — the array returned is what every
-    // contract test below iterates over. Adding a new variant without
-    // also adding a match arm here fails to compile.
+    // The exhaustive match makes a new variant fail to compile until its
+    // slug is added here (the list below must be extended by hand).
     fn all_variants_with_slugs() -> Vec<(DownloadItemState, &'static str)> {
         fn _slug(v: DownloadItemState) -> &'static str {
             match v {
@@ -1341,11 +1056,8 @@ mod tests {
 
     #[test]
     fn state_kebab_slugs_roundtrip_through_serde() {
-        // DownloadItem carries state_kind; the queue endpoint
-        // serializes it over the wire and the JS sort / label / badge
-        // maps key off the slug. Verify the wire format roundtrips
-        // exactly — a silent rename (say, via removing `#[serde(...)]`)
-        // would break the JS without any compile-time signal.
+        // The Downloads page's JS keys on these slugs; a rename breaks it
+        // with no compile error.
         for (v, slug) in all_variants_with_slugs() {
             let json = serde_json::json!(slug);
             let parsed: DownloadItemState = serde_json::from_value(json).unwrap_or_else(|e| {
@@ -1357,12 +1069,8 @@ mod tests {
 
     #[test]
     fn download_item_wire_shape_carries_state_kind() {
-        // Regression for the download-state badge refactor: state_kind
-        // used to be `#[serde(skip)]` and the JS state-label map keyed off
-        // the client-native `state` string. After switching to the
-        // kebab enum on both sides, state_kind MUST appear on the
-        // wire or the Downloads queue page renders every row with
-        // an empty badge class and "Downloading" label.
+        // Without `state_kind` on the wire every Downloads row shows as
+        // "Downloading" with no badge.
         let item = DownloadItem {
             hash: "a".repeat(40),
             name: "Some.Release.mkv".to_string(),

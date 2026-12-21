@@ -1,4 +1,4 @@
-//! `GET /radarr/api/v3/queue` (#325), through the shim's router and its
+//! `GET /radarr/api/v3/queue`, through the shim's router and its
 //! key check. The join against the download client is covered in
 //! `handlers::arr_queue`.
 

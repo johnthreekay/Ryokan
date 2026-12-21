@@ -1,11 +1,6 @@
-{# Inline error blurb for modal-body fetch handlers (DC edit-form,
-   indexer edit-form, etc.). Always rendered with a 200 status so
-   the "skip swap on 4xx/5xx" policy (`noSwap` in base.html) doesn't leave
-   the modal body showing the previous form while the user sees
-   "Editing FooClient" in the header but no fields below. The
-   user gets a visible reason, the modal stays usable (Cancel
-   button still works to close), and the next-attempt loop is
-   obvious from the message. #}
+{# Error body for the modal-form fetches. Sent as 200: `noSwap` (base.html)
+   skips 4xx/5xx bodies, which would leave the previous form under the new
+   header. Cancel still closes the modal. #}
 <div class="modal-body" style="padding:24px;text-align:center">
     <p style="color:var(--red);font-size:14px;margin:0 0 8px 0">
         {{ message }}

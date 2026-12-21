@@ -1,31 +1,13 @@
-//! SeaDex (releases.moe) lookup client.
+//! SeaDex (releases.moe) client: a community-curated "best release" list
+//! keyed by AniList id.
 //!
-//! SeaDex is a community-curated "best anime releases" database keyed by
-//! AniList ID. This module handles the API round-trip, the usability
-//! filter (Nyaa-hosted, muxed, curation-best), and the dual-audio /
-//! file-count tiebreak that picks a single winner per entry.
-//!
-//! The output of [`pick_best`] is a single torrent record whose
-//! `info_hash` can be fed to [`to_magnet_uri`] to synthesize a magnet
-//! URI without any further HTTP round-trip — SeaDex already ships the
-//! hash in the API response, so we skip scraping the Nyaa view page.
-//!
-//! Scope limits (per the integration plan, V1):
-//! - AnimeBytes (private tracker) entries are filtered out — we have no
-//!   credentials.
-//! - AnimeTosho / RuTracker entries are filtered out — we don't support
-//!   those hosts yet (six entries total, see plan §4.5).
-//! - Unmuxed best releases are filtered out — the user would have to
-//!   hand-mux sidecars in MPV. We'd rather fall through to Nyaa search
-//!   than hand the user a broken download.
-//! - Umbrella / franchise resolution (walking AniList relations) is V2.
+//! Only Nyaa-hosted, muxed, `isBest` torrents count ([`is_usable`]).
+//! AnimeBytes needs credentials Ryokan doesn't have, AnimeTosho and
+//! RuTracker aren't supported, and an unmuxed release would leave the user
+//! muxing sidecars by hand, so a Nyaa search is the better fallback.
+//! SeaDex ships each torrent's info hash, so a magnet needs no Nyaa fetch.
 
-// Phase 1+2 lands the module in isolation; later phases wire it into
-// `auto_search`, the scoring pipeline, and the settings UI. Until those
-// phases land, most of the public surface is referenced only by unit
-// tests, which trips `-D warnings` dead-code errors in clippy. Scope the
-// allow to this file so the warnings come back the moment a caller goes
-// missing later.
+// `pick_best` and `to_magnet_uri` have no caller outside tests.
 #![allow(dead_code)]
 
 use std::sync::LazyLock;
@@ -39,17 +21,11 @@ use serde::Deserialize;
 /// a 301 to it, one more connection and round trip per lookup.
 const SEADEX_API: &str = "https://seadex.moe/api/collections/entries/records";
 
-/// Score bump applied at scoring time when a candidate's info hash
-/// matches a SeaDex "best" torrent for the series. Large enough to
-/// reliably outrank an otherwise-tied release, small enough that a
-/// preferred-group or resolution bonus can still move the needle.
-/// Suppressed entirely when the user has a `SeaDexBestSpecification`
-/// Custom Format installed (see `custom_formats::has_seadex_cf`).
+/// Score bump for a candidate whose info hash is a SeaDex best for the
+/// series. Not applied when a `SeaDexBestSpecification` Custom Format is
+/// installed (`custom_formats::has_seadex_cf`).
 pub const SEADEX_SCORE_BOOST: i32 = 10_000;
 
-/// Process-global reqwest client for SeaDex. Same reasoning as the
-/// nyaa.rs client: avoid re-doing the TLS handshake and keep-alive
-/// pool on every lookup.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
@@ -72,29 +48,22 @@ pub struct SeaDexEntry {
     pub torrents: Vec<SeaDexTorrent>,
 }
 
-/// A single torrent record from SeaDex. Fields are preserved verbatim
-/// from the API — interpretation happens in [`is_usable`], [`pick_best`],
-/// and friends.
+/// A torrent record, fields verbatim from the API.
 #[derive(Debug, Clone)]
 pub struct SeaDexTorrent {
     pub release_group: String,
-    /// Tracker enum: `"Nyaa"`, `"AB"`, `"AnimeTosho"`, `"RuTracker"`.
-    /// See plan §2. Ryokan V1 only acts on `"Nyaa"`.
+    /// `"Nyaa"`, `"AB"`, `"AnimeTosho"` or `"RuTracker"`. Only `"Nyaa"` is used.
     pub tracker: String,
-    /// Full URL for public trackers. May be relative (`/torrents.php?...`)
-    /// for AnimeBytes, or even a literal non-URL string (`"Chihiro"` at
-    /// alID=151126). Defensive parsing in [`is_usable`].
+    /// Full URL for public trackers. Relative for AnimeBytes, and sometimes
+    /// not a URL at all (`"Chihiro"` at alID=151126).
     pub url: String,
-    /// Lowercase 40-char hex hash for public trackers;
-    /// `"<redacted>"` for AnimeBytes.
+    /// Lowercase 40-char hex for public trackers, `"<redacted>"` for AnimeBytes.
     pub info_hash: String,
     pub is_best: bool,
     pub dual_audio: bool,
     pub files: Vec<SeaDexFile>,
 }
 
-/// A single file inside a SeaDex torrent. Used by the unmuxed heuristic
-/// in [`is_unmuxed`].
 #[derive(Debug, Clone)]
 pub struct SeaDexFile {
     pub length: i64,
@@ -200,17 +169,8 @@ impl From<PbFile> for SeaDexFile {
 // Lookup
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Look up a SeaDex entry by AniList ID.
-///
-/// Returns:
-/// - `Ok(Some(entry))` if SeaDex has a record for this AniList ID
-/// - `Ok(None)` if SeaDex doesn't have a record (the PocketBase
-///   `items` array came back empty — not an error)
-/// - `Err(_)` on HTTP / parse failures
-///
-/// Caching lives one layer up in `auto_search` (in-memory + SQLite
-/// persistence with in-flight coalescing); this function just owns the
-/// network round-trip + parse.
+/// Look up a SeaDex entry by AniList id. `Ok(None)` when SeaDex has no
+/// record. Caching is the caller's (`auto_search::seadex_lookup`).
 pub async fn lookup(anilist_id: i64) -> Result<Option<SeaDexEntry>, String> {
     let url = format!("{}?filter=alID%3D{}&expand=trs", SEADEX_API, anilist_id,);
 
@@ -220,8 +180,8 @@ pub async fn lookup(anilist_id: i64) -> Result<Option<SeaDexEntry>, String> {
         .await
         .map_err(|e| format!("SeaDex request failed: {e}"))?;
 
-    // PocketBase returns 200 with an empty `items` array when the
-    // record doesn't exist, not 404 — so any non-200 is a real error.
+    // PocketBase answers a missing record with 200 and no items, so any
+    // non-200 is an error.
     if !response.status().is_success() {
         return Err(format!(
             "SeaDex API returned HTTP {}",
@@ -237,49 +197,30 @@ pub async fn lookup(anilist_id: i64) -> Result<Option<SeaDexEntry>, String> {
     parse_list_response(&body)
 }
 
-/// Maximum AniList ids to OR-batch into a single PocketBase filter
-/// query. PocketBase itself accepts `perPage=500` (and 1000 on newer
-/// versions), but the bottleneck here is URL length: each id costs
-/// roughly `alID=1234567||` (≈14 chars), so 50 ids fits comfortably
-/// inside any sane URL-length cap with overhead to spare. Bump cautiously.
-///
-/// Exposed `pub(crate)` so callers (e.g. the upgrade-sweep prewarm in
-/// `auto_search`) can compute accurate chunk counts for logging without
-/// inlining their own copy of the literal.
+/// AniList ids per OR-batched query. The limit is URL length (about 14
+/// characters per id), not PocketBase's page size.
 pub(crate) const SEADEX_BATCH_SIZE: usize = 50;
 
-/// Look up multiple AniList ids in one PocketBase request using the
-/// `||` (OR) filter operator. Returns a map keyed by every requested id:
-/// hits map to `Some(entry)`, misses (no record on releases.moe) map
-/// to `None`. Ids are chunked at [`SEADEX_BATCH_SIZE`] and chunks are
-/// issued with bounded parallelism (`SEADEX_BATCH_PARALLELISM`-wide).
-/// 2-wide is safe: releases.moe is fronted by Cloudflare which only
-/// rate-limits at far higher concurrency than this, and we still keep
-/// the round-trip count to `ceil(N / SEADEX_BATCH_SIZE)`. A chunk
-/// failure aborts the whole call so the caller can decide whether to
-/// fall back to per-id lookups.
+/// Look up many AniList ids with PocketBase's `||` filter, in chunks of
+/// [`SEADEX_BATCH_SIZE`], `SEADEX_BATCH_PARALLELISM` at a time. Every
+/// requested id is in the map, `None` for a miss. A failed chunk fails the
+/// whole call, so the caller can fall back to single lookups.
 pub async fn lookup_batch(
     anilist_ids: &[i64],
 ) -> Result<std::collections::HashMap<i64, Option<SeaDexEntry>>, String> {
     let mut out: std::collections::HashMap<i64, Option<SeaDexEntry>> =
         std::collections::HashMap::with_capacity(anilist_ids.len());
-    // Seed every requested id as a miss — chunk responses overwrite
-    // the entry on hit. Without this seed, callers would have to
-    // distinguish "id wasn't requested" from "id was requested but
-    // SeaDex has no record."
+    // Every requested id starts as a miss, so a missing key never means
+    // "not asked".
     for id in anilist_ids {
         out.entry(*id).or_insert(None);
     }
 
-    // Build all chunk URLs up front so the parallel runner is just
-    // "fire each request, parse, fold." Owned ids per chunk keeps
-    // them 'static for the spawn closure.
     let chunk_urls: Vec<String> = anilist_ids
         .chunks(SEADEX_BATCH_SIZE)
         .filter(|c| !c.is_empty())
         .map(|chunk| {
-            // Build `(alID=A||alID=B||...)` and URL-encode just the operators.
-            // `=` and digits are URL-safe; `||` becomes `%7C%7C`.
+            // `(alID=A||alID=B||...)` with the operators percent-encoded.
             let mut filter = String::with_capacity(chunk.len() * 16);
             for (i, id) in chunk.iter().enumerate() {
                 if i > 0 {
@@ -288,8 +229,7 @@ pub async fn lookup_batch(
                 filter.push_str("alID%3D");
                 filter.push_str(&id.to_string());
             }
-            // perPage covers the whole chunk in one page so we never
-            // paginate a single request.
+            // One page holds the whole chunk.
             format!(
                 "{}?filter={}&expand=trs&perPage={}",
                 SEADEX_API,
@@ -299,9 +239,6 @@ pub async fn lookup_batch(
         })
         .collect();
 
-    // Run chunks with bounded concurrency via a semaphore. The
-    // ordering of completion doesn't matter because we fold every
-    // entry into the same output map keyed by anilist_id.
     use tokio::sync::Semaphore;
     let permits = std::sync::Arc::new(Semaphore::new(SEADEX_BATCH_PARALLELISM));
     let mut join_set: tokio::task::JoinSet<Result<Vec<SeaDexEntry>, String>> =
@@ -339,9 +276,7 @@ pub async fn lookup_batch(
                 }
             }
             Ok(Err(e)) => {
-                // Best-effort: cancel any in-flight chunks so we don't
-                // keep hammering after the caller has already learned
-                // the call failed.
+                // Stop the other chunks: the call has already failed.
                 join_set.shutdown().await;
                 return Err(e);
             }
@@ -355,14 +290,10 @@ pub async fn lookup_batch(
     Ok(out)
 }
 
-/// How many SeaDex batch chunks may be in flight at once. 2-wide
-/// roughly halves wall time on libraries that need ≥ 2 chunks
-/// (≥ 51 ids in this prewarm pass). Cloudflare's rate-limit floor
-/// is far higher than 2 RPS so we don't risk a 429 here.
+/// Batch chunks in flight at once. Cloudflare in front of SeaDex limits
+/// far above this.
 const SEADEX_BATCH_PARALLELISM: usize = 2;
 
-/// Internal parser — split out so unit tests can feed it a fixture
-/// without touching the network.
 fn parse_list_response(body: &str) -> Result<Option<SeaDexEntry>, String> {
     let parsed: PbListResponse =
         serde_json::from_str(body).map_err(|e| format!("SeaDex parse failed: {e}"))?;
@@ -370,8 +301,7 @@ fn parse_list_response(body: &str) -> Result<Option<SeaDexEntry>, String> {
     Ok(parsed.items.into_iter().next().map(Into::into))
 }
 
-/// Multi-item variant of [`parse_list_response`] for the batched-OR
-/// query. Returns every entry in the page rather than just the first.
+/// [`parse_list_response`] for a batch: every entry in the page.
 fn parse_list_response_multi(body: &str) -> Result<Vec<SeaDexEntry>, String> {
     let parsed: PbListResponse =
         serde_json::from_str(body).map_err(|e| format!("SeaDex batch parse failed: {e}"))?;
@@ -382,8 +312,6 @@ fn parse_list_response_multi(body: &str) -> Result<Vec<SeaDexEntry>, String> {
 // Filters
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Classify a filename by extension into video / audio-sidecar / sub-sidecar
-/// buckets. Used by the file-structure heuristic in [`is_unmuxed`].
 fn file_kind(name: &str) -> FileKind {
     let lower = name.to_ascii_lowercase();
     let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
@@ -403,18 +331,12 @@ enum FileKind {
     Other,
 }
 
-/// True if the torrent looks "unmuxed" — either the editor notes say so,
-/// or the file listing has audio / sub sidecars stacked next to video
-/// files (audio count ≥ video count, or sub count ≥ video count with no
-/// audio at all).
-///
-/// Both signals are documented in plan §4.4 and are combined here.
+/// True when the editor notes say the release is unmuxed, or the files
+/// have sidecars beside the videos: audio count at least the video count,
+/// or sub count at least the video count with no audio.
 pub fn is_unmuxed(torrent: &SeaDexTorrent, notes: &str) -> bool {
-    // Signal 1: editor notes keyword. Case-insensitive substring is
-    // sufficient — the known corpus uses lowercase `unmuxed` / `unmux`
-    // / `needs mux` in running prose. Open question §10 of the plan
-    // allows upgrading to word-boundary regex if we see a false
-    // positive, but there isn't one today.
+    // The notes use `unmuxed` / `unmux` / `needs mux` in running prose, so a
+    // substring test is enough.
     let notes_lower = notes.to_ascii_lowercase();
     if notes_lower.contains("unmuxed")
         || notes_lower.contains("unmux")
@@ -423,9 +345,7 @@ pub fn is_unmuxed(torrent: &SeaDexTorrent, notes: &str) -> bool {
         return true;
     }
 
-    // Signal 2: file-structure heuristic. Count videos, audio
-    // sidecars, and sub sidecars. A muxed release embeds audio+subs
-    // inside the .mkv, so both sidecar counts should be zero.
+    // A muxed release has no sidecars.
     let mut video_count = 0i32;
     let mut audio_count = 0i32;
     let mut sub_count = 0i32;
@@ -442,12 +362,9 @@ pub fn is_unmuxed(torrent: &SeaDexTorrent, notes: &str) -> bool {
         return false;
     }
 
-    // Audio-sidecar pattern: one .mka per .mkv (or more).
     if audio_count >= video_count {
         return true;
     }
-    // Sub-sidecar-only pattern: a .ass per .mp4 with no audio sidecars.
-    // (Muxed fansub releases have zero external subs.)
     if sub_count >= video_count && audio_count == 0 {
         return true;
     }
@@ -455,23 +372,19 @@ pub fn is_unmuxed(torrent: &SeaDexTorrent, notes: &str) -> bool {
     false
 }
 
-/// True if the URL looks like a real nyaa.si view page. Guards against
-/// the documented `url="Chihiro"` data-quality case and any future
-/// weirdness where the tracker field says Nyaa but the URL doesn't
-/// actually point there.
+/// True for a real Nyaa view page. SeaDex has entries whose tracker says
+/// Nyaa while the URL is something else (`url="Chihiro"`).
 fn looks_like_nyaa_url(url: &str) -> bool {
-    // A substring test passed `https://evil.example/?nyaa.si/view/1`, which
-    // the Nyaa client then fetched.
+    // Not a substring test: that passed `https://evil.example/?nyaa.si/view/1`.
     crate::services::nyaa::view_page_url(url).is_some()
 }
 
-/// Full usability gate. A torrent is usable by Ryokan iff:
-/// - `is_best == true` (SeaDex curation flag — non-best is NOT a fallback)
-/// - `tracker == "Nyaa"` (positive match, not `!= "AB"`, per plan §4.5)
-/// - URL looks like a real nyaa.si page (defensive against the
-///   `url="Chihiro"` case)
-/// - `info_hash` is a plausible hash (non-empty, not `"<redacted>"`)
-/// - [`is_unmuxed`] is false
+/// A torrent is usable when all hold:
+/// - `is_best` (a non-best torrent is not a fallback);
+/// - `tracker == "Nyaa"` (a positive match, so a new tracker is excluded);
+/// - the URL is a real Nyaa view page;
+/// - `info_hash` is a real hash (not empty, not `"<redacted>"`);
+/// - not [`is_unmuxed`].
 pub fn is_usable(torrent: &SeaDexTorrent, notes: &str) -> bool {
     if !torrent.is_best {
         return false;
@@ -495,26 +408,9 @@ pub fn is_usable(torrent: &SeaDexTorrent, notes: &str) -> bool {
 // Selection
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Pick the single best torrent from a SeaDex entry, applying the
-/// full V1 selection pipeline (plan §5.1):
-///
-/// 1. Keep only [`is_usable`] torrents.
-/// 2. If any have `dualAudio` diversity, filter by `prefer_subs`
-///    (`true` → keep `dualAudio=false`, else keep `dualAudio=true`).
-///    If the filter empties the pool, fall back to the pre-filter set
-///    so we still return *something* usable.
-/// 3. Tiebreak by file count descending (mega-packs win over patches /
-///    partial-series batches per plan §4.2).
-/// 4. Stable tiebreak by info_hash lexicographic so repeated lookups
-///    return the same pick.
-///
-/// Returns `None` if the entry has no usable torrent — caller should
-/// fall through to the regular Nyaa search.
-/// Return every usable "best" info hash for the entry as a lowercase
-/// set. Used by the auto-search scoring path to detect SeaDex candidates
-/// without having to re-run [`pick_best`] — multiple torrents can carry
-/// `isBest=true` (different group, different container, etc.), and the
-/// boost should apply to all of them.
+/// Every usable best info hash, lowercased. Several torrents can be
+/// `isBest` (different groups or containers) and the scoring boost applies
+/// to all of them.
 pub fn best_hashes(entry: &SeaDexEntry) -> std::collections::HashSet<String> {
     entry
         .torrents
@@ -524,6 +420,15 @@ pub fn best_hashes(entry: &SeaDexEntry) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// Pick one torrent from an entry:
+///
+/// 1. Keep only [`is_usable`] torrents.
+/// 2. When both dual-audio and subs-only are present, keep the kind
+///    `prefer_subs` asks for.
+/// 3. Most files wins (a full pack over patches), then the smaller info
+///    hash, so repeated lookups agree.
+///
+/// `None` when nothing is usable: the caller falls back to a Nyaa search.
 pub fn pick_best(entry: &SeaDexEntry, prefer_subs: bool) -> Option<&SeaDexTorrent> {
     let usable: Vec<&SeaDexTorrent> = entry
         .torrents
@@ -534,9 +439,7 @@ pub fn pick_best(entry: &SeaDexEntry, prefer_subs: bool) -> Option<&SeaDexTorren
         return None;
     }
 
-    // Dual-audio filter — only kicks in when the pool has diversity.
-    // If every usable torrent has the same dualAudio value, prefer_subs
-    // is a no-op.
+    // The dual-audio filter applies only when the pool has both kinds.
     let has_dub = usable.iter().any(|t| t.dual_audio);
     let has_sub = usable.iter().any(|t| !t.dual_audio);
     let filtered: Vec<&SeaDexTorrent> = if has_dub && has_sub {
@@ -550,16 +453,14 @@ pub fn pick_best(entry: &SeaDexEntry, prefer_subs: bool) -> Option<&SeaDexTorren
         usable.clone()
     };
 
-    // Defensive fallback: if the dual-audio filter emptied the pool
-    // (can't actually happen given the `has_dub && has_sub` guard, but
-    // belt-and-suspenders for future refactors), use the un-filtered set.
+    // Unreachable under the guard above, kept as a fallback.
     let pool: Vec<&SeaDexTorrent> = if filtered.is_empty() {
         usable
     } else {
         filtered
     };
 
-    // File-count descending, then info_hash ascending for stability.
+    // Most files wins, then the smaller info hash, for a stable pick.
     pool.into_iter().max_by(|a, b| {
         a.files
             .len()
@@ -572,19 +473,8 @@ pub fn pick_best(entry: &SeaDexEntry, prefer_subs: bool) -> Option<&SeaDexTorren
 // Magnet construction
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Synthesize a magnet URI from a SeaDex torrent record. All public
-/// `isBest=true` Nyaa entries in SeaDex carry a valid 40-char hex
-/// `infoHash` (verified in the plan's 2595-entry audit), so this never
-/// needs an HTTP round-trip.
-///
-/// The URI shape is:
-/// ```text
-/// magnet:?xt=urn:btih:<hash>&dn=<group>&tr=<tracker1>&tr=<tracker2>...
-/// ```
-///
-/// `dn` is a display hint for qBit's UI while metadata is being
-/// fetched; `tr[]` are the Nyaa public tracker set. Callers that only
-/// care about the hash can pass the URI to qBit unchanged.
+/// A magnet for a SeaDex torrent with the Nyaa tracker set. `dn` is the
+/// release group, a display hint while the client fetches metadata.
 pub fn to_magnet_uri(torrent: &SeaDexTorrent) -> String {
     let mut uri = format!("magnet:?xt=urn:btih:{}", torrent.info_hash);
     if !torrent.release_group.is_empty() {
@@ -598,10 +488,6 @@ pub fn to_magnet_uri(torrent: &SeaDexTorrent) -> String {
     uri
 }
 
-/// Return the torrent's Nyaa view URL for display / linking. Thin
-/// accessor kept in the public API so callers don't reach into the
-/// struct field directly — keeps the option open to normalize URLs
-/// (strip trailing slashes, canonicalize, etc.) later.
 pub fn to_nyaa_view_url(torrent: &SeaDexTorrent) -> &str {
     &torrent.url
 }
@@ -720,7 +606,7 @@ mod tests {
         assert!(entry.torrents.is_empty());
     }
 
-    // ── is_unmuxed — signal 1: notes keyword ─────────────────────────
+    // ── is_unmuxed, signal 1: notes keyword ─────────────────────────
 
     #[test]
     fn unmuxed_notes_keyword() {
@@ -735,14 +621,13 @@ mod tests {
         assert!(!is_unmuxed(&t, "Headpatter's normal BD encode, MTBB subs"));
     }
 
-    // ── is_unmuxed — signal 2: file-structure heuristic ─────────────
+    // ── is_unmuxed, signal 2: file-structure heuristic ─────────────
 
     #[test]
     fn unmuxed_by_audio_sidecar_pattern() {
         // JySzE Cowboy Bebop shape: 40 .mkv + 157 .mka.
         let mut files: Vec<(&str, i64)> = Vec::new();
         for i in 0..40 {
-            // Leak an owned name via Box::leak for the test helper.
             let name = Box::leak(format!("ep_{i}.mkv").into_boxed_str());
             files.push((name, 1));
         }
@@ -801,9 +686,8 @@ mod tests {
 
     #[test]
     fn sub_sidecar_with_audio_present_is_muxed() {
-        // If a release has .ass AND .mka, the .ass is probably a font
-        // attachment or a bonus sub — not a forced sidecar. Don't flag.
-        // (Well, we flag on audio-count alone in this case.)
+        // A `.ass` beside a `.mka` is not a sub sidecar; the audio rule alone
+        // flags this one.
         let files = vec![
             ("ep01.mkv", 1),
             ("ep01.mka", 1), // triggers audio sidecar rule
@@ -862,9 +746,7 @@ mod tests {
 
     #[test]
     fn usable_rejects_chihiro_literal_url() {
-        // alID=151126 data-quality case: tracker says something but URL
-        // is a literal non-URL string. Even if tracker were "Nyaa",
-        // looks_like_nyaa_url should kill it.
+        // alID=151126: the URL is not a URL at all.
         let t = torrent(
             "Chihiro",
             "Nyaa",
@@ -919,7 +801,6 @@ mod tests {
 
     #[test]
     fn pick_best_returns_none_when_all_filtered() {
-        // All AB — no Nyaa candidates.
         let mut a = nyaa_torrent("MTBB", &"a".repeat(40), false, 1);
         a.tracker = "AB".into();
         let entry = SeaDexEntry {
@@ -948,9 +829,7 @@ mod tests {
 
     #[test]
     fn pick_best_chainsaw_man_dual_audio_split() {
-        // alID=127230: Flugel dualAudio=true, Okay-Subs dualAudio=false.
-        // Both Nyaa, both muxed, both best. Filtering by prefer_subs
-        // picks exactly one.
+        // alID=127230: one dual-audio and one subs-only best.
         let flugel = nyaa_torrent("Flugel", &"b".repeat(40), true, 12);
         let okay = nyaa_torrent("Okay-Subs", &"a".repeat(40), false, 12);
         let entry = SeaDexEntry {
@@ -968,8 +847,7 @@ mod tests {
 
     #[test]
     fn pick_best_file_count_tiebreak_favors_mega_pack() {
-        // Pattern C from plan §4.2: JySzE 554-file mega-pack vs two
-        // 1-file patches. Prefer_subs is unused (all same dual_audio).
+        // A 554-file pack beats two 1-file patches.
         let mega = nyaa_torrent("JySzE-mega", &"f".repeat(40), false, 554);
         let patch1 = nyaa_torrent("JySzE-patch1", &"e".repeat(40), false, 1);
         let patch2 = nyaa_torrent("JySzE-patch2", &"d".repeat(40), false, 1);
@@ -986,10 +864,7 @@ mod tests {
 
     #[test]
     fn pick_best_equivalent_remuxes_stable_tiebreak() {
-        // Pattern A: BiRJU vs PMR — same file count, no dual-audio split.
-        // Stable pick is whichever info_hash sorts smaller (we pick the
-        // larger one for determinism; the exact order doesn't matter,
-        // just that it's consistent across calls).
+        // Same file count: the pick must be the same on every call.
         let a = nyaa_torrent("BiRJU", &"a".repeat(40), false, 12);
         let b = nyaa_torrent("PMR", &"b".repeat(40), false, 12);
         let entry = SeaDexEntry {
@@ -999,7 +874,6 @@ mod tests {
             incomplete: false,
             torrents: vec![a.clone(), b.clone()],
         };
-        // Whatever we pick, two back-to-back calls must agree.
         let p1 = pick_best(&entry, true).map(|t| t.release_group.clone());
         let p2 = pick_best(&entry, true).map(|t| t.release_group.clone());
         assert_eq!(p1, p2);
@@ -1009,13 +883,12 @@ mod tests {
     #[test]
     fn pick_best_skips_unmuxed_best_even_if_only_candidate() {
         let mut t = nyaa_torrent("Headpatter", &"a".repeat(40), false, 12);
-        // Inject an audio sidecar to trigger the heuristic.
         t.files.push(SeaDexFile {
             name: "bonus.mka".into(),
             length: 1,
         });
-        // Need audio_count >= video_count, which is already not the
-        // case here (12 vs 1). Use notes instead.
+        // One `.mka` against twelve videos doesn't trip the sidecar rule, so the
+        // notes flag it.
         let entry = SeaDexEntry {
             anilist_id: 20910,
             pocketbase_id: "x".into(),
@@ -1028,7 +901,7 @@ mod tests {
 
     #[test]
     fn pick_best_skips_dual_audio_filter_if_pool_is_uniform() {
-        // Two subs-only releases — prefer_subs has nothing to filter.
+        // Two subs-only releases: prefer_subs has nothing to filter.
         let a = nyaa_torrent("Group1", &"a".repeat(40), false, 12);
         let b = nyaa_torrent("Group2", &"b".repeat(40), false, 10);
         let entry = SeaDexEntry {
@@ -1038,8 +911,7 @@ mod tests {
             incomplete: false,
             torrents: vec![a, b],
         };
-        // prefer_subs=false (wants dub) — but nothing has dub, so we
-        // fall back to file-count tiebreak on the whole set.
+        // Wants dub, none has it: file count decides.
         let pick = pick_best(&entry, false).unwrap();
         assert_eq!(pick.release_group, "Group1"); // more files
     }

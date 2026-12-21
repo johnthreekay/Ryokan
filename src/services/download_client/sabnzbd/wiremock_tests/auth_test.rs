@@ -1,9 +1,5 @@
-//! `SabClient::test()` — version-probe / connectivity. SAB has no
-//! login handshake; auth is `?apikey=…` on every call. This file
-//! covers the version-probe shape, error surfacing for HTTP failures,
-//! and the SAB-specific "API key invalid" error envelope (returned
-//! as 200 with a JSON error body, not 401, which is the most-likely
-//! footgun for a fresh integration).
+//! `SabClient::test()`: the version probe, HTTP and parse errors, the
+//! `apikey` on every call, and a 403 from the keyed queue probe.
 
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
@@ -13,15 +9,8 @@ use crate::services::download_client::DownloadClient;
 
 #[tokio::test]
 async fn test_returns_version_string_on_success() {
-    // `test()` is now a three-step probe — `mode=version` (public)
-    // for the version string, `mode=queue` (auth-required) so a
-    // missing/invalid API key surfaces at config time instead of
-    // silently passing the public-endpoint check and then failing
-    // every grab with HTTP 403, and `mode=get_cats` for the category
-    // auto-create check. The `get_cats` mock here returns the fixture
-    // category as already-present so `ensure_category` is a no-op
-    // (no `set_config` mock needed) and `test()` returns just the
-    // version string.
+    // `test()` asks `version`, `queue` (needs the key) and `get_cats`.
+    // The category already exists, so the answer is the bare version.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -74,11 +63,7 @@ async fn test_returns_http_error_when_server_500s() {
 
 #[tokio::test]
 async fn test_returns_parse_error_when_body_is_not_version_json() {
-    // SAB's `?mode=version` expected to return `{"version": "X.Y.Z"}`.
-    // Anything else is a misconfigured proxy / wrong-port footgun;
-    // the parse error should surface with a clear "version parse
-    // failed" prefix so the user can distinguish "I'm pointing at
-    // the wrong service" from "credentials are wrong."
+    // Not `{"version": ...}`: probably the wrong service at this URL.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -96,13 +81,8 @@ async fn test_returns_parse_error_when_body_is_not_version_json() {
 
 #[tokio::test]
 async fn test_sends_apikey_query_param() {
-    // Auth-by-query param is the load-bearing SAB convention. If a
-    // refactor accidentally drops the `apikey=` from the test() call
-    // path, SAB's response shape varies by version (some return 200
-    // with `{"error":"API Key Required"}`, others 403); either way
-    // the connectivity probe would silently break. Pin the query
-    // shape here so a regression triggers the wiremock no-match
-    // panic on this test specifically.
+    // Without `apikey` SAB answers 200 with `{"error":"API Key
+    // Required"}` or a 403, depending on version.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -113,8 +93,6 @@ async fn test_sends_apikey_query_param() {
         })))
         .mount(&server)
         .await;
-    // Auth probe needs the same key — pin every call to verify the
-    // apikey query param threads through every step of `test()`.
     Mock::given(method("GET"))
         .and(path("/api"))
         .and(query_param("mode", "queue"))
@@ -124,9 +102,6 @@ async fn test_sends_apikey_query_param() {
         )
         .mount(&server)
         .await;
-    // Category auto-create probe: returns the configured category
-    // as already-present so ensure_category short-circuits without
-    // needing a set_config mock.
     Mock::given(method("GET"))
         .and(path("/api"))
         .and(query_param("mode", "get_cats"))
@@ -143,14 +118,8 @@ async fn test_sends_apikey_query_param() {
         .expect("apikey query param must be sent on every request");
 }
 
-/// New regression test: when SAB's queue probe returns 403, the
-/// error must call out the API key specifically so the user knows
-/// what to fix. The prior `test()` shape only probed `mode=version`
-/// (public endpoint) and silently passed even with a missing/wrong
-/// key — the resulting `Grab failed for episode N: SAB add returned
-/// HTTP 403 Forbidden` toast on first grab was the actionable
-/// symptom. This test pins the diagnostic message at the SAB
-/// trait-impl boundary.
+/// `mode=version` needs no key, so a bad key shows only on the queue
+/// probe; the error must name the API key.
 #[tokio::test]
 async fn test_returns_api_key_error_when_queue_probe_returns_403() {
     let (server, client) = new_fixture().await;

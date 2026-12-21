@@ -1,14 +1,10 @@
 //! Wiremock coverage for `services::kitsu`'s episode-title fallback,
-//! pointed at by `RYOKAN_KITSU_API_BASE`. Same env-var serializer
-//! pattern as `tests/jikan_e2e.rs`: this crate is its own process, and
-//! tests inside it share `ENV_LOCK`.
+//! pointed at by `RYOKAN_KITSU_API_BASE`. Tests hold `ENV_LOCK`.
 //!
-//! Issue #235 is the reason this file exists. Kitsu's text search does
-//! not surface its NSFW entries, so the title fuzz for "Dropout" (MAL
-//! 31886) picked "Gabriel DropOut Specials" and that show's episode
-//! titles were stamped onto the series. The fallback now resolves by
-//! MAL id through `/mappings` and never by title: no MAL id, no Kitsu
-//! episode titles.
+//! The fallback resolves by MAL id through `/mappings`, never by title:
+//! Kitsu's text search hides NSFW entries, so a title match can pick
+//! another show (MAL 31886 "Dropout" matched "Gabriel DropOut Specials").
+//! No MAL id, no Kitsu episode titles.
 
 use ryokan::services::kitsu;
 use ryokan::test_support::in_memory_pool;
@@ -58,9 +54,8 @@ fn episodes_response(prefix: &str) -> serde_json::Value {
     })
 }
 
-/// A title search that returns a *different* show which the scorer
-/// would love: same episode count, title contained, adjacent year.
-/// Mirrors the real "Gabriel DropOut Specials" result set.
+/// A title search returning a different show that a title scorer would
+/// take: same episode count, title contained, adjacent year.
 async fn mount_tempting_title_search(mock: &MockServer, expect: u64) {
     Mock::given(method("GET"))
         .and(path("/anime"))
@@ -183,9 +178,8 @@ async fn no_mapping_is_remembered_so_the_next_lookup_sends_nothing() {
 
 #[tokio::test]
 async fn a_failed_mapping_lookup_is_not_remembered_and_is_asked_again() {
-    // #235: a failure is never recorded as "nothing there". The 503 is
-    // not cached, the next call asks again and finds the mapping, and
-    // that answer is then remembered.
+    // A failure is never recorded as "nothing there": the 503 is not
+    // cached, and the next call finds the mapping and remembers it.
     let _gate = ENV_LOCK.lock().await;
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
@@ -234,10 +228,8 @@ async fn a_failed_mapping_lookup_is_not_remembered_and_is_asked_again() {
 
 #[tokio::test]
 async fn a_200_that_is_not_a_mappings_answer_is_not_remembered_as_no_mapping() {
-    // `{}` and an `errors` object carry no `data` list: Kitsu did not
-    // say there is no mapping, so neither is kept for three days as
-    // one. Each call below asks again until a real answer comes (an
-    // empty `data` list), and that one is remembered.
+    // `{}` and an `errors` object carry no `data` list, so neither is
+    // kept as "no mapping". Only an empty `data` list is remembered.
     let _gate = ENV_LOCK.lock().await;
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
@@ -310,10 +302,8 @@ async fn episode_fallback_with_a_failed_mapping_lookup_returns_nothing() {
 
 #[tokio::test]
 async fn episode_fallback_without_a_mal_id_returns_nothing_and_never_searches() {
-    // Kitsu's role is the outage fallback for MAL, and a title guess is
-    // the one thing it must not do: with no MAL id there is no identity
-    // to resolve, so there are no Kitsu episode titles. The tempting
-    // search result stays unrequested.
+    // No MAL id, no identity to resolve: the tempting title search is
+    // never requested.
     let _gate = ENV_LOCK.lock().await;
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
@@ -407,7 +397,7 @@ async fn mount_mapping(mock: &MockServer, mal_id: &str, kitsu_id: &str) {
 #[tokio::test]
 async fn kitsus_own_airdate_key_gives_the_air_date() {
     // Kitsu's episode attribute is `airdate`, all lowercase. Read as
-    // `airDate` only, every Kitsu episode was stored unaired ('-').
+    // `airDate`, every episode is stored unaired ('-').
     let _gate = ENV_LOCK.lock().await;
     let mock = MockServer::start().await;
     mount_mapping(&mock, "31892", "11521").await;
@@ -450,9 +440,8 @@ async fn kitsus_own_airdate_key_gives_the_air_date() {
 
 #[tokio::test]
 async fn a_failed_episode_page_is_not_cached_and_is_asked_again() {
-    // The first page failing used to store the 7-day empty sentinel,
-    // which the manual rebuild cannot clear. Now nothing is written and
-    // the next call asks again.
+    // A failed first page writes nothing (not the 7-day empty sentinel,
+    // which the manual rebuild cannot clear), so the next call asks again.
     let _gate = ENV_LOCK.lock().await;
     let mock = MockServer::start().await;
     mount_mapping(&mock, "31893", "11522").await;

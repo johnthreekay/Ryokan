@@ -1,15 +1,12 @@
-// Add / remove series — the flows hit when an untracked series page
-// renders (Add Series button) or when an already-tracked series's
-// Remove Series button is clicked. The remove path opens a custom
-// confirmation modal (rather than the generic ryokanConfirm) because
-// it needs to surface concrete stakes — folder path, file count,
-// total bytes — that the generic confirm primitive can't represent.
+// Add and remove from the series page. Remove has its own dialog, not
+// ryokanConfirm, because it shows the folder, file count and size at
+// stake.
 
 function addSeries() {
     const btn = document.getElementById('btn-track');
     setBusyButton(btn, true, 'Adding…');
-    // Only the page that asked is loaded again: by then another may be
-    // showing, and a reload there would drop what is typed in it.
+    // Reload only the page that asked: another may be showing by then,
+    // with something typed in it.
     const page = seriesPage();
     const showAsAdded = () => {
         if (seriesPage() === page) location.reload();
@@ -63,15 +60,10 @@ function addSeries() {
 }
 
 function removeSeries(dbId) {
-    // Open the dedicated destructive modal. This is a one-off rather than
-    // a ryokanConfirm call because library-remove needs to render concrete
-    // stakes (path, file count, size) that the generic confirm primitive
-    // can't represent. See the #remove-series-modal block above.
     const cancelBtn = document.getElementById('remove-series-cancel');
     const confirmBtn = document.getElementById('remove-series-confirm');
-    // A fresh open starts with both boxes unticked; a tick from a
-    // dialog that was cancelled must not carry over. Unticked, the
-    // files stay, as in Sonarr and the library's bulk delete.
+    // Each open starts unticked (files stay, as in Sonarr and the
+    // library's bulk delete).
     const excludeBox = document.getElementById('remove-series-exclude');
     if (excludeBox) excludeBox.checked = false;
     const filesBox = document.getElementById('remove-series-files');
@@ -81,9 +73,8 @@ function removeSeries(dbId) {
     }
     syncRemoveSeriesChoice();
 
-    // Cancel, the X, Escape and a click outside are the dialog
-    // controller's (base.js). Assigned, not added, so opening it twice
-    // leaves one handler.
+    // Closing is base.js's. Assigned, not added, so reopening leaves one
+    // handler.
     if (confirmBtn) {
         confirmBtn.onclick = function () {
             window.ryokanModal.close('remove-series-modal');
@@ -91,13 +82,12 @@ function removeSeries(dbId) {
         };
     }
     window.ryokanModal.open('remove-series-modal');
-    // Focus Cancel by default so a stray Enter keypress can't
-    // surprise-trigger the destructive action.
+    // Focus Cancel so a stray Enter can't trigger the destructive action.
     setTimeout(function() { if (cancelBtn) cancelBtn.focus(); }, 10);
 }
 
-// What deleting the files means is shown while the box is ticked, and
-// the button says which of the two it will do.
+// Show what deleting files means while the box is ticked, and name the
+// action on the button.
 function syncRemoveSeriesChoice() {
     const files = !!(document.getElementById('remove-series-files') || {}).checked;
     const detail = document.getElementById('remove-series-files-detail');
@@ -121,10 +111,8 @@ function performRemoveSeries(dbId) {
         })
     })
     .then(async r => {
-        // Backend always replies with JSON now — success body is the
-        // cleanup summary, error body is {ok:false, stage, message}.
-        // Best-effort parse so a malformed body still shows *something*
-        // useful instead of silently collapsing to a generic 'Error'.
+        // JSON either way: the cleanup summary, or {ok:false, stage,
+        // message}. A malformed body still yields a message.
         let data = {};
         try { data = await r.json(); } catch (_) {}
         if (!r.ok) {
@@ -134,13 +122,10 @@ function performRemoveSeries(dbId) {
         return data;
     })
     .then(data => {
-        // The series is gone either way; what the cleanup left behind
-        // is said on the library page this navigates to (one queued
-        // toast, since the queue holds one). A folder another series
-        // also uses is kept with its files. A folder that could not be
-        // deleted (permissions, an unreachable media root) or a
-        // download the client would not drop used to pass without a
-        // word, leaving orphans nothing pointed at.
+        // The series is gone either way. What the cleanup left behind (a
+        // folder shared with another series, a folder that couldn't be
+        // deleted, a download the client wouldn't drop) is toasted on the
+        // library page (one queued toast, as the queue holds one).
         const leftovers = [];
         const folderFailed = !!data && (data.folder === 'error' || data.folder === 'refused');
         if (data && data.folder === 'shared') {
@@ -163,26 +148,13 @@ function performRemoveSeries(dbId) {
                 sticky: !kept,
             });
         }
-        // `replace` rather than `href = '/'` because:
-        //   * The series we just removed has its detail URL
-        //     (`/series/<id>`) at the top of history; leaving it
-        //     there means a stray Back press lands on a 404.
-        //   * `replace` does not interact with bfcache the way an
-        //     assignment can — the destination is a fresh load,
-        //     never a snapshot of the pre-delete library.
-        // The reported 2026-05-02 symptom of "removed series didn't
-        // disappear from /" matched a forward-cache restore: the
-        // browser served a snapshot of `/` from before the delete
-        // because we'd visited `/` earlier in the session and the
-        // navigation looked snapshot-able to the bfcache heuristic.
+        // `replace`: the removed series' URL leaves history (a stray Back
+        // would 404), and the library is a fresh load rather than a
+        // back-forward cache snapshot from before the delete.
         window.location.replace('/');
     })
     .catch(err => {
-        // Surface the real reason instead of the old generic 'Error'
-        // button state — this was the bug where rss_seen's missing
-        // ON DELETE CASCADE silently blocked every remove with
-        // "FOREIGN KEY constraint failed" and the user had no way to
-        // see it without devtools.
+        // Show the real reason.
         window.ryokanAlert({
             title: 'Remove failed',
             body: err && err.message ? err.message : 'unknown error',
@@ -191,19 +163,14 @@ function performRemoveSeries(dbId) {
     });
 }
 
-// Refresh and scan (the toolbar's first button): this series' metadata
-// and air dates fetched again and the classify scan started, then a
-// reload so the page shows what came back. The toast outlives the reload (live
-// toasts are restored on a full load), so the result is read on the
-// refreshed page. A failure keeps the page as it is: there is nothing
-// new to show, and the message says why.
-// Whether the page on screen is still the series page for this library
-// id (`#series-data` carries it; see series_helpers.js).
+// Whether the page on screen is still this library id's series page.
 function seriesPageShowing(dbId) {
     const data = document.getElementById('series-data');
     return !!data && String(data.dataset.dbId || '') === String(dbId);
 }
 
+// Refresh and scan: refetch metadata and air dates, start the classify
+// scan, then reload. A failure leaves the page as it is.
 function refreshAndScanSeries(btn) {
     if (!SD.dbId || (btn && btn.disabled)) return;
     const refreshedId = SD.dbId;
@@ -222,7 +189,7 @@ function refreshAndScanSeries(btn) {
         body: new URLSearchParams({ series_id: SD.dbId }),
     })
     .then(async r => {
-        // Success is JSON, a failure is the handler's plain-text reason.
+        // Success is JSON; a failure is the handler's plain-text reason.
         if (!r.ok) throw new Error((await r.text()) || 'Refresh failed');
         return r.json().catch(() => ({}));
     })
@@ -232,11 +199,8 @@ function refreshAndScanSeries(btn) {
             title: 'Series refreshed',
             body: 'Metadata and air dates updated. Files with no quality tag yet are being classified in the background.',
         });
-        // Reload to show what came back, but only this series' own
-        // page: the request can take a while, and by now the user may
-        // be somewhere else (a boosted navigation does not cancel a
-        // fetch). Reloading that page would throw away whatever they
-        // were doing there.
+        // Reload only this series' page (a boosted navigation doesn't
+        // cancel the fetch); the toast is restored after the reload.
         if (seriesPageShowing(refreshedId)) {
             window.location.reload();
         } else {

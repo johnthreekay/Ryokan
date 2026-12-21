@@ -33,10 +33,8 @@ pub(super) enum Hashless {
 /// never for a usenet client, where a fetch can count against an
 /// indexer's daily limit).
 ///
-/// The name alone used to decide both ways. A miss marked the grab
-/// removed while its torrent, named after its file, went on
-/// downloading; and a hit took the download of another grab of the
-/// same title.
+/// A name miss proves nothing (a client names a torrent after its own
+/// metadata), and a name shared by two downloads picks neither.
 pub(super) async fn look_for(
     state: &AppState,
     grab: &GrabbedTorrent,

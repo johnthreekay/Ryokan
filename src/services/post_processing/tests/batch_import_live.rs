@@ -1,25 +1,6 @@
-//! Live end-to-end batch-import proof for the PR #198 guards. Unlike
-//! the `run_once.rs` fan-out tests (which stop short of
-//! `import_torrent`), these drive the FULL import path — readiness
-//! gate → batch preflight → import loop → real `do_file_op` calls on
-//! a real temp filesystem — with only the download client mocked.
-//!
-//! Guards under proof:
-//!   1. Unparseable extras (NCOP/NCED) are skipped while the
-//!      parseable episodes import, including a dot-delimited name
-//!      whose `H.264` token must not mis-parse as episode 264.
-//!   2. Two files resolving to one destination slot fail the whole
-//!      grab before any mutation (nothing lands in the library,
-//!      sources untouched).
-//!   3. An incomplete wanted video holds the entire batch in
-//!      `pending` (readiness gate) rather than importing a subset.
-//!   4. `E05` + `E05v2` in one pack imports the v2 and skips the v1
-//!      (issue #204).
-//!   5. PV / bare-SP / recap extras from the pinned corpus packs are
-//!      skipped instead of colliding with real slots (issue #203).
-//!   6. An upgrade lands the new file before the old one is retired,
-//!      so a failed placement leaves the library and the old grab
-//!      untouched (issue #202).
+//! Batch imports end to end: readiness, preflight, the import loop and
+//! real file ops on a temp filesystem, with only the download client
+//! mocked.
 
 use crate::models::grabbed_torrents;
 use crate::services::download_client::{
@@ -36,14 +17,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::POST_PROC_TEST_SERIALIZER;
 
-/// Minimal mock: one canned complete torrent plus a canned file list.
-/// Everything else is inert. `save_path` points at a real temp dir the
-/// test populated, so `import_torrent` walks and moves real files.
+/// One canned complete torrent and file list, saved in a real temp dir.
 struct BatchClient {
     torrent: DownloadItem,
     files: Vec<DownloadFile>,
-    /// `delete` calls seen, so an upgrade test can assert the old
-    /// torrent left the client (or, on a failed placement, did not).
+    /// `delete` calls seen.
     deleted: AtomicUsize,
 }
 
@@ -128,8 +106,8 @@ fn complete_file(name: &str) -> DownloadFile {
     }
 }
 
-/// Fresh per-test temp tree: `<tmp>/ryokan-live-<tag>-<pid>/{downloads,media}`.
-/// Any stale tree from a crashed prior run is cleared first.
+/// Fresh per-test tree `<tmp>/ryokan-live-<tag>-<pid>/{downloads,media}`,
+/// cleared of any crashed run's leftovers first.
 fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = std::env::temp_dir().join(format!("ryokan-live-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -186,10 +164,9 @@ async fn live_batch_import_skips_extras_and_imports_episodes() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("extras");
 
-    // Real files on disk, shapes lifted from the scraped Nyaa corpus:
-    // three dash-form episodes, one dot-form episode whose `H.264`
-    // token must not mis-parse as E264, and two NC extras that parse
-    // to `None` by design.
+    // Corpus shapes: three dash-form episodes, one dot-form episode whose
+    // `H.264` must not read as E264, and two NC extras that parse to
+    // `None`.
     let names = [
         "[Moozzi2] Anne of Green Gables - 01 (BD 1440x1080 x.265 Flac).mkv",
         "[Moozzi2] Anne of Green Gables - 02 (BD 1440x1080 x.265 Flac).mkv",
@@ -208,7 +185,7 @@ async fn live_batch_import_skips_extras_and_imports_episodes() {
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "livehash-extras",
-        "[Moozzi2] Anne of Green Gables (TV + SP)",
+        "[Moozzi2] Akage no Anne | Anne of Green Gables (TV + SP) [BDRip 1440x1080 x265 FLAC]",
         series_id,
         &[1, 2, 3, 4],
         true,
@@ -248,8 +225,8 @@ async fn live_batch_import_prefers_highest_version_in_slot() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("version");
 
-    // `05` and `05v2` both resolve to episode 5 (issue #204): the v2
-    // lands, the v1 is skipped, and the unambiguous E06 imports.
+    // `05` and `05v2` both resolve to episode 5: the v2 lands, the v1 is
+    // skipped, and E06 imports.
     let names = [
         ("Show - 05 (720p).mkv", b"v1 bytes".as_slice()),
         ("Show - 05v2 (1080p).mkv", b"v2 bytes".as_slice()),
@@ -316,9 +293,8 @@ async fn live_batch_import_fails_closed_on_slot_collision() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("collision");
 
-    // Two unversioned files resolve to episode 5 — a true duplicate
-    // (or a mis-parse), so the whole grab must fail before ANY
-    // mutation, including the unambiguous E06.
+    // Two unversioned files resolve to episode 5: the whole grab fails
+    // before any change, E06 included.
     let names = [
         "Show - 05 (720p).mkv",
         "Show - 05 (1080p).mkv",
@@ -371,15 +347,14 @@ async fn live_batch_import_skips_corpus_pack_extras() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("corpus-extras");
 
-    // Issue #203: the Erai-raws 86 pack's `SP` and `07_5` recap and
-    // Moozzi2's `PV` files used to collide with E02 / E07 / E01 and
-    // fail the whole pack closed. Now they are skipped and logged.
+    // The Erai-raws 86 pack's `SP` and `07_5` recap and Moozzi2's `PV`
+    // files are skipped, not read as E02 / E07 / E01.
     let names = [
         "[Erai-raws] 86 Eighty-Six Part 2 - 02 [480p][Multiple Subtitle][2E7DEB0E].mkv",
         "[Erai-raws] 86 Eighty-Six Part 2 - 07 [480p][Multiple Subtitle][E9DFD7E8].mkv",
         "[Erai-raws] 86 Eighty-Six Part 2 - 07_5 [480p][Multiple Subtitle][3CC7C577].mkv",
         "[Erai-raws] 86 Eighty-Six Part 2 - SP [480p][Multiple Subtitle][FDBE49E5].mkv",
-        "[Erai-raws] 86 Eighty-Six Part 2 - Character PV 1 [480p][ABCDEF01].mkv",
+        "[Group] 86 Eighty-Six Part 2 - Character PV 1 [480p][ABCDEF01].mkv",
     ];
     for name in &names {
         std::fs::write(downloads.join(name), b"fake video bytes").expect("write source file");
@@ -391,7 +366,7 @@ async fn live_batch_import_skips_corpus_pack_extras() {
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "livehash-corpus-extras",
-        "[Erai-raws] 86 Eighty-Six Part 2 - 01 ~ 12 [480p][BATCH]",
+        "[Erai-raws] 86 Eighty-Six Part 2 - 01 ~ 12 [480p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
         series_id,
         &[2, 7],
         true,
@@ -421,9 +396,8 @@ async fn live_batch_import_skips_corpus_pack_extras() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Library state for an upgrade test: `<media>/Show/Season 01/Show -
-/// S01E05.mkv` holding `old bytes`, backed by an imported grab row for
-/// episode 5 so `find_imported_for_episode` sees a real predecessor.
+/// `<media>/Show/Season 01/Show - S01E05.mkv` holding `old bytes`, with
+/// an imported grab row for episode 5 as its predecessor.
 async fn seed_imported_e05(db: &sqlx::SqlitePool, media: &Path, series_id: i64) -> (PathBuf, i64) {
     let season_dir = media.join("Show").join("Season 01");
     std::fs::create_dir_all(&season_dir).expect("create season dir");
@@ -454,10 +428,8 @@ async fn live_upgrade_keeps_old_file_when_placement_fails() {
     let series_id = seed_series(&db, 9007, "Show").await;
     let (dest, old_grab_id) = seed_imported_e05(&db, &media, series_id).await;
 
-    // Block the staging path with a directory so the placement fails
-    // (hardlink returns EEXIST, the copy fallback EISDIR) before the
-    // old file is touched. Issue #202: the pre-fix order had already
-    // deleted the old file and the old torrent by this point.
+    // A directory at the staging path makes the placement fail before
+    // the old file or torrent is touched.
     std::fs::create_dir_all(post_processing::staging_path(&dest)).expect("block staging path");
 
     std::fs::write(downloads.join("Show - 05v2 (1080p).mkv"), b"new bytes").expect("write source");
@@ -562,9 +534,8 @@ async fn live_upgrade_swaps_new_file_in_after_placement() {
 
 #[tokio::test]
 async fn live_upgrade_retires_a_strm_stub() {
-    // Issue #287: the scan counts a `.strm` as the episode's file, so an
-    // upgrade retires it like a video rather than leaving two files on
-    // one episode.
+    // A `.strm` is the episode's file, so an upgrade retires it like a
+    // video.
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("upgrade-strm");
 
@@ -636,7 +607,7 @@ async fn live_batch_import_waits_for_incomplete_wanted_video() {
     .unwrap()
     .unwrap();
 
-    // E02 is wanted but only half done — the whole batch must wait.
+    // E02 is wanted but half done: the whole batch waits.
     let mut files: Vec<DownloadFile> = names.iter().map(|n| complete_file(n)).collect();
     files[1].progress = 0.5;
 
@@ -658,14 +629,14 @@ async fn live_batch_import_waits_for_incomplete_wanted_video() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// ── Naming templates (issue #124) ───────────────────────────────────
+// ── Naming templates ────────────────────────────────────────────────
 
 #[tokio::test]
 async fn live_import_names_files_from_the_templates() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("naming");
 
-    let name = "[SubsPlease] Show - 05 (1080p WEB-DL) [ABCD1234].mkv";
+    let name = "[Group] Show - 05 (1080p WEB-DL) [ABCD1234].mkv";
     std::fs::write(downloads.join(name), b"bytes").expect("write source");
 
     let db = in_memory_pool().await;
@@ -697,12 +668,12 @@ async fn live_import_names_files_from_the_templates() {
     assert!(season_dir.is_dir(), "season folder follows its template");
     assert_eq!(
         collect_files(&media, "mkv"),
-        vec!["[SubsPlease] Show - 05 [1080p WEB-DL].mkv".to_string()],
+        vec!["[Group] Show - 05 [1080p WEB-DL].mkv".to_string()],
         "group and quality tokens read the filename when no tag row exists"
     );
     assert!(
         season_dir
-            .join("[SubsPlease] Show - 05 [1080p WEB-DL].nfo")
+            .join("[Group] Show - 05 [1080p WEB-DL].nfo")
             .is_file(),
         "the NFO shares the rendered stem"
     );
@@ -719,9 +690,7 @@ async fn live_upgrade_finds_the_old_file_named_under_another_template() {
     let db = in_memory_pool().await;
     seed_config(&db, &media).await;
     let series_id = seed_series(&db, 9010, "Show").await;
-    // The library holds E05 under an older, dash-style template. The
-    // default template now names it `Show - S01E05.mkv`; the existing
-    // file must still be recognized as the slot's occupant.
+    // E05 under an older dash-style name is still the slot's occupant.
     let season_dir = media.join("Show").join("Season 01");
     std::fs::create_dir_all(&season_dir).expect("season dir");
     let old = season_dir.join("[Old] Show - 05 [720p].mkv");

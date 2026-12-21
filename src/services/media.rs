@@ -10,8 +10,8 @@ pub use crate::services::release_title::file_mode::{
     parse_file_path_for, parse_release_revision, parse_release_version, path_names_extras,
 };
 
-/// Sanitize a string for use as a folder name on disk.
-/// Replaces filesystem-unsafe characters and trims leading/trailing dots and whitespace.
+/// A string made safe as a folder name: unsafe characters replaced, leading
+/// and trailing dots and whitespace trimmed.
 pub fn sanitize_folder_name(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -20,35 +20,30 @@ pub fn sanitize_folder_name(s: &str) -> String {
             c => c,
         })
         .collect::<String>()
-        // Dots and whitespace in one pass: trimming dots first and
-        // whitespace second turned " .. " into "..", a provider title
-        // that named the media root's parent as a series folder.
+        // Dots and whitespace in one pass: trimming them in turn leaves
+        // " .. " as "..", the media root's parent.
         .trim_matches(|c: char| c == '.' || c.is_whitespace())
         .to_string()
 }
 
 /// Longest release title Ryokan accepts from an indexer, a feed or an
-/// autobrr push; longer ones are dropped (or refused) where they enter.
-/// Real titles stay under 300 bytes, and a megabyte "title" only exists
-/// to stress the parsers behind it.
+/// autobrr push; longer ones are dropped where they enter. Real titles
+/// stay under 300 bytes.
 pub(crate) const MAX_RELEASE_TITLE_BYTES: usize = 1024;
 
 /// Whether a stored `series.folder_name` can be joined onto the media
-/// root: one non-empty path component that isn't `.` or `..`. A folder
-/// name of `.` is the media root itself: its scan reads every series'
-/// files as its own, and removing the series with files would recycle
-/// or delete the whole library. New names can't come out that way
-/// ([`sanitize_folder_name`]), but a row written before that fix can.
+/// root: one non-empty component that isn't `.` or `..`. A `.` folder is
+/// the media root itself, whose scan claims every series' files and
+/// whose removal would recycle the whole library. [`sanitize_folder_name`]
+/// can't produce one, but an old row can hold one.
 pub fn usable_folder_name(name: &str) -> bool {
     let name = name.trim();
     !name.is_empty() && !name.chars().all(|c| c == '.') && !name.contains(['/', '\\', '\0'])
 }
 
-/// A file found on disk that represents an episode, or several (issue
-/// #246): `episode_number` is the first episode the file holds and
-/// `episode_last` the last, equal for the ordinary one-episode file.
-/// Consumers that build a "have" set walk [`EpisodeFile::episodes`] so a
-/// `S01E05-E06` file counts for both slots.
+/// A file on disk holding one episode or several: `episode_number` is the
+/// first, `episode_last` the last. A have-set walks
+/// [`EpisodeFile::episodes`], so `S01E05-E06` counts for both.
 #[derive(Debug, Clone, Serialize)]
 pub struct EpisodeFile {
     pub filename: String,
@@ -58,16 +53,14 @@ pub struct EpisodeFile {
     pub quality: String,
     pub size_bytes: u64,
     pub size_display: String,
-    /// File modification time as Unix seconds, when the scan could
-    /// stat it. The upgrade policy's RSS revision window reads it as
-    /// the file's age (a hardlinked import keeps the download's
-    /// mtime, a copy gets the import's; both are "when it arrived").
+    /// Modification time as Unix seconds, when the scan stat'ed the file.
+    /// The upgrade policy's RSS revision window reads it as the file's
+    /// age.
     pub modified_secs: Option<i64>,
-    /// The file sits in the Specials folder or is numbered `S00Exx`:
-    /// kept out of the have-sets, since its number is not an episode of
-    /// the series. Decided by place and season only, never by a name
-    /// marker, so an OVA-format series whose files say `OVA 01` keeps
-    /// every one of them. `scan_series_folder` drops these;
+    /// The file is in a Specials folder or numbered `S00Exx`, so its
+    /// number is no episode of the series. Decided by place and season
+    /// only, never a name marker: an OVA-format series' `OVA 01` files are
+    /// its episodes. `scan_series_folder` drops these;
     /// `scan_series_folder_split` lists them.
     pub is_special: bool,
 }
@@ -99,12 +92,9 @@ impl EpisodeFile {
     }
 }
 
-/// Scan a series folder for video files and parse episode info from
-/// filenames. The recursive `std::fs::read_dir` walk runs inside
-/// `spawn_blocking` so a deep multi-season tree on a slow / network-
-/// mounted media root can't stall a Tokio worker — Sonarr/Radarr poll
-/// the compat handlers aggressively and the RSS/upgrade/post-processing
-/// background tasks share the same runtime.
+/// The episode files in a series folder, specials left out. The walk runs
+/// in `spawn_blocking`: a deep tree on a network mount must not stall a
+/// runtime worker.
 pub async fn scan_series_folder(media_root: &str, folder_name: &str) -> Vec<EpisodeFile> {
     if media_root.is_empty() || folder_name.is_empty() {
         return Vec::new();
@@ -117,17 +107,11 @@ pub async fn scan_series_folder(media_root: &str, folder_name: &str) -> Vec<Epis
         .unwrap_or_default()
 }
 
-/// Batch variant of `scan_series_folder` for the library index's
-/// per-card completeness bars: one `spawn_blocking` hop for the whole
-/// library instead of one per series. Each entry is (series_id,
-/// folder_name); the result maps series_id to that folder's files.
-/// A readdir per series is cheap (single-digit ms for a whole
-/// library on local disk), but N spawn_blocking hops wouldn't be.
+/// Batch variant of `scan_series_folder`: one `spawn_blocking` hop for
+/// many `(series_id, folder_name)` pairs, mapping each id to its files.
 ///
-/// Names only: no file is stat'ed, so every `size_bytes` is 0,
-/// `modified_secs` `None` and `size_display` shows no size. Its callers
-/// (the library index, Wanted, the calendar) read the file name,
-/// episodes, season and quality, never a size or a date.
+/// Names only: no file is stat'ed, so `size_bytes` is 0, `modified_secs`
+/// `None` and `size_display` empty. Callers must not read size or date.
 pub async fn scan_series_folders_batch(
     media_root: &str,
     folders: Vec<(i64, String)>,
@@ -150,9 +134,9 @@ fn scan_series_folder_blocking(media_root: &str, folder_name: &str) -> Vec<Episo
     scan_series_folder_split(media_root, folder_name).0
 }
 
-/// Every video in a series folder: `(episodes, specials)`. Specials
-/// (`S00Exx`, anything under `Specials/`) are listed apart so no
-/// have-set counts an OVA's `01` as episode 1.
+/// Every episode file in a series folder: `(episodes, specials)`. Specials
+/// (`S00Exx`, anything under `Specials/`) are apart so no have-set counts
+/// an OVA's `01` as episode 1.
 pub fn scan_series_folder_split(
     media_root: &str,
     folder_name: &str,
@@ -188,7 +172,6 @@ fn scan_split(
     let (specials, mut files): (Vec<EpisodeFile>, Vec<EpisodeFile>) =
         files.into_iter().partition(|f| f.is_special);
 
-    // Sort by season then episode number.
     files.sort_by(|a, b| {
         a.season_number
             .unwrap_or(0)
@@ -246,12 +229,11 @@ fn dir_key(dir: &Path, _meta: &std::fs::Metadata) -> Option<DirKey> {
     dir.canonicalize().ok()
 }
 
-/// The folder a scan is reading, as its files see it: its path below
-/// the series folder (`/`-joined, empty at the series folder itself),
-/// and whether it is or sits in an extras or a specials folder, both
-/// decided once per folder instead of once per file. `rel` is `None`
-/// below a folder whose name is not UTF-8: its files then go by their
-/// own names and count as neither, as they always have.
+/// The folder a scan is reading, as its files see it: its path below the
+/// series folder (`/`-joined, empty at the top), and whether it is or sits
+/// in an extras or specials folder, decided once per folder. `rel` is
+/// `None` below a folder whose name is not UTF-8: its files go by their
+/// own names and count as neither.
 struct ScanDir {
     rel: Option<String>,
     extras: bool,
@@ -286,14 +268,14 @@ impl ScanDir {
     }
 }
 
-/// Symlinked folders are followed (a season linked in from another
-/// drive is a real layout), but each real directory is read once and
-/// never past [`MAX_SCAN_DEPTH`]: a link back to a parent folder used to
-/// recurse until the stack overflowed and the process aborted.
+/// Symlinked folders are followed (a season linked in from another drive
+/// is a real layout), but each real directory is read once and never past
+/// [`MAX_SCAN_DEPTH`], so a link to a parent can't recurse until the stack
+/// overflows.
 ///
-/// `meta` is `dir`'s own stat, made by whoever found it. Below that the
-/// scan stats each folder once and, with `stat_files`, each video once;
-/// readdir's file type tells folders from files with no stat at all.
+/// `meta` is `dir`'s own stat, made by the caller. Below that each folder
+/// is stat'ed once and, with `stat_files`, each video once; readdir's file
+/// type tells folders from files without a stat.
 fn scan_dir_recursive(
     dir: &Path,
     meta: &std::fs::Metadata,
@@ -394,12 +376,11 @@ fn is_library_file(path: &Path) -> bool {
         })
 }
 
-/// True for a `.strm` stub (issue #287): a small text file holding a
-/// stream URL, which Jellyfin, Emby and Kodi play in place of the video.
-/// Setups that move media off the server leave one behind under the
-/// episode's own name. The library counts it as the episode's file;
-/// Ryokan never reads what is inside, never probes it, and never imports
-/// one from a download, where the URL would be a release's to choose.
+/// True for a `.strm` stub: a small text file holding a stream URL, which
+/// Jellyfin, Emby and Kodi play in place of the video, left under the
+/// episode's name when media moves off the server. The library counts it
+/// as the episode's file. Ryokan never reads or probes one, and never
+/// imports one from a download, where the URL would be the uploader's.
 pub fn is_stream_stub(name: &str) -> bool {
     Path::new(name)
         .extension()
@@ -407,22 +388,19 @@ pub fn is_stream_stub(name: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
 }
 
-/// What a library scan reads off a file's lower-cased name: its span and
-/// its quality label. Both are pure functions of that name alone.
+/// What a library scan reads off a file's lower-cased name (and nothing
+/// else): its span and its quality label.
 type FileNameReading = Option<(EpisodeSpan, String)>;
 
-/// Scan readings by lower-cased file name, so the Library, Wanted and
-/// Calendar pages stop parsing every file of the library on every view.
-/// The name is the whole input of [`read_file_name`], so a renamed file
-/// is a new key and a replaced one reads the same; size and mtime are
-/// read from disk on every full scan, never from here. Cleared when it
-/// passes [`READING_CACHE_CAP`].
+/// Scan readings by lower-cased file name, so library-wide pages don't
+/// parse every file on every view. The name is the whole input of
+/// [`read_file_name`], so the cache can't go stale; size and mtime never
+/// come from here. Cleared whole past [`READING_CACHE_CAP`].
 static READING_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, FileNameReading>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// About 200 bytes an entry, so at most some 13 MB: room for a library of
-/// 65,000 files (a thousand series of a few cours each) without clearing.
+/// About 200 bytes an entry, so at most some 13 MB.
 const READING_CACHE_CAP: usize = 65_536;
 
 fn read_file_name(lower: &str) -> FileNameReading {
@@ -456,8 +434,8 @@ fn parse_episode_file(
 ) -> Option<EpisodeFile> {
     let basename = name.to_str()?;
     let lower = basename.to_lowercase();
-    // `Show/Extras/Preview 01.mkv` (a Plex-style library) is no episode.
-    // A `\` in a name splits it for `path_names_extras` too.
+    // `Show/Extras/Preview 01.mkv` (Plex layout) is no episode. A `\` in a
+    // name splits it for `path_names_extras` too.
     if at.rel.is_some() && (at.extras || (basename.contains('\\') && path_names_extras(basename))) {
         return None;
     }
@@ -466,8 +444,8 @@ fn parse_episode_file(
 
     let metadata = stat();
     let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-    // A `.strm` stub is a few bytes of text; its size says nothing
-    // about the episode, and "0 MiB" read like a broken file.
+    // A `.strm` stub's size says nothing about the episode ("0 MiB" reads
+    // like a broken file).
     let size_display = if is_stream_stub(basename) {
         "Stream link".to_string()
     } else {
@@ -478,7 +456,7 @@ fn parse_episode_file(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64);
 
-    // Store relative path from series root so delete handler can reconstruct full path.
+    // Relative to the series folder; the delete handler rebuilds the path.
     let filename = match at.rel.as_deref() {
         Some(rel) if !rel.is_empty() => format!("{rel}/{basename}"),
         _ => basename.to_string(),
@@ -498,10 +476,9 @@ fn parse_episode_file(
     })
 }
 
-/// True when a path inside a download or series folder has a
-/// `Specials` directory segment (case-insensitive): a BD pack's own
-/// `Specials/` subfolder, or Ryokan's own [`SPECIALS_FOLDER`]. The
-/// folder is authoritative whatever the file is named.
+/// True when a path inside a download or series folder has a `Specials`
+/// directory segment (case-insensitive), such as a BD pack's or Ryokan's
+/// own [`SPECIALS_FOLDER`]. The folder wins whatever the file is named.
 ///
 /// [`SPECIALS_FOLDER`]: crate::services::post_processing::SPECIALS_FOLDER
 pub fn path_names_specials(path: &Path) -> bool {
@@ -515,10 +492,9 @@ pub fn path_names_specials(path: &Path) -> bool {
 }
 
 /// Whether a special marker in a file name means "special" for this
-/// series: only for a TV entry. For an entry that is itself an OVA /
-/// ONA / special / movie the marker is part of the series' identity
-/// and its files are ordinary episodes. AniList formats: `TV`,
-/// `TV_SHORT`, `MOVIE`, `SPECIAL`, `OVA`, `ONA`, `MUSIC`.
+/// series: only for a TV entry (`TV`, `TV_SHORT`). For an OVA, ONA,
+/// special or movie entry the marker is part of its name and its files
+/// are ordinary episodes.
 pub fn is_tv_format(format: &str) -> bool {
     matches!(
         format.trim().to_ascii_uppercase().as_str(),
@@ -526,17 +502,14 @@ pub fn is_tv_format(format: &str) -> bool {
     )
 }
 
-/// Whether one release can be the whole of an AniList entry: the
-/// question the series-level search builder, the per-episode target and
-/// `services::identify`'s part-number reading all ask.
+/// Whether one release can be the whole of an AniList entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryShape {
     /// A movie (whatever its episode count says), or an entry AniList
     /// gives exactly one episode.
     Single,
-    /// Numbered episodes: a multi-episode entry of any format, or one
-    /// whose count is not known yet (an airing series, Steel Ball Run
-    /// 2nd - 3rd STAGE in #300).
+    /// Numbered episodes: a multi-episode entry of any format, or one whose
+    /// count is not known yet (an airing series).
     Episodic,
 }
 
@@ -554,15 +527,11 @@ impl EntryShape {
     }
 }
 
-/// Extract quality/resolution from filename.
+/// Quality label (`BD-1080p`) read from a lower-cased file name. A
+/// classified episode shows its tag's `quality_tag` instead.
 fn parse_quality(lower: &str) -> String {
-    // Source type. Names match `ClassificationResult::label()` in
-    // `source.rs` so disk-scanned fallback strings render the same as
-    // classifier-derived ones ("BD-1080p", "WEB-1080p", etc.). This
-    // path can't distinguish BD Remux / BD-RAW from filename tokens
-    // alone; the classifier handles those through the structured
-    // columns so the quality shown for a properly-classified episode
-    // comes from `tag.quality_tag`, not from here.
+    // Source names match `ClassificationResult::label()`. Remux and BD-RAW
+    // can't be told from a name; the classifier's tag covers those.
     let source = if lower.contains("bluray")
         || lower.contains("blu-ray")
         || lower.contains("bdrip")
@@ -577,10 +546,8 @@ fn parse_quality(lower: &str) -> String {
         || lower.contains("web dl")
         || lower.contains("web")
     {
-        // Unified WEB label — matches `ClassificationResult::label()`
-        // which collapses WebDl and bare Web into the same output
-        // (issue #48). WebRip stays distinct above because it's the
-        // lower-quality sub-tier power users want to spot.
+        // WEB-DL and bare WEB share one label, as in the classifier.
+        // WebRip, checked first, stays distinct.
         "WEB"
     } else if lower.contains("hdtv") {
         "HDTV"
@@ -590,7 +557,6 @@ fn parse_quality(lower: &str) -> String {
         ""
     };
 
-    // Resolution.
     let res = if lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") {
         "2160p"
     } else if lower.contains("1080p") || lower.contains("1080") {
@@ -622,7 +588,6 @@ fn format_size(bytes: u64) -> String {
         let mb = bytes as f64 / (1024.0 * 1024.0);
         format!("{:.0} MiB", mb)
     } else {
-        // A `.strm` stub is a few bytes and read "0 MiB".
         format!("{:.0} KiB", (bytes as f64 / 1024.0).max(1.0))
     }
 }
@@ -635,10 +600,9 @@ mod scan_tests {
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
-    /// The scan as it was before it took file types from readdir and
-    /// folder verdicts once per folder: canonicalize per folder, a
-    /// full-path stat per entry and per video, `strip_prefix` per file.
-    /// Every layout below must come out of the new scan exactly so.
+    /// A plain reference scan (canonicalize per folder, a full-path stat per
+    /// entry, `strip_prefix` per file) the real scan must match exactly on
+    /// every layout below.
     fn reference_scan(media_root: &str, folder: &str) -> (Vec<EpisodeFile>, Vec<EpisodeFile>) {
         fn walk(
             dir: &Path,
@@ -943,8 +907,8 @@ mod folder_name_tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_loop_is_read_once_and_never_overflows() {
-        // `Show/Season 01/loop -> ..` used to recurse until the stack
-        // overflowed. A season linked in from elsewhere still counts.
+        // `Show/Season 01/loop -> ..` must not recurse forever. A season
+        // linked in from elsewhere still counts.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("media");
         let show = root.join("Show");
@@ -968,9 +932,7 @@ mod folder_name_tests {
 
     #[test]
     fn a_strm_stub_counts_as_the_episodes_file() {
-        // Issue #287: an episode moved off the server leaves a `.strm`
-        // under its own name, and the scan counts it like the video it
-        // stands in for.
+        // A `.strm` under an episode's name counts like the video.
         let tmp = tempfile::tempdir().unwrap();
         let s1 = tmp.path().join("Show").join("Season 01");
         std::fs::create_dir_all(&s1).unwrap();
@@ -1004,9 +966,7 @@ mod folder_name_tests {
 
     #[test]
     fn a_huge_token_or_a_nul_never_breaks_the_file_parser() {
-        // A ~8,000-character token overflowed anitomy's recursive
-        // std::regex (GCC 14) and aborted the process; the parser that
-        // replaced it caps its input.
+        // A ~8,000-character token must not crash the parser.
         let digits = "1".repeat(20_000) + "x";
         let _ = super::parse_episode_span(&digits);
         let wide = "\u{3042}".repeat(10_000);
@@ -1019,7 +979,7 @@ mod folder_name_tests {
 
     #[test]
     fn dots_and_spaces_never_survive_at_the_edges() {
-        // Trimming dots and then spaces turned " .. " into "..".
+        // Trimming dots and then spaces would leave " .. " as "..".
         for title in [
             " .. ",
             " . .. . ",
@@ -1064,19 +1024,16 @@ mod tests {
         assert_eq!(EntryShape::of("SPECIAL", None), Episodic);
     }
 
-    // Fixtures here are real-world filenames captured verbatim from
-    // an actual library, lower-cased to match the parser's input. They
-    // are kept verbatim so we have genuine ground truth for what
-    // shapes the parser must handle — any divergence between these
-    // fixtures and what we produce in synthetic tests would be the
-    // silent regression hazard the no-fabricated-release-naming
-    // feedback exists to prevent.
+    // Fixtures are real file names, from a library or the corpora under
+    // `tests/fixtures/`, kept verbatim as ground truth. Where only a token
+    // matters the name has a placeholder group (`[Group]`). Don't invent
+    // a real group's naming.
 
     fn parse(name: &str) -> Option<(Option<i32>, i32)> {
         parse_episode_number(&name.to_lowercase())
     }
 
-    // ── SxxExx (RE_SXEX) ─────────────────────────────────────────────
+    // ── SxxExx ───────────────────────────────────────────────────────
 
     #[test]
     fn sxxexx_dot_separated_full_title() {
@@ -1093,12 +1050,9 @@ mod tests {
 
     #[test]
     fn sxxexx_with_v2_suffix_after_episode() {
-        // S02E10v2 — the v2 must not corrupt the episode capture.
+        // The `v2` after `S02E10` must not change the episode.
         assert_eq!(parse("[Judas] Frieren - S02E10v2.mkv"), Some((Some(2), 10)));
-        assert_eq!(
-            parse("[Judas] Fire Force - S03E18v2.mkv"),
-            Some((Some(3), 18))
-        );
+        assert_eq!(parse("[Judas] Overlord - S04E09v2.mkv"), Some((Some(4), 9)));
         assert_eq!(
             parse("JUJUTSU.KAISEN.S03E03.v2.1080p.CR.WEBRip.DUAL.AUDIO.AV1-Sokudo.mkv"),
             Some((Some(3), 3))
@@ -1107,7 +1061,7 @@ mod tests {
 
     #[test]
     fn sxxexx_minimal_bracketed_group() {
-        assert_eq!(parse("[Judas] Kaya-chan - S01E01.mkv"), Some((Some(1), 1)));
+        assert_eq!(parse("[Judas] Kaiki-gumi - S01E01.mkv"), Some((Some(1), 1)));
     }
 
     #[test]
@@ -1124,20 +1078,24 @@ mod tests {
     #[test]
     fn sxxexx_space_separated_with_quality_bracket() {
         assert_eq!(
-            parse("Jujutsu Kaisen - S02E10 (BD 1080p HEVC) [Vodes].mkv"),
-            Some((Some(2), 10))
+            parse("Ping Pong the Animation - S01E10 (BD 1080p HEVC) [Vodes].mkv"),
+            Some((Some(1), 10))
         );
         assert_eq!(
-            parse("[LostYears] Vinland Saga - S02E12 (WEB 1080p HEVC E-AC-3 AAC) [B413DFCD].mkv"),
-            Some((Some(2), 12))
+            parse(
+                "[LostYears] The Apothecary Diaries - S01E23 (WEB 1080p x264 E-AC-3 AAC) [CE73DF5A].mkv"
+            ),
+            Some((Some(1), 23))
         );
         assert_eq!(
-            parse("[LostYears] Vinland Saga - S02E13 (WEB 1080p HEVC AAC) [A6F924F6].mkv"),
-            Some((Some(2), 13))
+            parse(
+                "[LostYears] A Condition Called Love - S01E02 (WEB 1080p Hi10P AAC) [6C1D6187].mkv"
+            ),
+            Some((Some(1), 2))
         );
     }
 
-    // ── ` - NN ` dash-delimited (RE_DASH_EP) ─────────────────────────
+    // ── ` - NN ` dash-delimited ──────────────────────────────────────
 
     #[test]
     fn dash_ep_with_quality_and_hash_brackets() {
@@ -1146,7 +1104,7 @@ mod tests {
             Some((None, 10))
         );
         assert_eq!(
-            parse("[Salieri] Jujutsu Kaisen S2 - 06 (1080p) (HDR) [Dual Audio].mkv"),
+            parse("[Salieri] Mob Psycho 100 - S3 - 06 (1080p) (HDR) [Dual Audio].mkv"),
             Some((None, 6))
         );
         assert_eq!(
@@ -1161,14 +1119,14 @@ mod tests {
 
     #[test]
     fn dash_ep_with_square_quality_bracket() {
-        // sam / notFoxtrot use `[BD 1080p FLAC]` instead of `(...)`.
+        // sam / SallySubs use `[BD 1080p FLAC]` instead of `(...)`.
         assert_eq!(
-            parse("[sam] Vinland Saga - 04 [BD 1080p FLAC] [22FE1988].mkv"),
-            Some((None, 4))
+            parse("[sam] Hunter x Hunter (2011) - 059 [BD 1080p FLAC] [F6240800].mkv"),
+            Some((None, 59))
         );
         assert_eq!(
-            parse("[notFoxtrot] Vinland Saga - 05 [BD 1080p FLAC] [7F2FF84F].mkv"),
-            Some((None, 5))
+            parse("[SallySubs] Heavy Object - 22 [BD 1080p FLAC] [C5E9E017].mkv"),
+            Some((None, 22))
         );
     }
 
@@ -1176,26 +1134,25 @@ mod tests {
     fn dash_ep_with_end_marker_after_number() {
         // NanakoRaws appends ` END` to the final episode of a season.
         assert_eq!(
-            parse("[NanakoRaws] Jujutsu Kaisen S2 - 23 END (1080p).mkv"),
-            Some((None, 23))
+            parse("[NanakoRaws] Maou Gakuin no Futekigousha II - 12 END (1080p).mkv"),
+            Some((None, 12))
         );
     }
 
     #[test]
     fn dash_ep_with_v2_suffix_glued_to_number() {
-        // ` - 16v2 ` — version suffix is consumed by the trailing alt.
+        // ` - 16v2 `: the version suffix is not part of the number.
         assert_eq!(
-            parse("[NanakoRaws] Jujutsu Kaisen S2 - 16v2 (1080p).mkv"),
+            parse("[NanakoRaws] Rurouni Kenshin (2023) - 16v2 (1080p).mkv"),
             Some((None, 16))
         );
     }
 
-    // ── Bare number before ` - subtitle` (RE_BARE_NUM_DASH) ──────────
+    // ── Bare number before ` - subtitle` ─────────────────────────────
 
     #[test]
     fn bare_number_before_dash_subtitle_no_group_prefix() {
         // No group bracket, no leading ` - `, just `<title> NN - <subtitle>`.
-        // Returned None prior to RE_BARE_NUM_DASH.
         assert_eq!(
             parse("Koyomimonogatari 01 - Koyomi Stone.mkv"),
             Some((None, 1))
@@ -1212,25 +1169,23 @@ mod tests {
 
     #[test]
     fn sxxexx_with_subtitle_and_quality_brackets() {
-        // `[Group] Title - SxxExx - Episode Subtitle (quality) [hash].mkv`
-        // Two ` - ` delimiters, parenthesized quality, bracketed hash.
-        // Regression guard: RE_SXEX must win before the bare-number
-        // branches fire on the " - <subtitle>" portion.
+        // `[Group] Title - SxxExx - Episode Subtitle (quality) [hash].mkv`:
+        // the SxxExx tag wins over a bare number in the subtitle.
         assert_eq!(
             parse(
-                "[smol] Monogatari - S07E05 - Owarimonogatari (BD 1080p HEVC Opus) [A89E97DA].mkv"
+                "[shroudyrowdy] Witch Hat Atelier - S01E04 - Meetings in Kalhn (BD 1080p HEVC Opus) [032C6545].mkv"
             ),
-            Some((Some(7), 5))
+            Some((Some(1), 4))
         );
         assert_eq!(
             parse(
-                "[smol] Monogatari - S07E14 - Owarimonogatari Second Season (Ge) (BD 1080p HEVC Opus) [EBAB5DDD].mkv"
+                "[smol] Masamune-kun no Revenge - S00E01 - 13 (OVA) (BD 1080p HEVC Opus) [DF02B841].mkv"
             ),
-            Some((Some(7), 14))
+            Some((Some(0), 1))
         );
     }
 
-    // ── "Episode N" (RE_EPISODE) ─────────────────────────────────────
+    // ── "Episode N" ──────────────────────────────────────────────────
 
     #[test]
     fn episode_word_prefix_with_three_digit_number() {
@@ -1242,11 +1197,10 @@ mod tests {
 
     #[test]
     fn nced_non_episode_returns_none() {
-        // Creditless ending. Without the NCOP/NCED guard, the
-        // bare-number-before-bracket fallback would otherwise parse
-        // ` 1 [` as episode 1 and clobber the real ep1 on import.
+        // Without the guard, ` 1 [` would read as episode 1 and replace the
+        // real one on import.
         assert_eq!(
-            parse("[notFoxtrot] Vinland Saga - NCED 1 [BD 1080p FLAC] [CC708A2C].mkv"),
+            parse("[SallySubs] Heavy Object - NCED 1 [BD 1080p FLAC] [0E18F661].mkv"),
             None
         );
     }
@@ -1254,7 +1208,7 @@ mod tests {
     #[test]
     fn ncop_non_episode_returns_none() {
         assert_eq!(
-            parse("[notFoxtrot] Vinland Saga - NCOP 1 [BD 1080p FLAC] [300FAD69].mkv"),
+            parse("[SallySubs] Heavy Object - NCOP 1 [BD 1080p FLAC] [6A2E6817].mkv"),
             None
         );
     }
@@ -1263,12 +1217,10 @@ mod tests {
 
     #[test]
     fn ova_with_no_episode_number_returns_none() {
-        // A single OVA file with no episode marker. Today this returns
-        // None because no pattern matches, and that's the correct
-        // outcome — there's nothing to parse.
+        // A single OVA file with no episode number.
         assert_eq!(
             parse(
-                "[WBDP] Yahari Ore no Seishun Love Comedy wa Machigatteiru Zoku OVA [BD][1080p-AAC] [93937CE2].mkv"
+                "[Beatrice-Raws] Yahari Ore no Seishun LoveCome wa Machigatte Iru. Zoku OVA [BDRip 1920x1080 HEVC TrueHD].mkv"
             ),
             None
         );
@@ -1276,99 +1228,80 @@ mod tests {
 
     #[test]
     fn pv_promo_video_returns_none() {
-        // Bare `PV.mkv` — no digits at all, nothing to parse.
         assert_eq!(parse("PV.mkv"), None);
     }
 
     #[test]
     fn bd_stream_file_with_only_zero_padded_index_returns_none() {
-        // Raw BD stream file from an untitled disc rip. The leading
-        // `00000` is a disc-side playlist index, not an episode
-        // number — both RE_BARE_NUM_DASH and RE_BARE_NUM_BRACKET
-        // require a delimiter after the digits, so this correctly
-        // falls through to None.
+        // A raw BD stream file: `00000` is a playlist index, not an episode.
         assert_eq!(parse("00000.m2ts"), None);
     }
 
     #[test]
     fn folder_icon_with_arc_number_in_title_returns_none() {
-        // Hypothetical: if the folder-icon PNG had been served as
-        // media (it isn't — is_media_filename gates .png out), the
-        // `Arc 5 Sasuke` title token must NOT be mis-parsed as
-        // episode 5. Defensive regression guard for the bare-number
-        // branches.
+        // The `Arc 5 Sasuke` title token is not episode 5 (a guard on the
+        // bare-number readings; `is_media_filename` keeps a .png out anyway).
         assert_eq!(
             parse("Naruto Arc 5 Sasuke Recovery Mission Arc Folder Icon.mkv"),
             None
         );
     }
 
-    // ── OVA episode marker (RE_OVA_EP) ───────────────────────────────
+    // ── OVA episode marker ───────────────────────────────────────────
 
     #[test]
     fn ova_numbered_after_dash_resolves_to_episode() {
-        // Multi-episode OVA releases with explicit `OVA NN` marker.
-        // The 1993 and 2000 JoJo OVAs are 6 and 13 episodes
-        // respectively — collapsing them all onto episode 1 (the
-        // pre-RE_OVA_EP behavior via grab.episode_numbers fallback)
-        // would silently corrupt the library.
-        assert_eq!(parse("[Judas] JoJo 1993 - OVA 01.mkv"), Some((None, 1)));
-        assert_eq!(parse("[Judas] JoJo 2000 - OVA 01.mkv"), Some((None, 1)));
+        // Multi-episode OVA releases with an explicit `OVA NN`: each file
+        // must keep its own number, not collapse onto episode 1.
+        assert_eq!(
+            parse("[BlurayDesuYo] Kekkai Sensen - OVA 01 (1024x576 10bit AAC) [AB08C5BC].mkv"),
+            Some((None, 1))
+        );
+        assert_eq!(
+            parse("[SubsPlease] Yuukoku no Moriarty - OVA2 (1080p) [ED12C76F].mkv"),
+            Some((None, 2))
+        );
     }
 
     #[test]
     fn bare_ova_with_no_trailing_digit_returns_none() {
-        // Single-OVA AL entries (e.g. Nichijou no 0, HSotD OVA)
-        // have bare `OVA` with no digit. RE_OVA_EP must NOT fire
-        // (it requires a captured digit), and no other branch
-        // should either. Nichijou specifically is a real AL entry
-        // (https://anilist.co/anime/8857) where mis-parsing `OVA`
-        // as an episode index could have disastrous outcomes.
-        assert_eq!(parse("[Judas] Nichijou - OVA.mkv"), None);
+        // Single-OVA entries name a bare `OVA` with no digit: no episode,
+        // and the `100` of Mob Psycho 100 is the title's.
+        assert_eq!(parse("[Judas] Mob Psycho 100 - OVA.mkv"), None);
         assert_eq!(
-            parse("[Polarwindz] High School of the Dead - OVA (BD 1080p HEVC Dual Audio).mkv"),
+            parse("[YuushaNi] Love Live! - OVA (BD AV1 1920x1080 OPUS).mkv"),
             None
         );
     }
 
     #[test]
     fn s00_ova_subtitle_does_not_shadow_sxxexx() {
-        // `<title> - S00E09 OVA <subtitle>` — the `OVA` sits in the
-        // subtitle portion, not as an episode marker. RE_SXEX must
-        // win first and return the real season 0 / episode 9 so the
-        // OVA token is harmless context, not a re-parse hazard.
+        // `<title> - S00E09 OVA <subtitle>`: the SxxExx tag wins and the
+        // `OVA` in the subtitle is no marker.
         assert_eq!(
             parse(
-                "[Sokudo] Boku no Hero Academia - S00E09 OVA Make It Do-or-Die Survival Training Part 2 [1080p AV1][dual audio].mkv"
+                "[Metal] Otoboku Maidens are Falling for Me! - S00E01 OVA (DVDRip 852x480 HEVC AC3).mkv"
             ),
-            Some((Some(0), 9))
+            Some((Some(0), 1))
         );
     }
 
-    // ── Non-episodic marker guard on RE_BARE_NUM_DASH ────────────────
+    // ── Non-episodic marker guard on a bare number before ` - ` ──────
 
     #[test]
     fn season_number_before_ova_marker_is_not_episode() {
-        // `<title> N - OVA - <subtitle>.mkv` — the `N` is a season
-        // label (Chihayafuru 2), not an episode number. Without the
-        // marker guard, bare-num-dash would naively capture `2` and
-        // import the OVA file as episode 2 of the main series.
+        // `<title> N - OVA - <subtitle>.mkv`: the `N` is a season label
+        // (Chihayafuru 2), not episode 2.
         assert_eq!(
-            parse("[Judas] CHIHAYAFURU 2 - OVA - Waga Miyo ni Furu Nagame Shima ni.mkv"),
+            parse("[FAV] Chihayafuru 2 - OVA [BD 540p x264 AAC] [B49BB826].mkv"),
             None
         );
     }
 
     #[test]
     fn title_side_season_digit_does_not_shadow_dash_ep() {
-        // `<Title> <season-digit> - NN.mkv` — when a title-side season
-        // number (e.g. "Show 2") sits before the real ` - NN` episode
-        // marker, RE_DASH_EP must win because it runs before
-        // RE_BARE_NUM_DASH. If someone ever reorders the dispatch so
-        // that RE_BARE_NUM_DASH fires first, this case would quietly
-        // resolve to the season number (2) instead of the episode
-        // (1) and import files under the wrong slot. Regression guard
-        // to pin the ordering.
+        // `<Title> <season-digit> - NN.mkv`: the ` - NN` episode must win
+        // over the title's season number. Pins the rule order.
         assert_eq!(parse("show 2 - 01.mkv"), Some((None, 1)));
         assert_eq!(parse("[group] show 2 - 01 [1080p].mkv"), Some((None, 1)));
         assert_eq!(
@@ -1381,22 +1314,16 @@ mod tests {
 
     #[test]
     fn nced_glued_to_number_returns_none() {
-        // LOGH-style `NCED01a` / `NCOP01` — number is glued directly
-        // to the creditless marker. The top-level RE_NCOP_NCED guard
-        // anchors the left edge to start-of-string or a non-letter so
-        // glued-digit variants still trip while incidental substring
-        // hits in unrelated words are ignored.
+        // `NCED01a` / `NCOP01`: a number glued to the marker still trips
+        // the guard.
         assert_eq!(parse("show-nced01a.mkv"), None);
         assert_eq!(parse("show-ncop01.mkv"), None);
     }
 
     #[test]
     fn synced_substring_does_not_false_positive_as_nced() {
-        // Regression: the old `contains("nced")` guard tripped on any
-        // filename containing the letters `n-c-e-d` — including common
-        // English words like `synced`, `announced`, `convinced`. The
-        // token-boundary regex requires start-of-string or a non-letter
-        // before the marker so these pass through to the real parser.
+        // Words containing the letters (`synced`, `announced`) don't trip
+        // it: the marker needs a non-letter or the start before it.
         assert_eq!(
             parse("[group] synced title - 05 [1080p].mkv"),
             Some((None, 5))
@@ -1411,33 +1338,25 @@ mod tests {
 
     #[test]
     fn s03sp_special_marker_returns_none() {
-        // `S03SP01` — SP is Special. RE_SXEX requires a contiguous
-        // `SxxExx` shape so `S03SP01` falls through every pattern
-        // and returns `None`. Specials have ambiguous episode
-        // ordering and should NOT be silently mapped to a numbered
-        // slot; None is the safe outcome.
-        assert_eq!(parse("[Judas] CHIHAYAFURU - S03SP01.mkv"), None);
+        // `S01SP01` is a special: never mapped to a numbered slot.
+        assert_eq!(parse("[Judas] Seitsu - S01SP01.mkv"), None);
     }
 
     // ── Underscore-delimited filenames (normalization) ───────────────
 
     #[test]
     fn underscore_delimited_dash_ep_normalizes_to_space() {
-        // HGS-Renc uses `_` where newer groups use ` `. The
-        // underscore normalization converts `_-_02_-_` to
-        // ` - 02 - ` so RE_DASH_EP matches via the existing path.
+        // `_-_02_-_` reads as ` - 02 - `.
         assert_eq!(
-            parse("[HGS-Renc]_Crusher_Joe_-_02_-_The_Ice_Prison_[BD1080][HEVC].mkv"),
+            parse("[DeadFish]_Steins;Gate_0_-_02_[720p][AAC].mp4"),
             Some((None, 2))
         );
     }
 
     #[test]
     fn dot_delimited_bare_episode_number_from_complete_series_pack() {
-        // Regression: the 153-file [SoM] Dragon Ball pack uses a bare
-        // dot-delimited episode token. Returning None made post-processing
-        // fall back to the grab's first episode for every file, repeatedly
-        // replacing S01E01 and destroying the batch during move mode.
+        // A bare dot-delimited episode token must read, or every file of
+        // the pack falls back to the grab's first episode.
         assert_eq!(
             parse("[SoM] Dragon.Ball.001.V2.DVD.480p.AC3.x264.mkv"),
             Some((None, 1))
@@ -1519,10 +1438,8 @@ mod tests {
 
     #[test]
     fn s00e18_with_double_subtitle_dashes() {
-        // `<title> - S00E18 - <subtitle> (<quality>) [<tag>] [<tag>]`
-        // — multiple ` - ` delimiters around SxxExx. Regression
-        // guard that RE_SXEX wins before any dash-delimited branch
-        // fires on the subtitle segment.
+        // `<title> - S00E18 - <subtitle> (<quality>) [<tag>] [<tag>]`: the
+        // SxxExx tag wins over the dash-delimited segments.
         assert_eq!(
             parse(
                 "High School DxD - S00E18 - Holiness Behind the Gym (BD 1080p H.264 FLAC) [Dual Audio] [IK].mkv"
@@ -1531,14 +1448,10 @@ mod tests {
         );
     }
 
-    // ── parse_quality branch ordering (issue #48) ────────────────────
+    // ── Reading cache and parse_quality ──────────────────────────────
     //
-    // The unified-WEB branch in `parse_quality` uses `.contains("web")`
-    // which would swallow a WEBRip filename if evaluated first. These
-    // tests lock in the WebRip-before-unified-Web ordering — any
-    // reshuffle that lets a WebRip filename resolve as plain "WEB"
-    // would silently downgrade the label and potentially mislabel the
-    // release for scoring/upgrade decisions.
+    // `parse_quality`'s bare `web` branch would swallow WEBRip if it ran
+    // first; the tests pin WebRip before it.
 
     /// The scan's reading of a name is parsed once and then served from
     /// the cache, equal to a fresh parse. Names unique to this test keep
@@ -1615,7 +1528,6 @@ mod tests {
     #[test]
     fn parse_quality_webdl_and_bare_web_both_render_as_web() {
         use super::parse_quality;
-        // Issue #48 unified WebDl and bare-WEB to the same "WEB" label.
         assert_eq!(
             parse_quality("show.s01e01.web-dl.1080p.group.mkv"),
             "WEB-1080p"
@@ -1626,24 +1538,22 @@ mod tests {
         );
         // No WEB token in the filename → source stays blank.
         assert_eq!(
-            parse_quality("[subsplease] show - 01 (1080p) [abcd].mkv"),
+            parse_quality("[group] show - 01 (1080p) [abcd].mkv"),
             "1080p"
         );
-        // A title that has `WEB` as its only source token resolves to
-        // the unified WEB label.
+        // A bare `WEB` token reads as WEB.
         assert_eq!(
             parse_quality("show.s01e01.web.1080p.group.mkv"),
             "WEB-1080p"
         );
     }
 
-    // ── Non-episodic extras (issue #203) ─────────────────────────────
+    // ── Non-episodic extras ──────────────────────────────────────────
 
     #[test]
     fn pv_numbered_after_dash_is_not_an_episode() {
-        // Corpus: Moozzi2's Runway de Waratte pack ships `Character PV
-        // 1-4` and `PV 1-2` next to E01-E04; they used to land in the
-        // episode slots and fail the whole batch closed.
+        // Corpus: a pack ships `Character PV 1-4` and `PV 1-2` beside
+        // E01-E04; they must not take episode slots.
         assert_eq!(
             parse("[npz-Moozzi2] Runway De Waratte - Character PV 1 (US BD, 1080p) [E392C1D3].mkv"),
             None
@@ -1679,7 +1589,7 @@ mod tests {
             Some((None, 3))
         );
         assert_eq!(
-            parse("[HGS-Renc]_Ed_Edd_n_Eddy_-_01_[BD1080].mkv"),
+            parse("[Group]_Ed_Edd_n_Eddy_-_01_[BD1080].mkv"),
             Some((None, 1))
         );
         // A dash-less PV still gates: the keyword is past the title's
@@ -1722,8 +1632,7 @@ mod tests {
 
     #[test]
     fn bare_sp_marker_in_episode_position_suppresses_part_number() {
-        // Corpus: Erai-raws' `Part 2 - SP` used to fall back to the
-        // `Part 2` number and collide with E02.
+        // Corpus: `Part 2 - SP` must not read the `2` and collide with E02.
         assert_eq!(
             parse("[Erai-raws] 86 Eighty-Six Part 2 - SP [480p][Multiple Subtitle][FDBE49E5].mkv"),
             None
@@ -1746,24 +1655,24 @@ mod tests {
         );
         assert_eq!(parse("[Group] Show - 10.5 [1080p].mkv"), None);
         assert_eq!(parse("Show.S01E07.5.1080p.mkv"), None);
-        assert_eq!(parse("[HGS-Renc]_Show_-_07_5_[BD1080].mkv"), None);
+        assert_eq!(parse("[Group]_Show_-_07_5_[BD1080].mkv"), None);
     }
 
     #[test]
     fn half_episode_guard_leaves_decimal_titles_and_audio_tokens_alone() {
         assert_eq!(
-            parse("[SubsPlease] 2.5 Jigen no Ririsa - 03 (1080p) [ABCD1234].mkv"),
-            Some((None, 3))
+            parse("[Ohys-Raws] 2.5 Jigen no Ririsa - 01 (AT-X 1280x720 x264 AAC).mp4"),
+            Some((None, 1))
         );
         assert_eq!(
-            parse("[SubsPlease] 2.5-jigen no Ririsa - 03 (1080p) [ABCD1234].mkv"),
-            Some((None, 3))
+            parse("[SubsPlease] 2.5-jigen no Ririsa - 12 (1080p) [08505FFF].mkv"),
+            Some((None, 12))
         );
         // `5.1` audio after an SxxExx tag is not a half-episode.
         assert_eq!(parse("Show.S01E07.DDP5.1.1080p.mkv"), Some((Some(1), 7)));
     }
 
-    // ── Release version (issue #204) ─────────────────────────────────
+    // ── Release version ──────────────────────────────────────────────
 
     #[test]
     fn release_version_shapes() {
@@ -1771,7 +1680,7 @@ mod tests {
         assert_eq!(v("show - 05v2 [1080p].mkv"), Some(2));
         assert_eq!(v("show - 05 (v2) [1080p].mkv"), Some(2));
         assert_eq!(v("show - 05 [v3].mkv"), Some(3));
-        assert_eq!(v("[som] dragon.ball.001.v2.dvd.480p.mkv"), Some(2));
+        assert_eq!(v("[group] dragon.ball.001.v2.dvd.480p.mkv"), Some(2));
         assert_eq!(v("show.s02e10v2.1080p.mkv"), Some(2));
         assert_eq!(
             v("[group] hunter x hunter (2011) - 148v2 [1080p].mkv"),
@@ -1780,7 +1689,7 @@ mod tests {
         assert_eq!(v("show - 05 [1080p].mkv"), None);
         // Codec / audio tokens never read as a version.
         assert_eq!(
-            v("[anime land] kimetsu no yaiba movie (bdrip 1080p av1 eac3).mkv"),
+            v("[group] kimetsu no yaiba movie (bdrip 1080p av1 eac3).mkv"),
             None
         );
         assert_eq!(v("show - 05 [1080p][hevc].mkv"), None);
@@ -1794,9 +1703,9 @@ mod tests {
             version: 1,
             repack: false,
         };
-        assert_eq!(r("[SubsPlease] Show - 05 (1080p) [ABCD1234].mkv"), plain);
+        assert_eq!(r("[Group] Show - 05 (1080p) [ABCD1234].mkv"), plain);
         assert_eq!(
-            r("[SubsPlease] Show - 05v2 (1080p) [ABCD1234].mkv"),
+            r("[Group] Show - 05v2 (1080p) [ABCD1234].mkv"),
             ReleaseRevision {
                 version: 2,
                 repack: false
@@ -1874,10 +1783,7 @@ mod tests {
             Some(false)
         );
         // A bracketed `SP` is a subtitle-track tag, not a special.
-        assert_eq!(
-            special_of("[Erai-raws] Show - 01 [1080p][SP].mkv"),
-            Some(false)
-        );
+        assert_eq!(special_of("[Group] Show - 01 [1080p][SP].mkv"), Some(false));
         assert_eq!(
             special_of("[Group] Show - 07 (1080p) (SP).mkv"),
             Some(false)
@@ -1955,7 +1861,7 @@ mod tests {
         )));
     }
 
-    // ── Multi-episode spans (issue #246) ─────────────────────────────
+    // ── Multi-episode spans ──────────────────────────────────────────
 
     fn span(name: &str) -> Option<(Option<i32>, i32, i32)> {
         super::parse_episode_span(&name.to_lowercase()).map(|s| (s.season, s.first, s.last))
@@ -2013,8 +1919,7 @@ mod tests {
         // A label is still an extra.
         assert_eq!(span("[Group] Show - NCOP [1080p].mkv"), None);
         assert_eq!(span("[Group] Show - 12 - Preview [1080p].mkv"), None);
-        // A BD menu (the anitomy gate the extras rule replaced read it as
-        // episode 1).
+        // A BD menu.
         assert_eq!(span("[Group] Show Menu 01 [BD].mkv"), None);
         // `Opening Theme`, `Ending Song`, `Preview Clip` are labels.
         assert_eq!(span("Show Opening Theme 01.mkv"), None);
@@ -2056,7 +1961,7 @@ mod tests {
         );
         assert_eq!(span("Show Part 2 - 05 Title.mkv"), Some((None, 5, 5)));
         assert_eq!(
-            span("[Anime Time] Attack on Titan OAD - 01 The Title.mkv"),
+            span("[Group] Attack on Titan OAD - 01 The Title.mkv"),
             Some((None, 1, 1))
         );
         assert_eq!(span("Show S2 - 05 PROPER.mkv"), Some((None, 5, 5)));
@@ -2106,14 +2011,14 @@ mod tests {
 
     #[test]
     fn span_dash_slot_tails() {
-        // The report's release (issue #246), with and without the
-        // Japanese parenthetical whose `# 5 - 6` used to supply E05.
+        // A real release, with and without the Japanese parenthetical whose
+        // `# 5 - 6` must not supply E05.
         assert_eq!(
             span("[SakuraCircle] Saimin Seishidou - 05-06 (OVA催眠性指導 # 5 - 6).mkv"),
             Some((None, 5, 6))
         );
         assert_eq!(
-            span("[SakuraCircle] Saimin Seishidou - 05-06 (DVD 720x480 h264 AAC) [ABCD1234].mkv"),
+            span("[Group] Saimin Seishidou - 05-06 (DVD 720x480 h264 AAC) [ABCD1234].mkv"),
             Some((None, 5, 6))
         );
         assert_eq!(
@@ -2152,7 +2057,7 @@ mod tests {
     #[test]
     fn span_single_files_are_unchanged() {
         assert_eq!(
-            span("[SubsPlease] Title - 05 (1080p) [ABCD1234].mkv"),
+            span("[Group] Title - 05 (1080p) [ABCD1234].mkv"),
             Some((None, 5, 5))
         );
         assert_eq!(span("Title.S01E06.1080p.mkv"), Some((Some(1), 6, 6)));
@@ -2163,8 +2068,8 @@ mod tests {
 
     #[test]
     fn span_rejects_spaced_and_unpadded_pairs() {
-        // Whitespace around the dash is never a range: the dash slot
-        // reads its own number, as it did before spans existed.
+        // Whitespace around the dash is never a range: the dash slot reads
+        // its own number.
         assert_eq!(span("Title 5 - 6.mkv"), Some((None, 6, 6)));
         assert_eq!(
             span("[Group] Title - 05 - 06 [1080p].mkv"),

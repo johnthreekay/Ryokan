@@ -1,16 +1,13 @@
-//! System → Backup (issue #126): download / save a backup, list and
-//! manage the backup folder, upload and stage a restore, cancel a
-//! staged restore. The work lives in `services::backup`; this module
-//! is the HTTP shape around it.
+//! System → Backup: download or save a backup, manage the backup folder,
+//! upload and stage a restore, cancel a staged restore. The work is in
+//! `services::backup`; this is the HTTP around it.
 //!
-//! Downloads stream from a temp dir that is removed when the response
-//! body is dropped (finished or abandoned), or by the backup's own task
-//! when the request went away before there was a body
-//! (`backup::create_download`). Uploads stream to a temp
-//! file first, so a multi-gigabyte artwork backup never sits in
-//! memory. Both stay cookie-authenticated: a backup carries the
-//! encryption key and every stored password, and no API-key scope
-//! from #114 is broad enough to hand that out.
+//! Downloads stream from a temp dir removed when the body is dropped, or
+//! by the backup's own task when the request left before there was a body
+//! (`backup::create_download`). Uploads stream to a temp file, so a large
+//! artwork backup never sits in memory. All of it stays cookie-only: a
+//! backup carries the encryption key and every stored password, which no
+//! API-key scope should hand out.
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -70,9 +67,8 @@ pub async fn backup_tab_view(state: &AppState) -> BackupTabView {
     let paths = BackupPaths::from_env();
     let dir = paths.backup_dir(&cfg.backup_directory);
     let dir_for_task = dir.clone();
-    // Free space is reported for the backup folder, which is what the
-    // page labels it as; the work dir under the data dir is checked at
-    // backup time by `create_backup`.
+    // Free space of the backup folder, as the page labels it. The work
+    // dir is checked at backup time by `create_backup`.
     let (files, free) = tokio::task::spawn_blocking(move || {
         (
             backup::list_backups(&dir_for_task),
@@ -110,10 +106,9 @@ pub async fn backup_tab_view(state: &AppState) -> BackupTabView {
     }
 }
 
-/// Name for a downloaded archive. A sanitized support share gets a
-/// `-sanitized` marker so it can't be mistaken for the key-bearing kind
-/// sitting next to it in a Downloads folder. Downloads never go
-/// through `parse_backup_name`, so the marker costs nothing.
+/// Name for a downloaded archive. A sanitized one gets `-sanitized` so it
+/// can't be mistaken for the key-bearing kind beside it. Downloads never
+/// go through `parse_backup_name`, so the marker is free.
 fn download_file_name(sanitize: bool, timestamp: i64) -> String {
     if sanitize {
         format!("ryokan-backup-{timestamp}-sanitized.tar.gz")
@@ -122,15 +117,14 @@ fn download_file_name(sanitize: bool, timestamp: i64) -> String {
     }
 }
 
-/// The file's bytes in 64 KiB chunks, with `guard` (a download's own
-/// folder, `backup::create_download`) riding along in the stream state
-/// so the folder goes when the body is done or dropped.
+/// The file's bytes in 64 KiB chunks, with `guard` (the download's own
+/// folder, `backup::create_download`) held in the stream state so the
+/// folder goes when the body is done or dropped.
 ///
-/// Fused on purpose: a body layer may poll the stream once more after
-/// it has ended (the compression middleware does, while it finishes
-/// its encoder), and a bare `unfold` panics on that. The panic killed
-/// the download mid-stream for every browser that advertised
-/// `Accept-Encoding`, while curl, which does not, got the whole file.
+/// Fused on purpose: the compression layer polls once more after the end
+/// while it finishes its encoder, and a bare `unfold` panics there,
+/// cutting the download off for every browser that sends
+/// `Accept-Encoding`.
 fn file_stream(
     file: tokio::fs::File,
     guard: Option<backup::WorkDirGuard>,
@@ -286,9 +280,8 @@ pub async fn api_backup_download(
     }
 }
 
-/// One folder run with the scheduled-task bookkeeping the supervised
-/// loop also does, so a manual run shows up in System → Scheduled
-/// Tasks the same way.
+/// One folder run with the scheduled-task bookkeeping the supervised loop
+/// does, so a manual run shows in System → Scheduled Tasks too.
 async fn run_to_folder_tracked(state: &AppState) -> Result<backup::FolderRun, BackupError> {
     let cfg = config::get_config(&state.db)
         .await
@@ -296,10 +289,8 @@ async fn run_to_folder_tracked(state: &AppState) -> Result<backup::FolderRun, Ba
         .flatten()
         .unwrap_or_default();
     let paths = BackupPaths::from_env();
-    // Asked before the row is touched: a second "Back up now" while one
-    // runs used to mark the task started, be refused the lock, and write
-    // "error, a backup is already running" over the row of the run
-    // still going.
+    // Checked before touching the task row, so a second "Back up now"
+    // can't write "already running" over the row of the run in progress.
     if backup::is_running() {
         return Err(BackupError::Busy);
     }
@@ -320,8 +311,7 @@ async fn run_to_folder_tracked(state: &AppState) -> Result<backup::FolderRun, Ba
             let _ = scheduled_tasks::mark_finished(&state.db, "backup", "ok", &detail).await;
             Ok(run)
         }
-        // Another backup took the lock between the question above and
-        // the run: its row, and its to finish.
+        // Another backup took the lock since the check: the row is its.
         Err(BackupError::Busy) => Err(BackupError::Busy),
         Err(e) => {
             let msg = e.to_string();
@@ -332,11 +322,10 @@ async fn run_to_folder_tracked(state: &AppState) -> Result<backup::FolderRun, Ba
     }
 }
 
-/// [`run_to_folder_tracked`] in a task of its own, so a request that is
-/// dropped before the backup ends (the page left) does not cut it: the
-/// task row stayed `running` until the next start, and neither the
-/// pruning nor the "Backup saved" log line ran. The other Run now
-/// handlers detach for the same reason (`super::detached_task`).
+/// [`run_to_folder_tracked`] in its own task, so a request dropped before
+/// the backup ends (the page left) doesn't cut it and leave the task row
+/// `running` with no pruning or log line. The other Run now handlers
+/// detach for the same reason (`super::detached_task`).
 async fn run_to_folder_detached(state: AppState) -> Result<backup::FolderRun, BackupError> {
     match super::detached_task(async move { run_to_folder_tracked(&state).await }).await {
         Ok(result) => result,
@@ -627,10 +616,8 @@ pub async fn restore_cancel(
 mod tests {
     use super::*;
 
-    /// o19: a second "Back up now" while one was running marked the
-    /// task started again, was refused the lock, and wrote
-    /// `error | A backup is already running.` over the row of the run
-    /// still going, with an ERROR "Backup failed" in the log.
+    /// A second "Back up now" while one runs must not mark the task
+    /// started again or write an error over the running row.
     #[tokio::test]
     async fn a_refused_run_now_leaves_the_running_backups_row_alone() {
         let db = crate::test_support::in_memory_pool().await;
@@ -641,9 +628,8 @@ mod tests {
             .await
             .unwrap();
         let state = crate::test_support::build_test_app_state(db.clone(), None);
-        // The backup that is running. Behind the backup tests' own
-        // serializer: under plain `cargo test` they share this process,
-        // and one starting while the lock is held here would be refused.
+        // The running backup. Taken behind the backup tests' serializer:
+        // under plain `cargo test` they share this process.
         let _serial = crate::services::backup::tests::SERIAL.lock().await;
         let _running = backup::BACKUP_LOCK.lock().await;
 
@@ -730,9 +716,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The download body is polled once more after it ends by the
-    /// compression layer; an unfused `unfold` panics there and the
-    /// browser sees a failed download.
+    /// The compression layer polls the body once more after it ends; an
+    /// unfused `unfold` panics there.
     #[tokio::test]
     async fn file_stream_yields_none_again_after_the_end() {
         use futures_util::StreamExt;

@@ -1,21 +1,8 @@
-// What a file picker grab sends and what it says afterwards.
-//
-// The picker is one dialog shared by the series page, Wanted and the
-// Search page. The server routes a grab by the indexer its result came
-// from (that indexer's download client and seed rules) and links a
-// Search-page grab to its library series, but only from what the page
-// sends and shows:
-//
-// - no caller handed the picker the result's indexer and the picker
-//   sent none, so every picker grab was routed and recorded as a Nyaa
-//   one;
-// - a batch picked on the Search page was never linked to a series, so
-//   it downloaded and was never imported. The server links it now and
-//   the page has to say which series it went to, as the direct grab
-//   does.
-//
-// The server side of both is covered in Rust (`handlers::grab`,
-// `services::grab_commit`); these hold the scripts.
+// What a file picker grab sends and says afterwards. The picker dialog is
+// shared by the series page, Wanted and Search. It must send the result's
+// indexer (or the grab is routed and recorded as Nyaa), and after a Search
+// batch it must name the library series the server linked it to. The
+// server side is tested in `handlers::grab` and `services::grab_commit`.
 
 import { test, expect, exec, assertHtmxLoaded, withMessage } from './harness.js';
 
@@ -59,8 +46,8 @@ test('the_picker_opens_its_preview_with_the_results_indexer', async ({ page }) =
   expect(bodies[0].series_id).toBe(3);
   expect(bodies[0].info_hash).toBe(HASH);
 
-  // A Nyaa result names no indexer, and the preview carries none.
-  // The handler's own sentence is what the picker shows.
+  // A Nyaa result names no indexer. The picker shows the handler's own
+  // sentence.
   await expect(page.locator('#grab-picker-modal')).toContainText('stopped by the test');
   await exec(page, "window.ryokanModal.close('grab-picker-modal'); return true;");
   await exec(
@@ -81,9 +68,8 @@ test('a_picker_grab_from_the_search_page_says_what_it_was_linked_to', async ({ p
   await page.goto('/search');
   await pickerLoaded(page);
 
-  // The preview, its file list and the confirm, answered here: the
-  // fixture app has no download client. The confirm's answer is the
-  // server's for a batch it linked to a library series.
+  // Answered here (no download client): the confirm answer is the one
+  // for a batch linked to a library series.
   let confirmed = null;
   await page.route('**/api/grab/preview', (route) =>
     route.fulfill({ json: { preview_id: 'p1', status: 'fetching_metadata' } }),

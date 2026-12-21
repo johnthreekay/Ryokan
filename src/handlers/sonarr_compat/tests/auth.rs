@@ -1,9 +1,5 @@
-//! Sonarr shim API-key middleware coverage. Exercises both the
-//! 503/401 split and the header-vs-query-param key delivery paths.
-//! The checks here also implicitly exercise the shared
-//! `handlers::arr_auth::check_api_key` helper — the Radarr variant
-//! has its own parallel suite so both sides of the "Sonarr enabled
-//! vs Radarr enabled" gate are independently fenced.
+//! The Sonarr shim's API-key middleware: the 503 / 401 split and key
+//! delivery by header or query. The Radarr side has its own suite.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -37,9 +33,8 @@ async fn get(
 
 #[tokio::test]
 async fn returns_503_with_retry_after_when_config_row_missing() {
-    // Fresh DB — no config row persisted yet. `get_config` returns
-    // `Ok(None)` and the middleware should advertise "try again
-    // soon" to Seerr rather than marking the indexer broken.
+    // No config row yet: "try again soon" (503), so Seerr doesn't mark
+    // the indexer broken.
     let db = in_memory_pool().await;
     let state = build_test_app_state(db, None);
     let app = sonarr_router(state);
@@ -59,9 +54,7 @@ async fn returns_503_with_retry_after_when_config_row_missing() {
 #[tokio::test]
 async fn returns_503_when_shim_is_disabled_in_config() {
     let db = in_memory_pool().await;
-    // Shim disabled — `sonarr_enabled = false` from the default
-    // config. Save an empty key to hit the `!enabled || key.empty()`
-    // branch.
+    // Shim disabled (the default) with an empty key.
     crate::models::config::save_config(&db, &crate::models::config::Config::default())
         .await
         .unwrap();
@@ -73,8 +66,8 @@ async fn returns_503_when_shim_is_disabled_in_config() {
 
 #[tokio::test]
 async fn a_sanitizer_placeholder_key_counts_as_no_key() {
-    // A restored sanitized backup used to leave `[REDACTED]` as the
-    // configured key, and anyone could send it.
+    // A restored sanitized backup's `[REDACTED]` key must not be
+    // accepted.
     let db = in_memory_pool().await;
     crate::test_support::seed_sonarr_enabled(&db, "[REDACTED]").await;
     let state = build_test_app_state(db, None);
@@ -87,7 +80,7 @@ async fn a_sanitizer_placeholder_key_counts_as_no_key() {
 
 #[tokio::test]
 async fn wrong_keys_from_one_client_are_throttled() {
-    // A user-typed key can be short, and nothing limited guessing it.
+    // A user-typed key can be short, so guessing is throttled.
     let db = in_memory_pool().await;
     crate::test_support::seed_sonarr_enabled(&db, "the-real-key-0123456789").await;
     let state = build_test_app_state(db, None);
@@ -154,9 +147,8 @@ async fn accepts_api_key_via_query_param() {
 
 #[tokio::test]
 async fn header_key_takes_precedence_over_query_param() {
-    // When both arrive, the header is read first. If an attacker
-    // appended `?apikey=wrong` to a proxied URL and the header
-    // carried the real key, the request should still succeed.
+    // With both, the header is read first: a wrong `?apikey=` appended
+    // to a proxied URL doesn't spoil a correct header.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
@@ -167,10 +159,8 @@ async fn header_key_takes_precedence_over_query_param() {
 
 #[tokio::test]
 async fn percent_encoded_query_key_is_decoded_before_compare() {
-    // Seerr URL-encodes `=`, `+`, `&`, `%` in the apikey value.
-    // The middleware must percent-decode before constant-time
-    // compare or every key that contains one of those bytes
-    // silently rejects.
+    // Seerr percent-encodes `=`, `+`, `&` and `%` in the query key; the
+    // middleware must decode before comparing.
     let db = in_memory_pool().await;
     let raw_key = "key-with-plus+and=and&and%25";
     let encoded_key = urlencoding::encode(raw_key).into_owned();
@@ -183,9 +173,8 @@ async fn percent_encoded_query_key_is_decoded_before_compare() {
 
 #[tokio::test]
 async fn case_variant_quality_profile_route_accepts_same_key() {
-    // Seerr ships both `qualityprofile` and `qualityProfile`
-    // depending on version. Both route to the same handler and
-    // both must accept the shared api key.
+    // Seerr sends `qualityprofile` or `qualityProfile` depending on its
+    // version; both must take the key.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);

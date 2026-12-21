@@ -1,30 +1,14 @@
 use super::*;
 
-/// Regression: a legacy install has `episode_grab_history.torrent_name`
-/// populated with the release title for every historical grab. The
-/// column-rename path previously ran
-///   RENAME torrent_name → file_name (.ok())
-///   ADD COLUMN file_name TEXT (.ok())
-/// back-to-back. If the RENAME failed for any reason (DB lock, FK
-/// quirk, I/O hiccup) the subsequent ADD silently created an empty
-/// `file_name` column on top of intact `torrent_name` data and every
-/// prior row's release title was effectively lost — `.ok()` on both
-/// statements meant no log line, no error, nothing to alert the
-/// operator.
-///
-/// This test exercises the happy path: pre-create the table with the
-/// legacy schema, stuff a row into it, run migrate, confirm the row's
-/// file_name now carries what torrent_name held.
+/// The `torrent_name` to `file_name` rename keeps the data (an ADD in
+/// place of the rename would leave `file_name` empty).
 #[tokio::test]
 async fn migrate_renames_legacy_torrent_name_to_file_name_preserving_data() {
     let db = SqlitePool::connect("sqlite::memory:")
         .await
         .expect("in-memory sqlite");
 
-    // Pre-create episode_grab_history with the legacy schema (column
-    // is `torrent_name`, no `file_name`). CREATE TABLE IF NOT EXISTS
-    // inside migrate() will then skip this table and migrate() will
-    // reach the rename branch under test.
+    // The legacy schema, so migrate's CREATE skips it and the rename runs.
     sqlx::query(
         r#"
         CREATE TABLE episode_grab_history (
@@ -61,9 +45,6 @@ async fn migrate_renames_legacy_torrent_name_to_file_name_preserving_data() {
 
     migrate(&db).await.expect("migrate must succeed");
 
-    // After migrate, the data that lived in `torrent_name` must now be
-    // in `file_name`. If the rename failed and the defensive ADD
-    // branch ran instead, this value would be empty (the default).
     let file_name: String =
         sqlx::query_scalar("SELECT file_name FROM episode_grab_history WHERE id = 1")
             .fetch_one(&db)
@@ -71,26 +52,17 @@ async fn migrate_renames_legacy_torrent_name_to_file_name_preserving_data() {
             .expect("row 1 must still exist");
     assert_eq!(file_name, "[Group] Show - 01 [WEB-DL 1080p].mkv");
 
-    // And the old column should no longer be there (RENAME moved it,
-    // didn't duplicate it).
     assert!(!column_exists(&db, "episode_grab_history", "torrent_name").await);
 }
 
-/// PR #37's first migration attempt ran ADD-then-RENAME for the
-/// `restrict_to_group` → `restrict_to_uploader` rename, so any DB
-/// that booted that build ended up with both columns: the legacy
-/// one populated with the user's uploader value, the new one
-/// empty. The fix for that ships the recovery pass tested here
-/// — on a DB with both columns present, the user's value must
-/// land in the new column and the legacy column must drop.
+/// Both columns present (an earlier ADD-then-RENAME): the value moves to
+/// the new column and the legacy one is dropped.
 #[tokio::test]
 async fn reconcile_rename_recovers_half_migrated_restrict_to_group() {
     let db = SqlitePool::connect("sqlite::memory:")
         .await
         .expect("in-memory sqlite");
 
-    // Simulate the PR #37 v1 broken state: pre-create `config`
-    // with BOTH columns, legacy populated, new empty.
     sqlx::query(
         r#"CREATE TABLE config (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -127,15 +99,13 @@ async fn reconcile_rename_recovers_half_migrated_restrict_to_group() {
         "user's uploader value must be copied forward into the new column"
     );
 
-    // Legacy column should be gone after the reconcile.
     assert!(
         !column_exists(&db, "config", "default_restrict_to_group").await,
         "orphan legacy column must be dropped once data has been copied"
     );
 }
 
-/// Legacy-only state (DB migrated from a build predating PR #37):
-/// rename the column in place, keep the data.
+/// Legacy column only: renamed in place, data kept.
 #[tokio::test]
 async fn reconcile_rename_brings_legacy_column_forward() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -173,10 +143,8 @@ async fn reconcile_rename_brings_legacy_column_forward() {
     assert!(!column_exists(&db, "config", "default_restrict_to_group").await);
 }
 
-/// Both columns, new column already populated — user's live value
-/// must win over the stale legacy value. Edge case: the old
-/// rename attempt was half-successful somehow (or a user
-/// manually edited the new column).
+/// Both columns, new one already set: the live value wins over the stale
+/// legacy one.
 #[tokio::test]
 async fn reconcile_rename_does_not_overwrite_populated_new_column() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -220,8 +188,7 @@ async fn reconcile_rename_does_not_overwrite_populated_new_column() {
     );
 }
 
-/// Fresh install — neither column exists yet. Reconcile must
-/// ADD the new column with the empty default.
+/// Neither column: the new one is added with the empty default.
 #[tokio::test]
 async fn reconcile_rename_adds_new_column_on_fresh_install() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -258,7 +225,7 @@ async fn reconcile_rename_adds_new_column_on_fresh_install() {
     assert_eq!(uploader, "", "fresh install starts with the default empty");
 }
 
-// ─── Idempotency + schema shape ──────────────────────────
+// Idempotency and schema shape.
 
 async fn fresh_migrated_pool() -> SqlitePool {
     let pool = SqlitePool::connect("sqlite::memory:")
@@ -289,11 +256,7 @@ async fn migrate_on_empty_db_succeeds() {
 
 #[tokio::test]
 async fn migrate_is_idempotent_on_second_invocation() {
-    // The CREATE TABLE IF NOT EXISTS + ALTER TABLE … ADD COLUMN
-    // with .ok() pattern is the whole point of in-code migrations
-    // — running migrate() twice on the same pool must not error.
-    // A refactor that swaps in a stricter IF NOT EXISTS variant
-    // (or forgets .ok() on a new ALTER) would trip this test.
+    // A new ALTER without `.ok()` would fail the second run.
     let db = SqlitePool::connect("sqlite::memory:")
         .await
         .expect("in-memory sqlite");
@@ -303,10 +266,9 @@ async fn migrate_is_idempotent_on_second_invocation() {
         .expect("second migrate must also succeed");
 }
 
-/// A task's stored summary is rewritten in the wording a run writes
-/// today, so a task that has not run since stops showing the old line:
-/// the RSS summary becomes the pipe list, from its dot form and from
-/// its comma form, and another task's dot list becomes a comma list.
+/// Stored summaries take today's wording: the RSS summary becomes the
+/// pipe list from its dot and comma forms, another task's dot list a
+/// comma list.
 #[tokio::test]
 async fn migrate_rewrites_old_separators_in_stored_task_summaries() {
     let db = fresh_migrated_pool().await;
@@ -339,11 +301,9 @@ async fn migrate_rewrites_old_separators_in_stored_task_summaries() {
         .await
         .expect("seed rss run");
 
-    // Twice: the second pass finds nothing left to rewrite, and writes
-    // nothing. The trigger counts every row an UPDATE touches from
-    // here on: the rewrite once matched its own output (a LIKE that
-    // does not tell "matched" from "Matched") and wrote every row
-    // again on each start.
+    // A later start finds nothing to rewrite and writes no row (a
+    // case-blind LIKE would match the new wording and rewrite every row).
+    // The trigger counts every row an UPDATE touches.
     migrate(&db).await.expect("second migrate");
     sqlx::query("CREATE TABLE rewrite_count (n INTEGER NOT NULL)")
         .execute(&db)
@@ -406,12 +366,7 @@ async fn migrate_rewrites_old_separators_in_stored_task_summaries() {
 
 #[tokio::test]
 async fn migrate_creates_core_tables() {
-    // Spot-check the load-bearing tables — adding a new one is
-    // fine, but silently dropping one of these is the kind of
-    // regression that lives undetected until a user reports data
-    // loss. Limit the list to a handful of foundational ones
-    // rather than every single table to avoid churn noise when
-    // schema evolves.
+    // A spot check of foundational tables, not every table.
     let db = fresh_migrated_pool().await;
     for table in [
         "users",
@@ -434,12 +389,7 @@ async fn migrate_creates_core_tables() {
 
 #[tokio::test]
 async fn foreign_keys_pragma_is_enabled_after_migrate() {
-    // sqlx enables `PRAGMA foreign_keys = ON` by default, but
-    // that default is a design dependency several migrations and
-    // models rely on (rss_seen NO ACTION handling, series
-    // CASCADE, etc.). Pinning here so a future sqlx upgrade that
-    // changed the default would fail this test loudly rather
-    // than silently corrupting child-table state.
+    // sqlx's default, which the CASCADE and NO ACTION policies depend on.
     let db = fresh_migrated_pool().await;
     let pragma: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
         .fetch_one(&db)
@@ -450,10 +400,6 @@ async fn foreign_keys_pragma_is_enabled_after_migrate() {
 
 #[tokio::test]
 async fn deleting_a_series_cascades_to_grabbed_torrents() {
-    // Per the schema, grabbed_torrents.series_id has ON DELETE
-    // CASCADE. Removing a series must take its grabs with it or
-    // the DB ends up with orphaned grab rows that lookup paths
-    // fail on.
     let db = fresh_migrated_pool().await;
     sqlx::query(
         "INSERT INTO series (anilist_id, title, title_romaji, folder_name) \
@@ -531,14 +477,8 @@ async fn deleting_a_series_cascades_to_episode_quality_tags() {
 
 #[tokio::test]
 async fn rss_seen_is_no_action_not_cascade_on_series() {
-    // The FK policy for `rss_seen.series_id` is deliberately
-    // `NO ACTION`, not CASCADE — the audit trail survives a
-    // series deletion. series::remove is responsible for
-    // NULL-ing out rss_seen.series_id BEFORE the series row
-    // delete to satisfy the FK constraint. This test exercises
-    // the "survive the delete" half of that contract — setting
-    // series_id = NULL first, then deleting the series row,
-    // then confirming rss_seen still has its bookkeeping row.
+    // `rss_seen.series_id` is NO ACTION so the audit trail survives a
+    // series delete, once `series::remove` has NULLed the column.
     let db = fresh_migrated_pool().await;
     sqlx::query(
         "INSERT INTO series (anilist_id, title, title_romaji, folder_name) \
@@ -559,9 +499,6 @@ async fn rss_seen_is_no_action_not_cascade_on_series() {
         .await
         .unwrap();
 
-    // Per series::remove: NULL out the FK first, THEN delete the
-    // series row. Without this two-step, the DELETE errors on FK
-    // constraint failure.
     sqlx::query("UPDATE rss_seen SET series_id = NULL WHERE series_id = ?")
         .bind(series_id)
         .execute(&db)
@@ -573,8 +510,6 @@ async fn rss_seen_is_no_action_not_cascade_on_series() {
         .await
         .expect("delete after NULL-out should succeed");
 
-    // The audit row survives — same guid, series_id now NULL,
-    // series_title kept for reference.
     let remaining: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM rss_seen WHERE item_key = 'guid-keep'")
             .fetch_one(&db)
@@ -588,11 +523,7 @@ async fn rss_seen_is_no_action_not_cascade_on_series() {
 
 #[tokio::test]
 async fn direct_series_delete_without_null_out_fails_fk_constraint() {
-    // The counter-test: attempting to delete a series without
-    // first NULL-ing out `rss_seen.series_id` must fail with a
-    // FK constraint error. Pins the invariant that series::remove
-    // relies on — if a future refactor drops the NO ACTION policy
-    // on rss_seen, this test catches it.
+    // Without the NULL first, the delete must fail on the FK.
     let db = fresh_migrated_pool().await;
     sqlx::query(
         "INSERT INTO series (anilist_id, title, title_romaji, folder_name) \
@@ -626,10 +557,7 @@ async fn direct_series_delete_without_null_out_fails_fk_constraint() {
 #[tokio::test]
 async fn migrate_creates_schema_migrations_table() {
     let db = fresh_migrated_pool().await;
-    // Not populated by `migrate()` directly — created on first
-    // use by `ensure_schema_migrations_table` in group_source_map.
-    // Run that seed path to ensure the table exists + is
-    // writable.
+    // Created on first use by `ensure_schema_migrations_table`.
     group_source_map::seed_defaults(&db)
         .await
         .expect("seed_defaults should succeed");
@@ -639,19 +567,9 @@ async fn migrate_creates_schema_migrations_table() {
     );
 }
 
-/// Stronger companion to `migrate_is_idempotent_on_second_invocation`
-/// — that test only proves the second call doesn't *error*. This one
-/// proves it doesn't silently *mutate* user-set values that the
-/// initial migration backfilled.
-///
-/// The Jellyfin URL backfill is the load-bearing case: it derives
-/// `jellyfin_url` from the legacy `jellyfin_host`/`jellyfin_port`/
-/// `jellyfin_use_ssl` columns when `jellyfin_url` is empty. Without
-/// the `WHERE jellyfin_url = ''` gate, a second migration call after
-/// the user customized the derived URL would clobber it back to the
-/// host-derived form. The gate is the actual idempotency guarantee
-/// for every other UPDATE-style backfill in `migrate()`; this test
-/// pins it for the most user-impactful one.
+/// A second run must not overwrite a value a backfill derived and the
+/// user then changed: the `jellyfin_url = ''` gate on the Jellyfin URL
+/// backfill.
 #[tokio::test]
 async fn migrate_does_not_overwrite_user_values_on_second_invocation() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -659,11 +577,7 @@ async fn migrate_does_not_overwrite_user_values_on_second_invocation() {
         .expect("in-memory sqlite");
     migrate(&db).await.expect("first migrate");
 
-    // migrate() doesn't seed the config row (`save_config` does that
-    // on first settings-page write). Seed a minimal row directly so
-    // the test exercises the user-customized-URL → second-migrate
-    // path. Only the four jellyfin_* columns the backfill cares
-    // about need real values.
+    // migrate() doesn't create the config row.
     sqlx::query(
         "INSERT INTO config (id, jellyfin_url, jellyfin_host, jellyfin_port, jellyfin_use_ssl) \
          VALUES (1, 'https://my.real.jellyfin.example/jf', 'derived.example', '8096', 0)",
@@ -684,22 +598,14 @@ async fn migrate_does_not_overwrite_user_values_on_second_invocation() {
     );
 }
 
-/// Pin behavior of the typed-rename helper for the
-/// `force_tmdb_fallback` → `force_kitsu_fallback` recovery path.
-/// PR #37's regression shape (ADD-then-RENAME with `.ok()`) used to
-/// leave a stray INTEGER column alongside the new one on a post-
-/// migrated install, with the user's enable/disable bit stranded in
-/// either column depending on which migrate() build ran first.
-/// `reconcile_column_rename_typed` collapses every starting state to
-/// "new column exists, value preserved, legacy column dropped".
+/// Both INTEGER columns present: the bit moves to the new column and the
+/// legacy one is dropped.
 #[tokio::test]
 async fn reconcile_typed_rename_recovers_half_migrated_integer_column() {
     let db = SqlitePool::connect("sqlite::memory:")
         .await
         .expect("in-memory sqlite");
 
-    // Simulate the half-migrated state: BOTH columns present, user's
-    // bit in the legacy one, new one still at the default 0.
     sqlx::query(
         r#"CREATE TABLE config (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -741,10 +647,8 @@ async fn reconcile_typed_rename_recovers_half_migrated_integer_column() {
     );
 }
 
-/// The fresh-install path: neither column exists yet, the typed
-/// helper must add the new one with the caller-supplied INTEGER
-/// declaration (not the TEXT default the string-flavored helper
-/// uses).
+/// Neither column: the new one is added with the caller's INTEGER
+/// declaration.
 #[tokio::test]
 async fn reconcile_typed_rename_adds_integer_column_on_fresh_install() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -781,21 +685,8 @@ async fn reconcile_typed_rename_adds_integer_column_on_fresh_install() {
     );
 }
 
-// ─── expansion (2026-04-28) ────────────────────────────────────
-// Added to bring migrations test density up to the planned ~40 mark.
-// Categories:
-//   • Per-table-group existence (cache, seed, external-account tables)
-//   • Default values land on fresh install
-//   • Additional FK cascade + SET NULL behaviors not covered above
-//   • Schema invariants (UNIQUE + CHECK constraints fire as designed)
-//   • Index existence (the partial UNIQUE indexes are load-bearing
-//     for hash-dedup + mal_id collision prevention)
-
 #[tokio::test]
 async fn migrate_creates_metadata_cache_tables() {
-    // Provider chain (AL → Jikan/MAL → Kitsu) leans on these caches
-    // hard. Dropping one of them turns the metadata fallback path
-    // into an unbounded re-fetch loop.
     let db = fresh_migrated_pool().await;
     for table in [
         "episode_cache",
@@ -838,10 +729,6 @@ async fn migrate_creates_seed_and_settings_tables() {
 
 #[tokio::test]
 async fn migrate_creates_external_account_tables() {
-    // #62 (AL/MAL link). external_accounts holds the encrypted token
-    // per linked provider; series_custom_lists records per-series
-    // membership in each list. Both load-bearing for the watch-list
-    // sync background task.
     let db = fresh_migrated_pool().await;
     for table in ["external_accounts", "series_custom_lists", "series_genres"] {
         assert!(
@@ -853,8 +740,6 @@ async fn migrate_creates_external_account_tables() {
 
 #[tokio::test]
 async fn migrate_creates_artwork_cache_tables() {
-    // Artwork pipeline writes through these three tables; missing
-    // any of them silently breaks cover/banner downloads.
     let db = fresh_migrated_pool().await;
     for table in ["artwork_cache", "image_blobs", "image_refs"] {
         assert!(
@@ -864,13 +749,8 @@ async fn migrate_creates_artwork_cache_tables() {
     }
 }
 
-// ─── Default-value tests ─────────────────────────────────────────────
-//
-// Each test reads the default that a fresh `INSERT INTO config (id)
-// VALUES (1)` (only the singleton row) produces for one column. A
-// regression that flips a default in the wrong direction (e.g.,
-// title_language → 'native' on first boot) would silently surprise
-// users.
+// Fresh-install defaults: each test reads one column of a bare
+// `INSERT INTO config (id) VALUES (1)`.
 
 async fn insert_default_config_row(db: &SqlitePool) {
     sqlx::query("INSERT OR IGNORE INTO config (id) VALUES (1)")
@@ -914,12 +794,7 @@ async fn migrate_default_jellyfin_use_ssl_is_zero() {
 
 #[tokio::test]
 async fn migrate_default_rss_interval_minutes_is_fifteen() {
-    // Bumped from 5 → 15 on 2026-05-03 because non-Nyaa RSS feeds
-    // (SubsPlease + similar direct-feed publishers) consistently
-    // rate-limit at the five-minute cadence. See the migration
-    // doc-comment at `migrations::mod::migrate` for the full
-    // rationale; this test pins the fresh-install default so a
-    // future quiet revert to 5 fails loudly.
+    // Not 5: direct feeds rate-limit at that cadence.
     let db = fresh_migrated_pool().await;
     insert_default_config_row(&db).await;
     let v: i64 = sqlx::query_scalar("SELECT rss_interval_minutes FROM config WHERE id = 1")
@@ -942,10 +817,7 @@ async fn migrate_default_quality_profile_is_web_1080() {
 
 #[tokio::test]
 async fn migrate_default_series_monitor_mode_is_future() {
-    // series.monitor_mode default is read on every series insert
-    // that doesn't override it. A regression that flipped this to
-    // "all" would silently auto-grab the back-catalogue on every
-    // Add Series.
+    // "all" would grab the whole back catalogue on every add.
     let db = fresh_migrated_pool().await;
     sqlx::query(
         "INSERT INTO series (anilist_id, title, title_romaji, folder_name) \
@@ -961,7 +833,7 @@ async fn migrate_default_series_monitor_mode_is_future() {
     assert_eq!(v, "future");
 }
 
-// ─── Additional FK cascade behavior ──────────────────────────────────
+// FK cascades.
 
 #[tokio::test]
 async fn deleting_a_series_cascades_to_episode_grab_history() {
@@ -977,7 +849,6 @@ async fn deleting_a_series_cascades_to_episode_grab_history() {
         .fetch_one(&db)
         .await
         .unwrap();
-    // Need a grabbed_torrent for the FK chain.
     sqlx::query(
         "INSERT INTO episode_grab_history (series_id, episode_number, release_title) \
          VALUES (?, 1, 'fixture release')",
@@ -1042,11 +913,7 @@ async fn deleting_a_series_cascades_to_episode_monitor_state() {
 
 #[tokio::test]
 async fn deleting_a_grabbed_torrent_cascades_to_grabbed_torrent_series() {
-    // The auto-expand sibling-routing rows (grabbed_torrent_series)
-    // belong to a single grab and have no meaning if the parent
-    // grab vanishes — so the FK cascades. Tested explicitly here
-    // because removing this cascade would silently leave ghost
-    // route rows that post-processing would later try to act on.
+    // Route rows left behind would be acted on by post-processing.
     let db = fresh_migrated_pool().await;
     sqlx::query(
         "INSERT INTO series (anilist_id, title, title_romaji, folder_name) \
@@ -1098,10 +965,7 @@ async fn deleting_a_grabbed_torrent_cascades_to_grabbed_torrent_series() {
 
 #[tokio::test]
 async fn deleting_an_external_account_sets_synced_series_pointer_to_null() {
-    // ON DELETE SET NULL on series.synced_from_external_account_id
-    // — unlinking an AL/MAL account must NOT cascade-drop the
-    // imported series rows. Just clears the pointer so the user
-    // keeps their library.
+    // Unlinking an account keeps the imported series.
     let db = fresh_migrated_pool().await;
     sqlx::query(
         "INSERT INTO external_accounts (provider, provider_user_id, username, \
@@ -1131,7 +995,6 @@ async fn deleting_an_external_account_sets_synced_series_pointer_to_null() {
         .await
         .expect("delete external account");
 
-    // Series row survives, pointer is NULL.
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series WHERE anilist_id = 20")
         .fetch_one(&db)
         .await
@@ -1149,14 +1012,10 @@ async fn deleting_an_external_account_sets_synced_series_pointer_to_null() {
     );
 }
 
-// ─── Schema invariants — UNIQUE + CHECK constraints ─────────────────
+// UNIQUE and CHECK constraints.
 
 #[tokio::test]
 async fn config_id_check_constraint_enforces_singleton() {
-    // `config` has CHECK (id = 1) — only ever one config row. A
-    // refactor that drops the check would let a test write id=2 and
-    // silently shadow the real config until a query fetched the
-    // wrong id.
     let db = fresh_migrated_pool().await;
     insert_default_config_row(&db).await;
     let res = sqlx::query("INSERT INTO config (id) VALUES (2)")
@@ -1205,9 +1064,8 @@ async fn series_anilist_id_unique_rejects_duplicate() {
 
 #[tokio::test]
 async fn series_rows_may_share_a_mal_id() {
-    // #292: AniList splits some MAL entries in two (Steel Ball Run's
-    // 1st STAGE and 2nd - 3rd STAGE are both MAL 61469), so a MAL id
-    // is not a series identity.
+    // AniList splits some MAL entries in two (Steel Ball Run's 1st STAGE
+    // and 2nd - 3rd STAGE are both MAL 61469).
     let db = fresh_migrated_pool().await;
     for (anilist, title) in [(190327, "1st"), (210482, "2nd")] {
         sqlx::query(
@@ -1224,8 +1082,8 @@ async fn series_rows_may_share_a_mal_id() {
     }
 }
 
-/// The `series` definition installs created before #292 carry, with
-/// the column-level UNIQUE on `mal_id` and the old unique index.
+/// The older `series` definition, with the column-level UNIQUE on
+/// `mal_id` and the old unique index.
 async fn pool_with_pre_292_series(db: &SqlitePool) {
     sqlx::query(
         r#"
@@ -1341,9 +1199,6 @@ async fn pre_292_series_table_is_rebuilt_without_the_mal_id_unique() {
 
 #[tokio::test]
 async fn external_accounts_provider_check_rejects_unknown_provider() {
-    // Schema-level guard against typos. The application-layer
-    // `link()` call also enforces "at most one provider," but the
-    // CHECK is a second line of defense for the value itself.
     let db = fresh_migrated_pool().await;
     let res = sqlx::query(
         "INSERT INTO external_accounts (provider, provider_user_id, username, \
@@ -1360,10 +1215,7 @@ async fn external_accounts_provider_check_rejects_unknown_provider() {
 
 #[tokio::test]
 async fn external_accounts_provider_unique_rejects_two_same_provider_rows() {
-    // The application-layer `link()` is the primary at-most-one-of-
-    // each guard, but the table also carries a `UNIQUE (provider)`
-    // constraint as a backstop. Pin both so a refactor that drops
-    // the UNIQUE doesn't silently let two anilist rows coexist.
+    // `UNIQUE (provider)` backs up `link()`'s own check.
     let db = fresh_migrated_pool().await;
     sqlx::query(
         "INSERT INTO external_accounts (provider, provider_user_id, username, \
@@ -1386,7 +1238,7 @@ async fn external_accounts_provider_unique_rejects_two_same_provider_rows() {
     );
 }
 
-// ─── Index existence ────────────────────────────────────────────────
+// Indexes.
 
 async fn index_exists(db: &SqlitePool, name: &str) -> bool {
     sqlx::query_scalar::<_, i64>(
@@ -1401,11 +1253,7 @@ async fn index_exists(db: &SqlitePool, name: &str) -> bool {
 
 #[tokio::test]
 async fn migrate_creates_partial_unique_index_for_active_grab_dedup() {
-    // `idx_grabbed_torrents_hash_active` backs the atomic dedup in
-    // `record_grab`. Without this partial UNIQUE index, two
-    // concurrent grab attempts for the same hash both succeed,
-    // producing a duplicate grab row that the rest of the pipeline
-    // mishandles.
+    // Without it, two concurrent grabs of one hash both get a row.
     let db = fresh_migrated_pool().await;
     assert!(
         index_exists(&db, "idx_grabbed_torrents_hash_active").await,
@@ -1420,11 +1268,10 @@ async fn migrate_indexes_series_mal_id_without_uniqueness() {
     assert!(!index_exists(&db, "idx_series_mal_id").await);
 }
 
-/// The franchise loader's two queries (`identify::load::fingerprint` and
-/// `relation_rows`, copied here) run per search target, RSS sync and
-/// misgrab verdict. Every step that touches a provider cache must go
-/// through an index: a bare table scan of `provider_metadata_cache` reads
-/// every multi-KB `detail_json` overflow chain.
+/// The franchise loader's two queries (copied from `identify::load`) run
+/// per search target, RSS sync and misgrab verdict, so every step on a
+/// provider cache must use an index: a scan of `provider_metadata_cache`
+/// reads every multi-KB `detail_json` overflow chain.
 #[tokio::test]
 async fn identify_franchise_queries_do_not_scan_provider_caches() {
     let db = fresh_migrated_pool().await;
@@ -1481,15 +1328,13 @@ async fn episode_grab_history_gains_match_provenance_columns() {
         .unwrap();
         assert_eq!(n, 1, "column {col} missing");
     }
-    // Running the migration again must be a no-op.
     crate::models::migrations::migrate(&db)
         .await
         .expect("second migrate is idempotent");
 }
 
-/// The Media Server card's files switch is on for an install that
-/// upgrades into it, whose settings row was written before the column
-/// was there, and running the migration again leaves a choice alone.
+/// `write_nfo_files` is on for an existing settings row, and a second run
+/// keeps the user's choice.
 #[tokio::test]
 async fn the_media_server_files_switch_is_on_for_an_existing_install() {
     let db = fresh_migrated_pool().await;
@@ -1529,7 +1374,7 @@ async fn the_media_server_files_switch_is_on_for_an_existing_install() {
 
 #[tokio::test]
 async fn import_robustness_columns_exist_with_defaults() {
-    // #205: the stall timer's stamp on grabs and its window on config.
+    // The stall timer's stamp on grabs and its limit on config.
     let db = fresh_migrated_pool().await;
     for (table, col) in [
         ("grabbed_torrents", "completed_seen_at"),
@@ -1555,8 +1400,6 @@ async fn import_robustness_columns_exist_with_defaults() {
 
 #[tokio::test]
 async fn client_removal_columns_exist_with_defaults() {
-    // Issue #228: the per-client remove-after-import switch and the
-    // per-grab stamps.
     let db = fresh_migrated_pool().await;
     for (table, col) in [
         ("download_clients", "remove_completed"),
@@ -1594,10 +1437,8 @@ async fn client_removal_columns_exist_with_defaults() {
         .expect("second migrate is idempotent");
 }
 
-/// #330 — Before the strict switch, RSS refused every group off a
-/// non-empty Preferred Group list. The one-shot turns the switch on for
-/// an install that had one, exactly once: a user who turns it off again
-/// keeps it off across restarts.
+/// The one-shot turns the strict switch on where a Preferred Group list
+/// exists, once: turned off again, it stays off.
 #[tokio::test]
 async fn strict_preferred_groups_turns_on_once_for_an_existing_list() {
     let db = fresh_migrated_pool().await;
@@ -1614,8 +1455,7 @@ async fn strict_preferred_groups_turns_on_once_for_an_existing_list() {
         "a fresh install starts with the switch off"
     );
 
-    // An install from before the switch: a list, and no record of the
-    // one-shot having run.
+    // An older install: a list, and the one-shot not yet run.
     sqlx::query("UPDATE config SET preferred_groups = 'SubsPlease, Erai-raws' WHERE id = 1")
         .execute(&db)
         .await
@@ -1663,7 +1503,7 @@ async fn strict_preferred_groups_stays_off_without_a_list() {
     assert_eq!(only_groups_default, "''");
 }
 
-// ─── The Download path from before clients had rows ──────
+// The single-client download path.
 
 async fn client_download_path(db: &SqlitePool, name: &str) -> String {
     sqlx::query_scalar("SELECT download_path FROM download_clients WHERE name = ?")
@@ -1673,15 +1513,8 @@ async fn client_download_path(db: &SqlitePool, name: &str) -> String {
         .unwrap()
 }
 
-/// A client row with a blank Download path used to take the path field
-/// of the single client slot there was before rows, which Settings no
-/// longer shows. Blank now means no mapping, so the start that brings
-/// that change puts the old value on the rows that were using it: every
-/// blank row of a torrent client, whatever its kind (a second torrent
-/// client added later with its path left blank imported through that
-/// value too). Their imports go on working and the path is on the form
-/// where it can be cleared. A usenet client is no longer mapped through
-/// it: that reading of a job's folder was never right.
+/// The single-client download path goes once onto every blank torrent
+/// client row, of any kind, and never onto a usenet row.
 #[tokio::test]
 async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
     let db = fresh_migrated_pool().await;
@@ -1710,7 +1543,7 @@ async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
         .await
         .unwrap();
     }
-    // As on the first start of a version that has the step.
+    // As if the one-shot hadn't run.
     sqlx::query("DELETE FROM schema_migrations WHERE id = 'legacy_download_path_on_rows_v1'")
         .execute(&db)
         .await

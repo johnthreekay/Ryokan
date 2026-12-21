@@ -1,10 +1,7 @@
-// System's long runs against the page that is showing when they end.
-//
-// Sync RSS Now, a task's Run now and a restore's upload each load the
-// page again when they are done, to show what they did. They can take
-// minutes, a boosted navigation does not cancel them, and the reload hit
-// whatever page was showing by then: a Settings form half filled in, or
-// the file picker, whose preview a reload cancels.
+// System's long runs (Sync RSS Now, a task's Run now, a restore upload)
+// reload System when done. They can take minutes and survive a boosted
+// navigation, so if another page is showing by then they must toast
+// instead of reloading it (a half-filled form, an open file picker).
 
 import { test, expect, clickSidebarLink } from './harness.js';
 
@@ -25,8 +22,6 @@ async function hold(page, url, json) {
   return held;
 }
 
-// Away from System to a form, something typed in it, the run ends: the
-// form is as it was, and a toast says how the run went.
 async function typeElsewhereWhile(page, held, toast) {
   await clickSidebarLink(page, '/settings', '/settings');
   const field = page.locator('[name="rss_interval_minutes"]');
@@ -87,10 +82,8 @@ test('a_restore_staged_elsewhere_stays_there', async ({ page }) => {
   await typeElsewhereWhile(page, held, 'Restart Ryokan to apply it');
 });
 
-// The third way an upload can end: with no answer at all (the connection
-// dropped, a proxy cut a large body). On its own page that is written
-// under the button; with the page left there is nowhere to write it,
-// and nothing said the restore had not been staged.
+// An upload that gets no answer (connection dropped, a proxy cut a large
+// body) after the page was left must still say the restore wasn't staged.
 test('a_restore_upload_that_fails_elsewhere_says_so', async ({ page }) => {
   const held = gate();
   await page.route('**/api/restore/upload', async (route) => {
@@ -113,8 +106,7 @@ test('a_restore_upload_that_fails_elsewhere_says_so', async ({ page }) => {
   );
 });
 
-// On the page that asked it is still written under the button, which
-// is given back for another try.
+// On its own page it is written under the button, re-enabled for a retry.
 test('a_restore_upload_that_fails_on_its_page_says_so_there', async ({ page }) => {
   await page.route('**/api/restore/upload', (route) => route.abort('connectionreset'));
   await page.goto('/system?tab=backup');
@@ -129,8 +121,7 @@ test('a_restore_upload_that_fails_on_its_page_says_so_there', async ({ page }) =
   await expect(page.locator('#ryokan-toast-stack')).not.toContainText('Restore upload failed');
 });
 
-// What a restore staged from elsewhere warns of is in its toast: the
-// page's own line, which lists it, is not there to be read.
+// A restore staged from another page carries its warnings in the toast.
 test('a_restore_staged_elsewhere_keeps_its_warnings', async ({ page }) => {
   const held = await hold(page, '**/api/restore/upload', {
     ok: true,

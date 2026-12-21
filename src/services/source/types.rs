@@ -1,8 +1,5 @@
-//! Primitive classification types for the source pipeline: enums
-//! (`Source`, `WebKind`, `Resolution`, `Origin`, `DecisionRule`) and the
-//! aggregator's input/output records (`SourceEvidence`,
-//! `ClassificationResult`). Re-exported from `services::source` so callers
-//! keep using the familiar path.
+//! The source pipeline's primitive types, re-exported from
+//! `services::source`.
 
 use serde::Serialize;
 
@@ -10,12 +7,9 @@ use serde::Serialize;
 // Source
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Source of a release, independent of resolution.
-///
-/// `rank()` gives a monotonic ordering for "better source." Ordering is
-/// deliberately `Unknown < Tv < Hdtv < Dvd < Web < BluRay` — this matches
-/// common anime community preferences where BD encodes are considered the
-/// canonical reference and WEB sits a notch below.
+/// Source of a release, independent of resolution. `rank()` orders
+/// `Unknown < Tv < Hdtv < Dvd < Web < BluRay`: BD encodes are the anime
+/// community's reference, WEB a notch below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Source {
     Unknown,
@@ -49,8 +43,7 @@ impl Source {
         }
     }
 
-    /// Parse from the string form stored in the DB. Case-insensitive.
-    /// Returns `Source::Unknown` for unrecognized values.
+    /// Parse the stored string, case-insensitively. `Unknown` when unrecognized.
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "tv" => Source::Tv,
@@ -64,22 +57,12 @@ impl Source {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// WebKind — Sonarr-style sub-classification within the Web source family
+// // WebKind
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Distinguishes the two flavors of `Source::Web` that Sonarr's quality
-/// definitions treat separately:
-///
-/// - **WebDl** — direct download from the streaming platform's CDN (the
-///   stream's actual source file). Higher fidelity, no re-encode.
-/// - **WebRip** — captured/re-encoded from the streaming player. Lower
-///   fidelity than WebDl.
-///
-/// `Unknown` is the fallback when the release tag was just bare "WEB" with
-/// no further qualifier — common for older listings and a lot of fan
-/// releases. A bare-"WEB" release is treated as if neither variant is
-/// strongly indicated, so the rank tuple sees it slot between WebRip and
-/// WebDl rather than overriding either.
+/// The two kinds of `Source::Web` Sonarr's quality definitions separate:
+/// WebDl (the platform's own file, no re-encode) and WebRip (captured and
+/// re-encoded). `Unknown` is a bare "WEB" tag and ranks below both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub enum WebKind {
     #[default]
@@ -89,9 +72,7 @@ pub enum WebKind {
 }
 
 impl WebKind {
-    /// Monotonic ordering: WebDl > WebRip > Unknown. Used by `rank()` so
-    /// the top-level ranking tuple can prefer a WEB-DL over a WEBRip when
-    /// both have the same `Source::Web`/resolution.
+    /// WebDl > WebRip > Unknown, for `ClassificationResult::rank`.
     pub fn rank(self) -> u8 {
         match self {
             WebKind::Unknown => 0,
@@ -100,8 +81,8 @@ impl WebKind {
         }
     }
 
-    /// Display string used in episode labels and persisted to the DB.
-    /// Empty for `Unknown` so it doesn't pollute legacy bare-"WEB" labels.
+    /// Stored and label string. Empty for `Unknown`, so a bare-WEB label gets
+    /// no suffix.
     pub fn as_str(self) -> &'static str {
         match self {
             WebKind::Unknown => "",
@@ -110,8 +91,7 @@ impl WebKind {
         }
     }
 
-    /// Parse from the string form stored in the DB. Accepts both the
-    /// canonical Sonarr forms and a few common variants.
+    /// Parse the stored string, accepting `-`, `.` or no separator.
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "webdl" | "web-dl" | "web.dl" => WebKind::WebDl,
@@ -159,9 +139,7 @@ impl Resolution {
         }
     }
 
-    /// Parse from a resolution string. Accepts both bare numbers ("1080") and
-    /// suffixed forms ("1080p", "1080i"). Returns `Resolution::Unknown` on
-    /// unrecognized input.
+    /// Parse "1080", "1080p" or "1080i". `Unknown` when unrecognized.
     pub fn from_str(s: &str) -> Self {
         let trimmed = s.trim().trim_end_matches(['p', 'i', 'P', 'I']);
         match trimmed {
@@ -174,15 +152,8 @@ impl Resolution {
         }
     }
 
-    /// Parse from Sonarr's `ResolutionSpecification` integer value. Sonarr
-    /// stores the raw pixel height (480, 576, 720, 1080, 2160), with `0 =
-    /// Unknown`. Sonarr also defines `360` and `540` variants; Ryokan
-    /// folds both to `Unknown` since we don't classify them as distinct
-    /// tiers and anime releases at those heights are rare.
-    ///
-    /// Used by the Custom Formats parser (`services/custom_formats/parser.rs`)
-    /// to compile a `ResolutionSpecification` into a comparison against
-    /// `ClassificationResult::resolution`.
+    /// From Sonarr's `ResolutionSpecification` value: the pixel height, `0`
+    /// for unknown. Sonarr's 360 and 540 fold to `Unknown`.
     pub fn from_int(value: i32) -> Self {
         match value {
             480 => Resolution::R480p,
@@ -194,20 +165,14 @@ impl Resolution {
         }
     }
 
-    /// Derive resolution from explicit pixel dimensions. Used by ffprobe layer
-    /// in Phase 2, and by Layer 1 for cross-referencing against mentioned
-    /// dimensions like "1920x1080".
+    /// From pixel dimensions (ffprobe, or a "1920x1080" in a title). Heights
+    /// are loose lower bounds, so anamorphic and cropped pictures (NTSC and PAL
+    /// DVD, anamorphic 720p) land in their tier.
     ///
-    /// The height thresholds are loose lower-bounds to absorb anamorphic and
-    /// cropped content — NTSC DVD (480), PAL DVD (576), and all the common
-    /// anamorphic 720p variants land inside the same brackets, so no separate
-    /// exact-dimension fallbacks are needed.
-    ///
-    /// The three HD tiers are reached by width as well, as Sonarr's are:
-    /// a 2.39:1 film cut from a 1080p disc is 1920 wide and about 800
-    /// high, and by height alone it was 720p. A width of 0 (a height read
-    /// off a title) decides nothing. Below 720p the width says little
-    /// (DVDs are 720 wide at every shape), so those stay on the height.
+    /// The HD tiers are reached by width too, as Sonarr's are: a 2.39:1 film
+    /// from a 1080p disc is 1920 by about 800 and is 1080p. A width of 0 (a
+    /// height read off a title) decides nothing. Below 720p the width says
+    /// little (DVDs are 720 wide at every shape), so those go by height.
     pub fn from_dimensions(width: u32, height: u32) -> Self {
         if height >= 2000 || width >= 3200 {
             Resolution::R2160p
@@ -229,62 +194,9 @@ impl Resolution {
 // Evidence & classification result
 // ───────────────────────────────────────────────────────────────────────────
 
-/// A single piece of evidence from one classification layer.
-///
-/// Layers emit zero or more of these, and the aggregator folds them into a
-/// final [`ClassificationResult`]. The `origin` and `detail` fields are
-/// preserved end-to-end so the final result carries an audit trail that gets
-/// logged when `needs_review` is true.
-///
-/// # `confidence` semantics
-///
-/// The `confidence` field is **not a probability**. It's a relative
-/// weight in the aggregator's per-source sum — how much this piece of
-/// evidence contributes to the "did source X win?" decision. Think of
-/// it as evidence *mass*, clamped to `[0.0, 1.0]`.
-///
-/// Calibration per layer:
-///
-/// - **L1 filename** (source_filename): 0.30 — 0.95. Generic keyword
-///   hits stay around 0.30 – 0.55; scene tags like `WEB-DL` or
-///   `BDRip` sit at 0.70 – 0.85; an unambiguous group-and-keyword
-///   match can reach 0.90+.
-/// - **L2 Nyaa description** (source_nyaa): 0.60 — 0.90. Description
-///   scrapes are relatively reliable when present, so the layer
-///   emits mid-to-high values; ambiguous matches get dropped instead
-///   of being emitted weakly.
-/// - **L3 release group** (source_groups): 0.85. The group identity
-///   table is curated and unambiguous per entry, so every emitted
-///   record carries the same strong weight.
-/// - **L4 temporal** (source_temporal): 0.55 — 0.75. Deliberately
-///   weak — a tiebreaker, not a primary signal. The 0.55 band is the
-///   `season_year` fallback path (see that module's doc comment);
-///   0.65 and 0.75 are the end_year-backed rules.
-/// - **L5 ffprobe** (source_ffprobe): up to 1.00. This is ground
-///   truth — the file itself — and carries a special interpretation
-///   in the aggregator: it can veto the lead via Rule 5 even when
-///   the rest of the evidence disagrees.
-/// - **L6 directory walk** (source_dir): 0.80 — 0.95. Disc markers
-///   are high confidence; the weaker Specials/Extras/Bonus rule
-///   drops to 0.80 because user-organized libraries sometimes mimic
-///   the structure.
-///
-/// Aggregator thresholds (`STRONG_THRESHOLD = 0.90`, `MIN_TOTAL = 0.50`,
-/// `MIN_LEAD = 0.15`, `ORIGIN_MAX = 1.3`) are calibrated against these
-/// bands. Changing a layer's emission range without re-checking the
-/// aggregator thresholds can silently shift the classification
-/// behavior — bump the confidence of a weak layer too high and it
-/// starts overriding stronger signals.
-/// Which classification layer produced a piece of evidence. Replaces
-/// the previous `&'static str` so a typo at the per-layer constant or
-/// a comparison in the aggregator becomes a compile error instead of
-/// silently demoting the layer's vote (the per-origin clamp and rule-1
-/// tie-break key off this exact value).
-///
-/// Serialised as the lowercase variant name for on-disk JSON
-/// compatibility with the previous string form, so existing
-/// `episode_quality_tags.classification_evidence` rows render
-/// unchanged.
+/// Which layer produced a piece of evidence. The per-origin cap and rule
+/// 1's tie-break key off it. Serialized as the lowercase name, the form
+/// stored in `episode_quality_tags.classification_evidence`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {
@@ -315,13 +227,22 @@ impl std::fmt::Display for Origin {
     }
 }
 
+/// One piece of evidence from one layer. `origin` and `detail` are kept
+/// through to the result as its audit trail.
+///
+/// `confidence` is evidence mass in the aggregator's per-source sum, in
+/// `[0.0, 1.0]`, not a probability. The aggregator's thresholds
+/// (`STRONG_THRESHOLD`, `CONFLICT_THRESHOLD`, `MIN_LEAD`, `MIN_TOTAL`,
+/// `ORIGIN_MAX` in `services::source`) are tuned against what the layers
+/// emit: filename tokens up to 0.95, the group table its row's value,
+/// temporal inference at most 0.75 (a tie-breaker), and ffprobe and the
+/// directory walk as measurements that can veto (rule 5). Raising a weak
+/// layer's values lets it override stronger signals.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SourceEvidence {
     pub source: Source,
-    /// Relative weight this evidence record contributes to the
-    /// aggregator sum. **Not** a probability — see the struct-level
-    /// docs for per-layer calibration bands and why the specific
-    /// values matter.
+    /// Evidence mass in the per-source sum, not a probability (see the type's
+    /// docs).
     pub confidence: f32,
     pub origin: Origin,
     pub detail: String,
@@ -338,26 +259,10 @@ impl SourceEvidence {
     }
 }
 
-/// Tagged identifier for the aggregator rule that produced a given result.
-///
-/// Stored on the `ClassificationResult` directly by `aggregate()` instead
-/// of being reverse-engineered after the fact. This makes the firing rule
-/// authoritative (rather than a heuristic inference that could drift out of
-/// sync with the rule bodies) and survives serialization so downstream
-/// logging/audit code can read it without re-examining the evidence.
-///
-/// Variants mirror the rules documented on `aggregate()`:
-/// - `Empty` — no evidence at all; fell back to `ClassificationResult::unknown()`.
-/// - `Rule1Strong` — every strong signal agreed on the winner and rule 1's
-///   short-circuit fired.
-/// - `Rule2Sum` — clean per-source sum win with no conflict flag raised.
-/// - `Rule3Weak` — total evidence mass below `MIN_TOTAL`; fell back to Unknown.
-/// - `Rule4Conflict` — rule 4 flagged `needs_review` because a strong
-///   runner-up was within `MIN_LEAD` of the leader.
-/// - `Rule5GroundTruthVeto` — rule 5 vetoed the lead because an
-///   ffprobe/dir observation at `STRONG_THRESHOLD` disagreed with the
-///   aggregator's winning source. Takes precedence over Rule4Conflict in
-///   logging because it's the more specific and more actionable cause.
+/// The aggregator rule behind a result, set by `aggregate()` at the branch
+/// that returns it (see its rules). `Empty` for no evidence and for results
+/// not produced by the aggregator. `Rule5GroundTruthVeto` wins over
+/// `Rule4Conflict` when both fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum DecisionRule {
     #[default]
@@ -370,9 +275,7 @@ pub enum DecisionRule {
 }
 
 impl DecisionRule {
-    /// Short log-friendly identifier for the rule. Matches the strings the
-    /// previous `decision_rule()` helper returned so log consumers don't
-    /// need to learn new vocabulary.
+    /// Short identifier for logs.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Empty => "empty",
@@ -385,78 +288,42 @@ impl DecisionRule {
     }
 }
 
-/// The output of a classification run. Carries the final (source, resolution,
-/// remux) decision plus the full evidence trail for auditing.
+/// A classification: the source and resolution decision plus the evidence
+/// trail.
 #[derive(Debug, Clone, Serialize)]
 pub struct ClassificationResult {
     pub source: Source,
     pub resolution: Resolution,
-    /// True for BluRay **Remux** releases — a lossless MKV-wrapped extract
-    /// of the disc's video+audio bitstreams with the BDMV container
-    /// stripped. Distinct from `is_bdmv`: a remux is the canonical
-    /// re-mux into MKV, while a BDMV/BD-Raw release ships the whole disc
-    /// structure intact. The two flags are mutually exclusive in the
-    /// label and are treated as different tiers by `rank()`.
+    /// A BluRay Remux: the disc's streams losslessly remuxed into MKV. A
+    /// separate tier from `is_bdmv` (the whole disc structure).
     pub is_remux: bool,
-    /// Sub-classification within the Web source family (WebDl vs WebRip).
-    /// Always `WebKind::Unknown` when `source` isn't `Source::Web`.
+    /// `WebKind::Unknown` unless `source` is `Source::Web`.
     #[serde(default)]
     pub web_kind: WebKind,
-    /// True for raw BDMV / BD-RAW disc-structure releases — the actual
-    /// `BDMV/STREAM/*.m2ts` folder layout (or full ISO), with menus,
-    /// multi-track audio, and chapter info intact. Implies
-    /// `source == Source::BluRay`. **Distinct from `is_remux`**: a BDMV
-    /// release is the unaltered disc, while a Remux is a lossless
-    /// container-swap into MKV. They form three separate BluRay tiers:
-    /// plain encode < Remux < BDMV.
+    /// A BDMV / BD-Raw release: the disc structure itself (`BDMV/STREAM/*.m2ts`
+    /// or an ISO). BluRay tiers: plain encode < Remux < BDMV.
     #[serde(default)]
     pub is_bdmv: bool,
-    /// Confidence of the winning source decision (0.0–1.0).
-    ///
-    /// **Not** a calibrated probability — it's a compressed view of
-    /// how much more evidence the winning source had than the
-    /// runner-up, scaled so that a lopsided win approaches 1.0 and a
-    /// close call approaches 0.5:
+    /// Not a probability: the winner's share against the runner-up, near 1.0
+    /// for a lopsided win and 0.5 for a tie.
     ///
     /// ```text
     /// confidence = winner_mass / max(winner_mass + runner_up_mass, winner_mass)
     /// ```
     ///
-    /// A single unopposed signal gets `confidence == 1.0`. Two signals
-    /// with masses 1.8 and 0.2 give ~0.9. Two evenly-matched signals
-    /// at 1.0 each give 0.5. The value is meant for UI display and
-    /// ordering, not for statistical reasoning — downstream code that
-    /// needs to know "how strong was this decision" should look at
-    /// `needs_review` and `decision_rule` first.
-    ///
-    /// When `decision_rule == DecisionRule::Rule3Weak` (fallback to
-    /// Unknown because total evidence mass was below `MIN_TOTAL`) this
-    /// field carries the raw total evidence mass instead of the ratio
-    /// — it's always below `MIN_TOTAL` in that case and callers that
-    /// care distinguish the branches via `decision_rule`.
+    /// For UI display and ordering. Code judging a decision reads
+    /// `needs_review` and `decision_rule`. Under `Rule3Weak` this is the raw
+    /// evidence mass instead (below `MIN_TOTAL`).
     pub confidence: f32,
-    /// True when the aggregator couldn't make a confident decision — either
-    /// no signal reached threshold, or two sources had comparable strong
-    /// signals pointing in different directions. UI should surface these
-    /// files for manual tagging.
+    /// True when the aggregator couldn't decide confidently. The UI offers these
+    /// for manual tagging.
     pub needs_review: bool,
-    /// Full evidence trail. Logged at DEBUG always, logged at INFO when
-    /// `needs_review` is true.
     pub evidence: Vec<SourceEvidence>,
-    /// Which aggregator rule produced this result. Set authoritatively
-    /// inside `aggregate()` at the matching branch, so downstream code
-    /// never needs to reverse-engineer it from the other fields. Defaults
-    /// to `DecisionRule::Empty` on constructors that don't run through
-    /// the aggregator (e.g. `unknown()`, `cutoff_classification`, and
-    /// `classification_from_stored_full`, which are all synthesized or
-    /// rehydrated results rather than live classifications).
     #[serde(default)]
     pub decision_rule: DecisionRule,
 }
 
 impl ClassificationResult {
-    /// Empty "unknown" result. Useful as a fallback when no layer produced
-    /// any evidence at all.
     pub fn unknown() -> Self {
         Self {
             source: Source::Unknown,
@@ -471,18 +338,8 @@ impl ClassificationResult {
         }
     }
 
-    /// Ranking tuple for comparison. Higher = better quality. Resolution
-    /// dominates the ordering so a Web-1080p outranks a BluRay-720p,
-    /// matching the priorities of Ryokan's existing quality tier enum.
-    ///
-    /// The fourth and fifth tuple slots break sub-source ties:
-    /// - `bluray_tier()` orders the three BluRay variants:
-    ///   plain encode (0) < Remux (1) < BDMV/BD-Raw (2). BDMV is the
-    ///   highest tier because it preserves the disc structure as
-    ///   shipped — Remux strips the BDMV container, and a plain encode
-    ///   transcodes the video.
-    /// - `web_kind.rank()` lets WEB-DL outrank WEBRip at the same
-    ///   resolution.
+    /// Ranking tuple, higher is better. Resolution leads, so Web-1080p beats
+    /// BluRay-720p. Then source, BluRay tier (plain < Remux < BDMV) and web kind.
     pub fn rank(&self) -> (u8, u8, u8, u8) {
         (
             self.resolution.rank(),
@@ -492,10 +349,7 @@ impl ClassificationResult {
         )
     }
 
-    /// Combined BluRay sub-tier: 0 = plain encode, 1 = Remux, 2 = BDMV.
-    /// BDMV wins over Remux when both flags are set on the same row,
-    /// since the disc structure is strictly more information than the
-    /// MKV-wrapped extract.
+    /// 0 plain encode, 1 Remux, 2 BDMV. BDMV wins when both flags are set.
     pub fn bluray_tier(&self) -> u8 {
         if self.is_bdmv {
             2
@@ -506,48 +360,27 @@ impl ClassificationResult {
         }
     }
 
-    /// Human-readable label for logs and UI. Sonarr-style `SOURCE-RES`
-    /// base with an optional space-separated BluRay sub-tier suffix:
-    /// `BD-1080p`, `BD-1080p Remux`, `BD-1080p RAW`, `WEB-1080p`,
-    /// `WEBRip-1080p`, `HDTV-1080p`, `DVD-480p`, etc.
+    /// Label for logs, the UI and `episode_quality_tags.quality_tag`:
+    /// Sonarr-style `SOURCE-RES` with an optional BluRay suffix (`BD-1080p`,
+    /// `BD-1080p Remux`, `BD-1080p RAW`, `WEB-1080p`, `WEBRip-1080p`). The
+    /// resolution stays next to the source as in Sonarr's quality names.
     ///
-    /// Keeping the resolution adjacent to the source (rather than
-    /// appending it after the sub-tier) preserves parity with Sonarr's
-    /// quality definition names, which treat `<source>-<resolution>`
-    /// as the immutable key and bolt any Remux qualifier on afterward.
-    ///
-    /// Source rendering is variant-aware:
-    /// - `Source::Web` renders as bare `"WEB"` regardless of whether
-    ///   the internal `web_kind` is `WebDl` or `Unknown` — most users
-    ///   don't care about the distinction and seeing `WEBDL-1080p` on
-    ///   some releases but `WEB-1080p` on others (based on whether the
-    ///   filename happened to carry the token) produced more confusion
-    ///   than information (issue #48). The `WebRip` variant DOES render
-    ///   as `"WEBRip"` because that's the lower-quality sub-tier power
-    ///   users want to spot. `web_kind` is still tracked internally so
-    ///   Sonarr Custom Format `SourceSpecification` value 3 (WebDl)
-    ///   still matches releases with explicit `WEB-DL` tokens.
-    /// - `Source::BluRay` always renders as `BD` with at most one
-    ///   trailing space-separated qualifier, mutually exclusive:
-    ///   ` RAW` if `is_bdmv` (highest tier — full disc), else
-    ///   ` Remux` if `is_remux` (lossless MKV extract), else no
-    ///   suffix (encoded).
+    /// WebDl renders as bare `WEB`: showing `WEBDL-1080p` only when the title
+    /// happened to carry the token confused more than it told. WEBRip stays
+    /// visible as the lower tier. `web_kind` is still kept for Custom Format
+    /// matching and ranking.
     pub fn label(&self) -> String {
         let source_label: String = match self.source {
             Source::Unknown => String::new(),
             Source::Web => match self.web_kind {
                 WebKind::WebRip => "WEBRip".to_string(),
-                // WebDl collapses to bare "WEB" at the label layer —
-                // see the docstring above. The enum variant still
-                // exists for CF matching and rank tiebreakers.
                 WebKind::Unknown | WebKind::WebDl => "WEB".to_string(),
             },
             Source::BluRay => "BD".to_string(),
             other => other.as_str().to_string(),
         };
 
-        // Base `SOURCE-RESOLUTION` (or just one of the two when the
-        // other is missing). BluRay sub-tier gets appended after.
+        // Either part alone when the other is unknown.
         let base = match (source_label.as_str(), self.resolution) {
             ("", Resolution::Unknown) => "Unknown".to_string(),
             (s, Resolution::Unknown) => s.to_string(),
@@ -570,17 +403,6 @@ impl ClassificationResult {
 
 #[cfg(test)]
 mod tests {
-    //! Coverage for the pure source-type primitives. None of these
-    //! touch the DB or the network — `from_str` / `as_str` /
-    //! `rank()` / `label()` are all pure functions, but they're
-    //! load-bearing: every classification result that ends up in
-    //! `episode_quality_tags`, every CF spec evaluation, and every
-    //! Sonarr-format quality string the user sees flows through these.
-    //! A regression in any of them silently mis-tags every episode.
-    //!
-    //! The from_str round-trips also lock in the case-insensitive +
-    //! variant-spelling acceptance that real-world tag strings use
-    //! (`"WEB-DL"` vs `"webdl"` vs `"web.dl"`).
     use super::*;
 
     // ── Source ────────────────────────────────────────────────────────
@@ -597,8 +419,7 @@ mod tests {
 
     #[test]
     fn source_from_str_accepts_canonical_and_variant_forms() {
-        // Trash-Guides CFs and historical Ryokan rows both feed strings
-        // through here, so the variant set has to cover what each emits.
+        // TRaSH CFs and stored Ryokan rows both feed strings through here.
         assert_eq!(Source::from_str("BluRay"), Source::BluRay);
         assert_eq!(Source::from_str("blu-ray"), Source::BluRay);
         assert_eq!(Source::from_str("BD"), Source::BluRay);
@@ -616,8 +437,7 @@ mod tests {
 
     #[test]
     fn source_from_str_unknown_for_garbage() {
-        // Defensive default — a rogue tag string can't bypass the
-        // classifier into a real source.
+        // An unrecognized tag can't become a real source.
         assert_eq!(Source::from_str(""), Source::Unknown);
         assert_eq!(Source::from_str("not-a-source"), Source::Unknown);
         assert_eq!(Source::from_str("4K"), Source::Unknown); // resolution, not source
@@ -625,8 +445,7 @@ mod tests {
 
     #[test]
     fn source_from_str_trims_whitespace() {
-        // Real persisted tags occasionally carry trailing whitespace
-        // from older write paths.
+        // Stored tags can carry trailing whitespace.
         assert_eq!(Source::from_str("  bluray  "), Source::BluRay);
         assert_eq!(Source::from_str("\tweb\n"), Source::Web);
     }
@@ -652,9 +471,7 @@ mod tests {
 
     #[test]
     fn web_kind_unknown_renders_as_empty_string() {
-        // The empty string is the contract — non-empty would pollute
-        // `BD-1080p` / `WEB-1080p` style labels with a stray suffix
-        // for the bare-WEB case the WebKind::Unknown variant exists for.
+        // Empty, so bare-WEB labels get no stray suffix.
         assert_eq!(WebKind::Unknown.as_str(), "");
         assert_eq!(WebKind::WebDl.as_str(), "WEB-DL");
         assert_eq!(WebKind::WebRip.as_str(), "WEBRip");
@@ -664,8 +481,7 @@ mod tests {
 
     #[test]
     fn resolution_from_str_accepts_bare_and_suffixed() {
-        // Settings-page emits `"1080"`; episode tags emit `"1080p"`.
-        // Both paths flow through here.
+        // Settings send `"1080"`, episode tags `"1080p"`.
         assert_eq!(Resolution::from_str("1080"), Resolution::R1080p);
         assert_eq!(Resolution::from_str("1080p"), Resolution::R1080p);
         assert_eq!(Resolution::from_str("1080P"), Resolution::R1080p);
@@ -699,13 +515,10 @@ mod tests {
 
     #[test]
     fn resolution_from_dimensions_loose_lower_bounds() {
-        // Lower-bound thresholds absorb anamorphic + cropped variants.
-        // Pin the exact bands documented on `from_dimensions`.
         assert_eq!(Resolution::from_dimensions(3840, 2160), Resolution::R2160p);
         assert_eq!(Resolution::from_dimensions(1920, 1080), Resolution::R1080p);
         assert_eq!(Resolution::from_dimensions(1280, 720), Resolution::R720p);
-        // Anamorphic 720p (704×480 squished from 720×480) lands in the
-        // 480 band.
+        // Anamorphic 704×480 lands in the 480 band.
         assert_eq!(Resolution::from_dimensions(704, 480), Resolution::R480p);
         // PAL DVD (720×576).
         assert_eq!(Resolution::from_dimensions(720, 576), Resolution::R576p);
@@ -718,10 +531,7 @@ mod tests {
 
     #[test]
     fn a_cropped_wide_picture_is_graded_by_its_width() {
-        // A 2.39:1 film from a 1080p disc is 1920 pixels wide and about
-        // 800 high. Read by height alone it was 720p: below a 1080p
-        // cutoff for good, and every 1080p release of the film an
-        // "upgrade" of the file it had made.
+        // A 2.39:1 film from a 1080p disc (1920 by about 800) is 1080p, not 720p.
         assert_eq!(Resolution::from_dimensions(1920, 816), Resolution::R1080p);
         assert_eq!(Resolution::from_dimensions(1920, 800), Resolution::R1080p);
         assert_eq!(Resolution::from_dimensions(3840, 1600), Resolution::R2160p);
@@ -734,10 +544,6 @@ mod tests {
     }
 
     // ── ClassificationResult::label ──────────────────────────────────
-    //
-    // The label string is what `episode_quality_tags.quality_tag`
-    // stores AND what the UI renders. A regression here mis-tags
-    // every episode for the affected source class.
 
     fn cr(source: Source, res: Resolution, is_remux: bool, is_bdmv: bool) -> ClassificationResult {
         ClassificationResult {
@@ -755,8 +561,7 @@ mod tests {
 
     #[test]
     fn label_canonical_sonarr_shapes() {
-        // The four shapes the user sees most often. These strings are
-        // the contract Sonarr-compat code matches against.
+        // The shapes the user sees most, which the Sonarr shims match against.
         assert_eq!(
             cr(Source::BluRay, Resolution::R1080p, false, false).label(),
             "BD-1080p"
@@ -785,10 +590,7 @@ mod tests {
 
     #[test]
     fn label_collapses_webdl_to_bare_web() {
-        // Issue #48: WebDl renders as bare WEB so users don't see two
-        // labels for what's effectively the same tier. WebRip stays
-        // distinct because that's the lower-quality variant power
-        // users want to spot.
+        // WebDl renders as bare WEB; WebRip stays distinct.
         let mut webdl = cr(Source::Web, Resolution::R1080p, false, false);
         webdl.web_kind = WebKind::WebDl;
         assert_eq!(webdl.label(), "WEB-1080p");
@@ -800,16 +602,14 @@ mod tests {
 
     #[test]
     fn label_bdmv_takes_precedence_over_remux_when_both_set() {
-        // Defensive: classifier shouldn't set both, but if it does,
-        // BDMV wins per `bluray_tier()` — `is_bdmv` checks first.
+        // Both set: BDMV wins.
         let cr = cr(Source::BluRay, Resolution::R1080p, true, true);
         assert_eq!(cr.label(), "BD-1080p RAW");
     }
 
     #[test]
     fn label_unknown_source_falls_back_to_resolution_only() {
-        // No source determined but resolution available — show the
-        // resolution alone rather than emit "Unknown-1080p" or similar.
+        // No source: the resolution alone, not "Unknown-1080p".
         assert_eq!(
             cr(Source::Unknown, Resolution::R1080p, false, false).label(),
             "1080p"
@@ -860,17 +660,8 @@ mod tests {
 
     #[test]
     fn rank_web_kind_breaks_ties() {
-        // Pins the actual rank order: WebDl (2) > WebRip (1) >
-        // Unknown (0). The `WebKind` docstring claims bare-WEB "slots
-        // between WebRip and WebDl," but the code sits Unknown at the
-        // bottom — explicit WebRip outranks an untagged Web release.
-        // A consequence is that a `WEBRip` row on disk never gets
-        // upgraded by a same-resolution bare-WEB release (the upgrade
-        // gate compares `incoming.rank > existing.rank`); whether
-        // that's the intended semantics is a separate decision, but
-        // the test pins the current behavior so a refactor that
-        // touches the rank order has to confront the doc/code
-        // mismatch.
+        // WebDl (2) > WebRip (1) > Unknown (0). So a `WEBRip` file on disk is
+        // never upgraded by a same-resolution bare-WEB release.
         let mut webdl = cr(Source::Web, Resolution::R1080p, false, false);
         webdl.web_kind = WebKind::WebDl;
         let mut webrip = cr(Source::Web, Resolution::R1080p, false, false);
@@ -884,9 +675,7 @@ mod tests {
 
     #[test]
     fn source_evidence_new_clamps_confidence() {
-        // Layer authors emit confidences from heterogeneous sources;
-        // clamp at the boundary so a buggy 1.5 doesn't dominate
-        // aggregation, and a -0.1 doesn't subtract from the running sum.
+        // A buggy 1.5 must not dominate, nor a -0.1 subtract.
         assert_eq!(
             SourceEvidence::new(Source::BluRay, 1.5, Origin::Filename, "").confidence,
             1.0

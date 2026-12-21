@@ -1,8 +1,4 @@
-//! Pure-helper coverage for the Radarr shim. Radarr's nested
-//! `RadarrRatings` shape duplicates the score across both `imdb`
-//! and `tmdb` slots — Seerr reads whichever slot fits its render
-//! path, so populating only one would render a missing-rating
-//! state in some Seerr versions. Pin both slots.
+//! The Radarr shim's helpers.
 
 use crate::handlers::radarr_compat::helpers::{map_status, ratings_from_score};
 
@@ -28,8 +24,7 @@ fn ratings_from_score_zero_or_negative_zeros_both_slots() {
 
 #[test]
 fn ratings_from_score_divides_by_ten_and_mirrors_to_both_slots() {
-    // The same value lands in both slots so Seerr renders a
-    // rating regardless of which slot it reads.
+    // Both slots: Seerr reads either.
     let r = ratings_from_score(Some(85));
     assert_eq!(r.imdb.value, 8.5);
     assert_eq!(r.tmdb.value, 8.5);
@@ -37,10 +32,7 @@ fn ratings_from_score_divides_by_ten_and_mirrors_to_both_slots() {
 
 #[test]
 fn ratings_from_score_rating_type_user_in_both_slots() {
-    // The rating-type label is hardcoded "user" — Radarr uses this
-    // to distinguish IMDB's site rating from a per-user score; we
-    // only have the AL community average, which is closest to a
-    // user-rating shape.
+    // "user": the community average is closest to Radarr's user rating.
     let r = ratings_from_score(Some(75));
     assert_eq!(r.imdb.rating_type, "user");
     assert_eq!(r.tmdb.rating_type, "user");
@@ -50,12 +42,10 @@ fn ratings_from_score_rating_type_user_in_both_slots() {
 
 #[test]
 fn map_status_releasing_to_announced() {
-    // Radarr's vocabulary differs from Sonarr's — movies use
-    // "announced" / "released" rather than "continuing" / "ended".
+    // Radarr's words: "announced" / "released".
     assert_eq!(map_status("RELEASING"), "announced");
     assert_eq!(map_status("NOT_YET_RELEASED"), "announced");
-    // A film held under MyAnimeList alone, or refreshed from Kitsu:
-    // their words for "not started" used to read as released.
+    // MyAnimeList's and Kitsu's words for "not started" too.
     assert_eq!(map_status("NOT_YET_AIRED"), "announced");
     assert_eq!(map_status("UPCOMING"), "announced");
 }
@@ -75,12 +65,8 @@ fn map_status_is_case_insensitive() {
 
 #[test]
 fn map_status_unknown_defaults_to_released() {
-    // Movies default to "released" — for an unknown AL status,
-    // assume the movie is out (Radarr's "released" state). The
-    // Sonarr side defaults to "continuing" because TV is more
-    // forgiving of an "in progress" assumption; the Radarr side
-    // leans the other way because most anime "movies" tracked
-    // here are theatrical releases that have already premiered.
+    // An unknown status reads "released": most films tracked here have
+    // premiered. (The Sonarr side defaults to "continuing".)
     assert_eq!(map_status("HIATUS"), "released");
     assert_eq!(map_status(""), "released");
 }
@@ -100,10 +86,8 @@ mod stub_movie {
 
     #[test]
     fn stub_path_falls_back_when_media_root_empty() {
-        // Mirror of the Sonarr stub fallback. Empty media_root →
-        // "/media/Unknown" so Seerr's add-step doesn't see a blank
-        // path. The folder_name slot is intentionally empty (the
-        // movie has no real folder yet).
+        // Empty media root: "/media/Unknown", so Seerr's add step never
+        // sees a blank path.
         let m = build_stub_movie(99, &cfg(""));
         assert_eq!(m.path, "/media/Unknown");
         assert_eq!(m.tmdb_id, 99);
@@ -209,7 +193,7 @@ mod from_tracked {
         assert_eq!(out.tmdb_id, 222);
         assert_eq!(out.title_slug, format!("ryokan-{}", row.anilist_id));
         assert!(out.monitored);
-        // No detail provided ⇒ both rating slots zeroed.
+        // No detail: both rating slots zeroed.
         assert_eq!(out.ratings.imdb.value, 0.0);
         assert_eq!(out.ratings.tmdb.value, 0.0);
     }
@@ -274,8 +258,8 @@ mod from_search {
             build_radarr_movie_from_search(&entry(Some(80)), "English Title", 333, None, &cfg)
                 .await;
         assert_eq!(out.id, 0);
-        // Blank `added` for not-yet-imported entries — Seerr uses the
-        // empty string as a "library has it?" signal in some versions.
+        // Blank `added` for an entry not in the library: some Seerr
+        // versions read it as "not in the library".
         assert_eq!(out.added, "");
         assert!(!out.has_file);
         assert!(out.monitored, "default to monitored=true pre-add");
@@ -304,9 +288,8 @@ mod lookup {
 
     #[tokio::test]
     async fn lookup_returns_stub_when_anibridge_has_no_mapping_for_tmdb_id() {
-        // Empty anibridge cache (tests don't load the real mappings)
-        // → no-mapping branch returns the `TMDB:<id>` stub so Seerr
-        // can proceed to its add-step.
+        // No mapping: the `TMDB:<id>` stub, so Seerr can go on to its
+        // add step.
         let state = build_test_app_state(in_memory_pool().await, None);
         let cfg = Config::default();
         let result = lookup_by_tmdb_id(&state, &cfg, 0).await.expect("Ok");

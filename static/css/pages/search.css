@@ -1,26 +1,19 @@
-/* pages/search.css — auto-split from style.css. */
+/* The Search page. */
 
 /* ── The page's container ─────────────────────────────────────────
-   The form and the results lay themselves out by the room the page
-   column gives them, not by the window. The column is the window less
-   the docked sidebar above 900px and the whole window below it, so a
-   window width says little about how wide the results can be. The
-   `@container search` rules below measure this element. */
+   Layout follows the page column, not the window (the docked sidebar
+   takes part of it above 900px), so the rules below query this
+   container. */
 .search-page {
     container: search / inline-size;
 }
 
 /* ── The form ─────────────────────────────────────────────────────
-   The query and its Search button share a line at every width, the
-   button at the end of the box it submits. The three filters join
-   that line where there is room and take a line of their own under it
-   where there is not. They were five items in one wrapping row: at
-   about 1,050px the button dropped alone onto a second line, and each
-   narrower width broke the row somewhere else. */
+   The query and its Search button always share a line. The three
+   filters join it where there is room, else take a line under it. */
 .release-search {
     display: grid;
-    /* The results below use the page's whole width; a search box does
-       not need it. */
+    /* The results use the whole width. The form doesn't need it. */
     max-width: 1052px;
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
@@ -45,9 +38,8 @@
     gap: 8px;
 }
 
-/* The shared `.search-bar` rule gives a text box a 200px floor, which
-   is what pushed things off the line. In its third of the row the
-   uploader box takes what it is given. */
+/* Drop the shared `.search-bar` 200px floor so the filters fit their
+   third of the row. */
 .release-search-filters select,
 .release-search-filters input[type="text"] {
     width: 100%;
@@ -74,8 +66,7 @@
     }
 }
 
-/* The line over the results: which results these are, and the order
-   they are in. */
+/* The line over the results: their summary and sort order. */
 .results-bar {
     display: flex;
     flex-wrap: wrap;
@@ -91,8 +82,6 @@
     color: var(--text-dim);
 }
 
-/* The order: a label and a field-look menu button, the toolbar size of
-   the search fields above. */
 .results-sort {
     display: inline-flex;
     align-items: center;
@@ -107,28 +96,18 @@
 
 .results-table {
     width: 100%;
-    /* As wide as the page column and no wider: the columns take the
-       widths given below and the name takes the rest, wrapping. Left
-       to size itself, the table grew to fit its longest unbroken
-       release name and pushed the Grab buttons past the right edge of
-       the window, where nothing scrolled to them. */
+    /* Fixed layout: the name takes what the other columns leave and
+       wraps. Auto layout grew to fit the longest release name and
+       pushed the Grab buttons off screen. */
     table-layout: fixed;
-    /* `separate` (not `collapse`) is load-bearing for the sticky header
-       below: with collapsed borders the browser can't apply
-       `position: sticky` to <th> because collapsed borders are a shared
-       resource between adjacent cells, so the th is layout-bound to
-       the row beneath it. `border-spacing: 0` keeps the visual
-       identical to the old collapsed layout; the row-separator lines
-       come from `td { border-bottom }` below, same as before. */
+    /* `separate`, not `collapse`: the sticky <th> below doesn't stick
+       with collapsed borders (they are shared with the cells under it).
+       Row lines come from `td { border-bottom }`. */
     border-collapse: separate;
     border-spacing: 0;
     font-size: 13px;
 }
 
-/* 12px for every heading. The Date heading alone was 12px, and in the
-   mono face: it took the date cells' rule below, written for
-   `.col-date` whatever the element. The owner liked that size, so the
-   rest come up to it, all in the heading's own face. */
 .results-table th {
     text-align: left;
     padding: 10px;
@@ -146,44 +125,37 @@
     vertical-align: top;
 }
 
-/* A row carries no tint of its own. Batch and trusted rows used to be
-   filled blue and green with an edge to match, which repeated the tags
-   in the row, and on a search where one trusted group has most of the
-   results turned nearly every row green. */
+/* No row tint for batch or trusted: the tags already say it. */
 .results-table tbody tr {
     transition: background 0.1s;
 }
 
-/* A faint lift, not the elevated fill: that is the plain tags' own
-   background (group, resolution, source), and a hovered row made
-   them disappear into it. */
+/* Not the elevated fill: the plain tags use it and would vanish into a
+   hovered row. */
 .results-table tbody tr:hover {
     background: color-mix(in srgb, var(--text-bright) 4%, transparent);
 }
 
-/* Column widths, padding included (the table's layout is fixed). The
-   name has none: it takes what is left. */
+/* Column widths include padding (fixed layout). The name takes the
+   rest. */
 .results-table .col-score { width: 64px; }
 .results-table .col-size { width: 96px; text-align: center; }
-/* The three counts are centered under their one-letter headings, as
-   Nyaa's are: a letter at the right edge of a 60px button stood over
-   the last digit of the number below and off-center in its own
-   button. */
+/* The counts are centered under their one-letter headings, as on
+   Nyaa. */
 .results-table .col-seed,
 .results-table .col-leech,
 .results-table .col-dl { width: 60px; text-align: center; }
 .results-table .col-actions { width: 88px; text-align: right; }
 
-/* One width for the button whatever it says (Grab, Sent, Error,
-   Cancel), so a grab does not nudge its column. */
+/* One width whatever the label says, so a grab doesn't shift the
+   column. */
 .results-table .btn-grab {
     min-width: 66px;
     white-space: nowrap;
 }
 
-/* As the column narrows, the table gives up what matters least first:
-   downloads, then leechers, then the date. The name keeps a readable
-   width throughout. Under 540px it is the cards. */
+/* As the column narrows, drop downloads, then leechers, then the date.
+   Under 540px the results are cards. */
 @container search (max-width: 799px) {
     .results-table .col-dl { display: none; }
 }
@@ -209,7 +181,6 @@
         flex-direction: column;
         gap: 10px;
     }
-    /* The Grab button takes the room left on the card's last line. */
     .result-card-footer .btn-grab {
         flex: 1 1 auto;
         min-width: 0;
@@ -286,20 +257,13 @@
 
 .dl-count { color: var(--text-dim); font-family: var(--font-mono); }
 
-/* Keep the results-table column alignment override here — the generic
-   expander styles live in badges.css (shared with the series page's
-   interactive search), but the table td vertical-align override is
-   specific to this page's table layout. Badge needs to sit at the
-   same visual height as the single-line metadata columns; without
-   this override it pins to the top of the cell in rows where the
-   Name column wraps. */
+/* Keep the score badge level with the other columns when the name
+   wraps. */
 .results-table .col-score {
     vertical-align: middle;
 }
 
-/* Sticky results-table header (#6c). As in the interactive search
-   on the series page, the column headers stay in view while the list
-   scrolls, pinned under the top bar. */
+/* Sticky column headers, pinned under the top bar. */
 .results-table thead th {
     position: sticky;
     top: var(--topbar-h);
@@ -307,27 +271,21 @@
     background: var(--bg-elevated);
 }
 
-/* Above 640px the page toolbar is pinned under the top bar too, so
-   the headings pin under both. */
+/* Above 640px the page toolbar is pinned too: pin under both. */
 @media (min-width: 641px) {
     .results-table thead th {
         top: calc(var(--topbar-h) + var(--page-toolbar-h));
     }
 }
 
-/* Sortable column headings. A heading is a button the size of its
-   cell: the link takes the cell's padding and fills it, so a one-letter
-   heading ("S") is as easy to hit as a word. It sorts the whole search
-   by its column, a second click turns the order around, and the arrow
-   marks the one in force. `white-space: nowrap` keeps the label on one
-   line. */
+/* Sortable headings. The link takes the cell's padding and fills it,
+   so a one-letter heading is as easy to hit as a word. */
 .results-table th.sortable {
     padding: 0;
     white-space: nowrap;
 }
 
-/* A heading's label is centered, as its column's values are (every
-   column that sorts is centered; the name, which does not, is not). */
+/* Centered like its column's values. */
 .results-table .sortable a {
     display: flex;
     align-items: center;
@@ -349,9 +307,8 @@
     outline-offset: -2px;
 }
 
-/* The arrow hangs off the label's right and takes no room of its own,
-   so the label of the column in force stays where it stood (as a flex
-   item the arrow pushed a centered "S" off its numbers). */
+/* The arrow hangs off the label's right and takes no room, so a
+   centered label doesn't shift when its column is sorted. */
 .results-table .sort-label {
     position: relative;
 }

@@ -1,12 +1,7 @@
-/* /calendar: the airing schedule as a week or a month. One grid of
-   day cells drawn at two densities, seven across where the page has
-   the room and a list of days where it does not. Everything that moves
-   the calendar is in the page toolbar (templates/calendar.html). */
+/* /calendar: a week or month grid of day cells, seven across where
+   there is room and a list of days where there is not. */
 
-/* ── Toolbar ──────────────────────────────────────────────────────
-   Two groups the handler sends again with every page (back, Today,
-   forward and the heading; the View menu and Monitored only), with
-   the series box and iCal Link beside them. */
+/* ── Toolbar ────────────────────────────────────────────────────── */
 
 .calendar-nav,
 .calendar-views {
@@ -19,8 +14,7 @@
     flex-wrap: wrap;
 }
 
-/* The first button's icon lines up with the content's edge, as a
-   toolbar's first button does when it is the bar's own child. */
+/* Align the first button's icon with the content edge. */
 .calendar-nav > .btn-flat:first-child {
     margin-left: -11px;
 }
@@ -29,10 +23,9 @@
     margin-left: 8px;
 }
 
-/* A toolbar field (32px at 13px). It gives way before the buttons do
-   when the bar runs out of room, which takes `min-width: 0` on its
-   group: a field's own width counts as the least its group can be, so
-   the group stayed 200px wider than a phone's bar. */
+/* The field shrinks before the buttons do. That needs `min-width: 0`
+   on its group: otherwise the field's width is the group's minimum and
+   the group overflows a phone's bar. */
 .calendar-toolbar .page-toolbar-end {
     min-width: 0;
 }
@@ -62,9 +55,8 @@
     color: var(--text-dim);
 }
 
-/* Below this width the bar no longer holds every label beside the
-   sidebar: the view buttons keep their icons and tooltips and drop the
-   text, as the series page's do. */
+/* Below this width the labels don't fit beside the sidebar: the view
+   buttons keep their icons and tooltips and drop the text. */
 @media (max-width: 1240px) {
     .calendar-toolbar .page-toolbar-end .btn-flat .btn-label {
         position: absolute;
@@ -94,18 +86,14 @@
     }
 }
 
-/* The iCal dialog: its options, then the feed's address. The fields
-   under the tick boxes are rows of the same split as those: the name
-   with what it is for at the left, the control at the right, a
-   hairline between rows. It is the setting list's split (forms.css),
-   whose own rules stop at a dialog, in the dialog's sizes: the name is
-   a setting row's, so the rows read as one list. */
+/* The iCal dialog. The fields under the tick boxes use the setting
+   list's split (forms.css, whose own rules stop at a dialog) so all the
+   rows read as one list. */
 #calendar-subscribe-modal .setting-rows {
     margin-bottom: 0;
 }
 
-/* The last tick box is not the last row here: it keeps the padding
-   that parts it from the row under it. */
+/* The last tick box isn't the last row here: keep its padding. */
 #calendar-subscribe-modal .setting-row:last-child {
     padding-bottom: 12px;
 }
@@ -129,9 +117,7 @@
     text-transform: none;
 }
 
-/* The split itself, where the dialog is a box. On a phone it is the
-   screen's width and a row is the field's own stack: the name, the
-   control, what it is for. */
+/* The split, where the dialog is a box. On a phone a row stacks. */
 @media (min-width: 641px) {
     #calendar-subscribe-modal .form-group {
         display: grid;
@@ -141,8 +127,7 @@
         align-items: start;
     }
 
-    /* 10px down, so the name stands on the first line of the 41px
-       field beside it. */
+    /* Aligns the name with the first line of the 41px field. */
     #calendar-subscribe-modal .form-group > label {
         grid-column: 1;
         grid-row: 1;
@@ -163,13 +148,9 @@
 }
 
 /* ── Page ─────────────────────────────────────────────────────────
-   The page's bottom margin is the toolbar's, so the grid can end one
-   margin above the window's edge. What the handler draws is one
-   wrapper, `.calendar-view`, which measures its own width: under 760px
-   of it the days are a list (further down). The View menu's list is
-   that same list on a window of any width, so it is not a second set
-   of rules: `is-list` keeps the wrapper to a width the list rules
-   already apply at, which is also a list's reading width. */
+   `.calendar-view` is a size container: under 760px of it the days are
+   a list (below). The View menu's list reuses those rules: `is-list`
+   caps the wrapper to a width where they already apply. */
 
 .content:has(> .calendar-page) {
     padding-bottom: 24px;
@@ -183,10 +164,8 @@
     max-width: 720px;
 }
 
-/* A line over the grid: the library has nothing to show yet. The
-   other one ("No episodes air this week") is for the list layout,
-   where a page with nothing on it would be blank; an empty grid says
-   it by being empty. */
+/* A note over the grid when the library is empty. The "No episodes"
+   line is for the list layout only: an empty grid already says it. */
 .calendar-note {
     margin: 0 0 14px;
     color: var(--text-dim);
@@ -198,9 +177,8 @@
 }
 
 /* ── Grid ─────────────────────────────────────────────────────────
-   `minmax(0, 1fr)` and not `1fr`: a bare `1fr` track grows to its
-   widest unbreakable word, so one long title made its column wider
-   than the rest. */
+   `minmax(0, 1fr)`, not `1fr`: a bare `1fr` track grows to its widest
+   unbreakable word, so one long title would widen its column. */
 
 .calendar-dow {
     display: grid;
@@ -219,19 +197,14 @@
     padding: 0 10px;
 }
 
-/* The grid fills the window under the two bars: a row is at least its
-   share of that height, so a month of five weeks on a tall window has
-   tall days and not a band of empty page under rows of a fixed size.
-   The share is worked out, not left to `1fr`: rows that share out a
-   height all take the tallest one's, so one day with five episodes
-   made every week that tall. This way only that day's week grows.
-   `--calendar-room` is what the rows have between them: the window,
-   less the bars, the two 24px margins, the weekday row, the grid's own
-   border, the lines between its rows and the key's line under it. */
+/* The grid fills the window under the bars: each row is at least its
+   share of the height. The share is computed, not `1fr`: `1fr` rows
+   all take the tallest row's height, so one busy day would grow every
+   week. `--calendar-room` is the window less the bars, margins, weekday
+   row, borders, row lines and the key line. */
 .calendar-page {
     --calendar-dow-h: 28px;
-    /* The key's line under the grid (`.page-key`): its margin and its
-       button, which a touch screen makes taller. */
+    /* The key line (`.page-key`): margin plus its button, taller on touch. */
     --calendar-key-h: calc(16px + max(28px, var(--tap, 0px)));
 }
 
@@ -292,7 +265,7 @@
     opacity: 0.6;
 }
 
-/* The day's name ("Thursday, Dec 10") is for the list layout. */
+/* The full day name is for the list layout. */
 .calendar-cell-name {
     display: none;
 }
@@ -306,10 +279,7 @@
 }
 
 /* ── Entry ────────────────────────────────────────────────────────
-   One episode: the series' title, and under it the episode number as
-   a label with the time it airs. Nothing is drawn around it at rest;
-   under the pointer it has the faint block a flat button has. An
-   episode nobody asked for is dimmed. */
+   One episode. Unmonitored episodes are dimmed. */
 
 .calendar-entry {
     display: flex;
@@ -328,16 +298,11 @@
 }
 
 /* ── State ────────────────────────────────────────────────────────
-   What the episode is, as a slim bar in Sonarr's calendar colors:
-   green downloaded, purple downloading, red missing (aired, monitored
-   and not here), blue not aired yet, orange on the air right now, and
-   gray for an episode nobody asked for. The colors are the library
-   card's bar's (`--signal-*`, base.css), which follow the same key.
-   The bar is the entry's `::before`, so it is its first flex item: at
-   the left edge of a row, and turned into a strip under the poster in
-   a week's grid, where the library card has its own bar. The state is
-   in the entry's tooltip in words, and the key at the foot of the
-   page names each color (`.calendar-key-item`, the same classes). */
+   A slim bar in Sonarr's calendar colors (`--signal-*`, base.css):
+   green downloaded, purple downloading, red missing, blue not aired,
+   orange airing now, gray unmonitored. The bar is the entry's
+   `::before`, so it is the first flex item: the left edge in a row,
+   a strip under the poster in a week's grid. */
 .calendar-entry,
 .calendar-key-item {
     --state-color: var(--text-dim);
@@ -368,8 +333,7 @@
     --state-color: var(--signal-continuing);
 }
 
-/* The key at the foot of the page (`#calendar-key`): each state is a
-   label in its bar's color. */
+/* The key (`#calendar-key`): each state as a label in its color. */
 .calendar-key-item .tag {
     --tag-color: var(--state-color);
 }
@@ -429,11 +393,8 @@
     --tag-color: var(--accent);
 }
 
-/* The cover. In a week's grid it is a poster over the title, the
-   library's shape, so a week of a handful of episodes fills its
-   columns and is read by its pictures. A month has thirty days to fit
-   and gets the words alone, with a thumbnail beside them only where
-   its days are wide. In the list layout it is that thumbnail. */
+/* The cover: a poster in a week's grid, a thumbnail in the list, and
+   in a month only where the days are wide enough. */
 .calendar-entry-cover {
     display: none;
     flex: none;
@@ -485,10 +446,9 @@
 }
 
 /* ── List ─────────────────────────────────────────────────────────
-   Under 760px of its own width seven columns are too narrow to read,
-   so the same cells are a list: each day that has something is a card
-   under its name, and the days with nothing are left out. A phone gets
-   it by its width, and the View menu's list by `is-list` (above). */
+   Under 760px seven columns are too narrow, so the same cells become a
+   list: each day with something is a card under its name, empty days
+   are hidden. */
 @container calendar (max-width: 759px) {
     .calendar-dow {
         display: none;

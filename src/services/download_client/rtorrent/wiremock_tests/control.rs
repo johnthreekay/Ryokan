@@ -1,11 +1,5 @@
-//! `pause` / `resume` / `delete`. The delete path is the most
-//! interesting: `d.erase` does NOT touch disk per rtorrent's docs
-//! ("the data stored for the item is not touched in any way"), so
-//! the impl reads `d.base_path`/`d.directory`/`d.name` first, runs
-//! `d.erase`, then removes the filesystem path separately in a
-//! `spawn_blocking`. The safe-delete guard (`base_path != directory`)
-//! is already covered by unit tests in the parent module; these
-//! tests pin the wire shape.
+//! `pause` / `resume` / `delete`. `d.erase` leaves data on disk, so a
+//! delete with files reads the paths first and removes them itself.
 
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -46,10 +40,6 @@ async fn resume_calls_d_resume_with_uppercase_hash() {
 
 #[tokio::test]
 async fn delete_with_files_false_skips_filesystem_read() {
-    // delete_files=false means keep files on disk. The impl
-    // short-circuits — no d.multicall2 to read paths, just
-    // d.erase and return. Enforce that ordering with expect(0)
-    // on the multicall.
     let (server, client) = new_fixture().await;
     Mock::given(method("POST"))
         .and(path("/RPC2"))
@@ -73,15 +63,8 @@ async fn delete_with_files_false_skips_filesystem_read() {
 
 #[tokio::test]
 async fn delete_with_files_true_reads_paths_via_multicall_then_erases() {
-    // delete_files=true: the impl reads base_path/directory/name
-    // via d.multicall2, then calls d.erase. The actual FS removal
-    // runs in spawn_blocking on a .meta sentinel (so this test
-    // can't observe filesystem effects, but both RPC calls should
-    // fire).
     let (server, client) = new_fixture().await;
-    // Return a pre-metadata .meta base_path so the safe-delete
-    // guard in the impl skips actual FS removal but both RPCs
-    // still fire.
+    // A `.meta` base_path, so nothing on disk is touched.
     let row = format!(
         "<array><data>\
             <value><string>{HASH_UC}</string></value>\
@@ -108,10 +91,6 @@ async fn delete_with_files_true_reads_paths_via_multicall_then_erases() {
 
 #[tokio::test]
 async fn fault_response_propagates_error_to_caller() {
-    // XML-RPC fault envelope carries an error code + string. The
-    // impl's decoder already tests fault parsing at the codec
-    // level; this one pins that a fault on a trait method
-    // surfaces as a Rust error (not silently succeeds).
     let (server, client) = new_fixture().await;
     let fault_body = "<?xml version=\"1.0\"?>\
         <methodResponse><fault><value><struct>\
@@ -155,9 +134,8 @@ async fn erase_ok(server: &wiremock::MockServer) {
         .await;
 }
 
-/// o08: a pack deleted "with files" was erased from rTorrent and every
-/// file stayed on disk, because the pack's own folder (which is both
-/// its base path and its directory) read as the save root.
+/// A pack's own folder is both its base path and its directory, and must
+/// not read as the save root.
 #[tokio::test]
 async fn delete_with_files_removes_a_packs_own_folder() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -184,8 +162,7 @@ async fn delete_with_files_removes_a_packs_own_folder() {
     );
 }
 
-/// The guard's own case: a multi-file item whose files sit in the save
-/// root itself. Nothing on disk is removed.
+/// A multi-file item whose files sit in the save root: nothing is removed.
 #[tokio::test]
 async fn delete_with_files_leaves_a_save_root_alone() {
     let tmp = tempfile::TempDir::new().expect("tempdir");

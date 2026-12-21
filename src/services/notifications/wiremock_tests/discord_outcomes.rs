@@ -1,7 +1,5 @@
-//! Discord wire-path outcomes — happy 204, 429 with Retry-After,
-//! 5xx with truncated body. Payload-shape coverage lives in the
-//! parent module's `discord.rs::tests` block (pure-function tests
-//! over `build_payload` don't need a mock server).
+//! Discord send outcomes: 204, 429 with and without Retry-After, and
+//! error bodies truncated.
 
 use crate::services::notifications::NotificationProvider;
 use crate::services::notifications::discord::DiscordProvider;
@@ -10,11 +8,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn make_provider(server: &MockServer) -> DiscordProvider {
-    // Discord requires `discord.com` host on a real save, but the
-    // test harness needs to point at the wiremock URI. Construct
-    // via `new` (which skips validate_url) so we can target the
-    // mock server path. Save-time validation is covered by the
-    // `validate_url_*` tests in `discord.rs`.
+    // `new` skips `validate_url`, which would require a Discord host.
     let webhook_url = format!("{}/api/webhooks/123/abc", server.uri());
     let pool = SqlitePool::connect_lazy("sqlite::memory:").expect("lazy pool");
     DiscordProvider::new(1, "test".into(), webhook_url, pool)
@@ -91,13 +85,8 @@ async fn discord_429_without_retry_after_still_returns_err() {
 
 #[tokio::test]
 async fn discord_429_with_infinity_retry_after_does_not_panic() {
-    // Cheap defense regression: a misbehaving receiver returning
-    // `Retry-After: Infinity` would otherwise hit
-    // `Duration::from_secs_f64(INFINITY)` which panics. The guard is
-    // an `.is_finite()` filter; without it the dispatch task aborts
-    // (contained by the outer `tokio::spawn` panic-isolation, but
-    // noisy for no benefit). Pinned so a future refactor that drops
-    // the filter trips loudly.
+    // `Duration::from_secs_f64(INFINITY)` panics; the value must be
+    // filtered out.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/webhooks/123/abc"))
@@ -137,10 +126,7 @@ async fn discord_5xx_returns_err_with_status_in_message() {
 
 #[tokio::test]
 async fn discord_4xx_with_huge_body_truncates_in_error_message() {
-    // Discord typically returns small JSON error envelopes, but a
-    // misconfigured proxy in front of the webhook could return tens
-    // of KB of HTML. Pinned to defend against log-table blowup
-    // through the `Notifications` log category.
+    // A proxy in front of the webhook can return tens of KB of HTML.
     let server = MockServer::start().await;
     let huge = "X".repeat(50_000);
     Mock::given(method("POST"))

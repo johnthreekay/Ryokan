@@ -1,10 +1,5 @@
-//! Issue #28 asked for per-torrent seed rules on rTorrent; issue #228
-//! found there is nothing to call. rTorrent's only per-item ratio
-//! command is the read-only `d.ratio`; ratio handling is configured per
-//! group in `.rtorrent.rc`. The earlier impl posted a `d.ratio.max.set`
-//! that does not exist and every seed-ruled grab faulted. Now
-//! `set_seed_rules` makes no request and returns an error naming the
-//! ratio-group configuration, which `apply_indexer_seed_rules` logs.
+//! rTorrent has no per-torrent seed limits, so `set_seed_rules` sends
+//! nothing and returns an error pointing at ratio groups.
 
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};

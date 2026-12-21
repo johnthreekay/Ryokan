@@ -1,8 +1,6 @@
-{#- An address no route has. A page of its own in the sign-in pages'
-    shape, not the app shell: it is served with no session, so it shows
-    nothing a signed-out visitor could not already see on the sign-in
-    page. The answer used to be a 404 with an empty body, a blank
-    browser tab. -#}
+{#- An address no route has. The sign-in pages' shape, not the app
+    shell: it is served with no session, so it shows nothing beyond
+    what the sign-in page does. -#}
 {%- let theme = crate::services::theme::current() -%}
 <!DOCTYPE html>
 <html lang="en" data-theme="{{ theme.id }}">

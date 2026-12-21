@@ -15,21 +15,21 @@ fn accepts_unique_dot_delimited_complete_series_batch() {
             42,
             None,
             0,
-            "[SoM] Dragon.Ball.001.V2.DVD.480p.mkv".to_string(),
+            "[Group] Dragon.Ball.001.V2.DVD.480p.mkv".to_string(),
         ),
         (
             1,
             42,
             None,
             0,
-            "[SoM] Dragon.Ball.002.V2.DVD.480p.mkv".to_string(),
+            "[Group] Dragon.Ball.002.V2.DVD.480p.mkv".to_string(),
         ),
         (
             2,
             42,
             None,
             0,
-            "[SoM] Dragon.Ball.153.DVD.480p.mkv".to_string(),
+            "[Group] Dragon.Ball.153.DVD.480p.mkv".to_string(),
         ),
     ];
     assert!(validate_batch_episode_map(&files, &HashSet::new()).is_ok());
@@ -37,9 +37,8 @@ fn accepts_unique_dot_delimited_complete_series_batch() {
 
 #[test]
 fn unparseable_extras_are_skipped_without_failing_the_batch() {
-    // Real packs routinely ship NCOP/NCED/PV/CM/menu videos that parse to
-    // `None` by design. They must be absent from the plan (the import loop
-    // warn-skips them) without stranding the parseable siblings.
+    // NCOP/NCED/PV/CM/menu videos parse to `None`: absent from the plan,
+    // without stranding the episodes beside them.
     let files = vec![
         (0, 42, None, 0, "Dragon.Ball.001.mkv".to_string()),
         (1, 42, None, 0, "Dragon.Ball.movie.mkv".to_string()),
@@ -61,8 +60,7 @@ fn unparseable_extras_are_skipped_without_failing_the_batch() {
 
 #[test]
 fn files_under_an_extras_folder_take_no_slot() {
-    // A BD pack's `Extras/Previews/Preview 01.mkv` read as episode 1 and
-    // tied with the real `- 01`, failing the whole pack.
+    // `Extras/Previews/Preview 01.mkv` must not tie with the real `- 01`.
     let files = vec![
         (
             0,
@@ -96,8 +94,8 @@ fn files_under_an_extras_folder_take_no_slot() {
 
 #[test]
 fn a_special_under_an_extras_folder_is_still_a_special() {
-    // BD packs keep OVAs beside the menus; a TV series files them under
-    // `Specials/`, so the extras-folder rule must not drop them.
+    // OVAs beside the menus are specials, not dropped by the extras-folder
+    // rule.
     let files = vec![
         (0, 42, None, 0, "Show/[G] Show - 01 [BD].mkv".to_string()),
         (
@@ -117,8 +115,8 @@ fn a_special_under_an_extras_folder_is_still_a_special() {
 
 #[test]
 fn non_positive_resolved_episode_is_skipped_without_failing_the_batch() {
-    // E00 specials (and files landing on a sibling whose offset exceeds
-    // their own number) resolve non-positive; skip them, keep the rest.
+    // E00, and a file on a sibling whose offset exceeds its number,
+    // resolve non-positive: skipped, the rest kept.
     let files = vec![
         (0, 42, None, 0, "Show - 00 - Special.mkv".to_string()),
         (1, 42, None, 0, "Show - 01.mkv".to_string()),
@@ -223,7 +221,7 @@ fn complete_unwanted_video_is_excluded_from_import_plan() {
     assert_eq!(ready_wanted_video_indices(&files).unwrap(), vec![0]);
 }
 
-// ── Release-version preference (issue #204) ─────────────────────────
+// ── Release-version preference ──────────────────────────────────────
 
 #[test]
 fn higher_release_version_wins_the_slot_and_supersedes_the_rest() {
@@ -289,13 +287,12 @@ fn sxxexx_version_suffix_is_read_as_a_version() {
     assert_eq!(plan.superseded.get(&0), Some(&1));
 }
 
-// ── Non-episodic extras (issue #203) ────────────────────────────────
+// ── Non-episodic extras ─────────────────────────────────────────────
 
 #[test]
 fn corpus_pack_extras_are_skipped_without_failing_the_batch() {
-    // The two real packs from the pinned corpus that used to fail closed:
-    // Erai-raws' `SP` / `07_5` recap and Moozzi2's `PV` files collided
-    // with the E02 / E07 / E01 slots.
+    // Corpus packs: Erai-raws' `SP` / `07_5` recap and Moozzi2's `PV`
+    // files must not take the E02 / E07 / E01 slots.
     let files = vec![
         (
             0,
@@ -360,7 +357,7 @@ fn corpus_pack_extras_are_skipped_without_failing_the_batch() {
     assert!(plan.superseded.is_empty());
 }
 
-// ── Multi-episode files (issue #246) ────────────────────────────────
+// ── Multi-episode files ─────────────────────────────────────────────
 
 #[test]
 fn multi_episode_file_takes_every_slot_in_its_span() {
@@ -381,10 +378,8 @@ fn multi_episode_file_takes_every_slot_in_its_span() {
 
 #[test]
 fn single_beats_multi_on_a_shared_slot_at_equal_version() {
-    // `02-03` and a lone `03` both claim episode 3 at the same version:
-    // the single wins and the range file is skipped, which is what
-    // happened before ranges parsed at all (the range name parsed to
-    // nothing). The pack does not fail.
+    // `02-03` and a lone `03` at the same version: the single wins, the
+    // range file is skipped, and the pack does not fail.
     let files = vec![
         (0, 42, None, 0, "Show - 02-03 (1080p).mkv".to_string()),
         (1, 42, None, 0, "Show - 03 (1080p).mkv".to_string()),
@@ -397,9 +392,7 @@ fn single_beats_multi_on_a_shared_slot_at_equal_version() {
 
 #[test]
 fn range_named_extra_beside_singles_does_not_fail_the_pack() {
-    // A BD pack with `01`, `02` and an `OVA 01-02` file used to import the
-    // singles and skip the OVA (its name parsed to nothing). It still
-    // does.
+    // `01`, `02` and `OVA 01-02`: the singles import, the OVA is skipped.
     let files = vec![
         (
             0,
@@ -432,10 +425,9 @@ fn range_named_extra_beside_singles_does_not_fail_the_pack() {
 
 #[test]
 fn special_of_a_tv_series_is_set_aside_instead_of_colliding() {
-    // `01` and `OVA 01` in one pack: for a TV entry the OVA is a
-    // special (Sonarr's Season 0) and takes no slot; for an entry that
-    // is itself an OVA the marker is part of its name and the two
-    // files really do collide.
+    // `01` and `OVA 01`: for a TV entry the OVA is a special and takes no
+    // slot. For an OVA entry the marker is part of its name, so the two
+    // collide.
     let files = vec![
         (
             0,
@@ -469,9 +461,8 @@ fn special_of_a_tv_series_is_set_aside_instead_of_colliding() {
     assert_eq!(specials, vec![1, 2]);
     assert!(plan.superseded.is_empty());
 
-    // A bare marker with no number, and a pack's own `Specials/`
-    // subfolder with plain numbering, are specials too; the folder
-    // wins even for an unmarked `01`.
+    // A bare marker with no number is a special, and so is anything in a
+    // pack's `Specials/` subfolder, even an unmarked `01`.
     let files2 = vec![
         (
             0,
@@ -537,9 +528,9 @@ fn a_superseded_range_frees_its_other_slots() {
 
 #[test]
 fn multi_episode_file_that_loses_one_slot_is_superseded_whole() {
-    // A v2 single for episode 3 beats the range on that slot; the
-    // range is then not imported for episode 2 either, since a partial
-    // import of one file has no safe shape.
+    // A v2 single beats the range on slot 3, and the range is then not
+    // imported for episode 2 either: a partial file import has no safe
+    // shape.
     let files = vec![
         (0, 42, None, 0, "Show - 02-03 (1080p).mkv".to_string()),
         (1, 42, None, 0, "Show - 03v2 (1080p).mkv".to_string()),
@@ -566,7 +557,7 @@ fn grab_episode_list_becomes_a_span_only_when_contiguous_and_short() {
     assert_eq!((span.first, span.last), (5, 6));
     let span = span_from_grab_episodes(&[6, 5]).unwrap();
     assert_eq!((span.first, span.last), (5, 6));
-    // A gap is not a span: the first episode alone, as before #246.
+    // A gap is not a span: the first episode alone.
     let span = span_from_grab_episodes(&[5, 7]).unwrap();
     assert_eq!((span.first, span.last), (5, 5));
     // Longer than one cour is a pack, not a file.
@@ -624,11 +615,10 @@ fn a_number_in_the_series_name_takes_no_slot() {
     assert!(!with.slots.contains_key(&2));
 }
 
-/// #303: a Steel Ball Run pack numbered from 1st STAGE (`01`-`12`) for
-/// 2nd - 3rd STAGE (offset 1 from its split). Under the single absolute
-/// reading `02`-`12` are its episodes 1-11 and `01` is skipped as 1st
-/// STAGE's; with the bare offset `01` and `02` both read as episode 1
-/// and the pack fails closed.
+/// A Steel Ball Run pack numbered from 1st STAGE (`01`-`12`) for 2nd - 3rd
+/// STAGE (split offset 1). Read absolute, `02`-`12` are its episodes 1-11
+/// and `01` is skipped as 1st STAGE's. With the either-reading `01` and
+/// `02` would both be episode 1 and the pack would fail.
 #[test]
 fn a_split_part_pack_skips_the_earlier_part_and_imports_the_rest() {
     use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
@@ -640,9 +630,7 @@ fn a_split_part_pack_skips_the_earlier_part_and_imports_the_rest() {
                 7,
                 None,
                 sbr,
-                format!(
-                    "[Erai-raws] JoJo no Kimyou na Bouken - Steel Ball Run - {n:02} [1080p].mkv"
-                ),
+                format!("[Group] JoJo no Kimyou na Bouken - Steel Ball Run - {n:02} [1080p].mkv"),
             )
         })
         .collect();
@@ -662,10 +650,9 @@ fn a_split_part_pack_skips_the_earlier_part_and_imports_the_rest() {
     assert!(validate_batch_episode_map(&either, &HashSet::new()).is_err());
 }
 
-/// #303: the same pack tagged the way TVDB numbers the show (season 6,
-/// 1st STAGE as `S06E01`), for a split confirmed in TVDB season 6: the
-/// tags count on from 1st STAGE too. A tag of another season counts
-/// within it.
+/// The same pack tagged as TVDB numbers it (season 6, 1st STAGE as
+/// `S06E01`), for a split confirmed in TVDB season 6: those tags count on
+/// from 1st STAGE. A tag of another season counts within it.
 #[test]
 fn a_split_part_reads_its_tvdb_season_tags_absolute() {
     use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
@@ -678,7 +665,7 @@ fn a_split_part_reads_its_tvdb_season_tags_absolute() {
                 7,
                 None,
                 sbr,
-                format!("[Trix] JoJos Bizarre Adventure (2012) S06E{n:02} 1080p NF WEB-DL.mkv"),
+                format!("[Group] JoJos Bizarre Adventure (2012) S06E{n:02} 1080p NF WEB-DL.mkv"),
             )
         })
         .chain(std::iter::once((
@@ -697,11 +684,10 @@ fn a_split_part_reads_its_tvdb_season_tags_absolute() {
     assert_eq!(other.slots.get(&13).map(|r| r.episode), Some(11));
 }
 
-/// #303: auto-expand's parent route for a split part carries its offset,
-/// but the import reads the part's own routed files with its numbering,
-/// so a tag counts the way the coverage rows were read: `S01E05` within
+/// Auto-expand's parent route for a split part carries its offset, but the
+/// import reads the part's routed files with its numbering: `S01E05` within
 /// season 1, `S06E07` on from 1st STAGE, a bare `- 09` absolute. A
-/// sibling's route keeps its fixed offset, and so does an either-reading
+/// sibling's route keeps its fixed offset, as does an either-reading
 /// parent's.
 #[test]
 fn a_split_parts_own_route_reads_tags_like_its_coverage() {
@@ -733,9 +719,8 @@ fn a_split_parts_own_route_reads_tags_like_its_coverage() {
     assert_eq!(slot(2), Some(8));
 }
 
-/// A pack's videos are probed before the loop lands them, but only the
-/// ones the loop will import: a superseded version, a special, an
-/// unparsed extra and a file the grab does not claim are not.
+/// Only the videos the loop will import are probed ahead of it: not a
+/// superseded version, a special, an unparsed extra or an unclaimed file.
 #[test]
 fn only_planned_claimed_files_are_probed_ahead() {
     use std::collections::HashMap;
@@ -807,7 +792,7 @@ fn only_planned_claimed_files_are_probed_ahead() {
     assert_eq!(picked(&grab, &HashMap::new()), vec![at(0), at(2), at(5)]);
 }
 
-// ── A pack read as a whole (bug hunt 2026-12-17) ─────────────────────
+// ── A pack read as a whole ──────────────────────────────────────────
 
 use crate::services::numbering::Numbering;
 
@@ -821,7 +806,7 @@ fn bare_pack(title: &str, numbers: std::ops::RangeInclusive<i32>, offset: i32) -
                 MOB,
                 None,
                 Numbering::either(offset),
-                format!("[Erai-raws] {title} - {n:02} [1080p][Multiple Subtitle].mkv"),
+                format!("[Group] {title} - {n:02} [1080p][Multiple Subtitle].mkv"),
             )
         })
         .collect()
@@ -854,10 +839,9 @@ fn episode_of(plan: &crate::services::post_processing::BatchPlan, file: usize) -
         .map(|slot| slot.episodes().next().unwrap())
 }
 
-/// Mob Psycho 100 II: 13 episodes after a 12-episode first season. Its
-/// own pack numbers `01` to `13`, and `13`, being past the offset, was
-/// read as absolute 13: episode 1, where `01` already was. The whole
-/// pack failed and was blocklisted.
+/// Mob Psycho 100 II: 13 episodes after a 12-episode first season. In its
+/// own `01` to `13` pack, `13` is its episode 13, not absolute 13 (its
+/// episode 1, where `01` already is).
 #[test]
 fn a_sequels_own_pack_longer_than_its_offset_reads_relative() {
     let files = bare_pack("Mob Psycho 100 II", 1..=13, 12);
@@ -882,9 +866,8 @@ fn a_sequels_pack_numbered_on_from_the_first_season_still_reads_absolute() {
     assert_eq!(episode_of(&plan, 25), Some(13));
 }
 
-/// Both seasons numbered through, grabbed for the second: its numbers
-/// do not fit the series as its own, so nothing says `01` to `12` are
-/// this series' episodes. The pack fails closed as it did.
+/// Both seasons numbered through, grabbed for the second: the numbers
+/// don't fit the series as its own, so the pack fails closed.
 #[test]
 fn a_pack_numbered_through_two_seasons_is_not_read_as_one_series() {
     let files = bare_pack("Mob Psycho 100", 1..=25, 12);
@@ -895,8 +878,8 @@ fn a_pack_numbered_through_two_seasons_is_not_read_as_one_series() {
 }
 
 /// A pack of the sequel and the season after it, numbered through from
-/// the first season: `13` to `25` are this series', `26` to `37` the
-/// next one's. They were filed here as episodes 14 to 25.
+/// the first season: `13` to `25` are this series', `26` to `37` the next
+/// one's and are left alone.
 #[test]
 fn a_run_past_the_series_last_episode_is_another_entrys() {
     let files = bare_pack("Mob Psycho 100", 13..=37, 12);
@@ -924,9 +907,8 @@ fn tagged(idx: usize, name: &str) -> PackFile {
     (idx, MOB, None, Numbering::relative(), name.to_string())
 }
 
-/// A season 2 pack grabbed for the first season: `S02E01` was read as
-/// episode 1 of whatever series the grab named, and replaced the first
-/// season's own episode 1.
+/// A season 2 pack grabbed for a series that can only be a first season:
+/// `S02E01` is not its episode 1.
 #[test]
 fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
     let first_season = PackSeries {
@@ -934,8 +916,8 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
         first_season_only: true,
     };
     let files = vec![
-        tagged(0, "[Judas] Jujutsu Kaisen - S02E01.mkv"),
-        tagged(1, "[Judas] Jujutsu Kaisen - S02E02.mkv"),
+        tagged(0, "[Judas] Kaiji - S02E01.mkv"),
+        tagged(1, "[Judas] Kaiji - S02E02.mkv"),
     ];
     let plan = plan_with(&files, first_season).unwrap();
     assert!(plan.slots.is_empty(), "{:?}", plan.slots);
@@ -943,8 +925,8 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
 
     // Both seasons in one pack: the first lands, the second is left.
     let files = vec![
-        tagged(0, "[Judas] Jujutsu Kaisen - S01E01.mkv"),
-        tagged(1, "[Judas] Jujutsu Kaisen - S02E01.mkv"),
+        tagged(0, "[Judas] Kaiji - S01E01.mkv"),
+        tagged(1, "[Judas] Kaiji - S02E01.mkv"),
     ];
     let plan = plan_with(&files, first_season).unwrap();
     assert_eq!(episode_of(&plan, 0), Some(1));
@@ -956,18 +938,17 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
     assert_eq!(episode_of(&plan, 1), Some(1));
 }
 
-/// Creditless openings and endings in a pack's `Specials/` folder were
-/// filed as specials: each took `S00E01`, and the real OVA beside them
-/// found its slot taken.
+/// Creditless openings and endings in a pack's `Specials/` folder are
+/// extras, not specials taking the real OVA's `S00E01`.
 #[test]
 fn an_extra_in_a_packs_specials_folder_is_no_special() {
     let files = vec![
-        tagged(0, "Specials/[Judas] Sousou no Frieren - NCED.mkv"),
-        tagged(1, "Specials/[Judas] Sousou no Frieren - NCOP1.mkv"),
-        tagged(2, "Specials/[Judas] Sousou no Frieren - PV.mkv"),
-        tagged(3, "Specials/[Judas] Sousou no Frieren - OVA.mkv"),
-        tagged(4, "Specials/[Judas] Sousou no Frieren - S00E02.mkv"),
-        tagged(5, "[Judas] Sousou no Frieren - S01E07.mkv"),
+        tagged(0, "Specials/[Group] Sousou no Frieren - NCED.mkv"),
+        tagged(1, "Specials/[Group] Sousou no Frieren - NCOP1.mkv"),
+        tagged(2, "Specials/[Group] Sousou no Frieren - PV.mkv"),
+        tagged(3, "Specials/[Group] Sousou no Frieren - OVA.mkv"),
+        tagged(4, "Specials/[Group] Sousou no Frieren - S00E02.mkv"),
+        tagged(5, "[Group] Sousou no Frieren - S01E07.mkv"),
     ];
     let plan = plan_with(&files, count(28)).unwrap();
     assert_eq!(plan.specials, HashSet::from([3, 4]));
@@ -979,9 +960,9 @@ fn an_extra_in_a_packs_specials_folder_is_no_special() {
 #[test]
 fn an_extra_with_a_glued_number_is_no_special_either() {
     let extras = [
-        "Specials/[Judas] Sousou no Frieren - PV2.mkv",
+        "Specials/[Group] Sousou no Frieren - PV2.mkv",
         "Specials/PV2.mkv",
-        "Specials/[Judas] PV2 [1080p].mkv",
+        "Specials/[Group] PV2 [1080p].mkv",
         "Specials/PV.mkv",
         "Specials/OP1.mkv",
         "Specials/CM01v2 (1080p).mkv",

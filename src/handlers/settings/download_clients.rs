@@ -1,11 +1,5 @@
-//! Settings → Connections → Downloads CRUD handlers (multi-client
-//! refactor). Companion module to `models::download_clients`.
-//!
-//! Surface mirrors the indexers handler shape: form-driven upsert +
-//! delete + set-default that redirect back to the Connections tab.
-//! A separate JSON test endpoint at `/api/download-clients/test`
-//! lets the user verify a configuration before saving without
-//! mutating any DB row.
+//! Settings → Connections → Downloads handlers: upsert, delete and
+//! set-default, plus a JSON Test endpoint that saves nothing.
 
 use askama::Template;
 use axum::{
@@ -27,9 +21,8 @@ use crate::services::download_client::{
 };
 use crate::services::logger;
 
-/// `kind` discriminators accepted on the form. Mirrors the values
-/// `services::download_client::rebuild_clients_cache` dispatches on
-/// — keep these strings in sync if a new client is added.
+/// `kind` values the form accepts. Keep in step with the kinds
+/// `services::download_client::rebuild_clients_cache` dispatches on.
 const KIND_QBITTORRENT: &str = "qbittorrent";
 const KIND_DELUGE: &str = "deluge";
 const KIND_TRANSMISSION: &str = "transmission";
@@ -43,10 +36,7 @@ fn is_known_kind(kind: &str) -> bool {
     )
 }
 
-/// Pretty-print the wire `kind` discriminator for the per-card badge
-/// in `templates/partials/settings/download_clients/list.html`.
-/// Public because Askama calls it via the `crate::handlers::...`
-/// path from the template.
+/// Display name of a `kind`, for the card badge. Public for the template.
 pub fn kind_label(kind: &str) -> &'static str {
     match kind {
         KIND_QBITTORRENT => "qBittorrent",
@@ -58,25 +48,19 @@ pub fn kind_label(kind: &str) -> &'static str {
     }
 }
 
-/// Per-kind copy (placeholders, hint text, label names, visibility)
-/// for the Add/Edit form body. This is the only copy of it. The form
-/// is rendered with the selected kind's values, so the dialog opens
-/// in the right shape, and every `<option>` of the Kind dropdown
-/// carries its own kind's values as `data-` attributes
-/// ([`kind_options`], `partials/settings/download_clients/kind_options.html`),
-/// which is what `applyDcKindCopy` in `static/js/settings.js` reads
-/// when the user picks another kind. The script used to hold a second
-/// copy of this table (`DC_KIND_COPY`) that had to be kept in step
-/// with this one by hand.
+/// Per-kind copy (placeholders, hints, labels, visibility) for the
+/// Add/Edit form, and its only home. The form renders with the selected
+/// kind's copy, and every Kind `<option>` carries its own as `data-`
+/// attributes ([`kind_options`]) for `applyDcKindCopy` in
+/// `static/js/settings.js` to read on a change. Don't copy it into JS.
 pub struct DcKindCopy {
     pub url_placeholder: &'static str,
     pub url_hint: &'static str,
     pub username_visible: bool,
     pub username_hint: &'static str,
     pub password_label: &'static str,
-    /// HTML `input type` — `password` masks, `text` reveals (used
-    /// for SAB API keys where visual verification of the pasted
-    /// value is more useful than masking).
+    /// The input `type`: `text` for SAB's API key, where seeing the pasted
+    /// value helps more than masking it.
     pub password_type: &'static str,
     pub password_hint: &'static str,
     pub label_label: &'static str,
@@ -84,12 +68,10 @@ pub struct DcKindCopy {
 }
 
 pub fn copy_for_kind(kind: &str) -> DcKindCopy {
-    // A line under a field says what its name and the field itself do
-    // not: where to find a key, what a blank means. Most fields need
-    // none. What a client does with the label, from each client's
-    // module: qBittorrent and SABnzbd add under the category and list
-    // by it, and list everything when it is blank; Deluge, Transmission
-    // and rTorrent use "ryokan" for a blank one.
+    // A hint says only what the field's name doesn't: where to find a key,
+    // what a blank means. On the label: qBittorrent and SABnzbd list by
+    // it and list everything when blank; Deluge, Transmission and rTorrent
+    // use "ryokan" for a blank one.
     const LABEL_HINT: &str =
         "Ryokan gives its downloads this label and ignores the rest. Blank uses ryokan.";
     match kind {
@@ -152,19 +134,18 @@ pub fn copy_for_kind(kind: &str) -> DcKindCopy {
     }
 }
 
-/// One entry of the form's Kind dropdown: the kind, its name in the
-/// list, its protocol, and the copy the form shows while it is picked.
+/// One entry of the Kind dropdown, with the copy the form shows while it
+/// is picked.
 pub struct DcKindOption {
     pub value: &'static str,
     pub label: &'static str,
-    /// "torrent" or "usenet": which per-protocol default the Default
-    /// box follows when the kind changes.
+    /// "torrent" or "usenet": which per-protocol default the Default box
+    /// follows.
     pub protocol: &'static str,
     pub copy: DcKindCopy,
 }
 
-/// The Kind dropdown, in the order it is shown. Called from the
-/// template (`crate::handlers::...` path), like [`copy_for_kind`].
+/// The Kind dropdown, in display order. Called from the template.
 pub fn kind_options() -> Vec<DcKindOption> {
     [
         (KIND_QBITTORRENT, "qBittorrent"),
@@ -183,31 +164,19 @@ pub fn kind_options() -> Vec<DcKindOption> {
     .collect()
 }
 
-/// Section partial — the entire card list + add slot wrapped in
-/// `#dc-section`. Every successful HTMX action (upsert / delete /
-/// set-default) returns this so a single swap re-renders the
-/// whole tab body without a page reload.
+/// The whole section (`#dc-section`), which every successful upsert,
+/// delete and set-default returns for one swap.
 #[derive(Template)]
 #[template(path = "partials/settings/download_clients/list.html")]
 struct DownloadClientsListPartial {
     rows: Vec<DownloadClientRow>,
-    // Per-protocol "first client" flags consumed by the inline
-    // include of `add_form_body.html` at the bottom of `list.html`
-    // (the section partial pre-renders the Add form body so the
-    // modal opens fast on first click). Same data the GET-only
-    // `DownloadClientAddFormPartial` carries; populated from the
-    // section's `rows` so a fresh install pre-checks Default on
-    // both protocols.
+    // Per-protocol "no default yet" flags for the Add form body the
+    // section pre-renders, so a fresh install pre-checks Default.
     first_torrent_client: bool,
     first_usenet_client: bool,
-    /// Per-row cached probe status, keyed by `download_clients.id`.
-    /// Populated from `AppState.dc_status_cache` for entries fresh
-    /// within `DC_STATUS_CACHE_TTL`. When the row's id is present
-    /// here, the template renders the full pill server-side (same
-    /// shape as `partials/settings/download_clients/status_pill.html`)
-    /// instead of emitting the `hx-trigger="load"` placeholder. When
-    /// absent (cold cache, expired entry), the placeholder + JS-driven
-    /// probe runs as before.
+    /// Fresh cached probe results by row id. A row found here gets its
+    /// pill rendered server-side; the rest get the `hx-trigger="load"`
+    /// placeholder.
     cached_status: std::collections::HashMap<i64, crate::DcStatusEntry>,
 }
 
@@ -217,24 +186,15 @@ impl DownloadClientsListPartial {
     }
 }
 
-/// Edit form body — the inner content of the shared modal when
-/// the user is editing an existing row. Returned by `GET
-/// /settings/download-clients/{id}/edit-form`; swapped into
-/// `#dc-modal-body` (innerHTML) when the user clicks a card. The
-/// surrounding modal-backdrop / modal-header come from the
-/// section partial; this is just the form.
+/// The Edit form body, swapped into `#dc-modal-body`.
 #[derive(Template)]
 #[template(path = "partials/settings/download_clients/edit_form_body.html")]
 struct DownloadClientEditFormPartial {
     row: DownloadClientRow,
-    /// Same per-protocol "first client" flags as the Add partial.
-    /// Used by the Default-checkbox initial-render condition AND by
-    /// the JS kind-relabel helper after a kind change. Computed
-    /// from the current DB state (including this row's contribution
-    /// — if this row IS the default torrent, `first_torrent_client`
-    /// resolves to false, and the template-side condition
-    /// `row.is_default || first_<protocol>_client` lands on
-    /// row.is_default for the checked state).
+    /// Per-protocol "no default yet" flags, computed over every row
+    /// including this one, so the template's
+    /// `row.is_default || first_<protocol>_client` keeps this row's own
+    /// state when it is the default.
     first_torrent_client: bool,
     first_usenet_client: bool,
 }
@@ -245,12 +205,9 @@ impl DownloadClientEditFormPartial {
     }
 }
 
-/// Inline error blurb rendered into `#dc-modal-body` when the edit
-/// form fetch fails (404 stale-id, 500 DB error). Returns 200 + an
-/// error partial INSTEAD of the prior 4xx/5xx because htmx 2.x's
-/// default error policy skips the swap on non-200, leaving the
-/// modal body showing the previous form while the modal title says
-/// "Editing FooClient" — silent breakage.
+/// Error blurb for `#dc-modal-body` when the edit form can't load. A 200,
+/// because htmx skips the swap on an error status and the modal would
+/// show the previous form under the new title.
 #[derive(Template)]
 #[template(path = "partials/settings/modal_error.html")]
 struct ModalErrorPartial {
@@ -263,20 +220,12 @@ impl ModalErrorPartial {
     }
 }
 
-/// Add form body — symmetric with the edit form but for fresh
-/// inserts. Returned by `GET /api/download-clients/add-form`;
-/// swapped into `#dc-modal-body` when the user clicks the "+
-/// Add download client" tile.
+/// The Add form body, swapped into `#dc-modal-body`.
 ///
-/// `first_torrent_client` / `first_usenet_client` drive the
-/// auto-check on the "Default client" checkbox. Per-protocol so the
-/// first SAB added gets default-checked even when a torrent default
-/// already exists (and vice versa) — without this, a user adding
-/// SAB after qBit would end up with no usenet default until they
-/// manually clicked Set Default. The kind-relabel JS in
-/// `static/js/settings.js` reads both flags via data attributes on
-/// the form and toggles the checkbox state when the user flips the
-/// kind dropdown.
+/// `first_torrent_client` / `first_usenet_client` pre-check Default
+/// per protocol, so the first SAB added becomes the usenet default even
+/// beside a torrent default. `static/js/settings.js` reads both to
+/// update the box when the kind changes.
 #[derive(Template)]
 #[template(path = "partials/settings/download_clients/add_form_body.html")]
 struct DownloadClientAddFormPartial {
@@ -290,20 +239,16 @@ impl DownloadClientAddFormPartial {
     }
 }
 
-/// Status pill — probed live via the cached client's `test()`. Lives
-/// on each card and loads via `hx-trigger="load"`. Always 200 so
-/// HTMX swaps the pill in even on error (the failure pill carries
-/// the error message in its title attribute).
+/// A card's status pill, probed through the pooled client's `test()`.
+/// Always 200 so htmx swaps it in; a failure carries its error in
+/// `title`.
 #[derive(Template)]
 #[template(path = "partials/settings/download_clients/status_pill.html")]
 struct DownloadClientStatusPillPartial {
-    /// `Some(version)` on success — combined with `kind_label`
-    /// to render "qBittorrent 5.1.4". `None` on error.
+    /// `Some(version)` on success, shown as "qBittorrent 5.1.4".
     version: Option<String>,
-    /// Tooltip on failure (`title=`); ignored on success.
+    /// Tooltip on failure.
     error: String,
-    /// Pre-formatted kind label so the template doesn't need
-    /// to call the helper itself.
     kind_label: &'static str,
 }
 
@@ -313,9 +258,7 @@ impl DownloadClientStatusPillPartial {
     }
 }
 
-/// Helper — load the current rows and render the section partial.
-/// Used by the success path of every state-changing endpoint plus
-/// the `/api/download-clients/section` cancel-edit refresh route.
+/// Load the rows and render the section partial.
 async fn render_section(state: &AppState) -> Response {
     let rows = list_all(&state.db).await.unwrap_or_default();
     use crate::models::download_clients::protocol_for_kind;
@@ -325,12 +268,8 @@ async fn render_section(state: &AppState) -> Response {
     let first_usenet_client = !rows
         .iter()
         .any(|r| r.is_default && protocol_for_kind(&r.kind) == Some("usenet"));
-    // Snapshot fresh entries from the per-process cache so the
-    // template can render the probed pill server-side and skip the
-    // hx-trigger="load" placeholder for those cards. Stale entries
-    // (older than DC_STATUS_CACHE_TTL) and disabled rows fall through
-    // to the placeholder path. The lock window is tiny — a single
-    // lookup per row, no async work — so a std Mutex is fine.
+    // Fresh cache entries render their pill server-side. Stale entries
+    // and disabled rows get the placeholder.
     let cached_status = snapshot_fresh_dc_status(&state.dc_status_cache);
     DownloadClientsListPartial {
         rows,
@@ -341,25 +280,16 @@ async fn render_section(state: &AppState) -> Response {
     .into_html_ok()
 }
 
-/// Pre-warm the DC status cache at server startup so the first-paint
-/// of Settings → Connections doesn't flash through the "Probing…"
-/// placeholder. Probes every client in the active pool in parallel
-/// (one tokio task per client) and writes results into the cache.
-/// Failures are captured as "Unreachable" entries; the cache reflects
-/// current reality and the user sees a stable pill on first visit
-/// either way.
+/// Pre-warm the status cache at startup, probing every pooled client in
+/// parallel, so the first visit to Settings doesn't flash "Probing…".
+/// Runs in the background so a slow probe can't delay the listener.
 ///
-/// Called once from `main.rs` after `rebuild_clients_cache` populates
-/// the pool. Runs in the background so a slow probe (e.g. SAB on a
-/// tarpitting tracker) can't delay the listener bind.
-///
-/// **A client that does not answer is asked once more when the startup
-/// grace is over** (`notifications::DC_UNREACHABLE_STARTUP_GRACE_SECS`),
-/// and reported then if it is still down. The first probe runs within a
-/// second of the start, when a client started alongside Ryokan is not
-/// listening yet: its failure is not reported, and the second answer
-/// replaces it in the cache, so the pill does not say "Unreachable" for
-/// ten minutes about a client that came up seconds later.
+/// A client that doesn't answer is probed again when the startup grace
+/// ends (`notifications::DC_UNREACHABLE_STARTUP_GRACE_SECS`), and only
+/// then reported. A client started alongside Ryokan is often not
+/// listening yet within the first second; the second answer replaces the
+/// first in the cache, so the pill doesn't say "Unreachable" for the
+/// whole TTL.
 pub async fn prewarm_dc_status_cache(state: &AppState) {
     let pool = state.download_clients.read().await.clone();
     let all: Vec<i64> = pool.clients.keys().copied().collect();
@@ -368,8 +298,8 @@ pub async fn prewarm_dc_status_cache(state: &AppState) {
     if down.is_empty() {
         return;
     }
-    // Past the grace already (never at a real start): the failures
-    // above were reported as they came.
+    // Already past the grace (never at a real start): the failures were
+    // reported as they came.
     let Some(wait) = crate::services::notifications::dc_unreachable_grace_left(state) else {
         return;
     };
@@ -377,14 +307,11 @@ pub async fn prewarm_dc_status_cache(state: &AppState) {
     probe_into_status_cache(state, &down).await;
 }
 
-/// Probe these clients, as the pool holds them now, store each answer
-/// in the status cache and report each failure ("Download client
-/// unreachable": once an hour for each client, and not inside the
-/// startup grace). Returns the ids that did not answer.
-///
-/// The status pill answers from this cache for its whole TTL, so
-/// without the report a client that was down when Ryokan started was
-/// never reported at all.
+/// Probe these clients, store each answer in the status cache, and
+/// report each failure ("Download client unreachable": once an hour per
+/// client, not inside the startup grace). Returns the ids that did not
+/// answer. The pill answers from this cache for its TTL, so a failure
+/// stored here unreported would never be reported.
 async fn probe_into_status_cache(state: &AppState, ids: &[i64]) -> Vec<i64> {
     let pool = state.download_clients.read().await.clone();
     let probes: Vec<_> = ids
@@ -423,13 +350,8 @@ async fn probe_into_status_cache(state: &AppState, ids: &[i64]) -> Vec<i64> {
     down
 }
 
-/// Walk the DC status cache and return only the entries still within
-/// TTL. Stale entries get evicted on the same pass so the map can't
-/// grow unboundedly across hours of use without a server restart
-/// (the entries themselves are small but a never-evicting cache is a
-/// latent leak). `pub(super)` so the parent settings module's full-
-/// page render path can read the same cache for its inline include
-/// of `download_clients/list.html`.
+/// The status cache's entries still within TTL, evicting the stale ones
+/// on the way so the map can't grow without bound.
 pub(super) fn snapshot_fresh_dc_status(
     cache: &crate::DcStatusCache,
 ) -> std::collections::HashMap<i64, crate::DcStatusEntry> {
@@ -444,10 +366,8 @@ pub(super) fn snapshot_fresh_dc_status(
         .collect()
 }
 
-/// Form payload for create/update. `id == None` creates a new row;
-/// `Some(n)` updates row `n`. Empty / unsanitized strings — the
-/// model layer trims and trims_end_matches('/') the URL +
-/// download_path before persisting.
+/// Create (`id` None) or update. The model trims the URL and download
+/// path and drops a trailing `/`.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct DownloadClientUpsertForm {
     pub id: Option<i64>,
@@ -458,21 +378,21 @@ pub struct DownloadClientUpsertForm {
     pub username: String,
     #[serde(default)]
     pub password: String,
-    /// Label / category — qBit category, Deluge label, etc.
+    /// qBit category, Deluge label, etc.
     #[serde(default)]
     pub label: String,
     #[serde(default)]
     pub download_path: String,
-    /// Checkbox semantics: only POSTed when checked.
+    /// A checkbox: present means true.
     pub enabled: Option<String>,
     pub is_default: Option<String>,
-    /// Issue #228: remove imported downloads from this client once they
-    /// have finished seeding (usenet: right after import).
+    /// Remove imported downloads once they finish seeding (usenet: right
+    /// after import).
     #[serde(default)]
     pub remove_completed: Option<String>,
-    /// Remove a download the client reported as failed, files
-    /// included, before searching again (Sonarr's "Remove Failed
-    /// Downloads"). Default on.
+    /// Remove a download the client reported as failed, files included,
+    /// before searching again (Sonarr's "Remove Failed Downloads"). Default
+    /// on.
     #[serde(default)]
     pub remove_failed: Option<String>,
 }
@@ -497,14 +417,6 @@ pub async fn settings_download_clients_upsert(
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<DownloadClientUpsertForm>,
 ) -> Response {
-    // Validation errors route through `htmx_aware_redirect`: HTMX
-    // callers get `HX-Redirect: /settings?tab=downloads&err=...` so
-    // htmx triggers a real client-side navigation; non-HTMX callers
-    // get a standard 303. The pre-Phase-A comment claiming "htmx
-    // skips the swap on 4xx so a 303 works" was wrong post-boost —
-    // boost intercepts every form-POST, follows the 3xx via fetch,
-    // and inline-swaps the destination's HTML into the form's
-    // target. The HX-Redirect header is the correct shape.
     let name = form.name.trim();
     if name.is_empty() {
         return crate::handlers::responses::htmx_aware_redirect(
@@ -525,9 +437,8 @@ pub async fn settings_download_clients_upsert(
             "/settings?tab=downloads&err=URL+required",
         );
     }
-    // Permissive parse — each client impl normalizes the URL itself
-    // (prepending `http://` for scheme-less local addresses), so we
-    // only reject inputs the url crate can't make sense of at all.
+    // Permissive: each client normalizes the URL itself (adding `http://`
+    // for a scheme-less local address).
     if reqwest::Url::parse(url).is_err() && reqwest::Url::parse(&format!("http://{url}")).is_err() {
         return crate::handlers::responses::htmx_aware_redirect(
             is_htmx,
@@ -535,9 +446,9 @@ pub async fn settings_download_clients_upsert(
         );
     }
 
-    // The password field is write-only (`handlers::secret_field`). A
-    // failed lookup is an error, not "no saved row": read as none, a
-    // blank field resolved to an empty password and the save wiped it.
+    // The password is write-only (`handlers::secret_field`). A failed
+    // lookup is an error, not "no saved row", or a blank field would wipe
+    // the stored password.
     let stored = match form.id {
         Some(id) => match get_by_id(&state.db, id).await {
             Ok(row) => row,
@@ -551,8 +462,8 @@ pub async fn settings_download_clients_upsert(
         },
         None => None,
     };
-    // An edit of a row that is gone (deleted in another tab) is refused
-    // in words. It used to answer as a save with nothing written.
+    // An edit of a row deleted in another tab is refused, not answered as
+    // a save with nothing written.
     if form.id.is_some() && stored.is_none() {
         return crate::handlers::responses::htmx_aware_redirect(
             is_htmx,
@@ -600,8 +511,8 @@ pub async fn settings_download_clients_upsert(
             )
             .await
             {
-                // The column defaults to on, so a lost "off" is the
-                // destructive direction; say so rather than swallow it.
+                // The column defaults to on, so a lost "off" is the destructive
+                // direction: say so.
                 logger::error(
                     &state.db,
                     LogCategory::System,
@@ -642,15 +553,11 @@ pub async fn settings_download_clients_upsert(
                 &state.db,
             )
             .await;
-            // Wipe the status cache so a freshly-edited row re-probes
-            // on its next render rather than showing a stale "ok" pill
-            // against the old credentials for up to DC_STATUS_CACHE_TTL.
+            // Re-probe the edited row's credentials on its next render.
             state.dc_status_cache.lock().unwrap().clear();
             if is_htmx {
-                // Re-render the whole section in one swap — picks up
-                // the new card, the moved "default" badge if the user
-                // flipped that flag, and a refreshed "+ Add" button
-                // (since the section partial re-emits the slot).
+                // The whole section: the new card, a moved default badge, the
+                // Add slot.
                 render_section(&state).await
             } else {
                 let msg =
@@ -709,14 +616,10 @@ pub async fn settings_download_clients_delete(
                 &state.db,
             )
             .await;
-            // Wipe the status cache so a freshly-edited row re-probes
-            // on its next render rather than showing a stale "ok" pill
-            // against the old credentials for up to DC_STATUS_CACHE_TTL.
+            // Re-probe on its next render.
             state.dc_status_cache.lock().unwrap().clear();
             crate::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
-            // HTMX redesign (#129 follow-up) — re-render the whole
-            // section so the "+ Add" button + empty-state CTA both
-            // surface correctly when the table goes from N to 0.
+            // The whole section, so the empty state appears at zero rows.
             if is_htmx {
                 render_section(&state).await
             } else {
@@ -780,15 +683,10 @@ pub async fn settings_download_clients_set_default(
                 &state.db,
             )
             .await;
-            // Wipe the status cache so a freshly-edited row re-probes
-            // on its next render rather than showing a stale "ok" pill
-            // against the old credentials for up to DC_STATUS_CACHE_TTL.
+            // Re-probe on its next render.
             state.dc_status_cache.lock().unwrap().clear();
             if is_htmx {
-                // Section re-render so the "default" badge moves
-                // between cards in one swap. Per-card swap would
-                // require an OOB pair (clear old, set new) and
-                // get fragile fast.
+                // The whole section, so the default badge moves in one swap.
                 render_section(&state).await
             } else {
                 let msg = urlencoding::encode(&format!("'{display_name}' is now the default"))
@@ -812,13 +710,9 @@ pub async fn settings_download_clients_set_default(
     }
 }
 
-/// Form payload for the inline "Test connection" button on the
-/// Connections → Downloads add/edit form. Doesn't touch the DB.
-/// `#[serde(default)]` on every field — the surrounding upsert form
-/// has more inputs than this endpoint cares about (id, name,
-/// is_default, enabled, …) and `hx-include="closest form"` will pull
-/// all of them. Serde drops unknown fields by default, so the extras
-/// are silently ignored.
+/// The add/edit form's Test connection button; touches no row. Every
+/// field defaults because `hx-include="closest form"` posts the whole
+/// form, and unknown fields are ignored.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct DownloadClientTestForm {
     /// The saved row the Edit form is testing, so a blank (write-only)
@@ -923,14 +817,8 @@ pub async fn settings_download_clients_test(
     }
 }
 
-/// Build the HTMX response for a Test-connection probe. Empty body
-/// (the button has no hx-swap target now), `HX-Trigger` header carries
-/// the result so the body-level listener in `static/js/settings.js`
-/// fires a toast. This replaces the previous inline-span swap shape
-/// — the inline span lived between the Test button and Cancel/Save
-/// in the modal footer and grew its height by one line whenever a
-/// long error came back, jittering the button row. Toasts surface
-/// at the top of the viewport regardless of result length.
+/// The Test answer: an empty body, with the result in `HX-Trigger` for
+/// the toast listener in `static/js/settings.js`.
 fn test_result_response(ok: bool, message: &str) -> Response {
     let payload = serde_json::json!({
         "ryokan-dc-test-result": {
@@ -940,8 +828,8 @@ fn test_result_response(ok: bool, message: &str) -> Response {
     });
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::OK;
-    // The message is a client's or an indexer's own text (an error, a
-    // release title), so it is escaped to ASCII for the header.
+    // The message is a client's or indexer's own text, so it is escaped to
+    // ASCII for the header.
     resp.headers_mut().insert(
         "HX-Trigger",
         crate::handlers::responses::hx_trigger_value(&payload),
@@ -949,15 +837,10 @@ fn test_result_response(ok: bool, message: &str) -> Response {
     resp
 }
 
-// ── HTMX partial-fragment endpoints (Phase 7 follow-up) ────────────
+// ── HTMX partial endpoints ─────────────────────────────────────────
 //
-// The Settings → Download Clients tab is rendered through three
-// partials: `list.html` (the whole section, swapped on every state-
-// changing action), `edit_form.html` (one card swapped in place
-// when the user clicks Edit), and `add_form.html` (the slot
-// expansion when the user clicks "+ Add"). These read-only
-// endpoints surface those partials so HTMX can swap them in without
-// a full page reload.
+// Read-only endpoints serving the section, Edit form and Add form
+// partials for swapping.
 
 #[utoipa::path(
     get,
@@ -990,15 +873,8 @@ pub async fn settings_download_clients_edit_form(
 ) -> Response {
     match get_by_id(&state.db, id).await {
         Ok(Some(row)) => {
-            // Same per-protocol "first client" probe the Add form
-            // does, scoped to ALL rows (including this one). The
-            // template's checkbox condition is
-            // `row.is_default || first_<protocol>_client`, so when
-            // this row IS the default the first-flag resolves to
-            // false and the row's own state takes precedence; when
-            // this row isn't the default but no other row of the
-            // same protocol is, the first-flag flips on and the
-            // checkbox auto-checks.
+            // "No default yet" over every row, this one included (see
+            // `DownloadClientEditFormPartial::first_torrent_client`).
             let rows = list_all(&state.db).await.unwrap_or_default();
             use crate::models::download_clients::protocol_for_kind;
             let first_torrent_client = !rows
@@ -1038,13 +914,9 @@ pub async fn settings_download_clients_edit_form(
     ),
 )]
 pub async fn settings_download_clients_add_form(State(state): State<AppState>) -> Response {
-    // Per-protocol "no current default" probe — auto-checks Default
-    // when no row of this protocol is marked is_default, so adding
-    // SAB when no usenet default exists picks it up automatically
-    // (and same for the first torrent client). Semantic-mirror with
-    // the Edit partial so behavior is identical across the two
-    // forms. DB-error fallback is false-on-both so a transient sqlx
-    // hiccup doesn't silently steal an existing default's flag.
+    // Pre-check Default for a protocol with no default yet. A DB error
+    // reads as false on both, so a hiccup can't steal an existing
+    // default's flag.
     let rows = list_all(&state.db).await.unwrap_or_default();
     use crate::models::download_clients::protocol_for_kind;
     let first_torrent_client = !rows
@@ -1074,25 +946,17 @@ pub async fn settings_download_clients_status(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    // Look up the kind label first so even the "not in pool" path
-    // can still say "qBittorrent" instead of "Unknown" — disabled
-    // rows render with the right kind even though no probe runs.
+    // The kind label first, so a disabled row (no probe) still names its
+    // kind.
     let row = get_by_id(&state.db, id).await.ok().flatten();
     let kind_label = row
         .as_ref()
         .map(|r| kind_label(&r.kind))
         .unwrap_or("Client");
 
-    // Cache hit (entry within DC_STATUS_CACHE_TTL) → return the
-    // cached pill without re-probing. Lets the placeholder swap
-    // resolve in microseconds rather than the 50-500ms+ the
-    // network probe takes, which is what the user perceived as
-    // flashing on every boost-nav into Settings → Connections.
-    // The render_section path also reads this cache and skips the
-    // placeholder entirely; this branch handles cards whose
-    // initial render predated the cache (cold first paint) or whose
-    // cache entry expired between the placeholder render and the
-    // hx-trigger="load" fire.
+    // A fresh cache entry answers without probing. This covers cards
+    // rendered before the cache was warm or whose entry expired before
+    // the placeholder fired.
     {
         let mut guard = state.dc_status_cache.lock().unwrap();
         if let Some((probed_at, entry)) = guard.get(&id)
@@ -1105,17 +969,12 @@ pub async fn settings_download_clients_status(
             }
             .into_html_ok();
         }
-        // Drop expired entry on the way through so the lookup-then-
-        // probe path doesn't leave a dead row behind.
+        // Drop the expired entry on the way through.
         guard.remove(&id);
     }
 
-    // Pull the cached `Arc<dyn DownloadClient>` out of the pool
-    // under the read lock and clone it; release the lock before
-    // running the network probe so a slow client can't stall a
-    // sibling card's render. Pool is rebuilt on every CRUD so a
-    // freshly-edited row's probe runs against the new credentials
-    // without a process restart.
+    // Clone the client out and release the read lock before the probe, so
+    // a slow client can't stall another card.
     let pool = state.download_clients.read().await.clone();
     let client = pool.clients.get(&id).cloned();
     drop(pool);
@@ -1124,14 +983,8 @@ pub async fn settings_download_clients_status(
         Some(c) => match c.test().await {
             Ok(v) => (Some(v), String::new()),
             Err(e) => {
-                // Opportunistic DownloadClientUnreachable notification
-                // with per-id 1h dedup. Per-row `kind` is the wire
-                // discriminator we already resolved at the top of the
-                // handler; pass it through to the event payload so a
-                // user with multiple qBit instances can correlate the
-                // ping. The "Client not in active pool" arm below is
-                // a configuration state, not a reachability failure,
-                // so it deliberately doesn't fire.
+                // Deduped per client for an hour. "Client not in active pool"
+                // below is configuration, not reachability, so it doesn't fire.
                 if let Some(r) = row.as_ref() {
                     crate::services::notifications::emit_download_client_unreachable(
                         &state, id, &r.kind, &e,
@@ -1147,8 +1000,7 @@ pub async fn settings_download_clients_status(
         ),
     };
 
-    // Write the result back into the cache so render_section
-    // (and the next probe within TTL) skip the network round-trip.
+    // Stored for `render_section` and the next probe within TTL.
     state.dc_status_cache.lock().unwrap().insert(
         id,
         (
@@ -1177,10 +1029,7 @@ mod tests {
 
     #[test]
     fn a_test_result_with_text_outside_ascii_reaches_the_toast_whole() {
-        // A client's own words (a version line, an error naming a
-        // path) went into the header as raw UTF-8, which the browser
-        // read as Latin-1, and under `http` 1.6 the header fell back
-        // to a bare event name with no message at all.
+        // A client's own words in non-ASCII must reach the toast intact.
         let message = "Connected: qBittorrent v5.3.0, 保存先 /メディア";
         let resp = test_result_response(true, message);
         let header = resp
@@ -1196,9 +1045,8 @@ mod tests {
 
     #[test]
     fn a_whole_error_page_from_a_client_is_cut_for_the_header() {
-        // Deluge, Transmission and rTorrent put a refused answer's
-        // whole body into the error. Behind a proxy a header that large
-        // turned the Test into a 502.
+        // Deluge, Transmission and rTorrent put a refused answer's whole body
+        // into the error. A header that large is a 502 behind a proxy.
         let page = format!("HTTP 502: <html>{}</html>", "エラー ".repeat(2_000));
         let resp = test_result_response(false, &page);
         let header = resp.headers().get("HX-Trigger").unwrap();
@@ -1310,9 +1158,8 @@ mod tests {
         id
     }
 
-    /// A state whose startup grace for "Download client unreachable"
-    /// has this long left. `build_test_app_state` pins the start to
-    /// 2024, long past any grace.
+    /// A state whose startup grace for "Download client unreachable" has
+    /// this long left. `build_test_app_state` starts long past any grace.
     fn state_with_grace_left(db: sqlx::SqlitePool, left_ms: i64) -> AppState {
         use crate::services::notifications::DC_UNREACHABLE_STARTUP_GRACE_SECS;
         let mut state = build_test_app_state(db, None);
@@ -1322,10 +1169,8 @@ mod tests {
         state
     }
 
-    /// "Download client unreachable" was sent only by the status pill's
-    /// own probe. The probe at startup stored its failure without a
-    /// word, and the pill then answered from that for ten minutes, so a
-    /// client that was down when Ryokan started was never reported.
+    /// A client down when Ryokan started is reported: the startup probe's
+    /// failure would otherwise sit in the cache unreported for its TTL.
     #[tokio::test]
     async fn the_startup_probe_reports_a_client_that_does_not_answer() {
         let db = in_memory_pool().await;
@@ -1355,12 +1200,9 @@ mod tests {
         );
     }
 
-    /// Ryokan and its download client usually start together, and the
-    /// probe runs within a second of the start: every start of a
-    /// compose stack sent "Download client unreachable" for a client
-    /// that was listening a few seconds later. Inside the startup grace
-    /// a failed probe is not reported; a client still down when the
-    /// grace ends is, by the probe's second try.
+    /// Inside the startup grace a failed probe is not reported (a client
+    /// started with Ryokan is often listening seconds later). A client
+    /// still down when the grace ends is reported by the second try.
     #[tokio::test]
     async fn a_client_down_at_the_start_is_reported_only_after_the_grace() {
         let db = in_memory_pool().await;
@@ -1374,8 +1216,7 @@ mod tests {
             let state = state.clone();
             async move { prewarm_dc_status_cache(&state).await }
         });
-        // The first try has failed and is what the pill shows, and
-        // nothing has been sent.
+        // The first try failed, shows on the pill, and sent nothing.
         let mut shown = false;
         for _ in 0..20 {
             shown = state
@@ -1411,9 +1252,8 @@ mod tests {
         );
     }
 
-    /// The other half: the client that was only slow to start. Its
-    /// second answer replaces the first in the cache, and nothing is
-    /// sent.
+    /// A client only slow to start: its second answer replaces the first
+    /// in the cache, and nothing is sent.
     #[tokio::test]
     async fn a_client_that_comes_up_during_the_grace_is_not_reported() {
         use wiremock::matchers::{method, path, query_param};
@@ -1483,9 +1323,8 @@ mod tests {
         );
     }
 
-    /// o17: Save in the edit dialog of a client that was deleted in
-    /// another tab answered as a save, and cleared the default flag of
-    /// the protocol's real default on the way.
+    /// Save in the edit dialog of a client deleted in another tab is
+    /// refused, and leaves the protocol's real default alone.
     #[tokio::test]
     async fn a_save_for_a_client_that_was_deleted_says_so_and_changes_nothing() {
         let db = in_memory_pool().await;
@@ -1613,12 +1452,8 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_accepts_localhost_without_scheme() {
-        // The picker's UX promise: typing `localhost:8085` works for
-        // every client kind. Each impl's `normalize_base_url()`
-        // prepends `http://` for local addresses; SAB used to be the
-        // outlier (no normalize), which surfaced as "builder error
-        // for url" at probe time. Pin the permissive shape so a
-        // future stricter validator can't break the consistent UX.
+        // `localhost:8085` must work for every kind: each client's
+        // `normalize_base_url()` adds `http://` for a local address.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db.clone(), None);
         let mut form = upsert_form(None, "sab");
@@ -1637,10 +1472,8 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_returns_section_partial_when_htmx() {
-        // HTMX-driven create: response body is the `#dc-section`
-        // partial rendered with the new row included, not a 303.
-        // This keeps the inline add slot working without a full
-        // page reload.
+        // An htmx create answers with the `#dc-section` partial, new row
+        // included, not a 303.
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let resp = settings_download_clients_upsert(
@@ -1895,11 +1728,10 @@ mod write_only_secret_tests {
 
     #[tokio::test]
     async fn a_failed_lookup_never_blanks_the_saved_password() {
-        // The lookup error read as "no saved row", so a blank field
-        // resolved to an empty password and the save wrote it.
+        // A failed lookup must not read as "no saved row" and wipe it.
         let (db, state, id) = seeded().await;
-        // A column only the lookup reads: its SELECT fails, the UPDATE
-        // the save runs would not.
+        // A column only the lookup reads: its SELECT fails, the save's
+        // UPDATE would not.
         sqlx::query(
             "ALTER TABLE download_clients RENAME COLUMN remove_failed TO remove_failed_gone",
         )
@@ -1953,10 +1785,8 @@ mod write_only_secret_tests {
 
 #[cfg(test)]
 mod kind_copy_tests {
-    //! The per-kind copy has one home, [`copy_for_kind`]. The form is
-    //! rendered from it for the selected kind, and every option of
-    //! the Kind dropdown carries its kind's copy for the script to
-    //! read when the user picks another kind.
+    //! The per-kind copy has one home, [`copy_for_kind`]: the form renders
+    //! from it, and each Kind option carries its copy for the script.
     use super::*;
     use crate::test_support::{build_test_app_state, in_memory_pool};
 

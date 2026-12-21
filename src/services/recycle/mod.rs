@@ -1,27 +1,18 @@
-//! Recycle bin (#123).
+//! Recycle bin. Every library delete goes through [`recycle`]: the file
+//! (with its companions) or the series folder moves into
+//! `<recycle_bin_path>/<YYYY-MM-DD>/<entry_id>/` beside a `manifest.json`
+//! naming where it came from. [`purge_old`] runs from the hourly `cleanup`
+//! task.
 //!
-//! Every library delete funnels through [`recycle`]: instead of unlinking,
-//! the file (plus its companions) or the whole series folder moves into
-//! `<recycle_bin_path>/<YYYY-MM-DD>/<entry_id>/` next to a `manifest.json`
-//! that records where it came from. [`restore`] puts an entry back,
-//! [`purge_old`] runs from the hourly `cleanup` task and drops date buckets
-//! older than `recycle_bin_age_days`, and [`delete_entry`] / [`empty`]
-//! back the "Delete now" / "Empty recycle bin" buttons.
+//! An empty `recycle_bin_path` turns the bin off: deletes are permanent,
+//! each logged as a `Library` info line. A configured but unwritable bin
+//! refuses the delete (fail closed, as Sonarr does: a full disk or a bad
+//! mount is when the safety net is needed), logs a `System` warn and
+//! raises [`RECYCLE_UNWRITABLE`] for the page banners.
 //!
-//! Disabled: an empty `recycle_bin_path` means recycle is off and deletes
-//! are permanent, with one `Library` info line per delete so "why is my
-//! file gone" is answerable from System > Logs. A configured-but-unwritable
-//! path **refuses the delete** (the file stays, the caller gets an error),
-//! logs a `System` warn, and raises [`RECYCLE_UNWRITABLE`] so the recycle
-//! page and the System page show a banner until the next successful
-//! recycle clears it. That matches Sonarr's fail-closed behavior: a user
-//! who configured a bin asked for a safety net, and a full disk or a bad
-//! mount is exactly when they need it.
-//!
-//! Same-filesystem recycle is a rename (atomic, instant, hardlinks to the
-//! seeding copy preserved). Cross-filesystem silently degrades to
-//! copy-then-unlink through a `.ryokan-tmp` sibling so an interrupted copy
-//! never leaves a partial file at the final name.
+//! Same-filesystem recycle is a rename, which keeps hardlinks to the
+//! seeding copy. Across filesystems it copies through a `.ryokan-tmp`
+//! sibling, then unlinks.
 
 pub mod helpers;
 pub mod manifest;
@@ -44,21 +35,16 @@ use crate::services::{datetime, logger};
 pub use helpers::is_valid_entry_id;
 pub use manifest::{MANIFEST_FILE, RecycleKind, RecycleManifest};
 
-/// Set when a recycle attempt found `recycle_bin_path` configured but
-/// unwritable and refused the delete; cleared by the next successful
-/// recycle or a passing [`check_unwritable`] probe. Read by the recycle
-/// and System page banners ("deletes are refused until this is fixed").
+/// Set when a delete was refused because the bin is unwritable. Cleared by
+/// the next successful recycle or a passing [`check_unwritable`].
 pub static RECYCLE_UNWRITABLE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_unwritable() -> bool {
     RECYCLE_UNWRITABLE.load(Ordering::Relaxed)
 }
 
-/// `(when, bin path, entry count)` behind [`cached_entry_count`]. The
-/// Library page shows the bin control only when the bin is non-empty, and
-/// walking the bin on every Library render would be a directory scan per
-/// page load; one scan a minute is plenty, and every mutating call here
-/// drops the cache so the badge never lags a delete or restore.
+/// `(when, bin path, entry count)` behind [`cached_entry_count`], so a
+/// Library render doesn't walk the bin. Every mutating call here drops it.
 static ENTRY_COUNT_CACHE: Mutex<Option<(Instant, String, u64)>> = Mutex::new(None);
 const ENTRY_COUNT_TTL: Duration = Duration::from_secs(60);
 
@@ -90,14 +76,11 @@ static PROBE_CACHE: Mutex<Option<(Instant, String, bool)>> = Mutex::new(None);
 const PROBE_TTL: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Live health probe for the recycle page banner and the settings save
-/// notice. Returns `true` when a bin is configured and cannot be written
-/// right now, and keeps [`RECYCLE_UNWRITABLE`] in step with what it finds
-/// so a fixed mount clears the warning without waiting for the next
-/// successful recycle. Cached for 30s so page loads don't keep waking a
-/// spun-down disk, and bounded by a 3s timeout so a hung network mount
-/// reads as "unwritable" instead of hanging the page. An empty path is
-/// "not configured," never "unwritable."
+/// `true` when a bin is configured and can't be written now. Keeps
+/// [`RECYCLE_UNWRITABLE`] in step, so a fixed mount clears the warning.
+/// Cached for 30s so page loads don't keep waking a spun-down disk, and a
+/// hung network mount times out as unwritable. An empty path is never
+/// unwritable.
 pub async fn check_unwritable(bin_path: &str) -> bool {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() {
@@ -125,11 +108,11 @@ pub fn invalidate_probe_cache() {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecycleOutcome {
-    /// Moved into the bin; `entry_id` names the new entry directory.
+    /// Moved into the bin under `entry_id`.
     Recycled { entry_id: String },
-    /// Recycle disabled (empty path); the path was permanently deleted.
+    /// The bin is off: permanently deleted.
     DirectDeleted,
-    /// Nothing at `path`; nothing to do.
+    /// Nothing at `path`.
     Missing,
 }
 
@@ -143,9 +126,8 @@ pub enum RestoreOutcome {
     /// The original location's parent (series folder for an episode,
     /// media root for a series folder) no longer exists; nothing moved.
     OriginalLocationMissing,
-    /// The manifest's `original_path` doesn't sit under the current
-    /// media root (bin moved between installs, or a tampered manifest);
-    /// nothing moved. Restore never places files outside the library.
+    /// The manifest's `original_path` is not under the current media root.
+    /// Nothing moved: restore never places files outside the library.
     OutsideMediaRoot,
 }
 
@@ -166,9 +148,8 @@ pub struct PurgeReport {
     pub date_dirs: u64,
 }
 
-/// Move `path` into the recycle bin (or permanently delete it when the bin
-/// is disabled / unwritable). `series_id` / `series_title` only feed the
-/// manifest for the list page; restore never depends on them.
+/// Move `path` into the recycle bin, or delete it when the bin is off.
+/// `series_id` and `series_title` only feed the list page.
 pub async fn recycle(
     db: &SqlitePool,
     bin_path: &str,
@@ -263,17 +244,15 @@ enum Inner {
 }
 
 enum InnerErr {
-    /// The bin itself couldn't be prepared; the delete is refused and the
-    /// original stays in place.
+    /// The bin couldn't be prepared. The delete is refused.
     Unwritable(String),
-    /// Moving the payload failed; the original is left in place (moved
-    /// companions are rolled back best-effort) and the caller surfaces
-    /// the error instead of deleting.
+    /// The move failed. The original stays and moved companions are rolled
+    /// back, best effort.
     Io(String),
 }
 
-/// Synchronous body of [`recycle`]. `force_copy` is a test seam that
-/// exercises the cross-filesystem path without a second filesystem.
+/// Synchronous body of [`recycle`]. `force_copy` tests the
+/// cross-filesystem path.
 fn recycle_blocking(
     bin: &str,
     kind: RecycleKind,
@@ -317,17 +296,13 @@ fn recycle_blocking(
     let bin = Path::new(bin);
 
     // Create the bin root first so the containment check below can
-    // canonicalize it on the very first recycle; before this, a fresh
-    // bin skipped the check and the rename failed with a bare EINVAL
-    // after a `<bin>/<date>` skeleton had already been created inside
-    // the series folder.
+    // canonicalize it on the first recycle too.
     let bin_preexisted = bin.is_dir();
     fs::create_dir_all(bin)
         .map_err(|e| InnerErr::Unwritable(format!("create {}: {e}", bin.display())))?;
 
-    // A bin nested inside the folder being recycled would be moved into
-    // itself; a path already inside the bin is a UI bug. Refuse both
-    // rather than guess.
+    // A bin inside the folder being recycled would move into itself, and a
+    // path already inside the bin is a UI bug. Refuse both.
     if let (Ok(bin_canon), Ok(path_canon)) = (fs::canonicalize(bin), fs::canonicalize(path)) {
         if bin_canon.starts_with(&path_canon) {
             if !bin_preexisted {
@@ -376,8 +351,7 @@ fn recycle_blocking(
         })?
     };
 
-    // Companions first, main payload last, so a mid-way failure is more
-    // likely to have left the important file untouched.
+    // Main payload last, so a mid-way failure more likely left it alone.
     let mut sources: Vec<PathBuf> = match kind {
         RecycleKind::Episode => helpers::companions(path),
         RecycleKind::SeriesFolder => Vec::new(),
@@ -424,9 +398,8 @@ fn recycle_blocking(
     Ok(Inner::Recycled { entry_id, manifest })
 }
 
-/// Best-effort undo of a partially completed recycle: move everything
-/// that already landed in the entry back to where it came from, then drop
-/// the (now empty) entry directory.
+/// Best-effort undo of a partial recycle: move what landed in the entry
+/// back, then drop the entry directory.
 fn rollback(moved: &[(PathBuf, PathBuf)], entry_dir: &Path) {
     for (src, dst) in moved.iter().rev() {
         let _ = helpers::move_path(dst, src, false);
@@ -463,9 +436,8 @@ fn parse_date_dir(name: &str) -> Option<Date> {
     datetime::parse_date(name)
 }
 
-/// Every entry in the bin, newest first. Entries with a missing or
-/// unparseable manifest are skipped (logged via tracing, not the DB, since
-/// this runs on every list-page render).
+/// Every entry in the bin, newest first. An entry with a missing or bad
+/// manifest is skipped, logged to tracing only (this runs on every render).
 pub async fn list_entries(bin_path: &str) -> Result<Vec<RecycleEntry>, String> {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() {
@@ -524,8 +496,8 @@ fn list_entries_blocking(bin: &Path) -> Result<Vec<RecycleEntry>, String> {
     Ok(out)
 }
 
-/// Locate one entry by id. Ids are validated before touching the
-/// filesystem so a crafted segment can't walk out of the bin.
+/// Find one entry by id, validated first so a crafted id can't walk out of
+/// the bin.
 pub async fn find_entry(bin_path: &str, entry_id: &str) -> Result<Option<RecycleEntry>, String> {
     if !is_valid_entry_id(entry_id) {
         return Err("invalid recycle entry id".to_string());
@@ -543,11 +515,9 @@ fn is_plain_name(name: &str) -> bool {
     ) && !name.contains(['/', '\\'])
 }
 
-/// Put an entry back exactly where it came from and drop the entry.
-/// `media_root` is the library root the manifest path must sit under;
-/// delete guards its paths with a canonicalize + `starts_with` check and
-/// restore holds the same line, so a stray or hand-edited manifest can't
-/// turn restore into arbitrary file placement.
+/// Put an entry back where it came from and drop the entry. The manifest
+/// path must sit under `media_root`, so a hand-edited manifest can't place
+/// files anywhere.
 pub async fn restore(
     bin_path: &str,
     entry_id: &str,
@@ -564,8 +534,7 @@ pub async fn restore(
 }
 
 /// Lexical containment: absolute, no `.`/`..` components, under `root`.
-/// Canonicalizing isn't an option because the original path usually no
-/// longer exists (that's why we're restoring it).
+/// Not canonicalized: the original path usually no longer exists.
 fn path_under_root(path: &Path, root: &str) -> bool {
     use std::path::Component;
     if root.is_empty() || !path.is_absolute() {
@@ -582,12 +551,9 @@ fn path_under_root(path: &Path, root: &str) -> bool {
 
 fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOutcome, String> {
     let original = PathBuf::from(&entry.manifest.original_path);
-    // Under the media root as configured, or as it resolves. The delete
+    // Under the media root as configured, or as it resolves: the delete
     // handlers recycle the resolved path, so with a media root reached
-    // through a link (`/data/anime` -> a pool path) the manifest names
-    // the real folder, and compared as text against the link every
-    // entry was "outside the media root": no Undo, no Restore. The root
-    // exists, so it can be resolved; the original path still cannot.
+    // through a link the manifest names the real folder.
     let resolved_root = fs::canonicalize(media_root).ok();
     let under_root = path_under_root(&original, media_root)
         || resolved_root
@@ -597,18 +563,16 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
     if !under_root {
         return Ok(RestoreOutcome::OutsideMediaRoot);
     }
-    // Every listed name is a plain file name inside the entry. The
-    // manifest is a file in the bin (a shared volume, a restored backup),
-    // and a `..` or absolute name joined below moved anything on disk
-    // into the library: only `original_path` was checked.
+    // Every listed name must be a plain file name. The manifest is a file
+    // anyone with the bin can edit, and a `..` or absolute name joined below
+    // would move anything on disk into the library.
     if let Some(bad) = entry.manifest.files.iter().find(|f| !is_plain_name(f)) {
         return Err(format!(
             "manifest lists '{bad}', which is not a file name inside the entry"
         ));
     }
-    // Nor a link: `recycle` refuses one, so a link in an entry was
-    // planted there, and the cross-filesystem copy followed it and put
-    // its target (any file Ryokan can read) into the library.
+    // Nor a link: `recycle` never stores one, so it was planted, and the
+    // cross-filesystem copy would follow it into the library.
     if let Some(link) =
         entry.manifest.files.iter().find(|f| {
             fs::symlink_metadata(entry.dir.join(f)).is_ok_and(|m| m.file_type().is_symlink())
@@ -625,11 +589,9 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
                 return Err("manifest original_path has no parent".to_string());
             };
             if !parent.is_dir() {
-                // The season dir may have been pruned when it emptied; the
-                // series root going away means there's nothing to put the
-                // file back into. A file that sat in the series folder
-                // itself has the media root one level up, which is always
-                // there: that folder is the series root, and gone.
+                // A pruned season dir is fine, a gone series root is not.
+                // For a file that sat in the series folder itself, the level
+                // up is the media root: its parent was the series root.
                 let above = parent.parent();
                 let series_root_exists = above.is_some_and(|p| p.is_dir());
                 let above_is_media_root = above.is_some_and(|p| {
@@ -669,8 +631,7 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (src, dst) in &targets {
         if let Err(e) = helpers::move_path(src, dst, false) {
-            // Undo: move restored files back into the entry so the bin
-            // stays consistent with its manifest.
+            // Undo, so the bin stays consistent with its manifest.
             for (s, d) in moved.iter().rev() {
                 let _ = helpers::move_path(d, s, false);
             }
@@ -711,9 +672,8 @@ pub async fn delete_entry(bin_path: &str, entry_id: &str) -> Result<u64, String>
     .map_err(|e| format!("delete task panicked: {e}"))?
 }
 
-/// Drop every date bucket older than `age_days`. `age_days <= 0` disables
-/// auto-purge (forever-recycle with manual cleanup) and returns an empty
-/// report without touching disk. Non-date-named directories are ignored.
+/// Drop every date bucket older than `age_days`. `age_days <= 0` turns
+/// auto-purge off. Directories not named as dates are ignored.
 pub async fn purge_old(bin_path: &str, age_days: i64) -> Result<PurgeReport, String> {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() || age_days <= 0 {
@@ -787,8 +747,8 @@ pub async fn summary(bin_path: &str) -> Result<(u64, u64), String> {
     Ok((entries.len() as u64, bytes))
 }
 
-/// Cheap writability probe for the settings page / list-page banner:
-/// creates the bin directory if needed and touches a probe file.
+/// Writability probe: creates the bin directory if needed and touches a
+/// probe file.
 pub async fn probe_writable(bin_path: &str) -> Result<(), String> {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() {
@@ -806,8 +766,8 @@ pub async fn probe_writable(bin_path: &str) -> Result<(), String> {
     .map_err(|e| format!("probe task panicked: {e}"))?
 }
 
-/// `true` when `bin` and `media_root` sit on the same filesystem (so
-/// recycle is an instant rename). Used for the settings-page hint only.
+/// `true` when `bin` and `media_root` share a filesystem, so recycle is a
+/// rename.
 #[cfg(unix)]
 pub fn same_filesystem(bin: &Path, media_root: &Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -821,8 +781,7 @@ pub fn same_filesystem(_bin: &Path, _media_root: &Path) -> Option<bool> {
     None
 }
 
-/// `1.2 GiB` / `340.0 MiB` style rendering for log lines and the list
-/// page; binary units to match the series page's size display.
+/// `1.2 GiB` / `340.0 MiB`, binary units like the series page.
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = bytes as f64;

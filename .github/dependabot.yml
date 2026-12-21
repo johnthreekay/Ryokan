@@ -9,9 +9,9 @@ updates:
     cooldown:
       default-days: 7
     groups:
-      # utoipa and utoipa-swagger-ui share the OpenApi type, so a major
-      # bump of one without the other does not compile (#257 / #258).
-      # Listed first: a dependency joins the first group it matches.
+      # utoipa and utoipa-swagger-ui share the OpenApi type: a major bump
+      # of one alone doesn't compile. Listed first because a dependency
+      # joins the first group it matches.
       utoipa:
         patterns:
           - "utoipa*"
@@ -36,23 +36,11 @@ updates:
         update-types:
           - minor
           - patch
-    # `dtolnay/rust-toolchain` is intentionally pinned to whatever
-    # `package.rust-version` (Cargo.toml) declares as MSRV — the
-    # `msrv` job in `.github/workflows/rust.yml` exists *because* the
-    # pin matches MSRV. Bumping the pin without first deciding to
-    # raise MSRV is a category error, not a routine update.
-    #
-    # Dependabot also reads the action's branch list as a sorted
-    # version stream, but `dtolnay/rust-toolchain` ships placeholder
-    # branches (1.96, 1.97, ..., 1.100) before the corresponding Rust
-    # release exists, so dependabot picks up bogus future versions
-    # (PR 135 was 1.95.0 → 1.100.0 when 1.95.0 was the actual latest
-    # Rust release). Ignore the dependency entirely; MSRV bumps go
-    # through a manual edit of both `rust-version` and the workflow
-    # together.
-    # dtolnay/rust-toolchain has no releases to track: the workflows pin a
-    # commit of its `master` branch and pass `toolchain:`. Bump that SHA
-    # by hand (git ls-remote https://github.com/dtolnay/rust-toolchain).
+    # dtolnay/rust-toolchain has no releases: the workflows pin a commit
+    # of `master` and pass `toolchain:`. Dependabot reads its per-version
+    # branches (which exist before the Rust release does) as versions and
+    # proposes bogus ones. Bump the SHA by hand
+    # (git ls-remote https://github.com/dtolnay/rust-toolchain).
     ignore:
       - dependency-name: "dtolnay/rust-toolchain"
     commit-message:
@@ -70,12 +58,9 @@ updates:
     commit-message:
       prefix: chore(docker)
       include: scope
-  # tests/browser: the browser tests' one npm dependency,
-  # @playwright/test, pinned exactly with a lockfile. The Browser tests
-  # job in rust.yml runs the suite on the bump's branch. A new
-  # Playwright version names new browser builds; that job installs them
-  # itself, a local checkout needs `npx playwright install chromium
-  # firefox` again.
+  # @playwright/test, the browser tests' one npm dependency. A bump names
+  # new browser builds: CI installs them, a local checkout needs
+  # `npx playwright install chromium firefox` again.
   - package-ecosystem: npm
     directory: /tests/browser
     target-branch: dev
@@ -87,8 +72,8 @@ updates:
     commit-message:
       prefix: chore(tests)
       include: scope
-  # docs-requirements.txt: pinned and hash-checked, compiled from
-  # docs-requirements.in by `uv pip compile` (command in the .in file).
+  # docs-requirements.txt, compiled from docs-requirements.in (the
+  # command is in the .in file).
   - package-ecosystem: pip
     directory: /
     target-branch: dev

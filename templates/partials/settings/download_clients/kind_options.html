@@ -1,11 +1,7 @@
-{#- The options of a download client form's Kind dropdown. The
-    including template sets `dc_selected_kind` first.
-
-    Each option carries the copy the form shows while it is picked:
-    labels, hints, the URL placeholder, whether there is a username,
-    whether the secret is typed in the open. `applyDcKindCopy` in
-    settings.js reads these when the user picks another kind, so the
-    copy has one home, `copy_for_kind` in
+{#- The options of a download client form's Kind list; the including template
+    sets `dc_selected_kind` first. Each option carries the copy the form shows
+    while it is picked, which `applyDcKindCopy` (settings.js) applies on change,
+    so the copy's one home is `copy_for_kind` in
     `handlers/settings/download_clients.rs`. -#}
 {% for k in crate::handlers::settings::download_clients::kind_options() %}
 <option value="{{ k.value }}"{% if k.value == dc_selected_kind %} selected{% endif %}

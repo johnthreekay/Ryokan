@@ -1,5 +1,5 @@
-//! `list_scoped` against a mocked SAB. Verifies queue + history
-//! merge, category filtering, and SAB → normalized state mapping.
+//! `list_scoped`: queue and history merged, the category filter, state
+//! mapping.
 
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
@@ -10,8 +10,6 @@ use crate::services::download_client::{DownloadClient, DownloadItemState};
 #[tokio::test]
 async fn list_scoped_merges_queue_and_history_filtered_by_category() {
     let (server, client) = new_fixture().await;
-    // Queue carries a mix: one in-category, one foreign-category.
-    // Only the in-category slot should land in the result.
     Mock::given(method("GET"))
         .and(path("/api"))
         .and(query_param("mode", "queue"))
@@ -134,11 +132,8 @@ async fn list_scoped_returns_empty_when_no_matching_category() {
 
 #[tokio::test]
 async fn list_scoped_unknown_history_status_counts_as_complete() {
-    // History rows in unknown post-proc states: SAB's own failures
-    // carry `status: "Failed"` (with a `fail_message`), so an unknown
-    // status is most likely a completion a newer SAB spells
-    // differently. Complete lets the import take what is there; when
-    // nothing importable is, the #205 stall timer fails the grab.
+    // SAB's own failures say `Failed`, so an unknown history status is
+    // most likely a completion spelled differently.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -174,10 +169,8 @@ async fn list_scoped_unknown_history_status_counts_as_complete() {
         .iter()
         .find(|i| i.hash == "SABnzbd_nzo_broken")
         .unwrap();
-    // Never Errored (that blocklists the release, deletes the job, and
-    // grabs a replacement; only SAB's own "Failed" earns it), and not
-    // CheckingDownload either, which never completes and so never
-    // starts the stall clock: the grab sat pending forever.
+    // Not Errored (blocklists and deletes), not CheckingDownload (never
+    // starts the stall clock).
     assert_eq!(broken.state_kind, DownloadItemState::PausedComplete);
     assert!(broken.state_kind.is_complete());
 }
@@ -225,9 +218,6 @@ async fn list_scoped_paused_queue_item_maps_to_paused_state() {
 
 #[tokio::test]
 async fn list_scoped_completed_history_maps_to_paused_complete() {
-    // History items in `Completed` state are post-imported by SAB
-    // already; the trait's PausedComplete signal lets Ryokan's
-    // post-processing pick them up exactly once.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -265,9 +255,7 @@ async fn list_scoped_completed_history_maps_to_paused_complete() {
 
 #[tokio::test]
 async fn list_scoped_failed_history_maps_to_errored() {
-    // The explicit `Failed` state (the one SAB itself uses for
-    // post-proc unrar/par2 failures the user can see in the UI) is the
-    // only history status that is a failed download.
+    // `Failed` (SAB's unrar / par2 failures) is the only failed status.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -306,15 +294,8 @@ async fn list_scoped_failed_history_maps_to_errored() {
     assert_eq!(failed.state_kind, DownloadItemState::Errored);
 }
 
-/// Regression: SAB sometimes returns slots with `cat=""` even when
-/// Ryokan called addurl with a `cat=anime` parameter — happens when
-/// the named category isn't configured in SAB's Settings → Categories
-/// (the addurl call accepts the parameter but the resulting slot
-/// doesn't carry it). Pre-fix the strict equality filter dropped
-/// these slots, the reconcile loop saw nothing matching the grab's
-/// hash, and at the 30s grace window flipped the grab to "removed in
-/// download client" — even though the SAB job was happily downloading.
-/// User-reported during the SAB-on-NZBGeek setup pass.
+/// SAB drops a `cat=` it has no category for and lists the slot with
+/// `cat=""`. Filtering it out marked a downloading grab removed.
 #[tokio::test]
 async fn list_scoped_includes_slot_with_empty_cat_when_category_configured() {
     let (server, client) = new_fixture().await;
@@ -357,17 +338,10 @@ async fn list_scoped_includes_slot_with_empty_cat_when_category_configured() {
     );
 }
 
-/// SAB category names are user-typed strings; match case-insensitively
-/// so `Anime` vs `anime` doesn't silently drop slots. Ryokan's input
-/// validation doesn't normalize the category, and SAB itself appears
-/// to preserve case in API responses, so a mixed-case mismatch
-/// between Ryokan's stored row and SAB's slot category would
-/// otherwise reproduce the same "everything looks removed" symptom.
+/// Neither Ryokan nor SAB normalizes the category's case.
 #[tokio::test]
 async fn list_scoped_matches_category_case_insensitively() {
     let (server, client) = new_fixture().await;
-    // Fixture's configured category is "ryokan-test" (lowercase).
-    // SAB returns the slot with "RYOKAN-TEST" (uppercase).
     Mock::given(method("GET"))
         .and(path("/api"))
         .and(query_param("mode", "queue"))
@@ -406,16 +380,9 @@ async fn list_scoped_matches_category_case_insensitively() {
     );
 }
 
-/// When the SAB row in Ryokan has no category configured (empty
-/// string), `list_scoped` should pass everything through without
-/// filtering. Without this, a user who left the Category field blank
-/// on the SAB row would never see ANY of their SAB jobs in Ryokan
-/// because every slot has SOME category value (default "*" or
-/// whatever) that doesn't equal the empty string.
+/// No category on the row lists every slot.
 #[tokio::test]
 async fn list_scoped_passes_through_all_when_category_empty() {
-    // Empty configured category — `new_with_category("")` mirrors a
-    // SAB row in Ryokan with the Category field left blank.
     let (server, client) = new_with_category("").await;
 
     Mock::given(method("GET"))
@@ -470,9 +437,7 @@ async fn list_scoped_passes_through_all_when_category_empty() {
 
 #[tokio::test]
 async fn list_scoped_returns_error_when_queue_endpoint_500s() {
-    // Server-side failure on the queue endpoint should bubble up,
-    // not silently fall back to "empty list" (which would let
-    // post-processing think every active grab vanished).
+    // An empty list here would read as every grab gone.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -489,10 +454,7 @@ async fn list_scoped_returns_error_when_queue_endpoint_500s() {
 
 #[tokio::test]
 async fn list_scoped_never_reports_seeding_done_for_usenet() {
-    // Issue #228: usenet has nothing to seed. A completed history job
-    // leaves SAB at import time (post-processing's removal path), so
-    // the finished-seed signal stays false and the client's protocol
-    // is what routes the removal.
+    // Usenet has nothing to seed; the job leaves SAB at import.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))

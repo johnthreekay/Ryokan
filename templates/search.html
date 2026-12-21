@@ -1,32 +1,22 @@
 {% extends "base.html" %}
-{# Per-page CSS now bundled in base.html — see comment there. #}
 
 {% block title %} - Search{% endblock %}
 
 {% block content %}
-{# The sub-page shape the Library pages have (`.page-toolbar` with the
-   page's name, then `.subpage`; topbar.css), so the results get the
-   whole page's width: a release name that had a third of the centered
-   column wrapped onto three lines, and a page of 75 was a long scroll.
-   `.search-page` is also the container the form and the results
-   measure themselves against (pages/search.css): the room the page
-   has, which the window's width does not tell. #}
+{# `.subpage` gives the results the page's full width. `.search-page` is
+   the container the form and results measure against (search.css). #}
 <div class="page-toolbar">
     <h2>Search Nyaa</h2>
 </div>
 
 <div class="subpage search-page">
-{# A GET, so a results page's address states its search: a refresh
-   repeats it, Back and Forward walk it, and it can be linked. The
-   order in force rides along as hidden `sort` / `dir` fields, so a new
-   search keeps it; the page number does not, so it starts again at
-   the first page. #}
+{# A GET, so the address states the search. The sort rides along as
+   hidden fields. The page number does not, so a new search starts at
+   page 1. #}
 <form method="get" action="/search" class="search-bar release-search" id="search-form">
     <input type="text" name="query" id="search-query" placeholder="Search for anime releases..." aria-label="Search for anime releases" value="{{ query }}"{% if !searched %} autofocus{% endif %}>
-    {# The filters are one group, so they stay together: beside the
-       query where the page is wide, on their own line under it where it
-       is not. The Search button follows them here, for the Tab key, and
-       sits at the end of the query's line on the page. #}
+    {# One group, so the filters wrap together. The Search button follows
+       them in source order for the Tab key. #}
     <div class="release-search-filters">
     <select name="category" id="search-category" aria-label="Category">
         <option value="1_0"{% if category == "1_0" %} selected{% endif %}>Anime - All</option>
@@ -38,32 +28,22 @@
         <option value="1"{% if filter == "1" %} selected{% endif %}>No remakes</option>
         <option value="2"{% if filter == "2" %} selected{% endif %}>Trusted only</option>
     </select>
-    {# `name="uploader"` deliberately, NOT `name="user"`: browsers heuristically
-       autofill any text input named `user` / `username` / `email` from saved
-       form history (banking, login, etc. all share that name space), so the
-       Uploader field would auto-fill with stale junk on every page load.
-       `name="uploader"` doesn't trip the heuristic. `autocomplete="off"` is a
-       belt-and-braces defense; some browsers respect it, some don't, but the
-       distinct field name is what does the heavy lifting. #}
+    {# `name="uploader"` deliberately, not `user`: browsers autofill a field
+       named `user` from saved logins whatever `autocomplete` says. #}
     <input type="text" name="uploader" id="search-user" placeholder="Uploader (optional)" aria-label="Uploader" class="search-user" autocomplete="off" value="{{ uploader }}">
     </div>
-    {# The order in force goes with a new search. Before any search
-       there is none, and the owner's default applies. #}
     {% if !sort_slug.is_empty() %}<input type="hidden" name="sort" value="{{ sort_slug }}">{% if ascending %}<input type="hidden" name="dir" value="asc">{% endif %}{% endif %}
     <button type="submit" class="btn btn-primary">Search</button>
 </form>
 {% if searched %}
 <div class="results-container">
     {% if !search_error.is_empty() %}
-        {# Nyaa did not answer the search (down, rate limited, blocked).
-           That is not "no results", and the hint below would send the
-           user off rewording a query that was never run. #}
+        {# Nyaa did not answer, which is not "no results". #}
         <div class="alert alert-error" role="alert">
             Nyaa could not be searched: {{ search_error }}. Try again in a moment.
         </div>
     {% else if results.is_empty() && !first_page_url.is_empty() %}
-        {# A page past the last one. The search itself may well have
-           results, so the hint about rewording it does not apply. #}
+        {# A page past the last one, so no hint about rewording. #}
         <div class="empty-state">
             <p>Nothing on page {{ result_page }} for &ldquo;{{ query }}&rdquo;.</p>
             <p class="form-hint"><a href="{{ first_page_url }}">Back to the first page</a></p>
@@ -76,18 +56,9 @@
     {% else %}
         <div class="results-bar">
             <p class="results-count" id="results-count">{{ range }}</p>
-            {# The order, for a page too narrow to show the headings
-               that sort (and for a column this width has dropped). The
-               menu does what a heading does: a pick sorts by it, and
-               picking the one in force turns it around. Every order
-               but the score is sorted by Nyaa across the whole search,
-               so it holds from page to page; the score is Ryokan's
-               number, which Nyaa cannot sort by, and ranks each page
-               of Nyaa's newest results. #}
-            {# It looks like the fields of the search above it (the
-               toolbar size of that look, as a field in a bar is): its
-               fill, edge and chevron, and the order in force for its
-               value, with the way it runs beside it. #}
+            {# The sort for a page too narrow for the headings. Every order
+               but score is Nyaa's, across the whole search. Score is
+               Ryokan's, so it ranks each page of Nyaa's newest results. #}
             <div class="results-sort">
                 <span id="search-sort-label">Sort</span>
                 <div class="dropdown" data-menu>
@@ -104,10 +75,7 @@
         </div>
         <table class="results-table" id="results-table">
             <thead>
-                {# A heading is a button the size of its cell: it sorts
-                   by its column, and a second click turns the order
-                   around. The link fills the cell (search.css), so "S"
-                   is as easy to hit as "Score". The name is not
+                {# Each sort link fills its cell (search.css). Name is not
                    something Nyaa sorts by. #}
                 <tr>
                     <th class="col-score sortable{{ columns.score.class }}" aria-sort="{{ columns.score.aria }}"><a href="{{ columns.score.url }}"><span class="sort-label">Score</span></a></th>
@@ -125,17 +93,14 @@
             </tbody>
         </table>
 
-        {# #20 — Dual markup: the same results as cards, which the
-           stylesheet shows in place of the table where the page column
-           is narrow. #}
+        {# The same results as cards, shown instead of the table when
+           the page is narrow. #}
         <div class="results-cards" id="results-cards">
 {% include "partials/search/cards.html" %}
         </div>
 
         {% if let Some(pager) = pager %}
         <nav class="pager" aria-label="Pages of results">
-            {# Arrows at the two ends, as on Nyaa's own pages (the owner's
-               choice over the words). #}
             {% if let Some(url) = pager.prev %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="{{ url }}" rel="prev" aria-label="Previous page" title="Previous page"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></span>{% endif %}
             {% for link in pager.links %}
             {% if link.gap %}<span class="pager-gap" aria-hidden="true">&hellip;</span>
@@ -152,13 +117,10 @@
 </div>
 
 <script>
-// Server state handoff for search.js — must come before the defer'd
-// external script so window.searchState is set when it loads.
+// Must come before the deferred search.js.
 window.searchState = {
     searched: {{ searched }},
-    // Enum of two values — emit as literal strings so a future unvalidated
-    // config value can't land inside a JS string context via template
-    // interpolation (Askama auto-escapes HTML entities, not JS sequences).
+    // Literal strings, not interpolation: Askama escapes for HTML, not JS.
     grabPreviewMode: {% if grab_preview_mode == "never" %}"never"{% else %}"batches_only"{% endif %},
 };
 </script>

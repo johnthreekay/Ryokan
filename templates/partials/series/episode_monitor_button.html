@@ -1,12 +1,7 @@
-{# One episode's monitor bookmark, at the left of its row: filled while
-   the episode is monitored, an outline while it is not, and a click
-   flips it (Sonarr's episode bookmark). The button carries no hx-*
-   attributes: one click listener in series_episode_actions.js posts
-   the opposite of the class it shows, with the episode number read
-   from the row, and swaps in the handler's answer, which is this
-   partial again. On One Piece's 1,180 rows htmx's own set-up of a
-   button each was a third of its work on the page. The icon is a mask
-   `pages/series.css` picks by the `ep-mon-yes` / `ep-mon-no` class, so
-   the button is empty. `setEpisodePill` redraws the same markup when a
-   whole-series change moves many rows at once: keep the two in step. -#}
+{# One episode's monitor bookmark: filled while monitored, an outline while not.
+   No hx-* attributes: on a series with a thousand rows htmx's per-button setup
+   was a third of the page's work, so one click listener in
+   series_episode_actions.js posts the opposite state and swaps in this partial.
+   The icon is a mask picked by `ep-mon-yes` / `ep-mon-no`. `setEpisodePill`
+   redraws the same markup for whole-series changes: keep the two in step. -#}
 <button class="ep-mon-btn {% if ep.monitored %}ep-mon-yes{% else %}ep-mon-no{% endif %}" aria-pressed="{% if ep.monitored %}true{% else %}false{% endif %}" aria-label="Monitor episode {{ ep.number }}" title="{% if ep.monitored %}Monitored{% else %}Not monitored{% endif %}"></button>
