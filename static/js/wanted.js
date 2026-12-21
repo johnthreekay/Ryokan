@@ -392,6 +392,7 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 url: url,
+                torrent: result.torrent || '',
                 title: result.title,
                 group: result.group,
                 resolution: result.resolution,

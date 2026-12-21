@@ -45,6 +45,20 @@ async fn joins_own_download(
     }
 }
 
+/// The URL a grab sends its client: the release's `.torrent` link when
+/// the grab narrows the release to some of its files, since the file
+/// carries its file list (a magnet waits on peers for it, and the
+/// narrowing gives up after 10 s), else the URL the page sent, which is
+/// the magnet first. Auto-search picks the same way. Every other grab
+/// keeps the magnet, which works even when the client cannot reach the
+/// download link.
+fn grab_url(url: String, torrent: &str, narrows: bool) -> String {
+    match torrent.trim() {
+        t if narrows && !t.is_empty() => t.to_string(),
+        _ => url,
+    }
+}
+
 /// Grab a batch release chosen from interactive batch search. The episode
 /// list comes from the release title ([`grab_episode_list`]), so the tag
 /// rows are written at grab time rather than at import.
@@ -122,6 +136,7 @@ pub async fn grab_batch_result(
     // the auto-expand below, which routes each sibling's files.
     let wants_selective =
         !info_hash.is_empty() && auto_search::has_selective_discriminator(&detail);
+    let url = grab_url(url, body["torrent"].as_str().unwrap_or(""), wants_selective);
     // `effective_hash` (below) is the id stored on the grab row: the info
     // hash for a BT client, SABnzbd's `nzo_id` (the only id its queue and
     // history take). Without it a SAB grab is stored with an empty hash and
@@ -446,6 +461,7 @@ pub async fn grab_interactive_result(
     // single-episode grab never auto-expands.
     let wants_selective =
         !info_hash.is_empty() && auto_search::has_selective_discriminator(&detail);
+    let url = grab_url(url, body["torrent"].as_str().unwrap_or(""), wants_selective);
     // The row first, then the client (`AheadGrab`), as in
     // `grab_batch_result`.
     let ahead = match series_id {

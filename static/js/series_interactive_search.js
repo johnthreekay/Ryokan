@@ -153,6 +153,7 @@ function grabInteractiveResult(epNum, btn) {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
             url,
+            torrent: result.torrent || '',
             title: result.title,
             group: result.group,
             resolution: result.resolution,
@@ -260,6 +261,7 @@ function grabInteractiveBatchResult(btn) {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
             url,
+            torrent: result.torrent || '',
             title: result.title,
             group: result.group,
             resolution: result.resolution,

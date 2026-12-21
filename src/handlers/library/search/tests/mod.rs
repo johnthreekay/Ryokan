@@ -2163,11 +2163,13 @@ mod handler_endpoints {
     }
 
     /// A client that writes down each add it is asked for: the plain
-    /// ones and the selective ones, which narrow a torrent to a pick.
+    /// ones and the selective ones, which narrow a torrent to a pick, and
+    /// the URL of each.
     #[derive(Default)]
     struct AddRecorder {
         plain: Mutex<Vec<String>>,
         selective: Mutex<Vec<String>>,
+        urls: Mutex<Vec<String>>,
     }
 
     impl AddRecorder {
@@ -2186,19 +2188,21 @@ mod handler_endpoints {
         }
         async fn add_torrent(
             &self,
-            _url: &str,
+            url: &str,
             hash: &str,
         ) -> Result<crate::services::download_client::AddOutcome, String> {
             self.plain.lock().unwrap().push(hash.to_string());
+            self.urls.lock().unwrap().push(url.to_string());
             Ok(crate::services::download_client::AddOutcome::Added)
         }
         async fn add_torrent_with_file_filter(
             &self,
-            _url: &str,
+            url: &str,
             hash: &str,
             _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
         ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
             self.selective.lock().unwrap().push(hash.to_string());
+            self.urls.lock().unwrap().push(url.to_string());
             Ok(crate::services::download_client::SelectiveOutcome::Filtered(vec![0]))
         }
         async fn list_scoped(
@@ -2285,6 +2289,54 @@ mod handler_endpoints {
 
         assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
         assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
+    /// A grab that narrows a pack sends the `.torrent` link the page
+    /// passes beside the magnet: the file carries the file list, which a
+    /// magnet waits on peers for (Transmission never fetches it for a
+    /// paused one). A grab that adds the whole release keeps the magnet.
+    #[tokio::test]
+    async fn a_narrowing_grab_sends_the_torrent_link_and_a_plain_one_the_magnet() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        grab_fixture(&db, 824, "Second Show Part 2").await;
+        grab_fixture(&db, 825, "Plain Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder::default());
+        install_grab_pool(&state, client.clone()).await;
+
+        let grab = |anilist_id: i64, hash: &'static str| {
+            let state = state.clone();
+            async move {
+                super::super::grab::grab_interactive_result(
+                    axum::extract::State(state),
+                    axum::extract::Path((anilist_id, 1)),
+                    axum::extract::Json(serde_json::json!({
+                        "url": format!("magnet:?xt=urn:btih:{hash}"),
+                        "torrent": "https://nyaa.example/download/1.torrent",
+                        "title": "[Group] Collection Pack (1080p)",
+                        "group": "Group",
+                        "resolution": "1080p",
+                        "info_hash": hash,
+                        "size_bytes": 1_400_000_000_i64,
+                    })),
+                )
+                .await
+                .expect("grab")
+            }
+        };
+        let _ = grab(824, "1123456789abcdef0123456789abcdef01234567").await;
+        let _ = grab(825, "2123456789abcdef0123456789abcdef01234567").await;
+
+        assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
+        assert_eq!(
+            *client.urls.lock().unwrap(),
+            vec![
+                "https://nyaa.example/download/1.torrent".to_string(),
+                "magnet:?xt=urn:btih:2123456789abcdef0123456789abcdef01234567".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

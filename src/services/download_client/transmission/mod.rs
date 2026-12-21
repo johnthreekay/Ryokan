@@ -18,6 +18,9 @@
 //! - Status: 0 Stopped, 1 queued to verify, 2 Verifying, 3 queued to
 //!   download, 4 Downloading, 5 queued to seed, 6 Seeding.
 //! - Before metadata, `files` is empty, the trait's "not ready".
+//! - A paused magnet never fetches its file list: a stopped torrent
+//!   opens no peer connections. Both adds that wait for the list (the
+//!   picker's and the narrowing one) add running.
 
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
@@ -337,42 +340,31 @@ impl DownloadClient for TransmissionClient {
         }
         let hash_lc = info_hash.to_ascii_lowercase();
 
-        // Added paused so skipped files get no bandwidth before the
-        // filter. A duplicate is filtered the same way.
-        let add_args = self
-            .send(
-                "torrent-add",
-                json!({
-                    "filename": url,
-                    "labels": [self.label],
-                    "paused": true,
-                }),
-            )
-            .await?;
-        let _ = add_args;
+        // Added running, as the other clients do: a paused magnet opens no
+        // peer connections, so its file list never arrives (Transmission
+        // 4.1.5). No file data flows before the list is in, and the poll
+        // narrows the files within half a second of it.
+        self.add_torrent_inner(url, &hash_lc, false).await?;
+        // A duplicate that sat stopped stays stopped through the add.
+        let _ = self.send("torrent-start", json!({"ids": [hash_lc]})).await;
+
         let start = Instant::now();
-        let mut delay = Duration::from_millis(500);
-        let (files, _file_stats): (Vec<TxRawFile>, Vec<TxRawFileStat>) = loop {
-            let torrent = self.get_torrent(&hash_lc, &["files", "fileStats"]).await?;
+        let files: Vec<TxRawFile> = loop {
+            let torrent = self.get_torrent(&hash_lc, &["files"]).await?;
             if !torrent.files.is_empty() {
-                break (torrent.files, torrent.file_stats);
+                break torrent.files;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Unfiltered, as in qBit and Deluge.
-                let _ = self.send("torrent-start", json!({"ids": [hash_lc]})).await;
+                // Left running unfiltered, as qBit and Deluge do.
                 return Ok(SelectiveOutcome::FullDownload);
             }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(500)).await;
         };
 
         let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
         let keep_indices = match pick(&names) {
             Some(ids) if !ids.is_empty() && ids.len() < files.len() => ids,
-            _ => {
-                let _ = self.send("torrent-start", json!({"ids": [hash_lc]})).await;
-                return Ok(SelectiveOutcome::FullDownload);
-            }
+            _ => return Ok(SelectiveOutcome::FullDownload),
         };
 
         // Idempotent re-narrow: once any file is unwanted, only turn the
@@ -409,8 +401,6 @@ impl DownloadClient for TransmissionClient {
         if patch.as_object().map(|o| o.len()).unwrap_or(0) > 1 {
             self.send("torrent-set", patch).await?;
         }
-
-        let _ = self.send("torrent-start", json!({"ids": [hash_lc]})).await;
 
         Ok(SelectiveOutcome::Filtered(keep_indices))
     }

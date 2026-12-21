@@ -164,6 +164,85 @@ async fn add_torrent_paused_adds_running_then_marks_all_unwanted_and_stops() {
         .expect("add paused");
 }
 
+/// Mounts a mock for one RPC call whose body holds `body` and expects it
+/// `times` times.
+async fn expect_rpc(server: &wiremock::MockServer, body: serde_json::Value, times: u64) {
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("x-transmission-session-id", TEST_SESSION_ID))
+        .and(body_partial_json(body))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": {"torrent-added": {"id": 1, "name": "t", "hashString": HASH}},
+            "tag": 0,
+        })))
+        .expect(times)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn add_with_file_filter_adds_running_and_narrows_to_the_pick() {
+    // Never paused: a paused magnet opens no peer connections, so its
+    // file list never arrives and the narrowing gave up after 10 s with
+    // the whole pack wanted (Transmission 4.1.5). Started too, for a
+    // duplicate that sat stopped.
+    let (server, client) = new_fixture().await;
+    expect_rpc(
+        &server,
+        json!({"method": "torrent-add", "arguments": {"paused": true}}),
+        0,
+    )
+    .await;
+    expect_rpc(
+        &server,
+        json!({"method": "torrent-add", "arguments": {"paused": false}}),
+        1,
+    )
+    .await;
+    expect_rpc(
+        &server,
+        json!({"method": "torrent-start", "arguments": {"ids": [HASH]}}),
+        1,
+    )
+    .await;
+    install_rpc(
+        &server,
+        "torrent-get",
+        json!({
+            "torrents": [{
+                "hashString": HASH,
+                "files": [
+                    {"name": "pack/Show - 01.mkv", "length": 1_000_000, "bytesCompleted": 0},
+                    {"name": "pack/Show - 02.mkv", "length": 1_000_000, "bytesCompleted": 0},
+                    {"name": "pack/Show - 03.mkv", "length": 1_000_000, "bytesCompleted": 0},
+                ],
+                "fileStats": [{"wanted": true}, {"wanted": true}, {"wanted": true}],
+            }],
+        }),
+    )
+    .await;
+    expect_rpc(
+        &server,
+        json!({"method": "torrent-set", "arguments": {"ids": [HASH], "files-unwanted": [0, 2]}}),
+        1,
+    )
+    .await;
+
+    let mut pick = |_: &[String]| -> Option<Vec<usize>> { Some(vec![1]) };
+    let outcome = client
+        .add_torrent_with_file_filter(MAGNET, HASH, &mut pick)
+        .await
+        .expect("narrowed add");
+    assert!(
+        matches!(
+            &outcome,
+            crate::services::download_client::SelectiveOutcome::Filtered(ids) if ids == &[1]
+        ),
+        "{outcome:?}"
+    );
+}
+
 #[tokio::test]
 async fn add_error_result_string_propagates_to_caller() {
     let (server, client) = new_fixture().await;
