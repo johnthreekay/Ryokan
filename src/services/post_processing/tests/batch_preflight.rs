@@ -15,21 +15,21 @@ fn accepts_unique_dot_delimited_complete_series_batch() {
             42,
             None,
             0,
-            "[SoM] Dragon.Ball.001.V2.DVD.480p.mkv".to_string(),
+            "[Group] Dragon.Ball.001.V2.DVD.480p.mkv".to_string(),
         ),
         (
             1,
             42,
             None,
             0,
-            "[SoM] Dragon.Ball.002.V2.DVD.480p.mkv".to_string(),
+            "[Group] Dragon.Ball.002.V2.DVD.480p.mkv".to_string(),
         ),
         (
             2,
             42,
             None,
             0,
-            "[SoM] Dragon.Ball.153.DVD.480p.mkv".to_string(),
+            "[Group] Dragon.Ball.153.DVD.480p.mkv".to_string(),
         ),
     ];
     assert!(validate_batch_episode_map(&files, &HashSet::new()).is_ok());
@@ -630,9 +630,7 @@ fn a_split_part_pack_skips_the_earlier_part_and_imports_the_rest() {
                 7,
                 None,
                 sbr,
-                format!(
-                    "[Erai-raws] JoJo no Kimyou na Bouken - Steel Ball Run - {n:02} [1080p].mkv"
-                ),
+                format!("[Group] JoJo no Kimyou na Bouken - Steel Ball Run - {n:02} [1080p].mkv"),
             )
         })
         .collect();
@@ -667,7 +665,7 @@ fn a_split_part_reads_its_tvdb_season_tags_absolute() {
                 7,
                 None,
                 sbr,
-                format!("[Trix] JoJos Bizarre Adventure (2012) S06E{n:02} 1080p NF WEB-DL.mkv"),
+                format!("[Group] JoJos Bizarre Adventure (2012) S06E{n:02} 1080p NF WEB-DL.mkv"),
             )
         })
         .chain(std::iter::once((
@@ -808,7 +806,7 @@ fn bare_pack(title: &str, numbers: std::ops::RangeInclusive<i32>, offset: i32) -
                 MOB,
                 None,
                 Numbering::either(offset),
-                format!("[Erai-raws] {title} - {n:02} [1080p][Multiple Subtitle].mkv"),
+                format!("[Group] {title} - {n:02} [1080p][Multiple Subtitle].mkv"),
             )
         })
         .collect()
@@ -918,8 +916,8 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
         first_season_only: true,
     };
     let files = vec![
-        tagged(0, "[Judas] Jujutsu Kaisen - S02E01.mkv"),
-        tagged(1, "[Judas] Jujutsu Kaisen - S02E02.mkv"),
+        tagged(0, "[Judas] Kaiji - S02E01.mkv"),
+        tagged(1, "[Judas] Kaiji - S02E02.mkv"),
     ];
     let plan = plan_with(&files, first_season).unwrap();
     assert!(plan.slots.is_empty(), "{:?}", plan.slots);
@@ -927,8 +925,8 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
 
     // Both seasons in one pack: the first lands, the second is left.
     let files = vec![
-        tagged(0, "[Judas] Jujutsu Kaisen - S01E01.mkv"),
-        tagged(1, "[Judas] Jujutsu Kaisen - S02E01.mkv"),
+        tagged(0, "[Judas] Kaiji - S01E01.mkv"),
+        tagged(1, "[Judas] Kaiji - S02E01.mkv"),
     ];
     let plan = plan_with(&files, first_season).unwrap();
     assert_eq!(episode_of(&plan, 0), Some(1));
@@ -945,12 +943,12 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
 #[test]
 fn an_extra_in_a_packs_specials_folder_is_no_special() {
     let files = vec![
-        tagged(0, "Specials/[Judas] Sousou no Frieren - NCED.mkv"),
-        tagged(1, "Specials/[Judas] Sousou no Frieren - NCOP1.mkv"),
-        tagged(2, "Specials/[Judas] Sousou no Frieren - PV.mkv"),
-        tagged(3, "Specials/[Judas] Sousou no Frieren - OVA.mkv"),
-        tagged(4, "Specials/[Judas] Sousou no Frieren - S00E02.mkv"),
-        tagged(5, "[Judas] Sousou no Frieren - S01E07.mkv"),
+        tagged(0, "Specials/[Group] Sousou no Frieren - NCED.mkv"),
+        tagged(1, "Specials/[Group] Sousou no Frieren - NCOP1.mkv"),
+        tagged(2, "Specials/[Group] Sousou no Frieren - PV.mkv"),
+        tagged(3, "Specials/[Group] Sousou no Frieren - OVA.mkv"),
+        tagged(4, "Specials/[Group] Sousou no Frieren - S00E02.mkv"),
+        tagged(5, "[Group] Sousou no Frieren - S01E07.mkv"),
     ];
     let plan = plan_with(&files, count(28)).unwrap();
     assert_eq!(plan.specials, HashSet::from([3, 4]));
@@ -962,9 +960,9 @@ fn an_extra_in_a_packs_specials_folder_is_no_special() {
 #[test]
 fn an_extra_with_a_glued_number_is_no_special_either() {
     let extras = [
-        "Specials/[Judas] Sousou no Frieren - PV2.mkv",
+        "Specials/[Group] Sousou no Frieren - PV2.mkv",
         "Specials/PV2.mkv",
-        "Specials/[Judas] PV2 [1080p].mkv",
+        "Specials/[Group] PV2 [1080p].mkv",
         "Specials/PV.mkv",
         "Specials/OP1.mkv",
         "Specials/CM01v2 (1080p).mkv",

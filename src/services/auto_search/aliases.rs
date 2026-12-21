@@ -1352,15 +1352,15 @@ mod tests {
     fn names_more_than_the_series_catches_sequel_subtitles_and_roman_seasons() {
         let dr_stone = vec!["Dr. STONE".to_string()];
         assert!(names_more_than_the_series(
-            "[New-raws]Dr. Stone New World - 02 [1080p] [CR].mkv",
+            "[Group]Dr. Stone New World - 02 [1080p] [CR].mkv",
             &dr_stone
         ));
         assert!(names_more_than_the_series(
-            "[Judas] Dr. Stone: Stone Wars - 02 [1080p]",
+            "[Group] Dr. Stone: Stone Wars - 02 [1080p]",
             &dr_stone
         ));
         assert!(!names_more_than_the_series(
-            "[SubsPlease] Dr. Stone - 02 (1080p) [ABCD1234].mkv",
+            "[Group] Dr. Stone - 02 (1080p) [ABCD1234].mkv",
             &dr_stone
         ));
         assert!(!names_more_than_the_series(
@@ -1369,12 +1369,12 @@ mod tests {
         ));
         let mob = vec!["Mob Psycho 100".to_string()];
         assert!(names_more_than_the_series(
-            "[Erai-raws] Mob Psycho 100 II - 01 [1080p]",
+            "[Group] Mob Psycho 100 II - 01 [1080p]",
             &mob
         ));
         let mob_ii = vec!["Mob Psycho 100 II".to_string()];
         assert!(!names_more_than_the_series(
-            "[Erai-raws] Mob Psycho 100 II - 01 [1080p]",
+            "[Group] Mob Psycho 100 II - 01 [1080p]",
             &mob_ii
         ));
         // A second alias covers the extra words.
@@ -1389,7 +1389,7 @@ mod tests {
         // An alternate title the user added counts the same way.
         let with_alt = vec!["Dr. STONE".to_string(), "Dr. Stone New World".to_string()];
         assert!(!names_more_than_the_series(
-            "[New-raws]Dr. Stone New World - 02 [1080p] [CR].mkv",
+            "[Group]Dr. Stone New World - 02 [1080p] [CR].mkv",
             &with_alt
         ));
     }
@@ -1402,17 +1402,17 @@ mod tests {
             "A Certain Scientific Railgun".to_string(),
         ];
         for title in [
-            "[Judas] Toaru Kagaku no Railgun T - S01E05 [1080p]",
-            "[Judas] Toaru Kagaku no Railgun S - S01E05 [1080p]",
+            "[Group] Toaru Kagaku no Railgun T - S01E05 [1080p]",
+            "[Group] Toaru Kagaku no Railgun S - S01E05 [1080p]",
             "A Certain Scientific Railgun T S01E05 1080p FUNI WEB-DL AAC2.0 H.264-KS",
             "[Group] Toaru Kagaku no Railgun T - S01 [BD 1080p] (Batch)",
-            "[Nep_Blanc] A Certain Scientific Railgun S - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed] (Batch)",
+            "[Nep_Blanc] A Certain Scientific Railgun S - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed]",
         ] {
             assert!(names_more_than_the_series(title, &railgun), "{title}");
         }
         for title in [
-            "[Judas] Toaru Kagaku no Railgun - S01E05 [1080p]",
-            "[HorribleSubs] Toaru Kagaku no Railgun - 05 [1080p].mkv",
+            "[Group] Toaru Kagaku no Railgun - S01E05 [1080p]",
+            "[Group] Toaru Kagaku no Railgun - 05 [1080p].mkv",
             // An episode title, whatever it starts or ends with.
             "[Group] Toaru Kagaku no Railgun - Level 5 A - 05 [1080p]",
         ] {
@@ -1421,23 +1421,24 @@ mod tests {
         // The letter is the series' own.
         let railgun_t = vec!["Toaru Kagaku no Railgun T".to_string()];
         assert!(!names_more_than_the_series(
-            "[Judas] Toaru Kagaku no Railgun T - S01E05 [1080p]",
+            "[Group] Toaru Kagaku no Railgun T - S01E05 [1080p]",
             &railgun_t
         ));
         // A letter between two words of the name ends nothing.
         let spy = vec!["SPY×FAMILY".to_string(), "Spy Family".to_string()];
         assert!(!names_more_than_the_series(
-            "[SubsPlease] Spy x Family - 05 (1080p)",
+            "[GJM-Kaleido] Spy x Family - 05 (WEB 1080p) [EFCDA5AA].mkv",
             &spy
         ));
     }
 
     #[test]
     fn names_more_than_the_series_judges_each_side_of_a_title_written_twice() {
-        // A Chinese group's title: the Chinese name, then the romaji one.
+        // A title in the Chinese groups' shape: the Chinese name, then
+        // the romaji one.
         let frieren = vec!["Sousou no Frieren".to_string()];
         for title in [
-            "[Lilith-Raws] 葬送的芙莉蓮 / Sousou no Frieren - 05 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4]",
+            "[Group] 葬送的芙莉蓮 / Sousou no Frieren - 05 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4]",
             "[Group] Sousou no Frieren | 葬送的芙莉蓮 - 05 [1080p]",
         ] {
             assert!(!names_more_than_the_series(title, &frieren), "{title}");
@@ -1446,7 +1447,7 @@ mod tests {
         // script.
         let dark = vec!["DARK MACHINE THE ANIMATION".to_string()];
         assert!(!names_more_than_the_series(
-            "[LoliHouse] 暗机 DARK MACHINE / DARK MACHINE THE ANIMATION - 03 [WebRip 1080p]",
+            "[LoliHouse] 暗机 DARK MACHINE / DARK MACHINE THE ANIMATION - 03 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]",
             &dark
         ));
         // A Latin word left over on either side is another show, another
@@ -1803,31 +1804,34 @@ mod tests {
                 sbr,
             )
         };
-        let erai = |n: &str| {
+        // Erai-raws' weekly as titled, and the same name for the numbers
+        // the corpus has no release of.
+        let erai_06 = "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEB-DL AVC AAC][MultiSub][95DE4991]";
+        let named = |n: &str| {
             format!(
-                "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - {n} [1080p NF WEB-DL AVC AAC][MultiSub]"
+                "[Group] JoJo no Kimyou na Bouken: Steel Ball Run - {n} [1080p NF WEB-DL AVC AAC][MultiSub]"
             )
         };
-        assert!(accepts(&erai("07"), 6));
-        assert!(!accepts(&erai("06"), 6), "- 06 is episode 5");
-        assert!(accepts(&erai("06"), 5));
-        assert!(!accepts(&erai("01"), 1), "- 01 is 1st STAGE's");
-        assert!(accepts(&erai("02"), 1));
+        assert!(accepts(&named("07"), 6));
+        assert!(!accepts(erai_06, 6), "- 06 is episode 5");
+        assert!(accepts(erai_06, 5));
+        assert!(!accepts(&named("01"), 1), "- 01 is 1st STAGE's");
+        assert!(accepts(&named("02"), 1));
         // A bracketed number reads the same way.
         assert!(accepts(
-            "[桜都字幕组] 飙马野郎 JOJO的奇妙冒险 / Steel Ball Run： JoJo no Kimyou na Bouken [07][1080P][简体内嵌]",
-            6
+            "[桜都字幕组] 飙马野郎 JOJO的奇妙冒险 / Steel Ball Run： JoJo no Kimyou na Bouken [06][1080P][简体内嵌]",
+            5
         ));
         // A season tag counts within its season...
         assert!(accepts("[Group] Steel Ball Run S01E06 [1080p]", 6));
         assert!(!accepts("[Group] Steel Ball Run S01E07 [1080p]", 6));
         // ...except TVDB's season 6, where 1st STAGE is S06E01: the
         // season gate lets it through and it reads like a bare number.
-        let dkb =
-            |n: &str| format!("[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E{n} [1080p]");
-        assert!(accepts(&dkb("07"), 6));
-        assert!(!accepts(&dkb("06"), 6), "S06E06 is episode 5");
-        assert!(!accepts(&dkb("01"), 1), "S06E01 is 1st STAGE's");
+        let dkb_06 = "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E06 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]";
+        let dkb_01 = "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E01 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]";
+        assert!(accepts(dkb_06, 5));
+        assert!(!accepts(dkb_06, 6), "S06E06 is episode 5");
+        assert!(!accepts(dkb_01, 1), "S06E01 is 1st STAGE's");
         assert!(
             !accepts("[Group] Steel Ball Run S05E07 [1080p]", 6),
             "another season"
@@ -1835,10 +1839,10 @@ mod tests {
         // A season marker before a bare number is a bare number.
         assert!(accepts("[Group] Steel Ball Run S1 - 07 [1080p]", 6));
         // A run reaching into 1st STAGE is none of this part's.
-        assert!(!accepts(&erai("01-02"), 1));
+        assert!(!accepts(&named("01-02"), 1));
         // The same releases under a bare offset read both ways.
         assert!(matches_target(
-            &erai("06"),
+            erai_06,
             &own,
             &gate,
             &SearchTarget::Episode(6),
@@ -1877,7 +1881,7 @@ mod tests {
         assert!(!sweep(bare, 12), "12 + 1 is past the pack");
         // A single multi-episode file reaching back is still refused.
         assert!(!sweep(
-            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 01-02 [1080p]",
+            "[Group] JoJo no Kimyou na Bouken: Steel Ball Run - 01-02 [1080p]",
             1
         ));
     }
@@ -1901,13 +1905,13 @@ mod tests {
     fn a_number_in_the_series_name_is_never_the_episode() {
         let kaiju = ["Kaiju No. 8"];
         assert!(!accepts(
-            "[SubsPlease] Kaiju No. 8 - 09 (1080p) [ABCD1234].mkv",
+            "[Group] Kaiju No. 8 - 09 (1080p) [ABCD1234].mkv",
             &kaiju,
             8,
             "TV"
         ));
         assert!(accepts(
-            "[SubsPlease] Kaiju No. 8 - 09 (1080p) [ABCD1234].mkv",
+            "[Group] Kaiju No. 8 - 09 (1080p) [ABCD1234].mkv",
             &kaiju,
             9,
             "TV"
@@ -1924,7 +1928,7 @@ mod tests {
     #[test]
     fn a_title_ending_in_a_digit_names_only_its_dash_episode() {
         let chihaya = ["Chihayafuru 2"];
-        let title = "[HorribleSubs] Chihayafuru 2 - 05 [720p].mkv";
+        let title = "[Group] Chihayafuru 2 - 05 [720p].mkv";
         assert!(accepts(title, &chihaya, 5, "TV"));
         for wrong in 2..=4 {
             assert!(!accepts(title, &chihaya, wrong, "TV"), "episode {wrong}");
@@ -1954,7 +1958,7 @@ mod tests {
         let own = vec!["A Returner's Magic Should Be Special".to_string()];
         let precompute = GatePrecompute::build(&own).with_series_format("TV");
         let weekly = release_title::parse(
-            "[Doomdos] - A Returner's Magic Should Be Special - S02E03 [1080p]",
+            "[Doomdos] - A Returner's Magic Should Be Special - S02E03 [1080p BILIBILI INTERNATIONAL WEB-DL]",
         );
         assert!(!weekly.is_special_for(precompute.anchors()));
         let ova =
@@ -2195,7 +2199,7 @@ mod tests {
         let variants = sequel_variant_aliases(&primary);
         let all_aliases: Vec<String> = primary.iter().chain(variants.iter()).cloned().collect();
         let precompute = GatePrecompute::build(&all_aliases);
-        let release = "[MTBB] Kizumonogatari - 02 [BD 1080p FLAC].mkv";
+        let release = "[Group] Kizumonogatari - 02 [BD 1080p FLAC].mkv";
         assert!(
             matches_target(
                 release,
@@ -2206,7 +2210,7 @@ mod tests {
                 false,
                 0,
             ),
-            "MTBB Kizumonogatari Part 2 release must match via sequel variant"
+            "Kizumonogatari Part 2 release must match via sequel variant"
         );
     }
 
@@ -2217,7 +2221,7 @@ mod tests {
         let variants = sequel_variant_aliases(&primary);
         let all_aliases: Vec<String> = primary.iter().chain(variants.iter()).cloned().collect();
         let gate = GatePrecompute::build(&all_aliases);
-        let wrong_entry = "[MTBB] Kizumonogatari - 01 [BD 1080p FLAC].mkv";
+        let wrong_entry = "[Group] Kizumonogatari - 01 [BD 1080p FLAC].mkv";
         assert!(
             !matches_target(
                 wrong_entry,
@@ -2234,10 +2238,10 @@ mod tests {
 
     #[test]
     fn matches_target_rejects_absolute_numbered_sibling_cour_against_wrong_target() {
-        // Target S3 E1 (absolute 48), release absolute 60.
+        // Target S3 E1 (absolute 48), release absolute 59.
         let own = vec!["Jujutsu Kaisen".to_string()];
         let gate = GatePrecompute::build(&own);
-        let release = "[SubsPlease] Jujutsu Kaisen - 60 (1080p).mkv";
+        let release = "[SubsPlease] Jujutsu Kaisen - 59 (1080p) [EC8F1EBF].mkv";
         assert!(!matches_target(
             release,
             &own,
@@ -2278,10 +2282,10 @@ mod tests {
             "[APRZ] Grisaia: Phantom Trigger - The Animation - 02 [SOUL SPEED]",
             "Grisaia Phantom Trigger - The Animation Episode 1-2",
             "[Xonline].Grisaia.Phantom.Trigger.The.Animation-02.BD.1920p.x.264-10Bit.Flac.[02964F5A]",
-            "[SubsPlease] Sword Art Online the Animation - 01 (1080p)",
+            "[Group] Sword Art Online the Animation - 01 (1080p)",
             // Shares the distinctive token, but the budget is keyed on
             // it, so the extra title words reject it.
-            "[Kira-Fansub] Amagami SS Risa and Miya Arc (BD 1920x1080 h264 AAC)",
+            "[Group] Amagami SS Risa and Miya Arc (BD 1920x1080 h264 AAC)",
         ] {
             assert!(
                 !matches_target(wrong, &aliases, &gate, &target, 0, false, 0),
@@ -2466,10 +2470,10 @@ mod tests {
         let aliases = vec!["Sousou no Frieren".to_string()];
         let gate = GatePrecompute::build(&aliases);
         for title in [
-            "[Nekomoe kissaten][Sousou no Frieren][05][1080p][JPSC].mp4",
-            "[KitaujiSub][Sousou no Frieren][05][WebRip][HEVC_AAC][CHS_JP].mp4",
-            "[DMG][Sousou no Frieren][05][1080P][GB].mp4",
-            "[SubsPlease][Sousou no Frieren][05][1080p]",
+            "[GroupA][Sousou no Frieren][05][1080p][JPSC].mp4",
+            "[GroupB][Sousou no Frieren][05][WebRip][HEVC_AAC][CHS_JP].mp4",
+            "[GroupC][Sousou no Frieren][05][1080P][GB].mp4",
+            "[GroupD][Sousou no Frieren][05][1080p]",
         ] {
             assert!(
                 matches_target(
@@ -2486,10 +2490,10 @@ mod tests {
         }
         for title in [
             // Another show, another episode.
-            "[Nekomoe kissaten][Oshi no Ko][05][1080p][JPSC].mp4",
-            "[Nekomoe kissaten][Sousou no Frieren][06][1080p][JPSC].mp4",
+            "[GroupA][Oshi no Ko][05][1080p][JPSC].mp4",
+            "[GroupA][Sousou no Frieren][06][1080p][JPSC].mp4",
             // A name that only starts the same.
-            "[Nekomoe kissaten][Sousou no Frieren Mini Anime][05][1080p][JPSC].mp4",
+            "[GroupA][Sousou no Frieren Mini Anime][05][1080p][JPSC].mp4",
         ] {
             let matched = matches_target(
                 title,
@@ -2506,7 +2510,7 @@ mod tests {
             );
         }
         assert!(!matches_target(
-            "[Nekomoe kissaten][Oshi no Ko][05][1080p][JPSC].mp4",
+            "[GroupA][Oshi no Ko][05][1080p][JPSC].mp4",
             &aliases,
             &gate,
             &SearchTarget::Episode(5),
@@ -2524,7 +2528,7 @@ mod tests {
         // Several groups are release decorations.
         assert_eq!(normalize_title("[Group][Show][01][1080p]"), "");
         assert_eq!(
-            normalize_title("[SubsPlease] Oshi no Ko - 05 (1080p)"),
+            normalize_title("[Group] Oshi no Ko - 05 (1080p)"),
             "oshi no ko 05"
         );
         assert_eq!(normalize_title("[]"), "");
@@ -2547,18 +2551,14 @@ mod tests {
                 0,
             )
         };
-        assert!(!matches(
-            "[SubsPlease] Kaiju No. 8 - 01 (1080p) [ABCD1234].mkv"
-        ));
-        assert!(matches(
-            "[SubsPlease] Oshi no Ko - 01 (1080p) [ABCD1234].mkv"
-        ));
+        assert!(!matches("[Group] Kaiju No. 8 - 01 (1080p) [ABCD1234].mkv"));
+        assert!(matches("[Group] Oshi no Ko - 01 (1080p) [ABCD1234].mkv"));
     }
 
     #[test]
     fn an_alias_that_normalizes_to_nothing_matches_nothing() {
         let aliases = vec!["!!!".to_string(), "[A][B]".to_string()];
-        let title = normalize_title("[SubsPlease] Kaiju No. 8 - 01 (1080p)");
+        let title = normalize_title("[Group] Kaiju No. 8 - 01 (1080p)");
         let tokens = token_set(&title);
         assert!(best_alias_match(&title, &tokens, &aliases, STRICT_ALIAS_POLICY).is_none());
         assert!(best_alias_match(&title, &tokens, &aliases, RELAXED_ALIAS_POLICY).is_none());
@@ -2605,13 +2605,13 @@ mod tests {
             )
         };
         match outcome(
-            "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)",
+            "[Group] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)",
             6,
         ) {
             MatchOutcome::Rival(_, rival) => assert_eq!(rival.entry, 2),
             other => panic!("expected a rival, got {other:?}"),
         }
-        match outcome("[SubsPlease] Jujutsu Kaisen - 06 (1080p)", 6) {
+        match outcome("[Group] Jujutsu Kaisen - 06 (1080p)", 6) {
             MatchOutcome::Matched(m, Some(note)) => {
                 assert_eq!(m.kind, MatchKind::Verbatim);
                 assert_eq!(note.verdict, super::super::IdentityVerdict::Target);
@@ -2620,12 +2620,12 @@ mod tests {
         }
         // The episode check still runs first.
         assert_eq!(
-            outcome("[SubsPlease] Jujutsu Kaisen - 07 (1080p)", 6),
+            outcome("[Group] Jujutsu Kaisen - 07 (1080p)", 6),
             MatchOutcome::NoMatch
         );
         // The bool forms read a rival as no match.
         assert!(!matches_target(
-            "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)",
+            "[Group] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)",
             &aliases,
             &precompute,
             &SearchTarget::Episode(6),

@@ -256,15 +256,15 @@ async fn a_series_with_nothing_monitored_takes_no_episode_and_no_pack() {
         .unwrap();
     rig.serve(&[
         item(
-            "[SubsPlease] Yoru no Kurage wa Oyogenai - 01-12 (1080p) [Batch]",
+            "[GroupA] Yoru no Kurage wa Oyogenai - 01-12 (1080p) [Batch]",
             &hash(0x01),
         ),
         item(
-            "[SubsPlease] Yoru no Kurage wa Oyogenai - 01 (1080p).mkv",
+            "[GroupA] Yoru no Kurage wa Oyogenai - 01 (1080p).mkv",
             &hash(0x02),
         ),
         item(
-            "[Judas] Yoru no Kurage wa Oyogenai (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+            "[GroupB] Yoru no Kurage wa Oyogenai (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
             &hash(0x03),
         ),
     ])
@@ -285,7 +285,7 @@ async fn the_same_series_monitored_takes_a_release() {
     rig.series(9202, "Yoru no Kurage wa Oyogenai", 12, "FINISHED")
         .await;
     rig.serve(&[item(
-        "[SubsPlease] Yoru no Kurage wa Oyogenai - 01-12 (1080p) [Batch]",
+        "[GroupA] Yoru no Kurage wa Oyogenai - 01-12 (1080p) [Batch]",
         &hash(0x01),
     )])
     .await;
@@ -390,7 +390,7 @@ async fn an_earlier_grab_does_not_block_an_upgrade_of_its_file() {
     })
     .await;
     rig.series(9211, "DEATH NOTE", 37, "FINISHED").await;
-    let web = "[SubsPlease] DEATH NOTE - 11 (WEB-DL 720p).mkv";
+    let web = "[GroupA] DEATH NOTE - 11 (WEB-DL 720p).mkv";
     rig.serve(&[item(web, &hash(0x11))]).await;
     assert_eq!(rig.sync().await.grabbed, 1, "{:#?}", rig.decisions().await);
 
@@ -421,7 +421,7 @@ async fn an_earlier_grab_does_not_block_an_upgrade_of_its_file() {
         seeding_done: false,
     });
 
-    rig.serve(&[item("[Judas] DEATH NOTE - 11 (BD 1080p).mkv", &hash(0x12))])
+    rig.serve(&[item("[GroupB] DEATH NOTE - 11 (BD 1080p).mkv", &hash(0x12))])
         .await;
     let summary = rig.sync().await;
     assert_eq!(
@@ -485,13 +485,13 @@ async fn a_v1_is_not_taken_while_its_v2_is_queued() {
     let rig = Rig::new().await;
     rig.series(9213, "DEATH NOTE", 37, "FINISHED").await;
     rig.serve(&[item(
-        "[SubsPlease] DEATH NOTE - 10v2 (WEB-DL 1080p).mkv",
+        "[GroupA] DEATH NOTE - 10v2 (WEB-DL 1080p).mkv",
         &hash(0x31),
     )])
     .await;
     assert_eq!(rig.sync().await.grabbed, 1, "{:#?}", rig.decisions().await);
     rig.serve(&[item(
-        "[SubsPlease] DEATH NOTE - 10 (WEB-DL 1080p).mkv",
+        "[GroupA] DEATH NOTE - 10 (WEB-DL 1080p).mkv",
         &hash(0x32),
     )])
     .await;
@@ -686,11 +686,8 @@ async fn bd_only_keeps_a_web_release_of_a_finished_series_out() {
     .await;
     rig.series(9230, "DEATH NOTE", 37, "FINISHED").await;
     rig.serve(&[
-        item(
-            "[SubsPlease] DEATH NOTE - 15 (WEB-DL 1080p).mkv",
-            &hash(0x71),
-        ),
-        item("[Judas] DEATH NOTE - 16 (BD 1080p).mkv", &hash(0x72)),
+        item("[GroupA] DEATH NOTE - 15 (WEB-DL 1080p).mkv", &hash(0x71)),
+        item("[GroupB] DEATH NOTE - 16 (BD 1080p).mkv", &hash(0x72)),
     ])
     .await;
     let summary = rig.sync().await;
@@ -712,7 +709,7 @@ async fn bd_only_leaves_an_airing_series_alone() {
     .await;
     rig.series(9231, "DEATH NOTE", 37, "RELEASING").await;
     rig.serve(&[item(
-        "[SubsPlease] DEATH NOTE - 15 (WEB-DL 1080p).mkv",
+        "[GroupA] DEATH NOTE - 15 (WEB-DL 1080p).mkv",
         &hash(0x71),
     )])
     .await;
@@ -736,7 +733,7 @@ async fn a_release_under_the_custom_format_minimum_is_not_taken() {
     .await;
     rig.series(9232, "DEATH NOTE", 37, "FINISHED").await;
     rig.serve(&[item(
-        "[SubsPlease] DEATH NOTE - 16 (WEB-DL 1080p).mkv",
+        "[GroupA] DEATH NOTE - 16 (WEB-DL 1080p).mkv",
         &hash(0x73),
     )])
     .await;
@@ -942,7 +939,7 @@ async fn an_item_grabbed_under_its_old_key_is_not_grabbed_again() {
     let sid = rig
         .series(9244, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
         .await;
-    let title = "[SubsPlease] Yoru no Kurage wa Oyogenai - 05 (1080p)";
+    let title = "[GroupA] Yoru no Kurage wa Oyogenai - 05 (1080p)";
     rss::record_decision(
         &rig.db,
         rss::DecisionRecord {
@@ -951,7 +948,7 @@ async fn an_item_grabbed_under_its_old_key_is_not_grabbed_again() {
             link: "magnet:",
             series_id: Some(sid),
             series_title: "Yoru no Kurage wa Oyogenai",
-            group_name: "SubsPlease",
+            group_name: "GroupA",
             is_batch: false,
             decision: "grabbed",
             reason: "before the update",
@@ -964,7 +961,7 @@ async fn an_item_grabbed_under_its_old_key_is_not_grabbed_again() {
     rig.serve(&[
         magnet_link_item(title, &hash(0x05)),
         magnet_link_item(
-            "[SubsPlease] Yoru no Kurage wa Oyogenai - 06 (1080p)",
+            "[GroupA] Yoru no Kurage wa Oyogenai - 06 (1080p)",
             &hash(0x06),
         ),
     ])
@@ -987,7 +984,7 @@ async fn one_release_in_two_feeds_is_grabbed_once() {
     let sid = rig
         .series(9245, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
         .await;
-    let title = "[SubsPlease] Yoru no Kurage wa Oyogenai - 05 (1080p)";
+    let title = "[GroupA] Yoru no Kurage wa Oyogenai - 05 (1080p)";
     rss::record_decision(
         &rig.db,
         rss::DecisionRecord {
@@ -996,7 +993,7 @@ async fn one_release_in_two_feeds_is_grabbed_once() {
             link: "https://nyaa.si/view/5",
             series_id: Some(sid),
             series_title: "Yoru no Kurage wa Oyogenai",
-            group_name: "SubsPlease",
+            group_name: "GroupA",
             is_batch: false,
             decision: "grabbed",
             reason: "from Nyaa's feed",
@@ -1332,7 +1329,7 @@ async fn a_monitored_film_is_taken_and_its_trailer_is_not() {
     rig.serve(&[
         item("[9volt] Jujutsu Kaisen 0 - PV3.mkv", &hash(0x81)),
         item(
-            "[SubsPlease] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv",
+            "[GroupA] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv",
             &hash(0x82),
         ),
     ])
@@ -1449,7 +1446,7 @@ async fn a_series_disc_release_is_not_sent_for_a_one_episode_ova_of_its_name() {
         ),
         // A year that is the OVA's and not the series' says which.
         item(
-            "[Yousei-raws] Yuru Yuri (2019) [BDrip 1920x1080 x264 FLAC]",
+            "[Group] Yuru Yuri (2019) [BDrip 1920x1080 x264 FLAC]",
             &hash(0x94),
         ),
     ])
@@ -1499,7 +1496,7 @@ async fn a_series_pack_is_not_sent_for_a_one_episode_entry_of_its_name() {
     .await;
     rig.serve(&[
         item("Yuru Yuri (Complete Batch) [BD 720p]", &hash(0x95)),
-        item("[Okay-Subs] Yuru Yuri S1 (BD 1080p)", &hash(0x96)),
+        item("[Group] Yuru Yuri S1 (BD 1080p)", &hash(0x96)),
         item(
             "[Erai-raws] Senpai wa Otokonoko - Ame Nochi Hare [1080p CR WEB-DL AVC AAC][MultiSub] [BATCH]",
             &hash(0x97),
@@ -1566,7 +1563,7 @@ async fn a_seasons_weekly_release_is_not_sent_for_its_ova() {
         .series(9405, "Golden Kamuy 2nd Season", 12, "RELEASING")
         .await;
     rig.serve(&[item(
-        "[SubsPlease] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv",
+        "[GroupA] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv",
         &hash(0x93),
     )])
     .await;
@@ -1631,9 +1628,9 @@ async fn an_episode_a_pack_holds_for_a_sibling_is_not_grabbed_again() {
     let sibling = rig.series(9407, "Other Show", 12, "RELEASING").await;
     routed_pack(&rig, owner, sibling).await;
     rig.serve(&[
-        item("[SubsPlease] Other Show - 02 (1080p)", &hash(0x42)),
+        item("[GroupA] Other Show - 02 (1080p)", &hash(0x42)),
         // An episode the pack does not hold for it is still taken.
-        item("[SubsPlease] Other Show - 03 (1080p)", &hash(0x43)),
+        item("[GroupA] Other Show - 03 (1080p)", &hash(0x43)),
     ])
     .await;
     let summary = rig.sync().await;
@@ -1672,10 +1669,10 @@ async fn an_episode_routed_to_a_sibling_while_the_sync_ran_is_left() {
     .expect("recorded");
     rig.serve(&[
         link_item(
-            "[SubsPlease] Other Show - 02 (1080p)",
+            "[GroupA] Other Show - 02 (1080p)",
             &format!("{}/t/1", rig.mock.uri()),
         ),
-        item("[SubsPlease] Other Show - 03 (1080p)", &hash(0x53)),
+        item("[GroupA] Other Show - 03 (1080p)", &hash(0x53)),
     ])
     .await;
     Mock::given(method("GET"))

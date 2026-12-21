@@ -825,12 +825,12 @@ fn push_from(group: &str) -> String {
 
 #[tokio::test]
 async fn a_push_from_a_group_off_the_strict_list_is_skipped_before_the_client() {
-    let (app, db, seen) = filtered_app("SubsPlease", true, "", "").await;
-    let (status, body) = post_payload(app, &push_from("Judas")).await;
+    let (app, db, seen) = filtered_app("GroupA", true, "", "").await;
+    let (status, body) = post_payload(app, &push_from("GroupB")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert!(body.contains("skipped"), "body: {body}");
     assert!(
-        body.contains("Group not in the group filter: Judas"),
+        body.contains("Group not in the group filter: GroupB"),
         "body: {body}"
     );
     assert!(
@@ -842,26 +842,26 @@ async fn a_push_from_a_group_off_the_strict_list_is_skipped_before_the_client() 
 
 #[tokio::test]
 async fn a_push_from_a_blocked_group_is_skipped() {
-    let (app, db, seen) = filtered_app("", false, "Judas", "").await;
-    let (status, body) = post_payload(app, &push_from("judas")).await;
+    let (app, db, seen) = filtered_app("", false, "GroupB", "").await;
+    let (status, body) = post_payload(app, &push_from("groupb")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert!(body.contains("Blocked group: judas"), "body: {body}");
+    assert!(body.contains("Blocked group: groupb"), "body: {body}");
     assert!(seen.lock().unwrap().is_empty());
     assert!(grab_rows(&db).await.is_empty());
 }
 
 #[tokio::test]
 async fn a_push_from_a_listed_group_is_grabbed() {
-    let (app, db, _) = filtered_app("SubsPlease", true, "", "").await;
-    let (status, body) = post_payload(app, &push_from("SubsPlease")).await;
+    let (app, db, _) = filtered_app("GroupA", true, "", "").await;
+    let (status, body) = post_payload(app, &push_from("GroupA")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
 }
 
 #[tokio::test]
 async fn the_series_list_lifts_the_global_block_for_its_groups() {
-    let (app, db, _) = filtered_app("SubsPlease", true, "Judas", "Judas").await;
-    let (status, body) = post_payload(app, &push_from("Judas")).await;
+    let (app, db, _) = filtered_app("GroupA", true, "GroupB", "GroupB").await;
+    let (status, body) = post_payload(app, &push_from("GroupB")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
 }
@@ -938,7 +938,7 @@ fn adds(count: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
 async fn a_push_for_an_unmonitored_series_is_skipped() {
     // Monitor None: not grabbed.
     let (state, id, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
-    let title = "[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv";
+    let title = "[GroupA] One Piece - 1100 (1080p) [ABCDEF12].mkv";
     sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE id = ?")
         .bind(id)
         .execute(&state.db)
@@ -989,7 +989,7 @@ async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
         media_root
             .path()
             .join(&folder)
-            .join("[Judas] FX Senshi Kurumi-chan - 05 [BD 1080p].mkv"),
+            .join("[GroupC] FX Senshi Kurumi-chan - 05 [BD 1080p].mkv"),
         b"x",
     )
     .unwrap();
@@ -1002,7 +1002,7 @@ async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
     let (status, body) = post_payload(
         autobrr_webhook_router(state.clone()),
         &push(
-            "[Erai-raws] FX Senshi Kurumi-chan - 05 [480p][BH21W005].mkv",
+            "[GroupB] FX Senshi Kurumi-chan - 05 [480p][BH21W005].mkv",
             'b',
         ),
     )
@@ -1014,7 +1014,7 @@ async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
 
     // A missing episode is taken, and leaves the rows every other grab
     // path writes: the episode shows as downloading at once.
-    let title = "[Erai-raws] FX Senshi Kurumi-chan - 06 [1080p][BH21W006].mkv";
+    let title = "[GroupB] FX Senshi Kurumi-chan - 06 [1080p][BH21W006].mkv";
     let (status, body) =
         post_payload(autobrr_webhook_router(state.clone()), &push(title, 'c')).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
@@ -1041,7 +1041,7 @@ async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
     let (status, body) = post_payload(
         autobrr_webhook_router(state.clone()),
         &push(
-            "[SubsPlease] FX Senshi Kurumi-chan - 06 (1080p) [0A1B2C3D].mkv",
+            "[GroupA] FX Senshi Kurumi-chan - 06 (1080p) [0A1B2C3D].mkv",
             'd',
         ),
     )
@@ -1065,7 +1065,7 @@ async fn a_pushed_season_pack_is_recorded_as_a_batch() {
     let (status, body) = post_payload(
         autobrr_webhook_router(state.clone()),
         &push(
-            "[Judas] Sousou no Frieren (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+            "[GroupC] Sousou no Frieren (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
             'e',
         ),
     )
@@ -1106,7 +1106,7 @@ async fn a_push_naming_more_than_the_series_is_skipped() {
 
 #[tokio::test]
 async fn a_push_under_the_franchise_name_goes_to_the_sequel_its_number_maps_into() {
-    // SubsPlease carries the numbering on into the third season (`- 50`).
+    // SubsPlease carries the numbering on into the third season (`- 55`).
     let (state, id, count) = pushed_app(
         "Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen",
         "JUJUTSU KAISEN Season 3: The Culling Game Part 1",
@@ -1124,7 +1124,7 @@ async fn a_push_under_the_franchise_name_goes_to_the_sequel_its_number_maps_into
     let (status, body) = post_payload(
         autobrr_webhook_router(state.clone()),
         &push(
-            "[SubsPlease] Jujutsu Kaisen - 50 (1080p) [F12C66EE].mkv",
+            "[SubsPlease] Jujutsu Kaisen - 55 (1080p) [95E735A7].mkv",
             'a',
         ),
     )
@@ -1132,12 +1132,12 @@ async fn a_push_under_the_franchise_name_goes_to_the_sequel_its_number_maps_into
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert!(body.contains("grabbed"), "body: {body}");
     assert_eq!(adds(&count), 1);
-    assert_eq!(grab_rows(&state.db).await[0].2, "[3]");
+    assert_eq!(grab_rows(&state.db).await[0].2, "[8]");
     // The second season's number is not this series'.
     let (status, body) = post_payload(
         autobrr_webhook_router(state.clone()),
         &push(
-            "[SubsPlease] Jujutsu Kaisen - 30 (1080p) [F12C66EE].mkv",
+            "[Kaizoku] Jujutsu Kaisen - 30 (BD 1080p) [E63436C7].mkv",
             'b',
         ),
     )
@@ -1168,7 +1168,7 @@ async fn a_push_of_a_release_marked_failed_is_skipped_under_another_hash() {
     // hash, so the same release under another hash, or none, is refused.
     use crate::models::grabbed_torrents as gt;
     let (state, id, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
-    let title = "[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv";
+    let title = "[GroupA] One Piece - 1100 (1080p) [ABCDEF12].mkv";
     let failed = gt::record_grab(&state.db, &"a".repeat(40), title, id, &[1100], false)
         .await
         .unwrap()
@@ -1187,7 +1187,7 @@ async fn a_push_of_a_release_marked_failed_is_skipped_under_another_hash() {
     assert_eq!(adds(&count), 0);
 
     // Another group's release of the episode is not the blocked one.
-    let other = "[Erai-raws] One Piece - 1100 [1080p][ABCDEF34].mkv";
+    let other = "[GroupB] One Piece - 1100 [1080p][ABCDEF34].mkv";
     let (status, body) =
         post_payload(autobrr_webhook_router(state.clone()), &push(other, 'c')).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1200,8 +1200,8 @@ async fn two_pushes_for_one_episode_at_once_are_one_grab() {
     // Two groups' releases of one episode pushed together: only one is
     // sent.
     let (state, _, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
-    let first = push("[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv", 'a');
-    let second = push("[Erai-raws] One Piece - 1100 [1080p][ABCDEF34].mkv", 'b');
+    let first = push("[GroupA] One Piece - 1100 (1080p) [ABCDEF12].mkv", 'a');
+    let second = push("[GroupB] One Piece - 1100 [1080p][ABCDEF34].mkv", 'b');
     let (one, two) = tokio::join!(
         post_payload(autobrr_webhook_router(state.clone()), &first),
         post_payload(autobrr_webhook_router(state.clone()), &second),
@@ -1216,7 +1216,7 @@ async fn two_pushes_for_one_episode_at_once_are_one_grab() {
 
     // Another episode pushed beside it is its own grab.
     let (state, _, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
-    let other = push("[Erai-raws] One Piece - 1101 [1080p][ABCDEF34].mkv", 'b');
+    let other = push("[GroupB] One Piece - 1101 [1080p][ABCDEF34].mkv", 'b');
     tokio::join!(
         post_payload(autobrr_webhook_router(state.clone()), &first),
         post_payload(autobrr_webhook_router(state.clone()), &other),
@@ -1229,8 +1229,8 @@ async fn two_pushes_without_a_hash_at_once_are_one_grab() {
     // With no hash no row is written ahead of the client, so the second
     // push waits until the first is recorded.
     let (state, _, count) = pushed_app("ONE PIECE", "ONE PIECE", 1200, "RELEASING").await;
-    let first = hashless_push("[SubsPlease] One Piece - 1100 (1080p) [ABCDEF12].mkv");
-    let second = hashless_push("[Erai-raws] One Piece - 1100 [1080p][ABCDEF34].mkv");
+    let first = hashless_push("[GroupA] One Piece - 1100 (1080p) [ABCDEF12].mkv");
+    let second = hashless_push("[GroupB] One Piece - 1100 [1080p][ABCDEF34].mkv");
     let (one, two) = tokio::join!(
         post_payload(autobrr_webhook_router(state.clone()), &first),
         post_payload(autobrr_webhook_router(state.clone()), &second),

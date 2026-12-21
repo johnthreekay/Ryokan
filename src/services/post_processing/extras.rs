@@ -361,7 +361,7 @@ mod tests {
         let (lang, _) = language_and_tags("Sousou no Frieren - 01", "Frieren - 01");
         assert_eq!(lang, None);
         // Erai-raws' per-episode folder: the file is just the language.
-        let (lang, _) = language_and_tags("eng", "[Erai-raws] Show - 01 [1080p]");
+        let (lang, _) = language_and_tags("eng", "[Group] Show - 01 [1080p]");
         assert_eq!(lang, Some("en"));
     }
 

@@ -117,7 +117,7 @@ fn names_more_a_sequel_subtitle_vetoes_the_first_season() {
         verdict(
             &jjk(),
             1,
-            "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p) [ABCD1234].mkv",
+            "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08 [1080p CR WEB-DL AVC AAC][MultiSub][96DFDC37]",
         ),
         3,
         Tier::NamesMore,
@@ -127,7 +127,7 @@ fn names_more_a_sequel_subtitle_vetoes_the_first_season() {
         verdict(
             &jjk(),
             3,
-            "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)"
+            "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08 [1080p CR WEB-DL AVC AAC][MultiSub][96DFDC37]"
         ),
         Verdict::Target
     );
@@ -139,14 +139,14 @@ fn an_absolute_number_only_the_target_holds_is_the_targets() {
         verdict(
             &jjk(),
             3,
-            "[SubsPlease] Jujutsu Kaisen - 56 (1080p) [ABCD1234].mkv"
+            "[SubsPlease] Jujutsu Kaisen - 56 (1080p) [0F106B43].mkv"
         ),
         Verdict::Target
     );
     // The first season's own numbering is its own; a sequel whose names
     // all carry a marker the title doesn't state is no tie.
     assert_eq!(
-        verdict(&jjk(), 1, "[SubsPlease] Jujutsu Kaisen - 05 (1080p)"),
+        verdict(&jjk(), 1, "[Group] Jujutsu Kaisen - 05 (1080p)"),
         Verdict::Target
     );
 }
@@ -162,18 +162,18 @@ fn a_marker_convention_vetoes_a_part_named_only_by_its_marker() {
         &[(2, 1), (3, 2)],
     );
     assert_rival(
-        verdict(&spy, 2, "[SubsPlease] Spy x Family - 05 (1080p)"),
+        verdict(&spy, 2, "[Group] Spy x Family - 05 (1080p)"),
         1,
         Tier::Marker,
     );
     // Past the first part's count the number is Part 2's absolute one.
     assert_eq!(
-        verdict(&spy, 2, "[SubsPlease] Spy x Family - 18 (1080p)"),
+        verdict(&spy, 2, "[Group] Spy x Family - 18 (1080p)"),
         Verdict::Target
     );
     // Stating the marker settles it for the part that carries it.
     assert_eq!(
-        verdict(&spy, 2, "[SubsPlease] Spy x Family Part 2 - 05 (1080p)"),
+        verdict(&spy, 2, "[Group] Spy x Family Part 2 - 05 (1080p)"),
         Verdict::Target
     );
 }
@@ -232,7 +232,11 @@ fn jojo() -> FranchiseGraph {
 #[test]
 fn names_fully_the_franchise_title_is_the_first_entrys() {
     assert_rival(
-        verdict(&jojo(), 3, "[RH] JoJo no Kimyou na Bouken - 01-03 [1080p]"),
+        verdict(
+            &jojo(),
+            3,
+            "[Group] JoJo no Kimyou na Bouken - 01-03 [1080p]",
+        ),
         1,
         Tier::NamesFully,
     );
@@ -321,7 +325,7 @@ fn an_exact_name_decides_a_tie_either_way() {
         ],
         &[],
     );
-    let batch = "[Erai-raws] Fruits Basket 1st Season - 01 ~ 25 [1080p][BATCH][Multiple Subtitle]";
+    let batch = "[Group] Fruits Basket 1st Season - 01 ~ 25 [1080p][BATCH][Multiple Subtitle]";
     assert_rival(verdict(&g, 120, batch), 105334, Tier::NamesFully);
     assert_eq!(verdict(&g, 105334, batch), Verdict::Target);
     assert_eq!(
@@ -341,7 +345,7 @@ fn a_rival_whose_claims_are_unknown_never_vetoes() {
     let v = verdict(
         &g,
         1,
-        "[Leopard-Raws] Fruits Basket (2019) - 25 END (TX 1280x720)",
+        "[Leopard-Raws] Fruits Basket (2019) - 25 END (TX 1280x720 x264 AAC).mp4",
     );
     assert!(!v.is_veto(), "{v:?}");
 }
@@ -363,7 +367,7 @@ fn ties_between_same_named_entries_are_ambiguous() {
     );
     // The yearless name is the 1999 series' exactly: Sonarr's reading,
     // since TVDB's title for the other is `Hunter x Hunter (2011)` too.
-    let title = "[DP] Hunter x Hunter - 003 [DVD]";
+    let title = "[DP] Hunter x Hunter - 003 [Multi Subs][Tri Audio][BDRip][1080p][Hi10][FLAC/EAC3]";
     assert_rival(verdict(&hxh, 2, title), 1, Tier::NamesFully);
     assert_eq!(verdict(&hxh, 1, title), Verdict::Target);
     // An alternate title is the library's scene mapping: with it the name
@@ -393,7 +397,7 @@ fn ties_between_same_named_entries_are_ambiguous() {
         ],
         &[(2, 1)],
     );
-    let title = "[HorribleSubs] Kaguya-sama wa Kokurasetai - 05 [1080p].mkv";
+    let title = "[Group] Kaguya-sama wa Kokurasetai - 05 [1080p].mkv";
     assert_ambiguous(verdict(&kaguya, 2, title), 1);
     assert_ambiguous(verdict(&kaguya, 1, title), 2);
 }
@@ -569,7 +573,10 @@ fn the_targets_alternate_titles_count_for_it() {
         .build(3, &["JoJo no Kimyou na Bouken".to_string()])
         .unwrap();
     // The user said the franchise title is this series' name too.
-    let v = identify(&franchise, "[RH] JoJo no Kimyou na Bouken - 01-03 [1080p]");
+    let v = identify(
+        &franchise,
+        "[Group] JoJo no Kimyou na Bouken - 01-03 [1080p]",
+    );
     assert!(!v.is_veto(), "{v:?}");
 }
 
@@ -603,7 +610,7 @@ fn a_rival_named_in_full_vetoes_through_numbers_no_frame_holds() {
         verdict(
             &g,
             269,
-            "[ToonsHub] BLEACH Thousand-Year Blood War S01E43 1080p DSNP WEB-DL",
+            "[ToonsHub] BLEACH Thousand-Year Blood War S01E43 1080p DSNP WEB-DL DUAL AAC2.0 H.264 (BLEACH: Sennen Kessen-hen, Dual-Audio, Multi-Subs)",
         ),
         116674,
         Tier::NamesMore,
@@ -677,8 +684,8 @@ fn a_sequel_named_exactly_takes_a_title_tagged_with_the_first_season() {
         assert_rival(verdict(g, 6213, railgun_t), 104462, Tier::NamesFully);
         assert_eq!(verdict(g, 104462, railgun_t), Verdict::Target);
         for (title, entry) in [
-            ("[Judas] Toaru Kagaku no Railgun T - S01E05 [1080p]", 104462),
-            ("[Judas] Toaru Kagaku no Railgun S - S01E05 [1080p]", 16049),
+            ("[Group] Toaru Kagaku no Railgun T - S01E05 [1080p]", 104462),
+            ("[Group] Toaru Kagaku no Railgun S - S01E05 [1080p]", 16049),
             (
                 "A Certain Scientific Railgun T S01E05 1080p FUNI WEB-DL AAC2.0 H.264-KS",
                 104462,
@@ -689,7 +696,7 @@ fn a_sequel_named_exactly_takes_a_title_tagged_with_the_first_season() {
         }
 
         // The first series' own tagged release stays its own.
-        let railgun = "[Judas] Toaru Kagaku no Railgun - S01E05 [1080p]";
+        let railgun = "[Group] Toaru Kagaku no Railgun - S01E05 [1080p]";
         assert_eq!(verdict(g, 6213, railgun), Verdict::Target);
     }
     // And with the seasons known it is not the sequel's.
@@ -697,7 +704,7 @@ fn a_sequel_named_exactly_takes_a_title_tagged_with_the_first_season() {
         verdict(
             &with_tvdb,
             104462,
-            "[Judas] Toaru Kagaku no Railgun - S01E05 [1080p]",
+            "[Group] Toaru Kagaku no Railgun - S01E05 [1080p]",
         ),
         6213,
         Tier::Structure,
@@ -774,7 +781,7 @@ fn a_name_that_runs_on_decides_only_by_words_that_name_an_entry() {
         !verdict(
             &g,
             20876,
-            "[BlackRabbit] Nisekoi - False Love - S02 [Bluray-1080p][Opus 2.0][AV1]"
+            "[Group] Nisekoi - False Love - S02 [Bluray-1080p][Opus 2.0][AV1]"
         )
         .is_veto()
     );
@@ -794,7 +801,7 @@ fn a_title_that_is_the_sequels_name_exactly_is_not_the_first_seasons_by_its_mark
         ],
         &[(101338, 21507), (140439, 101338)],
     );
-    let title = "[U2娘@Share][Mob Psycho 100 II][モブサイコ100 II][1080p][Vol.1-Vol.6 Fin][BDMV]";
+    let title = "[Group][Mob Psycho 100 II][モブサイコ100 II][1080p][Vol.1-Vol.6 Fin][BDMV]";
     assert!(
         !verdict(&g, 101338, title).is_veto(),
         "{:?}",
@@ -803,6 +810,6 @@ fn a_title_that_is_the_sequels_name_exactly_is_not_the_first_seasons_by_its_mark
     assert!(verdict(&g, 21507, title).is_veto());
     assert!(verdict(&g, 140439, title).is_veto());
     // The first season's own name is still not the second season's.
-    let first = "[U2娘@Share][Mob Psycho 100][モブサイコ100][1080p][Vol.1-Vol.6 Fin][BDMV]";
+    let first = "[Group][Mob Psycho 100][モブサイコ100][1080p][Vol.1-Vol.6 Fin][BDMV]";
     assert_rival(verdict(&g, 101338, first), 21507, Tier::Marker);
 }

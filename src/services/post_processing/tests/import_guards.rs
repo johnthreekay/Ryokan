@@ -446,12 +446,12 @@ async fn count_logs(fx: &ImportFixture, like: &str) -> i64 {
 async fn a_pack_left_whole_does_not_run_auto_expand_on_every_pass() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let files = [
-        "[Judas] Show Title - S02E01.mkv",
-        "[Judas] Show Title - S02E02.mkv",
+        "[Group] Show Title - S02E01.mkv",
+        "[Group] Show Title - S02E02.mkv",
     ];
     let fx = seed_import_fixture(
         "leftwhole",
-        "[Judas] Show Title (Season 2)",
+        "[Group] Show Title (Season 2)",
         &[1, 2],
         true,
         &files,

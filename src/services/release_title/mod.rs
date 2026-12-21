@@ -558,7 +558,10 @@ mod tests {
     #[test]
     fn release_fields_read_group_and_resolution() {
         let f = |t: &str| super::release_fields(t);
-        assert_eq!(f("[SubsPlease] Show - 01").group, "SubsPlease");
+        assert_eq!(
+            f("[SubsPlease] Sora wa Akai Kawa no Hotori - 17 (1080p) [0113A1E2].mkv").group,
+            "SubsPlease"
+        );
         assert_eq!(f("Show - 01").group, "");
         assert_eq!(f("[unclosed group rest").group, "");
         assert_eq!(f("[漢字組] Show").group, "漢字組");
@@ -604,7 +607,7 @@ mod tests {
         assert_eq!(claim("[Group] Show Season 02 - 05 [1080p]"), Some((5, 5)));
         assert_eq!(claim("[Group] Cyborg 009 - 12 [DVD]"), Some((12, 12)));
         assert_eq!(
-            claim("[HorribleSubs] Some Anime Show 01 - 119 [1080p] [Batch]"),
+            claim("[HorribleSubs] Black Clover 01 - 119 [1080p] [Batch]"),
             Some((1, 119))
         );
     }
@@ -612,7 +615,8 @@ mod tests {
     #[test]
     fn a_part_after_a_roman_numeral_is_the_season() {
         assert_eq!(
-            super::parse("[SubsPlease] Lupin III - Part 6 - 05 (1080p)").season_hint(),
+            super::parse("Lupin III - Part 6 - 07 - ENG 1080p WEB x264 -NanDesuKa (HIDIVE).mkv")
+                .season_hint(),
             Some(6)
         );
     }
@@ -667,7 +671,7 @@ mod tests {
     fn release_fields_give_a_resolution_tier() {
         let res = |t: &str| super::release_fields(t).resolution;
         assert_eq!(
-            res("[DarkWispers] Useless Animals (DVD 720x540 H264 Hi10p AC3)"),
+            res("[DarkWispers] Damekko Doubutsu | Useless Animals (DVD 720x540 H264 Hi10p AC3)"),
             "480"
         );
         assert_eq!(res("[G] Show - 01 (BD 1920x1036 HEVC)"), "1080");
@@ -690,12 +694,13 @@ mod tests {
     fn series_title_keeps_what_names_the_show() {
         let st = |t: &str| super::parse(t).series_title;
         assert_eq!(
-            st("[DIY] Mob Psycho 100 II (BD 1080p)").as_deref(),
-            Some("Mob Psycho 100 II")
+            st("[Fraud] Mob Psycho 100 III (BD 1080p HEVC Opus) [Dual Audio] | Season 3/S03")
+                .as_deref(),
+            Some("Mob Psycho 100 III")
         );
         assert_eq!(
-            st("[SubsPlease] Kimetsu no Yaiba - Yuukaku-hen - 05 (1080p)").as_deref(),
-            Some("Kimetsu no Yaiba - Yuukaku-hen")
+            st("[SubsPlease] Bleach - Sennen Kessen Hen - 50 (1080p) [22C2464E].mkv").as_deref(),
+            Some("Bleach - Sennen Kessen Hen")
         );
         // A bare number ending the zone is the episode's place.
         assert_eq!(
@@ -707,7 +712,7 @@ mod tests {
             Some("Dark Gathering")
         );
         assert_eq!(
-            st("[ACX]Series Title 01 Episode Name [Kosaka]").as_deref(),
+            st("[GroupA]Series Title 01 Episode Name [GroupB]").as_deref(),
             Some("Series Title")
         );
         assert_eq!(
@@ -715,20 +720,21 @@ mod tests {
             Some("86")
         );
         assert_eq!(
-            st("[Doomdos] - Shin Tennis no Oujisama U-17 World Cup - S01E04 [1080p]").as_deref(),
-            Some("Shin Tennis no Oujisama U-17 World Cup")
+            st("[Doomdos] - Shin Tennis no Oujisama U-17 World Cup - Kesshou Member Ketteisen - S01E04 [1080p LFTLNET WEB-DL] [The Prince of Tennis II_ U-17 World Cup - Final Member Selection Match]").as_deref(),
+            Some("Shin Tennis no Oujisama U-17 World Cup - Kesshou Member Ketteisen")
         );
         assert!(
-            st("[喵萌奶茶屋&LoliHouse] 乱马 1/2 2024年版 / Ranma ½ / Ranma 1/2 (2024) - 28 [WebRip 1080p]")
+            st("[喵萌奶茶屋&LoliHouse] 乱马 1/2 2024年版 / Ranma ½ / Ranma 1/2 (2024) - 28 [WebRip 1080p HEVC-10bit AAC][简繁日内封字幕]")
                 .is_some_and(|t| t.ends_with("Ranma 1/2"))
         );
         // Bracket-only titles: the first title bracket with Latin letters.
         assert_eq!(
-            st("[Airota][Yuru Camp Season 3][01][BDRip 1080p AVC AAC]").as_deref(),
+            st("[Airota][Yuru Camp Season 3][01][BDRip 1080p AVC AAC][CHS].mp4").as_deref(),
             Some("Yuru Camp Season 3")
         );
         assert_eq!(
-            st("[SweetSub][冰之城墙][Koori no Jouheki][18][WebRip][1080P]").as_deref(),
+            st("[SweetSub][冰之城墙][Koori no Jouheki][18][WebRip][1080P][AVC 8bit][简日双语]")
+                .as_deref(),
             Some("Koori no Jouheki")
         );
         // A name that opens with its episode names no show.
@@ -740,7 +746,7 @@ mod tests {
             Some("Oshi no Ko 2nd Season")
         );
         assert_eq!(
-            st("[A&C] One Piece - Movie 02 (BD 1080p HEVC)").as_deref(),
+            st("[A&C] One Piece - Movie 02 (BD 1080p HEVC) [Multi-Subs] [v2]").as_deref(),
             Some("One Piece - Movie 02")
         );
         assert_eq!(
@@ -750,7 +756,7 @@ mod tests {
         // Punctuation, a lead dash, a bracket inside a word, a title number
         // before the episode mark, and a range start.
         assert_eq!(
-            st("[Fuchs] Sound! Euphonium - S00E08 (BD 1080p)").as_deref(),
+            st("[Fuchs] Sound! Euphonium - S00E08 (BD 1080p x265 Opus/AAC 2.0) [Dual-Audio] [Multi-Audio] (Japanese, German/Deutsch, English Dubs) [OV] [OmU] [OmeU] [DF] [Synchro] | Hibike! | Auf die Plätze, fertig, Monaka | Ready, Set, Monaka (S01E14) (OVA)").as_deref(),
             Some("Sound! Euphonium")
         );
         assert_eq!(
@@ -758,11 +764,12 @@ mod tests {
             Some("KIZUMONOGATARI Koyomi Vamp")
         );
         assert_eq!(
-            st("[ANi] 用【循環利息】強制收回借出的魔力 - 04 [1080P]").as_deref(),
+            st("[ANi]  用【循環利息】強制收回借出的魔力 - 04 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]")
+                .as_deref(),
             Some("用[循環利息]強制收回借出的魔力")
         );
         assert_eq!(
-            st("[Exiled-Destiny]_Log_Horizon_2_Ep11_[BD_720P]").as_deref(),
+            st("[Exiled-Destiny]_Log_Horizon_2_Ep11_[BD_720P_8Bit]_(9BCCFE15).mkv").as_deref(),
             Some("Log Horizon 2")
         );
         assert_eq!(
@@ -843,14 +850,18 @@ mod tests {
                 .is_batch()
         );
         assert!(
-            p("[HuangSubs] Perfect World Season 1-5 + Embers of Fire Movie (1080p)").is_batch()
+            p("[HuangSubs] Perfect World Season 1-5 + Embers of Fire Movie (1080p) | (完美世界, Wanmei Shijie)")
+                .is_batch()
         );
         assert!(
             p("[DB] 86 Part 2 | 86 Eighty-Six Part 2 [Dual Audio 10bit BD1080p][HEVC-x265]")
                 .is_batch()
         );
         // Still one episode or a weekly.
-        assert!(!p("[SubsPlease] Show Part 2 - 05 (1080p)").is_batch());
+        assert!(
+            !p("[Erai-raws] Chitose-kun wa Ramune Bin no Naka Part 2 - 03 [1080p CR WEB-DL AVC AAC][MultiSub][53F7EE37]")
+                .is_batch()
+        );
         assert!(!p("[Group] Show 5-6 Day Trip [1080p]").is_batch());
     }
 
@@ -873,8 +884,9 @@ mod tests {
         let ova =
             p("[A&C] One Piece - OVA 03 - Strong World Episode 0 (WEB 1080p HEVC) [Multi-Subs]");
         assert!(ova.special && ova.release_episodes().is_empty());
-        let pack =
-            p("[/a/nonymous] Strawberry Marshmallow (2005) S01+ 2 OVAs (480p DVD Remux 2.0 AC-3)");
+        let pack = p(
+            "[/a/nonymous] Strawberry Marshmallow (2005) S01+ 2 OVAs (480p DVD Remux 2.0 AC-3) Ichigo Mashimaro 苺ましまろ",
+        );
         assert!(!pack.special && pack.is_batch());
         // A disc volume is a pack.
         assert!(p("[BlurayDesuYo] DanMachi - Vol. 5 (BD 1920x1080 10bit FLAC)").is_batch());
@@ -884,7 +896,7 @@ mod tests {
             None
         );
         assert_eq!(super::season_marker("Lupin III"), None);
-        assert_eq!(p("[New-raws] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka V - 13 [1080p].mkv").season_hint(), Some(5));
+        assert_eq!(p("[New-raws] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka V - 13 [1080p] [ENG].mkv").season_hint(), Some(5));
         assert!(!p("[Group] Show V (1080p)").is_batch());
         assert_eq!(
             p("[Doomdos] - Clevatess Ⅱ - 第05话 - [1080p BILIBILI COM WEB-DL]").season_hint(),
@@ -938,14 +950,17 @@ mod tests {
         let z = zones("[G] Kimetsu no Yaiba (Demon Slayer) Mugen Ressha-hen - 05");
         assert_eq!(z.names, ["Kimetsu no Yaiba Mugen Ressha-hen"]);
         assert_eq!(z.notes, ["Demon Slayer"]);
-        let z = zones("[SweetSub][冰之城墙][Koori no Jouheki][18][WebRip][1080P]");
+        let z =
+            zones("[SweetSub][冰之城墙][Koori no Jouheki][18][WebRip][1080P][AVC 8bit][简日双语]");
         assert_eq!(z.names, ["Koori no Jouheki"]);
         assert_eq!(z.notes, ["冰之城墙"]);
         let z = zones("Show - 01 (1080p) [A1B2C3D4] | Alt Title");
         assert_eq!(z.names, ["Show"]);
         assert_eq!(z.notes, ["Alt Title"]);
         // Groups, metadata and CRCs are no notes; `Ranma 1/2` is one name.
-        let z = zones("[SubsPlease] Ranma 1/2 (2024) - 05 (1080p) [ABCD1234].mkv");
+        let z = zones(
+            "[Erai-raws] Ranma 1/2 (2024) 3rd Season - 04 [1080p NF WEB-DL AVC AAC][MultiSub][29B988F4]",
+        );
         assert_eq!(z.names, ["Ranma 1/2"]);
         assert!(z.notes.is_empty(), "{:?}", z.notes);
         assert_eq!(zones("[Group][Show][01][1080p]").names, ["Show"]);

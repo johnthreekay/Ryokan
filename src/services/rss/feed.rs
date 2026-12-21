@@ -555,7 +555,7 @@ mod parser_tests {
     fn parse_feed_extracts_one_item() {
         let xml = make_feed(
             r#"<item>
-                <title>[SubsPlease] Frieren - 01 (1080p) [ABCD1234].mkv</title>
+                <title>[SubsPlease] Kanata kara - 04 (1080p) [89D32FDE].mkv</title>
                 <link>https://nyaa.si/download/1.torrent</link>
                 <guid>https://nyaa.si/view/1</guid>
                 <nyaa:downloadurl>https://nyaa.si/download/1.torrent</nyaa:downloadurl>
@@ -568,7 +568,7 @@ mod parser_tests {
         let item = &items[0];
         assert_eq!(
             item.title,
-            "[SubsPlease] Frieren - 01 (1080p) [ABCD1234].mkv"
+            "[SubsPlease] Kanata kara - 04 (1080p) [89D32FDE].mkv"
         );
         assert_eq!(item.link, "https://nyaa.si/download/1.torrent");
         assert_eq!(item.guid, "https://nyaa.si/view/1");
@@ -722,7 +722,7 @@ mod parser_tests {
         let hex = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
         let xml = make_feed(&format!(
             r#"<item>
-                <title>[SubsPlease] Show - 01 (1080p) [ABCD1234].mkv</title>
+                <title>[G] Show - 01 (1080p)</title>
                 <link>magnet:?xt=urn:btih:YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK&amp;dn=x</link>
                 <guid isPermaLink="false">YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK</guid>
             </item>

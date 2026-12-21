@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn a_subtitle_file_or_an_archive_is_no_video() {
         for title in [
-            "[S&Y-Autism] Nekomonogatari (Black) 01-02.ass",
+            "[Group] Nekomonogatari (Black) 01-02.ass",
             "[Group] Show - 05 [1080p].SRT",
             "[Group] Show (01-12) fonts.zip",
             "Show.S01.Subtitles.7z",
@@ -420,11 +420,11 @@ mod tests {
 
     #[test]
     fn pick_wanted_file_indices_narrows_smol_monogatari_pack() {
-        // The smol Monogatari pack: the title's numeral picks S09E02.
+        // A Monogatari pack: the title's numeral picks S09E02.
         let files = vec![
-            "[smol] Monogatari - S09E01 - Kizumonogatari Tekketsu-hen.mkv".to_string(),
-            "[smol] Monogatari - S09E02 - Kizumonogatari Nekketsu-hen.mkv".to_string(),
-            "[smol] Monogatari - S09E03 - Kizumonogatari Reiketsu-hen.mkv".to_string(),
+            "[Group] Monogatari - S09E01 - Kizumonogatari Tekketsu-hen.mkv".to_string(),
+            "[Group] Monogatari - S09E02 - Kizumonogatari Nekketsu-hen.mkv".to_string(),
+            "[Group] Monogatari - S09E03 - Kizumonogatari Reiketsu-hen.mkv".to_string(),
         ];
         let d = detail_with_titles("Kizumonogatari II: Nekketsu-hen", "Kizumonogatari II");
         let picked = pick_wanted_file_indices(&files, &d).expect("should narrow");
@@ -573,9 +573,9 @@ mod tests {
     fn pick_wanted_file_indices_still_narrows_trilogy_part() {
         // One episode per part: still narrowed.
         let files = vec![
-            "[smol] Monogatari - S09E01 - Kizumonogatari Tekketsu-hen.mkv".to_string(),
-            "[smol] Monogatari - S09E02 - Kizumonogatari Nekketsu-hen.mkv".to_string(),
-            "[smol] Monogatari - S09E03 - Kizumonogatari Reiketsu-hen.mkv".to_string(),
+            "[Group] Monogatari - S09E01 - Kizumonogatari Tekketsu-hen.mkv".to_string(),
+            "[Group] Monogatari - S09E02 - Kizumonogatari Nekketsu-hen.mkv".to_string(),
+            "[Group] Monogatari - S09E03 - Kizumonogatari Reiketsu-hen.mkv".to_string(),
         ];
         let mut d = detail_with_titles("Kizumonogatari II: Nekketsu-hen", "Kizumonogatari II");
         d.episodes = Some(1);

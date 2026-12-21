@@ -417,10 +417,7 @@ mod tests {
         );
         // A dash episode equal to the title's number is still the episode.
         assert_eq!(
-            first(
-                "[SubsPlease] Kaiju No. 8 - 08 (1080p).mkv",
-                &["Kaiju No. 8"]
-            ),
+            first("[Group] Kaiju No. 8 - 08 (1080p).mkv", &["Kaiju No. 8"]),
             Some(8)
         );
     }
@@ -458,7 +455,10 @@ mod tests {
             first("Mobile Suit Gundam 0083 Stardust Memory [BD].mkv"),
             None
         );
-        assert_eq!(first("[CW] 009 Re-Cyborg (2012) [BD 1080p].mkv"), None);
+        assert_eq!(
+            first("[CW] 009 Re-Cyborg (2012) [BD 1080p REMUX][TrueHD 5.1][Dual Audio][AVC]"),
+            None
+        );
         assert_eq!(first("Cyborg 009 Call of Justice [BD].mkv"), None);
         // An episode written with a mark leaves the title's `0` the title's.
         assert_eq!(
@@ -507,7 +507,7 @@ mod tests {
             Some((Some(4), 23, false))
         );
         assert_eq!(
-            read("[Delta] Show - 23 [1080p CR-WEB-MINI AAC-192 HEVC VMAF-93.5].mkv"),
+            read("[Group] Show - 23 [1080p CR-WEB-MINI AAC-192 HEVC VMAF-93.5].mkv"),
             Some((None, 23, false))
         );
         // A half episode is still one, after a dash number that is the

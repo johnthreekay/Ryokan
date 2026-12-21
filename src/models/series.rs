@@ -1371,7 +1371,7 @@ mod tests {
                  VALUES (?, ?, ?, ?, ?, ?, 0, ?, '')",
             )
             .bind(format!("beatbreak-item-{}", i))
-            .bind("[Judas] Digimon Beatbreak - S01E26")
+            .bind("[Group] Digimon Beatbreak - S01E26")
             .bind("https://nyaa.si/view/stub")
             .bind(series_id)
             .bind("DIGIMON BEATBREAK")

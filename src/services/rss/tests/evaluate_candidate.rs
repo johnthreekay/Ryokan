@@ -476,8 +476,7 @@ fn v2_from_the_same_group_replaces_the_file_past_the_cutoff() {
         cutoff: source::cutoff_classification(Source::Web, Resolution::R1080p, false, false),
         ..bluray_policy()
     };
-    let (found, item, incoming, disk, parsed_eps, quality_tags) =
-        v2_fixture("SubsPlease", "SubsPlease");
+    let (found, item, incoming, disk, parsed_eps, quality_tags) = v2_fixture("GroupA", "GroupA");
     let decision = evaluate_candidate(
         &found,
         &item,
@@ -502,7 +501,7 @@ fn a_stored_group_from_an_older_reader_is_read_again_from_the_title() {
         ..bluray_policy()
     };
     let (found, item, incoming, disk, parsed_eps, mut quality_tags) =
-        v2_fixture("SubsPlease", "SubsPlease");
+        v2_fixture("GroupA", "GroupA");
     quality_tags.get_mut(&1).expect("tag").release_group = String::new();
     let decision = evaluate_candidate(
         &found,
@@ -520,8 +519,7 @@ fn a_stored_group_from_an_older_reader_is_read_again_from_the_title() {
 #[test]
 fn v2_from_another_group_is_rejected_with_the_gate_reason() {
     let policy = bluray_policy();
-    let (found, item, incoming, disk, parsed_eps, quality_tags) =
-        v2_fixture("SubsPlease", "Erai-raws");
+    let (found, item, incoming, disk, parsed_eps, quality_tags) = v2_fixture("GroupA", "GroupB");
     let decision = evaluate_candidate(
         &found,
         &item,
@@ -545,8 +543,7 @@ fn v2_is_no_upgrade_when_revisions_are_not_preferred() {
         propers: source::ProperPolicy::DoNotPrefer,
         ..bluray_policy()
     };
-    let (found, item, incoming, disk, parsed_eps, quality_tags) =
-        v2_fixture("SubsPlease", "SubsPlease");
+    let (found, item, incoming, disk, parsed_eps, quality_tags) = v2_fixture("GroupA", "GroupA");
     let decision = evaluate_candidate(
         &found,
         &item,
@@ -568,7 +565,7 @@ fn v2_is_no_upgrade_when_revisions_are_not_preferred() {
 fn v2_for_an_old_file_is_rejected_through_rss() {
     let policy = bluray_policy();
     let (found, item, incoming, mut disk, parsed_eps, quality_tags) =
-        v2_fixture("SubsPlease", "SubsPlease");
+        v2_fixture("GroupA", "GroupA");
     // File landed 30 days before "now".
     disk[0].modified_secs = Some(0);
     let mut g = gate(&policy, &item);

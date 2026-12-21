@@ -271,7 +271,7 @@ mod tests {
                 "ok": true,
                 // Kana, kanji, an astral character (two UTF-16 units),
                 // a quote, a newline and DEL.
-                "message": "First: [SubsPlease] 葬送のフリーレン - 01 🎉 \"x\"\n\u{7f}",
+                "message": "First: [Group] 葬送のフリーレン - 01 🎉 \"x\"\n\u{7f}",
             }
         });
         let value = hx_trigger_value(&payload);

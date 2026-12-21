@@ -1821,8 +1821,8 @@ mod page_tests {
         let html = page(
             &request(&[]),
             vec![
-                result("[SubsPlease] Show - 01", 72),
-                result("[SubsPlease] Show - 02", 72),
+                result("[Group] Show - 01", 72),
+                result("[Group] Show - 02", 72),
             ],
             false,
             None,

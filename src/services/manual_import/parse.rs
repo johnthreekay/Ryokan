@@ -388,8 +388,8 @@ mod tests {
 
     #[test]
     fn release_style_filename_parses_title_episode_group_from_name() {
-        let f = p("Downloads/[SubsPlease] Frieren - Sousou no Frieren - 05 (1080p) [ABCD1234].mkv");
-        assert_eq!(f.title.as_deref(), Some("Frieren - Sousou no Frieren"));
+        let f = p("Downloads/[SubsPlease] Tempal - Item no Chikara - 05 (1080p) [6B7CE65D].mkv");
+        assert_eq!(f.title.as_deref(), Some("Tempal - Item no Chikara"));
         assert_eq!(f.title_source, TitleSource::Filename);
         assert_eq!(f.episode, Some(5));
         assert_eq!(f.group.as_deref(), Some("SubsPlease"));
@@ -494,28 +494,28 @@ mod tests {
         // Real file names AniList matched nothing for with `S3` in the query.
         let cases = [
             (
-                "Fire Force/Season 3/[SubsPlease] Enen no Shouboutai S3 - 18 (1080p) [1E9E354E].mkv",
+                "Fire Force/Season 3/[SubsPlease] Enen no Shouboutai S3 - 24 (1080p) [20715E99].mkv",
                 "Enen no Shouboutai",
                 3,
-                18,
+                24,
             ),
             (
-                "Oshi no Ko/Season 3/[SubsPlease] Oshi no Ko S3 - 05 (1080p) [5D301BC1].mkv",
+                "Oshi no Ko/Season 3/[SubsPlease] Oshi no Ko S3 - 08 (1080p) [C123E2B2].mkv",
                 "Oshi no Ko",
                 3,
-                5,
+                8,
             ),
             (
-                "Frieren/[SubsPlease] Sousou no Frieren S2 - 05 (1080p) [6AAEC79A].mkv",
+                "Frieren/[SubsPlease] Sousou no Frieren S2 - 06 (1080p) [31F231BC].mkv",
                 "Sousou no Frieren",
                 2,
-                5,
+                6,
             ),
             (
-                "Tanya/[SubsPlease] Youjo Senki S2 - 02 (1080p) [9A361F78].mkv",
+                "Tanya/[SubsPlease] Youjo Senki S2 - 05 (1080p) [CAA6CA3D].mkv",
                 "Youjo Senki",
                 2,
-                2,
+                5,
             ),
         ];
         for (path, title, season, ep) in cases {

@@ -845,7 +845,7 @@ mod tests {
         let franchise = load_franchise(&db, &s1, 0, &[]).await;
         let verdict = super::super::identify(
             &franchise,
-            "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)",
+            "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08 [1080p CR WEB-DL AVC AAC][MultiSub][96DFDC37]",
         );
         assert!(verdict.is_veto(), "{verdict:?}");
         // A change to the caches rebuilds. (A hit under the same

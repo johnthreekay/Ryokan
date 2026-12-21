@@ -1125,21 +1125,25 @@ mod tests {
     #[test]
     fn a_split_part_records_the_absolute_reading_only() {
         let sbr = split_part();
-        let title =
-            |n: &str| format!("[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - {n} [1080p]");
-        // Searched for episode 6, `- 07` is episode 6.
+        let weekly = "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC][MultiSub][01519664]";
+        // Searched for episode 5, `- 06` is episode 5.
         assert_eq!(
-            grab_episode_list(&title("07"), &sbr, GrabFor::Episode(6), false),
-            vec![6]
+            grab_episode_list(weekly, &sbr, GrabFor::Episode(5), false),
+            vec![5]
         );
         // Linked after the fact (Search page, RSS), the same.
         assert_eq!(
-            grab_episode_list(&title("07"), &sbr, GrabFor::Whole, false),
-            vec![6]
+            grab_episode_list(weekly, &sbr, GrabFor::Whole, false),
+            vec![5]
         );
         // A pack is 1-11; 1st STAGE's `01` is no episode of this series.
         assert_eq!(
-            grab_episode_list(&title("01-12"), &sbr, GrabFor::Whole, true),
+            grab_episode_list(
+                "[Group] JoJo no Kimyou na Bouken: Steel Ball Run - 01-12 [1080p]",
+                &sbr,
+                GrabFor::Whole,
+                true
+            ),
             (1..=11).collect::<Vec<_>>()
         );
         // A season tag stays the tag's own number.
@@ -1177,11 +1181,11 @@ mod tests {
         let sbr = split_part();
         for (title, eps) in [
             (
-                "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E07 [1080p]",
-                vec![6],
+                "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E06 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]",
+                vec![5],
             ),
             (
-                "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E01 [1080p]",
+                "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E01 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]",
                 vec![],
             ),
             ("[Group] Steel Ball Run S1 - 07 [1080p]", vec![6]),
@@ -1264,12 +1268,12 @@ mod tests {
     #[test]
     fn a_raw_list_is_told_apart_from_the_series_reading() {
         let sbr = split_part();
-        let title = "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 07 [1080p]";
+        let title = "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC][MultiSub][01519664]";
         let reads = |title: &str, list: &[i32], series: &GrabSeries| {
             grab_list_numbering(title, list, series, false)
         };
-        assert_eq!(reads(title, &[7], &sbr), ListNumbering::TitlesOwn);
-        assert_eq!(reads(title, &[6], &sbr), ListNumbering::Series);
+        assert_eq!(reads(title, &[6], &sbr), ListNumbering::TitlesOwn);
+        assert_eq!(reads(title, &[5], &sbr), ListNumbering::Series);
         // An unnumbered release grabbed for an episode, or through the
         // picker, records a list the title cannot place either way.
         assert_eq!(
@@ -1277,14 +1281,14 @@ mod tests {
             ListNumbering::Undecided
         );
         // A numbered title whose list is neither reading is the series'
-        // own (an episode click on a `- 07` release for episode 3).
+        // own (an episode click on a `- 06` release for episode 3).
         assert_eq!(reads(title, &[3], &sbr), ListNumbering::Series);
         // Only the single absolute reading can tell them apart.
         let either = GrabSeries {
             numbering: Numbering::either(1),
             ..sbr.clone()
         };
-        assert_eq!(reads(title, &[7], &either), ListNumbering::Series);
+        assert_eq!(reads(title, &[6], &either), ListNumbering::Series);
         assert_eq!(reads(title, &[], &sbr), ListNumbering::Series);
     }
 
@@ -1301,7 +1305,7 @@ mod tests {
         };
         assert_eq!(
             grab_episode_list(
-                "[SubsPlease] Jujutsu Kaisen - 05 (1080p)",
+                "[Group] Jujutsu Kaisen - 05 (1080p)",
                 &jjk,
                 GrabFor::Whole,
                 false
@@ -1323,7 +1327,7 @@ mod tests {
         let one =
             |title: &str, ep: i32| grab_episode_list(title, &show, GrabFor::Episode(ep), false);
         assert_eq!(
-            one("[SakuraCircle] Saimin Seishidou - 05-06 (DVD 720x480)", 5),
+            one("[Group] Saimin Seishidou - 05-06 (DVD 720x480)", 5),
             vec![5, 6]
         );
         assert_eq!(
@@ -1335,7 +1339,7 @@ mod tests {
         );
         assert_eq!(
             one(
-                "[SubsPlease] RWBY - Hyousetsu Teikoku - 02 (720p) [4A0FE134].mkv",
+                "[Group] RWBY - Hyousetsu Teikoku - 02 (720p) [4A0FE134].mkv",
                 2
             ),
             vec![2]
@@ -1343,10 +1347,7 @@ mod tests {
         // A run wider than one file, or one without the requested
         // episode, is not this grab's.
         assert_eq!(
-            one(
-                "[SubsPlease] RWBY - Hyousetsu Teikoku (01-12) (720p) [Batch]",
-                4
-            ),
+            one("[Group] RWBY - Hyousetsu Teikoku (01-12) (720p) [Batch]", 4),
             vec![4]
         );
         assert_eq!(one("Show - 01-12 [BD]", 4), vec![4]);
@@ -1371,11 +1372,12 @@ mod tests {
             ),
             (1..=24).collect::<Vec<i32>>()
         );
-        // An absolute weekly found for a relative target records it.
+        // An absolute weekly found for a relative target records it
+        // (SubsPlease numbers Jujutsu Kaisen on from its first season).
         let jjk = series("Jujutsu Kaisen", 47, Some(23));
         assert_eq!(
             grab_episode_list(
-                "[SubsPlease] Jujutsu Kaisen - 56 (1080p)",
+                "[SubsPlease] Jujutsu Kaisen - 56 (1080p) [0F106B43].mkv",
                 &jjk,
                 GrabFor::Episode(9),
                 false
@@ -1424,7 +1426,7 @@ mod tests {
         // A garbage count is cut to the cap rather than dropped.
         assert_eq!(
             grab_episode_list(
-                "[Vodes] Some Series (BDRip)",
+                "[Group] Some Series (BDRip)",
                 &series("Some Series", 0, Some(100_000)),
                 GrabFor::Whole,
                 true
@@ -1435,7 +1437,7 @@ mod tests {
         // episode 1.
         assert!(
             grab_episode_list(
-                "[Vodes] Some Movie (BDRip)",
+                "[Group] Some Movie (BDRip)",
                 &series("Some Movie", 0, Some(12)),
                 GrabFor::Whole,
                 false
@@ -1444,7 +1446,7 @@ mod tests {
         );
         assert_eq!(
             grab_episode_list(
-                "[Vodes] Some Movie (BDRip)",
+                "[Group] Some Movie (BDRip)",
                 &series("Some Movie", 0, Some(1)),
                 GrabFor::Whole,
                 false
@@ -1460,7 +1462,7 @@ mod tests {
         let kaiju = series("Kaiju No. 8", 0, Some(12));
         assert_eq!(
             grab_episode_list(
-                "[SubsPlease] Kaiju No. 8 - 09 (1080p)",
+                "[Group] Kaiju No. 8 - 09 (1080p)",
                 &kaiju,
                 GrabFor::Episode(9),
                 false

@@ -693,7 +693,7 @@ mod tests {
         id
     }
 
-    const GRISAIA: &str = "[Xonline] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv";
+    const GRISAIA: &str = "[Group] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv";
 
     #[tokio::test]
     async fn assess_grab_falls_back_to_series_titles_when_no_cache_and_stamps_once() {
@@ -705,7 +705,7 @@ mod tests {
             "Kowaremono: Risa THE ANIMATION",
         )
         .await;
-        let id = grabbed_torrents::record_grab(&db, "abcd", "[Xonline] Grisaia", sid, &[1], false)
+        let id = grabbed_torrents::record_grab(&db, "abcd", "[Group] Grisaia", sid, &[1], false)
             .await
             .unwrap()
             .unwrap();
@@ -735,11 +735,11 @@ mod tests {
         assert_eq!(n, 1);
 
         let legit = vec![
-            "[H-Enc] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv"
+            "[Group] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv"
                 .to_string(),
         ];
         let id2 =
-            grabbed_torrents::record_grab(&db, "ef01", "[H-Enc] Kowaremono", sid, &[1], false)
+            grabbed_torrents::record_grab(&db, "ef01", "[Group] Kowaremono", sid, &[1], false)
                 .await
                 .unwrap()
                 .unwrap();
@@ -767,7 +767,7 @@ mod tests {
             "Kowaremono: Risa THE ANIMATION",
         )
         .await;
-        let old = grabbed_torrents::record_grab(&db, "feed", "[Xonline] Grisaia", sid, &[1], false)
+        let old = grabbed_torrents::record_grab(&db, "feed", "[Group] Grisaia", sid, &[1], false)
             .await
             .unwrap()
             .unwrap();
@@ -779,11 +779,10 @@ mod tests {
         grabbed_torrents::mark_failed_by_hash_with_reason(&db, "feed", "misgrab")
             .await
             .unwrap();
-        let fresh =
-            grabbed_torrents::record_grab(&db, "feed", "[Xonline] Grisaia", sid, &[1], false)
-                .await
-                .unwrap()
-                .unwrap();
+        let fresh = grabbed_torrents::record_grab(&db, "feed", "[Group] Grisaia", sid, &[1], false)
+            .await
+            .unwrap()
+            .unwrap();
         let grab = grabbed_torrents::get_by_id(&db, fresh)
             .await
             .unwrap()
@@ -933,8 +932,8 @@ mod tests {
     }
 
     const GRISAIA_FILES: &[&str] = &[
-        "[Xonline] Grisaia Phantom Trigger The Animation/[Xonline] Grisaia Phantom Trigger The Animation - 01 (BD 1920p x.264-10Bit Flac) [2E112DAF].mkv",
-        "[Xonline] Grisaia Phantom Trigger The Animation/[Xonline] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv",
+        "[Group] Grisaia Phantom Trigger The Animation/[Group] Grisaia Phantom Trigger The Animation - 01 (BD 1920p x.264-10Bit Flac) [2E112DAF].mkv",
+        "[Group] Grisaia Phantom Trigger The Animation/[Group] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv",
     ];
     const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -967,9 +966,9 @@ mod tests {
             "Kowaremono: Risa THE ANIMATION",
         )
         .await;
-        let id = seed_grab(&db, sid, "[H-Enc] Kowaremono Risa", 60).await;
+        let id = seed_grab(&db, sid, "[Group] Kowaremono Risa", 60).await;
         let client = Arc::new(FakeClient::with_files(&[
-            "[H-Enc] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv",
+            "[Group] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv",
         ]));
         let state = state_with(db.clone(), client.clone()).await;
         let summary = sweep_once_with(&state, false).await.unwrap();
@@ -998,7 +997,7 @@ mod tests {
         let id = seed_grab(
             &db,
             sid,
-            "[Xonline] Grisaia Phantom Trigger The Animation",
+            "[Group] Grisaia Phantom Trigger The Animation",
             60,
         )
         .await;
@@ -1007,7 +1006,7 @@ mod tests {
             sid,
             1,
             &crate::services::source::ClassificationResult::unknown(),
-            "[Xonline] Grisaia Phantom Trigger The Animation",
+            "[Group] Grisaia Phantom Trigger The Animation",
             "Xonline",
             0,
             false,
@@ -1039,7 +1038,7 @@ mod tests {
                 &db,
                 sid,
                 "",
-                "[Xonline] Grisaia Phantom Trigger The Animation"
+                "[Group] Grisaia Phantom Trigger The Animation"
             )
             .await,
             "title is blocklisted for the series too"
@@ -1090,7 +1089,7 @@ mod tests {
         seed_grab(
             &db,
             sid,
-            "[Xonline] Grisaia Phantom Trigger The Animation",
+            "[Group] Grisaia Phantom Trigger The Animation",
             60,
         )
         .await;
@@ -1120,7 +1119,7 @@ mod tests {
         let id = seed_grab(
             &db,
             sid,
-            "[Xonline] Grisaia Phantom Trigger The Animation",
+            "[Group] Grisaia Phantom Trigger The Animation",
             60,
         )
         .await;
@@ -1154,7 +1153,7 @@ mod tests {
         let id = seed_grab(
             &db,
             sid,
-            "[Xonline] Grisaia Phantom Trigger The Animation",
+            "[Group] Grisaia Phantom Trigger The Animation",
             60,
         )
         .await;
@@ -1199,7 +1198,7 @@ mod tests {
             "Kowaremono: Risa THE ANIMATION",
         )
         .await;
-        let title = "[Xonline] Grisaia Phantom Trigger The Animation";
+        let title = "[Group] Grisaia Phantom Trigger The Animation";
         let id = seed_grab(&db, sid, title, 300).await;
         grabbed_torrents::set_download_client(&db, id, Some(1))
             .await
@@ -1268,7 +1267,7 @@ mod tests {
             "Kowaremono: Risa THE ANIMATION",
         )
         .await;
-        let title = "[Xonline] Grisaia Phantom Trigger The Animation";
+        let title = "[Group] Grisaia Phantom Trigger The Animation";
         let id = seed_grab(&db, sid, title, MIN_AGE_SECS + 5).await;
         grabbed_torrents::set_download_client(&db, id, Some(1))
             .await
@@ -1303,7 +1302,7 @@ mod tests {
         )
         .await;
         let sibling = seed(&db, 21522, "Kowaremono II", "Kowaremono II").await;
-        let title = "[Xonline] Grisaia Phantom Trigger The Animation";
+        let title = "[Group] Grisaia Phantom Trigger The Animation";
         let id = seed_grab(&db, sid, title, 60).await;
         grabbed_torrents::record_grab_series_routes(
             &db,
@@ -1397,7 +1396,7 @@ mod tests {
             "Kowaremono: Risa THE ANIMATION",
         )
         .await;
-        let id = seed_grab(&db, sid, "[Xonline] Grisaia", 60).await;
+        let id = seed_grab(&db, sid, "[Group] Grisaia", 60).await;
         let mut client = FakeClient::with_files(GRISAIA_FILES);
         client.protocol = "usenet";
         let client = Arc::new(client);

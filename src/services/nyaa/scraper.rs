@@ -1273,7 +1273,7 @@ mod tests {
     #[test]
     fn classify_search_result_subsplease_1080p_webdl_from_filename_tokens() {
         // SubsPlease's name says no source; the group map fills it in later.
-        let c = classify_search_result("[SubsPlease] Frieren - 01 (1080p) [A1B2C3D4].mkv");
+        let c = classify_search_result("[SubsPlease] Kanata kara - 04 (1080p) [89D32FDE].mkv");
         assert_eq!(c.group, "SubsPlease");
         assert_eq!(c.resolution, "1080");
         assert!(c.source.is_empty() || c.source == "Web");
@@ -1283,7 +1283,7 @@ mod tests {
     fn classify_search_result_bdmv_label_matches_grab_path() {
         // The label `ClassificationResult::label()` gives the grab.
         let c =
-            classify_search_result("[smol] Monogatari S1 (BDMV 1080p x264 FLAC) [f00ba211].mkv");
+            classify_search_result("[Group] Monogatari S1 (BDMV 1080p x264 FLAC) [f00ba211].mkv");
         assert_eq!(c.resolution, "1080");
         assert_eq!(c.source, "BluRay");
         assert!(c.is_bdmv);
@@ -1292,7 +1292,7 @@ mod tests {
 
     #[test]
     fn classify_search_result_remux_gets_suffix() {
-        let c = classify_search_result("[Tenrai-Sensei] Frieren - 01 (BD Remux 1080p).mkv");
+        let c = classify_search_result("[Group] Frieren - 01 (BD Remux 1080p).mkv");
         assert_eq!(c.source, "BluRay");
         assert!(c.is_remux);
         assert_eq!(c.quality_label, "BD-1080p Remux");
@@ -1336,7 +1336,7 @@ mod tests {
 
         let mut results = vec![SearchResult {
             match_provenance: None,
-            title: "[SubsPlease] Show - 01 (1080p) [abc].mkv".to_string(),
+            title: "Show - 01 (1080p).mkv".to_string(),
             link: String::new(),
             magnet: String::new(),
             torrent: String::new(),
@@ -1377,7 +1377,7 @@ mod tests {
 
         let mut results = vec![SearchResult {
             match_provenance: None,
-            title: "[SubsPlease] Show - 01 (BD 1080p) [abc].mkv".to_string(),
+            title: "Show - 01 (BD 1080p).mkv".to_string(),
             link: String::new(),
             magnet: String::new(),
             torrent: String::new(),

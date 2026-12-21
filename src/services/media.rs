@@ -1024,8 +1024,10 @@ mod tests {
         assert_eq!(EntryShape::of("SPECIAL", None), Episodic);
     }
 
-    // Fixtures are real file names from a library, kept verbatim as ground
-    // truth. Don't replace them with invented names.
+    // Fixtures are real file names, from a library or the corpora under
+    // `tests/fixtures/`, kept verbatim as ground truth. Where only a token
+    // matters the name has a placeholder group (`[Group]`). Don't invent
+    // a real group's naming.
 
     fn parse(name: &str) -> Option<(Option<i32>, i32)> {
         parse_episode_number(&name.to_lowercase())
@@ -1050,10 +1052,7 @@ mod tests {
     fn sxxexx_with_v2_suffix_after_episode() {
         // The `v2` after `S02E10` must not change the episode.
         assert_eq!(parse("[Judas] Frieren - S02E10v2.mkv"), Some((Some(2), 10)));
-        assert_eq!(
-            parse("[Judas] Fire Force - S03E18v2.mkv"),
-            Some((Some(3), 18))
-        );
+        assert_eq!(parse("[Judas] Overlord - S04E09v2.mkv"), Some((Some(4), 9)));
         assert_eq!(
             parse("JUJUTSU.KAISEN.S03E03.v2.1080p.CR.WEBRip.DUAL.AUDIO.AV1-Sokudo.mkv"),
             Some((Some(3), 3))
@@ -1062,7 +1061,7 @@ mod tests {
 
     #[test]
     fn sxxexx_minimal_bracketed_group() {
-        assert_eq!(parse("[Judas] Kaya-chan - S01E01.mkv"), Some((Some(1), 1)));
+        assert_eq!(parse("[Judas] Kaiki-gumi - S01E01.mkv"), Some((Some(1), 1)));
     }
 
     #[test]
@@ -1079,16 +1078,20 @@ mod tests {
     #[test]
     fn sxxexx_space_separated_with_quality_bracket() {
         assert_eq!(
-            parse("Jujutsu Kaisen - S02E10 (BD 1080p HEVC) [Vodes].mkv"),
-            Some((Some(2), 10))
+            parse("Ping Pong the Animation - S01E10 (BD 1080p HEVC) [Vodes].mkv"),
+            Some((Some(1), 10))
         );
         assert_eq!(
-            parse("[LostYears] Vinland Saga - S02E12 (WEB 1080p HEVC E-AC-3 AAC) [B413DFCD].mkv"),
-            Some((Some(2), 12))
+            parse(
+                "[LostYears] The Apothecary Diaries - S01E23 (WEB 1080p x264 E-AC-3 AAC) [CE73DF5A].mkv"
+            ),
+            Some((Some(1), 23))
         );
         assert_eq!(
-            parse("[LostYears] Vinland Saga - S02E13 (WEB 1080p HEVC AAC) [A6F924F6].mkv"),
-            Some((Some(2), 13))
+            parse(
+                "[LostYears] A Condition Called Love - S01E02 (WEB 1080p Hi10P AAC) [6C1D6187].mkv"
+            ),
+            Some((Some(1), 2))
         );
     }
 
@@ -1101,7 +1104,7 @@ mod tests {
             Some((None, 10))
         );
         assert_eq!(
-            parse("[Salieri] Jujutsu Kaisen S2 - 06 (1080p) (HDR) [Dual Audio].mkv"),
+            parse("[Salieri] Mob Psycho 100 - S3 - 06 (1080p) (HDR) [Dual Audio].mkv"),
             Some((None, 6))
         );
         assert_eq!(
@@ -1116,14 +1119,14 @@ mod tests {
 
     #[test]
     fn dash_ep_with_square_quality_bracket() {
-        // sam / notFoxtrot use `[BD 1080p FLAC]` instead of `(...)`.
+        // sam / SallySubs use `[BD 1080p FLAC]` instead of `(...)`.
         assert_eq!(
-            parse("[sam] Vinland Saga - 04 [BD 1080p FLAC] [22FE1988].mkv"),
-            Some((None, 4))
+            parse("[sam] Hunter x Hunter (2011) - 059 [BD 1080p FLAC] [F6240800].mkv"),
+            Some((None, 59))
         );
         assert_eq!(
-            parse("[notFoxtrot] Vinland Saga - 05 [BD 1080p FLAC] [7F2FF84F].mkv"),
-            Some((None, 5))
+            parse("[SallySubs] Heavy Object - 22 [BD 1080p FLAC] [C5E9E017].mkv"),
+            Some((None, 22))
         );
     }
 
@@ -1131,8 +1134,8 @@ mod tests {
     fn dash_ep_with_end_marker_after_number() {
         // NanakoRaws appends ` END` to the final episode of a season.
         assert_eq!(
-            parse("[NanakoRaws] Jujutsu Kaisen S2 - 23 END (1080p).mkv"),
-            Some((None, 23))
+            parse("[NanakoRaws] Maou Gakuin no Futekigousha II - 12 END (1080p).mkv"),
+            Some((None, 12))
         );
     }
 
@@ -1140,7 +1143,7 @@ mod tests {
     fn dash_ep_with_v2_suffix_glued_to_number() {
         // ` - 16v2 `: the version suffix is not part of the number.
         assert_eq!(
-            parse("[NanakoRaws] Jujutsu Kaisen S2 - 16v2 (1080p).mkv"),
+            parse("[NanakoRaws] Rurouni Kenshin (2023) - 16v2 (1080p).mkv"),
             Some((None, 16))
         );
     }
@@ -1170,15 +1173,15 @@ mod tests {
         // the SxxExx tag wins over a bare number in the subtitle.
         assert_eq!(
             parse(
-                "[smol] Monogatari - S07E05 - Owarimonogatari (BD 1080p HEVC Opus) [A89E97DA].mkv"
+                "[shroudyrowdy] Witch Hat Atelier - S01E04 - Meetings in Kalhn (BD 1080p HEVC Opus) [032C6545].mkv"
             ),
-            Some((Some(7), 5))
+            Some((Some(1), 4))
         );
         assert_eq!(
             parse(
-                "[smol] Monogatari - S07E14 - Owarimonogatari Second Season (Ge) (BD 1080p HEVC Opus) [EBAB5DDD].mkv"
+                "[smol] Masamune-kun no Revenge - S00E01 - 13 (OVA) (BD 1080p HEVC Opus) [DF02B841].mkv"
             ),
-            Some((Some(7), 14))
+            Some((Some(0), 1))
         );
     }
 
@@ -1197,7 +1200,7 @@ mod tests {
         // Without the guard, ` 1 [` would read as episode 1 and replace the
         // real one on import.
         assert_eq!(
-            parse("[notFoxtrot] Vinland Saga - NCED 1 [BD 1080p FLAC] [CC708A2C].mkv"),
+            parse("[SallySubs] Heavy Object - NCED 1 [BD 1080p FLAC] [0E18F661].mkv"),
             None
         );
     }
@@ -1205,7 +1208,7 @@ mod tests {
     #[test]
     fn ncop_non_episode_returns_none() {
         assert_eq!(
-            parse("[notFoxtrot] Vinland Saga - NCOP 1 [BD 1080p FLAC] [300FAD69].mkv"),
+            parse("[SallySubs] Heavy Object - NCOP 1 [BD 1080p FLAC] [6A2E6817].mkv"),
             None
         );
     }
@@ -1217,7 +1220,7 @@ mod tests {
         // A single OVA file with no episode number.
         assert_eq!(
             parse(
-                "[WBDP] Yahari Ore no Seishun Love Comedy wa Machigatteiru Zoku OVA [BD][1080p-AAC] [93937CE2].mkv"
+                "[Beatrice-Raws] Yahari Ore no Seishun LoveCome wa Machigatte Iru. Zoku OVA [BDRip 1920x1080 HEVC TrueHD].mkv"
             ),
             None
         );
@@ -1250,17 +1253,23 @@ mod tests {
     fn ova_numbered_after_dash_resolves_to_episode() {
         // Multi-episode OVA releases with an explicit `OVA NN`: each file
         // must keep its own number, not collapse onto episode 1.
-        assert_eq!(parse("[Judas] JoJo 1993 - OVA 01.mkv"), Some((None, 1)));
-        assert_eq!(parse("[Judas] JoJo 2000 - OVA 01.mkv"), Some((None, 1)));
+        assert_eq!(
+            parse("[BlurayDesuYo] Kekkai Sensen - OVA 01 (1024x576 10bit AAC) [AB08C5BC].mkv"),
+            Some((None, 1))
+        );
+        assert_eq!(
+            parse("[SubsPlease] Yuukoku no Moriarty - OVA2 (1080p) [ED12C76F].mkv"),
+            Some((None, 2))
+        );
     }
 
     #[test]
     fn bare_ova_with_no_trailing_digit_returns_none() {
-        // Single-OVA entries (Nichijou no 0) name a bare `OVA` with no
-        // digit: no episode.
-        assert_eq!(parse("[Judas] Nichijou - OVA.mkv"), None);
+        // Single-OVA entries name a bare `OVA` with no digit: no episode,
+        // and the `100` of Mob Psycho 100 is the title's.
+        assert_eq!(parse("[Judas] Mob Psycho 100 - OVA.mkv"), None);
         assert_eq!(
-            parse("[Polarwindz] High School of the Dead - OVA (BD 1080p HEVC Dual Audio).mkv"),
+            parse("[YuushaNi] Love Live! - OVA (BD AV1 1920x1080 OPUS).mkv"),
             None
         );
     }
@@ -1271,9 +1280,9 @@ mod tests {
         // `OVA` in the subtitle is no marker.
         assert_eq!(
             parse(
-                "[Sokudo] Boku no Hero Academia - S00E09 OVA Make It Do-or-Die Survival Training Part 2 [1080p AV1][dual audio].mkv"
+                "[Metal] Otoboku Maidens are Falling for Me! - S00E01 OVA (DVDRip 852x480 HEVC AC3).mkv"
             ),
-            Some((Some(0), 9))
+            Some((Some(0), 1))
         );
     }
 
@@ -1284,7 +1293,7 @@ mod tests {
         // `<title> N - OVA - <subtitle>.mkv`: the `N` is a season label
         // (Chihayafuru 2), not episode 2.
         assert_eq!(
-            parse("[Judas] CHIHAYAFURU 2 - OVA - Waga Miyo ni Furu Nagame Shima ni.mkv"),
+            parse("[FAV] Chihayafuru 2 - OVA [BD 540p x264 AAC] [B49BB826].mkv"),
             None
         );
     }
@@ -1329,8 +1338,8 @@ mod tests {
 
     #[test]
     fn s03sp_special_marker_returns_none() {
-        // `S03SP01` is a special: never mapped to a numbered slot.
-        assert_eq!(parse("[Judas] CHIHAYAFURU - S03SP01.mkv"), None);
+        // `S01SP01` is a special: never mapped to a numbered slot.
+        assert_eq!(parse("[Judas] Seitsu - S01SP01.mkv"), None);
     }
 
     // ── Underscore-delimited filenames (normalization) ───────────────
@@ -1339,7 +1348,7 @@ mod tests {
     fn underscore_delimited_dash_ep_normalizes_to_space() {
         // `_-_02_-_` reads as ` - 02 - `.
         assert_eq!(
-            parse("[HGS-Renc]_Crusher_Joe_-_02_-_The_Ice_Prison_[BD1080][HEVC].mkv"),
+            parse("[DeadFish]_Steins;Gate_0_-_02_[720p][AAC].mp4"),
             Some((None, 2))
         );
     }
@@ -1529,7 +1538,7 @@ mod tests {
         );
         // No WEB token in the filename → source stays blank.
         assert_eq!(
-            parse_quality("[subsplease] show - 01 (1080p) [abcd].mkv"),
+            parse_quality("[group] show - 01 (1080p) [abcd].mkv"),
             "1080p"
         );
         // A bare `WEB` token reads as WEB.
@@ -1580,7 +1589,7 @@ mod tests {
             Some((None, 3))
         );
         assert_eq!(
-            parse("[HGS-Renc]_Ed_Edd_n_Eddy_-_01_[BD1080].mkv"),
+            parse("[Group]_Ed_Edd_n_Eddy_-_01_[BD1080].mkv"),
             Some((None, 1))
         );
         // A dash-less PV still gates: the keyword is past the title's
@@ -1646,18 +1655,18 @@ mod tests {
         );
         assert_eq!(parse("[Group] Show - 10.5 [1080p].mkv"), None);
         assert_eq!(parse("Show.S01E07.5.1080p.mkv"), None);
-        assert_eq!(parse("[HGS-Renc]_Show_-_07_5_[BD1080].mkv"), None);
+        assert_eq!(parse("[Group]_Show_-_07_5_[BD1080].mkv"), None);
     }
 
     #[test]
     fn half_episode_guard_leaves_decimal_titles_and_audio_tokens_alone() {
         assert_eq!(
-            parse("[SubsPlease] 2.5 Jigen no Ririsa - 03 (1080p) [ABCD1234].mkv"),
-            Some((None, 3))
+            parse("[Ohys-Raws] 2.5 Jigen no Ririsa - 01 (AT-X 1280x720 x264 AAC).mp4"),
+            Some((None, 1))
         );
         assert_eq!(
-            parse("[SubsPlease] 2.5-jigen no Ririsa - 03 (1080p) [ABCD1234].mkv"),
-            Some((None, 3))
+            parse("[SubsPlease] 2.5-jigen no Ririsa - 12 (1080p) [08505FFF].mkv"),
+            Some((None, 12))
         );
         // `5.1` audio after an SxxExx tag is not a half-episode.
         assert_eq!(parse("Show.S01E07.DDP5.1.1080p.mkv"), Some((Some(1), 7)));
@@ -1671,7 +1680,7 @@ mod tests {
         assert_eq!(v("show - 05v2 [1080p].mkv"), Some(2));
         assert_eq!(v("show - 05 (v2) [1080p].mkv"), Some(2));
         assert_eq!(v("show - 05 [v3].mkv"), Some(3));
-        assert_eq!(v("[som] dragon.ball.001.v2.dvd.480p.mkv"), Some(2));
+        assert_eq!(v("[group] dragon.ball.001.v2.dvd.480p.mkv"), Some(2));
         assert_eq!(v("show.s02e10v2.1080p.mkv"), Some(2));
         assert_eq!(
             v("[group] hunter x hunter (2011) - 148v2 [1080p].mkv"),
@@ -1680,7 +1689,7 @@ mod tests {
         assert_eq!(v("show - 05 [1080p].mkv"), None);
         // Codec / audio tokens never read as a version.
         assert_eq!(
-            v("[anime land] kimetsu no yaiba movie (bdrip 1080p av1 eac3).mkv"),
+            v("[group] kimetsu no yaiba movie (bdrip 1080p av1 eac3).mkv"),
             None
         );
         assert_eq!(v("show - 05 [1080p][hevc].mkv"), None);
@@ -1694,9 +1703,9 @@ mod tests {
             version: 1,
             repack: false,
         };
-        assert_eq!(r("[SubsPlease] Show - 05 (1080p) [ABCD1234].mkv"), plain);
+        assert_eq!(r("[Group] Show - 05 (1080p) [ABCD1234].mkv"), plain);
         assert_eq!(
-            r("[SubsPlease] Show - 05v2 (1080p) [ABCD1234].mkv"),
+            r("[Group] Show - 05v2 (1080p) [ABCD1234].mkv"),
             ReleaseRevision {
                 version: 2,
                 repack: false
@@ -1774,10 +1783,7 @@ mod tests {
             Some(false)
         );
         // A bracketed `SP` is a subtitle-track tag, not a special.
-        assert_eq!(
-            special_of("[Erai-raws] Show - 01 [1080p][SP].mkv"),
-            Some(false)
-        );
+        assert_eq!(special_of("[Group] Show - 01 [1080p][SP].mkv"), Some(false));
         assert_eq!(
             special_of("[Group] Show - 07 (1080p) (SP).mkv"),
             Some(false)
@@ -1955,7 +1961,7 @@ mod tests {
         );
         assert_eq!(span("Show Part 2 - 05 Title.mkv"), Some((None, 5, 5)));
         assert_eq!(
-            span("[Anime Time] Attack on Titan OAD - 01 The Title.mkv"),
+            span("[Group] Attack on Titan OAD - 01 The Title.mkv"),
             Some((None, 1, 1))
         );
         assert_eq!(span("Show S2 - 05 PROPER.mkv"), Some((None, 5, 5)));
@@ -2012,7 +2018,7 @@ mod tests {
             Some((None, 5, 6))
         );
         assert_eq!(
-            span("[SakuraCircle] Saimin Seishidou - 05-06 (DVD 720x480 h264 AAC) [ABCD1234].mkv"),
+            span("[Group] Saimin Seishidou - 05-06 (DVD 720x480 h264 AAC) [ABCD1234].mkv"),
             Some((None, 5, 6))
         );
         assert_eq!(
@@ -2051,7 +2057,7 @@ mod tests {
     #[test]
     fn span_single_files_are_unchanged() {
         assert_eq!(
-            span("[SubsPlease] Title - 05 (1080p) [ABCD1234].mkv"),
+            span("[Group] Title - 05 (1080p) [ABCD1234].mkv"),
             Some((None, 5, 5))
         );
         assert_eq!(span("Title.S01E06.1080p.mkv"), Some((Some(1), 6, 6)));

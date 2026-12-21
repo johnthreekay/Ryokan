@@ -3982,7 +3982,7 @@ fn split_part() -> SequelShape {
     SequelShape {
         name: "Steel Ball Run",
         format: "ONA",
-        title_prefix: "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run",
+        title_prefix: "[Group] JoJo no Kimyou na Bouken: Steel Ball Run",
         offset_source: "split",
         video: None,
         title: None,
@@ -4050,7 +4050,7 @@ async fn run_once_never_claims_a_stray_file_by_its_raw_number_under_a_split() {
     // claim it over the real E01.
     let (state, names, e01) = import_numbered_file(
         SequelShape {
-            stray: Some("[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 02 (1080p).mkv"),
+            stray: Some("[Group] JoJo no Kimyou na Bouken: Steel Ball Run - 02 (1080p).mkv"),
             ..split_part()
         },
         1,
@@ -4079,7 +4079,7 @@ async fn run_once_reads_a_raw_list_of_a_split_part_by_its_raw_numbers_only() {
     // reads as episode 3, also in the list, and must not be claimed.
     let (state, names, _) = import_numbered_file(
         SequelShape {
-            stray: Some("[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 04 (1080p).mkv"),
+            stray: Some("[Group] JoJo no Kimyou na Bouken: Steel Ball Run - 04 (1080p).mkv"),
             ..split_part()
         },
         1,
@@ -4216,7 +4216,7 @@ async fn run_once_reads_a_lone_unnumbered_file_by_the_claim_rule_under_either() 
         SequelShape {
             name: "Long Sequel",
             format: "TV",
-            title_prefix: "[SubsPlease] Long Sequel",
+            title_prefix: "[Group] Long Sequel",
             offset_source: "walk",
             video: Some("Long Sequel.mkv"),
             title: None,

@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_franchise_name_does_not_name_a_later_entry() {
-        // The 2012 series' files must not name Steel Ball Run through the
+        // Other JoJo entries' files must not name Steel Ball Run through the
         // franchise head. AniList 210482's titles and synonyms, and its
         // relations' titles (the 1st STAGE and the manga) as siblings.
         let own = strs(&[
@@ -680,16 +680,19 @@ mod tests {
                 franchise: None,
             })
         };
-        let rh =
-            ["[RH] JoJo no Kimyou na Bouken - 01 (JoJo's Bizarre Adventure) [BDRip] [1080p].mkv"];
-        let windstorm = ["[Windstorm] JoJo's Bizarre Adventure - S01E01 (BD 1080p HEVC).mkv"];
-        for files in [&rh[..], &windstorm[..]] {
+        // The 1993 OVA's file, named by the head alone, and the 2012
+        // series' by the English head.
+        let ova = ["[Mangamannn] JoJo no Kimyou na Bouken 1 (1993-1994) [DVD R2 Remux].mkv"];
+        let tv = [
+            "[Sergio00166]  Jojo's Bizarre Adventure  S01E01  (BD 1080p AV1 OPUS) [Dual Audio] [Multi Subs].mkv",
+        ];
+        for files in [&ova[..], &tv[..]] {
             assert_eq!(judge(files, &[]).as_str(), "verified", "{files:?}");
             // Too related to condemn, no longer verified.
             assert_eq!(judge(files, &heads).as_str(), "unverifiable", "{files:?}");
         }
         let own_files = [
-            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC].mkv",
+            "[Erai-raws] JoJo no Kimyou na Bouken - Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC][MultiSub][01519664].mkv",
         ];
         assert_eq!(judge(&own_files, &heads).as_str(), "verified");
     }
@@ -699,9 +702,9 @@ mod tests {
         // Every field in brackets: the bracketed title must count for the
         // match as it does for the "claims a title" check.
         let v = run(
-            &["Tengen Toppa Gurren Lagann", "Gurren Lagann"],
+            &["Yuru Camp△ SEASON 3", "Laid-Back Camp Season 3"],
             &[],
-            &["[Nekomoe kissaten][Tengen Toppa Gurren Lagann][05][1080p][JPSC].mp4"],
+            &["[Airota][Yuru Camp Season 3][05][BDRip 1080p AVC AAC][CHS].mp4"],
             0,
         );
         assert_eq!(v.as_str(), "verified", "{v:?}");
@@ -720,7 +723,7 @@ mod tests {
         let v = run(
             KOWAREMONO,
             &[],
-            &["[Xonline][Grisaia Phantom Trigger The Animation][01][1080p].mkv"],
+            &["[DBD-Raws][Blue Archive the Animation][01][1080P][BDRip][HEVC-10bit][FLAC].mkv"],
             0,
         );
         assert_eq!(v.as_str(), "misgrab", "{v:?}");
@@ -728,7 +731,8 @@ mod tests {
 
     #[test]
     fn grisaia_pack_against_kowaremono_aliases_is_misgrab() {
-        // File 2 of a reported batch.
+        // A Grisaia Phantom Trigger pack, its files named with the words of
+        // the release's title.
         let v = run(
             KOWAREMONO,
             &[
@@ -736,8 +740,8 @@ mod tests {
                 "Kowaremono: Risa PLUS THE ANIMATION",
             ],
             &[
-                "[Xonline] Grisaia Phantom Trigger The Animation/[Xonline] Grisaia Phantom Trigger The Animation - 01 (BD 1920p x.264-10Bit Flac) [2E112DAF].mkv",
-                "[Xonline] Grisaia Phantom Trigger The Animation/[Xonline] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv",
+                "[Group] Grisaia Phantom Trigger The Animation/[Group] Grisaia Phantom Trigger The Animation - 01 (BD 1920p x.264-10Bit Flac) [2E112DAF].mkv",
+                "[Group] Grisaia Phantom Trigger The Animation/[Group] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv",
             ],
             0,
         );
@@ -753,7 +757,7 @@ mod tests {
             KOWAREMONO,
             &[],
             &[
-                "[H-Enc] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01 (BDRip 1080p HEVC AAC).mkv",
+                "[Group] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01 (BDRip 1080p HEVC AAC).mkv",
             ],
             0,
         );
@@ -788,7 +792,7 @@ mod tests {
         let v = run(
             bleach,
             &[],
-            &["[NC-Raws] 死神 千年血战篇 - 01 (B-Global 3840x2160 HEVC AAC MKV) [9C7F9E70].mkv"],
+            &["[Group] 死神 千年血战篇 - 01 (B-Global 3840x2160 HEVC AAC MKV) [9C7F9E70].mkv"],
             0,
         );
         assert!(matches!(v, Verdict::Unverifiable { .. }), "{v:?}");
@@ -797,7 +801,7 @@ mod tests {
             bleach,
             &[],
             &[
-                "[NC-Raws] 死神 千年血战篇 / Bleach - Sennen Kessen-hen - 01 (B-Global 3840x2160 HEVC AAC MKV).mkv",
+                "[Group] 死神 千年血战篇 / Bleach - Sennen Kessen-hen - 01 (B-Global 3840x2160 HEVC AAC MKV).mkv",
             ],
             0,
         );
@@ -868,7 +872,7 @@ mod tests {
         let v = run(
             &["JoJo's Bizarre Adventure: Stardust Crusaders"],
             &["JoJo's Bizarre Adventure: Stardust Crusaders - Egypt-hen"],
-            &["[HorribleSubs] JoJo Stardust - 01 [720p].mkv"],
+            &["[Group] JoJo Stardust - 01 [720p].mkv"],
             0,
         );
         assert_eq!(
@@ -915,9 +919,9 @@ mod tests {
         // A range in the episode slot is structural, not a title word, in
         // both the dash and the SxxExx shapes.
         let v = run(
-            &["Saimin Seishidou"],
+            &["Magi: Sinbad no Bouken"],
             &[],
-            &["[SakuraCircle] Saimin Seishidou - 05-06 (OVA催眠性指導 # 5 - 6).mkv"],
+            &["[Cleo]Magi_Sinbad_no_Bouken_-_12-13_(Dual Audio_10bit_1080p_x265).mkv"],
             0,
         );
         assert!(matches!(v, Verdict::Verified { .. }), "{v:?}");
@@ -952,7 +956,7 @@ mod tests {
     #[test]
     fn content_tokens_strip_episode_resolution_codec_and_crc() {
         let normalized = normalize_path(
-            "[Xonline] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv",
+            "[Group] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv",
         );
         let tokens = content_tokens(&normalized);
         let mut got: Vec<&str> = tokens.iter().map(|s| s.as_str()).collect();
@@ -1109,13 +1113,13 @@ mod tests {
         fn a_grab_whose_files_are_another_entrys_is_no_longer_verified() {
             let own = ["Jujutsu Kaisen"];
             let files = [
-                "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p).mkv",
-                "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 07 (1080p).mkv",
+                "[G] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p).mkv",
+                "[G] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 07 (1080p).mkv",
             ];
             assert_eq!(judge(&own, &files, None).as_str(), "verified");
             assert_eq!(judge(&own, &files, Some(&jjk())).as_str(), "unverifiable");
             // One file of the series' own keeps the grab verified.
-            let mixed = [files[0], "[SubsPlease] Jujutsu Kaisen - 06 (1080p).mkv"];
+            let mixed = [files[0], "[G] Jujutsu Kaisen - 06 (1080p).mkv"];
             assert_eq!(judge(&own, &mixed, Some(&jjk())).as_str(), "verified");
         }
 

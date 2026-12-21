@@ -1772,7 +1772,7 @@ mod tests {
             .await
             .unwrap();
 
-        let bd = "[Kagura] Show - 01 (BD 1080p FLAC) [ABCDEF01].mkv";
+        let bd = "[G] Show - 01 (BD 1080p FLAC) [ABCDEF01].mkv";
         let mut g = group(
             vec![candidate(&f.src, &format!("Show/{bd}"), Some(1))],
             entry(100, "Show"),

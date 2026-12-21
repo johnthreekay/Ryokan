@@ -356,8 +356,8 @@ mod tests {
 
     #[test]
     fn v2_release_outscores_the_plain_one_unless_revisions_are_not_preferred() {
-        let plain = result(20, "[SubsPlease] Show - 05 (1080p) [ABCD1234].mkv");
-        let v2 = result(20, "[SubsPlease] Show - 05v2 (1080p) [ABCD1234].mkv");
+        let plain = result(20, "[Group] Show - 05 (1080p) [ABCD1234].mkv");
+        let v2 = result(20, "[Group] Show - 05v2 (1080p) [ABCD1234].mkv");
         let opts = SearchOptions::default();
         let (plain_score, _) = score_result_with_breakdown(&plain, &opts, true);
         let (v2_score, parts) = score_result_with_breakdown(&v2, &opts, true);
@@ -427,9 +427,9 @@ mod tests {
     fn every_spelling_of_dual_audio_gets_the_audio_line() {
         // `Dual-Audio` was once missed.
         for title in [
-            "[Arid] Show [Dual Audio][BDRip 1280x720 x264 FLAC]",
-            "[Arid] Show [Dual.Audio][BDRip 1280x720 x264 FLAC]",
-            "[Arid] Show [Dual-Audio][BDRip 1280x720 x264 FLAC]",
+            "[Group] Show [Dual Audio][BDRip 1280x720 x264 FLAC]",
+            "[Group] Show [Dual.Audio][BDRip 1280x720 x264 FLAC]",
+            "[Group] Show [Dual-Audio][BDRip 1280x720 x264 FLAC]",
         ] {
             let r = result(20, title);
             for (prefer_subs, delta) in [(true, -15), (false, 15)] {
@@ -448,14 +448,17 @@ mod tests {
     fn breakdown_sum_equals_total_always() {
         let cases: Vec<(SearchResult, SearchOptions, bool)> = vec![
             (
-                result(150, "[SubsPlease] Frieren - 01 (1080p)"),
+                result(
+                    150,
+                    "[SubsPlease] Sora wa Akai Kawa no Hotori - 17 (1080p) [0113A1E2].mkv",
+                ),
                 opts(),
                 true,
             ),
             (result(0, "No Seeders Release"), opts(), true),
             (
                 {
-                    let mut r = result(55, "[Kaizoku] Series - Batch [1080p BluRay x265]");
+                    let mut r = result(55, "[Kaizoku] Jujutsu Kaisen Season 2 (BD 1080p)");
                     r.is_batch = true;
                     r.is_trusted = true;
                     r.size_bytes = 10 * 1024 * 1024 * 1024;
@@ -828,7 +831,10 @@ mod tests {
 
     #[test]
     fn preferred_group_rank_appears_in_detail() {
-        let mut r = result(10, "[Beatrice-Raws] Series - 01 (1080p)");
+        let mut r = result(
+            10,
+            "[Beatrice-Raws] Maomao no Hitorigoto 01 [BDRip 1920x1080 HEVC TrueHD].mkv",
+        );
         r.group = "Beatrice-Raws".to_string();
         let opts = SearchOptions {
             preferred_groups: vec!["smol".to_string(), "Beatrice-Raws".to_string()],

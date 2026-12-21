@@ -333,7 +333,7 @@ fn mob_psycho_2() -> AnimeDetail {
 
 fn mob_psycho_files(numbers: impl Iterator<Item = i32>) -> Vec<String> {
     numbers
-        .map(|n| format!("[Hall_of_C] Mob Psycho 100 - {n:02} [1080p].mkv"))
+        .map(|n| format!("[Group] Mob Psycho 100 - {n:02} [1080p].mkv"))
         .collect()
 }
 
@@ -423,7 +423,7 @@ fn detect_siblings_fallback_title_prefix_beats_strict_sequel() {
     let mut files: Vec<String> = Vec::new();
     for n in 1..=20 {
         files.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari.mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari.mkv",
             n
         ));
     }
@@ -525,13 +525,13 @@ fn detect_siblings_fallback_handles_absolute_numbered_smol_owari() {
     let mut files: Vec<String> = Vec::new();
     for n in 1..=13 {
         files.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
             n
         ));
     }
     for n in 14..=20 {
         files.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
             n
         ));
     }
@@ -645,13 +645,13 @@ fn detect_siblings_fallback_filename_subtitle_corrects_bd_split_first_ep() {
     let mut files: Vec<String> = Vec::new();
     for n in 1..=13 {
         files.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p HEVC Opus) [DEADBEEF].mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p HEVC Opus) [DEADBEEF].mkv",
             n
         ));
     }
     for n in 14..=20 {
         files.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p HEVC Opus) [DEADBEEF].mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p HEVC Opus) [DEADBEEF].mkv",
             n
         ));
     }

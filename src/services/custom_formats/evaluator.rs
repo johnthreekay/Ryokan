@@ -215,11 +215,11 @@ mod tests {
         );
         let hashes = HashSet::new();
 
-        let hit = candidate("[MTBB] Show - 01 [BD 1080p X265]", "MTBB", 0, "");
+        let hit = candidate("[GroupA] Show - 01 [BD 1080p X265]", "GroupA", 0, "");
         let cls = classification(Source::BluRay, Resolution::R1080p);
         assert!(evaluate(&cf, &ctx(&hit, &cls, &hashes)));
 
-        let miss = candidate("[Judas] Show - 01 [1080p]", "Judas", 0, "");
+        let miss = candidate("[GroupB] Show - 01 [1080p]", "GroupB", 0, "");
         assert!(!evaluate(&cf, &ctx(&miss, &cls, &hashes)));
     }
 
@@ -238,10 +238,15 @@ mod tests {
         let hashes = HashSet::new();
         let cls = classification(Source::BluRay, Resolution::R1080p);
 
-        let hit = candidate("[MTBB] Kizumonogatari - 01 (BD 1080p)", "MTBB", 0, "");
+        let hit = candidate(
+            "[MTBB] Mob Psycho 100 - 01 (BD 1080p) [56325022].mkv",
+            "MTBB",
+            0,
+            "",
+        );
         assert!(evaluate(&cf, &ctx(&hit, &cls, &hashes)));
 
-        let miss = candidate("[NoobSubs] Kizumonogatari - 01", "NoobSubs", 0, "");
+        let miss = candidate("[Group] Mob Psycho 100 - 01 (BD 1080p)", "Group", 0, "");
         assert!(!evaluate(&cf, &ctx(&miss, &cls, &hashes)));
     }
 
@@ -419,7 +424,7 @@ mod tests {
         );
         let hashes = HashSet::new();
         let cls = classification(Source::BluRay, Resolution::R1080p);
-        let hit = candidate("[MTBB] Show - 01 [BD 1080p x265]", "MTBB", 0, "");
+        let hit = candidate("[Group] Show - 01 [BD 1080p x265]", "Group", 0, "");
         assert!(evaluate(&cf, &ctx(&hit, &cls, &hashes)));
     }
 
@@ -443,7 +448,7 @@ mod tests {
         );
         let hashes = HashSet::new();
         let cls = classification(Source::Web, Resolution::R1080p);
-        let hit = candidate("[Judas] Show - 01 [HEVC]", "Judas", 0, "");
+        let hit = candidate("[Group] Show - 01 [HEVC]", "Group", 0, "");
         assert!(evaluate(&cf, &ctx(&hit, &cls, &hashes)));
     }
 
@@ -472,17 +477,17 @@ mod tests {
         let cls = classification(Source::BluRay, Resolution::R1080p);
         const GB: i64 = 1024 * 1024 * 1024;
 
-        let hit = candidate("[MTBB] Show - 01 [BD 1080p x265]", "MTBB", 12 * GB, "");
+        let hit = candidate("[GroupA] Show - 01 [BD 1080p x265]", "GroupA", 12 * GB, "");
         assert!(evaluate(&cf, &ctx(&hit, &cls, &hashes)));
 
         // Title group fails, size in range: no match.
-        let title_miss = candidate("[SubsPlease] Show - 01 (1080p)", "SubsPlease", 6 * GB, "");
+        let title_miss = candidate("[GroupB] Show - 01 (1080p)", "GroupB", 6 * GB, "");
         assert!(!evaluate(&cf, &ctx(&title_miss, &cls, &hashes)));
 
         // Size group fails, title matches: no match.
         let size_miss = candidate(
-            "[MTBB] Show - 01 [BD 1080p x265]",
-            "MTBB",
+            "[GroupA] Show - 01 [BD 1080p x265]",
+            "GroupA",
             1_200_000_000,
             "",
         );
@@ -511,7 +516,7 @@ mod tests {
         );
         let hashes = HashSet::new();
         let cls = classification(Source::Web, Resolution::R1080p);
-        let hit = candidate("[Judas] Show - 01 [HEVC]", "Judas", 0, "");
+        let hit = candidate("[Group] Show - 01 [HEVC]", "Group", 0, "");
         // Without required=true this matches (Example B); with it, no.
         assert!(!evaluate(&cf, &ctx(&hit, &cls, &hashes)));
     }
@@ -524,17 +529,17 @@ mod tests {
                 "specifications": [{
                     "implementation": "ReleaseTitleSpecification",
                     "negate": true,
-                    "fields": [{"name": "value", "value": "NoobSubs"}]
+                    "fields": [{"name": "value", "value": "GroupB"}]
                 }]
             }"#,
         );
         let hashes = HashSet::new();
         let cls = classification(Source::Web, Resolution::R1080p);
 
-        let noob = candidate("[NoobSubs] Show - 01 [8bit].mp4", "NoobSubs", 0, "");
+        let noob = candidate("[GroupB] Show - 01 [8bit].mp4", "GroupB", 0, "");
         assert!(!evaluate(&cf, &ctx(&noob, &cls, &hashes)));
 
-        let clean = candidate("[MTBB] Show - 01", "MTBB", 0, "");
+        let clean = candidate("[GroupA] Show - 01", "GroupA", 0, "");
         assert!(evaluate(&cf, &ctx(&clean, &cls, &hashes)));
     }
 
@@ -548,17 +553,17 @@ mod tests {
                     "implementation": "ReleaseTitleSpecification",
                     "negate": true,
                     "required": true,
-                    "fields": [{"name": "value", "value": "NoobSubs"}]
+                    "fields": [{"name": "value", "value": "GroupB"}]
                 }]
             }"#,
         );
         let hashes = HashSet::new();
         let cls = classification(Source::Web, Resolution::R1080p);
 
-        let clean = candidate("[MTBB] Show - 01", "MTBB", 0, "");
+        let clean = candidate("[GroupA] Show - 01", "GroupA", 0, "");
         assert!(evaluate(&cf, &ctx(&clean, &cls, &hashes)));
 
-        let noob = candidate("[NoobSubs] Show - 01", "NoobSubs", 0, "");
+        let noob = candidate("[GroupB] Show - 01", "GroupB", 0, "");
         assert!(!evaluate(&cf, &ctx(&noob, &cls, &hashes)));
     }
 
@@ -583,7 +588,7 @@ mod tests {
                     "implementation": "ReleaseTitleSpecification",
                     "negate": true,
                     "required": true,
-                    "fields": [{"name": "value", "value": "NoobSubs"}]
+                    "fields": [{"name": "value", "value": "GroupB"}]
                 }]
             }"#,
         );
@@ -593,16 +598,16 @@ mod tests {
         let hashes = HashSet::new();
         let cls = classification(Source::Web, Resolution::R1080p);
 
-        // Matches x265 and the negated NoobSubs spec.
-        let mtbb = candidate("[MTBB] Show - 01 [x265]", "MTBB", 0, "");
+        // Matches x265 and the negated GroupB spec.
+        let group_a = candidate("[GroupA] Show - 01 [x265]", "GroupA", 0, "");
         let score = total_cf_score(
             &[cf_x265.clone(), cf_anti_noob.clone()],
-            &ctx(&mtbb, &cls, &hashes),
+            &ctx(&group_a, &cls, &hashes),
         );
         assert_eq!(score, 500 + (-1000));
 
         // Matches neither.
-        let noob = candidate("[NoobSubs] Show - 01", "NoobSubs", 0, "");
+        let noob = candidate("[GroupB] Show - 01", "GroupB", 0, "");
         let score = total_cf_score(&[cf_x265, cf_anti_noob], &ctx(&noob, &cls, &hashes));
         assert_eq!(score, 0);
     }
@@ -652,7 +657,7 @@ mod tests {
             )
             .unwrap(),
         ];
-        let cand = candidate("[MTBB] Show - 01 (BD x265 FLAC)", "MTBB", 0, "");
+        let cand = candidate("[Group] Show - 01 (BD x265 FLAC)", "Group", 0, "");
         let cls = classification(Source::Unknown, Resolution::Unknown);
         let hashes = HashSet::new();
         let (total, breakdown) = total_cf_score_with_breakdown(&cfs, &ctx(&cand, &cls, &hashes));
@@ -694,7 +699,7 @@ mod tests {
 
         let mut hashes = HashSet::new();
         hashes.insert("deadbeef".to_string());
-        let cand = candidate("[MTBB] Show - 01 (BD x265 FLAC)", "MTBB", 0, "deadbeef");
+        let cand = candidate("[Group] Show - 01 (BD x265 FLAC)", "Group", 0, "deadbeef");
         let cls = classification(Source::Unknown, Resolution::Unknown);
         assert!(evaluate(&cf, &ctx(&cand, &cls, &hashes)));
         assert!(has_seadex_cf(&[cf]));
@@ -728,16 +733,21 @@ mod tests {
         let hashes = HashSet::new();
         let cls = classification(Source::Unknown, Resolution::Unknown);
 
-        let sp = candidate("[SubsPlease] ShowX - 01 (1080p).mkv", "SubsPlease", 0, "");
+        let sp = candidate(
+            "[SubsPlease] Sora wa Akai Kawa no Hotori - 17 (1080p) [0113A1E2].mkv",
+            "SubsPlease",
+            0,
+            "",
+        );
         assert!(
             !evaluate(&cf, &ctx(&sp, &cls, &hashes)),
             "SubsPlease mkv must be spared by the 8-bit mp4 penalty"
         );
 
-        let noob = candidate("[NoobSubs] ShowX - 01 (1080p 8bit).mp4", "NoobSubs", 0, "");
+        let noob = candidate("[Group] ShowX - 01 (1080p 8bit).mp4", "Group", 0, "");
         assert!(
             evaluate(&cf, &ctx(&noob, &cls, &hashes)),
-            "NoobSubs 8-bit mp4 must be caught by the penalty"
+            "an 8-bit mp4 must be caught by the penalty"
         );
 
         // A 10-bit mp4 fails the required negated 10-bit spec.

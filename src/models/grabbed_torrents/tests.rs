@@ -52,7 +52,7 @@ async fn grab_series_route_round_trip_preserves_episode_offset() {
     let grab_id = record_grab(
         &db,
         "roundtriphash0000000000000000000000000000",
-        "[smol] Monogatari S07 (Owarimonogatari) [BD 1080p]",
+        "[Group] Monogatari S07 (Owarimonogatari) [BD 1080p]",
         parent_id,
         &[],
         true,
@@ -980,7 +980,7 @@ async fn unblocking_a_hash_for_one_series_keeps_another_series_misgrab_block() {
 async fn list_misgrabs_hides_reviewed_rows_and_parses_files_sample() {
     let db = misgrab_pool().await;
     let sid = misgrab_series(&db, 21521, "Kowaremono").await;
-    let id = record_grab(&db, "dddd", "[Xonline] Grisaia", sid, &[1], false)
+    let id = record_grab(&db, "dddd", "[Group] Grisaia", sid, &[1], false)
         .await
         .unwrap()
         .unwrap();

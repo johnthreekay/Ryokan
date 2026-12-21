@@ -602,7 +602,7 @@ mod tests {
             )
             .1
         };
-        let seven = parts("[Erai-raws] Show - 07 [1080p].mkv");
+        let seven = parts("[GroupX] Show - 07 [1080p].mkv");
         let matched = seven
             .iter()
             .find(|p| p.label == "Episode number match")
@@ -611,7 +611,7 @@ mod tests {
             matched.detail.as_deref(),
             Some("release covers episode 6 (numbered 7)")
         );
-        let six = parts("[Erai-raws] Show - 06 [1080p].mkv");
+        let six = parts("[GroupX] Show - 06 [1080p].mkv");
         assert!(
             six.iter().all(|p| p.label != "Episode number match"),
             "{six:?}"
@@ -648,7 +648,7 @@ mod tests {
             .map(|p| p.label)
             .collect()
         };
-        let tagged = labels("[DKB] Show - S06E07 [1080p].mkv", sbr);
+        let tagged = labels("[Grp] Show - S06E07 [1080p].mkv", sbr);
         assert!(
             !tagged.contains(&"Season mismatch".to_string()),
             "{tagged:?}"
@@ -657,9 +657,9 @@ mod tests {
             tagged.contains(&"Episode number match".to_string()),
             "{tagged:?}"
         );
-        let other = labels("[DKB] Show - S05E07 [1080p].mkv", sbr);
+        let other = labels("[Grp] Show - S05E07 [1080p].mkv", sbr);
         assert!(other.contains(&"Season mismatch".to_string()), "{other:?}");
-        let unconfirmed = labels("[DKB] Show - S06E07 [1080p].mkv", sbr.with_tag_season(None));
+        let unconfirmed = labels("[Grp] Show - S06E07 [1080p].mkv", sbr.with_tag_season(None));
         assert!(
             unconfirmed.contains(&"Season mismatch".to_string()),
             "{unconfirmed:?}"
@@ -1139,7 +1139,7 @@ mod tests {
             )
             .1
         };
-        let kaiju = "[SubsPlease] Kaiju No. 8 - 01 (1080p) [ABCD1234].mkv";
+        let kaiju = "[GroupX] Kaiju No. 8 - 01 (1080p) [ABCD1234].mkv";
         let punctuation = parts_for(&["!!!".to_string()], kaiju);
         assert!(
             punctuation.iter().all(|p| p.label != "Title alias match"),
@@ -1153,7 +1153,7 @@ mod tests {
             other.iter().all(|p| p.label != "Title alias match"),
             "{other:?}"
         );
-        let own = parts_for(&oshi, "[SubsPlease] Oshi no Ko - 05 (1080p) [ABCD1234].mkv");
+        let own = parts_for(&oshi, "[GroupX] Oshi no Ko - 05 (1080p) [ABCD1234].mkv");
         let alias_part = own
             .iter()
             .find(|p| p.label == "Title alias match")

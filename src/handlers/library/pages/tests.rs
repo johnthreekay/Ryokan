@@ -209,7 +209,7 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
         series_id,
         13,
         &ClassificationResult::unknown(),
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         "smol",
         0,
         true,

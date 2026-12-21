@@ -1085,7 +1085,7 @@ mod tests {
         // A seasonless fansub folder plus one `S00E01` under `Specials/`:
         // the folder's season must not become 0.
         let mut special = cf(
-            "Cowboy Bebop/Specials/[Judas] Cowboy Bebop - S00E01 - Session XX.mkv",
+            "Cowboy Bebop/Specials/[Group] Cowboy Bebop - S00E01 - Session XX.mkv",
             Some("Cowboy Bebop"),
             Some(0),
             Some(1),
@@ -1094,14 +1094,14 @@ mod tests {
         special.special = true;
         let files = vec![
             cf(
-                "Cowboy Bebop/[Judas] Cowboy Bebop - 01.mkv",
+                "Cowboy Bebop/[Group] Cowboy Bebop - 01.mkv",
                 Some("Cowboy Bebop"),
                 None,
                 Some(1),
                 None,
             ),
             cf(
-                "Cowboy Bebop/[Judas] Cowboy Bebop - 02.mkv",
+                "Cowboy Bebop/[Group] Cowboy Bebop - 02.mkv",
                 Some("Cowboy Bebop"),
                 None,
                 Some(2),

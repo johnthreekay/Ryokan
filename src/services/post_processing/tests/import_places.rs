@@ -982,8 +982,8 @@ async fn mark_first_season(fx: &ImportFixture) {
 async fn a_later_seasons_files_never_land_on_a_first_seasons_episodes() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let pack = [
-        "[Judas] Show Title - S02E01.mkv",
-        "[Judas] Show Title - S02E02.mkv",
+        "[Group] Show Title - S02E01.mkv",
+        "[Group] Show Title - S02E02.mkv",
     ];
     for (hash, files, batch) in [
         ("seasontwopack", &pack[..], true),
@@ -992,7 +992,7 @@ async fn a_later_seasons_files_never_land_on_a_first_seasons_episodes() {
         let episodes: Vec<i32> = (1..=files.len() as i32).collect();
         let fx = seed_import_fixture(
             hash,
-            "[Judas] Show Title (Season 2)",
+            "[Group] Show Title (Season 2)",
             &episodes,
             batch,
             files,
@@ -1022,10 +1022,10 @@ async fn a_later_seasons_files_never_land_on_a_first_seasons_episodes() {
 #[tokio::test]
 async fn a_tag_still_counts_within_its_season_for_a_series_that_may_be_a_sequel() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let files = ["[Judas] Show Title - S02E01.mkv"];
+    let files = ["[Group] Show Title - S02E01.mkv"];
     let fx = seed_import_fixture(
         "maybesequel",
-        "[Judas] Show Title - S02E01",
+        "[Group] Show Title - S02E01",
         &[1],
         false,
         &files,
@@ -1446,21 +1446,21 @@ async fn a_sample_beside_the_episode_is_left_out_of_the_import() {
     for (hash, sample) in [
         (
             "samplefolder",
-            "Sample/[Okay-Subs] Show Title - 02 (BD 1080p).sample.mkv",
+            "Sample/[Group] Show Title - 02 (BD 1080p).sample.mkv",
         ),
         (
             "samplename",
-            "[Okay-Subs] Show Title - 02 (BD 1080p)-sample.mkv",
+            "[Group] Show Title - 02 (BD 1080p)-sample.mkv",
         ),
         (
             "samplefolderonly",
-            "Sample/[Okay-Subs] Show Title - 02 (BD 1080p).mkv",
+            "Sample/[Group] Show Title - 02 (BD 1080p).mkv",
         ),
     ] {
-        let files = ["[Okay-Subs] Show Title - 02 (BD 1080p).mkv", sample];
+        let files = ["[Group] Show Title - 02 (BD 1080p).mkv", sample];
         let fx = seed_import_fixture(
             hash,
-            "[Okay-Subs] Show Title - 02 (BD 1080p)",
+            "[Group] Show Title - 02 (BD 1080p)",
             &[2],
             false,
             &files,
@@ -1560,7 +1560,7 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
     use crate::services::source;
 
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let ova = "[SubsPlease] Show Title - OVA (1080p) [BH10K001].mkv";
+    let ova = "[A] Show Title - OVA (1080p) [BH10K001].mkv";
     let fx = seed_import_fixture("ovafromrow", ova, &[3], false, &[ova]).await;
     write_sources(&fx, &[ova]);
     sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
@@ -1570,9 +1570,9 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
         .unwrap();
     // Episode 3 as an earlier import left it.
     write_library_episode(&fx, 3);
-    let own = "[ASW] Show Title - 03 [1080p HEVC][BH10D003].mkv";
+    let own = "[B] Show Title - 03 [1080p HEVC][BH10D003].mkv";
     let class = source::classify_release_sync(own, Some("1080p"));
-    episode_tags::record_grab(&fx.db, fx.series_id, 3, &class, own, "ASW", 13, false)
+    episode_tags::record_grab(&fx.db, fx.series_id, 3, &class, own, "B", 13, false)
         .await
         .unwrap();
     episode_tags::mark_completed(&fx.db, fx.series_id, &[3])
@@ -1589,18 +1589,9 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
     .unwrap();
     // The grab-time write of the interactive grab.
     let ova_class = source::classify_release_sync(ova, Some("1080p"));
-    episode_tags::record_grab(
-        &fx.db,
-        fx.series_id,
-        3,
-        &ova_class,
-        ova,
-        "SubsPlease",
-        13,
-        false,
-    )
-    .await
-    .unwrap();
+    episode_tags::record_grab(&fx.db, fx.series_id, 3, &ova_class, ova, "A", 13, false)
+        .await
+        .unwrap();
 
     post_processing::run_once(&fx.state).await;
 
@@ -1655,7 +1646,7 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
     use post_processing::ReleaseNames;
 
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let ova = "[SubsPlease] Show Title - OVA (1080p) [BH10K001].mkv";
+    let ova = "[A] Show Title - OVA (1080p) [BH10K001].mkv";
     let fx = seed_import_fixture("ovanolist", ova, &[], false, &[]).await;
     grabbed_torrents::mark_imported(&fx.db, fx.grab_id)
         .await

@@ -94,8 +94,7 @@ fn meta(row: &series::Series, graph: &FranchiseGraph) -> SeriesMeta {
     SeriesMeta::from_series(row).with_franchise(franchise)
 }
 
-const SEQUEL_RELEASE: &str =
-    "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p) [ABCD1234].mkv";
+const SEQUEL_RELEASE: &str = "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08 [1080p CR WEB-DL AVC AAC][MultiSub][96DFDC37]";
 
 #[test]
 fn a_release_the_franchise_gives_an_untracked_entry_matches_nothing() {
@@ -103,7 +102,7 @@ fn a_release_the_franchise_gives_an_untracked_entry_matches_nothing() {
     let all = vec![meta(&first, &jjk())];
     // The release names the first season and no more, by its absolute
     // number: the plain matcher takes it for the first season...
-    let release = item("[SubsPlease] Jujutsu Kaisen - 06 (2026) (1080p) [ABCD1234].mkv");
+    let release = item("[Group] Jujutsu Kaisen - 06 (2026) (1080p) [ABCD1234].mkv");
     assert!(best_series_match(&release, &all).is_some_and(|m| m.series.id == 1));
     // ...the franchise says the year is the untracked third season's.
     match identified_series_match(&release, &all) {
@@ -118,7 +117,7 @@ fn a_release_the_franchise_gives_an_untracked_entry_matches_nothing() {
     assert!(best_series_match(&item(SEQUEL_RELEASE), &all).is_none());
     // The first season's own releases still match.
     assert!(
-        identified_series_match(&item("[SubsPlease] Jujutsu Kaisen - 06 (1080p)"), &all)
+        identified_series_match(&item("[Group] Jujutsu Kaisen - 06 (1080p)"), &all)
             .found()
             .is_some_and(|m| m.series.id == 1)
     );
@@ -140,7 +139,7 @@ fn a_tracked_rival_takes_the_release() {
     // it names more than the first season.
     let found = best_series_match(&item(SEQUEL_RELEASE), &all).expect("its own name");
     assert_eq!(found.series.id, 2);
-    assert_eq!(found.resolved_eps.iter().copied().collect::<Vec<_>>(), [6]);
+    assert_eq!(found.resolved_eps.iter().copied().collect::<Vec<_>>(), [8]);
 
     // Two rows one name fits: Fruits Basket and its 2019 remake. The
     // oldest row wins the tie...

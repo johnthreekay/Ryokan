@@ -683,10 +683,7 @@ mod tests {
         let fmt = naming::DEFAULT_EPISODE_FILE_FORMAT;
         let name_of = |f: &CandidateFile| import_file_name(f, &names, "english", fmt);
         // Absolute numbering: Part 2's episode 1 was `- 13`.
-        let mut abs = file(
-            "[SubsPlease] SPY x FAMILY - 13 (1080p) [ABCD1234].mkv",
-            Some(1),
-        );
+        let mut abs = file("[G] SPY x FAMILY - 13 (1080p) [ABCD1234].mkv", Some(1));
         abs.source_episode = Some(13);
         let renamed = name_of(&abs);
         let span = media::parse_episode_span(&renamed.to_lowercase()).expect("parses");

@@ -31,7 +31,7 @@ fn season_digit_is_not_parsed_as_absolute_episode() {
 
 #[test]
 fn hyphen_space_episode_parses() {
-    let parsed = parse_release(&item("[SubsPlease] Frieren - 01 (1080p) [ABCD1234].mkv"));
+    let parsed = parse_release(&item("[SubsPlease] Kimiai - 01 (1080p) [410EF7F3].mkv"));
     assert!(parsed.title.release_episodes().contains(&1));
     assert_eq!(parsed.parse_mode, "absolute_dash");
 }
@@ -71,9 +71,7 @@ fn cour_marker_is_not_an_episode() {
 #[test]
 fn a_number_in_the_series_name_is_not_an_episode() {
     // `Kaiju No. 8 - 10` is episode 10, not 8-10.
-    let parsed = parse_release(&item(
-        "[SubsPlease] Kaiju No. 8 - 10 (1080p) [ABCD1234].mkv",
-    ));
+    let parsed = parse_release(&item("[Group] Kaiju No. 8 - 10 (1080p) [ABCD1234].mkv"));
     assert_eq!(
         parsed
             .title

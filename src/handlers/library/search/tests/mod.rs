@@ -195,7 +195,7 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "owarismolhash00000000000000000000000000",
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         parent_id,
         &[],
         true,
@@ -218,13 +218,13 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
     let mut filenames: Vec<String> = Vec::new();
     for n in 1..=13 {
         filenames.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
             n
         ));
     }
     for n in 14..=20 {
         filenames.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
             n
         ));
     }
@@ -238,7 +238,7 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
         parent_id,
         &parent_episode_numbers,
         grab_id,
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         &grab_ctx,
     )
     .await;
@@ -700,7 +700,7 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "owarialmismatch000000000000000000000000000",
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         parent_id,
         &[],
         true,
@@ -721,13 +721,13 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
     let mut filenames: Vec<String> = Vec::new();
     for n in 1..=13 {
         filenames.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
             n
         ));
     }
     for n in 14..=20 {
         filenames.push(format!(
-            "[smol] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
+            "[Group] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
             n
         ));
     }
@@ -740,7 +740,7 @@ async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
         parent_id,
         &(1..=12).collect::<Vec<_>>(),
         grab_id,
-        "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+        "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
         &grab_ctx,
     )
     .await;
@@ -1060,7 +1060,7 @@ mod handler_endpoints {
         let html = super::super::interactive::test_helpers::build_partial_for_test(
             vec![
                 row(
-                    "[Leopard-Raws] Fruits Basket (2019) - 05",
+                    "[G] Fruits Basket (2019) - 05",
                     Some(note(IdentityVerdict::Rival)),
                 ),
                 row(
@@ -1093,15 +1093,15 @@ mod handler_endpoints {
             ..empty_search_result(title, "")
         };
         let cfg = crate::models::config::Config {
-            blocked_groups: "EMBER".into(),
+            blocked_groups: "GroupC".into(),
             ..Default::default()
         };
-        let filter = crate::services::group_filter::GroupFilter::new(&cfg, "Judas");
+        let filter = crate::services::group_filter::GroupFilter::new(&cfg, "GroupA");
         let html = super::super::interactive::test_helpers::build_filtered_partial_for_test(
             vec![
-                row("[Judas] Show - 01", "Judas"),
-                row("[SubsPlease] Show - 01", "SubsPlease"),
-                row("[EMBER] Show - 01", "EMBER"),
+                row("[GroupA] Show - 01", "GroupA"),
+                row("[GroupB] Show - 01", "GroupB"),
+                row("[GroupC] Show - 01", "GroupC"),
             ],
             &filter,
         )
@@ -1111,10 +1111,10 @@ mod handler_endpoints {
         assert_eq!(html.matches(">outside group filter<").count(), 1, "{html}");
         assert_eq!(html.matches(">blocked group<").count(), 1, "{html}");
         assert!(
-            html.contains("title=\"Group not in the group filter: SubsPlease."),
+            html.contains("title=\"Group not in the group filter: GroupB."),
             "{html}"
         );
-        assert!(html.contains("title=\"Blocked group: EMBER."), "{html}");
+        assert!(html.contains("title=\"Blocked group: GroupC."), "{html}");
     }
 
     // ─── Interactive-search partial render ──────────────────────
@@ -2289,7 +2289,7 @@ mod handler_endpoints {
 
     #[tokio::test]
     async fn interactive_batch_rows_mark_unnumbered_packs_and_force_the_picker() {
-        // A batch whose title names no episodes (`[UTW] Show [BD]`)
+        // A batch whose title names no episodes (`[Grp] Show [BD]`)
         // carries `data-unnumbered`, which opens the file picker. A
         // titled batch doesn't.
         let db = in_memory_pool().await;
@@ -2301,7 +2301,7 @@ mod handler_endpoints {
         );
         titled.is_batch = true;
         let mut unnumbered = empty_search_result(
-            "[UTW] Show [BD][h264-720p AC3]",
+            "[Grp] Show [BD][h264-720p AC3]",
             "fedcba9876543210fedcba9876543210fedcba98",
         );
         unnumbered.is_batch = true;
@@ -2336,7 +2336,7 @@ mod handler_endpoints {
             assert_eq!(html.matches("data-unnumbered=\"1\"").count(), 1, "{html}");
             let row = html
                 .split("<tr>")
-                .find(|r| r.contains("[UTW] Show"))
+                .find(|r| r.contains("[Grp] Show"))
                 .expect("the pack's row");
             assert!(row.contains("data-unnumbered=\"1\""), "{row}");
         }
@@ -2349,7 +2349,7 @@ mod handler_endpoints {
         let db = in_memory_pool().await;
         let state = build_test_app_state(db, None);
         let mut pack = empty_search_result(
-            "[UTW] Show [BD][h264-720p AC3]",
+            "[Grp] Show [BD][h264-720p AC3]",
             "fedcba9876543210fedcba9876543210fedcba98",
         );
         pack.is_batch = true;

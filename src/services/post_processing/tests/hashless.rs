@@ -12,8 +12,8 @@ use super::import_guards::{ScriptedClient, backdate_grab, grab_state, landed, se
 use super::run_once::{ImportFixture, install_pool, seed_import_fixture, write_sources};
 
 /// The indexer's title, and the torrent's own name.
-const TITLE: &str = "[ASW] Show Title - 01 [1080p HEVC x265 10Bit][AAC]";
-const FILE: &str = "[ASW] Show Title - 01 [1080p HEVC][FD18CFA0].mkv";
+const TITLE: &str = "[Group] Show Title - 01 [1080p HEVC x265 10Bit][AAC]";
+const FILE: &str = "[Group] Show Title - 01 [1080p HEVC][FD18CFA0].mkv";
 
 /// A grab of [`TITLE`] with no hash, five minutes old.
 async fn hashless_grab() -> ImportFixture {

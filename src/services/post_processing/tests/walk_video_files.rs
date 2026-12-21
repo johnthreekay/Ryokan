@@ -12,13 +12,13 @@ use crate::services::post_processing::walk_video_files;
 fn walks_one_level_deep_for_sab_shape() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let storage = tmp.path();
-    let mut f = fs::File::create(storage.join("[Erai-raws].One.Piece-1158.mkv")).unwrap();
+    let mut f = fs::File::create(storage.join("[Group].One.Piece-1158.mkv")).unwrap();
     f.write_all(b"fake mkv contents").unwrap();
     drop(f);
 
     let files = walk_video_files(storage);
     assert_eq!(files.len(), 1, "expected one .mkv at the storage root");
-    assert_eq!(files[0].name, "[Erai-raws].One.Piece-1158.mkv");
+    assert_eq!(files[0].name, "[Group].One.Piece-1158.mkv");
     assert_eq!(files[0].progress, 1.0);
     assert!(files[0].wanted);
     assert_eq!(files[0].size, b"fake mkv contents".len() as i64);
@@ -62,7 +62,7 @@ fn walks_multi_file_storage() {
 fn returns_paths_relative_to_walk_root() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let storage = tmp.path();
-    let inner = storage.join("[smol] Monogatari Series");
+    let inner = storage.join("[Group] Monogatari Series");
     fs::create_dir(&inner).unwrap();
     fs::write(inner.join("01.mkv"), b"a").unwrap();
     fs::write(inner.join("02.mkv"), b"b").unwrap();
@@ -71,8 +71,8 @@ fn returns_paths_relative_to_walk_root() {
     files.sort_by(|a, b| a.name.cmp(&b.name));
     assert_eq!(files.len(), 2);
     if cfg!(unix) {
-        assert_eq!(files[0].name, "[smol] Monogatari Series/01.mkv");
-        assert_eq!(files[1].name, "[smol] Monogatari Series/02.mkv");
+        assert_eq!(files[0].name, "[Group] Monogatari Series/01.mkv");
+        assert_eq!(files[1].name, "[Group] Monogatari Series/02.mkv");
     }
 }
 

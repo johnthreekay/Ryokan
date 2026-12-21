@@ -13,9 +13,9 @@ async fn remove_hardlinks_with_inode_finds_link_in_subdirectory() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
     // SAB's complete dir with a per-job subfolder.
-    let job_dir = root.join("[Erai-raws].One.Piece-1159.HEVC");
+    let job_dir = root.join("[Group].One.Piece-1159.HEVC");
     std::fs::create_dir(&job_dir).unwrap();
-    let source = job_dir.join("[Erai-raws].One.Piece-1159.HEVC.mkv");
+    let source = job_dir.join("[Group].One.Piece-1159.HEVC.mkv");
     std::fs::write(&source, b"fake mkv contents").unwrap();
     // The library hardlink, outside `root`.
     let media_dir = tmp.path().join("media");

@@ -747,7 +747,7 @@ mod tests {
         ));
 
         let filenames: Vec<String> = (1..=48)
-            .map(|n| format!("[HorribleSubs] JoJo Stardust - {:02} [720p].mkv", n))
+            .map(|n| format!("[Group] JoJo Stardust - {:02} [720p].mkv", n))
             .collect();
 
         let ctx = AutoExpandGrabContext {
@@ -763,7 +763,7 @@ mod tests {
             parent_id,
             &(1..=24).collect::<Vec<_>>(),
             grab_id,
-            "[HorribleSubs] JoJo P3 (1-48)",
+            "[Group] JoJo P3 (1-48)",
             &ctx,
         )
         .await;
@@ -844,13 +844,13 @@ mod tests {
         let mut sequel = related_entry(140439, "Mob Psycho 100 III", Some(12));
         sequel.relation_type = "SEQUEL".to_string();
         detail.relations.push(sequel);
-        let title = "[Hall_of_C] Mob Psycho 100 II + III [1080p]";
+        let title = "[Group] Mob Psycho 100 II + III [1080p]";
         let grab_id = grabbed_torrents::record_grab(&db, "mobpack", title, second, &[], true)
             .await
             .unwrap()
             .unwrap();
         let files: Vec<String> = (13..=37)
-            .map(|n| format!("[Hall_of_C] Mob Psycho 100 - {n} [1080p].mkv"))
+            .map(|n| format!("[Group] Mob Psycho 100 - {n} [1080p].mkv"))
             .collect();
 
         let added = expand_from_files_at_import(
@@ -919,7 +919,7 @@ mod tests {
         let grab_id = grabbed_torrents::record_grab(
             &db,
             "owarialoverflowbackfill00000000000000000000",
-            "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+            "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
             parent_id,
             &[],
             true,
@@ -939,13 +939,13 @@ mod tests {
         let mut filenames: Vec<String> = Vec::new();
         for n in 1..=13 {
             filenames.push(format!(
-                "[smol] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
+                "[Group] Monogatari - S07E{:02} - Owarimonogatari (BD 1080p).mkv",
                 n
             ));
         }
         for n in 14..=20 {
             filenames.push(format!(
-                "[smol] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
+                "[Group] Monogatari - S07E{:02} - Owarimonogatari Second Season (Ge) (BD 1080p).mkv",
                 n
             ));
         }
@@ -964,7 +964,7 @@ mod tests {
             parent_id,
             &parent_episode_numbers,
             grab_id,
-            "[smol] Monogatari - S07 [BD 1080p HEVC Opus]",
+            "[Group] Monogatari - S07 [BD 1080p HEVC Opus]",
             &ctx,
         )
         .await;
@@ -1015,7 +1015,7 @@ mod tests {
         .expect("parent upsert");
 
         let torrent_title =
-            "[Arid] Land of the Lustrous [Dual-Audio][BDRip 1080p Hi10 FLAC] | Houseki no Kuni";
+            "[Group] Land of the Lustrous [Dual-Audio][BDRip 1080p Hi10 FLAC] | Houseki no Kuni";
         let grab_id = grabbed_torrents::record_grab(
             &db,
             "9a73f66894222116fd1f306331bfa3c8c4834af0",
@@ -1032,7 +1032,7 @@ mod tests {
         let filenames: Vec<String> = (1..=12)
             .map(|n| {
                 format!(
-                    "[Arid] Land of the Lustrous - {:02} (BD 1080p Hi10 FLAC).mkv",
+                    "[Group] Land of the Lustrous - {:02} (BD 1080p Hi10 FLAC).mkv",
                     n
                 )
             })
@@ -1100,7 +1100,7 @@ mod tests {
         .await
         .unwrap();
         let hash = "0123456789abcdef0123456789abcdef01234567";
-        let title = "[Judas] Bocchi the Rock! (Season 1) [BD 1080p] (Batch)";
+        let title = "[Group] Bocchi the Rock! (Season 1) [BD 1080p] (Batch)";
         let grab_id = grabbed_torrents::record_grab(&db, hash, title, parent_id, &[2], true)
             .await
             .unwrap()
@@ -1110,7 +1110,7 @@ mod tests {
             .map(|n| {
                 if n == 2 {
                     format!(
-                        "[Judas] Bocchi the Rock! (Season 01)/[Judas] Bocchi the Rock! - {n:02}.mkv"
+                        "[Group] Bocchi the Rock! (Season 01)/[Group] Bocchi the Rock! - {n:02}.mkv"
                     )
                 } else {
                     String::new()
@@ -1119,7 +1119,7 @@ mod tests {
             .collect();
         let ctx = AutoExpandGrabContext {
             classification: ClassificationResult::unknown(),
-            release_group: "Judas".to_string(),
+            release_group: "Group".to_string(),
             size_bytes: 0,
         };
 
@@ -1183,7 +1183,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let title = "[Judas] Sousou no Frieren (07-08) [BD 1080p]";
+        let title = "[Group] Sousou no Frieren (07-08) [BD 1080p]";
         let grab_id = grabbed_torrents::record_grab(
             &db,
             "89abcdef0123456789abcdef0123456789abcdef",
@@ -1198,7 +1198,7 @@ mod tests {
         let parent_detail = empty_anime_detail(154587, "Sousou no Frieren", Some(28));
         let filenames: Vec<String> = [7, 8, 9]
             .iter()
-            .map(|n| format!("[Judas] Sousou no Frieren - S01E{n:02}.mkv"))
+            .map(|n| format!("[Group] Sousou no Frieren - S01E{n:02}.mkv"))
             .collect();
         let ctx = AutoExpandGrabContext {
             classification: ClassificationResult::unknown(),
@@ -1262,7 +1262,7 @@ mod tests {
         let grab_id = grabbed_torrents::record_grab(
             &db,
             hash,
-            "[H-Enc] Kowaremono Risa The Animation 01-02",
+            "[Group] Kowaremono Risa The Animation 01-02",
             parent_id,
             &[1],
             false,
@@ -1282,14 +1282,14 @@ mod tests {
         let parent_detail = empty_anime_detail(21521, "Kowaremono: Risa THE ANIMATION", Some(1));
         // Files that name the series: a fresh verdict would say verified.
         let filenames: Vec<String> = vec![
-            "[H-Enc] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv"
+            "[Group] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv"
                 .to_string(),
-            "[H-Enc] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 02.mkv"
+            "[Group] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 02.mkv"
                 .to_string(),
         ];
         let ctx = AutoExpandGrabContext {
             classification: ClassificationResult::unknown(),
-            release_group: "H-Enc".to_string(),
+            release_group: "Group".to_string(),
             size_bytes: 0,
         };
 
@@ -1300,7 +1300,7 @@ mod tests {
             parent_id,
             &[1],
             grab_id,
-            "[H-Enc] Kowaremono Risa The Animation 01-02",
+            "[Group] Kowaremono Risa The Animation 01-02",
             &ctx,
         )
         .await;
@@ -1340,7 +1340,7 @@ mod tests {
         let ok_id = grabbed_torrents::record_grab(
             &db,
             "0123456789012345678901234567890123456789",
-            "[H-Enc] Kowaremono Risa The Animation 01-02 v2",
+            "[Group] Kowaremono Risa The Animation 01-02 v2",
             parent_id,
             &[1],
             false,
@@ -1358,7 +1358,7 @@ mod tests {
             parent_id,
             &[1],
             ok_id,
-            "[H-Enc] Kowaremono Risa The Animation 01-02 v2",
+            "[Group] Kowaremono Risa The Animation 01-02 v2",
             &ctx,
         )
         .await;
@@ -1399,7 +1399,7 @@ mod tests {
         let grab_id = grabbed_torrents::record_grab(
             &db,
             "1234567890abcdef1234567890abcdef12345678",
-            "[Xonline] Grisaia Phantom Trigger The Animation",
+            "[GroupA] Grisaia Phantom Trigger The Animation",
             parent_id,
             &[1],
             false,
@@ -1409,12 +1409,12 @@ mod tests {
         .unwrap();
         let parent_detail = empty_anime_detail(21521, "Kowaremono: Risa THE ANIMATION", Some(1));
         let filenames: Vec<String> = vec![
-            "[Xonline] Grisaia Phantom Trigger The Animation - 01 (BD 1920p x.264-10Bit Flac) [2E112DAF].mkv".to_string(),
-            "[Xonline] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv".to_string(),
+            "[GroupA] Grisaia Phantom Trigger The Animation - 01 (BD 1920p x.264-10Bit Flac) [2E112DAF].mkv".to_string(),
+            "[GroupA] Grisaia Phantom Trigger The Animation - 02 (BD 1920p x.264-10Bit Flac) [02964F5A].mkv".to_string(),
         ];
         let ctx = AutoExpandGrabContext {
             classification: ClassificationResult::unknown(),
-            release_group: "Xonline".to_string(),
+            release_group: "GroupA".to_string(),
             size_bytes: 0,
         };
 
@@ -1425,7 +1425,7 @@ mod tests {
             parent_id,
             &[1],
             grab_id,
-            "[Xonline] Grisaia Phantom Trigger The Animation",
+            "[GroupA] Grisaia Phantom Trigger The Animation",
             &ctx,
         )
         .await;
@@ -1464,7 +1464,7 @@ mod tests {
         let good_id = grabbed_torrents::record_grab(
             &db,
             "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
-            "[H-Enc] Kowaremono Risa The Animation 01-02",
+            "[GroupB] Kowaremono Risa The Animation 01-02",
             parent_id,
             &[1],
             true,
@@ -1473,9 +1473,9 @@ mod tests {
         .unwrap()
         .unwrap();
         let good_files = vec![
-            "[H-Enc] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv"
+            "[GroupB] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv"
                 .to_string(),
-            "[H-Enc] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 02.mkv"
+            "[GroupB] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 02.mkv"
                 .to_string(),
         ];
         let _ = expand_from_files(
@@ -1485,7 +1485,7 @@ mod tests {
             parent_id,
             &[1],
             good_id,
-            "[H-Enc] Kowaremono Risa The Animation 01-02",
+            "[GroupB] Kowaremono Risa The Animation 01-02",
             &ctx,
         )
         .await;

@@ -1035,7 +1035,7 @@ mod tests {
     fn a_test_result_naming_a_japanese_title_reaches_the_toast_whole() {
         // "First:" is the indexer's newest release, often not ASCII. It must
         // reach the toast intact.
-        let message = "Connected. 3 item(s). First: [SubsPlease] 葬送のフリーレン - 01";
+        let message = "Connected. 3 item(s). First: [Group] 葬送のフリーレン - 01";
         let resp = indexer_test_trigger(true, message);
         let header = resp
             .headers()

@@ -405,14 +405,14 @@ mod tests {
 
     #[test]
     fn extract_anime_title_handles_grouped_release() {
-        let parsed = extract_anime_title("[SubsPlease] Mob Psycho 100 - 12 [1080p].mkv");
+        let parsed = extract_anime_title("[Group] Mob Psycho 100 - 12 [1080p].mkv");
         assert_eq!(parsed.as_deref(), Some("Mob Psycho 100"));
     }
 
     #[test]
     fn extract_anime_title_handles_batch_with_range() {
         let parsed =
-            extract_anime_title("[Vodes] Ousama Ranking S01 (BDRip 1080p HEVC FLAC) [Dual-Audio]");
+            extract_anime_title("[Group] Ousama Ranking S01 (BDRip 1080p HEVC FLAC) [Dual-Audio]");
         // The season marker may ride along; only a usable title is checked.
         let parsed = parsed.expect("a title from a clean BD batch");
         assert!(

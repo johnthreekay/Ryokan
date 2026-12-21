@@ -492,7 +492,7 @@ mod tests {
 
     /// A misgrab the sweep already removed and blocklisted.
     async fn removed_misgrab(db: &SqlitePool, sid: i64) -> i64 {
-        let id = grabbed_torrents::record_grab(db, HASH, "[Xonline] Grisaia", sid, &[1], false)
+        let id = grabbed_torrents::record_grab(db, HASH, "[Group] Grisaia", sid, &[1], false)
             .await
             .unwrap()
             .unwrap();
@@ -510,7 +510,7 @@ mod tests {
 
     /// A misgrab flagged with auto-remove off: still pending in the client.
     async fn flagged_misgrab(db: &SqlitePool, sid: i64) -> i64 {
-        let id = grabbed_torrents::record_grab(db, HASH, "[Xonline] Grisaia", sid, &[1], false)
+        let id = grabbed_torrents::record_grab(db, HASH, "[Group] Grisaia", sid, &[1], false)
             .await
             .unwrap()
             .unwrap();

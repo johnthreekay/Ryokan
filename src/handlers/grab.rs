@@ -2743,7 +2743,7 @@ mod file_episode_tests {
         let tags = |name: &str| crate::handlers::grab::file_extra_tags(name, &Default::default());
         for name in [
             "[Group] Show - NCOP1.mkv",
-            "[kikuri] Show 2nd Season - NCED1 (BD 1080p HEVC Opus).mkv",
+            "[YuushaNi] Love Live! 2nd Season - NCED01 (BD AV1 1920x1080 OPUS).mkv",
             "[Group] Show - NCOP 02.mkv",
             "[Group] Show - NCED.mkv",
             "[Group] Show - NCOP2v2 [1080p].mkv",

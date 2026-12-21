@@ -125,7 +125,7 @@ async fn linked_existing_short_circuits_without_al_call() {
 
     let outcome = resolve_or_add_series_for_grab(
         &state,
-        "[Erai-raws] Mob Psycho 100 III - 12 [1080p].mkv",
+        "[Group] Mob Psycho 100 III - 12 [1080p].mkv",
         false,
     )
     .await;
@@ -167,7 +167,7 @@ async fn linked_by_anilist_finds_existing_series_via_al_id() {
     seed_series(&db, 999, "ZZZZZZZZZZZZZZZZ").await;
 
     let outcome =
-        resolve_or_add_series_for_grab(&state, "[Vodes] Bocchi the Rock! - 01 [1080p].mkv", false)
+        resolve_or_add_series_for_grab(&state, "[Group] Bocchi the Rock! - 01 [1080p].mkv", false)
             .await;
 
     match outcome {
@@ -218,8 +218,7 @@ async fn auto_added_inserts_series_and_links_when_toggle_on() {
     );
 
     let outcome =
-        resolve_or_add_series_for_grab(&state, "[SubsPlease] Frieren - 01 [1080p].mkv", false)
-            .await;
+        resolve_or_add_series_for_grab(&state, "[Group] Frieren - 01 [1080p].mkv", false).await;
 
     match outcome {
         LibraryLinkOutcome::AutoAdded { series, .. } => {
@@ -259,7 +258,7 @@ async fn auto_add_disabled_returns_disabled_outcome_without_upsert() {
     config::save_config(&db, &cfg).await.expect("save config");
 
     let outcome =
-        resolve_or_add_series_for_grab(&state, "[Vodes] Some Series - 01 [1080p].mkv", false).await;
+        resolve_or_add_series_for_grab(&state, "[Group] Some Series - 01 [1080p].mkv", false).await;
 
     match outcome {
         LibraryLinkOutcome::AutoAddDisabled { al_id, .. } => {
@@ -359,12 +358,9 @@ async fn detail_fetch_failed_when_al_search_hits_but_detail_5xxs() {
         "pre-condition: no series row for id=444"
     );
 
-    let outcome = resolve_or_add_series_for_grab(
-        &state,
-        "[SubsPlease] Dungeon Meshi - 01 [1080p].mkv",
-        false,
-    )
-    .await;
+    let outcome =
+        resolve_or_add_series_for_grab(&state, "[Group] Dungeon Meshi - 01 [1080p].mkv", false)
+            .await;
 
     match outcome {
         LibraryLinkOutcome::DetailFetchFailed { al_id, al_title } => {
@@ -449,7 +445,7 @@ async fn search_failed_when_neither_provider_answers() {
 
     let outcome = resolve_or_add_series_for_grab(
         &state,
-        "[SubsPlease] A Show Nobody Answers For - 01 [1080p].mkv",
+        "[Group] A Show Nobody Answers For - 01 [1080p].mkv",
         false,
     )
     .await;
@@ -493,7 +489,7 @@ async fn a_mal_hit_shared_by_two_library_series_links_neither() {
         std::env::set_var("JIKAN_API_BASE", mock.uri());
     }
 
-    let release = "[SubsPlease] Steel Ball Run - 07 (1080p).mkv";
+    let release = "[Group] Steel Ball Run - 07 (1080p).mkv";
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
     let first = seed_series(&db, 190327, "ZZZZ first").await;

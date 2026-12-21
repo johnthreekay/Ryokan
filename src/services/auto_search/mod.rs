@@ -3099,7 +3099,7 @@ mod tests {
         use std::collections::HashSet;
         let nyaa_result = SearchResult {
             match_provenance: None,
-            title: "[smol] Nisemonogatari".to_string(),
+            title: "[Group] Nisemonogatari".to_string(),
             link: String::new(),
             magnet: String::new(),
             torrent: String::new(),
@@ -3108,7 +3108,7 @@ mod tests {
             seeders: 50,
             leechers: 0,
             downloads: 0,
-            group: "smol".to_string(),
+            group: "Group".to_string(),
             resolution: "1080".to_string(),
             quality_label: String::new(),
             source: String::new(),
@@ -3184,7 +3184,7 @@ mod tests {
         use std::collections::HashSet;
         let nyaa_result = SearchResult {
             match_provenance: None,
-            title: "[smol] Nisemonogatari".to_string(),
+            title: "[Group] Nisemonogatari".to_string(),
             link: String::new(),
             magnet: String::new(),
             torrent: String::new(),
@@ -3193,7 +3193,7 @@ mod tests {
             seeders: 50,
             leechers: 0,
             downloads: 0,
-            group: "smol".to_string(),
+            group: "Group".to_string(),
             resolution: "1080".to_string(),
             quality_label: String::new(),
             source: String::new(),
@@ -3774,10 +3774,11 @@ mod tests {
 
     #[test]
     fn the_parent_batch_matches_no_alias_of_the_minis_verbatim() {
-        // The grab that went wrong: the extended pass matched this on
-        // "Sousou no Frieren", its trailing words.
+        // The grab that went wrong: the extended pass matched the
+        // parent's BD batch on "Sousou no Frieren", its trailing words.
+        // This season batch ends the same way.
         let release = normalize_title(
-            "[Tenrai-Sensei] Frieren: Beyond Journey's End (Season 1+OVAs) [BD][1080p][HEVC 10bit x265][Dual Audio] Sousou no Frieren",
+            "[LostYears] Frieren: Beyond Journey’s End Season 1 v2 (WEBRip 1080p HEVC 10-bit Opus) [Dual Audio] | Sousou no Frieren",
         );
         let detail = frieren_minis();
         let aliases: Vec<String> = collect_aliases(&detail)
@@ -3934,7 +3935,7 @@ mod tests {
             assert!(!gate(other, ep), "another part of JoJo: {other}");
         }
         assert!(gate(
-            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC]",
+            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC][MultiSub][01519664]",
             6
         ));
     }
@@ -4038,7 +4039,7 @@ mod tests {
                 1
             ));
             assert!(gate(
-                "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC]",
+                "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC][MultiSub][01519664]",
                 6
             ));
         }
@@ -4482,7 +4483,7 @@ mod tests {
             &mut candidates,
         );
         apply_interactive_filter_and_push(
-            mk("[smol] Something Else Entirely", "cafebabe"),
+            mk("[G] Something Else Entirely", "cafebabe"),
             &ctx,
             &mut seen,
             &mut candidates,
@@ -4579,10 +4580,10 @@ mod episode_set_tests {
         let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic);
         let releases = || {
             vec![
-                hit("[Erai-raws] Steel Ball Run - 06 (1080p)", 50, false),
-                hit("[Erai-raws] Steel Ball Run - 07 (1080p)", 50, false),
-                hit("[Erai-raws] Steel Ball Run - 08 (1080p)", 50, false),
-                hit("[Erai-raws] Steel Ball Run - 01 (1080p)", 50, false),
+                hit("[Group] Steel Ball Run - 06 (1080p)", 50, false),
+                hit("[Group] Steel Ball Run - 07 (1080p)", 50, false),
+                hit("[Group] Steel Ball Run - 08 (1080p)", 50, false),
+                hit("[Group] Steel Ball Run - 01 (1080p)", 50, false),
             ]
         };
         let hits = select_episode_set_hits(releases(), &wanted, sbr, &anchors);
@@ -4593,9 +4594,9 @@ mod episode_set_tests {
         assert_eq!(
             labels,
             vec![
-                ("[Erai-raws] Steel Ball Run - 06 (1080p)", vec![5]),
-                ("[Erai-raws] Steel Ball Run - 07 (1080p)", vec![6]),
-                ("[Erai-raws] Steel Ball Run - 08 (1080p)", vec![7]),
+                ("[Group] Steel Ball Run - 06 (1080p)", vec![5]),
+                ("[Group] Steel Ball Run - 07 (1080p)", vec![6]),
+                ("[Group] Steel Ball Run - 08 (1080p)", vec![7]),
             ]
         );
         // A bare offset still reads both ways.
@@ -4611,7 +4612,7 @@ mod episode_set_tests {
     fn a_release_naming_no_episode_is_a_batch_in_an_episodes_list() {
         let mut found = vec![
             hit(
-                "[Arid] Death Note [Dual-Audio][BDRip 1280x720 x264 FLAC]",
+                "[Nep_Blanc] Death Note [1080p] [x265] [10Bit] [Dual Audio] [Subbed]",
                 0,
                 false,
             ),
@@ -4681,8 +4682,8 @@ mod episode_set_tests {
         let wanted: HashSet<i32> = [2, 3, 4, 5].into_iter().collect();
         let hits = select_episode_set_hits(
             vec![
-                hit("[HorribleSubs] Chihayafuru 2 - 05v2 [720p].mkv", 1, false),
-                hit("[HorribleSubs] Chihayafuru 2 - 5 [720p].mkv", 1, false),
+                hit("[Group] Chihayafuru 2 - 05v2 [720p].mkv", 1, false),
+                hit("[Group] Chihayafuru 2 - 5 [720p].mkv", 1, false),
                 hit("[Group] Show - OVA 02 (1080p).mkv", 1, false),
             ],
             &wanted,
@@ -5163,7 +5164,7 @@ mod one_episode_entry_tests {
             vec![related("PREQUEL", LWA_FILM), related("ALTERNATIVE", LWA_TV)],
         );
         let search = Search::of(&parade, &SearchTarget::Single, &[]);
-        let title = "[Commie] Little Witch Academia - The Enchanted Parade [BD 1080p AAC]";
+        let title = "[Group] Little Witch Academia - The Enchanted Parade [BD 1080p AAC]";
         assert!(search.takes(title), "{title}");
 
         // No namesake at all: the unnumbered BD is the film.

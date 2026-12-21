@@ -185,7 +185,7 @@ async fn live_batch_import_skips_extras_and_imports_episodes() {
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "livehash-extras",
-        "[Moozzi2] Anne of Green Gables (TV + SP)",
+        "[Moozzi2] Akage no Anne | Anne of Green Gables (TV + SP) [BDRip 1440x1080 x265 FLAC]",
         series_id,
         &[1, 2, 3, 4],
         true,
@@ -354,7 +354,7 @@ async fn live_batch_import_skips_corpus_pack_extras() {
         "[Erai-raws] 86 Eighty-Six Part 2 - 07 [480p][Multiple Subtitle][E9DFD7E8].mkv",
         "[Erai-raws] 86 Eighty-Six Part 2 - 07_5 [480p][Multiple Subtitle][3CC7C577].mkv",
         "[Erai-raws] 86 Eighty-Six Part 2 - SP [480p][Multiple Subtitle][FDBE49E5].mkv",
-        "[Erai-raws] 86 Eighty-Six Part 2 - Character PV 1 [480p][ABCDEF01].mkv",
+        "[Group] 86 Eighty-Six Part 2 - Character PV 1 [480p][ABCDEF01].mkv",
     ];
     for name in &names {
         std::fs::write(downloads.join(name), b"fake video bytes").expect("write source file");
@@ -366,7 +366,7 @@ async fn live_batch_import_skips_corpus_pack_extras() {
     let grab_id = grabbed_torrents::record_grab(
         &db,
         "livehash-corpus-extras",
-        "[Erai-raws] 86 Eighty-Six Part 2 - 01 ~ 12 [480p][BATCH]",
+        "[Erai-raws] 86 Eighty-Six Part 2 - 01 ~ 12 [480p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
         series_id,
         &[2, 7],
         true,
@@ -636,7 +636,7 @@ async fn live_import_names_files_from_the_templates() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (root, downloads, media) = temp_dirs("naming");
 
-    let name = "[SubsPlease] Show - 05 (1080p WEB-DL) [ABCD1234].mkv";
+    let name = "[Group] Show - 05 (1080p WEB-DL) [ABCD1234].mkv";
     std::fs::write(downloads.join(name), b"bytes").expect("write source");
 
     let db = in_memory_pool().await;
@@ -668,12 +668,12 @@ async fn live_import_names_files_from_the_templates() {
     assert!(season_dir.is_dir(), "season folder follows its template");
     assert_eq!(
         collect_files(&media, "mkv"),
-        vec!["[SubsPlease] Show - 05 [1080p WEB-DL].mkv".to_string()],
+        vec!["[Group] Show - 05 [1080p WEB-DL].mkv".to_string()],
         "group and quality tokens read the filename when no tag row exists"
     );
     assert!(
         season_dir
-            .join("[SubsPlease] Show - 05 [1080p WEB-DL].nfo")
+            .join("[Group] Show - 05 [1080p WEB-DL].nfo")
             .is_file(),
         "the NFO shares the rendered stem"
     );

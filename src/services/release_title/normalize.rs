@@ -127,20 +127,30 @@ mod tests {
 
     #[test]
     fn full_width_and_cjk_brackets_become_ascii() {
-        let n = normalize("【喵萌奶茶屋】★10月新番★[Title：Sub][03]");
-        assert_eq!(n.text, "[喵萌奶茶屋] [Title:Sub][03]");
+        let n = normalize(
+            "【喵萌奶茶屋】★10月新番★[賽博浪客 / 電馭叛客：邊緣行者 / Cyberpunk Edgerunners 2][03][1080p][繁日雙語]",
+        );
+        assert_eq!(
+            n.text,
+            "[喵萌奶茶屋] [賽博浪客 / 電馭叛客:邊緣行者 / Cyberpunk Edgerunners 2][03][1080p][繁日雙語]"
+        );
         assert!(!n.single_file);
     }
 
     #[test]
     fn a_video_extension_marks_a_single_file() {
-        let n = normalize("[SubsPlease] Show - 05 (1080p) [ABCD1234].mkv");
-        assert_eq!(n.text, "[SubsPlease] Show - 05 (1080p) [ABCD1234]");
-        assert!(n.single_file);
-        let n = normalize("[o7] Gekijouban Kantai Collection [3F752475].mkv (KanColle the Movie)");
+        let n = normalize("[SubsPlease] Sora wa Akai Kawa no Hotori - 17 (1080p) [0113A1E2].mkv");
         assert_eq!(
             n.text,
-            "[o7] Gekijouban Kantai Collection [3F752475] (KanColle the Movie)"
+            "[SubsPlease] Sora wa Akai Kawa no Hotori - 17 (1080p) [0113A1E2]"
+        );
+        assert!(n.single_file);
+        let n = normalize(
+            "[o7] Gekijouban Kantai Collection (KanColle) (BD 1080p x264 10-bit FLAC) [3F752475].mkv (KanColle the Movie)",
+        );
+        assert_eq!(
+            n.text,
+            "[o7] Gekijouban Kantai Collection (KanColle) (BD 1080p x264 10-bit FLAC) [3F752475] (KanColle the Movie)"
         );
         assert!(n.single_file);
         assert!(!normalize("Show.S01.1080p.WEB").single_file);
@@ -156,8 +166,9 @@ mod tests {
     fn stars_in_a_title_stay() {
         assert_eq!(normalize("夜露死駆★少女").text, "夜露死駆★少女");
         assert_eq!(
-            normalize("[AnoZu] KERORO☆ 2026 S01E04 1080p | Keroro Gunsou☆").text,
-            "[AnoZu] KERORO☆ 2026 S01E04 1080p | Keroro Gunsou☆"
+            normalize("[AnoZu] KERORO☆ 2026 S01E04 1080p CR WEB-DL AAC 2.0 H.264 | Keroro Gunsou☆")
+                .text,
+            "[AnoZu] KERORO☆ 2026 S01E04 1080p CR WEB-DL AAC 2.0 H.264 | Keroro Gunsou☆"
         );
     }
 

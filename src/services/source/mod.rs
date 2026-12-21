@@ -1392,7 +1392,7 @@ mod tests {
 
         // Filename, group and temporal all agree on BluRay, so the Layer 2 gate
         // stays shut and nothing needs mocking.
-        let title = "[VCB-Studio] Demo Show - 01 [Ma10p_1080p][x265_flac].mkv";
+        let title = "[VCB-Studio] Mobile Suit Gundam Seed Freedom [Ma10p_1080p][x265_flac].mkv";
         let nyaa = NyaaContext {
             // Empty strings keep `classify_description` a no-op if the gate fires.
             info_hash: "",

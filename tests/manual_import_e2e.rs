@@ -63,10 +63,7 @@ fn group() -> SeriesGroup {
         tmdb_season: Some(3),
         year: None,
         query: "Enen no Shouboutai season 3".into(),
-        files: vec![file(
-            "[SubsPlease] Enen no Shouboutai S3 - 18 (1080p).mkv",
-            18,
-        )],
+        files: vec![file("[Group] Enen no Shouboutai S3 - 18 (1080p).mkv", 18)],
         candidates: Vec::new(),
         pick: None,
         low_confidence: false,

@@ -136,7 +136,7 @@ async fn a_file_ryokan_did_not_grab_is_not_tagged_from_another_episodes_grab() {
     let lib = Library::new().await;
     lib.put("Season 01/Show Title - S01E10.mkv", 10);
     lib.imported(10, BD_10, "Show Title - S01E10.mkv", 10).await;
-    let own = "[SubsPlease] Show Title - 07 (1080p) [ABCD1207].mkv";
+    let own = "[Group] Show Title - 07 (1080p) [ABCD1207].mkv";
     lib.put(own, 7);
 
     lib.scan().await;
@@ -155,7 +155,7 @@ async fn a_file_put_in_place_of_a_grabbed_one_is_tagged_for_itself() {
     let lib = Library::new().await;
     let web = "[BH25] Show Title - 11 (WEB 1080p) [FFFF0011].mkv";
     lib.imported(11, web, "Show Title - S01E11.mkv", 11).await;
-    let remux = "[Kawaiika-Raws] Show Title - 11 [BDRemux 1920x1080 HEVC FLAC].mkv";
+    let remux = "[Group] Show Title - 11 [BDRemux 1920x1080 HEVC FLAC].mkv";
     lib.put(&format!("Season 01/{remux}"), 40);
 
     lib.scan().await;

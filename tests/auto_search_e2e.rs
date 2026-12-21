@@ -314,7 +314,7 @@ fn two_release_page() -> String {
         nyaa_row(
             "1111111111111111111111111111111111111111",
             101,
-            "[SubsPlease] Wire Show - 05 (1080p) [ABCD1234].mkv",
+            "[GroupA] Wire Show - 05 (1080p) [ABCD1234].mkv",
             "1.4 GiB",
             50,
         ),
@@ -789,7 +789,7 @@ async fn find_all_for_target_runs_group_query_pass_when_preferred_groups_configu
         .respond_with(Listing(nyaa_results_page(&nyaa_row(
             "6666666666666666666666666666666666666666",
             400,
-            "[SubsPlease] Test Show - 02 (1080p) [WEB].mkv",
+            "[Group] Test Show - 02 (1080p) [WEB].mkv",
             "1.0 GiB",
             40,
         ))))
@@ -2967,13 +2967,13 @@ async fn interactive_batch_list_offers_unnumbered_packs_and_the_auto_grab_does_n
 
     let server = MockServer::start().await;
     let rows = [
-        (1, "[UTW] Test Show [BD][h264-720p AC3]"),
+        (1, "[Grp] Test Show [BD][h264-720p AC3]"),
         (2, "[Group] Test Show (01-12) [BD 1080p]"),
         (3, "[Group] Test Show - 05 (1080p) [WEB].mkv"),
         (4, "[Group] Test Show The Movie [BD 1080p]"),
-        (5, "[UTW] Test Show Another Story [BD][h264-720p AC3]"),
+        (5, "[Grp] Test Show Another Story [BD][h264-720p AC3]"),
         // A remake's year: the series aired in 2024.
-        (6, "[UTW] Test Show (2009) [BD][h264-720p AC3]"),
+        (6, "[Grp] Test Show (2009) [BD][h264-720p AC3]"),
     ]
     .iter()
     .map(|(n, title)| nyaa_row(&format!("{n:040x}"), 9000 + n, title, "8.0 GiB", 20))
@@ -3013,7 +3013,7 @@ async fn interactive_batch_list_offers_unnumbered_packs_and_the_auto_grab_does_n
         titles(BatchList::Interactive).await,
         vec![
             "[Group] Test Show (01-12) [BD 1080p]".to_string(),
-            "[UTW] Test Show [BD][h264-720p AC3]".to_string(),
+            "[Grp] Test Show [BD][h264-720p AC3]".to_string(),
         ]
     );
     assert_eq!(
@@ -3182,7 +3182,7 @@ async fn auto_search_episode_handler_skips_a_release_another_entry_fits_better()
     let html = nyaa_results_page(&nyaa_row(
         "1212121212121212121212121212121212121212",
         99201,
-        "[SubsPlease] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p) [ABCD1234].mkv",
+        "[Group] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p) [ABCD1234].mkv",
         "1.4 GiB",
         200,
     ));
@@ -3239,7 +3239,7 @@ async fn search_hxh_2011_episode_3(track_1999: bool) -> (Vec<String>, usize) {
     let html = nyaa_results_page(&nyaa_row(
         "3434343434343434343434343434343434343434",
         99301,
-        "[DP] Hunter x Hunter - 003 [Multi Subs][BDRip][1080p]",
+        "[DP] Hunter x Hunter - 003 [Multi Subs][Tri Audio][BDRip][1080p][Hi10][FLAC/EAC3]",
         "1.4 GiB",
         200,
     ));
@@ -3318,7 +3318,7 @@ async fn auto_search_episode_handler_takes_the_sequels_absolute_number_with_the_
     let html = nyaa_results_page(&nyaa_row(
         "3434343434343434343434343434343434343434",
         99202,
-        "[SubsPlease] Jujutsu Kaisen - 18 (1080p) [ABCD1234].mkv",
+        "[Group] Jujutsu Kaisen - 18 (1080p) [ABCD1234].mkv",
         "1.4 GiB",
         200,
     ));
@@ -3415,7 +3415,7 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
         nyaa_row(
             "5656565656565656565656565656565656565656",
             99301,
-            "[Leopard-Raws] Fruits Basket (2019) - 05 (TX 1280x720 x264 AAC).mp4",
+            "[Group] Fruits Basket (2019) - 05 (TX 1280x720 x264 AAC).mp4",
             "400 MiB",
             300,
         ),
@@ -3475,7 +3475,10 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
         titles[0].starts_with("[Group] Fruits Basket - 05"),
         "{titles:?}"
     );
-    assert!(titles[1].starts_with("[Leopard-Raws]"), "{titles:?}");
+    assert!(
+        titles[1].starts_with("[Group] Fruits Basket (2019) - 05"),
+        "{titles:?}"
+    );
     let rival = results[1]
         .match_provenance
         .as_ref()
@@ -3506,14 +3509,14 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
         nyaa_row(
             "1111111111111111111111111111111111111111",
             7007,
-            "[Erai-raws] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]",
+            "[Group] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]",
             "1.3 GiB",
             50,
         ),
         nyaa_row(
             "2222222222222222222222222222222222222222",
             6006,
-            "[Erai-raws] Steel Ball Run - 06 [1080p NF WEB-DL AVC AAC]",
+            "[Group] Steel Ball Run - 06 [1080p NF WEB-DL AVC AAC]",
             "1.3 GiB",
             50,
         ),
@@ -3565,7 +3568,7 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
     let titles: Vec<&str> = results.iter().map(|r| r.title.as_str()).collect();
     assert_eq!(
         titles,
-        vec!["[Erai-raws] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]"],
+        vec!["[Group] Steel Ball Run - 07 [1080p NF WEB-DL AVC AAC]"],
         "{titles:?}"
     );
 
@@ -3750,7 +3753,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
         ),
         3310,
         "Probe Show",
-        "Judas",
+        "Group",
     )
     .await;
     Mock::given(method("GET"))
@@ -3760,7 +3763,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
             ResponseTemplate::new(200).set_body_string(nyaa_results_page(&nyaa_row(
                 "d330d330d330d330d330d330d330d330d330d330",
                 341,
-                "[Judas] Probe Show - 03 (BluRay 1080p).mkv",
+                "[Group] Probe Show - 03 (BluRay 1080p).mkv",
                 "1.0 GiB",
                 5,
             ))),
@@ -3790,7 +3793,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
     .await;
     assert_eq!(
         best.map(|b| b.group).as_deref(),
-        Some("Judas"),
+        Some("Group"),
         "the probe ran and found the allowed group's BluRay"
     );
     unset_nyaa_base();
@@ -5027,8 +5030,7 @@ async fn a_two_episode_file_is_dispatched_once() {
     // `- 01-02 (...).mkv` is one file holding both episodes, so episode 2 is
     // covered and the same file is not sent to the client again.
     let _gate = ENV_LOCK.lock().await;
-    let _nyaa =
-        nyaa_listing(&[("[SubsPlease] Twin Show - 01-02 (WEB-DL 1080p).mkv", 0x8051)]).await;
+    let _nyaa = nyaa_listing(&[("[Grp] Twin Show - 01-02 (WEB-DL 1080p).mkv", 0x8051)]).await;
     let (state, series_id, client, _root) =
         series_on_disk(9808, "Twin Show", &[], default_config()).await;
     for episode in [1, 2] {
@@ -5453,7 +5455,7 @@ async fn a_seadex_pick_of_another_episode_is_not_grabbed_for_this_one() {
         let hash = format!("{:040x}", 0x8200 + anilist_id);
         // Seeded from its Nyaa page, or found by the search itself.
         let mut rows = vec![(
-            "[SubsPlease] Dex Show - 02 (WEB-DL 1080p).mkv",
+            "[Grp] Dex Show - 02 (WEB-DL 1080p).mkv",
             0x8300 + anilist_id as u64,
         )];
         if !seeded {
@@ -5488,7 +5490,7 @@ async fn a_seadex_pick_of_another_episode_is_not_grabbed_for_this_one() {
         .expect("episode search");
         assert_eq!(
             grabbed_titles(&report),
-            ["[SubsPlease] Dex Show - 02 (WEB-DL 1080p).mkv"],
+            ["[Grp] Dex Show - 02 (WEB-DL 1080p).mkv"],
             "seeded={seeded} {report:?}\n{}",
             dump_logs(&state.db).await
         );
@@ -6140,7 +6142,7 @@ async fn one_episodes_search_fills_in_a_missing_offset() {
     // absolute-numbered release.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[(
-        "[SubsPlease] Jujutsu Kaisen - 48 (1080p) [ABCD1234].mkv",
+        "[SubsPlease] Jujutsu Kaisen - 55 (1080p) [95E735A7].mkv",
         0x8701,
     )])
     .await;
@@ -6156,14 +6158,14 @@ async fn one_episodes_search_fills_in_a_missing_offset() {
 
     let axum::response::Json(report) = auto_search_episode(
         axum::extract::State(state.clone()),
-        axum::extract::Path((series_id, 1)),
+        axum::extract::Path((series_id, 8)),
         axum::extract::Query(AutoSearchQuery::default()),
     )
     .await
     .expect("episode search");
     assert_eq!(
         grabbed_titles(&report),
-        ["[SubsPlease] Jujutsu Kaisen - 48 (1080p) [ABCD1234].mkv"],
+        ["[SubsPlease] Jujutsu Kaisen - 55 (1080p) [95E735A7].mkv"],
         "{report:?}\n{}",
         dump_logs(&state.db).await
     );
@@ -6487,7 +6489,7 @@ async fn a_subtitle_file_is_not_taken_as_a_pack() {
     // before the title is read, so it would read as a pack of episodes 1-2; it
     // is not grabbed and doesn't end the series search.
     let _gate = ENV_LOCK.lock().await;
-    let _nyaa = nyaa_listing(&[("[S&Y-Autism] Sub Show 01-02.ass", 0x8601)]).await;
+    let _nyaa = nyaa_listing(&[("[Grp] Sub Show 01-02.ass", 0x8601)]).await;
     let (state, series_id, client, _root) =
         series_on_disk(9860, "Sub Show", &[], default_config()).await;
     for episode in [1, 2] {
@@ -6617,7 +6619,7 @@ async fn film_beside_its_series(
 
 const SERIES_BD: &str = "[Asenshi] Little Witch Academia [BD 810p AAC]";
 const SERIES_PACK: &str = "[MiniMTBB] Little Witch Academia S1 (BD 1080p)";
-const FILM_BD: &str = "[Commie] Little Witch Academia (2013) [BD 1080p AAC]";
+const FILM_BD: &str = "[Grp] Little Witch Academia (2013) [BD 1080p AAC]";
 
 /// A series' disc release names no episode, like a film's one release. The
 /// film's series search doesn't take the 25-episode series' BD, titled

@@ -434,7 +434,9 @@ mod tests {
     #[test]
     fn subsplease_has_no_layer1_evidence() {
         // No platform tag or source keyword. Layer 3 (group table) has them.
-        let fc = classify_filename("[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCD1234].mkv");
+        let fc = classify_filename(
+            "[SubsPlease] Sora wa Akai Kawa no Hotori - 17 (1080p) [0113A1E2].mkv",
+        );
         assert_eq!(fc.resolution, Resolution::R1080p);
         assert_eq!(fc.release_group.as_deref(), Some("SubsPlease"));
         assert!(
@@ -446,9 +448,15 @@ mod tests {
 
     #[test]
     fn erai_raws_cr_tag_classifies_as_web() {
-        let (src, res, _) = classify(
-            "[Erai-raws] Sousou no Frieren - 01 [1080p][Multiple Subtitle][CR][A1B2C3D4].mkv",
+        let title = "[Erai-raws] Sousou no Frieren 2nd Season - 06 [1080p CR WEB-DL AVC AAC][MultiSub][7D1A6110]";
+        assert!(
+            classify_filename(title)
+                .evidence
+                .iter()
+                .any(|e| e.source == Source::Web && e.detail == "platform tag: cr"),
+            "expected the CR platform tag as Web evidence"
         );
+        let (src, res, _) = classify(title);
         assert_eq!(src, Source::Web);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -456,7 +464,7 @@ mod tests {
     #[test]
     fn explicit_bdrip_classifies_as_bluray() {
         let (src, res, _) =
-            classify("[Beatrice-Raws] Sousou no Frieren 01 [BDRip 1920x1080 HEVC FLAC].mkv");
+            classify("[Beatrice-Raws] Maomao no Hitorigoto 01 [BDRip 1920x1080 HEVC TrueHD].mkv");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -489,14 +497,14 @@ mod tests {
     fn vcb_studio_flac_audio_bluray() {
         // No "BDRip" in VCB-Studio titles: the FLAC codec decides.
         let (src, res, _) =
-            classify("[VCB-Studio] Made in Abyss [01][Hi10p_1080p][x264_2flac].mkv");
+            classify("[VCB-Studio] Mobile Suit Gundam Seed Freedom [Ma10p_1080p][x265_flac].mkv");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
 
     #[test]
     fn bluray_keyword_with_dimensions() {
-        let (src, res, _) = classify("[Coalgirls] Made in Abyss 01 (1920x1080 Blu-ray FLAC).mkv");
+        let (src, res, _) = classify("[Coalgirls] Strike Witches 2 (1920x1080 Blu-Ray FLAC)");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -577,7 +585,9 @@ mod tests {
 
     #[test]
     fn judas_bd_mini_encode() {
-        let (src, res, _) = classify("[Judas] Sousou no Frieren - S01E01 (BD 1080p HEVC Opus).mkv");
+        let (src, res, _) = classify(
+            "[Judas] Dan Da Dan (Season 1) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)",
+        );
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -585,14 +595,15 @@ mod tests {
     #[test]
     fn kawaiika_bdrip() {
         let (src, res, _) =
-            classify("[Kawaiika-Raws] Sousou no Frieren 01 [BD 1080p HEVC E-AC3].mkv");
+            classify("[Kawaiika-Raws] (2018) Steins;Gate 0 [BDRip 1920x1080 HEVC FLAC]");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
 
     #[test]
     fn sam_bdrip_flac() {
-        let (src, res, _) = classify("[sam] Made in Abyss S01E01 [BDRip 1080p HEVC FLAC].mkv");
+        let (src, res, _) =
+            classify("[sam] Hunter x Hunter (2011) - 059 [BD 1080p FLAC] [F6240800].mkv");
         assert_eq!(src, Source::BluRay);
         assert_eq!(res, Resolution::R1080p);
     }
@@ -600,7 +611,7 @@ mod tests {
     #[test]
     fn horriblesubs_is_unclassifiable_by_layer1() {
         // No source token in the title. Layer 3 has the group.
-        let fc = classify_filename("[HorribleSubs] Show - 01 [720p].mkv");
+        let fc = classify_filename("[HorribleSubs] Chihayafuru S3 - 01 [720p].mkv");
         assert_eq!(fc.resolution, Resolution::R720p);
         assert!(fc.evidence.is_empty());
     }
@@ -652,7 +663,9 @@ mod tests {
 
     #[test]
     fn resolution_from_raw_dimensions() {
-        let fc = classify_filename("[Beatrice-Raws] Show 01 [BDRip 1920x1080 HEVC FLAC].mkv");
+        let fc = classify_filename(
+            "[Beatrice-Raws] Maomao no Hitorigoto 02 [BDRip 1920x1080 HEVC TrueHD].mkv",
+        );
         assert_eq!(fc.resolution, Resolution::R1080p);
     }
 
@@ -676,7 +689,9 @@ mod tests {
 
     #[test]
     fn release_group_extracted() {
-        let fc = classify_filename("[Beatrice-Raws] Made in Abyss 01 [BDRip 1080p HEVC FLAC].mkv");
+        let fc = classify_filename(
+            "[Beatrice-Raws] Maomao no Hitorigoto 03 [BDRip 1920x1080 HEVC TrueHD].mkv",
+        );
         assert_eq!(fc.release_group.as_deref(), Some("Beatrice-Raws"));
     }
 

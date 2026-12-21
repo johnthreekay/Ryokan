@@ -66,7 +66,7 @@ fn resolved(found: &MatchResult) -> Vec<i32> {
 fn a_number_in_the_series_name_is_not_tagged() {
     let meta = vec![SeriesMeta::from_series(&series(1, "Kaiju No. 8", 12, 0))];
     let found = best_series_match(
-        &item("[SubsPlease] Kaiju No. 8 - 10 (1080p) [ABCD1234].mkv"),
+        &item("[Group] Kaiju No. 8 - 10 (1080p) [ABCD1234].mkv"),
         &meta,
     )
     .expect("Kaiju No. 8 matches");
@@ -84,7 +84,7 @@ fn an_absolute_number_maps_through_the_series_offset() {
         47,
     ))];
     let found = best_series_match(
-        &item("[SubsPlease] Jujutsu Kaisen - 56 (1080p) [ABCD1234].mkv"),
+        &item("[SubsPlease] Jujutsu Kaisen - 56 (1080p) [0F106B43].mkv"),
         &meta,
     )
     .expect("Jujutsu Kaisen matches");
@@ -165,16 +165,16 @@ fn a_bracket_only_item_matches_no_series_by_its_empty_name() {
     ];
     assert!(best_series_match(&item("[Group][Show][01][1080p]"), &meta).is_none());
     // Where the parser reads a series title, the item matches by it.
-    let found = best_series_match(&item("[SubsPlease][Oshi no Ko][01][1080p]"), &meta)
+    let found = best_series_match(&item("[Group][Oshi no Ko][01][1080p]"), &meta)
         .expect("the series title names Oshi no Ko");
     assert_eq!(found.series.id, 1);
     assert_eq!(resolved(&found), vec![1]);
     // The bracketed English title matches Oshi no Ko's releases only.
-    let found = best_series_match(&item("[SubsPlease] Oshi no Ko - 05 (1080p)"), &meta)
+    let found = best_series_match(&item("[Group] Oshi no Ko - 05 (1080p)"), &meta)
         .expect("Oshi no Ko matches");
     assert_eq!(found.series.id, 1);
     assert!(
-        best_series_match(&item("[SubsPlease] Kaiju No. 8 - 05 (1080p)"), &meta)
+        best_series_match(&item("[Group] Kaiju No. 8 - 05 (1080p)"), &meta)
             .is_some_and(|found| found.series.id == 2)
     );
 }
@@ -190,7 +190,7 @@ fn a_split_part_reads_feed_numbers_absolute_only() {
     // release under it names no more than the series.
     second.alternate_titles = "Steel Ball Run: JoJo no Kimyou na Bouken".to_string();
     let first = series(1, "Steel Ball Run", 1, 0);
-    let title = |n: &str| format!("[Erai-raws] Steel Ball Run - {n} [1080p NF WEB-DL AVC AAC]");
+    let title = |n: &str| format!("[Group] Steel Ball Run - {n} [1080p NF WEB-DL AVC AAC]");
 
     let found = best_series_match(&item(&title("07")), &[SeriesMeta::from_series(&second)])
         .expect("- 07 matches 2nd - 3rd STAGE");
@@ -227,7 +227,7 @@ fn a_split_part_reads_feed_numbers_absolute_only() {
     let alone = [SeriesMeta::from_series(&second)];
     for (title, eps) in [
         (
-            "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E06 [1080p]",
+            "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E06 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]",
             vec![5],
         ),
         ("[Group] Steel Ball Run S1 - 07 [1080p]", vec![6]),
@@ -422,37 +422,37 @@ fn steel_ball_run_feed_titles_go_to_the_part_that_holds_them() {
         // The franchise first, the entry name after it: no alias holds
         // it whole, the entry name does.
         (
-            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 09 [1080p NF WEB-DL AVC AAC][MultiSub]",
-            Some((2, vec![8])),
+            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 05 [1080p NF WEB-DL AVC AAC][MultiSub][9867D87D]",
+            Some((2, vec![4])),
         ),
         (
-            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 01 [1080p NF WEB-DL AVC AAC][MultiSub]",
+            "[Group] JoJo no Kimyou na Bouken: Steel Ball Run - 01 [1080p NF WEB-DL AVC AAC][MultiSub]",
             Some((1, vec![1])),
         ),
         // MAL's romaji, TVDB's season 6 numbering.
         (
-            "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E10 [1080p][HEVC x265 10bit]",
-            Some((2, vec![9])),
+            "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E06 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]",
+            Some((2, vec![5])),
         ),
         // MAL's English.
         (
-            "[SubsPlease] Steel Ball Run - JoJo's Bizarre Adventure - 11 (1080p)",
+            "[Group] Steel Ball Run - JoJo's Bizarre Adventure - 11 (1080p)",
             Some((2, vec![10])),
         ),
         // Both rows' entry name; an explicit tag is taken as written and
         // only 2nd - 3rd STAGE holds an episode 9.
         (
-            "[Judas] JoJo no Kimyou na Bouken - Steel Ball Run - S01E09 [1080p]",
+            "[Group] JoJo no Kimyou na Bouken - Steel Ball Run - S01E09 [1080p]",
             Some((2, vec![9])),
         ),
         // The franchise name with TVDB's season 6 tag is the split part
         // that counts in that season.
         (
-            "[Feibanyama] JoJos Bizarre Adventure S06E08 [NF WebRip 1080p H265]",
+            "[Group] JoJos Bizarre Adventure S06E08 [NF WebRip 1080p H265]",
             Some((2, vec![7])),
         ),
         (
-            "[Judas] JoJo's Bizarre Adventure (JoJo no Kimyou na Bouken) - S06E04 [1080p]",
+            "[Group] JoJo's Bizarre Adventure (JoJo no Kimyou na Bouken) - S06E04 [1080p]",
             Some((2, vec![3])),
         ),
         // Without the season it names no entry of the franchise, and
@@ -466,8 +466,8 @@ fn steel_ball_run_feed_titles_go_to_the_part_that_holds_them() {
     // MAL's own titles are aliases of both parts: these name them by an
     // alias, not just by the entry name.
     for title in [
-        "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E10 [1080p][HEVC x265 10bit]",
-        "[SubsPlease] Steel Ball Run - JoJo's Bizarre Adventure - 11 (1080p)",
+        "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E06 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]",
+        "[Group] Steel Ball Run - JoJo's Bizarre Adventure - 11 (1080p)",
     ] {
         for meta in &metas {
             assert!(alias_score(title, meta) >= 1.0, "{title}");
@@ -561,12 +561,12 @@ async fn series_metas_reads_the_mal_entry_titles_and_the_cached_details() {
     assert!(meta(fallback).entry_names.is_empty());
 
     let found = identified_series_match(
-        &item("[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E10 [1080p][HEVC x265 10bit]"),
+        &item("[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E06 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]"),
         &metas,
     )
     .found()
     .expect("matches");
-    assert_eq!((found.series.id, resolved(&found)), (second, vec![9]));
+    assert_eq!((found.series.id, resolved(&found)), (second, vec![5]));
     assert!(found.alias_score >= 1.0);
 }
 
@@ -594,11 +594,11 @@ fn an_entry_name_beside_franchise_words_names_the_entry() {
     }
     for (title, wanted) in [
         (
-            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 09 [1080p NF WEB-DL AVC AAC][MultiSub]",
-            Some((2, vec![8])),
+            "[Erai-raws] JoJo no Kimyou na Bouken: Steel Ball Run - 05 [1080p NF WEB-DL AVC AAC][MultiSub][9867D87D]",
+            Some((2, vec![4])),
         ),
         (
-            "[Judas] JoJo no Kimyou na Bouken - Steel Ball Run - S01E09 [1080p]",
+            "[Group] JoJo no Kimyou na Bouken - Steel Ball Run - S01E09 [1080p]",
             Some((2, vec![9])),
         ),
         // The entry's words among others name another show.
@@ -614,7 +614,7 @@ fn an_entry_name_beside_franchise_words_names_the_entry() {
     // The franchise name after the entry name. The franchise and entry
     // names are anchors too, so the number right after the franchise name
     // is the (absolute) episode: 2nd - 3rd STAGE's first.
-    let title = "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 02";
+    let title = "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 02 (1080p) [34ED0FF1]";
     let found = best_series_match(&item(title), &metas).expect(title);
     assert_eq!((found.series.id, resolved(&found)), (2, vec![1]), "{title}");
     assert!(found.alias_score >= 1.0, "{}", found.alias_score);
@@ -758,7 +758,7 @@ fn a_franchise_name_alone_is_not_inside_an_entry_alias() {
     for meta in &metas {
         assert!(
             alias_score(
-                "[Feibanyama] JoJos Bizarre Adventure S05E08 [NF WebRip 1080p H265]",
+                "[Group] JoJos Bizarre Adventure S05E08 [NF WebRip 1080p H265]",
                 meta
             ) < 0.82,
             "{}",
@@ -867,7 +867,7 @@ fn a_season_the_series_names_lets_an_alias_hold_its_number() {
     let title = "[DKB] Mairimashita! Iruma-kun - S04E23 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]";
     assert_eq!(sweep_takes(title, &metas), Some((4, vec![23])), "{title}");
     // Another season's tag: the 4 is the alias naming more.
-    let title = "[DKB] Mairimashita! Iruma-kun - S03E05 [1080p]";
+    let title = "[Group] Mairimashita! Iruma-kun - S03E05 [1080p]";
     assert!(alias_score(title, &metas[1]) < 1.0, "{title}");
 }
 
@@ -910,7 +910,7 @@ fn a_part_is_no_season_the_series_names_and_a_split_season_tag_is() {
     let metas = sbr_metas(&jojo_graph(), true);
     assert_eq!(metas[1].series.numbering().tag_season, Some(6));
     assert_eq!(metas[1].named_season, None);
-    let tagged = "[Feibanyama] JoJos Bizarre Adventure S06E08 [NF WebRip 1080p H265]";
+    let tagged = "[Group] JoJos Bizarre Adventure S06E08 [NF WebRip 1080p H265]";
     assert!(alias_score(tagged, &metas[1]) >= 1.0);
     assert!(alias_score(tagged, &metas[0]) < 0.82);
     // The AniList titles alone hold it too, before the MAL titles are stored.
@@ -962,7 +962,7 @@ fn only_franchise_and_generic_words_stand_beside_an_entry_name() {
     let graph = jojo_graph();
     let metas = sbr_metas(&graph, false);
     // "JoJos" is "JoJo s" glued.
-    let title = "[Feibanyama] JoJos Bizarre Adventure Steel Ball Run - 05 [NF WebRip 1080p H265]";
+    let title = "[Group] JoJos Bizarre Adventure Steel Ball Run - 05 [NF WebRip 1080p H265]";
     assert!(
         metas[1].named_by_entry_name(&parse_release(&item(title))),
         "{title}"
@@ -1003,7 +1003,7 @@ fn only_franchise_and_generic_words_stand_beside_an_entry_name() {
 #[test]
 fn an_alias_inside_another_word_is_no_match() {
     let metas = [SeriesMeta::from_series(&series(1, "NANA", 47, 0))];
-    let banana = "[SubsPlease] Banana Fish - 01 (1080p).mkv";
+    let banana = "[Commie] Banana Fish - 01 [BD 720p AAC] [93B6C854].mkv";
     assert_eq!(sweep_takes(banana, &metas), None, "{banana}");
     assert!(
         best_series_match(&item(banana), &metas).is_none(),
@@ -1038,14 +1038,14 @@ fn a_release_naming_more_than_the_series_is_no_match() {
     for title in [
         "[Group] Death Note The Musical - 30 (1080p).mkv",
         "[Group] DEATH NOTE Another Story - 05 (1080p).mkv",
-        "[Judas] Toaru Majutsu no Index II - S01E05 [1080p][HEVC x265 10bit]",
+        "[Group] Toaru Majutsu no Index II - S01E05 [1080p][HEVC x265 10bit]",
     ] {
         assert_eq!(sweep_takes(title, &metas), None, "{title}");
     }
     for (title, wanted) in [
         ("[Group] DEATH NOTE - 30 (1080p).mkv", (1, vec![30])),
         (
-            "[Judas] Toaru Majutsu no Index - S01E05 [1080p][HEVC x265 10bit]",
+            "[Group] Toaru Majutsu no Index - S01E05 [1080p][HEVC x265 10bit]",
             (2, vec![5]),
         ),
         // An episode title after the name is not another show's name.
@@ -1097,12 +1097,12 @@ fn a_sequel_titled_with_a_subtitle_or_a_roman_numeral_matches_its_season_names()
     let mob = mob_psycho();
     for (title, wanted) in [
         (
-            "[SubsPlease] Mob Psycho 100 S3 - 07 (1080p) [0A1B2C3D].mkv",
+            "[SubsPlease] Mob Psycho 100 S3 - 07 (1080p) [34EEB900].mkv",
             (24, vec![7]),
         ),
-        ("[Erai-raws] Mob Psycho 100 Season 3 - 09", (24, vec![9])),
+        ("[Group] Mob Psycho 100 Season 3 - 09", (24, vec![9])),
         (
-            "[ToonsHub] Mob Psycho 100 S03E07 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
+            "[Group] Mob Psycho 100 S03E07 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
             (24, vec![7]),
         ),
         (
@@ -1110,17 +1110,23 @@ fn a_sequel_titled_with_a_subtitle_or_a_roman_numeral_matches_its_season_names()
             (24, vec![7]),
         ),
         // Each season its own.
-        ("[Judas] Mob Psycho 100 S2 - 08", (25, vec![8])),
         (
-            "[ToonsHub] Mob Psycho 100 S02E07 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
+            "[MTBB] Mob Psycho 100 S2 - 08 (BD 1080p) [114428B1].mkv",
+            (25, vec![8]),
+        ),
+        (
+            "[Group] Mob Psycho 100 S02E07 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
             (25, vec![7]),
         ),
-        ("[SubsPlease] Mob Psycho 100 - 07 (1080p)", (23, vec![7])),
+        (
+            "[MiniMTBB] Mob Psycho 100 - 07 (BD 1080p) [6930FF9F].mkv",
+            (23, vec![7]),
+        ),
     ] {
         assert_eq!(sweep_takes(title, &mob), Some(wanted), "{title}");
     }
     // A season no row is: nothing takes it.
-    let fourth = "[SubsPlease] Mob Psycho 100 S4 - 07 (1080p)";
+    let fourth = "[Group] Mob Psycho 100 S4 - 07 (1080p)";
     assert_eq!(sweep_takes(fourth, &mob), None, "{fourth}");
 
     // No cached detail is needed: the names alone give the season.
@@ -1128,11 +1134,11 @@ fn a_sequel_titled_with_a_subtitle_or_a_roman_numeral_matches_its_season_names()
         let jjk = jjk_first_and_third(bare);
         for (title, wanted) in [
             (
-                "[SubsPlease] Jujutsu Kaisen S3 - 08 (1080p) [0A1B2C3D].mkv",
+                "[Almighty] Jujutsu Kaisen S3 - 08 [BD 1920x1080 x264 FLAC].mkv",
                 Some((3, vec![8])),
             ),
             (
-                "[Erai-raws] Jujutsu Kaisen Season 3 - 08 [1080p]",
+                "[Group] Jujutsu Kaisen Season 3 - 08 [1080p]",
                 Some((3, vec![8])),
             ),
             (
@@ -1144,7 +1150,7 @@ fn a_sequel_titled_with_a_subtitle_or_a_roman_numeral_matches_its_season_names()
                 Some((3, vec![6])),
             ),
             // The second season is not in the library.
-            ("[Judas] Jujutsu Kaisen S2 - 08 [1080p]", None),
+            ("[Group] Jujutsu Kaisen S2 - 08 [1080p]", None),
             ("[Group] Jujutsu Kaisen S02E08 [1080p]", None),
         ] {
             assert_eq!(sweep_takes(title, &jjk), wanted, "{title} (bare={bare})");
@@ -1164,18 +1170,18 @@ fn a_franchise_name_with_an_absolute_number_maps_into_the_sequel() {
                 Some((3, vec![8])),
             ),
             (
-                "[SubsPlease] Jujutsu Kaisen - 50 (1080p) [F12C66EE].mkv",
-                Some((3, vec![3])),
+                "[SubsPlease] Jujutsu Kaisen - 57 (1080p) [7B487F1E].mkv",
+                Some((3, vec![10])),
             ),
             // The first season's own number.
-            (
-                "[SubsPlease] Jujutsu Kaisen - 05 (1080p)",
-                Some((1, vec![5])),
-            ),
+            ("[Group] Jujutsu Kaisen - 05 (1080p)", Some((1, vec![5]))),
             // The second season's (25 to 47), which is not in the library,
             // and a number past the third season's twelve episodes.
-            ("[SubsPlease] Jujutsu Kaisen - 30 (1080p)", None),
-            ("[SubsPlease] Jujutsu Kaisen - 60 (1080p)", None),
+            (
+                "[Kaizoku] Jujutsu Kaisen - 30 (BD 1080p) [E63436C7].mkv",
+                None,
+            ),
+            ("[Group] Jujutsu Kaisen - 60 (1080p)", None),
         ] {
             assert_eq!(sweep_takes(title, &jjk), wanted, "{title} (bare={bare})");
         }
@@ -1203,30 +1209,24 @@ fn a_franchise_name_with_an_absolute_number_maps_into_the_sequel() {
     ];
     for (title, wanted) in [
         (
-            "[ASW] Ore dake Level Up na Ken - 17 [1080p HEVC]",
+            "[Group] Ore dake Level Up na Ken - 17 [1080p HEVC]",
             Some((2, vec![5])),
         ),
+        ("[Group] Solo Leveling S2 - 10 (1080p)", Some((2, vec![10]))),
+        ("[Group] Solo Leveling Season 2 - 11", Some((2, vec![11]))),
         (
-            "[SubsPlease] Solo Leveling S2 - 10 (1080p)",
-            Some((2, vec![10])),
-        ),
-        (
-            "[Erai-raws] Solo Leveling Season 2 - 11",
-            Some((2, vec![11])),
-        ),
-        (
-            "[SubsPlease] Ore dake Level Up na Ken S2 - 09 (1080p)",
+            "[Group] Ore dake Level Up na Ken S2 - 09 (1080p)",
             Some((2, vec![9])),
         ),
         (
-            "[ToonsHub] Solo Leveling S02E05 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
+            "[Group] Solo Leveling S02E05 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
             Some((2, vec![5])),
         ),
         (
-            "[ASW] Ore dake Level Up na Ken - 07 [1080p HEVC]",
+            "[Group] Ore dake Level Up na Ken - 07 [1080p HEVC]",
             Some((1, vec![7])),
         ),
-        ("[SubsPlease] Solo Leveling S3 - 02 (1080p)", None),
+        ("[Group] Solo Leveling S3 - 02 (1080p)", None),
     ] {
         assert_eq!(sweep_takes(title, &solo), wanted, "{title}");
     }
@@ -1244,24 +1244,21 @@ fn a_sequel_named_by_its_own_title_keeps_a_number_under_its_offset() {
             Some((3, vec![8])),
         ),
         // The franchise name is not the entry's own title.
-        (
-            "[Erai-raws] Jujutsu Kaisen - 08 [1080p]",
-            Some((1, vec![8])),
-        ),
+        ("[Group] Jujutsu Kaisen - 08 [1080p]", Some((1, vec![8]))),
     ] {
         assert_eq!(sweep_takes(title, &jjk), wanted, "{title}");
     }
 
     // In brackets the Roman numeral is no season, so the name alone has
     // to say which entry the number is.
-    let title = "[Nekomoe kissaten][Mob Psycho 100 III][07][1080p][JPSC].mp4";
+    let title = "[Group][Mob Psycho 100 III][07][1080p][JPSC].mp4";
     assert_eq!(
         sweep_takes(title, &mob_psycho()),
         Some((24, vec![7])),
         "{title}"
     );
     // The franchise's name in brackets is the first season's.
-    let title = "[Nekomoe kissaten][Jujutsu Kaisen][08][1080p][JPSC].mp4";
+    let title = "[Group][Jujutsu Kaisen][08][1080p][JPSC].mp4";
     assert_eq!(sweep_takes(title, &jjk), Some((1, vec![8])), "{title}");
 }
 
@@ -1322,14 +1319,14 @@ async fn series_metas_gives_a_sequel_its_franchise_names_for_absolute_numbers() 
     let id = rows[0].id;
     for (title, wanted) in [
         (
-            "[SubsPlease] Boku no Hero Academia - 150 (1080p) [ABCD1234].mkv",
+            "[Group] Boku no Hero Academia - 150 (1080p) [ABCD1234].mkv",
             Some((id, vec![12])),
         ),
         // At or under the offset it is an earlier season's.
-        ("[SubsPlease] Boku no Hero Academia - 100 (1080p)", None),
+        ("[Group] Boku no Hero Academia - 100 (1080p)", None),
         // Another show that starts the same.
         (
-            "[SubsPlease] Boku no Hero Academia Vigilantes - 150 (1080p)",
+            "[Group] Boku no Hero Academia Vigilantes - 150 (1080p)",
             None,
         ),
     ] {
@@ -1377,7 +1374,7 @@ fn a_one_episode_series_takes_a_release_that_names_no_episode() {
     ];
     for (title, wanted) in [
         (
-            "[SubsPlease] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv",
+            "[Group] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv",
             (47, vec![1]),
         ),
         (
@@ -1385,19 +1382,19 @@ fn a_one_episode_series_takes_a_release_that_names_no_episode() {
             (32, vec![1]),
         ),
         (
-            "[MTBB] Kaze Tachinu (BD 1080p) | The Wind Rises",
+            "[Group] Kaze Tachinu (BD 1080p) | The Wind Rises",
             (31, vec![1]),
         ),
         (
-            "[SubsPlease] Chou Kaguya-hime! (1080p) [ABCD1234].mkv",
+            "[Group] Chou Kaguya-hime! (1080p) [ABCD1234].mkv",
             (43, vec![1]),
         ),
         ("[Group] Suzume no Tojimari (BD 1080p)", (40, vec![1])),
         // The series keeps its own episodes, and a pack of it that names
         // no range is still no episode.
-        ("[SubsPlease] Jujutsu Kaisen - 05 (1080p)", (27, vec![5])),
+        ("[Group] Jujutsu Kaisen - 05 (1080p)", (27, vec![5])),
         (
-            "[Judas] Jujutsu Kaisen [BD 1080p][HEVC x265 10bit]",
+            "[Group] Jujutsu Kaisen [BD 1080p][HEVC x265 10bit]",
             (27, vec![]),
         ),
     ] {
@@ -1585,7 +1582,7 @@ fn a_series_disc_release_is_not_its_one_episode_namesake() {
     let jjk = franchise_graph("jujutsu-kaisen");
     for rows in [&[(1, 131573)][..], &[(1, 131573), (2, 113415)]] {
         let metas = fixture_metas(&jjk, rows);
-        let title = "[SubsPlease] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv";
+        let title = "[Group] Jujutsu Kaisen 0 (1080p) [ABCD1234].mkv";
         assert_eq!(sweep_takes(title, &metas), Some((1, vec![1])), "{title}");
     }
 }
@@ -1603,8 +1600,8 @@ fn a_seasons_ova_is_not_named_by_its_season() {
         SeriesMeta::from_series(&season),
     ];
     for title in [
-        "[SubsPlease] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv",
-        "[SubsPlease] Golden Kamuy S2 - 03 (1080p) [ABCD1234].mkv",
+        "[Group] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv",
+        "[Group] Golden Kamuy S2 - 03 (1080p) [ABCD1234].mkv",
         "Golden Kamuy S02E02 1080p CR WEB-DL AAC2.0 H 264-VARYG",
     ] {
         assert_eq!(
@@ -1615,13 +1612,13 @@ fn a_seasons_ova_is_not_named_by_its_season() {
     }
     // With only the OVA in the library the weekly is nobody's.
     let alone = [SeriesMeta::from_series(&ova)];
-    let title = "[SubsPlease] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv";
+    let title = "[Group] Golden Kamuy S2 - 01 (1080p) [ABCD1234].mkv";
     assert_eq!(sweep_takes(title, &alone), None, "{title}");
     // The OVA's own release is still its, and so is one that names the
     // season and says it is a special.
     for title in [
         "[Group] Golden Kamuy 2nd Season OVA - 02 [BD 1080p]",
-        "[GJM] Golden Kamuy S2 - OVA2 (BD 1080p) [ABCD1234].mkv",
+        "[Group] Golden Kamuy S2 - OVA2 (BD 1080p) [ABCD1234].mkv",
     ] {
         assert_eq!(sweep_takes(title, &both), Some((1, vec![2])), "{title}");
     }
@@ -1641,7 +1638,7 @@ fn a_seasons_ova_is_not_named_by_its_season() {
         Some((2, vec![1])),
         "{title}"
     );
-    let title = "[Onalrie] Diamond no Ace Act II S02 - E05 [1080p WEBRip AV1]";
+    let title = "[Group] Diamond no Ace Act II S02 - E05 [1080p WEBRip AV1]";
     assert_eq!(
         sweep_takes(title, &[SeriesMeta::from_series(&whole)]),
         Some((1, vec![5])),
@@ -1661,11 +1658,11 @@ fn a_franchise_name_with_a_number_an_earlier_entry_holds_is_not_the_sequels() {
     metas[1].series.cumulative_prior_episodes = 12;
     metas[1].series.cumulative_offset_source = "rule".to_string();
     for n in [13, 18, 22, 23] {
-        let title = format!("[SubsPlease] Mushoku Tensei - {n} (1080p) [ABCD1234].mkv");
+        let title = format!("[Group] Mushoku Tensei - {n} (1080p) [ABCD1234].mkv");
         assert_eq!(episodes_taken(&title, &metas), Vec::<i32>::new(), "{title}");
     }
     // The first cour's own numbers stay its.
-    let title = "[SubsPlease] Mushoku Tensei - 05 (1080p) [ABCD1234].mkv";
+    let title = "[Group] Mushoku Tensei - 05 (1080p) [ABCD1234].mkv";
     assert_eq!(sweep_takes(title, &metas), Some((1, vec![5])), "{title}");
 }
 
@@ -1678,7 +1675,7 @@ fn a_title_in_two_languages_is_named_by_the_side_that_names_the_series() {
     let cases = [
         (
             "Sousou no Frieren",
-            "[Lilith-Raws] 葬送的芙莉蓮 / Sousou no Frieren - 05 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4]",
+            "[Group] 葬送的芙莉蓮 / Sousou no Frieren - 05 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4]",
             5,
         ),
         (
