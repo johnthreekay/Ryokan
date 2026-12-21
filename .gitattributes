@@ -1,7 +1,9 @@
-# Keep the generated license notices (about 680 KB of HTML) and the
-# cargo-about template out of GitHub's language bar. `linguist-generated`
-# also collapses the file in PR diffs; `linguist-vendored` does not.
+# Keep the generated license notices (about 680 KB of HTML), the
+# cargo-about template and the maintainer scripts out of GitHub's
+# language bar. `linguist-generated` also collapses the file in PR
+# diffs. `linguist-vendored` and `-linguist-detectable` don't.
 # https://github.com/github-linguist/linguist/blob/main/docs/overrides.md
 
 licenses/THIRD_PARTY_LICENSES.html linguist-generated
 about.hbs linguist-vendored
+scripts/** -linguist-detectable
