@@ -242,19 +242,7 @@ impl LaterSeason {
             };
         }
 
-        let mut parts: Vec<(i64, TvdbPlacement)> = Vec::new();
-        for ids in anibridge::lookup_by_tvdb(show.tvdb_id, Some(self.number)).await {
-            let Some(id) = ids.anilist_id else {
-                continue;
-            };
-            parts.extend(
-                anibridge::tvdb_placements(id)
-                    .await
-                    .into_iter()
-                    .filter(|p| p.tvdb_id == show.tvdb_id && p.season == self.number)
-                    .map(|p| (id, p)),
-            );
-        }
+        let parts = season_parts(show.tvdb_id, self.number).await;
         // One entry over every season (`One Piece S21E1100`): the number may
         // be the show's own, and there is no other entry to mistake it for.
         let runs_through =
@@ -305,6 +293,24 @@ impl LaterSeason {
             _ => Place::Nowhere,
         }
     }
+}
+
+/// The entries of one TVDB season, and where each one's episodes fall in it.
+pub(super) async fn season_parts(tvdb_id: i64, season: i32) -> Vec<(i64, TvdbPlacement)> {
+    let mut parts = Vec::new();
+    for ids in anibridge::lookup_by_tvdb(tvdb_id, Some(season)).await {
+        let Some(id) = ids.anilist_id else {
+            continue;
+        };
+        parts.extend(
+            anibridge::tvdb_placements(id)
+                .await
+                .into_iter()
+                .filter(|p| p.tvdb_id == tvdb_id && p.season == season)
+                .map(|p| (id, p)),
+        );
+    }
+    parts
 }
 
 /// What the mappings say of a release.

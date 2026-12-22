@@ -15,6 +15,9 @@
 //!    substantive token with the hit (guards against an unrelated top hit
 //!    for a short or mangled query).
 //!
+//! A single release numbered past the end of the entry steps 1 and 2 find
+//! is a later part's, which [`cour`] works out, or nobody's for sure.
+//!
 //! Steps 3 and 4 take the hit only when the release isn't another entry's
 //! ([`is_another_entrys`]), and a pack that names its seasons only for one
 //! of them. The import lands a person's pick over any file, so a wrong link
@@ -29,6 +32,7 @@
 //! [`grab_episode_list`], so callers can write the grabbed tags before
 //! post-processing runs.
 
+mod cour;
 mod season;
 
 use std::collections::HashSet;
@@ -44,12 +48,15 @@ use crate::services::grab_commit::{
     series_names,
 };
 use crate::services::identify::{self, Franchise};
+use crate::services::manual_import::mapping::entry_from_detail;
+use crate::services::manual_import::matching::title_slots;
 use crate::services::numbering::{Numbering, NumberingSetting};
 use crate::services::post_processing::{self, single_entry};
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
 use crate::services::{
     anilist, anime_relations, auto_expand, auto_search, logger, media, metadata_sync, rss,
 };
+use cour::{Holder, Named, PastTheEnd};
 
 /// Result of [`resolve_or_add_series_for_grab`]: enough for the grab
 /// handler to write the linkage rows and pick the toast.
@@ -657,6 +664,108 @@ async fn holds_more(
     LibraryLinkOutcome::HoldsMore { al_title }
 }
 
+/// [`cour`]'s answer for the row the matcher took, whose `episodes` are the
+/// release's as it reads them. Offline.
+async fn holder_past_row(
+    db: &sqlx::SqlitePool,
+    release: &ParsedTitle,
+    is_batch: bool,
+    row: &series::Series,
+    episodes: &[i32],
+) -> Holder {
+    // A number the row reads as an episode it has is that one.
+    if row
+        .episodes
+        .is_some_and(|count| episodes.iter().any(|ep| *ep <= count))
+    {
+        return Holder::Itself;
+    }
+    let named = Named {
+        id: row.anilist_id,
+        names: series_names(row),
+        episodes: row.episodes,
+        offset: row.cumulative_prior_episodes,
+    };
+    let Some(past) = PastTheEnd::of(release, is_batch, named) else {
+        return Holder::Itself;
+    };
+    let cached = metadata_cache::get_by_series_id(db, row.id)
+        .await
+        .ok()
+        .flatten();
+    past.holder(db, cached.as_ref().map(|cached| &cached.detail))
+        .await
+}
+
+/// [`cour`]'s answer for the search's first hit, with the entry to go on
+/// with. `Err` names an entry that could not be looked up.
+async fn holder_past_hit(
+    db: &sqlx::SqlitePool,
+    release: &ParsedTitle,
+    is_batch: bool,
+    hit: &anilist::AnimeEntry,
+) -> Result<(Holder, anilist::AnimeEntry), (i64, String)> {
+    let offset = match series::get_by_anilist_id(db, hit.id).await {
+        Ok(Some(row)) => row.cumulative_prior_episodes,
+        _ => anime_relations::offset_for(hit.id, hit.id_mal).map_or(0, |rule| rule.episodes),
+    };
+    let named = Named {
+        id: hit.id,
+        names: title_slots(hit).map(str::to_string).collect(),
+        episodes: hit.episodes,
+        offset,
+    };
+    let Some(past) = PastTheEnd::of(release, is_batch, named) else {
+        return Ok((Holder::Itself, hit.clone()));
+    };
+    // A one-episode hit's relations decide nothing here, and a film in the
+    // library is linked with AniList down.
+    let detail = match hit.episodes {
+        Some(1) => None,
+        _ => Some(
+            anilist::get_anime_detail(hit.id)
+                .await
+                .map_err(|error| (hit.id, error))?,
+        ),
+    };
+    let part = match past.holder(db, detail.as_ref()).await {
+        Holder::Part(part) => part,
+        other => return Ok((other, hit.clone())),
+    };
+    let entry = entry_from_detail(
+        &anilist::get_anime_detail(part.id)
+            .await
+            .map_err(|error| (part.id, error))?,
+    );
+    if past.fits(&part, entry.episodes) {
+        Ok((Holder::Part(part), entry))
+    } else {
+        Ok((Holder::Nowhere, hit.clone()))
+    }
+}
+
+async fn ambiguous_row(
+    db: &sqlx::SqlitePool,
+    title: &str,
+    row: &series::Series,
+) -> LibraryLinkOutcome {
+    let named = pick_title(
+        &title_language(db).await,
+        &row.title_english,
+        &row.title_romaji,
+        &row.title_native,
+    )
+    .to_string();
+    LibraryLinkOutcome::AmbiguousMatch {
+        parsed_title: extract_anime_title(title).unwrap_or_default(),
+        al_title: if named.is_empty() {
+            row.title.clone()
+        } else {
+            named
+        },
+    }
+}
+
 /// Orchestrator. See module docs for the resolution chain.
 pub async fn resolve_or_add_series_for_grab(
     state: &AppState,
@@ -664,20 +773,39 @@ pub async fn resolve_or_add_series_for_grab(
     is_batch: bool,
     files: ReleaseFiles<'_>,
 ) -> LibraryLinkOutcome {
+    let release = release_title::parse(title);
+
     // 1. Cheap fuzzy match (no API).
-    if let Some((s, eps)) = rss::match_library_title(&state.db, title, is_batch).await {
-        // The matcher reads the title alone, which can be the whole run's.
-        if s.episodes == Some(1) {
-            let entry = entry_of(&s);
-            let grab_series = GrabSeries::of(&state.db, &s).await;
-            if outgrows(state, &entry, &grab_series, title, is_batch, files).await {
-                return holds_more(state, &title_language(&state.db).await, &entry, title).await;
-            }
-        }
-        return LibraryLinkOutcome::LinkedExisting {
-            series: s,
-            episode_numbers: eps,
+    if let Some((row, eps)) = rss::match_library_title(&state.db, title, is_batch).await {
+        let found = match holder_past_row(&state.db, &release, is_batch, &row, &eps).await {
+            Holder::Itself => Some((row, eps)),
+            Holder::Part(part) => match series::get_by_anilist_id(&state.db, part.id).await {
+                Ok(Some(tracked)) => {
+                    if is_another_entrys_than_row(&state.db, &release, &tracked).await {
+                        return ambiguous_row(&state.db, title, &row).await;
+                    }
+                    Some((tracked, part.episodes))
+                }
+                // Not in the library: added below.
+                _ => None,
+            },
+            Holder::Nowhere => return ambiguous_row(&state.db, title, &row).await,
         };
+        if let Some((series, episode_numbers)) = found {
+            // The matcher reads the title alone, which can be the whole run's.
+            if series.episodes == Some(1) {
+                let entry = entry_of(&series);
+                let grab_series = GrabSeries::of(&state.db, &series).await;
+                if outgrows(state, &entry, &grab_series, title, is_batch, files).await {
+                    return holds_more(state, &title_language(&state.db).await, &entry, title)
+                        .await;
+                }
+            }
+            return LibraryLinkOutcome::LinkedExisting {
+                series,
+                episode_numbers,
+            };
+        }
     }
 
     // 2. The title's own name for the show.
@@ -688,7 +816,6 @@ pub async fn resolve_or_add_series_for_grab(
     // One read, so the stored title and the toast agree.
     let title_pref = title_language(&state.db).await;
 
-    let release = release_title::parse(title);
     let ambiguous = |hit: &anilist::AnimeEntry| LibraryLinkOutcome::AmbiguousMatch {
         parsed_title: parsed_title.clone(),
         al_title: entry_display_title(&title_pref, hit).to_string(),
@@ -743,7 +870,11 @@ pub async fn resolve_or_add_series_for_grab(
         }
         closest.get_or_insert_with(|| top.clone());
     }
-    let Some(season::Found { entry: top, last }) = found else {
+    let Some(season::Found {
+        entry: mut top,
+        last,
+    }) = found
+    else {
         return match closest {
             Some(hit) => ambiguous(&hit),
             None => LibraryLinkOutcome::NoMatch {
@@ -751,6 +882,32 @@ pub async fn resolve_or_add_series_for_grab(
             },
         };
     };
+
+    // A later season's entry was found by its number already.
+    let mut part_episodes = None;
+    if later.is_none() {
+        match holder_past_hit(&state.db, &release, is_batch, &top).await {
+            Ok((Holder::Itself, _)) => {}
+            Ok((Holder::Part(part), entry)) => {
+                part_episodes = Some(part.episodes);
+                top = entry;
+            }
+            Ok((Holder::Nowhere, _)) => return ambiguous(&top),
+            Err((al_id, e)) => {
+                logger::warn(
+                    &state.db,
+                    LogCategory::Library,
+                    &format!("Manual grab not linked: AL detail fetch failed for id={al_id}"),
+                    &e,
+                )
+                .await;
+                return LibraryLinkOutcome::DetailFetchFailed {
+                    al_id,
+                    al_title: entry_display_title(&title_pref, &top).to_string(),
+                };
+            }
+        }
+    }
 
     // 4. The hit's id in the library.
     let mut existing = series::get_by_anilist_id(&state.db, top.id)
@@ -778,7 +935,10 @@ pub async fn resolve_or_add_series_for_grab(
         if outgrows(state, &top, &grab_series, title, is_batch, files).await {
             return holds_more(state, &title_pref, &top, title).await;
         }
-        let mut eps = grab_episode_list(title, &grab_series, GrabFor::Whole, is_batch);
+        let mut eps = match part_episodes {
+            Some(episodes) => episodes,
+            None => grab_episode_list(title, &grab_series, GrabFor::Whole, is_batch),
+        };
         eps.retain(|ep| *ep <= last);
         return LibraryLinkOutcome::LinkedByAnilist {
             series: existing,
@@ -910,14 +1070,17 @@ pub async fn resolve_or_add_series_for_grab(
         }
     });
 
-    let mut eps = grab_episode_list(
-        title,
-        &GrabSeries::of(&state.db, &series_row)
-            .await
-            .with_episode_count(detail.episodes),
-        GrabFor::Whole,
-        is_batch,
-    );
+    let mut eps = match part_episodes {
+        Some(episodes) => episodes,
+        None => grab_episode_list(
+            title,
+            &GrabSeries::of(&state.db, &series_row)
+                .await
+                .with_episode_count(detail.episodes),
+            GrabFor::Whole,
+            is_batch,
+        ),
+    };
     eps.retain(|ep| *ep <= last);
     LibraryLinkOutcome::AutoAdded {
         series: series_row,

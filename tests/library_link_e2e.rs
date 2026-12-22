@@ -2837,3 +2837,207 @@ async fn a_film_with_an_unticked_extra_is_linked_with_anilist_down() {
     let (status, _) = confirm(&db, "[Group] Paper Harbor [BD 1080p]", &files, &[0]).await;
     assert_eq!(status.as_deref(), Some("linked"));
 }
+
+const TYBW_S01E49: &str = "[ToonsHub] Bleach Thousand-Year Blood War S01E49 1080p BILI WEB-DL";
+
+/// Mounts the four cours of BLEACH: Thousand-Year Blood War, which TVDB keeps
+/// in one season.
+async fn mount_tybw(mock: &MockServer) {
+    anibridge::seed_mappings_for_tests(
+        r#"{
+            "anilist:116674": {"tvdb_show:74796:s17": {"1-13": "1-13"}},
+            "anilist:159322": {"tvdb_show:74796:s17": {"1-13": "14-26"}},
+            "anilist:169755": {"tvdb_show:74796:s17": {"1-14": "27-40"}},
+            "anilist:185874": {"tvdb_show:74796:s17": {"1-": "41-"}}
+        }"#,
+    )
+    .await;
+    mount_show(
+        mock,
+        "Bleach Thousand-Year Blood War",
+        &[
+            (116674, "BLEACH: Thousand-Year Blood War", 13),
+            (
+                159322,
+                "BLEACH: Thousand-Year Blood War - The Separation",
+                13,
+            ),
+            (169755, "BLEACH: Thousand-Year Blood War - The Conflict", 14),
+            (185874, "BLEACH: Thousand-Year Blood War - The Calamity", 10),
+        ],
+    )
+    .await;
+}
+
+/// Web rips number the cours through under the name of the first, so its
+/// number says which entry is added.
+#[tokio::test]
+async fn a_number_past_the_first_cour_adds_the_one_that_holds_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    mount_tybw(&mock).await;
+
+    for in_library in [false, true] {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        if in_library {
+            let id = seed_series(&db, 116674, "BLEACH: Thousand-Year Blood War").await;
+            sqlx::query("UPDATE series SET episodes = 13 WHERE id = ?")
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        match resolve_or_add_series_for_grab(
+            &state,
+            TYBW_S01E49,
+            false,
+            ReleaseFiles::Listed(vec![]),
+        )
+        .await
+        {
+            LibraryLinkOutcome::AutoAdded {
+                series,
+                episode_numbers,
+            } => {
+                assert_eq!(series.anilist_id, 185874);
+                assert_eq!(episode_numbers, vec![9]);
+            }
+            other => panic!("expected the fourth cour to be added, got {other:?}"),
+        }
+    }
+
+    // Tracked, under a name the release's is not matched to.
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let id = seed_series(&db, 185874, "ZZZZZZZZZZZZZZZZ").await;
+    sqlx::query(
+        "UPDATE series SET episodes = 10, cumulative_prior_episodes = 40, \
+         cumulative_offset_source = 'rule', cumulative_offset_season = 17 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    match resolve_or_add_series_for_grab(&state, TYBW_S01E49, false, ReleaseFiles::Listed(vec![]))
+        .await
+    {
+        LibraryLinkOutcome::LinkedByAnilist {
+            series,
+            episode_numbers,
+        } => {
+            assert_eq!(series.anilist_id, 185874);
+            assert_eq!(episode_numbers, vec![9]);
+        }
+        other => panic!("expected LinkedByAnilist, got {other:?}"),
+    }
+    teardown();
+}
+
+#[tokio::test]
+async fn a_number_past_every_cour_adds_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    mount_tybw(&mock).await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let title = TYBW_S01E49.replace("S01E49", "S01E51");
+    let outcome =
+        resolve_or_add_series_for_grab(&state, &title, false, ReleaseFiles::Listed(vec![])).await;
+    assert!(
+        matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(series_ids(&db).await, Vec::<i64>::new());
+    teardown();
+}
+
+/// `Part 2 - 13` can be the second part's own last episode or its first
+/// counted on from the 12 before it.
+#[tokio::test]
+async fn a_part_named_beside_a_number_it_has_itself_adds_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (140960, 405920, 1, 1, 12),
+        (142838, 405920, 1, 13, 25),
+    ])
+    .await;
+    for name in ["SPY x FAMILY", "SPY x FAMILY Part 2"] {
+        mount_show(
+            &mock,
+            name,
+            &[
+                (140960, "SPY x FAMILY", 12),
+                (142838, "SPY x FAMILY Cour 2", 13),
+            ],
+        )
+        .await;
+    }
+
+    for (title, expected) in [
+        ("[Group] SPY x FAMILY Part 2 - 13 [1080p]", None),
+        ("[Group] SPY x FAMILY - 13 [1080p]", Some(1)),
+        ("[Group] SPY x FAMILY S01E25 [1080p]", Some(13)),
+    ] {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let added = match resolve_or_add_series_for_grab(
+            &state,
+            title,
+            false,
+            ReleaseFiles::Listed(vec![]),
+        )
+        .await
+        {
+            LibraryLinkOutcome::AutoAdded {
+                series,
+                episode_numbers,
+            } => {
+                assert_eq!(series.anilist_id, 142838, "{title}");
+                assert_eq!(episode_numbers.len(), 1, "{title}");
+                Some(episode_numbers[0])
+            }
+            LibraryLinkOutcome::AmbiguousMatch { .. } => None,
+            other => panic!("{title}: {other:?}"),
+        };
+        assert_eq!(added, expected, "{title}");
+    }
+    teardown();
+}
+
+/// Nothing follows the one season of this show, so an episode past AniList's
+/// count is still its own.
+#[tokio::test]
+async fn a_number_past_the_end_of_a_show_with_no_sequel_is_its_own() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[(900001, 990001, 1, 1, 12)]).await;
+    mount_show(&mock, "Neutral Show", &[(900001, "Neutral Show", 12)]).await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    match resolve_or_add_series_for_grab(
+        &state,
+        "[Group] Neutral Show S01E13 [1080p]",
+        false,
+        ReleaseFiles::Listed(vec![]),
+    )
+    .await
+    {
+        LibraryLinkOutcome::AutoAdded {
+            series,
+            episode_numbers,
+        } => {
+            assert_eq!(series.anilist_id, 900001);
+            assert_eq!(episode_numbers, vec![13]);
+        }
+        other => panic!("expected the show to be added, got {other:?}"),
+    }
+    teardown();
+}
