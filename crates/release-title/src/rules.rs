@@ -3491,11 +3491,25 @@ fn episode_slot(
     (wins && !ctx.zero_padded(j)).then_some(Slot::Contested)
 }
 
+/// A number written before the one a claim reads ([`numbers_before`]).
+#[derive(Debug, Clone)]
+pub(super) struct EarlierNumber {
+    pub value: i32,
+    /// Its token, as in `anchors::Word::token`.
+    pub token: usize,
+    /// Its value and digits when it is zero-padded, as an episode's is.
+    pub padded: Option<(u32, u8)>,
+    /// A dash comes before it.
+    pub set_off: bool,
+    /// No other word or number comes between it and the claim's.
+    pub ends_the_name: bool,
+}
+
 /// The numbers other than the claim's written before token `end`, where its
 /// own is: each may be the episode, and the claim's its title's. In the open
 /// or alone in a bracket. A year is none, and neither is a season's, a part's
 /// or a volume's number.
-fn numbers_before(ctx: &Ctx, end: usize, claim: &EpisodeClaim) -> Vec<i32> {
+fn numbers_before(ctx: &Ctx, end: usize, claim: &EpisodeClaim) -> Vec<EarlierNumber> {
     let class_before = |i: usize| ctx.prev(i).map(|p| ctx.class[p]);
     let alone = |i: usize| {
         ctx.prev(i)
@@ -3503,6 +3517,18 @@ fn numbers_before(ctx: &Ctx, end: usize, claim: &EpisodeClaim) -> Vec<i32> {
             && ctx
                 .next(i)
                 .is_some_and(|n| matches!(ctx.toks[n].kind, Kind::Close(_)))
+    };
+    let is_bracket = |k: usize| matches!(ctx.toks[k].kind, Kind::Open(_) | Kind::Close(_));
+    let set_off = |i: usize| {
+        let mut before = (0..i).rev().filter(|&k| !ctx.skip[k] && !is_bracket(k));
+        before
+            .next()
+            .is_some_and(|k| matches!(ctx.toks[k].kind, Kind::SegDash | Kind::LeadDash))
+    };
+    let ends_the_name = |i: usize| {
+        (i + 1..end).filter(|&k| !ctx.skip[k]).all(|k| {
+            ctx.episode_num(k).is_none() && !(ctx.toks[k].is_word() && ctx.class[k] == Class::Plain)
+        })
     };
     (0..end)
         .filter(|&i| !ctx.skip[i] && (ctx.toks[i].depth == 0 || alone(i)))
@@ -3512,9 +3538,20 @@ fn numbers_before(ctx: &Ctx, end: usize, claim: &EpisodeClaim) -> Vec<i32> {
                 Some(Class::SeasonWord | Class::PartWord | Class::VolWord)
             )
         })
-        .filter_map(|i| ctx.episode_num(i))
-        .map(|v| v as i32)
-        .filter(|v| *v > 0 && !(claim.first..=claim.last).contains(v))
+        .filter_map(|i| {
+            let value = ctx.episode_num(i)?;
+            Some(EarlierNumber {
+                value: value as i32,
+                token: i,
+                padded: ctx
+                    .num(i)
+                    .filter(|_| ctx.zero_padded(i))
+                    .map(|(v, d, _)| (v, d)),
+                set_off: set_off(i),
+                ends_the_name: ends_the_name(i),
+            })
+        })
+        .filter(|n| n.value > 0 && !(claim.first..=claim.last).contains(&n.value))
         .collect()
 }
 

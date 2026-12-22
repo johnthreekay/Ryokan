@@ -452,6 +452,11 @@ fn only_a_second_number_leaves_the_episode_open() {
             "JJK 23 The Origin of Blind Obedience - 2.mkv",
             "Jujutsu Kaisen",
         ),
+        // The name's 2 is its season, and 02 the episode.
+        (
+            "Jujutsu Kaisen - 02 The Road - 1.mkv",
+            "JUJUTSU KAISEN Season 2",
+        ),
         ("Marginal#4 - 07 The Road.mkv", MARGINAL_4),
         ("Kaiju No. 8 - Mission Recon.mkv", "Kaiju No. 8"),
         ("[Old] Jujutsu Kaisen - OVA 01 [DVD].mkv", "Jujutsu Kaisen"),

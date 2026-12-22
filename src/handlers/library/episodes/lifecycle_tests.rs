@@ -2102,6 +2102,33 @@ async fn a_delete_never_takes_a_file_that_may_be_another_episode() {
     }
 }
 
+/// The series' own name has the number: 2 is its season, and in the file it
+/// is the episode.
+#[tokio::test]
+async fn a_delete_leaves_the_episode_numbered_like_the_season() {
+    let own = "Season 01/JUJUTSU KAISEN Season 2 - S01E01.mkv";
+    let theirs = "Jujutsu Kaisen - 02 Title - 1.mkv";
+    let lib = library(145_064).await;
+    let folder = lib.file.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(folder.join("Season 01")).unwrap();
+    lib.becomes("JUJUTSU KAISEN Season 2", 23, &[own, theirs])
+        .await;
+
+    assert_eq!(lib.delete(1).await.0, StatusCode::OK);
+    assert!(!folder.join(own).exists(), "episode 1 was left");
+    for _ in 0..2 {
+        assert_eq!(lib.delete(1).await.0, StatusCode::CONFLICT);
+        assert!(folder.join(theirs).exists(), "deleted episode 2's file");
+    }
+
+    // The season's number after the name, as a release writes it.
+    let lib = library(145_065).await;
+    let released = "[Group] Jujutsu Kaisen 2 - 01 [1080p].mkv";
+    lib.becomes("JUJUTSU KAISEN Season 2", 23, &[released])
+        .await;
+    assert_eq!(lib.delete(1).await, (StatusCode::OK, vec![]));
+}
+
 /// The toast's Undo puts episode 2 back beside a file that only may be
 /// episode 2 as well. And the episode 23 an older version took for episode
 /// 2 comes back beside the real one.

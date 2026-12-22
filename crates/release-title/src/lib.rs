@@ -234,9 +234,9 @@ pub struct ParsedTitle {
     /// The other numbers written before the one `episodes` reads (23 in
     /// `Show - 23 The Origin of Blind Obedience - 2`,
     /// `rules::numbers_before`).
-    earlier_numbers: Vec<i32>,
+    earlier_numbers: Vec<rules::EarlierNumber>,
     /// The same for `dash_past_mark`.
-    numbers_before_dash: Vec<i32>,
+    numbers_before_dash: Vec<rules::EarlierNumber>,
     anchor_words: Vec<anchors::Word>,
     /// Alternate names written beside the main one (see
     /// [`ParsedTitle::name_zones`]).
@@ -666,9 +666,9 @@ impl ParsedTitle {
     }
 
     /// Whether the number read may not be the file's episode, for a caller
-    /// about to delete the file. An earlier number that is no part of the
-    /// series' name can be the episode instead: an episode mark before a
-    /// dash's number (`Show E5 - Title - 10`), or any other number (`Show -
+    /// about to delete the file. An earlier number can be the episode instead,
+    /// unless it stands where the series' name has it: an episode mark before
+    /// a dash's number (`Show E5 - Title - 10`), or any other number (`Show -
     /// 23 The Origin of Blind Obedience - 2`, `Show (23) Title #2`). Which of
     /// the two it is, the name does not say: `Show - 800 Million - 05` is the
     /// same shape. And a mark that is part of the series' name says nothing
@@ -690,13 +690,15 @@ impl ParsedTitle {
             }
             &self.earlier_numbers
         };
-        // The show's own, unless the file writes it more often than the name
-        // does (`3-gatsu no Lion - 03 Title - 2`, where `3-gatsu` is a word).
+        // The show's own where it stands as a name writes it, unless the file
+        // writes it more often than the name does (`3-gatsu no Lion - 03 Title
+        // - 2`, where `3-gatsu` is a word).
         others.iter().any(|n| {
-            let text = n.to_string();
+            let text = n.value.to_string();
             let in_words = words.iter().filter(|w| w.num.is_none() && w.text == text);
-            let alone = others.iter().filter(|other| *other == n);
-            alone.count() + in_words.count() > anchors.times_written(*n)
+            let alone = others.iter().filter(|other| other.value == n.value);
+            alone.count() + in_words.count() > anchors.times_written(n.value)
+                || !anchors.hold_the_number(words, n)
         })
     }
 

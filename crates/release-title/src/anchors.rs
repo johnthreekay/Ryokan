@@ -12,12 +12,15 @@
 
 use super::lexer::{Kind, lex};
 use super::normalize::{fold, normalize};
+use super::rules::EarlierNumber;
 use super::vocab::{Class, EXTRA_LABELS, LABELS_AFTER_A_NUMBER, classify, name_says_sequel};
 
 /// One word of the title text the anchors are matched against.
 #[derive(Debug, Clone)]
 pub(super) struct Word {
     pub text: String,
+    /// The token it was read off.
+    pub token: usize,
     pub num: Option<(u32, u8)>,
     /// A season marker (`S2`, `II`, `4th`), skipped between the name and
     /// the episode.
@@ -39,6 +42,8 @@ pub struct SeriesAnchors {
     /// The names that end in a zero-padded number (`Digimon Adventure
     /// 02`), each with that number's digits ([`padded_ending`]).
     padded: Vec<(Vec<String>, u8)>,
+    /// Every zero-padded number the names write, with its digits.
+    padded_numbers: Vec<(u32, u8)>,
     /// The series is not a TV entry (OVA, ONA, special, movie): a special
     /// marker is part of its name, so `OVA 01` is its episode 1.
     specials_are_episodes: bool,
@@ -62,11 +67,13 @@ impl SeriesAnchors {
     pub fn new<S: AsRef<str>>(aliases: &[S]) -> Self {
         let mut seqs: Vec<Vec<String>> = Vec::new();
         let mut padded = Vec::new();
+        let mut padded_numbers = Vec::new();
         for alias in aliases {
             let words: Vec<String> = alias_words(alias.as_ref());
             if words.is_empty() {
                 continue;
             }
+            padded_numbers.extend(numbers_written_padded(alias.as_ref()));
             if let Some(digits) = padded_ending(alias.as_ref()) {
                 padded.push((words.clone(), digits));
             }
@@ -87,6 +94,7 @@ impl SeriesAnchors {
         Self {
             seqs,
             padded,
+            padded_numbers,
             specials_are_episodes: false,
             says_sequel: aliases.iter().any(|a| name_says_sequel(a.as_ref())),
         }
@@ -346,6 +354,45 @@ impl SeriesAnchors {
         self.seqs.iter().map(times).max().unwrap_or(0)
     }
 
+    /// Whether the number `n` stands in `words` as a name writes it: after the
+    /// same word, or with the whole name around it where a dash sets it off
+    /// (`Gundam - 0083 Stardust Memory`). Else a name's number is no word on
+    /// it: the `02` of `Show - 02 Title - 1` is not the 2 of "Show Season 2"
+    /// or of "Show 2", and neither pads it. A short name still ends in it
+    /// (`Kaiju 8 - 05` for "Kaiju No. 8", `Show 2 - 05` for "Show Season 2").
+    /// Whether a name writes `n` at all is [`Self::times_written`]'s to say.
+    pub(super) fn hold_the_number(&self, words: &[Word], n: &EarlierNumber) -> bool {
+        if let Some(padded) = n.padded
+            && !self.padded_numbers.contains(&padded)
+        {
+            return false;
+        }
+        if n.ends_the_name && !n.set_off {
+            return true;
+        }
+        let Some(at) = words.iter().position(|w| w.token == n.token) else {
+            return false;
+        };
+        let as_in = |seq: &[String], k: usize| {
+            if n.set_off && at > 0 {
+                let window = at
+                    .checked_sub(k)
+                    .and_then(|start| words.get(start..start + seq.len()));
+                k + 1 < seq.len()
+                    && window.is_some_and(|w| w.iter().zip(seq).all(|(a, b)| &a.text == b))
+            } else {
+                match (at, k) {
+                    (0, 0) => true,
+                    (0, _) | (_, 0) => false,
+                    _ => words[at - 1].text == seq[k - 1],
+                }
+            }
+        };
+        self.seqs
+            .iter()
+            .any(|seq| (0..seq.len()).any(|k| seq[k] == words[at].text && as_in(seq, k)))
+    }
+
     /// Whether one of the names is written anywhere in `words`.
     pub(super) fn are_written_in(&self, words: &[Word]) -> bool {
         self.seqs.iter().any(|seq| {
@@ -516,6 +563,16 @@ fn padded_ending(alias: &str) -> Option<u8> {
         .then_some(digits)
 }
 
+/// The zero-padded numbers a name writes, each with its digits.
+fn numbers_written_padded(alias: &str) -> Vec<(u32, u8)> {
+    let norm = normalize(alias);
+    let padded = |tok: &super::lexer::Tok| {
+        let (value, digits, _) = tok.num()?;
+        (digits >= 2 && tok.text.starts_with('0')).then_some((value, digits))
+    };
+    lex(&norm.text).toks.iter().filter_map(padded).collect()
+}
+
 /// Builds the title words from depth-0 tokens (skipping the leading group).
 pub(super) fn title_words(
     toks: &[super::lexer::Tok],
@@ -540,6 +597,7 @@ pub(super) fn title_words(
                 );
                 for part in tok.lower.split('-').filter(|p| !p.is_empty()) {
                     out.push(Word {
+                        token: i,
                         text: part.to_string(),
                         num: None,
                         season_marker: marker,
@@ -550,6 +608,7 @@ pub(super) fn title_words(
                 }
             }
             Kind::Num { value, digits, .. } => out.push(Word {
+                token: i,
                 text: value.to_string(),
                 num: Some((value, digits)),
                 season_marker: false,
@@ -558,6 +617,7 @@ pub(super) fn title_words(
                 claimed_mark,
             }),
             Kind::Decimal { .. } => out.push(Word {
+                token: i,
                 text: tok.lower.clone(),
                 num: None,
                 season_marker: false,
@@ -567,6 +627,7 @@ pub(super) fn title_words(
             }),
             // Kept so `S01-04` never reads as a marker then episode 4.
             Kind::RangeOp => out.push(Word {
+                token: i,
                 text: "-".into(),
                 num: None,
                 season_marker: false,
@@ -925,6 +986,49 @@ mod tests {
             "04.mkv",
         ] {
             assert!(!parse(name).names_only_an_extra(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_number_is_the_names_only_where_the_name_has_it() {
+        let in_doubt = |title: &str, name: &str| {
+            parse(title).may_be_another_episode(&SeriesAnchors::new(&[name]))
+        };
+        const SECOND: &str = "JUJUTSU KAISEN Season 2";
+        for (title, name) in [
+            ("Jujutsu Kaisen - 02 Title - 1", SECOND),
+            ("Jujutsu Kaisen 02 Title - 1", SECOND),
+            ("Jujutsu Kaisen - 2 Title - 1", SECOND),
+            ("Jujutsu Kaisen - (02) Title - 1", SECOND),
+            ("Jujutsu Kaisen - [02] Title - 1", SECOND),
+            ("Jujutsu Kaisen - 02 Title #1", SECOND),
+            ("Chihayafuru - 02 Title - 1", "Chihayafuru 2"),
+            ("Digimon Adventure - 02 Title - 1", "Digimon Adventure 02"),
+            ("Show 2 - 02 Title - 1", "Show Season 2 Part 2"),
+        ] {
+            assert_eq!(read(title, &[name]), [1], "{title}");
+            assert!(in_doubt(title, name), "{title}");
+        }
+        for (title, name) in [
+            ("Jujutsu Kaisen 2 - 05", SECOND),
+            ("Chihayafuru 2 - 05", "Chihayafuru 2"),
+            ("Digimon Adventure 02 - 05", "Digimon Adventure 02"),
+            // The name without its last or its middle words.
+            ("Kaiju 8 - 05", "Kaiju No. 8"),
+            ("Kaiju No. 8 - 05", "Kaiju No. 8"),
+            ("Mob 100 - 05", "Mob Psycho 100"),
+            // A number that opens the name, or stands in brackets.
+            ("86 - Eighty Six - 05", "86 EIGHTY-SIX"),
+            ("Eighty Six (86) - 22", "86 EIGHTY-SIX"),
+            ("3-gatsu no Lion - 05", "3-gatsu no Lion"),
+            // The dash is the name's own.
+            (
+                "Mobile Suit Gundam - 0083 Stardust Memory - 05",
+                "Mobile Suit Gundam 0083: Stardust Memory",
+            ),
+            ("Cyborg 009 (1979) - 01", "Cyborg 009"),
+        ] {
+            assert!(!in_doubt(title, name), "{title}");
         }
     }
 
