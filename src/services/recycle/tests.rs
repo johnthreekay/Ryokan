@@ -512,6 +512,7 @@ fn seed_entry(bin: &Path, date: &str, id: &str, bytes: u64) {
         recycled_at: 0,
         size_bytes: bytes,
         files: vec!["x.mkv".into()],
+        links: vec![],
     };
     fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
     fs::write(dir.join("x.mkv"), vec![0u8; bytes as usize]).unwrap();
@@ -829,4 +830,177 @@ async fn restore_never_recreates_a_series_folder_that_is_gone() {
 
     assert_eq!(out, RestoreOutcome::OriginalLocationMissing);
     assert!(!series.exists());
+}
+
+/// A library whose episode is a relative link to a file outside it, with a
+/// linked subtitle and a linked folder beside it. Returns the media root,
+/// the link and its target.
+#[cfg(unix)]
+fn seed_linked_episode(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::symlink;
+    let media = root.join("media");
+    let season = media.join("Show (2020)").join("Season 01");
+    let target = root.join("seeding").join("ep7.mkv");
+    write(&target, b"the seeding copy");
+    write(&root.join("seeding").join("ep7.ass"), b"subs");
+    fs::create_dir_all(&season).unwrap();
+    let link = season.join("Show - S01E07.mkv");
+    symlink("../../../seeding/ep7.mkv", &link).unwrap();
+    symlink("../../../seeding/ep7.ass", season.join("Show - S01E07.ass")).unwrap();
+    symlink("../../../seeding", season.join("Show - S01E07-more")).unwrap();
+    (media, link, target)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_episode_is_recycled_and_restored_as_the_link() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (media, link, target) = seed_linked_episode(tmp.path());
+    let subtitle = link.with_extension("ass");
+    let bin = tmp.path().join("recycle");
+    let bin_s = bin.to_str().unwrap();
+
+    let RecycleOutcome::Recycled { entry_id } =
+        recycle(&db, bin_s, RecycleKind::Episode, Some(1), "Show", &link)
+            .await
+            .unwrap()
+    else {
+        panic!("expected Recycled");
+    };
+
+    assert!(!link.is_symlink() && !subtitle.is_symlink());
+    assert!(
+        link.with_file_name("Show - S01E07-more").is_symlink(),
+        "a linked folder is no sidecar"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"the seeding copy");
+    let entry = find_entry(bin_s, &entry_id).await.unwrap().unwrap();
+    assert_eq!(
+        entry.manifest.links,
+        ["Show - S01E07.ass", "Show - S01E07.mkv"]
+    );
+    assert_eq!(entry.manifest.size_bytes, 0, "a link frees nothing");
+
+    let out = restore(bin_s, &entry_id, media.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        RestoreOutcome::Restored {
+            final_path: link.clone()
+        }
+    );
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        Path::new("../../../seeding/ep7.mkv")
+    );
+    assert_eq!(fs::read(&link).unwrap(), b"the seeding copy");
+    assert!(subtitle.is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_crosses_filesystems_as_a_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_media, link, target) = seed_linked_episode(tmp.path());
+    let bin = tmp.path().join("recycle");
+
+    let Ok(Inner::Recycled { entry_id, manifest }) = recycle_blocking(
+        bin.to_str().unwrap(),
+        RecycleKind::Episode,
+        None,
+        "Show",
+        &link,
+        true,
+    ) else {
+        panic!("expected Recycled");
+    };
+
+    let date = datetime::format_date(datetime::today());
+    let stored = bin.join(date).join(entry_id).join("Show - S01E07.mkv");
+    assert_eq!(
+        fs::read_link(stored).unwrap(),
+        Path::new("../../../seeding/ep7.mkv"),
+        "the target is neither copied nor rewritten"
+    );
+    assert_eq!(manifest.links.len(), 2);
+    assert!(!link.is_symlink());
+    assert_eq!(fs::read(&target).unwrap(), b"the seeding copy");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn without_a_bin_only_the_link_is_deleted() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_media, link, target) = seed_linked_episode(tmp.path());
+
+    let out = recycle(&db, "", RecycleKind::Episode, Some(1), "Show", &link)
+        .await
+        .unwrap();
+    assert_eq!(out, RecycleOutcome::DirectDeleted);
+    assert!(!link.is_symlink());
+    assert_eq!(fs::read(&target).unwrap(), b"the seeding copy");
+
+    // A dead link (the mount it leads to is down) goes the same way.
+    std::os::unix::fs::symlink("/nowhere/ep7.mkv", &link).unwrap();
+    let out = recycle(&db, "", RecycleKind::Episode, Some(1), "Show", &link)
+        .await
+        .unwrap();
+    assert_eq!(out, RecycleOutcome::DirectDeleted);
+    assert!(!link.is_symlink());
+
+    // A link to a folder is no episode file.
+    std::os::unix::fs::symlink(target.parent().unwrap(), &link).unwrap();
+    let err = recycle(&db, "", RecycleKind::Episode, Some(1), "Show", &link)
+        .await
+        .unwrap_err();
+    assert!(err.contains("not a regular file"), "{err}");
+    assert!(link.is_symlink());
+}
+
+#[tokio::test]
+async fn a_set_of_episode_files_is_retired_whole_or_not_at_all() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (season, seven) = seed_series(tmp.path());
+    let eight = season.join("Show - S01E08.mkv");
+    let refused = season.join("Show - S01E09.mkv");
+    fs::create_dir(&refused).unwrap();
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(&season)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let bin = tmp.path().join("recycle");
+
+    for bin in ["", bin.to_str().unwrap()] {
+        let set = [seven.clone(), eight.clone(), refused.clone()];
+        let err = recycle_episode_files(&db, bin, Some(1), "Show", &set)
+            .await
+            .unwrap_err();
+        assert!(err.contains("S01E09.mkv is not a regular file"), "{err}");
+        assert_eq!(names(), before, "bin {bin:?}");
+        assert_eq!(fs::read(&seven).unwrap(), b"video-bytes-0123456789");
+        assert!(list_entries(bin).await.unwrap().is_empty());
+    }
+
+    // One that is gone already is no obstacle.
+    let set = [seven.clone(), season.join("Show - S01E10.mkv"), eight];
+    recycle_episode_files(&db, "", Some(1), "Show", &set)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(),
+        [
+            "Show - S01E070.mkv",
+            "Show - S01E070.nfo",
+            "Show - S01E09.mkv"
+        ]
+    );
 }

@@ -39,6 +39,10 @@ pub struct RecycleManifest {
     pub size_bytes: u64,
     /// Basenames inside the entry directory, main file last.
     pub files: Vec<String>,
+    /// Which of `files` are symlinks, stored as links. Restore takes no
+    /// other link for the entry's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
 }
 
 pub const MANIFEST_FILE: &str = "manifest.json";

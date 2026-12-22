@@ -27,7 +27,7 @@ use crate::models::{
 use crate::services::jellyfin::MetadataFiles;
 use crate::services::monitoring as monitoring_service;
 use crate::services::naming;
-use crate::services::recycle::{self, RecycleKind};
+use crate::services::recycle;
 use crate::services::{
     library_link, logger, media, metadata_sync, nfo, plexmatch, post_processing, progress,
 };
@@ -201,8 +201,8 @@ async fn existing_files_for_episode(
 }
 
 /// A Replace's second half, once the new file is staged: retire the old
-/// files through the recycle bin, then rename the staged file onto
-/// `dest`. A refused recycle must not become an overwrite: the staging is
+/// files through the recycle bin, all or none, then rename the staged file
+/// onto `dest`. A refused recycle must not become an overwrite: the staging is
 /// undone (`unstage_upgrade`) and the reason returned. `paths` is (staged,
 /// source, dest).
 async fn retire_and_swap(
@@ -214,20 +214,12 @@ async fn retire_and_swap(
     mode: &str,
     (staged, src, dest): (&Path, &Path, &Path),
 ) -> Result<(), String> {
-    for old_path in old {
-        if let Err(e) = recycle::recycle(
-            db,
-            recycle_bin_path,
-            RecycleKind::Episode,
-            Some(series_id),
-            series_title,
-            old_path,
-        )
-        .await
-        {
-            post_processing::unstage_upgrade(db, mode, staged, src).await;
-            return Err(format!("{}: {e}", old_path.display()));
-        }
+    if let Err(e) =
+        recycle::recycle_episode_files(db, recycle_bin_path, Some(series_id), series_title, old)
+            .await
+    {
+        post_processing::unstage_upgrade(db, mode, staged, src).await;
+        return Err(e);
     }
     tokio::fs::rename(staged, dest).await.map_err(|e| {
         format!(
@@ -1942,6 +1934,62 @@ mod tests {
             .filter(|n| n.ends_with(".mkv") || n.ends_with(".ryokan-new"))
             .collect();
         assert_eq!(season, vec!["Show - 01 [WEB 720p].mkv".to_string()]);
+    }
+
+    /// A Replace over two old files, episode 5 a link and episode 6 in a
+    /// folder Ryokan can't write to: nothing goes until both can, and the
+    /// file the link names stays either way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replace_retires_all_of_its_old_files_or_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("hardlink", false).await;
+        let sid = seed_series(&f.state.db, 100, "Show").await;
+        let named = f.src.join("seeding/Show - 05 [WEB 720p].mkv");
+        let five = f.media.join("Show/Season 01/Show - 05 [WEB 720p].mkv");
+        let locked = f.media.join("Show/Season 1");
+        let six = locked.join("Show - 06 [WEB 720p].mkv");
+        for path in [&named, &six] {
+            touch(path);
+        }
+        fs::create_dir_all(five.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&named, &five).unwrap();
+        for ep in [5, 6] {
+            let name = format!("Show - 0{ep} [WEB 720p].mkv");
+            let class = source::classify_release_sync(&name, None);
+            episode_tags::record_grab(&f.state.db, sid, ep, &class, &name, "", 1, false)
+                .await
+                .unwrap();
+        }
+        episode_tags::mark_completed(&f.state.db, sid, &[5, 6])
+            .await
+            .unwrap();
+        let import = async || {
+            let mut file = candidate(&f.src, "Show/[G] Show - 05-06 [BD 1080p].mkv", Some(5));
+            file.episode_count = 2;
+            let mut g = group(vec![file], entry(100, "Show"));
+            crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+            let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+            run_import(f.state.clone(), id, OPTS).await.unwrap()
+        };
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes anywhere, so there is nothing to refuse.
+        if fs::write(locked.join("probe"), b"").is_err() {
+            let report = import().await;
+            assert_eq!(report.files_failed, 1, "{:?}", report.groups[0].errors);
+            assert!(five.exists(), "episode 5 went although nothing replaced it");
+            assert!(six.exists());
+        }
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let report = import().await;
+        assert_eq!(report.files_replaced, 1, "{:?}", report.groups[0].errors);
+        assert!(
+            !five.is_symlink() && !six.exists(),
+            "the old files are gone"
+        );
+        assert!(named.exists(), "the file the link names was deleted");
     }
 
     #[tokio::test]

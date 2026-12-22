@@ -10,7 +10,7 @@ use crate::models::{
 use crate::services::download_client::DownloadClient;
 use crate::services::jellyfin::MetadataFiles;
 use crate::services::numbering::Numbering;
-use crate::services::recycle::{self, RecycleKind};
+use crate::services::recycle;
 use crate::services::source::{self, SeriesContext};
 use crate::services::{logger, media, naming, nfo, plexmatch};
 
@@ -2388,6 +2388,9 @@ async fn import_torrent(
     // Whether each leaves the client is decided once after the loop
     // (`replaced_whole`), when everything this pass landed is known.
     let mut old_grabs_touched: HashMap<i64, grabbed_torrents::GrabbedTorrent> = HashMap::new();
+    // The ones a linked library file was replaced for: the link can name
+    // the old download's own file, so that download is not deleted.
+    let mut old_grabs_linked: HashSet<i64> = HashSet::new();
 
     // Which numbering the grab's own list is in under the absolute
     // reading (`grab_commit::grab_list_numbering`). Only for the grab's
@@ -3259,35 +3262,28 @@ async fn import_torrent(
 
             // Retire the old files through the recycle bin, each with its
             // companions by its own stem (an old NFO's stem may differ
-            // from the new one).
-            let mut retire_failed = false;
-            for (old_file, _) in &existing_for_ep {
-                if let Err(e) = recycle::recycle(
-                    &state.db,
-                    &cfg.recycle_bin_path,
-                    RecycleKind::Episode,
-                    Some(target_series_id),
-                    &ctx.series.title,
-                    old_file,
-                )
-                .await
-                {
-                    retire_failed = true;
-                    logger::error(
-                        &state.db,
-                        LogCategory::PostProcess,
-                        &format!(
-                            "Failed to remove old file for upgrade: {}",
-                            old_file.display()
-                        ),
-                        &e,
-                    )
-                    .await;
-                }
+            // from the new one): all of them, or none.
+            let old_files: Vec<PathBuf> = existing_for_ep
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect();
+            let mut replaces_a_link = false;
+            for old_file in &old_files {
+                replaces_a_link |= tokio::fs::symlink_metadata(old_file)
+                    .await
+                    .is_ok_and(|m| m.is_symlink());
             }
             // A refused recycle (bin not writable) must not become an
             // overwrite: undo the staging and skip this episode.
-            if retire_failed {
+            if let Err(e) = recycle::recycle_episode_files(
+                &state.db,
+                &cfg.recycle_bin_path,
+                Some(target_series_id),
+                &ctx.series.title,
+                &old_files,
+            )
+            .await
+            {
                 logger::error(
                     &state.db,
                     LogCategory::PostProcess,
@@ -3295,7 +3291,7 @@ async fn import_torrent(
                         "Upgrade for {} of '{}' skipped: the old file could not be recycled",
                         slot, ctx.series.title
                     ),
-                    &grab.torrent_name,
+                    &format!("{e} release={}", grab.torrent_name),
                 )
                 .await;
                 unstage_upgrade(&state.db, &cfg.post_processing_mode, &landing, &src).await;
@@ -3355,6 +3351,9 @@ async fn import_torrent(
             // Only noted here: after the loop, the ones this pass replaced
             // whole leave the client.
             for old_grab in old_grabs {
+                if replaces_a_link {
+                    old_grabs_linked.insert(old_grab.id);
+                }
                 old_grabs_touched.entry(old_grab.id).or_insert(old_grab);
             }
 
@@ -3809,6 +3808,17 @@ async fn import_torrent(
                     LogCategory::DownloadClient,
                     &format!(
                         "Not asking the client to delete upgraded torrent {}: it had left the client already",
+                        old_grab.torrent_name
+                    ),
+                    &old_grab.hash,
+                )
+                .await;
+            } else if old_grabs_linked.contains(&old_grab.id) {
+                logger::info(
+                    &state.db,
+                    LogCategory::DownloadClient,
+                    &format!(
+                        "Leaving upgraded torrent {} in the download client: the replaced library file was a symlink, which can name the torrent's own file",
                         old_grab.torrent_name
                     ),
                     &old_grab.hash,

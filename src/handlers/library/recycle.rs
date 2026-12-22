@@ -813,6 +813,7 @@ mod tests {
                 recycled_at: 0,
                 size_bytes: 0,
                 files: vec![],
+                links: vec![],
             },
         };
         assert_eq!(

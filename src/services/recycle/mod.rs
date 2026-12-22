@@ -13,6 +13,9 @@
 //! Same-filesystem recycle is a rename, which keeps hardlinks to the
 //! seeding copy. Across filesystems it copies through a `.ryokan-tmp`
 //! sibling, then unlinks.
+//!
+//! An episode file can be a symlink. The link is what is recycled, deleted
+//! and restored. The file it names isn't the library's, and stays.
 
 pub mod helpers;
 pub mod manifest;
@@ -201,13 +204,7 @@ pub async fn recycle(
             Ok(RecycleOutcome::Recycled { entry_id })
         }
         Ok(Inner::DirectDeleted) => {
-            logger::info(
-                db,
-                LogCategory::Library,
-                "Recycle bin not configured. Deleted permanently.",
-                &format!("path={}", path_owned.display()),
-            )
-            .await;
+            log_direct_delete(db, &path_owned).await;
             Ok(RecycleOutcome::DirectDeleted)
         }
         Ok(Inner::Missing) => Ok(RecycleOutcome::Missing),
@@ -231,6 +228,158 @@ pub async fn recycle(
             ))
         }
         Err(InnerErr::Io(msg)) => Err(msg),
+    }
+}
+
+async fn log_direct_delete(db: &SqlitePool, path: &Path) {
+    logger::info(
+        db,
+        LogCategory::Library,
+        "Recycle bin not configured. Deleted permanently.",
+        &format!("path={}", path.display()),
+    )
+    .await;
+}
+
+/// [`recycle`] for the files an upgrade replaces, all of them or none: when
+/// one can't go, the ones before it are put back and the error names it.
+pub async fn recycle_episode_files(
+    db: &SqlitePool,
+    bin_path: &str,
+    series_id: Option<i64>,
+    series_title: &str,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    if bin_path.trim().is_empty() && paths.len() > 1 {
+        let files = paths.to_vec();
+        let deleted = tokio::task::spawn_blocking(move || delete_together(&files))
+            .await
+            .map_err(|e| format!("delete task panicked: {e}"))??;
+        for (path, left_over) in &deleted {
+            match left_over {
+                None => log_direct_delete(db, path).await,
+                Some(left_over) => {
+                    logger::warn(
+                        db,
+                        LogCategory::Library,
+                        "A replaced episode file is out of the library but could not be deleted",
+                        &format!("path={} {left_over}", path.display()),
+                    )
+                    .await;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let mut recycled: Vec<(&PathBuf, String)> = Vec::new();
+    for path in paths {
+        match recycle(
+            db,
+            bin_path,
+            RecycleKind::Episode,
+            series_id,
+            series_title,
+            path,
+        )
+        .await
+        {
+            Ok(RecycleOutcome::Recycled { entry_id }) => recycled.push((path, entry_id)),
+            Ok(RecycleOutcome::DirectDeleted | RecycleOutcome::Missing) => {}
+            Err(e) => {
+                for (path, entry_id) in recycled.iter().rev() {
+                    put_back(db, bin_path, path, entry_id).await;
+                }
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Undo one recycle of [`recycle_episode_files`]. An entry that can't go
+/// back stays in the bin, where its page still offers Restore.
+async fn put_back(db: &SqlitePool, bin_path: &str, path: &Path, entry_id: &str) {
+    let folder = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let detail = format!("entry={entry_id} path={}", path.display());
+    match restore(bin_path, entry_id, &folder).await {
+        Ok(RestoreOutcome::Restored { .. }) => {
+            logger::info(
+                db,
+                LogCategory::Library,
+                "Put a recycled episode file back: another file of the episode could not be recycled",
+                &detail,
+            )
+            .await;
+        }
+        other => {
+            logger::error(
+                db,
+                LogCategory::Library,
+                "Could not put a recycled episode file back. It is still in the recycle bin.",
+                &format!("{detail} result={other:?}"),
+            )
+            .await;
+        }
+    }
+}
+
+/// Permanently delete several episode files, or none. A delete can't be
+/// undone, so each file is first renamed aside in its own folder: what
+/// refuses the delete (the folder's permissions, a lock on a share)
+/// refuses the rename too, and then every file gets its name back. The
+/// aside name is short, since the file's own may be at the limit, and not
+/// one the temp sweep deletes. Returns each path, with where its file still
+/// is when the delete itself failed.
+fn delete_together(paths: &[PathBuf]) -> Result<Vec<(PathBuf, Option<String>)>, String> {
+    let mut aside: Vec<(&PathBuf, PathBuf)> = Vec::new();
+    for path in paths {
+        let hidden = path.with_file_name(format!(".{}.ryokan-old", helpers::new_entry_id()));
+        let renamed = match episode_file_meta(path) {
+            Ok(None) => continue,
+            Ok(Some(_)) => fs::rename(path, &hidden)
+                .map_err(|e| format!("permanent delete of {} failed: {e}", path.display())),
+            Err(e) => Err(e),
+        };
+        if let Err(mut e) = renamed {
+            for (path, hidden) in aside.iter().rev() {
+                if let Err(back) = fs::rename(hidden, path) {
+                    e.push_str(&format!(
+                        ". {} could not be put back ({back}) and is now {}",
+                        path.display(),
+                        hidden.display()
+                    ));
+                }
+            }
+            return Err(e);
+        }
+        aside.push((path, hidden));
+    }
+    Ok(aside
+        .into_iter()
+        .map(|(path, hidden)| {
+            for companion in helpers::companions(path) {
+                let _ = fs::remove_file(&companion);
+            }
+            let left_over = fs::remove_file(&hidden)
+                .err()
+                .map(|e| format!("left_at={} error={e}", hidden.display()));
+            (path.clone(), left_over)
+        })
+        .collect())
+}
+
+/// `path`'s own metadata when it can be recycled as an episode file, `None`
+/// when nothing is there.
+fn episode_file_meta(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if helpers::is_file_or_link(path, m.file_type()) => Ok(Some(m)),
+        Ok(_) => Err(format!("{} is not a regular file", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("stat {} failed: {e}", path.display())),
     }
 }
 
@@ -261,27 +410,25 @@ fn recycle_blocking(
     path: &Path,
     force_copy: bool,
 ) -> Result<Inner, InnerErr> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Inner::Missing),
-        Err(e) => {
-            return Err(InnerErr::Io(format!("stat {} failed: {e}", path.display())));
-        }
-    };
     match kind {
-        RecycleKind::Episode if !meta.is_file() => {
-            return Err(InnerErr::Io(format!(
-                "{} is not a regular file",
-                path.display()
-            )));
+        RecycleKind::Episode => {
+            if episode_file_meta(path).map_err(InnerErr::Io)?.is_none() {
+                return Ok(Inner::Missing);
+            }
         }
-        RecycleKind::SeriesFolder if !meta.is_dir() => {
-            return Err(InnerErr::Io(format!(
-                "{} is not a directory",
-                path.display()
-            )));
-        }
-        _ => {}
+        RecycleKind::SeriesFolder => match fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(InnerErr::Io(format!(
+                    "{} is not a directory",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Inner::Missing),
+            Err(e) => {
+                return Err(InnerErr::Io(format!("stat {} failed: {e}", path.display())));
+            }
+        },
     }
 
     if bin.is_empty() {
@@ -303,7 +450,8 @@ fn recycle_blocking(
 
     // A bin inside the folder being recycled would move into itself, and a
     // path already inside the bin is a UI bug. Refuse both.
-    if let (Ok(bin_canon), Ok(path_canon)) = (fs::canonicalize(bin), fs::canonicalize(path)) {
+    if let (Ok(bin_canon), Ok(path_canon)) = (fs::canonicalize(bin), helpers::resolve_folder(path))
+    {
         if bin_canon.starts_with(&path_canon) {
             if !bin_preexisted {
                 let _ = fs::remove_dir(bin);
@@ -377,6 +525,13 @@ fn recycle_blocking(
     }
 
     let size_bytes = moved.iter().map(|(_, d)| helpers::path_size(d)).sum();
+    let names = |only_links: bool| -> Vec<String> {
+        moved
+            .iter()
+            .filter(|(_, d)| !only_links || d.is_symlink())
+            .filter_map(|(_, d)| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect()
+    };
     let manifest = RecycleManifest {
         kind,
         series_id,
@@ -384,10 +539,8 @@ fn recycle_blocking(
         original_path: path.display().to_string(),
         recycled_at: datetime::now_unix(),
         size_bytes,
-        files: moved
-            .iter()
-            .filter_map(|(_, d)| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .collect(),
+        files: names(false),
+        links: names(true),
     };
     if let Err(e) = write_manifest(&entry_dir, &manifest) {
         rollback(&moved, &entry_dir);
@@ -571,15 +724,16 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
             "manifest lists '{bad}', which is not a file name inside the entry"
         ));
     }
-    // Nor a link: `recycle` never stores one, so it was planted, and the
-    // cross-filesystem copy would follow it into the library.
-    if let Some(link) =
-        entry.manifest.files.iter().find(|f| {
-            fs::symlink_metadata(entry.dir.join(f)).is_ok_and(|m| m.file_type().is_symlink())
-        })
+    // Nor a link `recycle` did not store: it was planted in place of the
+    // file, and the library would show whatever it names.
+    if let Some(link) = entry
+        .manifest
+        .files
+        .iter()
+        .find(|f| !entry.manifest.links.contains(f) && entry.dir.join(f).is_symlink())
     {
         return Err(format!(
-            "'{link}' in the entry is a symbolic link, which the recycle bin never stores"
+            "'{link}' in the entry is a symbolic link, which is not what was recycled"
         ));
     }
 
@@ -624,7 +778,11 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
         }
     };
 
-    if targets.iter().any(|(_, dst)| dst.exists()) {
+    // A link counts as there even when its target is not.
+    if targets
+        .iter()
+        .any(|(_, dst)| dst.exists() || dst.is_symlink())
+    {
         return Ok(RestoreOutcome::ConflictAtTarget);
     }
 

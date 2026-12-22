@@ -319,7 +319,9 @@ pub async fn delete_episode_file(
             let series_dir = std::path::Path::new(&cfg.media_root).join(&tracked.folder_name);
             let full_path = series_dir.join(&file.filename);
 
-            // The resolved path must still be inside the media root.
+            // The resolved path must still be inside the media root. Only
+            // the folder is resolved: a linked episode is deleted as the
+            // link, wherever it leads, and never as the file it names.
             let media_root_canon = match tokio::fs::canonicalize(&cfg.media_root).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -329,8 +331,9 @@ pub async fn delete_episode_file(
                     );
                 }
             };
-            let full_path_canon = match tokio::fs::canonicalize(&full_path).await {
-                Ok(p) => p,
+            let folder = full_path.parent().unwrap_or(&series_dir);
+            let full_path_canon = match tokio::fs::canonicalize(folder).await {
+                Ok(p) => p.join(full_path.file_name().unwrap_or_default()),
                 Err(e) => {
                     return json_err(
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -361,21 +364,13 @@ pub async fn delete_episode_file(
             // Take the inode before removal: a SABnzbd hardlink source
             // shares it, and SAB's `del_files=1` leaves the source when its
             // history's `storage` points at the complete root (it won't rm
-            // that recursively).
-            #[cfg(unix)]
-            let media_inode = {
-                use std::os::unix::fs::MetadataExt;
-                tokio::fs::metadata(&full_path_canon)
-                    .await
-                    .ok()
-                    .map(|m| (m.dev(), m.ino()))
-            };
-            #[cfg(not(unix))]
-            let media_inode: Option<FileId> = None;
-            let media_size = tokio::fs::metadata(&full_path_canon)
-                .await
-                .ok()
-                .map(|m| m.len());
+            // that recursively). A link has none to give: the inode behind
+            // it is the file that stays.
+            let media_meta = tokio::fs::symlink_metadata(&full_path_canon).await.ok();
+            let is_link = media_meta.as_ref().is_some_and(|m| m.is_symlink());
+            let media_meta = media_meta.filter(|_| !is_link);
+            let media_inode = media_meta.as_ref().and_then(file_id);
+            let media_size = media_meta.as_ref().map(|m| m.len());
 
             // The video and its companions (`.nfo`, subtitles, thumbnail)
             // go to the recycle bin together, or are unlinked when no bin
@@ -499,6 +494,22 @@ pub async fn delete_episode_file(
                         continue;
                     }
                     if grab.hash.is_empty() {
+                        continue;
+                    }
+                    // The file behind a link can be the download's own, and
+                    // only the link was asked to go.
+                    if is_link {
+                        logger::info(
+                            &state.db,
+                            LogCategory::DownloadClient,
+                            &format!(
+                                "Leaving {} in the download client: the deleted library file was a symlink, which can name the torrent's own file",
+                                grab.torrent_name
+                            ),
+                            &grab.hash,
+                        )
+                        .await;
+                        let _ = grabbed_torrents::mark_removed(&state.db, grab.id).await;
                         continue;
                     }
                     // A private-tracker grab with seed rules: the client

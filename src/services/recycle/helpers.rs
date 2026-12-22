@@ -35,9 +35,25 @@ fn is_episode_file(name: &str) -> bool {
         })
 }
 
-/// Files that travel with an episode: regular files in the same directory
-/// named `<stem>` followed by `.` or `-` (`Show - S01E07.en.srt`,
-/// `-thumb.jpg`), never `Show - S01E070.mkv`.
+/// A regular file, or a symlink standing in for one. The library scan
+/// follows links, so a linked video is an episode's file. The link counts
+/// whether or not its target is there (a mount that is down).
+pub(super) fn is_file_or_link(path: &Path, ty: fs::FileType) -> bool {
+    ty.is_file() || (ty.is_symlink() && !path.is_dir())
+}
+
+/// Where `path` itself is: its folder resolved, its own name kept, so a
+/// link is placed by where it sits and not by what it names.
+pub(super) fn resolve_folder(path: &Path) -> io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => Ok(fs::canonicalize(dir)?.join(name)),
+        _ => fs::canonicalize(path),
+    }
+}
+
+/// Files that travel with an episode: files (or links to files) in the
+/// same directory named `<stem>` followed by `.` or `-`
+/// (`Show - S01E07.en.srt`, `-thumb.jpg`), never `Show - S01E070.mkv`.
 ///
 /// A companion is a sidecar, never another episode file: under plain names
 /// `Show - 06.5.mkv` and `Show - 06-E07.mkv` both start with `Show - 06`
@@ -58,7 +74,7 @@ pub fn companions(main: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = entries
         .flatten()
         .filter(|e| e.file_name() != main_name)
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .filter(|e| e.file_type().is_ok_and(|ty| is_file_or_link(&e.path(), ty)))
         .filter(|e| {
             let name = e.file_name();
             let Some(name) = name.to_str() else {
@@ -79,7 +95,8 @@ pub fn companions(main: &Path) -> Vec<PathBuf> {
 
 /// Move `src` to `dst` by rename. On `CrossesDevices` (or `force_copy`, for
 /// tests) copy through a `.ryokan-tmp` sibling and then unlink, so an
-/// interrupted copy leaves nothing at `dst`.
+/// interrupted copy leaves nothing at `dst`. A symlink moves as the link:
+/// its target is never read, copied or removed.
 pub(super) fn move_path(src: &Path, dst: &Path, force_copy: bool) -> io::Result<()> {
     if !force_copy {
         match fs::rename(src, dst) {
@@ -89,7 +106,10 @@ pub(super) fn move_path(src: &Path, dst: &Path, force_copy: bool) -> io::Result<
         }
     }
     let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
+    if meta.is_symlink() {
+        copy_link(src, dst)?;
+        fs::remove_file(src)
+    } else if meta.is_dir() {
         copy_dir_via_tmp(src, dst)?;
         if let Err(e) = verify_tree_size(src, dst) {
             let _ = fs::remove_dir_all(dst);
@@ -100,6 +120,18 @@ pub(super) fn move_path(src: &Path, dst: &Path, force_copy: bool) -> io::Result<
         copy_file_via_tmp(src, dst)?;
         fs::remove_file(src)
     }
+}
+
+/// The same link at `dst`, its target text as it stands: a relative one
+/// resolves again once the link is back in its folder.
+#[cfg(unix)]
+fn copy_link(src: &Path, dst: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(src)?, dst)
+}
+
+#[cfg(not(unix))]
+fn copy_link(_src: &Path, _dst: &Path) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn tmp_name(dst: &Path) -> PathBuf {

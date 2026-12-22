@@ -879,6 +879,59 @@ async fn deleting_an_episode_leaves_a_torrents_source_path_alone() {
     assert!(reused.exists(), "a torrent's source path was unlinked");
 }
 
+/// A linked episode is deleted as the link. The file it names stays, inside
+/// the media root or out of it, and so does a download that may own it.
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_a_linked_episode_leaves_the_file_it_names() {
+    for (anilist_id, inside) in [(9041, false), (9042, true)] {
+        let lib = library(anilist_id).await;
+        let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+        let holder = if inside {
+            lib.file.parent().unwrap().with_file_name("originals")
+        } else {
+            lib.downloads.clone()
+        };
+        std::fs::create_dir_all(&holder).unwrap();
+        let named = holder.join("Lifecycle Show - 05.mkv");
+        std::fs::rename(&lib.file, &named).unwrap();
+        std::os::unix::fs::symlink(&named, &lib.file).unwrap();
+        lib.stamp(grab, &[&named]).await;
+        let client = Recorder::listing(vec![]);
+
+        let status = lib.delete_episode(client.clone()).await;
+
+        assert_eq!(status, StatusCode::OK, "inside={inside}");
+        assert!(!lib.file.is_symlink(), "the link is gone");
+        assert_eq!(
+            std::fs::read(&named).unwrap(),
+            b"the library's episode five",
+            "inside={inside}"
+        );
+        assert_eq!(client.deleted(), Vec::<String>::new());
+        assert_eq!(grab_state(&lib.db, grab).await, "removed");
+        assert!(tag(&lib.db, lib.series_id, 5).await.is_none());
+    }
+}
+
+/// The same for a usenet job, whose files Ryokan unlinks itself.
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_a_linked_episode_leaves_the_usenet_file_it_names() {
+    let lib = library(9043).await;
+    let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, "SABnzbd_nzo_link").await;
+    let named = lib.downloads.join("job.mkv");
+    std::fs::rename(&lib.file, &named).unwrap();
+    std::os::unix::fs::symlink(&named, &lib.file).unwrap();
+    lib.stamp(grab, &[&named]).await;
+
+    let status = lib.delete_episode(usenet_client()).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(!lib.file.is_symlink());
+    assert!(named.exists(), "the link's target was unlinked");
+}
+
 #[tokio::test]
 async fn deleting_an_episode_leaves_a_usenet_path_written_since_the_import() {
     // A copy import shares no inode with the library file, so the
