@@ -179,3 +179,87 @@ async fn list_scoped_reads_an_empty_client() {
     let items = client.list_scoped().await.expect("an empty list is a list");
     assert!(items.is_empty());
 }
+
+/// One row in list_scoped's full order, with what decides completion:
+/// `d.complete`, then `d.is_partially_done`, `d.wanted_chunks` and
+/// `d.completed_chunks` after the ignore flag.
+fn chunk_row(hash: &str, flags: (i32, i32, i32), chunks: (i32, i32, i32)) -> String {
+    let (complete, is_active, is_open) = flags;
+    let (partially_done, wanted, completed) = chunks;
+    format!(
+        "<array><data>\
+            <value><string>{hash}</string></value>\
+            <value><string>Row</string></value>\
+            <value><i8>9267225</i8></value>\
+            <value><i8>6193152</i8></value>\
+            <value><i8>0</i8></value>\
+            <value><string>ryokan-test</string></value>\
+            <value><i4>{complete}</i4></value>\
+            <value><i4>{is_active}</i4></value>\
+            <value><i4>0</i4></value>\
+            <value><i4>{is_open}</i4></value>\
+            <value><string></string></value>\
+            <value><string>/downloads/Row</string></value>\
+            <value><string>/downloads/Row</string></value>\
+            <value><i4>0</i4></value>\
+            <value><i4>{partially_done}</i4></value>\
+            <value><i8>{wanted}</i8></value>\
+            <value><i8>{completed}</i8></value>\
+        </data></array>"
+    )
+}
+
+/// A torrent with a file skipped never gets `d.complete`. Once its wanted
+/// chunks are all done it is finished (the values rTorrent 0.16.29 gave
+/// for a three-file pack with the third file skipped, open and after a
+/// stop, close and restart). Still downloading, a half download stopped
+/// and closed, and the picker's preview (every file skipped, nothing
+/// downloaded) are not; a finished narrowed torrent is never done
+/// seeding, which only the ratio close of a complete one is.
+#[tokio::test]
+async fn list_scoped_reads_a_torrent_with_skipped_files_as_finished_once_its_wanted_chunks_are() {
+    use crate::services::download_client::DownloadItemState;
+    let (server, client) = new_fixture().await;
+    let rows = [
+        chunk_row(
+            "BBBB000000000000000000000000000000000001",
+            (0, 1, 1),
+            (1, 0, 378),
+        ),
+        chunk_row(
+            "BBBB000000000000000000000000000000000002",
+            (0, 0, 0),
+            (1, 0, 378),
+        ),
+        chunk_row(
+            "BBBB000000000000000000000000000000000003",
+            (0, 1, 1),
+            (0, 311, 75),
+        ),
+        chunk_row(
+            "BBBB000000000000000000000000000000000004",
+            (0, 0, 0),
+            (0, 383, 183),
+        ),
+        chunk_row(
+            "BBBB000000000000000000000000000000000005",
+            (0, 0, 1),
+            (1, 0, 0),
+        ),
+    ];
+    install_xmlrpc(&server, "d.multicall2", array_response(&rows)).await;
+    let items = client.list_scoped().await.expect("list_scoped");
+    let item = |suffix: &str| items.iter().find(|i| i.hash.ends_with(suffix)).unwrap();
+
+    assert_eq!(item("01").state_kind, DownloadItemState::Seeding);
+    assert_eq!(item("01").progress, 1.0);
+    assert!(!item("01").seeding_done);
+    assert_eq!(item("02").state_kind, DownloadItemState::PausedComplete);
+    assert!(!item("02").seeding_done);
+    assert_eq!(item("03").state_kind, DownloadItemState::Downloading);
+    assert_eq!(item("04").state_kind, DownloadItemState::Paused);
+    assert_eq!(item("05").state_kind, DownloadItemState::Paused);
+    for suffix in ["03", "04", "05"] {
+        assert!(!item(suffix).state_kind.is_complete(), "{suffix}");
+    }
+}

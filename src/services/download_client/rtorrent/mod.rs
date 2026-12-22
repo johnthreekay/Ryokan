@@ -477,6 +477,13 @@ impl DownloadClient for RtorrentClient {
             // as opposed to a manual stop or a restart. A 13-column row
             // reads as not set.
             "d.ignore_commands=",
+            // A torrent with a file skipped (the picker, a narrowed pack)
+            // never gets `d.complete`: every chunk of the torrent is not
+            // there. Its wanted chunks all being done is its finish. A
+            // row without them reads as not done.
+            "d.is_partially_done=",
+            "d.wanted_chunks=",
+            "d.completed_chunks=",
         ];
         let rows = self.main_view(getters).await?;
 
@@ -502,10 +509,20 @@ impl DownloadClient for RtorrentClient {
             let base_path = cols[11].as_string().unwrap_or_default().to_string();
             let directory = cols[12].as_string().unwrap_or_default().to_string();
             let ignore_commands = cols.get(13).and_then(|v| v.as_int()).unwrap_or(0) != 0;
+            let int_at = |i: usize| cols.get(i).and_then(|v| v.as_int());
+            // Completed chunks rule out the picker's preview, where every
+            // file is skipped and nothing is downloaded. Measured on
+            // 0.16.29, the three hold when stopped, closed and reloaded.
+            let wanted_done = int_at(14).is_some_and(|v| v != 0)
+                && int_at(15) == Some(0)
+                && int_at(16).is_some_and(|v| v > 0);
+            let done = complete || wanted_done;
 
-            let state_kind = map_state(complete, is_active, hashing, is_open, &message);
+            let state_kind = map_state(done, is_active, hashing, is_open, &message);
             let state_str = state_label(state_kind);
-            let progress = if size > 0 {
+            let progress = if done {
+                1.0
+            } else if size > 0 {
                 (bytes_done as f64 / size as f64).clamp(0.0, 1.0)
             } else {
                 0.0
