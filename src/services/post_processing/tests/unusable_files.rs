@@ -152,3 +152,41 @@ async fn a_packs_other_files_land_beside_an_unusable_one() {
         vec![(1, "failed".to_string()), (2, "completed".to_string())]
     );
 }
+
+/// The library refuses the pack's second file, so the download waits and
+/// is read again once the folder is mended. The first one is no episode
+/// either time, and is said to be none once.
+#[tokio::test]
+async fn an_unusable_file_is_told_of_once_while_its_pack_waits() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[New] Show Title - 01-02 (BD 1080p)";
+    let files = [FILE, "[New] Show Title - 02 (BD 1080p).mkv"];
+    let fx = seed_import_fixture("junkwaits", title, &[1, 2], true, &files).await;
+    let season = fx.media_root.path().join("Show Title/Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    let chmod = |mode| {
+        std::fs::set_permissions(&season, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(0o555);
+    // Root writes anywhere, so there is nothing to refuse.
+    if std::fs::write(season.join("probe"), b"").is_ok() {
+        return;
+    }
+    let bodies = [(files[0], "junk"), (files[1], "whole")];
+
+    import(&fx, &bodies, true).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    chmod(0o755);
+    import(&fx, &bodies, true).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx), vec!["whole"]);
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM logs WHERE message LIKE '%skipped: it is not S01E01%'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(told, 1);
+}

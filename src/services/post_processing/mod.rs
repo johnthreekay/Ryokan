@@ -3802,24 +3802,28 @@ async fn import_torrent(
             )
         {
             let refused: Vec<i32> = resolved.episodes().collect();
-            logger::warn(
-                &state.db,
-                LogCategory::PostProcess,
-                &format!(
-                    "Import of '{}' for '{}' skipped: it is not {}. {}",
-                    filename_only, ctx.series.title, slot, why
-                ),
-                &format!("file={} grab_id={}", src.display(), grab.id),
-            )
-            .await;
-            crate::services::notifications::emit_import_failed(
-                state,
-                target_series_id,
-                Some(ep_num),
-                &src.display().to_string(),
-                &why,
-            )
-            .await;
+            // A later file can make the download wait for the library, and
+            // this one is then met again.
+            if first_said(*file_idx) {
+                logger::warn(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Import of '{}' for '{}' skipped: it is not {}. {}",
+                        filename_only, ctx.series.title, slot, why
+                    ),
+                    &format!("file={} grab_id={}", src.display(), grab.id),
+                )
+                .await;
+                crate::services::notifications::emit_import_failed(
+                    state,
+                    target_series_id,
+                    Some(ep_num),
+                    &src.display().to_string(),
+                    &why,
+                )
+                .await;
+            }
             if is_upgrade {
                 give_back_episodes(state, ctx, &grab.torrent_name, &refused).await;
             }
