@@ -56,6 +56,12 @@ async fn torrent_duplicate_envelope_returns_already_present() {
         }),
     )
     .await;
+    install_rpc(
+        &server,
+        "torrent-get",
+        json!({"torrents": [{"hashString": HASH, "labels": ["ryokan-test"]}]}),
+    )
+    .await;
     let outcome = client.add_torrent(MAGNET, HASH).await.expect("add");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
 }
@@ -296,7 +302,31 @@ async fn duplicate_add_also_sends_torrent_set_labels_to_adopt_existing_torrent()
         .expect(1)
         .mount(&server)
         .await;
+    install_rpc(
+        &server,
+        "torrent-get",
+        json!({"torrents": [{"hashString": HASH, "labels": []}]}),
+    )
+    .await;
     client.add_torrent(MAGNET, HASH).await.expect("add");
+}
+
+/// Whose it is can't be told, so it is not taken.
+#[tokio::test]
+async fn a_duplicate_whose_labels_cannot_be_read_is_left_alone() {
+    let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "torrent-add",
+        json!({"torrent-duplicate": {"id": 42, "name": "Test Release", "hashString": HASH}}),
+    )
+    .await;
+    install_rpc_error(&server, "torrent-get", "no method name").await;
+    install_rpc(&server, "torrent-set", json!({})).await;
+
+    client.add_torrent(MAGNET, HASH).await.unwrap_err();
+
+    assert!(calls_to(&server, "torrent-set").await.is_empty());
 }
 
 #[tokio::test]
@@ -327,7 +357,7 @@ async fn a_paused_add_of_a_torrent_already_in_transmission_leaves_its_files_and_
         }),
     )
     .await;
-    // The adopting label write, which a duplicate add always sends.
+    // The label write, which an add sends for a duplicate with none.
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
         .and(body_partial_json(json!({
@@ -541,6 +571,32 @@ async fn an_add_whose_answer_is_lost_is_looked_up() {
         assert_eq!(outcome, AddOutcome::AlreadyPresent);
         assert_eq!(calls_to(&server, "torrent-set").await.len(), set);
     }
+}
+
+/// What the lookup finds can be another app's, there before the add.
+#[tokio::test]
+async fn a_lost_answer_does_not_take_another_apps_torrent() {
+    let (server, mut client) = new_fixture().await;
+    client.link_timeout = Duration::from_millis(400);
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("x-transmission-session-id", TEST_SESSION_ID))
+        .and(body_partial_json(json!({"method": "torrent-add"})))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    install_rpc(
+        &server,
+        "torrent-get",
+        json!({"torrents": [{"hashString": HASH, "labels": ["tv-sonarr"]}]}),
+    )
+    .await;
+
+    let err = client.add_torrent(MAGNET, HASH).await.unwrap_err();
+
+    assert!(err.contains("\"tv-sonarr\""), "{err}");
+    assert!(!client_unreachable(&err), "{err}");
+    assert!(calls_to(&server, "torrent-set").await.is_empty());
 }
 
 /// Not there either: the add failed, and the search is told the client is

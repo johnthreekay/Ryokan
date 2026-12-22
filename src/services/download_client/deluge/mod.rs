@@ -669,10 +669,10 @@ impl DelugeClient {
         match self.held_label(hash).await?.as_deref() {
             Some(label) if label == self.label => Ok(()),
             Some("") => self.set_label(hash).await,
-            Some(label) => Err(format!(
-                "This release is already in Deluge under the label \"{label}\", where Ryokan does \
-                 not follow it. Move it to \"{}\" in Deluge or remove it there, then grab again.",
-                self.label
+            Some(label) => Err(super::held_under_another_label(
+                "Deluge",
+                label,
+                &self.label,
             )),
             None => {
                 tracing::warn!(

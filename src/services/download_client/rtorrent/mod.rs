@@ -319,6 +319,7 @@ impl RtorrentClient {
                 "d.is_partially_done=",
                 "d.wanted_chunks=",
                 "d.completed_chunks=",
+                "d.custom1=",
             ])
             .await?;
         Ok(rows
@@ -338,42 +339,78 @@ impl RtorrentClient {
         // rtorrent accepts duplicate adds silently, so check first. This
         // lists every torrent in the daemon; a seedbox with thousands pays
         // that per add.
-        let held = if info_hash.is_empty() {
-            None
-        } else {
-            match self.find(info_hash).await {
-                Ok(held) => held,
-                // The picker skips the files of a torrent it added and
-                // deletes it on Cancel, so it has to know.
-                Err(e) if purpose == Purpose::Preview => return Err(e),
-                Err(e) => {
-                    // Fall through: a duplicate add is harmless, and a
-                    // lasting network or auth problem fails the load below
-                    // with a clearer error.
-                    tracing::debug!(
-                        target: "ryokan::download_client::rtorrent",
-                        error = %e,
-                        "duplicate pre-check failed; falling through to the load"
-                    );
-                    None
+        if info_hash.is_empty() {
+            return self.load(url, info_hash, purpose).await;
+        }
+        match self.find(info_hash).await {
+            Ok(Some(held)) => {
+                self.adopt(info_hash, &held, purpose).await?;
+                Ok(Added::already_present(info_hash.to_string()))
+            }
+            Ok(None) => self.load(url, info_hash, purpose).await,
+            // The picker skips the files of a torrent it added and deletes
+            // it on Cancel, and a narrowing skips files too, so both have to
+            // know whose it is.
+            Err(e) if purpose != Purpose::Grab => Err(e),
+            Err(e) => {
+                // Fall through: rtorrent ignores a duplicate, and a lasting
+                // network or auth problem fails the load below with a
+                // clearer error.
+                tracing::debug!(
+                    target: "ryokan::download_client::rtorrent",
+                    error = %e,
+                    "duplicate pre-check failed; falling through to the load"
+                );
+                let added = self.load(url, info_hash, purpose).await?;
+                // What the load added has our label from its first
+                // appearance. Without it, the torrent was there before.
+                match self.find(&added.hash).await {
+                    Ok(Some(held)) if held.label.as_deref() != Some(&self.label) => {
+                        self.adopt(&added.hash, &held, purpose).await?;
+                        Ok(Added::already_present(added.hash))
+                    }
+                    _ => Ok(added),
                 }
             }
-        };
-        if let Some(held) = held {
-            self.adopt(info_hash, &held, purpose).await?;
-            return Ok(Added::already_present(info_hash.to_string()));
         }
-        self.load(url, info_hash, purpose).await
     }
 
-    /// Adopt an existing torrent: stamp the label so list_scoped sees it, as
-    /// Deluge and Transmission do. One that stopped short of its files is
-    /// started, or the grab would wait on it for good.
+    /// Whether a torrent that was in rtorrent before the add still has to
+    /// get our label: not when it has it, and it does when it has none. One
+    /// under another label is another app's or the user's, and what Ryokan
+    /// follows it also removes, so that is an error, as is a label rtorrent
+    /// did not say.
+    fn needs_label(&self, held: &Held) -> Result<bool, String> {
+        let Some(label) = held.label.as_deref() else {
+            return Err(
+                "rTorrent has this release already and does not say under which label.".to_string(),
+            );
+        };
+        if label == self.label {
+            return Ok(false);
+        }
+        // ruTorrent keeps a label percent-encoded, and `list_scoped` does
+        // not find ours written that way.
+        let shown = urlencoding::decode(label).unwrap_or(label.into());
+        if shown.trim().is_empty() || shown == self.label {
+            return Ok(true);
+        }
+        Err(super::held_under_another_label(
+            "rTorrent",
+            &shown,
+            &self.label,
+        ))
+    }
+
+    /// Adopt an existing torrent: one with no label gets ours, so
+    /// `list_scoped` sees it. One that stopped short of its files is started,
+    /// or the grab would wait on it for good. One that is another app's is
+    /// refused and left as it is.
     ///
-    /// The picker only looks. Another app finds its downloads by their label
-    /// and would lose this one even when the person cancels, so the label
-    /// waits for the commit (`take_over`).
+    /// The picker only looks. Cancel puts nothing back, so the label waits
+    /// for the commit (`take_over`).
     async fn adopt(&self, info_hash: &str, held: &Held, purpose: Purpose) -> Result<(), String> {
+        let needs_label = self.needs_label(held)?;
         let start = match purpose {
             Purpose::Grab => held.halted && !held.wanted_done,
             Purpose::Narrow => held.halted,
@@ -382,7 +419,20 @@ impl RtorrentClient {
         if start {
             self.resume(info_hash).await?;
         }
-        self.take_over(info_hash).await
+        if needs_label {
+            self.set_label(info_hash).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_label(&self, info_hash: &str) -> Result<(), String> {
+        self.call_on_torrent(
+            "d.custom1.set",
+            info_hash,
+            &[XmlValue::String(self.label.clone())],
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Load a release the pre-check did not find, and see it listed.
@@ -550,6 +600,8 @@ struct Held {
     halted: bool,
     /// Every file it was left with is there; others are skipped.
     wanted_done: bool,
+    /// Empty for none, `None` when rtorrent did not say.
+    label: Option<String>,
 }
 
 impl Held {
@@ -559,6 +611,7 @@ impl Held {
         Self {
             halted: int_at(1) == Some(0) && int_at(2) == Some(0),
             wanted_done: wanted_done(int_at(3), int_at(4), int_at(5)),
+            label: cols.get(6).and_then(|v| v.as_string()).map(str::to_string),
         }
     }
 }
@@ -923,13 +976,15 @@ impl DownloadClient for RtorrentClient {
         Ok(outcome)
     }
 
+    /// The label is read again: the picker can have been open for a while.
     async fn take_over(&self, info_hash: &str) -> Result<(), String> {
-        self.call_on_torrent(
-            "d.custom1.set",
-            info_hash,
-            &[XmlValue::String(self.label.clone())],
-        )
-        .await?;
+        let held = self
+            .find(info_hash)
+            .await?
+            .ok_or("rTorrent does not have the torrent any more.")?;
+        if self.needs_label(&held)? {
+            self.set_label(info_hash).await?;
+        }
         Ok(())
     }
 

@@ -391,15 +391,35 @@ impl TransmissionClient {
         ))
     }
 
-    /// Put our label on a torrent that was in Transmission before the add,
-    /// or may have been.
+    /// Takes a torrent that was in Transmission before the add, or may have
+    /// been, as this client's own: one under our label is, one with no
+    /// label gets ours. One under another label only is another app's or
+    /// the user's, and what Ryokan follows it also removes, so it is
+    /// refused and left as it is. So is one whose labels can't be read.
     async fn adopt(&self, hash: &str) -> Result<(), String> {
+        let held = self.get_torrent(hash, &["labels"]).await?.labels;
+        if held.contains(&self.label) {
+            return Ok(());
+        }
+        if held.iter().any(|l| !l.trim().is_empty()) {
+            return Err(super::held_under_another_label(
+                "Transmission",
+                &held.join(", "),
+                &self.label,
+            ));
+        }
         self.send(
             "torrent-set",
             json!({"ids": [hash], "labels": [self.label]}),
         )
         .await
         .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "Transmission has this release already and did not take the label \"{}\": {e}",
+                self.label
+            )
+        })
     }
 
     /// Turns a release's URL into what Transmission is sent. An http(s)
@@ -479,12 +499,10 @@ impl TransmissionClient {
                 let Some(hash) = known_hash else {
                     return Err(e);
                 };
-                let Ok(held) = self.get_torrent(&hash, &["labels"]).await else {
+                if self.get_torrent(&hash, &["labels"]).await.is_err() {
                     return Err(e);
-                };
-                if !held.labels.contains(&self.label) {
-                    self.adopt(&hash).await?;
                 }
+                self.adopt(&hash).await?;
                 return Ok(AddOutcome::AlreadyPresent);
             }
             (Err(e), Some(why)) => {
@@ -505,9 +523,9 @@ impl TransmissionClient {
                 .or_else(|| known_hash.clone())
         };
         if args.get("torrent-duplicate").is_some() {
-            // A duplicate keeps its old labels.
+            // A duplicate keeps its old labels, which say whose it is.
             if let Some(hash) = answered_hash("torrent-duplicate") {
-                let _ = self.adopt(&hash).await;
+                self.adopt(&hash).await?;
             }
             return Ok(AddOutcome::AlreadyPresent);
         }

@@ -1,6 +1,6 @@
 //! Callers pass lowercase hashes; rtorrent wants uppercase on the wire.
 
-use super::fixture::{array_response, install_xmlrpc, int_response, new_fixture};
+use super::fixture::{array_response, held_row, install_xmlrpc, int_response, new_fixture};
 use crate::services::download_client::DownloadClient;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -35,9 +35,8 @@ async fn pause_accepts_lowercase_hash_and_sends_uppercase_on_wire() {
 async fn hash_exists_compares_case_insensitively() {
     // A case-sensitive compare would miss every duplicate.
     let (server, client) = new_fixture().await;
-    let row = format!("<array><data><value><string>{HASH_UC}</string></value></data></array>");
+    let row = held_row(HASH_UC, (true, 0, 100), "ryokan-test");
     install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
-    install_xmlrpc(&server, "d.custom1.set", int_response(0)).await;
     let outcome = client
         .add_torrent("magnet:?xt=urn:btih:aabb", HASH_LC)
         .await

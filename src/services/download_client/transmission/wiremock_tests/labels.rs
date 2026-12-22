@@ -201,14 +201,84 @@ async fn a_new_torrent_3_00_will_not_label_is_taken_back_out_and_the_add_fails()
     );
 }
 
-/// One already in Transmission is somebody's: never taken out.
+/// One already in Transmission is somebody's: never taken out. The grab
+/// fails all the same, since Ryokan would never list it.
 #[tokio::test]
 async fn a_torrent_already_there_is_never_taken_out_over_its_label() {
     let (_server, client, held) = daemon("3.00 (bb6b5a062e)", 16, "anime,ryokan").await;
     held.lock().unwrap().added = true;
-    let outcome = client.add_torrent(URL, HASH).await.expect("add");
-    assert_eq!(outcome, AddOutcome::AlreadyPresent);
+    let err = client.add_torrent(URL, HASH).await.unwrap_err();
+    assert!(err.contains("labels cannot contain comma"), "{err}");
     assert!(held.lock().unwrap().calls_to("torrent-remove").is_empty());
+}
+
+/// Sonarr's download of the same release. Ryokan's label in place of its own
+/// would hide it from Sonarr, and Ryokan removes what carries its label,
+/// files and all, once it has seeded. Every way to add leaves it as it is.
+#[tokio::test]
+async fn a_torrent_under_another_apps_label_is_refused_and_left_alone() {
+    for add in ["grab", "picker", "narrowed"] {
+        for labels in [vec!["tv-sonarr"], vec!["", "tv-sonarr"]] {
+            let (_server, client, held) = daemon("4.1.5", 19, "ryokan-anime").await;
+            let labels: Vec<String> = labels.into_iter().map(String::from).collect();
+            {
+                let mut held = held.lock().unwrap();
+                held.added = true;
+                held.labels = labels.clone();
+            }
+
+            let err = match add {
+                "grab" => client.add_torrent(URL, HASH).await.unwrap_err(),
+                "picker" => client.add_torrent_paused(URL, HASH).await.unwrap_err(),
+                _ => client
+                    .add_torrent_with_file_filter(URL, HASH, &mut |_| Some(vec![0]))
+                    .await
+                    .unwrap_err(),
+            };
+
+            assert!(
+                err.contains("tv-sonarr\"") && err.contains("\"ryokan-anime\""),
+                "{add}: {err}"
+            );
+            assert!(!crate::services::upgrade::client_unreachable(&err));
+            let held = held.lock().unwrap();
+            assert_eq!(held.labels, labels, "{add}");
+            for touched in [
+                "torrent-set",
+                "torrent-start",
+                "torrent-stop",
+                "torrent-remove",
+            ] {
+                assert!(held.calls_to(touched).is_empty(), "{add}: {touched}");
+            }
+        }
+    }
+}
+
+/// One added by hand, with no label, is Ryokan's to follow. One that has
+/// Ryokan's label keeps the others beside it.
+#[tokio::test]
+async fn a_torrent_with_no_label_is_adopted_and_our_own_is_not_labeled_again() {
+    for (labels, set) in [
+        (vec![], 1),
+        (vec!["ryokan-anime"], 0),
+        (vec!["keep", "ryokan-anime"], 0),
+    ] {
+        let (_server, client, held) = daemon("4.1.5", 19, "ryokan-anime").await;
+        {
+            let mut held = held.lock().unwrap();
+            held.added = true;
+            held.labels = labels.iter().map(|l| l.to_string()).collect();
+        }
+        let outcome = client.add_torrent(URL, HASH).await.expect("add");
+        assert_eq!(outcome, AddOutcome::AlreadyPresent);
+        assert_eq!(listed(&client).await, [HASH]);
+        let held = held.lock().unwrap();
+        assert_eq!(held.calls_to("torrent-set").len(), set, "{labels:?}");
+        if set == 0 {
+            assert_eq!(held.labels, labels);
+        }
+    }
 }
 
 #[tokio::test]

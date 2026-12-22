@@ -7,7 +7,7 @@ use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 use super::fixture::{
-    array_response, calls, hash_row, install_file_loads, install_load, install_xmlrpc,
+    array_response, calls, hash_row, held_row, install_file_loads, install_load, install_xmlrpc,
     int_response, link_server, methods, new_fixture, torrent_file,
 };
 use crate::services::download_client::AddOutcome;
@@ -32,9 +32,8 @@ async fn silent_0_return_with_existing_hash_reports_already_present() {
     // `load.start_verbose` can't tell a duplicate, so the hash list
     // decides before it is called.
     let (server, client) = new_fixture().await;
-    let row = format!("<array><data><value><string>{HASH_UC}</string></value></data></array>");
+    let row = held_row(HASH_LC, (true, 0, 100), "ryokan-test");
     install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
-    install_xmlrpc(&server, "d.custom1.set", int_response(0)).await;
     Mock::given(method("POST"))
         .and(path("/RPC2"))
         .and(body_string_contains(
@@ -269,7 +268,8 @@ async fn a_release_held_under_its_real_hash_is_not_loaded_again() {
     let (server, client) = new_fixture().await;
     let (file, hash) = torrent_file("a.mkv");
     let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
-    install_xmlrpc(&server, "d.multicall2", array_response(&[hash_row(&hash)])).await;
+    let row = held_row(&hash, (true, 0, 100), "");
+    install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
     install_xmlrpc(&server, "d.custom1.set", int_response(0)).await;
     let added = client
         .add_torrent_returning_id(&link.uri(), HASH_LC)
@@ -411,23 +411,6 @@ async fn an_rtorrent_that_is_down_reads_as_unreachable() {
     assert!(client_unreachable(&err), "{err}");
 }
 
-/// The pre-check's row for a torrent rtorrent holds, not running.
-fn held_row(complete: bool, wanted_chunks: i64, completed_chunks: i64) -> String {
-    let partially_done = !complete && wanted_chunks == 0 && completed_chunks > 0;
-    format!(
-        "<array><data>\
-            <value><string>{HASH_UC}</string></value>\
-            <value><i8>{}</i8></value>\
-            <value><i8>0</i8></value>\
-            <value><i8>{}</i8></value>\
-            <value><i8>{wanted_chunks}</i8></value>\
-            <value><i8>{completed_chunks}</i8></value>\
-        </data></array>",
-        i64::from(complete),
-        i64::from(partially_done),
-    )
-}
-
 /// A client whose rtorrent holds `row`'s torrent and answers what adopting
 /// it takes.
 async fn holding(row: String) -> (wiremock::MockServer, impl DownloadClient) {
@@ -443,7 +426,7 @@ async fn holding(row: String) -> (wiremock::MockServer, impl DownloadClient) {
 /// as a grab, it has to download.
 #[tokio::test]
 async fn grabbing_a_release_that_sits_stopped_starts_it() {
-    let (server, client) = holding(held_row(false, 90, 10)).await;
+    let (server, client) = holding(held_row(HASH_LC, (false, 90, 10), "")).await;
     let outcome = client.add_torrent(MAGNET, HASH_LC).await.expect("add");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
     let methods = methods(&server).await;
@@ -456,7 +439,10 @@ async fn grabbing_a_release_that_sits_stopped_starts_it() {
 /// takes it as it is.
 #[tokio::test]
 async fn grabbing_a_finished_release_does_not_seed_it_again() {
-    for row in [held_row(true, 0, 100), held_row(false, 0, 40)] {
+    for row in [
+        held_row(HASH_LC, (true, 0, 100), ""),
+        held_row(HASH_LC, (false, 0, 40), ""),
+    ] {
         let (server, client) = holding(row).await;
         let outcome = client.add_torrent(MAGNET, HASH_LC).await.expect("add");
         assert_eq!(outcome, AddOutcome::AlreadyPresent);
@@ -468,7 +454,7 @@ async fn grabbing_a_finished_release_does_not_seed_it_again() {
 #[tokio::test]
 async fn a_stopped_release_that_will_not_start_is_an_error() {
     let (server, client) = new_fixture().await;
-    let row = held_row(false, 90, 10);
+    let row = held_row(HASH_LC, (false, 90, 10), "");
     install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
     client.add_torrent(MAGNET, HASH_LC).await.unwrap_err();
     assert!(calls(&server, "d.custom1.set").await.is_empty());
@@ -484,7 +470,11 @@ async fn narrowing_a_finished_part_of_a_stopped_pack_starts_it() {
         .and(path("/RPC2"))
         .and(body_string_contains("d.is_partially_done="))
         .respond_with(
-            ResponseTemplate::new(200).set_body_string(array_response(&[held_row(false, 0, 40)])),
+            ResponseTemplate::new(200).set_body_string(array_response(&[held_row(
+                HASH_LC,
+                (false, 0, 40),
+                "",
+            )])),
         )
         .mount(&server)
         .await;
@@ -534,7 +524,10 @@ async fn narrowing_a_finished_part_of_a_stopped_pack_starts_it() {
 /// for the commit to set.
 #[tokio::test]
 async fn opening_the_picker_leaves_a_held_torrent_as_it_is() {
-    for row in [held_row(false, 90, 10), held_row(true, 0, 100)] {
+    for row in [
+        held_row(HASH_LC, (false, 90, 10), ""),
+        held_row(HASH_LC, (true, 0, 100), ""),
+    ] {
         let (server, client) = holding(row).await;
         let outcome = client
             .add_torrent_paused(MAGNET, HASH_LC)
@@ -548,6 +541,109 @@ async fn opening_the_picker_leaves_a_held_torrent_as_it_is() {
         assert_eq!(labels.len(), 1);
         assert!(labels[0].contains(HASH_UC), "{}", labels[0]);
         assert!(labels[0].contains("ryokan-test"), "{}", labels[0]);
+    }
+}
+
+/// Sonarr's download of the same release. Ryokan's label in place of its own
+/// would hide it from Sonarr, and Ryokan removes what carries its label,
+/// files and all, once it has seeded. Every way to add leaves it as it is,
+/// stopped or not.
+#[tokio::test]
+async fn a_torrent_under_another_apps_label_is_refused_and_left_alone() {
+    // The second is a label with a space, as ruTorrent stores it.
+    for (custom1, shown) in [("tv-sonarr", "tv-sonarr"), ("my%20shows", "my shows")] {
+        for add in ["grab", "narrowed", "picker", "confirm"] {
+            let (server, client) = holding(held_row(HASH_LC, (false, 90, 10), custom1)).await;
+            let err = match add {
+                "grab" => client.add_torrent(MAGNET, HASH_LC).await.unwrap_err(),
+                "narrowed" => client
+                    .add_torrent_with_file_filter(MAGNET, HASH_LC, &mut |_| Some(vec![0]))
+                    .await
+                    .unwrap_err(),
+                "picker" => client
+                    .add_torrent_paused(MAGNET, HASH_LC)
+                    .await
+                    .unwrap_err(),
+                _ => client.take_over(HASH_LC).await.unwrap_err(),
+            };
+            assert!(
+                err.contains(&format!("\"{shown}\"")) && err.contains("\"ryokan-test\""),
+                "{add}: {err}"
+            );
+            assert!(!client_unreachable(&err), "{err}");
+            assert_eq!(methods(&server).await, ["d.multicall2"], "{add}");
+        }
+    }
+}
+
+/// The same for a release listed with no hash or a wrong one: whose torrent
+/// it is shows once the link is read.
+#[tokio::test]
+async fn another_apps_torrent_is_told_by_the_files_own_hash() {
+    for listed_as in ["", HASH_LC] {
+        let (server, client) = new_fixture().await;
+        let (file, hash) = torrent_file("a.mkv");
+        let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+        let row = held_row(&hash, (false, 90, 10), "tv-sonarr");
+        install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
+        let err = client
+            .add_torrent_returning_id(&link.uri(), listed_as)
+            .await
+            .unwrap_err();
+        assert!(err.contains("\"tv-sonarr\""), "{err}");
+        assert!(methods(&server).await.iter().all(|m| m == "d.multicall2"));
+    }
+}
+
+/// One added by hand, with no label, is Ryokan's to follow, and so is one
+/// whose label ruTorrent wrote its own way. One listed as Ryokan's already
+/// is not labeled again.
+#[tokio::test]
+async fn a_torrent_with_no_label_is_adopted_and_our_own_is_not_labeled_again() {
+    for (custom1, set) in [("", 1), ("ryokan%2Dtest", 1), ("ryokan-test", 0)] {
+        let (server, client) = holding(held_row(HASH_LC, (true, 0, 100), custom1)).await;
+        let outcome = client.add_torrent(MAGNET, HASH_LC).await.expect("add");
+        assert_eq!(outcome, AddOutcome::AlreadyPresent);
+        let labels = calls(&server, "d.custom1.set").await;
+        assert_eq!(labels.len(), set, "{custom1:?}");
+        assert!(labels.iter().all(|c| c.contains("ryokan-test")));
+    }
+}
+
+/// Whose it is can't be told, so it is not taken.
+#[tokio::test]
+async fn a_held_torrent_whose_label_is_not_said_is_left_alone() {
+    let (server, client) = holding(hash_row(HASH_LC)).await;
+    let err = client.add_torrent(MAGNET, HASH_LC).await.unwrap_err();
+    assert!(err.contains("does not say under which label"), "{err}");
+    assert_eq!(methods(&server).await, ["d.multicall2"]);
+}
+
+/// The look before the add failed, and rtorrent answers a load of what it
+/// already has like any other.
+#[tokio::test]
+async fn a_torrent_found_only_after_the_load_can_be_another_apps() {
+    for (custom1, taken) in [
+        ("tv-sonarr", None),
+        ("ryokan-test", Some(AddOutcome::Added)),
+    ] {
+        let (server, client) = new_fixture().await;
+        Mock::given(method("POST"))
+            .and(path("/RPC2"))
+            .and(body_string_contains(
+                "<methodName>d.multicall2</methodName>",
+            ))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let row = held_row(HASH_LC, (false, 90, 10), custom1);
+        install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
+        install_xmlrpc(&server, "load.start_verbose", int_response(0)).await;
+        let added = client.add_torrent(MAGNET, HASH_LC).await;
+        assert_eq!(added.ok(), taken, "{custom1}");
+        assert!(calls(&server, "d.custom1.set").await.is_empty());
+        assert!(calls(&server, "d.start").await.is_empty());
     }
 }
 

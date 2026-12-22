@@ -61,6 +61,28 @@ pub(super) fn hash_row(hash: &str) -> String {
     )
 }
 
+/// The row the look before an add gets for a torrent rtorrent holds, not
+/// running, under `label`. `chunks` is whether every chunk is there, then
+/// the wanted and the completed ones.
+pub(super) fn held_row(hash: &str, chunks: (bool, i64, i64), label: &str) -> String {
+    let (complete, wanted, completed) = chunks;
+    let partially_done = !complete && wanted == 0 && completed > 0;
+    format!(
+        "<array><data>\
+            <value><string>{}</string></value>\
+            <value><i8>{}</i8></value>\
+            <value><i8>0</i8></value>\
+            <value><i8>{}</i8></value>\
+            <value><i8>{wanted}</i8></value>\
+            <value><i8>{completed}</i8></value>\
+            <value><string>{label}</string></value>\
+        </data></array>",
+        hash.to_ascii_uppercase(),
+        i64::from(complete),
+        i64::from(partially_done),
+    )
+}
+
 /// An rtorrent that lists nothing until `load_method` is called, and
 /// `rows` from then on.
 pub(super) async fn install_load(server: &MockServer, load_method: &str, rows: Vec<String>) {

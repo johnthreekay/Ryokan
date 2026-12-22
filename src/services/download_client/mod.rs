@@ -90,6 +90,16 @@ pub(crate) fn is_link_error(err: &str) -> bool {
     err.starts_with(LINK_ERROR)
 }
 
+/// Why a release the client already holds under another label is not
+/// grabbed. The torrent is another app's or the person's, and what Ryokan
+/// follows it also removes with its files, so it is left as it is.
+pub(crate) fn held_under_another_label(client: &str, held: &str, ours: &str) -> String {
+    format!(
+        "This release is already in {client} under the label \"{held}\", where Ryokan does not \
+         follow it. Move it to \"{ours}\" in {client} or remove it there, then grab again."
+    )
+}
+
 /// Refuse a release URL that isn't `magnet:`, `http://` or `https://`
 /// (case-insensitive). Every add method calls this before any request.
 /// The URLs come from feeds, indexers and autobrr; Transmission's
@@ -188,8 +198,10 @@ pub trait DownloadClient: Send + Sync {
     /// when its grab is committed, never when it opens: the item can be
     /// another app's.
     ///
-    /// The default does nothing, for a client whose add has already moved the
-    /// item or refused it.
+    /// An item another app has labeled by now is an error, as it is to an add.
+    ///
+    /// The default does nothing, for a client whose add has already labeled
+    /// the item or refused it.
     async fn take_over(&self, _info_hash: &str) -> Result<(), String> {
         Ok(())
     }
