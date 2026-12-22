@@ -598,6 +598,7 @@ pub async fn api_delete_torrent(
         client.delete(&form.hash, false).await.map(|()| None)
     }
     .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    end_grab_removed_from(&state, client_id, &form.hash).await;
     let mut body = serde_json::json!({"ok": true});
     match left {
         Some(FilesLeft::At(path)) => {
@@ -609,6 +610,22 @@ pub async fn api_delete_torrent(
         None => {}
     }
     Ok(Json(body))
+}
+
+/// End the grab whose download was just removed from `client_id`, without
+/// waiting for the reconcile. Until its row ends, the same release picked
+/// again goes to that client, and not to the one chosen since.
+///
+/// The same release in another client is another download, so its grab
+/// stays. A held misgrab is the misgrab sweep's to end.
+async fn end_grab_removed_from(state: &AppState, client_id: i64, hash: &str) {
+    let Ok(Some(grab)) = grabbed_torrents::get_pending_by_hash(&state.db, hash).await else {
+        return;
+    };
+    if grab.download_client_id == Some(client_id) && grab.verification.as_deref() != Some("misgrab")
+    {
+        super::grab::end_lost_grab(&state.db, &grab, "removed on the Downloads page").await;
+    }
 }
 
 #[utoipa::path(
@@ -818,6 +835,7 @@ mod tests {
     struct ActingClient {
         hash: Option<&'static str>,
         asked: std::sync::Mutex<Vec<String>>,
+        delete_fails: bool,
     }
 
     impl ActingClient {
@@ -825,6 +843,7 @@ mod tests {
             Arc::new(Self {
                 hash,
                 asked: std::sync::Mutex::new(Vec::new()),
+                delete_fails: false,
             })
         }
         fn asked(&self) -> Vec<String> {
@@ -884,6 +903,9 @@ mod tests {
         }
         async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
             self.note("delete", hash);
+            if self.delete_fails {
+                return Err("connection refused".into());
+            }
             Ok(())
         }
         async fn set_file_wanted(
@@ -964,6 +986,61 @@ mod tests {
             .await
             .expect("pause");
         assert_eq!(default_client.asked(), vec![format!("pause {HASH}")]);
+    }
+
+    /// Remove ends the grab of the download it took out of the client, and
+    /// no other: not when the client refused, not one of the same release in
+    /// another client, and not a misgrab held for the user to judge.
+    #[tokio::test]
+    async fn remove_ends_only_the_grab_whose_download_it_removed() {
+        const HASH: &str = "1234567890abcdef1234567890abcdef12345678";
+        for (case, stamped, held, delete_fails, state_after) in [
+            ("removed", 1, false, false, "removed"),
+            ("the client refused", 1, false, true, "pending"),
+            ("in another client", 2, false, false, "pending"),
+            ("held misgrab", 1, true, false, "pending"),
+        ] {
+            let db = in_memory_pool().await;
+            let series = crate::test_support::seed_series(&db, 1, "Show").await;
+            let grab =
+                grabbed_torrents::record_grab(&db, HASH, "[G] Show - 01", series, &[1], false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            grabbed_torrents::set_download_client(&db, grab, Some(stamped))
+                .await
+                .unwrap();
+            if held {
+                sqlx::query("UPDATE grabbed_torrents SET verification = 'misgrab'")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            let client = Arc::new(ActingClient {
+                hash: Some(HASH),
+                asked: Default::default(),
+                delete_fails,
+            });
+            let state = build_test_app_state(db.clone(), Some(client));
+
+            // Clients differ in the case they list a hash in.
+            let answer = api_delete_torrent(
+                State(state),
+                Json(TorrentDeleteForm {
+                    hash: HASH.to_uppercase(),
+                    delete_files: false,
+                    client_id: Some(1),
+                }),
+            )
+            .await;
+
+            assert_eq!(answer.is_err(), delete_fails, "{case}");
+            let after: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(after, state_after, "{case}");
+        }
     }
 
     /// App state whose pool holds one client per entry, keyed 1, 2, ...

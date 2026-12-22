@@ -634,7 +634,12 @@ async fn add_for_preview(
     // Both have to say so: a list can miss a torrent that has lost its
     // label, and an add can call a torrent new that is still loading.
     if we_added && let Some(grab) = lost {
-        end_lost_grab(&state.db, &grab).await;
+        end_lost_grab(
+            &state.db,
+            &grab,
+            "not found in client when the release was picked again",
+        )
+        .await;
     }
     let row_kept = pending_grabs::finish_add(&state.db, &preview_id, we_added)
         .await
@@ -1305,7 +1310,7 @@ pub async fn grab_confirm(
 const GRAB_ARRIVAL_SECS: i64 = 5;
 
 /// The `pending` grab of this release when `client` no longer has its
-/// download: removed a moment ago, here or in the client, and no reconcile
+/// download: removed in the client's own UI a moment ago, and no reconcile
 /// has ended the row yet. Asked before the preview adds the release again,
 /// which puts the hash back and hides the loss from every reconcile.
 ///
@@ -1347,11 +1352,14 @@ async fn grab_without_download(
     Some(grab)
 }
 
-/// End a grab [`grab_without_download`] found, as the reconcile would.
-/// Left `pending`, it would pass for the owner of the torrent the preview
-/// added: Confirm would skip no unticked file, and closing the picker
-/// would start the whole release.
-async fn end_lost_grab(db: &sqlx::SqlitePool, grab: &GrabbedTorrent) {
+/// End a grab whose download has left its client, as the reconcile would.
+/// `how` says in the log how that is known.
+///
+/// Left `pending`, it would pass for the owner of the same release picked
+/// again: Confirm would skip no unticked file, closing the picker would
+/// start the whole release, and the pick would go to the client the old
+/// download was in.
+pub(crate) async fn end_lost_grab(db: &sqlx::SqlitePool, grab: &GrabbedTorrent, how: &str) {
     let ended =
         grabbed_torrents::end_unless_filing(db, grab.id, grabbed_torrents::Ending::Removed).await;
     if !matches!(ended, Ok(grabbed_torrents::Ended::Yes)) {
@@ -1369,7 +1377,7 @@ async fn end_lost_grab(db: &sqlx::SqlitePool, grab: &GrabbedTorrent) {
         db,
         LogCategory::Grab,
         &format!("Item removed from download client: '{}'", grab.torrent_name),
-        "Marking as removed (not found in client when the release was picked again)",
+        &format!("Marking as removed ({how})"),
     )
     .await;
 }
@@ -3778,6 +3786,80 @@ mod tests {
                 );
                 assert_eq!(grabbed_tags(&state.db).await, [1, 2], "{case}");
             }
+        }
+    }
+
+    /// A pack removed on the Downloads page, then picked again once another
+    /// client is the default: it downloads there, and its grab says so. The
+    /// client it was in first may be turned off by then.
+    #[tokio::test]
+    async fn a_pack_removed_on_the_downloads_page_is_picked_into_the_new_default() {
+        for turned_off in [false, true] {
+            let first = std::sync::Arc::new(HoldingClient::default());
+            let second = std::sync::Arc::new(HoldingClient::default());
+            let db = in_memory_pool().await;
+            let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+            let state = build_test_app_state(db.clone(), Some(first.clone()));
+            for (id, name) in [(1, "First"), (2, "Second")] {
+                sqlx::query(
+                    "INSERT INTO download_clients (id, name, kind, url) \
+                     VALUES (?, ?, 'deluge', 'http://c')",
+                )
+                .bind(id)
+                .bind(name)
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+            let preview_id = open_pack(&state, series_id).await;
+            confirm_files(&state, preview_id, &[0, 1, 2]).await;
+
+            let _ = crate::handlers::downloads::api_delete_torrent(
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(serde_json::json!({"hash": VALID_HASH, "client_id": 1}))
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("remove");
+            assert_eq!(
+                grabs(&db).await,
+                [("removed".to_string(), "[1,2,3]".to_string())]
+            );
+            assert!(grabbed_tags(&db).await.is_empty());
+
+            let mut pool = crate::DownloadClientPool {
+                clients: Default::default(),
+                default_torrent_id: Some(2),
+                default_usenet_id: None,
+            };
+            pool.clients
+                .insert(2, second.clone() as std::sync::Arc<dyn DownloadClient>);
+            if !turned_off {
+                pool.clients
+                    .insert(1, first.clone() as std::sync::Arc<dyn DownloadClient>);
+            }
+            *state.download_clients.write().await = std::sync::Arc::new(pool);
+
+            let preview_id = open_pack(&state, series_id).await;
+            confirm_files(&state, preview_id, &[0, 1]).await;
+
+            let case = format!("turned off: {turned_off}");
+            assert_eq!(first.held(), None, "{case}");
+            assert_eq!(
+                second.held(),
+                Some((vec![true, true, false], true)),
+                "{case}"
+            );
+            let pending: Vec<(Option<i64>, String)> = sqlx::query_as(
+                "SELECT download_client_id, episode_numbers FROM grabbed_torrents \
+                 WHERE state = 'pending'",
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            assert_eq!(pending, [(Some(2), "[1,2]".to_string())], "{case}");
         }
     }
 
