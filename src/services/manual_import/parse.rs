@@ -2,11 +2,11 @@
 //! belongs to, and which episode it is.
 //!
 //! Title, year and group come from `release_title`. A file name with no
-//! title (`01.mkv`, `S01E05.mkv`, `Episode 07.mkv`) takes its parent
-//! folder's, climbing past season-style folders, so
-//! `Anime/Naruto/Season 01/01.mkv` reads "Naruto". Episode and season come
-//! from `media::parse_episode_span`, the library scan's parser, so the
-//! preview's `S01E07` is the one the import writes.
+//! title (`01.mkv`, `S01E05.mkv`, `Episode 07.mkv`), or only its episode's
+//! (`01 - Rebirth.mkv`), takes its parent folder's, climbing past
+//! season-style folders, so `Anime/Naruto/Season 01/01.mkv` reads "Naruto".
+//! Episode and season come from `media::parse_episode_span`, the library
+//! scan's parser, so the preview's `S01E07` is the one the import writes.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -152,6 +152,33 @@ const NOT_A_TITLE: &[&str] = &[
     "episode", "episodes", "ep", "e", "ova", "ona", "oad", "special", "specials", "movie",
     "season", "part", "volume", "vol", "disc", "bonus", "extra", "extras",
 ];
+
+/// A file name that opens on a number set off from the words after it (`01 -
+/// Rebirth`, `[Group] 01. Rebirth`). `07-Ghost` and `3-gatsu no Lion` have
+/// no space there: the number is the show's.
+static RE_NUMBER_FIRST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:\[[^\]]*\]\s*)*(\d{1,4})(?:v\d)?(?:\s+[-\x{2013}\x{2014}]|\s*[.\x{2013}\x{2014}])\s+(\S.*)$",
+    )
+    .expect("RE_NUMBER_FIRST compiles")
+});
+
+/// Whether the words of file name `stem` are the name of episode `episode`
+/// after its number (`01 - Rebirth.mkv`), and so not the show's. Not when
+/// they read as an episode themselves (`01 - Bleach - 001.mkv`), or come
+/// with a year, as a film in a numbered collection does.
+fn names_only_its_episode(stem: &str, episode: Option<i32>) -> bool {
+    let spaced = stem.replace('_', " ");
+    let Some(caps) = RE_NUMBER_FIRST
+        .captures(spaced.trim())
+        .filter(|_| episode.is_some())
+    else {
+        return false;
+    };
+    caps[1].parse().ok() == episode
+        && year_hint(stem).is_none()
+        && media::parse_episode_span(&caps[2]).is_none()
+}
 
 fn looks_like_title(s: &str) -> bool {
     let t = s.trim();
@@ -717,7 +744,7 @@ pub fn parse_file_under(root: &Path, rel_path: &Path) -> ParsedFile {
     } else {
         TitleSource::None
     };
-    if title.is_none()
+    if (title.is_none() || names_only_its_episode(&stem, episode))
         && let Some(parent) = parent_title(rel_path, season_words)
     {
         title = Some(parent.title);
@@ -1226,6 +1253,43 @@ mod tests {
         assert_eq!(f.title_source, TitleSource::Filename);
         assert_eq!(f.episode, Some(5));
         assert_eq!(f.group.as_deref(), Some("SubsPlease"));
+    }
+
+    #[test]
+    fn an_episodes_title_after_its_number_is_not_the_shows() {
+        for (path, episode) in [
+            ("Death Note/Season 01/01 - Rebirth.mkv", 1),
+            ("Death Note/Season 01/02 - Confrontation.mkv", 2),
+            ("Death Note/03. Dealings.mkv", 3),
+            ("Death Note/Season 01/05_-_Tactics.mkv", 5),
+            ("Death Note/Season 01/[Group] 04 - Pursuit [1080p].mkv", 4),
+        ] {
+            let f = p(path);
+            assert_eq!(f.title.as_deref(), Some("Death Note"), "{path}");
+            assert_eq!(f.title_source, TitleSource::ParentFolder, "{path}");
+            assert_eq!(f.episode, Some(episode), "{path}");
+        }
+        let f = p("Anime/07-Ghost/07 - Ghost.mkv");
+        assert_eq!((f.title.as_deref(), f.episode), (Some("07-Ghost"), Some(7)));
+
+        // A show whose name opens on a number keeps it.
+        for (path, title) in [
+            ("Downloads/07-Ghost - 07.mkv", "07-Ghost"),
+            ("Downloads/3-gatsu no Lion - 03.mkv", "3-gatsu no Lion"),
+            ("Downloads/11eyes - 01.mkv", "11eyes"),
+            ("Downloads/91 Days - 01.mkv", "91 Days"),
+        ] {
+            assert_eq!(p(path).title.as_deref(), Some(title), "{path}");
+        }
+        // So does a film in a numbered collection, by its year.
+        let film = p("Studio Ghibli/02 - Laputa Castle in the Sky (1986).mkv");
+        assert_eq!(film.title_source, TitleSource::Filename);
+        // No folder names a show: the file's words are all there is.
+        for path in ["01 - Rebirth.mkv", "Season 01/01 - Rebirth.mkv"] {
+            let f = p(path);
+            assert_eq!(f.title.as_deref(), Some("01 - Rebirth"), "{path}");
+            assert_eq!(f.title_source, TitleSource::Filename, "{path}");
+        }
     }
 
     #[test]
