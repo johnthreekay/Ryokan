@@ -199,15 +199,37 @@ fn finished_detail(
     }
 }
 
+/// Every word of the first season's name is in the second's.
+pub const YOUJO_SENKI_2: Sequel = Sequel {
+    anilist_id: 135865,
+    romaji: "Youjo Senki II",
+    english: "Saga of Tanya the Evil Season 2",
+    episodes: 12,
+    prequel_id: 21613,
+    prequel_romaji: "Youjo Senki",
+    prequel_english: "Saga of Tanya the Evil",
+    prequel_episodes: 12,
+};
+
 /// Seed `sequel` as the metadata sync leaves it: its detail cached, the
 /// offset from the PREQUEL walk and the prequel in the provider caches.
 /// Returns its id.
 pub async fn seed_sequel(db: &SqlitePool, sequel: &Sequel) -> i64 {
     let id = seed_series(db, sequel.anilist_id, sequel.english).await;
+    make_sequel(db, id, sequel).await;
+    id
+}
+
+/// Make the library row `id` the series [`seed_sequel`] seeds, in the
+/// folder it has.
+pub async fn make_sequel(db: &SqlitePool, id: i64, sequel: &Sequel) {
     sqlx::query(
-        "UPDATE series SET title_romaji = ?, title_english = ?, format = 'TV', episodes = ?, \
-         cumulative_prior_episodes = ?, cumulative_offset_source = 'walk' WHERE id = ?",
+        "UPDATE series SET anilist_id = ?, title = ?, title_romaji = ?, title_english = ?, \
+         format = 'TV', episodes = ?, cumulative_prior_episodes = ?, \
+         cumulative_offset_source = 'walk' WHERE id = ?",
     )
+    .bind(sequel.anilist_id)
+    .bind(sequel.english)
     .bind(sequel.romaji)
     .bind(sequel.english)
     .bind(sequel.episodes)
@@ -245,7 +267,6 @@ pub async fn seed_sequel(db: &SqlitePool, sequel: &Sequel) -> i64 {
     crate::models::metadata_cache::upsert(db, id, sequel.anilist_id, None, &detail)
         .await
         .expect("cache the sequel's detail");
-    id
 }
 
 /// A finished torrent as a client lists it, for a mock's `list_scoped`:

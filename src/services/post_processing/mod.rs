@@ -748,10 +748,76 @@ fn library_name_reading(
     }
 }
 
+/// Whether a library file whose name says no season, or only the `S01` of
+/// a tag, is the series' and not another entry's of its franchise:
+/// `Youjo Senki - 02` in Youjo Senki II's folder is the first season's.
+/// [`library_name_reading`] asks whether the series knows every word of
+/// the name, which it does of the name of the season before it.
+///
+/// The name is judged as a release title is, against the franchise as it is
+/// cached: the file stays when another entry fits it better or as well, or
+/// when a name says nothing in a later season's folder. A season before that
+/// is not cached yet is [`leaves_the_season_out`]'s to notice. A tag's `S01`
+/// is no part of the question, since Ryokan and many groups write it on
+/// every season.
+fn name_is_the_series(
+    franchise: Option<&crate::services::identify::Franchise>,
+    rel_path: &str,
+    later_season: bool,
+) -> bool {
+    use crate::services::identify::{Verdict, identify};
+    static RE_FIRST_SEASON_TAG: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"(?i)\bS0?1[ ._-]?(E\d)").expect("RE_FIRST_SEASON_TAG compiles")
+    });
+    let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    let name = RE_FIRST_SEASON_TAG.replace(base, "$1");
+    match franchise.map(|franchise| identify(franchise, &name)) {
+        Some(Verdict::Target | Verdict::Spans) => true,
+        Some(Verdict::Rival(_) | Verdict::Ambiguous { .. }) => false,
+        Some(Verdict::Neither) | None => !later_season,
+    }
+}
+
+/// Whether every Latin title of the series states a later season and the
+/// file's name states none. The franchise can't be asked alone: until the
+/// season before is cached, its name has no rival there.
+fn leaves_the_season_out(row: &series::Series, rel_path: &str) -> bool {
+    use crate::services::release_title::{named_season, parse};
+    let later = |season: Option<i32>| season.is_some_and(|s| s > 1);
+    let mut titles = [&row.title_romaji, &row.title_english]
+        .into_iter()
+        .filter(|t| !t.trim().is_empty())
+        .peekable();
+    if titles.peek().is_none() || !titles.all(|t| later(named_season(t))) {
+        return false;
+    }
+    let parsed = parse(rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path));
+    !later(parsed.series_title.as_deref().and_then(named_season))
+        && !parsed.seasons.numbers.iter().any(|s| *s > 1)
+}
+
+/// The franchise of a library series, from its cached metadata.
+async fn franchise_of(
+    db: &sqlx::SqlitePool,
+    row: &series::Series,
+) -> Option<std::sync::Arc<crate::services::identify::Franchise>> {
+    let cached = metadata_cache::get_by_series_id(db, row.id).await.ok()??;
+    Some(
+        crate::services::identify::load_franchise(
+            db,
+            &cached.detail,
+            row.cumulative_prior_episodes,
+            &row.alternate_title_list(),
+        )
+        .await,
+    )
+}
+
 /// A series' library files split by their own names: those that say they
 /// are the episode the scan reads them as ([`library_name_reading`]), under
-/// no other season's marker, and the rest. `files` carry the series' own
-/// numbers (`own_season::read_files`).
+/// no other season's marker or name, and the rest. A file Ryokan imported
+/// for the series is the series' whatever its name says. `files` carry the
+/// series' own numbers (`own_season::read_files`).
 async fn split_by_own_name(
     db: &sqlx::SqlitePool,
     row: &series::Series,
@@ -768,25 +834,32 @@ async fn split_by_own_name(
             (f, reading)
         })
         .collect();
-    let season = if read.iter().any(|(_, r)| matches!(r, Some(Some(_)))) {
-        OwnSeason::load(db, row.id).await
-    } else {
-        OwnSeason::default()
-    };
+    if read.iter().all(|(_, reading)| reading.is_none()) {
+        return (Vec::new(), read.into_iter().map(|(f, _)| f).collect());
+    }
+    let season = OwnSeason::load(db, row.id).await;
+    let franchise = franchise_of(db, row).await;
+    let imports = ReleaseNames::load(db, row.id).await;
     let (named, others): (Vec<_>, Vec<_>) = read.into_iter().partition(|(f, reading)| {
         let as_read = Owner::Series {
             first: f.episode_number,
             last: f.episode_last,
         };
         match reading {
-            Some(None) => true,
             // Counted on from the earlier entries: `own_season` has judged
-            // the marker with the number.
-            Some(Some(_))
+            // the name and its marker with the number.
+            Some(_)
                 if media::parse_file_path(&f.filename)
                     .is_some_and(|name| name.first != f.episode_number) =>
             {
                 true
+            }
+            // A later season's tag or folder was judged with the scan.
+            Some(None) if f.season_number.is_some_and(|season| season > 1) => true,
+            Some(None) => {
+                imports.imported(f)
+                    || (!leaves_the_season_out(row, &f.filename)
+                        && name_is_the_series(franchise.as_deref(), &f.filename, season.is_later()))
             }
             Some(Some(marked)) => {
                 season.owner(Some(*marked), f.episode_number, f.episode_last) == as_read
@@ -814,7 +887,7 @@ pub(crate) async fn files_to_retire(
             db,
             log,
             &format!(
-                "Left '{}' in the folder of '{}': its name does not say it is {}",
+                "Left '{}' in the folder of '{}': its name does not say it is this series' {}",
                 f.filename, row.title, slot
             ),
             "",

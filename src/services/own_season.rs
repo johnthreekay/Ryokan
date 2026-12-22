@@ -353,6 +353,12 @@ impl OwnSeason {
         }
     }
 
+    /// Whether the series is known to be a later season. A file that says
+    /// no season, or season 1, can then be an earlier one's.
+    pub fn is_later(&self) -> bool {
+        self.later
+    }
+
     /// The reading for an entry that need not be in the library, `offset`
     /// episodes after the ones before it: for the numbers of its files,
     /// not for whose a tag is.

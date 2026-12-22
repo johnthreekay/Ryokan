@@ -2302,6 +2302,57 @@ mod tests {
         assert!(named.exists(), "the file the link names was deleted");
     }
 
+    /// Two seasons kept in the second one's folder. The first season's
+    /// episode 2 has the same number, and every word of its name is in the
+    /// second's.
+    #[tokio::test]
+    async fn a_replace_in_a_sequels_folder_leaves_the_first_seasons_episode() {
+        use crate::services::anibridge;
+        use crate::test_support::YOUJO_SENKI_2;
+        const OLD: &str = "Season 01/[Erai-raws] Youjo Senki II - 02 [480p].mkv";
+        const FIRST_SEASON: [&str; 3] = [
+            "[HorribleSubs] Youjo Senki - 02 [1080p].mkv",
+            "[Judas] Youjo Senki - S01E02.mkv",
+            "Season 01/Saga of Tanya the Evil - S01E02.mkv",
+        ];
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(YOUJO_SENKI_2.anilist_id, 1, 2, Some(0))])
+            .await;
+        let f = fixture("hardlink", false).await;
+        let sid = crate::test_support::seed_sequel(&f.state.db, &YOUJO_SENKI_2).await;
+        let row = series::get_by_id(&f.state.db, sid).await.unwrap().unwrap();
+        let folder = f.media.join(&row.folder_name);
+        touch(&folder.join(OLD));
+        for name in FIRST_SEASON {
+            touch(&folder.join(name));
+        }
+        let class = source::classify_release_sync(OLD, None);
+        episode_tags::record_grab(&f.state.db, sid, 2, &class, OLD, "", 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[2])
+            .await
+            .unwrap();
+
+        let report = import_one(
+            &f,
+            (YOUJO_SENKI_2.anilist_id, YOUJO_SENKI_2.english),
+            2,
+            "Youjo Senki S2/[SubsPlease] Youjo Senki S2 - 02 (1080p).mkv",
+        )
+        .await;
+
+        assert_eq!(
+            (report.files_replaced, report.files_failed),
+            (1, 0),
+            "{report:?}"
+        );
+        assert!(!folder.join(OLD).exists(), "the season's old file is gone");
+        for name in FIRST_SEASON {
+            assert!(folder.join(name).exists(), "{name} was deleted");
+        }
+    }
+
     #[tokio::test]
     async fn a_replaced_grabs_release_does_not_tag_the_file_that_replaced_it() {
         // Episode 1 came from a DVD grab; the import replaces it with a BD
