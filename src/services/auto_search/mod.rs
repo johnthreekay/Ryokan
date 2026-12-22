@@ -2118,10 +2118,10 @@ impl AutoQueryCtx<'_> {
             return None;
         }
         // A film or one-episode entry, and a season or a run of episodes,
-        // or a title that names no episode: a series of the same name can
-        // claim it as well, or it is the series with its OVA. Or a title
-        // that counts past the entry. An automatic path leaves it; the
-        // interactive batch list keeps it, as the tie it is.
+        // a later film, or a title that names no episode: a series of the
+        // same name can claim it as well, or it is the series with its OVA.
+        // Or a title that counts past the entry. An automatic path leaves it;
+        // the interactive batch list keeps it, as the tie it is.
         let mut identity = identity;
         if let Some(refusal) = self.gate.whole_entry_refusal(&result.title, self.target) {
             if self.require_verbatim {
@@ -6454,6 +6454,163 @@ mod one_episode_entry_tests {
         }
     }
 
+    /// A film whose titles are the show's name and `Movie` is the first of
+    /// the show's films, or the one its synonyms number. A title that says
+    /// which film it is keeps any number a group gives it.
+    #[test]
+    fn an_automatic_search_takes_no_later_film_for_one_with_the_shows_name() {
+        let titled = |entry: Entry<'_>, english: &str, show: Entry<'_>| {
+            let mut film = detail(entry, vec![related("PARENT", show)]);
+            film.title_english = english.to_string();
+            film
+        };
+        let one_piece = titled(
+            (459, "ONE PIECE (Movie)", "MOVIE", 1, 2000),
+            "ONE PIECE: The Movie",
+            (21, "ONE PIECE", "TV", 0, 1999),
+        );
+        let mut shippuuden = titled(
+            (2472, "NARUTO: Shippuuden Movie", "MOVIE", 1, 2007),
+            "Naruto Shippuden the Movie",
+            (1735, "NARUTO: Shippuuden", "TV", 500, 2007),
+        );
+        shippuuden.relations[0].title_english = "Naruto: Shippuden".to_string();
+        shippuuden.synonyms = vec![
+            "Naruto Movie 4".to_string(),
+            "Naruto Shippuden Movie 01: L'esercito fantasma".to_string(),
+        ];
+        let sakura = titled(
+            (371, "Cardcaptor Sakura Movie", "MOVIE", 1, 1999),
+            "Cardcaptor Sakura: The Movie",
+            (232, "Cardcaptor Sakura", "TV", 70, 1998),
+        );
+        // AniList relates it to nothing.
+        let mut precure = detail(
+            (
+                1930,
+                "Futari wa Precure: Max Heart (Movie)",
+                "MOVIE",
+                1,
+                2005,
+            ),
+            vec![],
+        );
+        precure.title_english = String::new();
+        // Named by a group as the second of the TV show's, AniList's third.
+        let guardians = titled(
+            (
+                2144,
+                "NARUTO: Dai Koufun! Mikazukijima no Animal Panic Dattebayo!",
+                "MOVIE",
+                1,
+                2006,
+            ),
+            "Naruto the Movie: Guardians of the Crescent Moon Kingdom",
+            (20, "NARUTO", "TV", 220, 2002),
+        );
+        let conan = titled(
+            (
+                780,
+                "Meitantei Conan: Juuyonbanme no Target",
+                "MOVIE",
+                1,
+                1998,
+            ),
+            "Detective Conan: The Fourteenth Target",
+            (235, "Detective Conan", "TV", 0, 1996),
+        );
+        // A show's second film, which AniList numbers in its synonyms alone.
+        let mut second = titled(
+            (9021, "Blue Summer Movie", "MOVIE", 1, 2014),
+            "Blue Summer the Movie",
+            (9020, "Blue Summer", "TV", 12, 2012),
+        );
+        second.synonyms = vec!["Blue Summer Movie 02".to_string()];
+        for (film, title, taken) in [
+            (
+                &one_piece,
+                "[A&C] One Piece - Movie 9 - (BD 1080p HEVC) [Multi-Subs]",
+                false,
+            ),
+            (
+                &one_piece,
+                "[A&C] One Piece - Movie 10 - (BD 1080p HEVC) [Multi-Audio-Subs]",
+                false,
+            ),
+            (
+                &one_piece,
+                "[A&C] One Piece - S00E04 - Movie 02 (BD 1080p HEVC) [Multi-Subs] [v2]",
+                false,
+            ),
+            (
+                &one_piece,
+                "[A&C] One Piece - Movie 01 (BD 1080p HEVC) [Multi-Subs] [v2]",
+                true,
+            ),
+            (
+                &one_piece,
+                "[A&C] One Piece - S00E02 - Movie 01 (BD 1080p HEVC) [Multi-Subs] [v2]",
+                true,
+            ),
+            (
+                &shippuuden,
+                "[Doki] Naruto Shippuuden Movie 6 - Road to Ninja (1920x1038 Hi10P BD FLAC) [E720944A].mkv",
+                false,
+            ),
+            // The fourth of the show's own, not of all Naruto films.
+            (
+                &shippuuden,
+                "Naruto Shippuden the Movie 4 - The Lost Tower [BD 720p][Kametsu]",
+                false,
+            ),
+            (
+                &shippuuden,
+                "[youshikibi] Naruto Shippuden - The Movie 1 (BD 1280x688 H.264 AC3).mp4",
+                true,
+            ),
+            (
+                &precure,
+                "Futari wa Precure Max Heart Movie 2 [BD 1080p][HugMan]",
+                false,
+            ),
+            (&sakura, "[8bit] Cardcaptor Sakura the Movie 2", false),
+            (
+                &sakura,
+                "[Koten_Gars] Cardcaptor Sakura: The Movie [JP.BD][Hi10][1080p][AC3+DTS-HD MA] (Dual Audio)",
+                true,
+            ),
+            (
+                &guardians,
+                "Naruto Movie 2 - Guardians Of The Crescent Moon Kingdom [BD 1080p]",
+                true,
+            ),
+            (
+                &conan,
+                "Detective Conan Movie 02 The Fourteenth Target [BD 1080p]",
+                true,
+            ),
+            (&second, "[Group] Blue Summer - Movie 2 [BD 1080p]", true),
+            (&second, "[Group] Blue Summer - Movie 3 [BD 1080p]", false),
+        ] {
+            assert_eq!(takes_by_any_name(film, title), taken, "{title}");
+        }
+
+        // The report says which film it is, and a person still sees it.
+        let search = Search::of(&one_piece, &SearchTarget::Single, &[]);
+        let title = "[A&C] One Piece - Movie 9 - (BD 1080p HEVC) [Multi-Subs]";
+        let (_, diag) = search.gate(&SearchTarget::Single, true, &hit(title, ""));
+        assert_eq!(
+            diag.unnumbered,
+            vec![(title.to_string(), "movie 9 of the show".to_string())]
+        );
+        assert!(
+            search
+                .gate(&SearchTarget::Single, false, &hit(title, ""))
+                .0
+                .is_some()
+        );
+    }
+
     /// A name a user gives the first part is the set's, and the numbers after
     /// it are the later parts', also when AniList relates none.
     #[test]
@@ -6810,8 +6967,8 @@ mod one_episode_entry_tests {
         assert_eq!(diag.past_the_entry.len(), 1);
         // A person still sees it.
         assert!(search.listed(&single, second).is_some());
-        // Without the mappings nothing says it isn't the film.
-        assert!(Search::of(&film, &single, &[]).takes(second));
+        // Without the mappings its name still says so.
+        assert!(!Search::of(&film, &single, &[]).takes(second));
     }
 
     /// The library row beside the film is read from the database, with

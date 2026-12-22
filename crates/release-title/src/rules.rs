@@ -3050,6 +3050,26 @@ fn special(ctx: &Ctx, claim: Option<&EpisodeClaim>, seasons: &Seasons) -> (bool,
 
 // ── Keywords ───────────────────────────────────────────────────────────
 
+/// The number right after the movie word `i` (`Movie 02`, `Movie #3`, `Movie
+/// II`), never a bit depth (`Movie 10 bit`).
+fn film_number(ctx: &Ctx, i: usize) -> Option<i32> {
+    let mut k = ctx.next(i)?;
+    if ctx.toks[k].kind == Kind::Hash {
+        k = ctx.next(k)?;
+    }
+    if ctx.toks[k].depth != ctx.toks[i].depth {
+        return None;
+    }
+    if let Class::Roman(n) = ctx.class[k] {
+        return Some(n as i32);
+    }
+    let (value, digits, _) = ctx.num(k)?;
+    let measures = ctx
+        .next(k)
+        .is_some_and(|n| matches!(ctx.toks[n].lower.as_str(), "bit" | "bits"));
+    (value > 0 && digits <= 2 && !measures).then_some(value as i32)
+}
+
 fn keywords(ctx: &Ctx, out: &mut ParsedTitle) {
     for i in 0..ctx.toks.len() {
         if ctx.skip[i] {
@@ -3082,8 +3102,14 @@ fn keywords(ctx: &Ctx, out: &mut ParsedTitle) {
                     out.batch_keyword = true;
                 }
             }
-            Class::Movies if !plus => out.batch_keyword = true,
-            Class::Movie if !plus => out.movie = true,
+            Class::Movies if !plus => {
+                out.batch_keyword = true;
+                out.film = out.film.or_else(|| film_number(ctx, i));
+            }
+            Class::Movie if !plus => {
+                out.movie = true;
+                out.film = out.film.or_else(|| film_number(ctx, i));
+            }
             Class::End => {
                 out.end_marker = true;
                 if tok.depth > 0 {

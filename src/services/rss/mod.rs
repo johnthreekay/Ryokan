@@ -291,6 +291,9 @@ struct SeriesMeta {
     /// The row's provider titles, for telling a one-episode entry's release
     /// from one of the show it shares a name with.
     own_titles: Vec<OwnTitle>,
+    /// AniList's synonyms, normalized. No aliases: they only say which
+    /// number a film has (`later_film`).
+    synonyms: Vec<String>,
     /// The cached detail lists no related anime entry, so nothing says
     /// whether a show has one of `own_titles` too.
     unrelated: bool,
@@ -376,15 +379,45 @@ struct OwnTitle {
     seasons: Vec<i32>,
     /// A related entry with several episodes has the title too.
     is_a_shows: bool,
+    /// The show, normalized, when the title says no more than its name and
+    /// what every title may say: `one piece` for "ONE PIECE: The Movie" and
+    /// "ONE PIECE (Movie)".
+    only_names: Option<String>,
+}
+
+/// The first word a title has after the show's name, words every title may
+/// have (`the`, `movie`) aside: `4` for "Naruto Movie 4", empty when there is
+/// none. `None` for a title that does not start with the name.
+fn first_word_past<'a>(title: &'a str, show: &str) -> Option<&'a str> {
+    let rest = title.strip_prefix(show)?;
+    (rest.is_empty() || rest.starts_with(' ')).then(|| {
+        rest.split_whitespace()
+            .find(|word| !auto_search::is_generic_title_token(word))
+            .unwrap_or_default()
+    })
 }
 
 impl OwnTitle {
     fn new(title: &str) -> Self {
-        Self {
+        let mut own = Self {
             normalized: auto_search::normalize_title(title),
             qualifier: auto_search::bracketed_words(title),
             seasons: seasons_named_by(title),
             is_a_shows: false,
+            only_names: None,
+        };
+        if !own.qualifier.is_empty() {
+            own.compare_with_show(&own.normalized.clone());
+        }
+        own
+    }
+
+    /// Fills in `only_names` when `show`, normalized, is that show.
+    fn compare_with_show(&mut self, show: &str) {
+        let generic = |word: &String| auto_search::is_generic_title_token(word);
+        if first_word_past(&self.normalized, show) == Some("") && self.qualifier.iter().all(generic)
+        {
+            self.only_names = Some(show.to_string());
         }
     }
 
@@ -574,6 +607,7 @@ impl SeriesMeta {
         Self {
             own_names,
             own_titles,
+            synonyms: Vec::new(),
             unrelated: false,
             own_seasons,
             season_bases,
@@ -644,11 +678,20 @@ impl SeriesMeta {
         {
             for title in [&rel.title_romaji, &rel.title_english, &rel.title_native] {
                 let title = auto_search::normalize_title(title);
+                if title.is_empty() {
+                    continue;
+                }
                 for own in &mut self.own_titles {
                     own.is_a_shows |= own.normalized == title && own.qualifier.is_empty();
+                    own.compare_with_show(&title);
                 }
             }
         }
+        self.synonyms = detail
+            .synonyms
+            .iter()
+            .map(|name| auto_search::normalize_title(name))
+            .collect();
         for name in &franchise_names {
             let words: Vec<String> = auto_search::normalize_title(name)
                 .split_whitespace()
@@ -1057,6 +1100,30 @@ impl SeriesMeta {
         another_season && (episodes.is_empty() || by_the_shows_name())
     }
 
+    /// The later film a release is, for a film whose titles are only the
+    /// show's name: `One Piece - Movie 9` holds "ONE PIECE (Movie)", which
+    /// is the first. Not when a title that says more is in the release, nor
+    /// when a name of the film gives it that number after the same show's
+    /// (AniList's "Naruto Movie 4" is no fourth film of `Naruto Shippuuden`).
+    fn later_film(&self, parsed: &ParsedRelease) -> Option<i32> {
+        let number = parsed.title.film.filter(|n| *n > 1)?;
+        let mut named = self
+            .own_titles
+            .iter()
+            .filter(|t| t.is_in(parsed))
+            .peekable();
+        named.peek()?;
+        named
+            .all(|own| {
+                own.only_names.as_ref().is_some_and(|show| {
+                    !self.own_names.iter().chain(&self.synonyms).any(|name| {
+                        first_word_past(name, show).and_then(|w| w.parse().ok()) == Some(number)
+                    })
+                })
+            })
+            .then_some(number)
+    }
+
     /// Whether the title is a pack of a season that this OVA or special of
     /// several episodes only comes beside: `Shiki (S01 + OVA)` for "Shiki
     /// Specials". Asked of a release that names no episode and holds none
@@ -1083,9 +1150,9 @@ impl SeriesMeta {
     }
 
     /// What keeps a release from being this one-episode entry's one
-    /// release, if anything. It holds more than the entry
-    /// (`is_more_than_the_entry`), or it names no episode and something else
-    /// can claim it. A series' disc
+    /// release, if anything. It is another film (`later_film`), it holds more
+    /// than the entry (`is_more_than_the_entry`), or it names no episode and
+    /// something else can claim it. A series' disc
     /// release names no episode either (`[Asenshi] Little Witch Academia
     /// [BD 810p AAC]` is the 25-episode series, and the 2013 film has the
     /// same name), so not when another entry of the franchise fits the
@@ -1102,6 +1169,9 @@ impl SeriesMeta {
         all_meta: &[SeriesMeta],
         episodes: &HashSet<i32>,
     ) -> Option<WholeEntryRefusal> {
+        if let Some(number) = self.later_film(parsed) {
+            return Some(WholeEntryRefusal::LaterFilm(number));
+        }
         let more = || {
             self.is_more_than_the_entry(parsed, episodes)
                 .then_some(WholeEntryRefusal::MoreThanOne)
@@ -1346,6 +1416,8 @@ pub enum WholeEntryRefusal {
     /// A season, a run of episodes, or an episode of the show the entry
     /// shares a name with.
     MoreThanOne,
+    /// A later film of the show, by its number (`SeriesMeta::later_film`).
+    LaterFilm(i32),
 }
 
 impl WholeEntryRefusal {
@@ -1357,6 +1429,7 @@ impl WholeEntryRefusal {
             Self::Claimed(tie) => format!("also {}", tie.title),
             Self::PastTheEntry(number) => format!("numbered {number}"),
             Self::MoreThanOne => "episodes of a series".to_string(),
+            Self::LaterFilm(number) => format!("movie {number} of the show"),
         }
     }
 }

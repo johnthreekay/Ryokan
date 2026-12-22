@@ -376,6 +376,44 @@ fn unnumbered_packs() {
     assert!(!pack("[Group] Show [BD 1080p].mkv", "Show"));
 }
 
+/// A film's place among its show's is read beside the movie word, and is no
+/// episode. What else can follow the word is no place: a year, a bit depth,
+/// a channel layout, a pack's extra film.
+#[test]
+fn a_films_number_is_its_place_in_the_set() {
+    for (title, film) in [
+        (
+            "[A&C] One Piece - Movie 9 - (BD 1080p HEVC) [Multi-Subs]",
+            Some(9),
+        ),
+        (
+            "[A&C] One Piece - S00E04 - Movie 02 (BD 1080p HEVC) [Multi-Subs] [v2]",
+            Some(2),
+        ),
+        (
+            "[Erai-raws] One Piece - Stampede (Movie 14) [1080p].mkv",
+            Some(14),
+        ),
+        (
+            "[deanzel] Cardcaptor Sakura Movie II (BD 1280x720 Dual Audio FLAC-AC3)[e54538a8]",
+            Some(2),
+        ),
+        ("Space Battleship Yamato (Movies 2 3 4 5)", Some(2)),
+        ("[Group] Show The Movie #3 [BD 1080p]", Some(3)),
+        ("[Group] Show The Movie [BD 1080p]", None),
+        ("[Group] Show The Movie 2000 [BD 1080p]", None),
+        ("[Group] Show Movie 10 bit 1080p", None),
+        ("[Group] Show Movie 10bit 1080p", None),
+        ("[Group] Show Movie 5.1 1080p", None),
+        ("[Group] Show Movie 3D [BD 1080p]", None),
+        ("[Group] Show Movie 4K HEVC", None),
+        ("[Group] Show 01-12 + Movie 2 [BD 1080p]", None),
+        ("[Group] Show 2 - 05 [1080p]", None),
+    ] {
+        assert_eq!(parse(title).film, film, "{title}");
+    }
+}
+
 /// A title written only in brackets: a number that ends the show's name
 /// is the name's when the episode has a bracket of its own (`[Mob Psycho
 /// 100][07]`).

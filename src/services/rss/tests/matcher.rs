@@ -2053,6 +2053,104 @@ fn a_one_episode_entry_takes_no_season_or_run() {
     }
 }
 
+/// A film whose titles are the show's name and `Movie` is the show's first,
+/// or the one its synonyms number after that name.
+#[test]
+fn a_film_with_the_shows_name_takes_no_later_film() {
+    let film_z = small_graph(
+        &[
+            (
+                12859,
+                "ONE PIECE FILM: Z",
+                "ONE PIECE FILM: Z",
+                "MOVIE",
+                1,
+                2012,
+            ),
+            (21, "ONE PIECE", "ONE PIECE", "TV", 1100, 1999),
+        ],
+        &[(12859, 21, "PARENT")],
+    );
+    let mut first = small_graph(
+        &[
+            (
+                459,
+                "ONE PIECE (Movie)",
+                "ONE PIECE: The Movie",
+                "MOVIE",
+                1,
+                2000,
+            ),
+            (21, "ONE PIECE", "ONE PIECE", "TV", 1100, 1999),
+            (
+                2472,
+                "NARUTO: Shippuuden Movie",
+                "Naruto Shippuden the Movie",
+                "MOVIE",
+                1,
+                2007,
+            ),
+            (
+                1735,
+                "NARUTO: Shippuuden",
+                "Naruto: Shippuden",
+                "TV",
+                500,
+                2007,
+            ),
+        ],
+        &[(459, 21, "PARENT"), (2472, 1735, "PARENT")],
+    );
+    first.nodes[2].synonyms = vec![
+        "Naruto Movie 4".to_string(),
+        "Naruto Shippuden Movie 01: L'esercito fantasma".to_string(),
+    ];
+    for (id, title, taken) in [
+        (
+            459,
+            "[A&C] One Piece - Movie 9 - (BD 1080p HEVC) [Multi-Subs]",
+            false,
+        ),
+        (
+            459,
+            "[A&C] One Piece - S00E04 - Movie 02 (BD 1080p HEVC) [Multi-Subs] [v2]",
+            false,
+        ),
+        (
+            459,
+            "[Erai-raws] One Piece - Stampede (Movie 14) [1080p].mkv",
+            false,
+        ),
+        (
+            459,
+            "[A&C] One Piece - Movie 01 (BD 1080p HEVC) [Multi-Subs] [v2]",
+            true,
+        ),
+        (
+            2472,
+            "Naruto Shippuden the Movie 4 - The Lost Tower [BD 720p][Kametsu]",
+            false,
+        ),
+        (
+            2472,
+            "[youshikibi] Naruto Shippuden - The Movie 1 (BD 1280x688 H.264 AC3).mp4",
+            true,
+        ),
+        // Its own title says which film it is.
+        (
+            12859,
+            "[CC-Anime.com & Daisei Group] One Piece Film Z Movie 12 (BD 1280x720 x264 AAC).mp4",
+            true,
+        ),
+    ] {
+        let graph = if id == 12859 { &film_z } else { &first };
+        let metas = fixture_metas(graph, &[(1, id)]);
+        let found = best_series_match(&item(title), &metas)
+            .filter(|m| m.alias_score >= 1.0 && m.resolution_mode != CLAIMED_BY_ANOTHER);
+        assert_eq!(found.is_some(), taken, "{id} {title}");
+    }
+}
+
 /// A film or special takes no release by a part of its title that the show or
 /// another film has too, and still takes one by a name only it has, or by the
 /// name of the set it is the first of.

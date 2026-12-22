@@ -636,6 +636,8 @@ impl GatePrecompute {
     ///
     /// - It is a season or a run of episodes, or an episode of the show the
     ///   entry shares a name with.
+    /// - It is a later film of the show (`One Piece - Movie 9` for "ONE
+    ///   PIECE (Movie)").
     /// - It names no episode, and a series of the same name can claim it
     ///   too, or it is a series with its OVA. A series' disc release names
     ///   no episode either (`[Asenshi] Little Witch Academia [BD 810p AAC]`

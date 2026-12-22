@@ -198,6 +198,9 @@ pub struct ParsedTitle {
     pub bracketed_end: bool,
     /// The release is a movie (not a pack that includes one).
     pub movie: bool,
+    /// A movie's place among its show's (`Movie 02`, `The Movie 9`), the
+    /// first of several (`Movies 2 3 4 5`). No episode number.
+    pub film: Option<i32>,
     /// A volume range (`Vol 01-02`): a pack whose numbers are not episodes.
     pub volume_range: bool,
     /// An airing span (`[1983-1984]`): with no episode claim, a whole-run pack.
