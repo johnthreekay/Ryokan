@@ -570,10 +570,59 @@ impl DelugeClient {
         }
     }
 
-    async fn holds(&self, hash: &str) -> bool {
-        self.connected_rpc("core.get_torrent_status", json!([hash, ["hash"]]))
-            .await
-            .is_ok_and(|status| status.get("hash").is_some())
+    /// The label of a torrent Deluge holds, empty for none. `None` when it
+    /// doesn't hold the torrent, or hasn't loaded it yet.
+    async fn held_label(&self, hash: &str) -> Result<Option<String>, String> {
+        let params = json!([hash, ["hash", "label"]]);
+        let mut status = self
+            .connected_rpc("core.get_torrent_status", params.clone())
+            .await?;
+        if status.get("hash").is_some() && status.get("label").is_none() {
+            // The Label plugin is off. The handshake turns it on.
+            self.connected.store(false, Ordering::SeqCst);
+            status = self
+                .connected_rpc("core.get_torrent_status", params)
+                .await?;
+        }
+        if status.get("hash").is_none() {
+            return Ok(None);
+        }
+        match status.get("label").and_then(Value::as_str) {
+            Some(label) => Ok(Some(label.to_string())),
+            None => Err(format!(
+                "Deluge has this release already and does not say under which label ({hash})"
+            )),
+        }
+    }
+
+    /// Takes a torrent Deluge already has as this client's own: one under
+    /// our label is, one with no label gets ours. One under another label is
+    /// another app's or the user's, and what Ryokan follows it also
+    /// removes, so it is refused and left as it is.
+    async fn adopt(&self, hash: &str) -> Result<(), String> {
+        match self.held_label(hash).await?.as_deref() {
+            Some(label) if label == self.label => Ok(()),
+            Some("") => self.set_label(hash).await,
+            Some(label) => Err(format!(
+                "This release is already in Deluge under the label \"{label}\", where Ryokan does \
+                 not follow it. Move it to \"{}\" in Deluge or remove it there, then grab again.",
+                self.label
+            )),
+            None => {
+                tracing::warn!(
+                    target: "ryokan::download_client::deluge",
+                    hash = %hash,
+                    "Deluge has the torrent but hasn't loaded it yet, so its label is left as it is"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_label(&self, hash: &str) -> Result<(), String> {
+        self.connected_rpc("label.set_torrent", json!([hash, self.label]))
+            .await?;
+        Ok(())
     }
 
     /// Turns a release's URL into what Deluge is sent. An http(s) link is
@@ -670,31 +719,37 @@ impl DelugeClient {
             ),
         };
 
-        let (outcome, hash_for_label) = match answer {
-            Ok(Value::String(hash)) if !hash.is_empty() => (AddOutcome::Added, Some(hash)),
-            Ok(_) => (AddOutcome::Added, known_hash),
+        let hash = match answer {
+            Ok(Value::String(hash)) if !hash.is_empty() => Some(hash),
+            Ok(_) => known_hash,
             Err(msg) if is_duplicate_add_error(&msg) => {
-                // Label the existing torrent too, so one added without
-                // the label is adopted rather than invisible to
-                // `list_scoped`.
-                (AddOutcome::AlreadyPresent, known_hash)
+                if let Some(hash) = duplicate_hash(&msg).or(known_hash) {
+                    self.adopt(&hash).await?;
+                }
+                return Ok(AddOutcome::AlreadyPresent);
             }
             // The answer was lost, not the add: a daemon that is only slow
             // has the torrent by now.
-            Err(msg) if msg.starts_with(REQUEST_FAILED) => match known_hash {
-                Some(hash) if self.holds(&hash).await => (AddOutcome::AlreadyPresent, Some(hash)),
-                _ => return Err(msg),
-            },
+            Err(msg) if msg.starts_with(REQUEST_FAILED) => {
+                let Some(hash) = known_hash else {
+                    return Err(msg);
+                };
+                return match self.held_label(&hash).await {
+                    Ok(Some(_)) => {
+                        self.adopt(&hash).await?;
+                        Ok(AddOutcome::AlreadyPresent)
+                    }
+                    _ => Err(msg),
+                };
+            }
             Err(msg) => return Err(msg),
         };
 
         // A labeling failure doesn't fail the grab (the torrent is in the
         // client), but an unlabeled torrent never shows in `list_scoped`,
         // so it is logged.
-        if let Some(hash) = hash_for_label
-            && let Err(e) = self
-                .connected_rpc("label.set_torrent", json!([hash, self.label]))
-                .await
+        if let Some(hash) = hash
+            && let Err(e) = self.set_label(&hash).await
         {
             tracing::warn!(
                 target: "ryokan::download_client::deluge",
@@ -705,7 +760,7 @@ impl DelugeClient {
             );
         }
 
-        Ok(outcome)
+        Ok(AddOutcome::Added)
     }
 }
 
@@ -1102,6 +1157,12 @@ fn is_duplicate_add_error(msg: &str) -> bool {
     // The error code isn't stable across versions (deluge-dev ticket
     // 3507); the message text is.
     msg.contains("Torrent already in session") || msg.contains("Torrent already being added")
+}
+
+/// The info-hash a duplicate-add error names in parentheses.
+fn duplicate_hash(msg: &str) -> Option<String> {
+    let (_, rest) = msg.split_once('(')?;
+    super::normalize_info_hash(rest.split_once(')')?.0)
 }
 
 fn to_download_item(raw: DelugeRawTorrent) -> DownloadItem {

@@ -14,6 +14,7 @@ use super::fixture::{
 };
 use crate::services::download_client::AddOutcome;
 use crate::services::download_client::DownloadClient;
+use crate::services::download_client::deluge::DelugeClient;
 
 const MAGNET: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
 const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
@@ -253,14 +254,22 @@ async fn duplicate_add_torrent_already_in_session_returns_already_present() {
         "Failure: Torrent already in session (aabbccddeeff00112233445566778899aabbccdd).",
     )
     .await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"hash": HASH, "label": "ryokan-test"}),
+    )
+    .await;
     let outcome = client.add_torrent(MAGNET, HASH).await.expect("add");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
 }
 
 #[tokio::test]
 async fn duplicate_add_torrent_already_being_added_returns_already_present() {
-    // A second add that lands while the first is still being parsed.
+    // A second add that lands while the first is still being parsed: no
+    // torrent to read yet.
     let (server, client) = new_fixture().await;
+    install_rpc(&server, "core.get_torrent_status", json!({})).await;
     install_rpc_error(
         &server,
         "core.add_torrent_magnet",
@@ -438,4 +447,95 @@ async fn a_paused_add_of_a_torrent_already_in_deluge_leaves_its_files_and_state_
         .expect("paused add of an existing torrent");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
     // The two `.expect(0)` mocks are verified when `server` drops.
+}
+
+/// A release that is in Deluge already, under `label`.
+async fn held_under(label: &str) -> (wiremock::MockServer, DelugeClient) {
+    let (server, client) = new_fixture().await;
+    install_rpc_error(
+        &server,
+        "core.add_torrent_magnet",
+        &format!("Torrent already in session ({HASH})."),
+    )
+    .await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"hash": HASH, "label": label}),
+    )
+    .await;
+    install_rpc(&server, "label.set_torrent", json!(null)).await;
+    (server, client)
+}
+
+/// Sonarr's download of the same release. Ryokan's label on it would hide
+/// it from Sonarr, and Ryokan removes what carries its label, files and
+/// all, once it has seeded.
+#[tokio::test]
+async fn a_torrent_under_another_apps_label_is_refused_and_left_alone() {
+    let (server, client) = held_under("tv-sonarr").await;
+    let err = client.add_torrent(MAGNET, HASH).await.unwrap_err();
+    assert!(
+        err.contains("\"tv-sonarr\"") && err.contains("\"ryokan-test\""),
+        "{err}"
+    );
+    assert!(!crate::services::upgrade::client_unreachable(&err));
+    let calls = methods_called(&server).await;
+    assert!(
+        !calls.contains(&"label.set_torrent".to_string()),
+        "{calls:?}"
+    );
+}
+
+/// One added by hand, with no label, is Ryokan's to follow. One that has
+/// Ryokan's label is not labeled again: Deluge resets a torrent's options
+/// and forgets the labels of torrents it hasn't loaded yet when it does.
+#[tokio::test]
+async fn a_torrent_with_no_label_is_adopted_and_our_own_is_not_labeled_again() {
+    for (label, labeled) in [("", 1), ("ryokan-test", 0)] {
+        let (server, client) = held_under(label).await;
+        let outcome = client.add_torrent(MAGNET, HASH).await.expect("add");
+        assert_eq!(outcome, AddOutcome::AlreadyPresent);
+        let calls = methods_called(&server).await;
+        let count = calls.iter().filter(|m| *m == "label.set_torrent").count();
+        assert_eq!(count, labeled, "under {label:?}");
+    }
+}
+
+/// With the Label plugin off Deluge names no label. The torrent may be
+/// another app's: the plugin is turned on and the label read again.
+#[tokio::test]
+async fn a_label_that_cannot_be_read_is_not_taken_for_none() {
+    let (server, client) = new_fixture().await;
+    install_rpc_error(
+        &server,
+        "core.add_torrent_magnet",
+        &format!("Torrent already in session ({HASH})."),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(
+            json!({"method": "core.get_torrent_status"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": {"hash": HASH}, "error": null, "id": 1,
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"hash": HASH, "label": "tv-sonarr"}),
+    )
+    .await;
+    let err = client.add_torrent(MAGNET, HASH).await.unwrap_err();
+    assert!(err.contains("\"tv-sonarr\""), "{err}");
+    let calls = methods_called(&server).await;
+    assert_eq!(calls.iter().filter(|m| *m == "auth.login").count(), 2);
+    assert!(
+        !calls.contains(&"label.set_torrent".to_string()),
+        "{calls:?}"
+    );
 }
