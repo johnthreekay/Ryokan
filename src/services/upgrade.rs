@@ -4,7 +4,7 @@ use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, metadata_cache, series};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
-use crate::services::source::{self, ClassificationResult, Resolution};
+use crate::services::source::{self, ClassificationResult};
 use crate::services::{auto_search, logger, media, own_season};
 
 static UPGRADE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
@@ -131,10 +131,43 @@ pub(crate) fn no_route_reachable(
     !routes.is_empty() && routes.iter().all(|id| unreachable.contains_key(id))
 }
 
+/// The releases grabbed for a series, by info hash and title. The one a
+/// file came from is found under another title too: Nyaa's get edited, and
+/// an indexer can word one its own way.
+#[derive(Debug, Default)]
+pub struct GrabbedReleases(HashSet<(String, String)>);
+
+impl GrabbedReleases {
+    /// Another series' pack that routed files to this one counts. A failed
+    /// read leaves the titles alone to tell.
+    pub(crate) async fn read(db: &sqlx::SqlitePool, series_id: i64) -> Self {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT LOWER(g.hash), g.torrent_name FROM grabbed_torrents g \
+             WHERE g.hash != '' AND (g.series_id = ?1 OR EXISTS ( \
+                 SELECT 1 FROM grabbed_torrent_series r \
+                 WHERE r.grab_id = g.id AND r.series_id = ?1))",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+        Self(rows.into_iter().collect())
+    }
+
+    /// Whether the grab titled `title` was the torrent `info_hash`.
+    fn is_torrent_of(&self, title: &str, info_hash: &str) -> bool {
+        !info_hash.is_empty()
+            && self
+                .0
+                .contains(&(info_hash.to_lowercase(), title.to_string()))
+    }
+}
+
 /// The upgrade decision for one on-disk episode against a found release:
 /// `source::judge_upgrade` over the tag row's release title, group and
 /// Custom Format score, or the bare file when there is no row. Shared by
 /// the sweep and the Wanted cutoff search so both judge a file alike.
+#[allow(clippy::too_many_arguments)]
 pub fn judge_release_for_episode(
     policy: &source::UpgradePolicy,
     cfs: &[crate::services::custom_formats::CompiledCustomFormat],
@@ -143,7 +176,11 @@ pub fn judge_release_for_episode(
     disk_file: Option<&media::EpisodeFile>,
     incoming_classification: &source::ClassificationResult,
     result: &crate::services::nyaa::SearchResult,
+    releases: &GrabbedReleases,
 ) -> Result<source::UpgradeKind, source::UpgradeRejection> {
+    if tag.is_some_and(|t| releases.is_torrent_of(&t.release_title, &result.info_hash)) {
+        return Err(source::UpgradeRejection::SameRelease);
+    }
     let no_seadex_hashes: HashSet<String> = HashSet::new();
     // No tag row: no group, no revision, no score (the renamed library file
     // is not a release title). The group is re-read from the stored title
@@ -163,6 +200,7 @@ pub fn judge_release_for_episode(
     let existing_group = existing_group.as_str();
     let existing_file = source::ExistingFile {
         classification: existing_classification,
+        release_title: if scorable { existing_title } else { "" },
         revision: media::parse_release_revision(existing_title),
         release_group: existing_group,
         cf_score: scorable.then(|| {
@@ -177,9 +215,11 @@ pub fn judge_release_for_episode(
             )
         }),
         age_days: None,
+        picked_by_ryokan: tag.is_some_and(|t| t.picked_by_ryokan),
     };
     let candidate = source::UpgradeCandidate {
         classification: incoming_classification,
+        title: &result.title,
         revision: media::parse_release_revision(&result.title),
         release_group: &result.group,
         cf_score: crate::services::custom_formats::total_cf_score_for_release(
@@ -211,6 +251,7 @@ pub struct CoverageContext<'a> {
     pub cfs: &'a [crate::services::custom_formats::CompiledCustomFormat],
     pub quality_tags: &'a HashMap<i32, crate::models::episode_tags::EpisodeQualityTag>,
     pub disk_files: &'a [media::EpisodeFile],
+    pub releases: &'a GrabbedReleases,
     /// The episodes only a file of an unclear season holds
     /// (`own_season::SeriesFiles::unclear_episodes`).
     pub unclear: &'a HashSet<i32>,
@@ -249,7 +290,7 @@ pub fn judge_release_coverage(
         };
         let refuse = |rejection| Err(CoverageRefusal { episode, rejection });
         if ctx.unclear.contains(&episode) {
-            return refuse(source::UpgradeRejection::SeasonUnclear);
+            return refuse(crate::services::own_season::SeriesFiles::refusal(file));
         }
         if !ctx.series_allows_upgrades {
             return refuse(source::UpgradeRejection::SeriesUpgradesOff);
@@ -273,6 +314,7 @@ pub fn judge_release_coverage(
             Some(file),
             incoming_classification,
             result,
+            ctx.releases,
         ) {
             return refuse(rejection);
         }
@@ -474,11 +516,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
-    let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
-        source::parse_cutoff_source(&cfg.cutoff_source);
-    let cutoff_resolution = Resolution::from_str(&cfg.cutoff_resolution);
-    // The full upgrade decision for each candidate. The quality cutoff
-    // above picks the targets.
+    // Its quality cutoff picks the targets, and it judges each candidate.
     let policy = source::UpgradePolicy::from_config(&cfg);
     if !policy.has_quality_cutoff() {
         return Ok(UpgradeSummary {
@@ -636,6 +674,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         let quality_tags = episode_tags::get_for_series(&state.db, row.id)
             .await
             .unwrap_or_default();
+        let releases = GrabbedReleases::read(&state.db, row.id).await;
 
         // Every on-disk episode, whatever its monitor state (monitoring
         // governs acquiring, not upgrading), less those a download is under
@@ -648,15 +687,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             .filter(|ep| !downloading.contains(ep))
             .collect();
 
-        let upgrade_targets = auto_search::build_upgrade_targets(
-            &files.own,
-            &on_disk_eps,
-            cutoff_source,
-            cutoff_resolution,
-            cutoff_is_remux,
-            cutoff_is_bdmv,
-            &quality_tags,
-        );
+        let upgrade_targets =
+            auto_search::build_upgrade_targets(&files.own, &on_disk_eps, &policy, &quality_tags);
         // Targets are quality-only, as in Sonarr: a file at the quality
         // cutoff but under the Custom Format cutoff is reached through RSS.
         // Sweeping it would burn a daily search that can never succeed.
@@ -787,16 +819,20 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 cfs: &cfs,
                 quality_tags: &quality_tags,
                 disk_files: &disk_files,
+                releases: &releases,
                 unclear: &unclear,
                 // A series with upgrades off is skipped above, and a
                 // private tracker's release below.
                 series_allows_upgrades: true,
                 private_tracker_blocked: false,
             };
-            // The best release that may be grabbed. Each check but the last
-            // ends the target. A release that covers an episode it may not
-            // replace gives way to the next, so a refused pack does not hide
-            // the single-episode release ranked behind it.
+            // The best release that may be grabbed. A release above the
+            // resolutions the settings name, one refused over a file above
+            // them, one that covers an episode it may not replace, or one
+            // that is no upgrade for a reason of its own
+            // (`UpgradeRejection::tries_the_next`) gives way to the next, so
+            // it does not hide the release ranked behind it.
+            // The other checks end the target.
             let mut picked = None;
             for result in ranked {
                 if let auto_search::SearchTarget::Episode(n) = &target
@@ -861,6 +897,13 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     }),
                 )
                 .await;
+                let incoming_classification = source::ask_page_of_guessed_bluray(
+                    &state.db,
+                    incoming_classification,
+                    &result.info_hash,
+                    &result.link,
+                )
+                .await;
 
                 // The shared upgrade gate, as RSS asks it.
                 let mut upgrade = None;
@@ -875,6 +918,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         disk_files.iter().find(|f| f.holds(*ep_num)),
                         &incoming_classification,
                         &result,
+                        &releases,
                     ) {
                         Ok(kind) => upgrade = Some((kind, existing_classification.label())),
                         Err(rejection) => {
@@ -885,6 +929,17 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                                 &result.title,
                             )
                             .await;
+                            // One refused for a reason of its own, or past the
+                            // resolution ceiling, says nothing about the
+                            // releases ranked behind it. Over a file past the
+                            // ceiling, only a release known to reach the cutoff
+                            // is taken, wherever that one ranks.
+                            if rejection.tries_the_next()
+                                || policy.past_ceiling(&incoming_classification)
+                                || policy.past_ceiling(existing_classification)
+                            {
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -1899,9 +1954,13 @@ mod tests {
             .replace("Mon, 01 Apr 2024 12:00:00 -0000", posted)
     }
 
-    /// Episode 11 of the 2004 series on disk at 480p, its 2026 remake on
-    /// the air, and `rows` on Nyaa: how many releases the sweep tried.
-    async fn adds_for_the_original_of_a_remake(rows: &str) -> (usize, sqlx::SqlitePool) {
+    /// `detail`'s series with `file` in its folder, and `rows` on Nyaa: how
+    /// many releases the sweep tried.
+    async fn adds_for_a_file_on_disk(
+        detail: &crate::services::anilist::AnimeDetail,
+        file: &str,
+        rows: &str,
+    ) -> (usize, sqlx::SqlitePool) {
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, ResponseTemplate};
 
@@ -1916,14 +1975,24 @@ mod tests {
             .mount(&fixture.server)
             .await;
 
-        let series_id = seed_series(&fixture.db, 516, "Keroro Gunsou").await;
-        let folder = fixture._media_root.path().join("Keroro Gunsou");
+        let series_id = seed_series(&fixture.db, detail.id, &detail.title_romaji).await;
+        let folder = fixture._media_root.path().join(&detail.title_romaji);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(
-            folder.join("[Erai-raws] Keroro Gunsou - 011 [480p][3C00E4C8].mkv"),
-            b"x",
-        )
-        .unwrap();
+        std::fs::write(folder.join(file), b"x").unwrap();
+        crate::models::metadata_cache::upsert(&fixture.db, series_id, detail.id, None, detail)
+            .await
+            .unwrap();
+        fixture.run().await;
+        let adds = fixture
+            .client
+            .adds
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (adds, fixture.db)
+    }
+
+    /// Episode 11 of the 2004 series on disk at 480p, its 2026 remake on
+    /// the air, and `rows` on Nyaa: how many releases the sweep tried.
+    async fn adds_for_the_original_of_a_remake(rows: &str) -> (usize, sqlx::SqlitePool) {
         let mut detail = finished_detail(516, "Keroro Gunsou", "TV", 358);
         detail.title_english = "Sgt. Frog".into();
         detail.season_year = Some(2004);
@@ -1943,15 +2012,8 @@ mod tests {
             season_year: Some(2026),
             media_type: "ANIME".into(),
         }];
-        crate::models::metadata_cache::upsert(&fixture.db, series_id, 516, None, &detail)
-            .await
-            .unwrap();
-        fixture.run().await;
-        let adds = fixture
-            .client
-            .adds
-            .load(std::sync::atomic::Ordering::SeqCst);
-        (adds, fixture.db)
+        let file = "[Erai-raws] Keroro Gunsou - 011 [480p][3C00E4C8].mkv";
+        adds_for_a_file_on_disk(&detail, file, rows).await
     }
 
     #[tokio::test]
@@ -1977,6 +2039,43 @@ mod tests {
             "Wed, 03 Jul 2024 12:00:00 -0000",
         );
         let (adds, _db) = adds_for_the_original_of_a_remake(&(remake + &own)).await;
+        assert_eq!(adds, 1, "its own upgrade is still taken");
+    }
+
+    #[tokio::test]
+    async fn a_sequels_weekly_is_no_upgrade_for_the_series_that_ended_as_it_began() {
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let mut detail = finished_detail(2471, "Doraemon (1979)", "TV_SHORT", 1787);
+        detail.title_english = "Doraemon".into();
+        detail.season_year = Some(1979);
+        detail.end_year = Some(2005);
+        detail.relations = vec![crate::services::anilist::RelatedEntry {
+            id: 8687,
+            id_mal: None,
+            title_romaji: "Doraemon (2005)".into(),
+            title_english: String::new(),
+            title_native: "ドラえもん (2005)".into(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "RELEASING".into(),
+            status_display: "Releasing".into(),
+            episodes: None,
+            relation_type: "SEQUEL".into(),
+            season_year: Some(2005),
+            media_type: "ANIME".into(),
+        }];
+        let file = "[Group] Doraemon (1979) - 946 [480p].mkv";
+        let posted = "Sat, 12 Dec 2026 03:00:00 -0000";
+        let weekly = episode_row(
+            "[Ommex] Doraemon (2005) Episode 946 [ENG SUB][1080p x265 AAC]",
+            7320,
+            posted,
+        );
+        let (adds, _db) = adds_for_a_file_on_disk(&detail, file, &weekly).await;
+        assert_eq!(adds, 0, "the user's 1979 episode stays");
+
+        let own = episode_row("[Group] Doraemon (1979) - 946 [1080p WEB-DL]", 7321, posted);
+        let (adds, _db) = adds_for_a_file_on_disk(&detail, file, &(weekly + &own)).await;
         assert_eq!(adds, 1, "its own upgrade is still taken");
     }
 

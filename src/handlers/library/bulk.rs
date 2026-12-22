@@ -18,6 +18,7 @@ use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
 use crate::services::logger;
+use crate::services::shutdown::{self, Shutdown};
 
 /// Per-series outcome of a bulk monitor or delete.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -35,6 +36,10 @@ pub struct BulkFailure {
     /// than keep it selected for a retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// Bulk delete that keeps the series: its files went, all or in part,
+    /// and `reason` says what was left behind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_deleted: bool,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -80,6 +85,7 @@ pub async fn bulk_monitor(
                 series_id: *series_id,
                 reason,
                 removed: false,
+                files_deleted: false,
             }),
         }
     }
@@ -330,11 +336,16 @@ pub async fn bulk_delete(
     State(state): State<AppState>,
     Json(req): Json<BulkDeleteRequest>,
 ) -> Json<BulkOutcome> {
+    let deleting = delete_all(state, req, shutdown::global());
+    Json(shutdown::to_the_end("deleting series", deleting).await)
+}
+
+async fn delete_all(state: AppState, req: BulkDeleteRequest, stop: &Shutdown) -> BulkOutcome {
     if req.series_ids.is_empty() || !(req.remove_series || req.delete_files) {
-        return Json(BulkOutcome {
+        return BulkOutcome {
             succeeded: vec![],
             failed: vec![],
-        });
+        };
     }
 
     let (media_root, recycle_bin_path): (Option<String>, String) = if req.delete_files {
@@ -359,6 +370,16 @@ pub async fn bulk_delete(
     let mut succeeded = Vec::with_capacity(series_ids.len());
     let mut failed = Vec::new();
     for series_id in &series_ids {
+        // The series under way was finished. The rest stay as they are.
+        if stop.requested() {
+            failed.push(BulkFailure {
+                series_id: *series_id,
+                reason: "Ryokan is shutting down".to_string(),
+                removed: false,
+                files_deleted: false,
+            });
+            continue;
+        }
         // Read before the row goes, written only after it is gone.
         let exclusion = if req.add_exclusion && req.remove_series {
             super::crud::sync_exclusion_snapshot(&state.db, *series_id).await
@@ -397,13 +418,17 @@ pub async fn bulk_delete(
                     series_id: *series_id,
                     reason: failure.reason,
                     removed: failure.removed,
+                    files_deleted: failure.files_deleted,
                 })
             }
         }
     }
 
     let failed_ids: Vec<i64> = failed.iter().map(|f| f.series_id).collect();
-    let leftovers = failed.iter().filter(|f| f.removed).count();
+    let leftovers = failed
+        .iter()
+        .filter(|f| f.removed || f.files_deleted)
+        .count();
     logger::info(
         &state.db,
         LogCategory::Library,
@@ -413,20 +438,21 @@ pub async fn bulk_delete(
             failed.len()
         ),
         &format!(
-            "action=delete remove_series={} delete_files={} failed_ids={:?} removed_with_leftovers={}",
+            "action=delete remove_series={} delete_files={} failed_ids={:?} deleted_with_leftovers={}",
             req.remove_series, req.delete_files, failed_ids, leftovers
         ),
     )
     .await;
 
-    Json(BulkOutcome { succeeded, failed })
+    BulkOutcome { succeeded, failed }
 }
 
 /// Why a series sits in `BulkOutcome.failed` after a bulk delete, and
-/// whether its row went anyway (`BulkFailure.removed`).
+/// whether its row or its files went anyway (`BulkFailure`'s flags).
 struct DeleteFailure {
     reason: String,
     removed: bool,
+    files_deleted: bool,
 }
 
 impl DeleteFailure {
@@ -435,6 +461,7 @@ impl DeleteFailure {
         Self {
             reason,
             removed: false,
+            files_deleted: false,
         }
     }
 }
@@ -484,7 +511,8 @@ async fn delete_one_series_files(
     // refused by the path guard, failed delete) still holds them, and one
     // that is gone in part can hold some.
     let partly = matches!(report.folder_status, "recycled_partly" | "removed_partly");
-    if partly || report.own_files_gone() {
+    let files_deleted = partly || report.own_files_gone();
+    if files_deleted {
         // Tags are keyed by the series' own numbers, which a split part's
         // file names don't use, and a merged season's file is not its own.
         let still_there = if partly {
@@ -521,7 +549,11 @@ async fn delete_one_series_files(
     if report.is_clean() || (report.torrent_failures.is_empty() && report.own_files_gone()) {
         Ok(())
     } else {
-        Err(DeleteFailure::kept(report.partial_failure_reason()))
+        Err(DeleteFailure {
+            reason: report.partial_failure_reason(),
+            removed: false,
+            files_deleted,
+        })
     }
 }
 
@@ -572,6 +604,7 @@ async fn delete_one_series(
             return Err(DeleteFailure {
                 reason,
                 removed: true,
+                files_deleted: false,
             });
         }
     }
@@ -961,6 +994,7 @@ mod tests {
             .await;
 
             assert!(outcome.succeeded.is_empty());
+            assert!(outcome.failed[0].files_deleted);
             assert!(!went.exists());
             assert!(stuck.is_file());
             let episodes = async |sql: &'static str| -> Vec<i32> {
@@ -1003,6 +1037,29 @@ mod tests {
         assert!(reason.contains("Show - S01E02.mkv"), "{reason}");
         assert_eq!(tagged, vec![2]);
         assert_eq!(imported, vec![2]);
+    }
+
+    /// A stop waits for the series being deleted, not for the whole
+    /// selection.
+    #[tokio::test]
+    async fn a_bulk_delete_takes_no_further_series_once_ryokan_stops() {
+        let pool = in_memory_pool().await;
+        let id = insert_series(&pool, 1001, "Show").await;
+        let state = crate::test_support::build_test_app_state(pool.clone(), None);
+        let stop = Shutdown::new();
+        stop.request();
+        let req = BulkDeleteRequest {
+            series_ids: vec![id],
+            delete_files: false,
+            remove_series: true,
+            add_exclusion: false,
+        };
+
+        let outcome = delete_all(state, req, &stop).await;
+
+        assert!(outcome.succeeded.is_empty());
+        assert_eq!(outcome.failed[0].reason, "Ryokan is shutting down");
+        assert!(series::get_by_id(&pool, id).await.unwrap().is_some());
     }
 
     /// The second part of a season counts on in its file names: `S06E07` is

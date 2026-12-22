@@ -4,7 +4,7 @@
 
 use crate::services::release_title::ParsedTitle;
 
-use super::graph::EntryCard;
+use super::graph::{EntryCard, Field, Franchise, NameFields};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fit {
@@ -22,6 +22,10 @@ pub(super) struct Claims {
     /// Every season the title names, season 0 aside.
     pub seasons: Vec<i32>,
     pub part: Option<i32>,
+    /// The part is not in the main name but in brackets beside it.
+    pub part_beside: bool,
+    /// `The Final Season`, a season with no number.
+    pub final_season: bool,
     /// First and last episode the title names.
     pub episodes: Option<(i32, i32)>,
     /// The number is marked as the last one (`13 END`).
@@ -31,12 +35,15 @@ pub(super) struct Claims {
     pub year: Option<i32>,
     /// The year written beside the show's name (`ParsedTitle::name_year`).
     pub name_year: Option<i32>,
+    /// That year follows a film (`ParsedTitle::name_year_after_film`).
+    pub name_year_after_film: bool,
 }
 
 impl Claims {
     /// The claims of a parsed title. The part is `main_part`, read from
-    /// the main name: a `Part 2` in an episode's own title (`Tokyo Colony
-    /// No 1-Part 2`) is no claim about the show.
+    /// the main name, else the one right after `The Final Season`, which
+    /// is often in brackets. No other: a `Part 2` in an episode's own
+    /// title (`Tokyo Colony No 1-Part 2`) is no claim about the show.
     pub fn of(parsed: &ParsedTitle, main_part: Option<i32>) -> Self {
         let positive: Vec<i32> = parsed
             .seasons
@@ -50,8 +57,7 @@ impl Claims {
             [one] if !hint_only => Some(*one),
             _ => None,
         };
-        let part = main_part.filter(|p| *p > 0);
-        let season_zero = parsed.seasons.numbers == [0];
+        let part = main_part.or(parsed.final_season_part).filter(|p| *p > 0);
         let episodes = if parsed.extra || parsed.half_episode {
             None
         } else {
@@ -66,12 +72,15 @@ impl Claims {
             multi_season: positive.len() > 1,
             seasons: positive,
             part,
+            part_beside: main_part.is_none(),
+            final_season: parsed.final_season,
             episodes,
             finale: parsed.end_marker,
-            special: parsed.special || season_zero,
+            special: parsed.special || parsed.is_season_zero(),
             movie: parsed.movie,
             year: parsed.year,
             name_year: parsed.name_year,
+            name_year_after_film: parsed.name_year_after_film,
         }
     }
 
@@ -85,6 +94,7 @@ impl Claims {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Fits {
     pub season: Option<Fit>,
+    pub final_season: Option<Fit>,
     pub part: Option<Fit>,
     pub episode: Option<Fit>,
     pub year: Option<Fit>,
@@ -92,9 +102,10 @@ pub(super) struct Fits {
 }
 
 impl Fits {
-    fn all(&self) -> [(&'static str, Option<Fit>); 5] {
+    fn all(&self) -> [(&'static str, Option<Fit>); 6] {
         [
             ("season", self.season),
+            ("final season", self.final_season),
             ("part", self.part),
             ("episode", self.episode),
             ("year", self.year),
@@ -116,10 +127,13 @@ impl Fits {
 
     /// Some claim is `No`, and only numbering claims (season, part,
     /// episode): numbers a frame the franchise doesn't know could hold.
-    /// A year or format the entry fails is the title saying it is
-    /// another entry.
+    /// A final season, year or format the entry fails is the title saying
+    /// it is another entry.
     pub fn misnumbered_only(&self) -> bool {
-        self.incompatible() && self.year != Some(Fit::No) && self.format != Some(Fit::No)
+        self.incompatible()
+            && [self.final_season, self.year, self.format]
+                .iter()
+                .all(|f| *f != Some(Fit::No))
     }
 
     /// The first claim the entry fails, for reasons.
@@ -132,8 +146,11 @@ impl Fits {
 }
 
 pub(super) fn fit(entry: &EntryCard, claims: &Claims) -> Fits {
+    // `The Final Season 2 - 01` counts the final season's parts.
+    let final_part = claims.final_season && entry.final_season == Some(true);
     Fits {
         season: match claims.season {
+            Some(season) if final_part && entry.parts.contains(&season) => Some(Fit::Yes),
             Some(season) => Some(season_fit(entry, &[season])),
             None if !claims.multi_season => None,
             // A film or OVA comes beside the seasons a pack counts,
@@ -141,6 +158,10 @@ pub(super) fn fit(entry: &EntryCard, claims: &Claims) -> Fits {
             None if !entry.is_series() => Some(Fit::Unknown),
             None => Some(season_fit(entry, &claims.seasons)),
         },
+        final_season: entry
+            .final_season
+            .filter(|_| claims.final_season)
+            .map(|named| if named { Fit::Yes } else { Fit::No }),
         part: claims.part.map(|p| part_fit(entry, p)),
         episode: claims.episodes.map(|(first, last)| {
             // A special's number is no episode of a TV or movie entry.
@@ -163,7 +184,7 @@ fn is_special_format(entry: &EntryCard) -> bool {
 }
 
 /// Whether one of `claimed` is a season the entry answers to.
-fn season_fit(entry: &EntryCard, claimed: &[i32]) -> Fit {
+pub(super) fn season_fit(entry: &EntryCard, claimed: &[i32]) -> Fit {
     if entry.seasons.is_empty() {
         Fit::Unknown
     } else if entry.seasons.iter().any(|s| claimed.contains(s)) {
@@ -192,8 +213,8 @@ pub(super) fn episode_frames(entry: &EntryCard) -> Vec<(i32, Option<i32>)> {
     if entry.frames.absolute > 0 {
         frames.push(span(entry.frames.absolute));
     }
-    for &(_, offset) in &entry.frames.tvdb {
-        match offset {
+    for place in &entry.frames.tvdb {
+        match place.before {
             // An entry TVDB splits across seasons starts mid-entry there
             // (`62-77` is a season's `1-16`).
             Some(before) if before != 0 => {
@@ -218,7 +239,7 @@ pub(super) fn episode_frames(entry: &EntryCard) -> Vec<(i32, Option<i32>)> {
     frames
 }
 
-fn episode_fit(entry: &EntryCard, first: i32, last: i32) -> Fit {
+pub(super) fn episode_fit(entry: &EntryCard, first: i32, last: i32) -> Fit {
     let frames = episode_frames(entry);
     if frames
         .iter()
@@ -248,22 +269,27 @@ pub(super) fn tvdb_files(entry: &EntryCard, claims: &Claims) -> Option<bool> {
     }
     let count = entry.episodes?;
     let mut holds = false;
-    for &(placed, offset) in &entry.frames.tvdb {
-        let before = offset?;
-        holds |= placed == season && before < first && last <= before + count;
+    for place in &entry.frames.tvdb {
+        let before = place.before?;
+        holds |= place.season == season && before < first && last <= before + count;
     }
     Some(holds)
 }
 
+/// A title of the entry, in one of `fields`, carries the year.
+fn titled_in(entry: &EntryCard, fields: &[Field], year: i32) -> bool {
+    fields
+        .iter()
+        .flat_map(|f| entry.names.get(*f))
+        .any(|form| form.year == Some(year))
+}
+
 pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
-    let named = [
-        &entry.names.romaji,
-        &entry.names.english,
-        &entry.names.synonyms,
-    ]
-    .iter()
-    .flat_map(|forms| forms.iter())
-    .any(|f| f.year == Some(year));
+    let named = titled_in(
+        entry,
+        &[Field::Romaji, Field::English, Field::Synonyms],
+        year,
+    );
     if named || entry.frames.tvdb_start_year == Some(year) {
         return Fit::Yes;
     }
@@ -289,8 +315,45 @@ pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
 pub(super) fn year_after_the_run(entry: &EntryCard, claims: &Claims) -> Option<i32> {
     let year = claims.name_year?;
     let end = entry.end_year?;
-    let by_alternate = entry.names.alternates.iter().any(|f| f.year == Some(year));
+    let by_alternate = titled_in(entry, &[Field::Alternates], year);
     (year > end + 1 && !by_alternate && year_fit(entry, year) == Fit::No).then_some(year)
+}
+
+/// Whether the year beside a pack's name is that of the film it lists
+/// last (`S01 > S04 + FILM Mugenjou Hen 2025`), which dates none of its
+/// seasons: the franchise has a film of that year, and no series that
+/// began then and could be the first season of another show's pack.
+pub(super) fn is_the_films_year(franchise: &Franchise, claims: &Claims) -> bool {
+    let Some(year) = claims.name_year.filter(|_| claims.name_year_after_film) else {
+        return false;
+    };
+    let of_year = || {
+        franchise
+            .entries()
+            .iter()
+            .filter(|e| e.season_year == Some(year))
+    };
+    of_year().any(|e| e.format == "MOVIE")
+        && !of_year().any(|e| e.is_series() && !e.seasons.iter().any(|s| *s > 1))
+}
+
+/// A title of the entry, one of the user's included, carries the year.
+pub(super) fn is_titled_with(entry: &EntryCard, year: i32) -> bool {
+    titled_in(entry, &NameFields::ALL, year)
+}
+
+/// Whether the year is the entry's own: it began then, or a title of it
+/// or its TVDB show carries the year.
+pub(super) fn is_own_year(entry: &EntryCard, year: i32) -> bool {
+    entry.season_year == Some(year)
+        || entry.frames.tvdb_start_year == Some(year)
+        || is_titled_with(entry, year)
+}
+
+/// Whether the year came after the entry began and is not its own: it
+/// was still running then, or had ended.
+pub(super) fn is_a_later_year(entry: &EntryCard, year: i32) -> bool {
+    entry.season_year.is_some_and(|began| began < year) && !is_own_year(entry, year)
 }
 
 fn format_fit(entry: &EntryCard, claims: &Claims) -> Option<Fit> {

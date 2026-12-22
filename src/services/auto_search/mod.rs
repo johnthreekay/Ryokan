@@ -27,22 +27,24 @@ mod scoring;
 mod seadex_lookup;
 mod search_target;
 
-use aliases::GatePrecompute;
-pub(crate) use aliases::is_season_marker_token;
+use aliases::{GatePrecompute, names_before_a_number};
 pub use aliases::{
     MatchOutcome, classify_match, classify_match_detailed, collect_aliases,
-    collect_extended_aliases, collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio,
-    entry_name_segments, franchise_names, is_generic_title_token, matches_target, name_words,
-    names_more_than_the_series, normalize_title, season_variant_aliases, sequel_base,
-    sequel_variant_aliases, series_title_names_more, sole_bracket_group, token_overlap_ratio,
-    token_set, with_alternate_titles,
+    collect_extended_aliases, collect_extended_aliases_for_single, collect_sibling_aliases,
+    dedupe_strings, distinctive_overlap_ratio, entry_name_segments, franchise_names,
+    is_generic_title_token, matches_target, name_words, names_more_than_the_series,
+    normalize_title, season_variant_aliases, sequel_base, sequel_variant_aliases,
+    series_title_names_more, sole_bracket_group, token_overlap_ratio, token_set,
+    with_alternate_titles,
 };
+pub(crate) use aliases::{distinctive_words, is_season_marker_token};
 use indexer_queries::{indexer_queries, native_script_wanted, title_query};
 pub use pack_detection::{
     PackFacts, TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
     detect_siblings_by_subtitle, detect_siblings_numbered_from,
     expand_parent_with_transitive_relations, is_transitive_walk_source,
 };
+pub(crate) use pack_detection::{SiblingMatch, is_pack_candidate_relation};
 pub use provenance::{
     AliasMatch, IdentityNote, IdentityVerdict, MatchKind, MatchPhase, MatchProvenance,
     history_summary,
@@ -93,7 +95,7 @@ pub struct AutoSearchReport {
     pub notes: Vec<String>,
 }
 
-/// What the automatic title gate and the group filter turned away during
+/// What the automatic title gate and the release filter turned away during
 /// one search, for the report. `inexact`: titles that named the series
 /// only loosely (an alternate title would admit them).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -113,9 +115,15 @@ pub struct GateDiagnostics {
     /// from a film or one-episode entry because something else can claim
     /// them as well (`rss::WholeEntryRefusal::reason`).
     pub unnumbered: Vec<(String, String)>,
+    /// `(release title, the number)`: titles that count past a film or
+    /// one-episode entry (`rss::WholeEntryRefusal::PastTheEntry`).
+    pub past_the_entry: Vec<(String, String)>,
     /// `(release title, why the group filter refused it)`
     /// (`group_filter::Refusal::reason`).
     pub outside_group_filter: Vec<(String, String)>,
+    /// Dubs without the original audio, turned away because subs are
+    /// preferred (`group_filter::Refusal::DubOnly`).
+    pub dub_only: Vec<String>,
     /// Releases from allowed groups that a later stage (BD only, the
     /// Custom Format minimum score, the blocklist) turned away. Reported
     /// only beside `outside_group_filter`, so the group filter never
@@ -131,7 +139,9 @@ impl GateDiagnostics {
             && self.later_show.is_empty()
             && self.too_early.is_empty()
             && self.unnumbered.is_empty()
+            && self.past_the_entry.is_empty()
             && self.outside_group_filter.is_empty()
+            && self.dub_only.is_empty()
     }
 
     fn note_unnumbered(&mut self, title: &str, reason: String) {
@@ -144,6 +154,16 @@ impl GateDiagnostics {
         }
     }
 
+    fn note_past_the_entry(&mut self, title: &str, number: String) {
+        if !self
+            .past_the_entry
+            .iter()
+            .any(|(t, _)| t.eq_ignore_ascii_case(title))
+        {
+            self.past_the_entry.push((title.to_string(), number));
+        }
+    }
+
     fn note_outside_group_filter(&mut self, title: &str, reason: String) {
         if !self
             .outside_group_filter
@@ -151,6 +171,12 @@ impl GateDiagnostics {
             .any(|(t, _)| t.eq_ignore_ascii_case(title))
         {
             self.outside_group_filter.push((title.to_string(), reason));
+        }
+    }
+
+    fn note_dub_only(&mut self, title: &str) {
+        if !self.dub_only.iter().any(|t| t.eq_ignore_ascii_case(title)) {
+            self.dub_only.push(title.to_string());
         }
     }
 
@@ -290,6 +316,20 @@ impl GateDiagnostics {
                 sample
             ));
         }
+        if !self.past_the_entry.is_empty() {
+            let sample = self
+                .past_the_entry
+                .iter()
+                .take(2)
+                .map(|(t, number)| format!("\"{t}\" ({number})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) had an episode number this one-episode entry does not reach, for example {}. Interactive search still lists them.",
+                self.past_the_entry.len(),
+                sample
+            ));
+        }
         if !self.outside_group_filter.is_empty() {
             let sample = self
                 .outside_group_filter
@@ -309,6 +349,20 @@ impl GateDiagnostics {
                     self.dropped_after_group_filter
                 ));
             }
+        }
+        if !self.dub_only.is_empty() {
+            let sample = self
+                .dub_only
+                .iter()
+                .take(2)
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) are dubs without the original audio, and Audio preference is Prefer Subs, for example {}. Interactive search still lists them.",
+                self.dub_only.len(),
+                sample
+            ));
         }
         (!parts.is_empty()).then(|| parts.join(" "))
     }
@@ -344,9 +398,19 @@ impl GateDiagnostics {
                     .map(|(t, why)| format!("{t} ({why})")),
             )
             .chain(
+                self.past_the_entry
+                    .iter()
+                    .map(|(t, number)| format!("{t} ({number})")),
+            )
+            .chain(
                 self.outside_group_filter
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
+            )
+            .chain(
+                self.dub_only
+                    .iter()
+                    .map(|t| format!("{t} ({})", group_filter::Refusal::DubOnly.reason(""))),
             )
             .collect::<Vec<_>>()
             .join(" | ")
@@ -359,19 +423,25 @@ impl GateDiagnostics {
             + self.later_show.len()
             + self.too_early.len()
             + self.unnumbered.len()
+            + self.past_the_entry.len()
             + self.outside_group_filter.len()
+            + self.dub_only.len()
     }
 }
 
 /// Drop every candidate `filter` refuses (a SeaDex pick included) and
 /// note it for the report, so "nothing found" can say a release was there.
-fn drop_refused_groups(
+fn drop_refused(
     candidates: &mut Vec<SearchResult>,
     filter: &GroupFilter,
     diag: &std::sync::Mutex<GateDiagnostics>,
 ) {
-    candidates.retain(|c| match filter.check(&c.group) {
+    candidates.retain(|c| match filter.check(&c.title, &c.group) {
         Ok(()) => true,
+        Err(group_filter::Refusal::DubOnly) => {
+            diag.lock().unwrap().note_dub_only(&c.title);
+            false
+        }
         Err(refusal) => {
             diag.lock()
                 .unwrap()
@@ -679,7 +749,7 @@ async fn find_all_for_target_with_probes(
     }
 
     scored.sort_by(|a, b| b.score.cmp(&a.score).then(b.seeders.cmp(&a.seeders)));
-    // Releases the group filter refuses stay listed, below the rest.
+    // Releases the filter refuses stay listed, below the rest.
     group_filter::sink_refused(&mut scored, &series_ctx.group_filter);
     scored
 }
@@ -866,14 +936,9 @@ pub async fn select_episode_set(
         add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
     let anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
     let mut hits = select_episode_set_hits(results, &wanted, series_ctx.numbering, &anchors);
-    // Within each episode, releases the group filter refuses come last
-    // (the sort is stable, so score order holds on each side).
-    hits.sort_by_key(|h| {
-        (
-            h.episodes[0],
-            !series_ctx.group_filter.admits(&h.result.group),
-        )
-    });
+    // Within each episode, releases the filter refuses come last (the sort
+    // is stable, so score order holds on each side).
+    hits.sort_by_key(|h| (h.episodes[0], !series_ctx.group_filter.admits(&h.result)));
     hits
 }
 
@@ -1097,7 +1162,6 @@ pub async fn collect_scored_batches_for_target_with_diag(
         prefer_revisions: series_ctx.prefer_revisions,
         prefer_subs: config.prefer_subs,
         episode_count: detail.effective_episode_count(),
-        reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         own_reading: None,
         air_dates: &series_ctx.air_dates,
@@ -1145,7 +1209,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
     )
     .await;
 
-    // Preferred-group queries, only when no such group has a hit yet. A
+    // Preferred-group queries, only when no such group has a usable hit yet. A
     // series' own group list replaces the preferred list on the automatic
     // grab and joins it on the interactive list.
     let query_groups: Vec<String> = match list {
@@ -1159,9 +1223,10 @@ pub async fn collect_scored_batches_for_target_with_diag(
     };
     let has_preferred_hit = !query_groups.is_empty()
         && candidates.iter().any(|c| {
-            query_groups
-                .iter()
-                .any(|g| g.eq_ignore_ascii_case(&c.group))
+            (list == BatchList::Interactive || series_ctx.group_filter.admits(c))
+                && query_groups
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&c.group))
         });
     // Redundant under a `/user/<name>` scope (see `find_all_for_target`).
     if !has_preferred_hit && !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
@@ -1216,10 +1281,10 @@ pub async fn collect_scored_batches_for_target_with_diag(
         }
     }
     candidates.retain(|c| c.is_batch || is_seadex_match(&c.info_hash, &seadex_hashes));
-    // The batch auto-grab takes a pack only from an allowed group; the
+    // The batch auto-grab takes only a pack the filter admits; the
     // interactive list keeps the rest, sunk below.
     if list == BatchList::AutoGrab {
-        drop_refused_groups(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+        drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
     }
     let past_group_filter = candidates.len();
 
@@ -1311,7 +1376,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
 
 /// The full auto-search sweep (primary, extended aliases, preferred
 /// groups, BD probe, franchise), each candidate classified once, filtered
-/// by BD only and the group filter, rescored and sorted best first.
+/// by BD only and the release filter, rescored and sorted best first.
 #[allow(clippy::too_many_arguments)]
 async fn collect_scored_for_target(
     db: &SqlitePool,
@@ -1437,7 +1502,6 @@ async fn collect_scored_for_target(
         prefer_revisions: series_ctx.prefer_revisions,
         prefer_subs: config.prefer_subs,
         episode_count: detail.effective_episode_count(),
-        reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         own_reading: None,
         air_dates: &series_ctx.air_dates,
@@ -1458,14 +1522,17 @@ async fn collect_scored_for_target(
     run_queries(&queries, ctx, &mut seen, &mut candidates).await;
 
     // The fallback phases below run when nothing usable was found, and a
-    // release the group filter will drop is not usable.
+    // release the filter will drop is not usable.
     let filter = &series_ctx.group_filter;
-    let admitted = |c: &SearchResult| filter.admits(&c.group);
+    let admitted = |c: &SearchResult| filter.admits(c);
 
     // Phase 1.5: extended aliases (synonyms, sub-phrases), with the gate
     // rebuilt so the episode check reads them as the series' names.
     if !candidates.iter().any(admitted) {
-        let extended = collect_extended_aliases(detail);
+        let extended = match target {
+            SearchTarget::Single => collect_extended_aliases_for_single(detail),
+            SearchTarget::Episode(_) => collect_extended_aliases(detail),
+        };
         if !extended.is_empty() {
             let ext_queries = append_custom_tokens(
                 build_queries_from_aliases(
@@ -1477,7 +1544,7 @@ async fn collect_scored_for_target(
             );
             let all_aliases = [aliases.clone(), extended].concat();
             let ext_precompute =
-                GatePrecompute::build_with_anchors(&all_aliases, &franchise_names(detail))
+                GatePrecompute::build_with_anchors(&all_aliases, &names_before_a_number(detail))
                     .with_series_format(&detail.format)
                     .with_franchise(franchise.clone())
                     .with_tracked(tracked.clone())
@@ -1492,14 +1559,15 @@ async fn collect_scored_for_target(
         }
     }
 
-    // Phase 2: group-prefixed queries when no preferred group has a hit.
+    // Phase 2: group-prefixed queries when no preferred group has a usable hit.
     // A series' own group list replaces the preferred list here.
     let query_groups = series_ctx.group_filter.query_groups(&preferred_groups);
     let has_preferred_hit = !query_groups.is_empty()
         && candidates.iter().any(|c| {
-            query_groups
-                .iter()
-                .any(|g| g.eq_ignore_ascii_case(&c.group))
+            admitted(c)
+                && query_groups
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&c.group))
         });
 
     // Redundant under a `/user/<name>` scope (see `find_all_for_target`).
@@ -1580,9 +1648,9 @@ async fn collect_scored_for_target(
         .await;
     }
 
-    // Automatic paths take only allowed groups. A SeaDex pick gets no
-    // pass: the filter is the user's explicit choice.
-    drop_refused_groups(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+    // Automatic paths take only what the filter admits. A SeaDex pick gets
+    // no pass: the filter is the user's explicit choice.
+    drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
     let past_group_filter = candidates.len();
 
     let mut scored: Vec<SearchResult> = Vec::with_capacity(candidates.len());
@@ -1787,23 +1855,42 @@ impl AutoQueryCtx<'_> {
         }
         // A film or one-episode entry, and a title that names no episode:
         // a series of the same name can claim it as well, or it is the
-        // series with its OVA. An automatic path leaves it; the
-        // interactive batch list keeps it, as the tie it is.
+        // series with its OVA. Or a title that counts past the entry. An
+        // automatic path leaves it; the interactive batch list keeps it,
+        // as the tie it is.
         let mut identity = identity;
         if let Some(refusal) = self.gate.whole_entry_refusal(&result.title, self.target) {
             if self.require_verbatim {
+                let reason = refusal.reason();
                 tracing::debug!(
-                    "auto-search: {:?} names no episode ({})",
-                    result.title,
-                    refusal.reason()
+                    "auto-search: {:?} is not known to be the entry's one release ({reason})",
+                    result.title
                 );
-                self.fuzzy_rejected
-                    .lock()
-                    .unwrap()
-                    .note_unnumbered(&result.title, refusal.reason());
+                let mut report = self.fuzzy_rejected.lock().unwrap();
+                if matches!(refusal, rss::WholeEntryRefusal::PastTheEntry(_)) {
+                    report.note_past_the_entry(&result.title, reason);
+                } else {
+                    report.note_unnumbered(&result.title, reason);
+                }
                 return None;
             }
             note_claim(&mut identity, refusal);
+        }
+        // Matched by such a looser name, a number has to be the entry's place
+        // in a set. That it is one of the entry's own is not enough: Steel
+        // Ball Run is Part 7, and `Steel Ball Run - 07` the show's episode.
+        if self.require_verbatim
+            && alias_match.kind == MatchKind::Verbatim
+            && !self.own_aliases.contains(&alias_match.alias)
+            && let Some(number) =
+                self.gate
+                    .names_a_later_episode(&result.title, &alias_match.alias, self.target)
+        {
+            self.fuzzy_rejected.lock().unwrap().note_past_the_entry(
+                &result.title,
+                rss::WholeEntryRefusal::PastTheEntry(number).reason(),
+            );
+            return None;
         }
         // Posted since a remake of the same name began, and the title
         // doesn't say which of the two it is.
@@ -1926,9 +2013,6 @@ struct AutoQueryCtx<'a> {
     /// The series' own episode count (0 when unknown), for
     /// [`seadex_pick_is_another_episode`].
     episode_count: i32,
-    /// Drop releases that name a special (`OVA 01`, `- SP1`): true on the
-    /// automatic passes over a TV-format target.
-    reject_specials: bool,
     /// How the target's release numbers read (`SeriesSearchCtx::numbering`).
     /// Relative for the franchise pass, whose target already carries the
     /// absolute number.
@@ -2389,8 +2473,10 @@ async fn run_queries(
                 rejected_here.insert(dedupe_key);
                 continue;
             }
-            if ctx.reject_specials
-                && release_title::parse(&result.title).is_special_for(ctx.gate.anchors())
+            if ctx.require_verbatim
+                && ctx
+                    .gate
+                    .is_a_special_beside(&release_title::parse(&result.title))
             {
                 tracing::debug!("auto-search: skipping special release {:?}", result.title);
                 rejected_here.insert(dedupe_key);
@@ -2426,8 +2512,10 @@ async fn run_queries(
             rejected_here.insert(dedupe_key);
             continue;
         }
-        if ctx.reject_specials
-            && release_title::parse(&result.title).is_special_for(ctx.gate.anchors())
+        if ctx.require_verbatim
+            && ctx
+                .gate
+                .is_a_special_beside(&release_title::parse(&result.title))
         {
             tracing::debug!("auto-search: skipping special release {:?}", result.title);
             rejected_here.insert(dedupe_key);
@@ -2885,6 +2973,7 @@ pub fn resolve_existing_classification(
                 source::WebKind::from_str(&tag.web_kind),
                 tag.classification_confidence,
                 tag.needs_review,
+                &tag.classification_evidence,
             );
         }
         if !tag.release_title.is_empty() {
@@ -3695,6 +3784,7 @@ mod tests {
             manual_override,
             classification_evidence: String::new(),
             classification_attempted_at: None,
+            picked_by_ryokan: false,
         }
     }
 
@@ -3723,10 +3813,7 @@ mod tests {
         let targets = build_upgrade_targets(
             &[file],
             &[1],
-            Source::BluRay,
-            Resolution::R1080p,
-            false,
-            false,
+            &source::UpgradePolicy::from_config(&Config::default()),
             &tags,
         );
         assert!(
@@ -3746,10 +3833,7 @@ mod tests {
         let targets = build_upgrade_targets(
             &[file],
             &[1],
-            Source::BluRay,
-            Resolution::R1080p,
-            false,
-            false,
+            &source::UpgradePolicy::from_config(&Config::default()),
             &tags,
         );
         assert_eq!(targets.len(), 1, "auto-classified row should be upgraded");
@@ -3767,10 +3851,7 @@ mod tests {
         let targets = build_upgrade_targets(
             &[file],
             &[1],
-            Source::BluRay,
-            Resolution::R1080p,
-            false,
-            false,
+            &source::UpgradePolicy::from_config(&Config::default()),
             &tags,
         );
         assert!(
@@ -3778,6 +3859,25 @@ mod tests {
             "a grabbed slot is an upgrade in flight, got {} target(s)",
             targets.len()
         );
+    }
+
+    // A 2160p web file is a target only while the BluRay the cutoff asks for
+    // may replace it, which is when Ryokan picked it.
+    #[test]
+    fn build_upgrade_targets_takes_a_file_above_the_cutoff_only_when_ryokan_picked_it() {
+        for picked_by_ryokan in [true, false] {
+            let mut tag = pinned_720p_web_tag(false);
+            tag.release_title = "[Group] Show - 01 [WEB-DL 2160p].mkv".to_string();
+            tag.resolution = "2160p".to_string();
+            tag.picked_by_ryokan = picked_by_ryokan;
+            let targets = build_upgrade_targets(
+                &[dummy_720p_episode_file(1)],
+                &[1],
+                &source::UpgradePolicy::from_config(&Config::default()),
+                &std::collections::HashMap::from([(1_i32, tag)]),
+            );
+            assert_eq!(targets.len(), usize::from(picked_by_ryokan));
+        }
     }
 
     // ── Search override resolver + token append ──────────────────────
@@ -4219,6 +4319,265 @@ mod tests {
         manga.media_type = "MANGA".into();
         d.relations = vec![stage_1, manga];
         d
+    }
+
+    #[test]
+    fn a_number_is_a_later_episode_unless_it_is_the_films_place_in_a_set() {
+        const PART_7: &str = "JoJo's Bizarre Adventure: Part 7\u{2013}Steel Ball Run";
+        for (name, title, later) in [
+            (
+                "Steel Ball Run",
+                "[Group] Steel Ball Run - 05 [1080p]",
+                true,
+            ),
+            (
+                "Steel Ball Run",
+                "[Group] Steel Ball Run - 01 [1080p]",
+                false,
+            ),
+            (
+                "Steel Ball Run",
+                "[Group] Steel Ball Run - S07E03 [1080p]",
+                true,
+            ),
+            // The name's own number is not the episode's.
+            (
+                PART_7,
+                "[Group] JoJo's Bizarre Adventure Part 7 - Steel Ball Run - 07 [1080p]",
+                true,
+            ),
+            (
+                "Mujun Rasen",
+                "[Group] Kara no Kyoukai 5 - Mujun Rasen [BD 1080p]",
+                false,
+            ),
+            (
+                "Mujun Rasen",
+                "[Group] Kara no Kyoukai - 05 - Mujun Rasen [BD 1080p FLAC 5.1]",
+                false,
+            ),
+            (
+                "Kara no Kyoukai - 05",
+                "[Group] Kara no Kyoukai - 05 [BD 1080p]",
+                false,
+            ),
+            (
+                "Kara no Kyoukai",
+                "[Group] Kara no Kyoukai - 05 [BD 1080p]",
+                true,
+            ),
+            (
+                "Valentine's of Crystal Polymorphism",
+                "[Arid] Steins;Gate 0 - 24 - Valentine`s of Crystal Polymorphism - Bittersweet Intermedio",
+                false,
+            ),
+            // A season's episode, or a range, is the show's wherever it stands.
+            (
+                "Kusuriya no Hitorigoto",
+                "[LostYears] The Apothecary Diaries - S01E23 (WEB 1080p x264 E-AC-3 AAC) [Dual-Audio] | Kusuriya no Hitorigoto",
+                true,
+            ),
+            (
+                "One Piece",
+                "0051-0090 One Piece (Kaizoku Fansubs) BATCH",
+                true,
+            ),
+        ] {
+            let film = AnimeDetail {
+                format: "MOVIE".into(),
+                episodes: Some(1),
+                ..detail(1, name, "", "")
+            };
+            let gate = GatePrecompute::build(&[name.to_string()]).with_whole_entry(Some(
+                std::sync::Arc::new(rss::WholeEntry::for_tests(&film, None, &[])),
+            ));
+            assert_eq!(
+                gate.names_a_later_episode(title, name, &SearchTarget::Single)
+                    .is_some(),
+                later,
+                "{name:?} in {title}"
+            );
+        }
+    }
+
+    /// AniList titles and relations: the entry's romaji title, its other
+    /// titles, its relations, the pieces that name it and the ones that
+    /// don't.
+    #[test]
+    fn a_single_release_is_not_searched_by_a_piece_that_leaves_the_entry_out() {
+        type Relation = (&'static str, &'static str, &'static str);
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            &'static [Relation],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: &[Case] = &[
+            (
+                "Meitantei Conan: Conan vs. Kid - Shikkoku no Sniper",
+                &["Detective Conan: Conan vs. Kid - Jet Black Sniper"],
+                &[("PARENT", "Meitantei Conan", "Case Closed")],
+                &["Shikkoku no Sniper"],
+                &["Conan vs. Kid", "Detective Conan"],
+            ),
+            (
+                "Dragon Ball Z: The Real 4-D at Super Tenkaichi Budokai",
+                &[],
+                &[("PARENT", "Dragon Ball Super", "Dragon Ball Super")],
+                &["The Real 4-D at Super Tenkaichi Budokai"],
+                &["Dragon Ball Z"],
+            ),
+            (
+                "Kusuriya no Hitorigoto: Bouhi no Hihou",
+                &[
+                    "The Apothecary Diaries Movie",
+                    "The Apothecary Diaries: The Late Lady\u{2019}s Treasure",
+                ],
+                &[],
+                &["Bouhi no Hihou", "The Apothecary Diaries Movie"],
+                &["Kusuriya no Hitorigoto", "The Apothecary Diaries"],
+            ),
+            // A piece with no word of its own.
+            (
+                "Uchuu no Tabibito",
+                &["Space Travelers: The Animation"],
+                &[],
+                &["Space Travelers"],
+                &["The Animation"],
+            ),
+            // Chapter 4 has the piece too, and "Love is War" is every
+            // earlier season's.
+            (
+                "Princess Principal: Crown Handler - Chapter 5",
+                &[],
+                &[(
+                    "PREQUEL",
+                    "Princess Principal: Crown Handler - Chapter 4",
+                    "",
+                )],
+                &[],
+                &["Crown Handler"],
+            ),
+            (
+                "Kaguya-sama wa Kokurasetai: Kanketsu-hen",
+                &["Kaguya-sama: Love is War - Final Chapter"],
+                &[(
+                    "PREQUEL",
+                    "Kaguya-sama wa Kokurasetai: Otona e no Kaidan",
+                    "Kaguya-sama: Love Is War -Stairway to Adulthood-",
+                )],
+                &[],
+                &["Love is War"],
+            ),
+            // Only a later entry has the piece too, or an earlier one whose
+            // title goes on from it.
+            (
+                "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+                &[],
+                &[
+                    (
+                        "PREQUEL",
+                        "JoJo no Kimyou na Bouken: Stone Ocean Part 2",
+                        "",
+                    ),
+                    (
+                        "SEQUEL",
+                        "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE",
+                        "",
+                    ),
+                ],
+                &["Steel Ball Run"],
+                &["JoJo no Kimyou na Bouken"],
+            ),
+            (
+                "ONE PIECE FILM: STRONG WORLD",
+                &[],
+                &[("PREQUEL", "ONE PIECE FILM: STRONG WORLD - EPISODE:0", "")],
+                &["STRONG WORLD"],
+                &[],
+            ),
+            // The film cut from a series has the series' subtitle, and the
+            // show's name still leaves it out.
+            (
+                "Uma Musume: Pretty Derby - ROAD TO THE TOP Movie",
+                &[
+                    "Uma Musume: Pretty Derby RTTT",
+                    "Umamusume: Pretty Derby - Road to the Top Theatrical Cut",
+                ],
+                &[(
+                    "ALTERNATIVE",
+                    "Uma Musume: Pretty Derby - ROAD TO THE TOP",
+                    "Umamusume: Pretty Derby - Road to the Top",
+                )],
+                &["Uma Musume: Pretty Derby RTTT"],
+                &["Uma Musume", "Pretty Derby"],
+            ),
+            (
+                "Soukyuu no Fafner: Dead Aggressor - THE BEYOND",
+                &[],
+                &[
+                    ("PREQUEL", "Soukyuu no Fafner: EXODUS 2", "Fafner Exodus 2"),
+                    (
+                        "SEQUEL",
+                        "Soukyuu no Fafner: Dead Aggressor - THE BEYOND Part 2",
+                        "Fafner THE BEYOND Part 2",
+                    ),
+                ],
+                &[],
+                &["Dead Aggressor"],
+            ),
+            // Every part of the set is titled "das Finale".
+            (
+                "Girls und Panzer: Saishuushou 1",
+                &["Girls und Panzer das Finale: Part 1"],
+                &[(
+                    "SEQUEL",
+                    "Girls und Panzer: Saishuushou 2",
+                    "Girls und Panzer das Finale: Part 2",
+                )],
+                &[],
+                &["Girls und Panzer das Finale"],
+            ),
+            // One word of its own, and another show is "B: The Beginning".
+            (
+                "TIGER & BUNNY: The Beginning",
+                &[],
+                &[("ALTERNATIVE", "TIGER & BUNNY", "Tiger & Bunny")],
+                &[],
+                &["The Beginning"],
+            ),
+            // The number tells the films of the set apart.
+            (
+                "PSYCHO-PASS Sinners of the System Case 1: Tsumi to Batsu",
+                &[],
+                &[(
+                    "SEQUEL",
+                    "PSYCHO-PASS Sinners of the System Case 2: First Guardian",
+                    "",
+                )],
+                &["PSYCHO-PASS Sinners of the System Case 1"],
+                &[],
+            ),
+        ];
+        for (romaji, synonyms, relations, kept, dropped) in cases {
+            let mut entry = detail(1, romaji, "", "");
+            entry.synonyms = synonyms.iter().map(|s| s.to_string()).collect();
+            entry.relations = relations
+                .iter()
+                .map(|(relation, romaji, english)| related_anime(relation, romaji, english))
+                .collect();
+            let single = collect_extended_aliases_for_single(&entry);
+            for piece in *kept {
+                assert!(single.iter().any(|a| a == piece), "{piece}: {single:?}");
+            }
+            for piece in *dropped {
+                assert!(!single.iter().any(|a| a == piece), "{piece}: {single:?}");
+            }
+            // It only ever leaves names out.
+            let all = collect_extended_aliases(&entry);
+            assert!(single.iter().all(|a| all.contains(a)), "{romaji}");
+        }
     }
 
     #[test]
@@ -5188,6 +5547,22 @@ mod group_filter_tests {
         assert_eq!(d.len(), 1);
     }
 
+    #[test]
+    fn a_refused_dub_is_reported_and_logged_with_its_reason() {
+        let mut d = GateDiagnostics::default();
+        d.note_dub_only("[G] Show - 03 [English Dub]");
+        d.note_dub_only("[g] show - 03 [english dub]");
+        assert_eq!((d.is_empty(), d.len()), (false, 1));
+        assert_eq!(
+            d.describe("release").unwrap(),
+            "1 release(s) are dubs without the original audio, and Audio preference is Prefer Subs, for example \"[G] Show - 03 [English Dub]\". Interactive search still lists them."
+        );
+        assert_eq!(
+            d.log_detail(),
+            "[G] Show - 03 [English Dub] (Dub without the original audio, and Audio preference is Prefer Subs)"
+        );
+    }
+
     fn fallback_detail(mal_id: i64) -> AnimeDetail {
         // What the MAL fallback hands back: the negative-id sentinel.
         AnimeDetail {
@@ -5364,9 +5739,10 @@ mod one_episode_entry_tests {
     /// One search of `entry` as its collector sets the gate up: the
     /// franchise its own relations give, and `library` beside it.
     struct Search {
+        /// The entry's own titles, and what the pass matches by.
+        own_aliases: Vec<String>,
         aliases: Vec<String>,
         gate: GatePrecompute,
-        format: String,
         seadex: HashSet<String>,
     }
 
@@ -5389,10 +5765,31 @@ mod one_episode_entry_tests {
                     .with_series_format(&entry.format)
                     .with_franchise(franchise)
                     .with_whole_entry(whole_entry),
+                own_aliases: aliases.clone(),
                 aliases,
-                format: entry.format.clone(),
                 seadex: HashSet::new(),
             }
+        }
+
+        /// The extended pass of the same search: the synonyms and the title
+        /// segments that name the entry, and every name for the episode
+        /// check.
+        fn extended(entry: &AnimeDetail, target: &SearchTarget) -> Self {
+            let mut search = Self::of(entry, target, &[]);
+            search
+                .aliases
+                .extend(aliases::collect_extended_aliases_for_single(entry));
+            let franchise = search.gate.franchise().unwrap().clone();
+            search.gate =
+                GatePrecompute::build_with_anchors(&search.aliases, &names_before_a_number(entry))
+                    .with_series_format(&entry.format)
+                    .with_whole_entry(Some(Arc::new(rss::WholeEntry::for_tests(
+                        entry,
+                        Some(franchise.clone()),
+                        &[],
+                    ))))
+                    .with_franchise(franchise);
+            search
         }
 
         /// What an automatic path (`automatic`) or the interactive batch
@@ -5410,7 +5807,7 @@ mod one_episode_entry_tests {
                 require_verbatim: automatic,
                 fuzzy_rejected: &diag,
                 aliases: &self.aliases,
-                own_aliases: &self.aliases,
+                own_aliases: &self.own_aliases,
                 indexer_categories: &[],
                 gate: &self.gate,
                 preferred_groups: &[],
@@ -5425,7 +5822,6 @@ mod one_episode_entry_tests {
                 prefer_revisions: true,
                 prefer_subs: true,
                 episode_count: 1,
-                reject_specials: automatic && media::is_tv_format(&self.format),
                 numbering: Numbering::relative(),
                 own_reading: None,
                 air_dates: &AirDates::default(),
@@ -5490,6 +5886,44 @@ mod one_episode_entry_tests {
             "[Group] Little Witch Academia Specials S01 [BD 1080p]",
         ] {
             assert!(!search.takes(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_final_seasons_special_leaves_its_parts_packs() {
+        let graph: identify::FranchiseGraph = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/franchises/shingeki-no-kyojin.json"
+        ))
+        .unwrap();
+        let alternates = ["Shingeki no Kyojin".to_string()];
+        for id in [146984, 162314] {
+            let node = graph.nodes.iter().find(|n| n.id == id).unwrap();
+            let mut entry = detail((id, &node.title_romaji, "SPECIAL", 1, 2023), Vec::new());
+            entry.title_english = node.title_english.clone();
+            entry.title_native = node.title_native.clone();
+            let franchise = Arc::new(graph.build(id, &alternates).unwrap());
+            let whole_entry = Arc::new(rss::WholeEntry::for_tests(
+                &entry,
+                Some(franchise.clone()),
+                &[],
+            ));
+            let (aliases, canonical, _) = collect_aliases_with_variants(&entry);
+            let (aliases, _) = add_alternate_aliases(aliases, canonical, &alternates);
+            let search = Search {
+                gate: GatePrecompute::build(&aliases)
+                    .with_series_format(&entry.format)
+                    .with_franchise(franchise)
+                    .with_whole_entry(Some(whole_entry)),
+                own_aliases: aliases.clone(),
+                aliases,
+                seadex: HashSet::new(),
+            };
+            for title in [
+                "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+                "[ShouryuuReppa] Shingeki no Kyojin (The Final Season Part 2) 1080p [HEVC][x265][10bit][AAC]",
+            ] {
+                assert!(!search.takes(title), "{id}: {title}");
+            }
         }
     }
 
@@ -5845,5 +6279,220 @@ mod one_episode_entry_tests {
             kept.expect("the curated pick").kind,
             MatchKind::SeadexCurated
         );
+    }
+
+    /// `entry` with a romaji and an English title of its own.
+    fn titled(entry: Entry<'_>, english: &str, relations: Vec<RelatedEntry>) -> AnimeDetail {
+        AnimeDetail {
+            title_english: english.into(),
+            ..detail(entry, relations)
+        }
+    }
+
+    fn related_as(relation: &str, entry: Entry<'_>, english: &str) -> RelatedEntry {
+        RelatedEntry {
+            title_english: english.into(),
+            ..related(relation, entry)
+        }
+    }
+
+    /// AniList splits Steel Ball Run into a one-episode 1st STAGE and the
+    /// rest, and releases count through.
+    fn steel_ball_run_first_stage(relations: Vec<RelatedEntry>) -> AnimeDetail {
+        AnimeDetail {
+            title_native: "ジョジョの奇妙な冒険 スティール・ボール・ラン 1st STAGE".into(),
+            synonyms: vec![
+                "JoJo's Bizarre Adventure: Part 7\u{2013}Steel Ball Run".into(),
+                "SBR".into(),
+            ],
+            ..titled(
+                (
+                    190327,
+                    "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+                    "ONA",
+                    1,
+                    2026,
+                ),
+                "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE",
+                relations,
+            )
+        }
+    }
+
+    fn steel_ball_run_relations() -> Vec<RelatedEntry> {
+        vec![
+            related_as(
+                "PREQUEL",
+                (
+                    146722,
+                    "JoJo no Kimyou na Bouken: Stone Ocean Part 2",
+                    "ONA",
+                    26,
+                    2022,
+                ),
+                "JoJo's Bizarre Adventure: STONE OCEAN Part 2",
+            ),
+            related_as(
+                "SEQUEL",
+                (
+                    210482,
+                    "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE",
+                    "ONA",
+                    11,
+                    2026,
+                ),
+                "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+            ),
+        ]
+    }
+
+    /// The number past a one-episode entry is the next entry's episode,
+    /// whether or not the relations say there is a next entry.
+    #[test]
+    fn a_one_episode_entry_takes_no_later_episode_of_its_show() {
+        let single = SearchTarget::Single;
+        let relations = steel_ball_run_relations();
+        let prequel_only = vec![relations[0].clone()];
+        for relations in [relations, prequel_only, Vec::new()] {
+            let known = relations.len();
+            let entry = steel_ball_run_first_stage(relations);
+            let search = Search::extended(&entry, &single);
+            for (title, number) in [
+                (
+                    "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 06 (1080p) [3D378B86]",
+                    "numbered 6",
+                ),
+                (
+                    "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 02 (1080p) [34ED0FF1]",
+                    "numbered 2",
+                ),
+                (
+                    "[Anime Chap] JoJo's Bizarre Adventure Part 7: Steel Ball Run S06E04 [WEB 1080p] {Corrected Names} Episode 04 [Dual Audio]",
+                    "numbered 4",
+                ),
+            ] {
+                let (kept, diag) = search.gate(&single, true, &hit(title, ""));
+                assert!(kept.is_none(), "{known} relations: {title}");
+                // With the next entry known its number may already have
+                // made it a rival's.
+                if diag.looked_like.is_empty() && diag.inexact.is_empty() {
+                    assert_eq!(
+                        diag.past_the_entry,
+                        [(title.to_string(), number.to_string())],
+                        "{known} relations"
+                    );
+                }
+            }
+            for title in [
+                "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E01 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]",
+                "[Anime Chap] JoJo's Bizarre Adventure Part 7: Steel Ball Run S06E01 [WEB 1080p] {Corrected Names} Episode 01 [Dual Audio]",
+            ] {
+                assert!(search.takes(title), "{known} relations: {title}");
+            }
+        }
+    }
+
+    /// A film counted by its place in its series, a special that is the
+    /// second of two, and a number that is a group's own or part of the
+    /// name: none of them is another entry's episode.
+    #[test]
+    fn a_one_episode_entry_keeps_the_releases_numbered_its_own_way() {
+        let single = SearchTarget::Single;
+        let kizu = |id: i64, title| (id, title, "MOVIE", 1, 2016);
+        let first = kizu(9260, "Kizumonogatari I: Tekketsu-hen");
+        let second = kizu(21399, "Kizumonogatari II: Nekketsu-hen");
+        let third = kizu(21400, "Kizumonogatari III: Reiketsu-hen");
+        let third_film = Search::of(
+            &detail(third, vec![related("PREQUEL", second)]),
+            &single,
+            &[],
+        );
+        let first_film = Search::of(
+            &detail(first, vec![related("SEQUEL", second)]),
+            &single,
+            &[],
+        );
+        let title = "(HI10)_Kizumonogatari_-_03_(BD_1080p)_(ReinForce-Tactical).mkv";
+        assert!(third_film.takes(title));
+        assert!(!first_film.takes(title));
+
+        let zenpen = (
+            146984,
+            "Shingeki no Kyojin: The Final Season - Kanketsu-hen Zenpen",
+            "SPECIAL",
+            1,
+            2023,
+        );
+        let kouhen = (
+            162314,
+            "Shingeki no Kyojin: The Final Season - Kanketsu-hen Kouhen",
+            "SPECIAL",
+            1,
+            2023,
+        );
+        let part_two = (
+            131681,
+            "Shingeki no Kyojin: The Final Season Part 2",
+            "TV",
+            12,
+            2022,
+        );
+        let special = |entry, relations| {
+            let mut entry = detail(entry, relations);
+            entry.synonyms = vec!["Shingeki no Kyojin: The Final Season Part 3".into()];
+            Search::extended(&entry, &single)
+        };
+        let title =
+            "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv";
+        assert!(special(kouhen, vec![related("PREQUEL", zenpen)]).takes(title));
+        assert!(
+            !special(
+                zenpen,
+                vec![related("PREQUEL", part_two), related("SEQUEL", kouhen)]
+            )
+            .takes(title)
+        );
+
+        // Named in full, and by nothing else.
+        for (entry, title) in [
+            (
+                (866, "Slayers Premium", "MOVIE", 1, 2001),
+                "[Mangamannn] Slayers Premium 2001 - 063 (480i DVD)",
+            ),
+            (
+                (1270, "Black Magic M-66", "OVA", 1, 1987),
+                "Black Magic M-66 (1987) (DVDRip 720x480p x265 HEVC AC3x3 2.0x2+5.1)(Dual Audio)[sxales]",
+            ),
+        ] {
+            assert!(
+                Search::of(&detail(entry, vec![]), &single, &[]).takes(title),
+                "{title}"
+            );
+        }
+    }
+
+    /// A film's bare name with a later number is the series', which the
+    /// number does not have to fit a claim to say.
+    #[test]
+    fn a_numbered_title_named_as_well_by_a_series_is_not_the_film() {
+        let single = SearchTarget::Single;
+        let search = Search::of(&lwa_film(), &single, &[]);
+        assert!(!search.takes("[Group] Little Witch Academia - 05 [1080p]"));
+        assert!(!search.takes("[Group] Little Witch Academia 05 [1080p]"));
+        // The first film of a series named as one: another part's number.
+        let part = |id: i64, title| (id, title, "MOVIE", 1, 2017);
+        let first = titled(
+            part(99938, "Girls und Panzer: Saishuushou 1"),
+            "Girls und Panzer das Finale - Part 1",
+            vec![related_as(
+                "SEQUEL",
+                part(124115, "Girls und Panzer: Saishuushou 3"),
+                "Girls und Panzer das Finale - Part 3",
+            )],
+        );
+        let search = Search::extended(&first, &single);
+        assert!(!search.takes(
+            "[ReinForce+AK-Submarines] Girls und Panzer Das Finale 03 (+02v2 OP) Retime v2"
+        ));
     }
 }

@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use super::media_root_is_there;
+use sqlx::SqlitePool;
+
+use crate::models::config::Config;
+use crate::services::library_root::media_root_is_there;
 use crate::services::{backup, recycle};
 
 /// How long the folder that refused is asked before the import is tried
@@ -95,7 +98,7 @@ async fn takes_files(folder: &Path, media_root: &str) -> bool {
     .ok()
     .flatten();
     match there {
-        Some(dir) => recycle::probe_writable(&dir.to_string_lossy())
+        Some(dir) => recycle::probe_writable(&dir.to_string_lossy(), media_root)
             .await
             .is_ok(),
         None => false,
@@ -131,7 +134,8 @@ pub(super) async fn remember(grab_id: i64, refusal: &Refusal, media_root: &str) 
 
 /// What the import of `grab_id` still waits for, asked before anything of
 /// its download is read. `None`: it is worth a try.
-pub(super) async fn still_refuses(grab_id: i64, media_root: &str) -> Option<Refusal> {
+pub(super) async fn still_refuses(db: &SqlitePool, cfg: &Config, grab_id: i64) -> Option<Refusal> {
+    let media_root = cfg.media_root.as_str();
     let (refusal, waited, short, moved) = {
         let waiting = WAITING.lock().unwrap();
         let w = waiting.get(&grab_id)?;
@@ -146,7 +150,7 @@ pub(super) async fn still_refuses(grab_id: i64, media_root: &str) -> Option<Refu
         // The folder that refused is not where the file goes now.
         _ if moved => false,
         // The import has its own wait for a root that is gone.
-        _ if !media_root_is_there(media_root).await => false,
+        _ if !media_root_is_there(db, cfg).await => false,
         None => waited < ROOM_RETRY && !takes_files(&refusal.folder, media_root).await,
         Some(needs) if short => {
             waited < NO_ROOM_RETRY
@@ -197,6 +201,11 @@ mod tests {
     async fn a_file_that_found_no_room_is_tried_when_it_fits_or_after_a_while() {
         let root = tempfile::TempDir::new().unwrap();
         let media_root = root.path().to_str().unwrap();
+        let db = crate::test_support::in_memory_pool().await;
+        let cfg = Config {
+            media_root: media_root.to_string(),
+            ..Default::default()
+        };
         let found_no_room = |bytes| Refusal {
             folder: root.path().join("Show Title").join("Season 01"),
             reason: "No space left on device (os error 28)".to_string(),
@@ -206,22 +215,22 @@ mod tests {
         // Bigger than the disk: waits until there is room.
         remember(1, &found_no_room(u64::MAX), media_root).await;
         test_seams::age(1, ROOM_RETRY);
-        assert!(still_refuses(1, media_root).await.is_some());
+        assert!(still_refuses(&db, &cfg, 1).await.is_some());
         WAITING.lock().unwrap().get_mut(&1).unwrap().refusal.needs = Some(1);
-        assert!(still_refuses(1, media_root).await.is_none());
+        assert!(still_refuses(&db, &cfg, 1).await.is_none());
 
         // It should have fitted (a quota): not copied again every minute.
         remember(2, &found_no_room(1), media_root).await;
-        assert!(still_refuses(2, media_root).await.is_some());
+        assert!(still_refuses(&db, &cfg, 2).await.is_some());
         test_seams::age(2, ROOM_RETRY);
-        assert!(still_refuses(2, media_root).await.is_none());
+        assert!(still_refuses(&db, &cfg, 2).await.is_none());
 
         // The measure can be wrong, so it is not the last word.
         remember(3, &found_no_room(u64::MAX), media_root).await;
         test_seams::age(3, NO_ROOM_RETRY);
-        assert!(still_refuses(3, media_root).await.is_none());
+        assert!(still_refuses(&db, &cfg, 3).await.is_none());
 
         assert!(!root.path().join("Show Title").exists(), "asked, not made");
-        assert!(still_refuses(4, media_root).await.is_none(), "never waited");
+        assert!(still_refuses(&db, &cfg, 4).await.is_none(), "never waited");
     }
 }

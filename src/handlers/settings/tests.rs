@@ -787,6 +787,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: Some(String::new()), // seed=false → submit→true
                 sonarr_api_key: Some("sonarr-submit-key-0123".to_string()),
+                sonarr_season_numbers: None,
                 radarr_enabled: None, // seed=true → submit→false
                 radarr_api_key: Some("radarr-submit-key-0123".to_string()),
                 external_sync_interval_minutes: Some(120), // seed=60
@@ -1077,6 +1078,56 @@ mod non_htmx_path {
         );
     }
 
+    /// A save while the library share is not mounted, with the recycle bin
+    /// and the backup folder inside the media root, creates none of them.
+    #[tokio::test]
+    async fn general_save_never_creates_a_missing_media_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("nas");
+        let media_root = share.join("anime");
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let resp = settings_general_submit(
+            State(state),
+            HxRequest(true),
+            axum::Form(GeneralForm {
+                media_root: media_root.display().to_string(),
+                title_language: "english".to_string(),
+                rss_master_enabled: None,
+                rss_interval_minutes: 15,
+                post_processing_enabled: None,
+                post_processing_mode: "hardlink".to_string(),
+                search_on_monitoring_change: None,
+                manual_search_auto_add: None,
+                misgrab_auto_remove: None,
+                auto_redownload_failed: None,
+                import_extra_files: None,
+                extra_file_extensions: String::new(),
+                grab_preview_mode: None,
+                auto_grab_on_add: None,
+                recycle_bin_path: media_root.join(".recycle").display().to_string(),
+                recycle_bin_age_days: 30,
+                import_stall_hours: 24,
+                series_folder_format: String::new(),
+                season_folder_format: String::new(),
+                episode_file_format: String::new(),
+                backup_schedule: "daily".to_string(),
+                backup_directory: media_root.join("backups").display().to_string(),
+                backup_retention_count: 7,
+                backup_include_artwork: None,
+                theme: None,
+            }),
+        )
+        .await
+        .into_response();
+        let body = body_string(resp).await;
+        assert!(body.contains("not accessible"), "{body}");
+        assert!(body.contains("Deletes will be refused"), "{body}");
+        assert!(body.contains("Scheduled backups will fail"), "{body}");
+        assert!(!share.exists());
+    }
+
     /// A media root that is a real directory gives no warning.
     #[tokio::test]
     async fn general_save_with_existing_media_root_emits_no_warning() {
@@ -1289,6 +1340,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -1336,6 +1388,7 @@ mod non_htmx_path {
             write_nfo_files_shown: None,
             sonarr_enabled: None,
             sonarr_api_key: None,
+            sonarr_season_numbers: None,
             radarr_enabled: None,
             radarr_api_key: None,
             external_sync_interval_minutes: None,
@@ -1828,6 +1881,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -1886,6 +1940,42 @@ mod non_htmx_path {
         }
     }
 
+    /// Whose season numbers Seerr sends: TMDB's until somebody says
+    /// otherwise, and only a choice the page offers is saved.
+    #[tokio::test]
+    async fn integrations_save_stores_whose_season_numbers_seerr_sends() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let stored = || config::get_sonarr_season_numbers(&db);
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
+        let save = |numbers: Option<&str>, key: Option<&str>| {
+            let form = IntegrationsForm {
+                sonarr_season_numbers: numbers.map(str::to_string),
+                sonarr_api_key: key.map(str::to_string),
+                ..integrations_form()
+            };
+            settings_integrations_submit(State(state.clone()), HxRequest(true), axum::Form(form))
+        };
+        const TVDB_PICKED: &str = r#"<option value="tvdb" selected>TheTVDB</option>"#;
+
+        // A refused save (a key too short to be safe) shows what was picked
+        // and stores nothing.
+        let body = body_string(save(Some("tvdb"), Some("short")).await).await;
+        assert!(body.contains(TVDB_PICKED), "{body}");
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
+
+        let body = body_string(save(Some("tvdb"), None).await).await;
+        assert!(body.contains(TVDB_PICKED), "{body}");
+        assert_eq!(stored().await, SeasonNumbers::Tvdb);
+        for keeps in [None, Some("anidb")] {
+            let _ = save(keeps, None).await;
+            assert_eq!(stored().await, SeasonNumbers::Tvdb, "{keeps:?}");
+        }
+        let _ = save(Some("tmdb"), None).await;
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
+    }
+
     #[tokio::test]
     async fn integrations_save_preserves_active_client_rtorrent() {
         let db = in_memory_pool().await;
@@ -1918,6 +2008,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -2029,6 +2120,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -2088,6 +2180,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -2255,7 +2348,7 @@ mod naming_templates {
             .expect("seed config");
     }
 
-    fn form(series: &str, season: &str, episode: &str) -> GeneralForm {
+    pub(super) fn form(series: &str, season: &str, episode: &str) -> GeneralForm {
         GeneralForm {
             media_root: "/media".to_string(),
             title_language: "english".to_string(),
@@ -2420,6 +2513,41 @@ mod naming_templates {
             "Sousou no Frieren/Season 01/Sousou no Frieren - S01E07 - Like a Fairy Tale.mkv"
         );
         assert!(out["warning"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_template_some_titles_break_is_saved_with_a_warning() {
+        const TEMPLATE: &str = "{series.title} ({series.year}) {episode.number:00}{ext}";
+        const WARNING: &str =
+            "Files of Kidou Senshi Gundam: Dai 08 MS Shoutai, for example, get the default name";
+        let db = in_memory_pool().await;
+        seed_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let out = naming::naming_preview(
+            State(state.clone()),
+            axum::Json(naming::NamingPreviewRequest {
+                series_folder_format: String::new(),
+                season_folder_format: String::new(),
+                episode_file_format: TEMPLATE.to_string(),
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(out["fields"]["episode_file_format"]["ok"], true);
+        assert!(out["warning"].as_str().unwrap().contains(WARNING), "{out}");
+
+        let resp = settings_general_submit(
+            State(state),
+            HxRequest(true),
+            axum::Form(form("", "", TEMPLATE)),
+        )
+        .await
+        .into_response();
+        let body = body_string(resp).await;
+        assert!(body.contains("Settings saved."), "{body}");
+        assert!(body.contains(WARNING), "{body}");
+        let saved = config::get_config(&db).await.unwrap().unwrap();
+        assert_eq!(saved.episode_file_format, TEMPLATE);
     }
 
     #[tokio::test]
@@ -2737,4 +2865,61 @@ async fn the_integrations_tab_never_carries_a_saved_credential() {
         assert!(!page.contains(secret), "{secret} reached the page");
     }
     assert!(page.contains(crate::handlers::secret_field::KEEP_PLACEHOLDER));
+}
+
+/// A media root that looks like an unmounted share's folder
+/// (`services::library_root`) says so on the General tab, and is taken as
+/// it is once another path was saved in between.
+#[tokio::test]
+async fn a_doubted_media_root_is_taken_once_it_is_set_again() {
+    use crate::models::episode_tags;
+    use crate::services::library_root::media_root_is_there;
+    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+    let db = in_memory_pool().await;
+    let disk = tempfile::tempdir().unwrap();
+    let root = disk.path().join("anime");
+    std::fs::create_dir(&root).unwrap();
+    let cfg = config::Config {
+        media_root: root.display().to_string(),
+        ..Default::default()
+    };
+    config::save_config(&db, &cfg).await.unwrap();
+    let name = "Show - S01E01.mkv";
+    let series_id = seed_series(&db, 1, "Show").await;
+    let class = crate::services::source::classify_release_sync(name, None);
+    episode_tags::record_grab(&db, series_id, 1, &class, name, "", 5, false)
+        .await
+        .unwrap();
+    episode_tags::mark_completed(&db, series_id, &[1])
+        .await
+        .unwrap();
+    episode_tags::mark_grab_history_completed(&db, series_id, 1, name, 5)
+        .await
+        .unwrap();
+
+    let state = build_test_app_state(db.clone(), None);
+    let save = |media_root: String| {
+        let state = state.clone();
+        async move {
+            let form = GeneralForm {
+                media_root,
+                ..naming_templates::form("", "", "")
+            };
+            let page = settings_general_submit(State(state), HxRequest(true), axum::Form(form))
+                .await
+                .into_response();
+            let body = axum::body::to_bytes(page.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+    };
+    const DOUBT: &str = "Check that the library is mounted";
+    assert!(save(cfg.media_root.clone()).await.contains(DOUBT));
+    assert!(!media_root_is_there(&db, &cfg).await);
+
+    save("/none".to_string()).await;
+    assert!(!save(cfg.media_root.clone()).await.contains(DOUBT));
+    assert!(media_root_is_there(&db, &cfg).await);
 }

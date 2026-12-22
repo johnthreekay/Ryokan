@@ -60,6 +60,7 @@ const EXPECT_KEYS: &[&str] = &[
     "includes_specials",
     "extra",
     "half_episode",
+    "final_season",
     "version",
     "resolution",
     "year",
@@ -308,6 +309,7 @@ fn mismatches(parsed: &ParsedTitle, case: &Value) -> Vec<String> {
         ("includes_specials", parsed.includes_specials),
         ("extra", parsed.extra),
         ("half_episode", parsed.half_episode),
+        ("final_season", parsed.final_season),
     ] {
         check(
             field,

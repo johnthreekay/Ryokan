@@ -17,9 +17,12 @@
 //!   removed.
 //!
 //! Removal deletes the client's copy of the files: the library has its own
-//! (a hardlink, a copy) or the file was moved out. SAB's `del_files=1`
-//! leaves what a finished job unpacked, so the stamped
-//! `imported_source_paths` outside the media root are unlinked too.
+//! (a hardlink, a copy) or the file was moved out. Where it has not, since
+//! the client saves into the series folder or the library links to the
+//! download, the client drops the download and leaves the files
+//! ([`library_use`]). SAB's `del_files=1` leaves what a finished job
+//! unpacked, so the stamped `imported_source_paths` outside the media root
+//! are unlinked too.
 //! With no media root nothing is unlinked.
 //!
 //! The "source files gone" rule is deliberately narrow: only rows imported
@@ -40,6 +43,8 @@ use crate::models::{config, grabbed_torrents};
 use crate::services::download_client::sabnzbd::{Reported, reported_output};
 use crate::services::download_client::{DownloadClient, DownloadItem};
 use crate::services::logger;
+
+use super::library_use;
 
 /// How often the finished-seed sweep asks each client for its list.
 pub const FINISHED_SEED_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -113,7 +118,8 @@ pub(super) async fn remove_after_import(
     } else {
         return;
     };
-    remove_from_client(state, cfg, grab, client, reason).await;
+    // Where the files are was stamped just before the import.
+    remove_from_client(state, cfg, grab, client, reason, None).await;
 }
 
 /// Throttled, serialized wrapper for the post-processing loop.
@@ -155,6 +161,11 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
     };
     // Same gate as `run_once`.
     if !cfg.post_processing_enabled || cfg.media_root.trim().is_empty() {
+        return Ok(report);
+    }
+    // With the library's share gone, which downloads its files are links
+    // into can't be told.
+    if !super::media_root_is_there(&state.db, &cfg).await {
         return Ok(report);
     }
     let rows = grabbed_torrents::list_imported_in_client(&state.db)
@@ -243,7 +254,9 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
         match reason {
             None => report.waiting += 1,
             Some(reason) => {
-                if remove_from_client(state, &cfg, grab, &client, reason).await {
+                let usenet = client.protocol() == "usenet";
+                let place = library_use::listed_place(&state.db, client_id, item, usenet).await;
+                if remove_from_client(state, &cfg, grab, &client, reason, Some(place)).await {
                     report.removed += 1;
                 } else {
                     report.failed += 1;
@@ -269,15 +282,15 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
 }
 
 /// Deletes the download of a grab that is replaced or deleted, files
-/// included, unless it is no longer Ryokan's: a delete by hash takes a
-/// torrent whatever category or label it has by now, and one the user
-/// moved out of Ryokan's is theirs to seed.
+/// included ([`library_use::delete_download`]), unless it is no longer
+/// Ryokan's: a delete by hash takes a torrent whatever category or label it
+/// has by now, and one the user moved out of Ryokan's is theirs to seed.
 ///
 /// Lists each client once, so use one value for a run of deletes.
 #[derive(Default)]
 pub struct DownloadDeleter {
-    /// The hashes each client lists as Ryokan's, by pool id.
-    listed: HashMap<i64, Result<HashSet<String>, String>>,
+    /// What each client lists as Ryokan's, by pool id and hash.
+    listed: HashMap<i64, Result<HashMap<String, DownloadItem>, String>>,
 }
 
 impl DownloadDeleter {
@@ -299,26 +312,30 @@ impl DownloadDeleter {
         hash: &str,
         (client_id, client): (i64, &Arc<dyn DownloadClient>),
     ) -> Result<bool, String> {
+        let mut place = None;
         if client.protocol() != "usenet" {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.listed.entry(client_id) {
                 slot.insert(client.list_scoped().await.map(|items| {
                     items
                         .into_iter()
-                        .map(|item| item.hash.to_lowercase())
+                        .map(|item| (item.hash.to_lowercase(), item))
                         .collect()
                 }));
             }
             let ours = self.listed[&client_id]
                 .as_ref()
                 .map_err(|e| format!("could not list the client's downloads: {e}"))?;
-            if !ours.contains(&hash.to_lowercase()) {
+            let Some(item) = ours.get(&hash.to_lowercase()) else {
                 if let Err(e) = grabbed_torrents::stamp_client_removed(db, grab_id).await {
                     tracing::debug!(grab_id, error = %e, "could not stamp client_removed_at");
                 }
                 return Ok(false);
-            }
+            };
+            place = Some(library_use::listed_place(db, client_id, item, false).await);
         }
-        client.delete(hash, true).await.map(|()| true)
+        library_use::delete_download(db, grab_id, hash, client, place)
+            .await
+            .map(|_| true)
     }
 }
 
@@ -689,34 +706,45 @@ async fn source_gone_after_move(
     .unwrap_or(false)
 }
 
-/// Delete the item (and the client's files) and stamp the row. A failed
-/// delete leaves the row unstamped so the sweep tries again.
+/// Delete the item (and the client's files, unless the library uses them)
+/// and stamp the row. A failed delete leaves the row unstamped so the sweep
+/// tries again. `place` is where the client lists the item now.
 async fn remove_from_client(
     state: &AppState,
     cfg: &config::Config,
     grab: &grabbed_torrents::GrabbedTorrent,
     client: &Arc<dyn DownloadClient>,
     reason: RemovalReason,
+    place: Option<String>,
 ) -> bool {
-    if let Err(e) = client.delete(&grab.hash, true).await {
-        logger::warn(
-            &state.db,
-            LogCategory::PostProcess,
-            &format!(
-                "Could not remove '{}' from the download client",
-                grab.torrent_name
-            ),
-            &format!("{}; {e}", reason.describe()),
-        )
-        .await;
-        return false;
-    }
+    let deleted = library_use::delete_download(&state.db, grab.id, &grab.hash, client, place).await;
+    let used = match deleted {
+        Ok(used) => used,
+        Err(e) => {
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Could not remove '{}' from the download client",
+                    grab.torrent_name
+                ),
+                &format!("{}; {e}", reason.describe()),
+            )
+            .await;
+            return false;
+        }
+    };
     let mut detail = format!(
-        "{}; hash={}; the client's copy of the files was deleted",
+        "{}; hash={}; the client's copy of the files was {}",
         reason.describe(),
-        grab.hash
+        grab.hash,
+        if used.is_some() {
+            "kept, since the library uses it"
+        } else {
+            "deleted"
+        }
     );
-    if client.protocol() == "usenet" {
+    if client.protocol() == "usenet" && used.is_none() {
         // SAB's del_files=1 leaves what a finished job unpacked; the
         // stamped source paths are exact.
         let stamped = grabbed_torrents::get_imported_source_paths(&state.db, grab.id).await;

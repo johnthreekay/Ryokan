@@ -338,7 +338,7 @@ async fn sweep(db: &sqlx::SqlitePool, client: Arc<CleanupClient>) -> SweepReport
 #[tokio::test]
 async fn sweep_removes_an_item_whose_seeding_rules_are_met() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let id = seed_imported(&db, "donehash").await;
     let client = Arc::new(CleanupClient::torrent(
         vec![item(
@@ -360,7 +360,7 @@ async fn sweep_removes_an_item_whose_seeding_rules_are_met() {
 #[tokio::test]
 async fn sweep_waits_while_an_item_is_still_seeding() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let id = seed_imported(&db, "seedhash").await;
     let client = Arc::new(CleanupClient::torrent(
         vec![item(
@@ -379,10 +379,33 @@ async fn sweep_waits_while_an_item_is_still_seeding() {
     assert!(client_removed_at(&db, id).await.is_none());
 }
 
+/// With the library's share away, whether its files are links into the
+/// download can't be told.
+#[tokio::test]
+async fn sweep_removes_nothing_while_the_media_root_is_not_there() {
+    let db = in_memory_pool().await;
+    let away = std::env::temp_dir().join("ryokan-no-such-library");
+    seed_config(&db, &away, "hardlink", true).await;
+    let id = seed_imported(&db, "awayhash").await;
+    let done = item(
+        "awayhash",
+        Path::new("/dl"),
+        DownloadItemState::PausedComplete,
+        true,
+    );
+    let client = Arc::new(CleanupClient::torrent(vec![done], vec![]));
+
+    let report = sweep(&db, client.clone()).await;
+
+    assert_eq!(report, SweepReport::default());
+    assert!(client.deletes().is_empty());
+    assert!(client_removed_at(&db, id).await.is_none());
+}
+
 #[tokio::test]
 async fn sweep_stamps_an_item_the_client_no_longer_has() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let id = seed_imported(&db, "gonehash").await;
     let client = Arc::new(CleanupClient::torrent(vec![], vec![]));
 
@@ -402,7 +425,7 @@ async fn sweep_stamps_an_item_the_client_no_longer_has() {
 #[tokio::test]
 async fn sweep_waits_for_a_grab_whose_client_is_only_disabled() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let id = seed_imported(&db, "elsewherehash").await;
     let disabled = insert_dc(
         &db,
@@ -439,7 +462,7 @@ async fn sweep_removes_move_mode_rows_whose_sources_left_their_folder() {
     // current mode), stamped sources gone, their folder still there.
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-move");
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let stamped_move = seed_imported(&db, "stampedmove").await;
     grabbed_torrents::stamp_import_mode(&db, stamped_move, "move")
         .await
@@ -488,7 +511,7 @@ async fn sweep_waits_on_an_errored_item_and_on_a_missing_source_folder() {
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-errored");
     std::fs::write(downloads.join(FILE), b"x").unwrap();
-    seed_config(&db, Path::new("/tmp/x"), "move", true).await;
+    seed_config(&db, &std::env::temp_dir(), "move", true).await;
     let errored = seed_imported(&db, "errhash").await;
     grabbed_torrents::stamp_imported_source_paths(
         &db,
@@ -526,7 +549,7 @@ async fn sweep_waits_on_an_errored_item_and_on_a_missing_source_folder() {
 async fn sweep_keeps_a_hardlink_row_after_the_mode_is_switched_to_move() {
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-switched");
-    seed_config(&db, Path::new("/tmp/x"), "move", true).await;
+    seed_config(&db, &std::env::temp_dir(), "move", true).await;
     let id = seed_imported(&db, "wasHardlink").await;
     grabbed_torrents::stamp_import_mode(&db, id, "hardlink")
         .await
@@ -560,7 +583,7 @@ async fn sweep_ignores_rows_advanced_without_an_import() {
     // Post-processing off marks a finished download 'imported' with no
     // imported_at: the download is the user's only copy.
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let series_id = seed_series(&db, 1, "Show").await;
     let id =
         grabbed_torrents::record_grab(&db, "noimport", "[Sub] Show - 01", series_id, &[1], false)
@@ -596,7 +619,7 @@ async fn sweep_never_touches_a_partial_import() {
     // otherwise read the landed files' absence as "sources gone".
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-partial");
-    seed_config(&db, Path::new("/tmp/x"), "move", true).await;
+    seed_config(&db, &std::env::temp_dir(), "move", true).await;
     let id = seed_imported(&db, "partialhash").await;
     grabbed_torrents::stamp_import_mode(&db, id, "partial")
         .await
@@ -629,7 +652,7 @@ async fn sweep_never_touches_a_partial_import() {
 #[tokio::test]
 async fn sweep_does_nothing_while_post_processing_is_off() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let id = seed_imported(&db, "ppoff").await;
     sqlx::query("UPDATE config SET post_processing_enabled = 0 WHERE id = 1")
         .execute(&db)
@@ -658,7 +681,7 @@ async fn sweep_never_uses_the_missing_source_rule_outside_move_mode() {
     // (someone cleaned the download folder) is not a reason either.
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-hardlink-missing");
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let id = seed_imported(&db, "mounthash").await;
     grabbed_torrents::stamp_imported_source_paths(
         &db,
@@ -725,7 +748,7 @@ async fn sweep_removes_legacy_usenet_jobs_and_their_sources() {
 #[tokio::test]
 async fn sweep_does_nothing_when_the_client_switch_is_off() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", false).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", false).await;
     let id = seed_imported(&db, "offhash2").await;
     let client = Arc::new(CleanupClient::torrent(
         vec![item(
@@ -751,7 +774,7 @@ async fn sweep_does_nothing_when_the_client_switch_is_off() {
 #[tokio::test]
 async fn sweep_stamps_a_departed_torrent_with_the_client_switch_off() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", false).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", false).await;
     let id = seed_imported(&db, "movedhash").await;
     let client = Arc::new(CleanupClient::torrent(vec![], vec![]));
 
@@ -767,7 +790,7 @@ async fn sweep_stamps_a_departed_torrent_with_the_client_switch_off() {
 #[tokio::test]
 async fn sweep_does_not_write_off_a_usenet_job_with_the_client_switch_off() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", false).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", false).await;
     let id = seed_imported(&db, "SABnzbd_nzo_old").await;
     let client = Arc::new(CleanupClient::usenet(vec![], vec![]));
 
@@ -782,7 +805,7 @@ async fn sweep_does_not_write_off_a_usenet_job_with_the_client_switch_off() {
 #[tokio::test]
 async fn a_download_is_deleted_only_while_its_client_lists_it() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let id = seed_imported(&db, "somehash").await;
     let delete = async |client: Arc<CleanupClient>| {
         let as_dyn: Arc<dyn DownloadClient> = client.clone();
@@ -819,7 +842,7 @@ async fn a_download_is_deleted_only_while_its_client_lists_it() {
 #[tokio::test]
 async fn sweep_leaves_rows_alone_when_the_client_cannot_be_listed() {
     let db = in_memory_pool().await;
-    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let id = seed_imported(&db, "downhash").await;
     let client = Arc::new(CleanupClient::failing_list());
 

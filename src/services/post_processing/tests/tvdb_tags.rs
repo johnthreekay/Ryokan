@@ -46,6 +46,14 @@ fn tagged(season: i32, numbers: std::ops::RangeInclusive<i32>) -> Vec<String> {
         .collect()
 }
 
+/// [`write_library_episode`] under a name that says which entry it is of: a
+/// file whose name says nothing of the series is not replaced.
+fn write_named_episode(fx: &ImportFixture, name: &str, episode: i32) {
+    let old = write_library_episode(fx, episode);
+    let named = old.with_file_name(format!("{name} - S01E{episode:02}.mkv"));
+    std::fs::rename(&old, named).unwrap();
+}
+
 fn episode_body(fx: &ImportFixture, episode: i32) -> String {
     let path = fx
         .media_root
@@ -197,12 +205,18 @@ async fn make_tybw_cour(fx: &ImportFixture, id: i64) {
     cour_tags::fixtures::seed_franchise(&fx.db).await;
 }
 
-/// The import with AniList at a dead address: auto-expand asks for the
-/// details of the cours beside a pack's.
+/// The import with every metadata provider at a dead address: auto-expand
+/// asks for the details of the cours beside a pack's. The addresses stay
+/// dead, because a background refresh can outlive the import.
 async fn import_offline(fx: &ImportFixture) {
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+    for provider in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(provider, "http://127.0.0.1:9") };
+    }
     post_processing::run_once(&fx.state).await;
-    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 }
 
 fn bodies_at_import(fx: &ImportFixture) -> Vec<String> {
@@ -303,53 +317,156 @@ async fn an_earlier_seasons_pack_never_replaces_a_later_cours_files() {
     assert_eq!(landed(&fx).len(), 1);
 }
 
-const REZERO_S2_PART_2: i64 = 119661;
+/// An entry as the caches hold it after an add: `(AniList id, romaji,
+/// English, episodes, year, TVDB season, episodes before it there)`.
+type Entry = (i64, &'static str, &'static str, i32, i32, i32, i32);
 
-/// The fixture's series as Re:Zero 2nd Season Part 2, the cours beside it
-/// one relation away: 38 episodes come before it in the show and 13 in
-/// TVDB's season 2.
+/// Re:Zero, its second season's second cour third.
+const REZERO: [Entry; 4] = [
+    (
+        21355,
+        "Re:Zero kara Hajimeru Isekai Seikatsu",
+        "Re:ZERO -Starting Life in Another World-",
+        25,
+        2016,
+        1,
+        0,
+    ),
+    (
+        108632,
+        "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season",
+        "Re:ZERO -Starting Life in Another World- Season 2",
+        13,
+        2020,
+        2,
+        0,
+    ),
+    (
+        119661,
+        "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2",
+        "Re:ZERO -Starting Life in Another World- Season 2 Part 2",
+        12,
+        2021,
+        2,
+        13,
+    ),
+    (
+        163134,
+        "Re:Zero kara Hajimeru Isekai Seikatsu 3rd Season",
+        "Re:ZERO -Starting Life in Another World- Season 3",
+        16,
+        2024,
+        3,
+        0,
+    ),
+];
+
+/// Mushoku Tensei, its second season's second cour third. AniList counts
+/// that season's episode 0, which TVDB keeps with the specials.
+const MUSHOKU: [Entry; 4] = [
+    (
+        127720,
+        "Mushoku Tensei: Isekai Ittara Honki Dasu Part 2",
+        "Mushoku Tensei: Jobless Reincarnation Cour 2",
+        12,
+        2021,
+        1,
+        11,
+    ),
+    (
+        146065,
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 2",
+        13,
+        2023,
+        2,
+        -1,
+    ),
+    (
+        166873,
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+        "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+        12,
+        2024,
+        2,
+        12,
+    ),
+    (
+        178789,
+        "Mushoku Tensei III: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 3",
+        14,
+        2026,
+        3,
+        0,
+    ),
+];
+
+/// The fixture's series as Re:Zero 2nd Season Part 2: 38 episodes come
+/// before it in the show and 13 in TVDB's season 2.
 async fn make_rezero_part_2(fx: &ImportFixture) {
-    const ROMAJI: &str = "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2";
-    const ENGLISH: &str = "Re:ZERO -Starting Life in Another World- Season 2 Part 2";
+    make_third_entry(fx, &REZERO, 38).await;
+}
+
+/// The fixture's series as the third of `entries`, with `offset` episodes
+/// before it in the show, and the whole franchise cached.
+async fn make_third_entry(fx: &ImportFixture, entries: &[Entry; 4], offset: i32) {
+    for pair in entries.windows(2) {
+        for (from, to, relation) in [
+            (&pair[0], &pair[1], "SEQUEL"),
+            (&pair[1], &pair[0], "PREQUEL"),
+        ] {
+            sqlx::query(
+                "INSERT INTO provider_relations_cache \
+                 (provider_id, related_provider_id, title_romaji, title_english, format, \
+                  status, episodes, relation_type, season_year, media_type) \
+                 VALUES (?, ?, ?, ?, 'TV', 'FINISHED', ?, ?, ?, 'ANIME')",
+            )
+            .bind(from.0)
+            .bind(to.0)
+            .bind(to.1)
+            .bind(to.2)
+            .bind(to.3)
+            .bind(relation)
+            .bind(to.4)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        }
+    }
+    let (id, romaji, english, episodes, ..) = entries[2];
     sqlx::query(
         "UPDATE series SET anilist_id = ?, title_romaji = ?, title_english = ?, format = 'TV', \
-         status = 'FINISHED', episodes = 12, cumulative_prior_episodes = 38, \
+         status = 'FINISHED', episodes = ?, cumulative_prior_episodes = ?, \
          cumulative_offset_source = 'rule' WHERE id = ?",
     )
-    .bind(REZERO_S2_PART_2)
-    .bind(ROMAJI)
-    .bind(ENGLISH)
+    .bind(id)
+    .bind(romaji)
+    .bind(english)
+    .bind(episodes)
+    .bind(offset)
     .bind(fx.series_id)
     .execute(&fx.db)
     .await
     .unwrap();
     let mut detail = cour_tags::fixtures::detail(cour_tags::fixtures::SEPARATION);
-    detail.id = REZERO_S2_PART_2;
-    detail.title_romaji = ROMAJI.to_string();
-    detail.title_english = ENGLISH.to_string();
-    detail.episodes = Some(12);
-    let beside = [
-        (
-            108632,
-            "Re:ZERO -Starting Life in Another World- Season 2",
-            13,
-        ),
-        (
-            163134,
-            "Re:ZERO -Starting Life in Another World- Season 3",
-            16,
-        ),
-    ];
-    for (relation, (id, english, episodes)) in detail.relations.iter_mut().zip(beside) {
-        relation.id = id;
-        relation.title_romaji = english.to_string();
-        relation.title_english = english.to_string();
-        relation.episodes = Some(episodes);
+    detail.id = id;
+    detail.title_romaji = romaji.to_string();
+    detail.title_english = english.to_string();
+    detail.episodes = Some(episodes);
+    for (relation, beside) in detail.relations.iter_mut().zip([&entries[1], &entries[3]]) {
+        relation.id = beside.0;
+        relation.title_romaji = beside.1.to_string();
+        relation.title_english = beside.2.to_string();
+        relation.episodes = Some(beside.3);
+        relation.season_year = Some(beside.4);
     }
-    crate::models::metadata_cache::upsert(&fx.db, fx.series_id, REZERO_S2_PART_2, None, &detail)
+    crate::models::metadata_cache::upsert(&fx.db, fx.series_id, id, None, &detail)
         .await
         .unwrap();
-    anibridge::seed_tvdb_placements_for_tests(&[(REZERO_S2_PART_2, 305089, 2, Some(13))]).await;
+    // Any one id will do for the show on TVDB.
+    let placements = entries.map(|(id, .., season, before)| (id, 900, season, Some(before)));
+    anibridge::seed_tvdb_placements_for_tests(&placements).await;
     assert_eq!(metadata_sync::apply_tag_seasons(&fx.db).await, 1);
 }
 
@@ -378,7 +495,7 @@ async fn a_season_pack_counts_from_the_seasons_start_not_the_shows() {
     .await;
     make_rezero_part_2(&fx).await;
     write_tagged_sources(&fx, &names);
-    write_library_episode(&fx, 1);
+    write_named_episode(&fx, "Re Zero 2nd Season Part 2", 1);
 
     import_offline(&fx).await;
 
@@ -422,6 +539,188 @@ async fn a_weekly_release_is_the_same_episode_by_tag_and_by_number() {
         assert_eq!(landed.len(), 1, "{title}");
         assert!(landed[0].contains("S01E02"), "{title}: {landed:?}");
     }
+}
+
+const EMBER_TITLE: &str = "[EMBER] Re:Zero kara Hajimeru Isekai Seikatsu S02E15 [Episode-40] [1080p] [HEVC WEBRip] (Re:Zero - Starting Life in Another World)";
+
+/// The files of a weekly grabbed under `title` for `claimed`, imported for
+/// Re:Zero 2nd Season Part 2 with its episodes 2 and 5 in the library:
+/// what those two and the rest of the folder hold afterwards.
+async fn import_rezero_weekly(title: &str, claimed: &[i32], file: &str) -> Vec<String> {
+    let files = [file];
+    let fx = seed_import_fixture("rezeromarked", title, claimed, false, &files).await;
+    make_rezero_part_2(&fx).await;
+    write_library_episode(&fx, 5);
+    std::fs::create_dir_all(&fx.source_dir).unwrap();
+    std::fs::write(fx.source_dir.join(file), "the download").unwrap();
+
+    import_offline(&fx).await;
+
+    landed(&fx)
+        .into_iter()
+        .zip(library_bodies(&fx))
+        .filter(|(_, body)| body != OLD_BODY)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// EMBER titles the release `S02E15` and names its file `S2 - 15`. The
+/// season, the number and the grab all say Part 2's episode 2.
+#[tokio::test]
+async fn a_weekly_whose_file_marks_the_season_its_title_tags_is_imported() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let file = "[EMBER] Re Zero kara Hajimeru Isekai Seikatsu S2 - 15.mkv";
+    // The second as a grab with no episode list: the title says it.
+    for claimed in [&[2][..], &[]] {
+        let landed = import_rezero_weekly(EMBER_TITLE, claimed, file).await;
+        assert_eq!(landed.len(), 1, "{claimed:?}: {landed:?}");
+        assert!(landed[0].contains("S01E02"), "{claimed:?}: {landed:?}");
+    }
+    // The title spelled as the file, recorded under its own number.
+    let title = "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 - 15 (1080p)";
+    let landed = import_rezero_weekly(title, &[15], file).await;
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].contains("S01E02"), "{landed:?}");
+}
+
+/// The same file for a grab of another episode, or with another season's
+/// marker, is none of the grab's.
+#[tokio::test]
+async fn a_marked_file_that_disagrees_with_the_grab_is_not_filed() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let show = "[Group] Re Zero kara Hajimeru Isekai Seikatsu";
+    let title = format!("{show} S02E15 (1080p)");
+    for (claimed, file) in [
+        (3, format!("{show} S2 - 15.mkv")),
+        (5, format!("{show} S2 - 15.mkv")),
+        (2, format!("{show} S1 - 15.mkv")),
+        (2, format!("{show} S3 - 15.mkv")),
+        (2, format!("{show} - 15.mkv")),
+    ] {
+        let landed = import_rezero_weekly(&title, &[claimed], &file).await;
+        assert!(landed.is_empty(), "{claimed} {file}: {landed:?}");
+    }
+}
+
+/// A group that counts the cour itself from 1 under the season's marker
+/// means the number as it stands.
+#[tokio::test]
+async fn a_marked_number_of_the_cours_own_stays_its_own() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let title = "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 - 04 (1080p)";
+    let landed = import_rezero_weekly(title, &[4], &format!("{title}.mkv")).await;
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].contains("S01E04"), "{landed:?}");
+}
+
+/// Season 2 with a marker for a tag (`S2 - 01` to `S2 - 25`), whole and as
+/// the second cour alone: Part 2 gets `S2 - 14` to `S2 - 25` and nothing of
+/// Part 1, and Season 3 is not added for them.
+#[tokio::test]
+async fn a_marked_season_pack_gives_the_second_cour_its_own_episodes() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for numbers in [1..=25, 14..=25] {
+        let names: Vec<String> = numbers
+            .clone()
+            .map(|n| format!("[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 - {n:02}.mkv"))
+            .collect();
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        let fx = seed_import_fixture(
+            "rezeromarkedpack",
+            "[Group] Re Zero kara Hajimeru Isekai Seikatsu Season 2 (1080p) [Batch]",
+            &(1..=12).collect::<Vec<_>>(),
+            true,
+            &files,
+        )
+        .await;
+        make_rezero_part_2(&fx).await;
+        std::fs::create_dir_all(&fx.source_dir).unwrap();
+        for name in &names {
+            std::fs::write(fx.source_dir.join(name), name).unwrap();
+        }
+        write_named_episode(&fx, "Re Zero 2nd Season Part 2", 1);
+
+        import_offline(&fx).await;
+
+        let landed = landed(&fx);
+        assert_eq!(landed.len(), 12, "{numbers:?}: {landed:?}");
+        for (at, (name, body)) in landed.iter().zip(library_bodies(&fx)).enumerate() {
+            assert!(name.contains(&format!("S01E{:02}", at + 1)), "{landed:?}");
+            assert!(
+                body.contains(&format!("S2 - {:02}", at + 14)),
+                "{name}: {body}"
+            );
+        }
+        let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+        assert_eq!(series, 1, "{numbers:?}");
+    }
+}
+
+/// The checksums SubsPlease's season 2 pack names its 24 files with.
+const MUSHOKU_SUMS: [&str; 24] = [
+    "7C54BA2D", "576FBC7E", "680BC23F", "75A7B24B", "772B3305", "029F278C", "277790BF", "BE7B7603",
+    "454DB706", "C546319C", "7CCCD375", "8ABA0304", "BC75BD85", "C3875616", "51612F15", "B6A692C1",
+    "45505CE3", "A35078BA", "F12D6A91", "D3A5B4AA", "B2823029", "F41EE5F0", "3CA40D33", "285BB84A",
+];
+
+/// SubsPlease's pack of both cours of Mushoku Tensei II, for Part 2 with its
+/// 12 episodes in the library: 12 come before it in the season as in the
+/// show, so `S2 - 01` to `S2 - 12` read as its own numbers as well. They are
+/// Part 1's and replace nothing, and Season 3 is not added for the rest.
+#[tokio::test]
+async fn a_marked_season_pack_never_replaces_the_second_cours_files_with_the_first() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names: Vec<String> = (1..)
+        .zip(MUSHOKU_SUMS)
+        .map(|(n, sum)| format!("[SubsPlease] Mushoku Tensei S2 - {n:02}v2 (480p) [{sum}].mkv"))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let fx = seed_import_fixture(
+        "mushokupack",
+        "[SubsPlease] Mushoku Tensei S2 (01-24) (480p) [Batch]",
+        &(1..=12).collect::<Vec<_>>(),
+        true,
+        &files,
+    )
+    .await;
+    make_third_entry(&fx, &MUSHOKU, 12).await;
+    std::fs::create_dir_all(&fx.source_dir).unwrap();
+    for name in &names {
+        std::fs::write(fx.source_dir.join(name), name).unwrap();
+    }
+    for episode in 1..=12 {
+        write_named_episode(
+            &fx,
+            "Mushoku Tensei II_ Isekai Ittara Honki Dasu Part 2",
+            episode,
+        );
+    }
+
+    import_offline(&fx).await;
+
+    // Part 2's own files may take their places. Which ones do is up to
+    // whether the names can be told from Part 1's.
+    let landed = landed(&fx);
+    assert_eq!(landed.len(), 12, "{landed:?}");
+    for (at, (name, body)) in landed.iter().zip(library_bodies(&fx)).enumerate() {
+        assert!(
+            body == OLD_BODY || body == names[at + 12],
+            "{name} holds {body}"
+        );
+    }
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    assert_eq!(series, 1);
 }
 
 /// A cour with no TV season on record before it (a web series, offset 0)

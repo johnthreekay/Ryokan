@@ -220,7 +220,8 @@ async fn absolute_numbering_walks_the_sequel_chain() {
     manual_import::search_and_rank(&mut g, true).await;
     assert_eq!(g.picked().map(|e| e.id), Some(101));
     let mut out = Vec::new();
-    for g in manual_import::mapping::apply_season_mapping(g).await {
+    let db = ryokan::test_support::in_memory_pool().await;
+    for g in manual_import::mapping::apply_season_mapping(&db, vec![g]).await {
         out.extend(manual_import::mapping::apply_absolute_numbering(g).await);
     }
     assert_eq!(
@@ -267,12 +268,10 @@ async fn live_search_ranks_hits_and_pick_by_id_promotes_one() {
         .and(path("/"))
         .and(body_string_contains("SEARCH_MATCH"))
         .respond_with(ResponseTemplate::new(200).set_body_json(search_response(&[
-            (7, "Bleach", "Bleach"),
-            (
-                8,
-                "Bleach: Sennen Kessen-hen",
-                "BLEACH: Thousand-Year Blood War",
-            ),
+            // Searches are cached for the whole process: no other test here
+            // may search this title.
+            (7, "Moon Town", "Moon Town"),
+            (8, "Moon Town: Second Quarter", "Moon Town: Second Quarter"),
         ])))
         .mount(&mock)
         .await;
@@ -294,7 +293,7 @@ async fn live_search_ranks_hits_and_pick_by_id_promotes_one() {
     let sid = s.id.clone();
     session::insert(&state.import_sessions, s);
 
-    let hits = manual_import::live_search(&state, &sid, 0, "Bleach")
+    let hits = manual_import::live_search(&state, &sid, 0, "Moon Town")
         .await
         .unwrap();
     assert_eq!(hits.len(), 2);
@@ -477,6 +476,105 @@ const MEDIA: &[Media] = &[
         2022,
         None,
     ),
+    (21455, "NEW GAME!", "NEW GAME!", "TV", 12, 2016, Some(98292)),
+    (98292, "NEW GAME!!", "NEW GAME!!", "TV", 12, 2017, None),
+    (6956, "WORKING!!", "Wagnaria!!", "TV", 13, 2010, Some(10521)),
+    (
+        10521,
+        "WORKING'!!",
+        "Wagnaria!!2",
+        "TV",
+        13,
+        2011,
+        Some(20819),
+    ),
+    (20819, "WORKING!!!", "Wagnaria!!3", "TV", 13, 2015, None),
+    (5680, "K-ON!", "K-ON!", "TV", 13, 2009, Some(7791)),
+    (7791, "K-ON!!", "K-ON! Season 2", "TV", 26, 2010, None),
+    (
+        136,
+        "HUNTER×HUNTER",
+        "Hunter x Hunter",
+        "TV",
+        62,
+        1999,
+        None,
+    ),
+    (
+        11061,
+        "HUNTER×HUNTER (2011)",
+        "Hunter x Hunter (2011)",
+        "TV",
+        148,
+        2011,
+        None,
+    ),
+    (120, "Fruits Basket", "Fruits Basket", "TV", 26, 2001, None),
+    (
+        105334,
+        "Fruits Basket: 1st Season",
+        "Fruits Basket (2019)",
+        "TV",
+        25,
+        2019,
+        None,
+    ),
+    (
+        6702,
+        "FAIRY TAIL",
+        "Fairy Tail",
+        "TV",
+        175,
+        2009,
+        Some(20626),
+    ),
+    (
+        20626,
+        "FAIRY TAIL (2014)",
+        "Fairy Tail Series 2",
+        "TV",
+        102,
+        2014,
+        None,
+    ),
+    (
+        137,
+        "HUNTER×HUNTER OVA",
+        "Hunter x Hunter: Yorknew City",
+        "OVA",
+        8,
+        2002,
+        None,
+    ),
+    (138, "HUNTER×HUNTER: Greed Island", "", "OVA", 8, 2003, None),
+    (269, "BLEACH", "Bleach", "TV", 366, 2004, None),
+    (
+        2889,
+        "BLEACH: The DiamondDust Rebellion - Mou Hitotsu no Hyourinmaru",
+        "Bleach the Movie: The DiamondDust Rebellion",
+        "MOVIE",
+        1,
+        2007,
+        None,
+    ),
+    (
+        116674,
+        "BLEACH: Sennen Kessen-hen",
+        "BLEACH: Thousand-Year Blood War",
+        "TV",
+        13,
+        2022,
+        Some(159322),
+    ),
+    (
+        159322,
+        "BLEACH: Sennen Kessen-hen - Ketsubetsu-tan",
+        "BLEACH: Thousand-Year Blood War - The Separation",
+        "TV",
+        13,
+        2023,
+        None,
+    ),
     (
         235,
         "Meitantei Conan",
@@ -494,6 +592,15 @@ const MEDIA: &[Media] = &[
         1,
         2002,
         None,
+    ),
+    (
+        101921,
+        "Kaguya-sama wa Kokurasetai: Tensai-tachi no Renai Zunousen",
+        "Kaguya-sama: Love is War",
+        "TV",
+        12,
+        2019,
+        Some(112641),
     ),
     (
         112641,
@@ -683,6 +790,234 @@ const MEDIA: &[Media] = &[
         2027,
         None,
     ),
+    (
+        103572,
+        "Go-toubun no Hanayome",
+        "The Quintessential Quintuplets",
+        "TV",
+        12,
+        2019,
+        Some(109261),
+    ),
+    (
+        109261,
+        "Go-toubun no Hanayome ∬",
+        "The Quintessential Quintuplets 2",
+        "TV",
+        12,
+        2021,
+        None,
+    ),
+    (
+        20657,
+        "Saenai Heroine no Sodatekata",
+        "Saekano: How to Raise a Boring Girlfriend",
+        "TV",
+        13,
+        2015,
+        Some(21180),
+    ),
+    (
+        21180,
+        "Saenai Heroine no Sodatekata ♭",
+        "Saekano: How to Raise a Boring Girlfriend ♭",
+        "TV",
+        11,
+        2017,
+        None,
+    ),
+    (
+        14713,
+        "Kamisama Hajimemashita",
+        "Kamisama Kiss",
+        "TV",
+        13,
+        2012,
+        Some(20801),
+    ),
+    (
+        20801,
+        "Kamisama Hajimemashita◎",
+        "Kamisama Kiss◎",
+        "TV",
+        12,
+        2015,
+        None,
+    ),
+    (
+        8675,
+        "Seitokai Yakuindomo",
+        "Seitokai Yakuindomo",
+        "TV",
+        13,
+        2010,
+        Some(20448),
+    ),
+    (
+        20448,
+        "Seitokai Yakuindomo＊",
+        "Seitokai Yakuindomo Season 2",
+        "TV",
+        13,
+        2014,
+        None,
+    ),
+    (
+        20843,
+        "SHOW BY ROCK!!",
+        "Show By Rock!!",
+        "TV",
+        12,
+        2015,
+        Some(21476),
+    ),
+    (
+        21476,
+        "SHOW BY ROCK!!#",
+        "Show By Rock!!#",
+        "TV",
+        12,
+        2016,
+        None,
+    ),
+    (20, "NARUTO", "Naruto", "TV", 220, 2002, Some(1735)),
+    (
+        1735,
+        "NARUTO: Shippuuden",
+        "Naruto: Shippuden",
+        "TV",
+        500,
+        2007,
+        None,
+    ),
+    (
+        4437,
+        "NARUTO: Shippuuden - Kizuna",
+        "Naruto Shippuden the Movie: Bonds",
+        "MOVIE",
+        1,
+        2008,
+        None,
+    ),
+    (
+        10589,
+        "NARUTO: Blood Prison",
+        "Naruto Shippuden the Movie: Blood Prison",
+        "MOVIE",
+        1,
+        2011,
+        None,
+    ),
+    (10075, "NARUTO×UT", "", "OVA", 1, 2011, None),
+    (155348, "ROAD OF NARUTO", "", "SPECIAL", 1, 2022, None),
+    (
+        530,
+        "Bishoujo Senshi Sailor Moon",
+        "Sailor Moon",
+        "TV",
+        46,
+        1992,
+        Some(740),
+    ),
+    (
+        740,
+        "Bishoujo Senshi Sailor Moon R",
+        "Sailor Moon R",
+        "TV",
+        43,
+        1993,
+        None,
+    ),
+    (
+        14751,
+        "Bishoujo Senshi Sailor Moon: Crystal",
+        "Pretty Guardian Sailor Moon Crystal: Seasons 1-2",
+        "ONA",
+        26,
+        2014,
+        None,
+    ),
+    (
+        103712,
+        "Bishoujo Senshi Sailor Moon: Eternal - Kouhen",
+        "Pretty Guardian Sailor Moon Eternal The Movie Part 2",
+        "MOVIE",
+        1,
+        2021,
+        None,
+    ),
+    (
+        160850,
+        "Bishoujo Senshi Sailor Moon: Cosmos - Kouhen",
+        "Pretty Guardian Sailor Moon Cosmos The Movie: Part 2",
+        "MOVIE",
+        1,
+        2023,
+        None,
+    ),
+    (
+        150672,
+        "[Oshi no Ko]",
+        "OSHI NO KO",
+        "TV",
+        11,
+        2023,
+        Some(166531),
+    ),
+    (
+        166531,
+        "[Oshi no Ko] 2nd Season",
+        "OSHI NO KO Season 2",
+        "TV",
+        13,
+        2024,
+        Some(182587),
+    ),
+    (
+        182587,
+        "[Oshi no Ko] 3rd Season",
+        "OSHI NO KO Season 3",
+        "TV",
+        11,
+        2026,
+        Some(209827),
+    ),
+    (
+        209827,
+        "[Oshi no Ko] Final Season",
+        "",
+        "TV",
+        12,
+        2027,
+        None,
+    ),
+    (
+        152005,
+        "Kyokou Suiri Mini Anime Season 2",
+        "",
+        "ONA",
+        16,
+        2022,
+        None,
+    ),
+    (
+        145728,
+        "Ookami to Koushinryou: MERCHANT MEETS THE WISE WOLF",
+        "Spice and Wolf: MERCHANT MEETS THE WISE WOLF",
+        "TV",
+        25,
+        2024,
+        None,
+    ),
+    (
+        170892,
+        "Jibaku Shounen Hanako-kun 2",
+        "Toilet-bound Hanako-kun Season 2",
+        "TV",
+        12,
+        2025,
+        None,
+    ),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -726,6 +1061,7 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("Re Zero kara Hajimeru Break Time", &[21780]),
     ("Tensei shitara Slime Datta Ken - Coleus no Yume", &[161802]),
     ("Kaguya-sama wa Kokurasetai - Otona e no Kaidan", &[194884]),
+    ("kaguya-sama love is war", &[101921, 112641]),
     ("kaguya-sama love is war season 2", &[112641]),
     ("Reincarnated as a Sword season 2", &[159042]),
     ("Tensei Shitara Ken Deshita season 2", &[159042]),
@@ -738,6 +1074,47 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("Duel Masters", &[1685, 101425, 113242]),
     ("The Ultraman", &[100663, 3444]),
     ("Gatchaman", &[3154, 2389]),
+    ("New Game!", &[21455, 98292]),
+    ("New Game!!", &[98292, 21455]),
+    ("Working!!", &[6956, 20819, 10521]),
+    ("Working'!!", &[10521, 20819, 6956]),
+    ("Working!!!", &[20819, 6956, 10521]),
+    ("K-On!", &[5680, 7791]),
+    ("K-On!!", &[7791, 5680]),
+    ("Hunter x Hunter", &[136, 11061, 138, 137]),
+    ("Fruits Basket", &[120, 105334]),
+    ("Hunter x Hunter season 2", &[138]),
+    ("FAIRY TAIL", &[6702, 20626]),
+    ("Fairy Tail season 2", &[20626]),
+    ("Bleach", &[269, 116674, 159322, 2889]),
+    ("Bleach season 2", &[2889, 159322]),
+    ("Go-toubun no Hanayome", &[103572, 109261]),
+    ("Go-toubun no Hanayome ∬", &[109261, 103572]),
+    ("Saenai Heroine no Sodatekata", &[20657, 21180]),
+    ("Saenai Heroine no Sodatekata ♭", &[21180, 20657]),
+    ("Kamisama Hajimemashita", &[14713, 20801]),
+    ("Kamisama Hajimemashita◎", &[20801, 14713]),
+    ("Seitokai Yakuindomo", &[8675, 20448]),
+    ("Seitokai Yakuindomo*", &[8675, 20448]),
+    ("Seitokai Yakuindomo＊", &[8675, 20448]),
+    ("SHOW BY ROCK!!", &[20843, 21476]),
+    ("SHOW BY ROCK!!#", &[20843, 21476]),
+    ("Naruto", &[20, 10075, 155348, 1735]),
+    ("Naruto season 5", &[4437, 10589]),
+    ("Sailor Moon", &[530, 740, 14751]),
+    ("Sailor Moon season 2", &[103712, 160850, 14751]),
+    ("Oshi No Ko", &[150672, 166531, 209827, 182587]),
+    ("Oshi No Ko Season 2", &[166531]),
+    ("Oshi No Ko Season 3", &[182587]),
+    ("Oshi No Ko Final Season", &[209827]),
+    // A season alone finds whichever show lists one first.
+    ("Season 2", &[108632]),
+    ("Final Season", &[108632]),
+    // Nor does the folder shows are kept in say which one it is.
+    ("anime Season 2", &[152005]),
+    ("Shounen Season 2", &[170892]),
+    ("Shounen", &[170892]),
+    ("Spice and Wolf", &[145728]),
 ];
 
 fn media_json(m: &Media) -> serde_json::Value {
@@ -875,6 +1252,75 @@ async fn start_franchises() -> MockServer {
         (46392, 1, 1, 26, 1685, 1),
         (46392, 4, 1, 25, 10526, 1),
         (80795, 1, 1, 13, 100663, 1),
+        (67012, 1, 1, 12, 21455, 1),
+        (67012, 2, 1, 12, 98292, 1),
+        (46153, 1, 1, 13, 6956, 1),
+        (46153, 2, 1, 13, 10521, 1),
+        (46153, 3, 1, 13, 20819, 1),
+        (45952, 1, 1, 62, 136, 1),
+        (45952, 2, 1, 8, 137, 1),
+        (45952, 3, 1, 8, 138, 1),
+        (46298, 1, 1, 62, 11061, 1),
+        (46298, 2, 63, 136, 11061, 63),
+        (36941, 1, 1, 26, 120, 1),
+        (85991, 1, 1, 25, 105334, 1),
+        (46261, 1, 1, 48, 6702, 1),
+        (30984, 1, 1, 366, 269, 1),
+        (30984, 2, 1, 13, 116674, 1),
+        (30984, 2, 14, 26, 159322, 1),
+        (83121, 1, 1, 12, 101921, 1),
+        (83121, 2, 1, 12, 112641, 1),
+        (36697, 1, 1, 13, 8675, 1),
+        (36697, 2, 1, 13, 20448, 1),
+        (65036, 1, 1, 12, 20843, 1),
+        (65036, 2, 1, 12, 21476, 1),
+        (46260, 1, 1, 52, 20, 1),
+        (46260, 2, 53, 104, 20, 53),
+        (31910, 1, 1, 32, 1735, 1),
+        (31910, 5, 1, 24, 1735, 89),
+        (3570, 1, 1, 46, 530, 1),
+        (3570, 2, 1, 43, 740, 1),
+        (61339, 1, 1, 14, 14751, 1),
+        (203737, 1, 1, 11, 150672, 1),
+        (203737, 1, 12, 24, 166531, 1),
+        (203737, 1, 25, 35, 182587, 1),
+    ])
+    .await;
+    // The same shows by TVDB's seasons.
+    anibridge::add_tvdb_episode_spans_for_tests(&[
+        (309532, 1, 1, 12, 21455, 1),
+        (309532, 2, 1, 12, 98292, 1),
+        (79076, 1, 1, 62, 136, 1),
+        (79076, 2, 1, 8, 137, 1),
+        (79076, 3, 1, 8, 138, 1),
+        (252322, 1, 1, 58, 11061, 1),
+        (252322, 2, 1, 78, 11061, 59),
+        (114801, 1, 1, 48, 6702, 1),
+        (114801, 2, 1, 48, 6702, 49),
+        (114801, 5, 1, 51, 20626, 1),
+        (74796, 0, 4, 4, 2889, 1),
+        (74796, 1, 1, 20, 269, 1),
+        (74796, 2, 1, 21, 269, 21),
+        (74796, 17, 1, 13, 116674, 1),
+        (74796, 17, 14, 26, 159322, 1),
+        (354198, 1, 1, 12, 101921, 1),
+        (354198, 2, 1, 12, 112641, 1),
+        (173271, 1, 1, 13, 8675, 1),
+        (173271, 2, 1, 13, 20448, 1),
+        (291726, 1, 1, 12, 20843, 1),
+        (291726, 2, 1, 12, 21476, 1),
+        (78857, 1, 1, 35, 20, 1),
+        (78857, 5, 1, 41, 20, 180),
+        (79824, 0, 2, 2, 4437, 1),
+        (79824, 0, 7, 7, 10589, 1),
+        (79824, 1, 1, 32, 1735, 1),
+        (79824, 5, 1, 24, 1735, 89),
+        (78500, 1, 1, 46, 530, 1),
+        (78500, 2, 1, 43, 740, 1),
+        (275039, 0, 3, 3, 103712, 1),
+        (275039, 0, 5, 5, 160850, 1),
+        (275039, 1, 1, 14, 14751, 1),
+        (275039, 2, 1, 12, 14751, 15),
     ])
     .await;
     mock
@@ -896,7 +1342,7 @@ async fn assert_proposed(expected: &[(&str, i64, i32)]) {
     }
 }
 
-// Three tests, not one: the AniList client spaces its requests, and nextest
+// Several tests, not one: the AniList client spaces its requests, and nextest
 // runs these side by side.
 
 /// One series folder per AniList entry, every file `S01`: Ryokan's own
@@ -1114,25 +1560,19 @@ async fn a_season_s_absolute_numbers_are_read_under_its_own_folder() {
         ])
         .await;
     }
-    // Numbers of the season's own, past its end, and in a tag.
-    assert_proposed(&[
-        (
-            "Kusuriya no Hitorigoto/Season 03/[Group] Kusuriya no Hitorigoto - 05 [1080p].mkv",
-            195516,
-            5,
-        ),
-        (
-            "Kusuriya no Hitorigoto/Season 03/[Other] Kusuriya no Hitorigoto - 61 [1080p].mkv",
-            195516,
-            61,
-        ),
-        (
-            "Kusuriya no Hitorigoto/Season 03/Kusuriya no Hitorigoto - S03E55 [1080p].mkv",
-            195516,
-            55,
-        ),
-    ])
-    .await;
+    // A number of the season's own.
+    let own = "Kusuriya no Hitorigoto/Season 03/[Group] Kusuriya no Hitorigoto - 05 [1080p].mkv";
+    assert_proposed(&[(own, 195516, 5)]).await;
+    // Past its end, and in a tag. The season has no such episodes, so the
+    // row is one to check.
+    let past = [
+        "Kusuriya no Hitorigoto/Season 03/[Other] Kusuriya no Hitorigoto - 61 [1080p].mkv",
+        "Kusuriya no Hitorigoto/Season 03/Kusuriya no Hitorigoto - S03E55 [1080p].mkv",
+    ];
+    assert_eq!(
+        proposed(&past).await,
+        [(195516, Some(61), true), (195516, Some(55), true)]
+    );
     stop_franchises().await;
 }
 
@@ -1224,8 +1664,7 @@ async fn an_unknown_sequel_s_offset_is_walked_from_anilist() {
     .unwrap();
     g.pick = Some(0);
     let mut read = Vec::new();
-    for g in apply_season_mapping(g).await {
-        let g = apply_season_offset(&db, g).await;
+    for g in apply_season_mapping(&db, vec![g]).await {
         read.extend(g.files.iter().map(|f| (f.episode, f.selected)));
     }
     assert_eq!(read, [(Some(3), true), (Some(5), true), (Some(45), false)]);
@@ -1262,8 +1701,9 @@ async fn a_season_one_stays_with_the_show_it_names() {
     stop_franchises().await;
 }
 
-/// `Duel Masters` and `Duel Masters!` are one name, so a season only the
-/// first has may be either's.
+/// `Duel Masters` and `Duel Masters!` are one name but for its mark, and
+/// only the first is known to have a season 4. The file stays with the show
+/// it names, for a person to look at.
 #[tokio::test]
 async fn a_season_of_a_namesake_is_flagged_and_unticked() {
     let _gate = ENV_LOCK.lock().await;
@@ -1276,8 +1716,8 @@ async fn a_season_of_a_namesake_is_flagged_and_unticked() {
     let [g] = &groups[..] else {
         panic!("{} groups", groups.len())
     };
-    assert_eq!(g.picked().map(|e| e.id), Some(10526));
-    assert!(g.low_confidence && g.skipped);
+    assert_eq!(g.picked().map(|e| e.id), Some(101425));
+    assert!(g.low_confidence && g.skipped, "{:?}", g.mapping_note);
 }
 
 /// A web series' `Season 00` numbers its specials: `S00E16` is no episode
@@ -1412,6 +1852,443 @@ async fn a_specials_folder_nobody_can_look_up_holds_specials() {
     anilist::reset_state_for_tests();
 }
 
+/// Seasons whose names differ by punctuation alone, one folder a season
+/// with every file numbered from 1: each season is its own series.
+#[tokio::test]
+async fn seasons_named_apart_by_punctuation_are_matched_apart() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "New Game!/[AV1ARY] New Game! - 01 (BD 1080p AV1 Opus).mkv",
+            21455,
+            1,
+        ),
+        (
+            "New Game!/[AV1ARY] New Game! - 12 (BD 1080p AV1 Opus).mkv",
+            21455,
+            12,
+        ),
+        (
+            "New Game!!/[AV1ARY] New Game!! - 01 (BD 1080p AV1 Opus).mkv",
+            98292,
+            1,
+        ),
+        (
+            "New Game!!/[AV1ARY] New Game!! - 12 (BD 1080p AV1 Opus).mkv",
+            98292,
+            12,
+        ),
+        (
+            "Working!!/[DB]Working!!_-_01_(10bit_BD1080p_x265).mkv",
+            6956,
+            1,
+        ),
+        (
+            "Working'!!/[DB]Working'!!_-_01_(10bit_BD1080p_x265).mkv",
+            10521,
+            1,
+        ),
+        (
+            "Working!!!/[DB]Working!!!_-_01_(10bit_BD1080p_x265).mkv",
+            20819,
+            1,
+        ),
+    ])
+    .await;
+
+    // AniList's English name for the second one is `K-ON! Season 2`. (Both
+    // are flagged: no word of the name is long enough to vouch for it.)
+    let got = proposed(&[
+        "K-On!/K-On!_Ep01.mkv",
+        "K-On!!/K-On!!_Ep01.mkv",
+        "K-On!!/K-On!!_Ep26.mkv",
+    ])
+    .await;
+    let got: Vec<_> = got.iter().map(|(id, ep, _)| (*id, *ep)).collect();
+    assert_eq!(
+        got,
+        [(5680, Some(1)), (7791, Some(1)), (7791, Some(26))],
+        "K-On! and K-On!!"
+    );
+
+    // Ryokan's own library of the same two. TMDB's season 1 is the first
+    // entry's, and the punctuation says these files are not.
+    assert_proposed(&[
+        (
+            "NEW GAME!/Season 01/NEW GAME! - S01E01 - Episode 1.mkv",
+            21455,
+            1,
+        ),
+        (
+            "NEW GAME!!/Season 01/NEW GAME!! - S01E01 - Episode 1.mkv",
+            98292,
+            1,
+        ),
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// Any other symbol that closes a season's name does the same, here in
+/// Ryokan's own names.
+#[tokio::test]
+async fn seasons_named_apart_by_any_symbol_are_matched_apart() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "Go-toubun no Hanayome/Season 01/Go-toubun no Hanayome - S01E01 - Episode 1.mkv",
+            103572,
+            1,
+        ),
+        (
+            "Go-toubun no Hanayome ∬/Season 01/Go-toubun no Hanayome ∬ - S01E01 - Episode 1.mkv",
+            109261,
+            1,
+        ),
+        (
+            "Saenai Heroine no Sodatekata/Season 01/Saenai Heroine no Sodatekata - S01E01 - Episode 1.mkv",
+            20657,
+            1,
+        ),
+        (
+            "Saenai Heroine no Sodatekata ♭/Season 01/Saenai Heroine no Sodatekata ♭ - S01E01 - Episode 1.mkv",
+            21180,
+            1,
+        ),
+        (
+            "Kamisama Hajimemashita/Season 01/Kamisama Hajimemashita - S01E01 - Episode 1.mkv",
+            14713,
+            1,
+        ),
+        (
+            "Kamisama Hajimemashita◎/Season 01/Kamisama Hajimemashita◎ - S01E01 - Episode 1.mkv",
+            20801,
+            1,
+        ),
+        (
+            "SHOW BY ROCK!!/Season 01/SHOW BY ROCK!! - S01E01 - Episode 1.mkv",
+            20843,
+            1,
+        ),
+        (
+            "SHOW BY ROCK!!#/Season 01/SHOW BY ROCK!!# - S01E01 - Episode 1.mkv",
+            21476,
+            1,
+        ),
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// The same in release names: two loose files, and a second season alone.
+#[tokio::test]
+async fn a_symbol_in_a_release_name_tells_its_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        ("Seitokai Yakuindomo - 02.mkv", 8675, 2),
+        ("Seitokai Yakuindomo＊ - 02.mkv", 20448, 2),
+    ])
+    .await;
+    for (path, id) in [
+        (
+            "[LowPower-Raws] Saenai Heroine no Sodatekata ♭ (BD 720P x264 10bit AAC)/01.mkv",
+            21180,
+        ),
+        (
+            "Kamisama Hajimemashita◎[BD][Rhythm]/Kamisama Hajimemashita - 01.mkv",
+            20801,
+        ),
+        (
+            "[DeadFish] Seitokai Yakuindomo* - 01 [BD][720p][AAC].mp4",
+            20448,
+        ),
+    ] {
+        assert_proposed(&[(path, id, 1)]).await;
+    }
+    stop_franchises().await;
+}
+
+/// Shows of one title that only the year tells apart, each its own series.
+#[tokio::test]
+async fn same_title_shows_are_matched_by_their_year() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    // Both batches as released.
+    assert_proposed(&[
+        (
+            "[Judas] Hunter x Hunter (1999) (Season 1 + OAVs + Greed Island + Final) [DVD 480p][HEVC x265 10bit][Multi-Subs] (Batch)/[Judas] Hunter x Hunter (1999) - S01E01.mkv",
+            136,
+            1,
+        ),
+        (
+            "[Judas] Hunter x Hunter (1999) (Season 1 + OAVs + Greed Island + Final) [DVD 480p][HEVC x265 10bit][Multi-Subs] (Batch)/[Judas] Hunter x Hunter (1999) - S01E12.mkv",
+            136,
+            12,
+        ),
+        (
+            "[Judas] Hunter x Hunter (2011) (Complete Series + Movies) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs] (Batch)/[Judas] Hunter x Hunter (2011) - S01E002.mkv",
+            11061,
+            2,
+        ),
+        (
+            "[Judas] Hunter x Hunter (2011) (Complete Series + Movies) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs] (Batch)/[Judas] Hunter x Hunter (2011) - S01E015.mkv",
+            11061,
+            15,
+        ),
+    ])
+    .await;
+
+    // Sonarr's layout: only the newer show has a year, and with some naming
+    // settings only on its folder.
+    assert_proposed(&[
+        (
+            "Hunter x Hunter/Season 1/Hunter x Hunter - S01E01 - DVD.mkv",
+            136,
+            1,
+        ),
+        (
+            "Hunter x Hunter (2011)/Season 1/Hunter x Hunter (2011) - S01E02 - Bluray-1080p.mkv",
+            11061,
+            2,
+        ),
+        (
+            "Fruits Basket/Season 1/Fruits Basket - S01E03 - DVD.mkv",
+            120,
+            3,
+        ),
+        (
+            "Fruits Basket (2019)/Season 1/Fruits Basket - S01E03 - Bluray-1080p.mkv",
+            105334,
+            3,
+        ),
+        // Ryokan's own library: TMDB's season 1 is the first show's.
+        (
+            "FAIRY TAIL/Season 01/FAIRY TAIL - S01E04 - Episode 4.mkv",
+            6702,
+            4,
+        ),
+        (
+            "FAIRY TAIL (2014)/Season 01/FAIRY TAIL (2014) - S01E04 - Episode 4.mkv",
+            20626,
+            4,
+        ),
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// Sonarr's seasons are TVDB's. Bleach's `S02` there is the 2004 show's
+/// second arc, where TMDB's is Thousand-Year Blood War, and `S17` is that.
+#[tokio::test]
+async fn a_sonarr_library_is_read_by_tvdbs_seasons() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "Bleach/Season 1/Bleach - S01E01 - The Day I Became a Shinigami SDTV.mkv",
+            269,
+            1,
+        ),
+        // Season 17 is TVDB's alone, so the `Season 2` beside it is too.
+        (
+            "Bleach/Season 2/Bleach - S02E01 - Enter! The World of the Shinigami SDTV.mkv",
+            269,
+            21,
+        ),
+        (
+            "Bleach/Season 17/Bleach - S17E01 - The Blood Warfare WEBDL-1080p.mkv",
+            116674,
+            1,
+        ),
+        (
+            "Bleach/Season 17/Bleach - S17E15 - WEBDL-1080p.mkv",
+            159322,
+            2,
+        ),
+        // AniList's only answer to `Hunter x Hunter season 2` is the 1999
+        // show's season 3, and that show has a season 2 as well.
+        (
+            "Hunter x Hunter (2011)/Season 2/Hunter x Hunter (2011) - S02E05 - Bluray-1080p.mkv",
+            11061,
+            63,
+        ),
+        (
+            "Hunter x Hunter/Season 2/Hunter x Hunter - S02E05 - DVD.mkv",
+            137,
+            5,
+        ),
+    ])
+    .await;
+    // Release names as they are, each alone.
+    for (path, id, ep) in [
+        (
+            "Bleach.S17E01-E26.MULTi.1080p.BluRay.x265-KAF/Bleach.S17E02.MULTi.1080p.BluRay.x265-KAF.mkv",
+            116674,
+            2,
+        ),
+        ("[Judas] Bleach - S17E06.mkv", 116674, 6),
+        // The absolute number beside the tag says whose season 2 it is.
+        (
+            "Season 02 The Entry/Bleach (2004) - S02E14 - 034 - Title.mkv",
+            269,
+            34,
+        ),
+        // The later series, which TVDB calls season 5.
+        ("[G] Fairy Tail S2 - 05 [1080p].mkv", 20626, 5),
+    ] {
+        assert_proposed(&[(path, id, ep)]).await;
+    }
+    stop_franchises().await;
+}
+
+/// AniList answers `Naruto season 5` with films of the sequel series and
+/// `Sailor Moon season 2` with ones of the remake, which have a season of
+/// that number too. The season is read from the show the title names.
+#[tokio::test]
+async fn a_later_season_is_the_named_shows_and_not_its_search_results() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let naruto = ("Naruto/Season 5/Naruto - S05E01.mkv", 20, 180);
+    let sailor_moon = ("Sailor Moon/Season 2/Sailor Moon - S02E01.mkv", 740, 1);
+    assert_proposed(&[naruto]).await;
+    assert_proposed(&[sailor_moon]).await;
+    assert_proposed(&[
+        ("Naruto/Season 1/Naruto - S01E01.mkv", 20, 1),
+        naruto,
+        ("Sailor Moon/Season 1/Sailor Moon - S01E01.mkv", 530, 1),
+        sailor_moon,
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// The same season numbers from a library that follows TMDB, and ones
+/// nothing settles.
+#[tokio::test]
+async fn an_unclear_season_is_unticked() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        ("Bleach/Season 1/Bleach - S01E150.mkv", 269, 150),
+        ("Bleach/Season 2/Bleach - S02E01.mkv", 116674, 1),
+        ("Bleach/Season 2/Bleach - S02E15.mkv", 159322, 2),
+    ])
+    .await;
+
+    let db = ryokan::test_support::in_memory_pool().await;
+    for path in [
+        // Either site's season 2.
+        "Bleach/Season 2/Bleach - S02E01.mkv",
+        // A season neither site has: it is not the 2004 show's episode 1.
+        "Bleach/Season 18/Bleach - S18E01.mkv",
+        // Past what the mappings know of the season.
+        "Bleach/Season 17/Bleach - S17E41.mkv",
+        // Both shows of the name have a season 2, and no year says which.
+        "Hunter x Hunter/Season 2/Hunter x Hunter - S02E05 - DVD.mkv",
+    ] {
+        let (mut groups, _) = manual_import::group_files(vec![scanned(path)]);
+        manual_import::match_groups(&db, &mut groups, &|| false).await;
+        let seen: Vec<_> = groups
+            .iter()
+            .map(|g| (g.skipped, g.low_confidence))
+            .collect();
+        assert_eq!(seen, [(true, true)], "{path}");
+    }
+
+    // The folders beside it that give a year leave no show over for it.
+    let got = proposed(&[
+        "a/Hunter x Hunter (1999)/Season 2/Hunter x Hunter (1999) - S02E05.mkv",
+        "a/Hunter x Hunter (2011)/Season 2/Hunter x Hunter (2011) - S02E05.mkv",
+        "b/Hunter x Hunter/Season 2/Hunter x Hunter - S02E05.mkv",
+    ])
+    .await;
+    assert_eq!(got[0], (137, Some(5), false));
+    assert_eq!(got[1], (11061, Some(63), false));
+    assert!(got[2].2, "{got:?}");
+    stop_franchises().await;
+}
+
+/// Correcting an unclear season by hand: the files get their numbers in the
+/// entry that was picked, not the ones the season gave them.
+#[tokio::test]
+async fn an_entry_picked_for_a_season_gets_its_own_numbers() {
+    use ryokan::services::manual_import::{ImportMode, ImportSession, SessionStatus, session};
+    use ryokan::test_support::{build_test_app_state, in_memory_pool};
+
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let review = async |paths: &[&str], matched: bool| {
+        let files = paths.iter().map(|p| scanned(p)).collect();
+        let (mut groups, _) = manual_import::group_files(files);
+        if matched {
+            manual_import::match_groups(&state.db, &mut groups, &|| false).await;
+        }
+        assert_eq!(groups.len(), 1);
+        let mut s = ImportSession::new(
+            session::mint_id(),
+            PathBuf::from("/src"),
+            ImportMode::Hardlink,
+            false,
+            false,
+        );
+        s.status = SessionStatus::Ready;
+        s.groups = groups;
+        let id = s.id.clone();
+        session::insert(&state.import_sessions, s);
+        id
+    };
+    let row = |id: &str| {
+        let g = session::get(&state.import_sessions, id).unwrap().groups[0].clone();
+        let episodes: Vec<_> = g.files.iter().filter_map(|f| f.episode).collect();
+        (g.picked().map(|e| e.id), episodes, g.skipped)
+    };
+
+    let id = review(&["Bleach/Season 2/Bleach - S02E01.mkv"], true).await;
+    assert_eq!(row(&id), (Some(116674), vec![1], true));
+    manual_import::live_search(&state, &id, 0, "Bleach")
+        .await
+        .unwrap();
+    manual_import::pick_by_id(&state, &id, 0, 269)
+        .await
+        .unwrap();
+    assert_eq!(row(&id), (Some(269), vec![21], false), "TVDB's season 2");
+    manual_import::pick_by_id(&state, &id, 0, 116674)
+        .await
+        .unwrap();
+    assert_eq!(row(&id), (Some(116674), vec![1], false), "TMDB's");
+    manual_import::research_group(&state, &id, 0, "Bleach")
+        .await
+        .unwrap();
+    assert_eq!(row(&id), (Some(269), vec![21], false), "a typed title");
+
+    // An entry that has only some of the files stays unticked.
+    let both = [
+        "Bleach/Season 17/Bleach - S17E01.mkv",
+        "Bleach/Season 17/Bleach - S17E15.mkv",
+    ];
+    let id = review(&both, false).await;
+    manual_import::live_search(&state, &id, 0, "Bleach")
+        .await
+        .unwrap();
+    manual_import::pick_by_id(&state, &id, 0, 116674)
+        .await
+        .unwrap();
+    assert_eq!(row(&id), (Some(116674), vec![1, 15], true));
+    stop_franchises().await;
+}
+
 mod imports {
     use super::*;
     use ryokan::AppState;
@@ -1474,7 +2351,11 @@ mod imports {
 
     /// Scan `l.src`, as the wizard does, up to the review.
     async fn scan(l: &Library, mode: ImportMode) -> String {
-        let s = ImportSession::new(session::mint_id(), l.src.clone(), mode, false, false);
+        scan_with(l, mode, false).await
+    }
+
+    async fn scan_with(l: &Library, mode: ImportMode, hidden: bool) -> String {
+        let s = ImportSession::new(session::mint_id(), l.src.clone(), mode, false, hidden);
         let id = s.id.clone();
         manual_import::start_preview(&l.state, s).await;
         for _ in 0..600 {
@@ -1623,11 +2504,76 @@ mod imports {
         assert_eq!(completed(&l, 137667).await, [12]);
 
         l.src = show.join("Season 00");
-        std::fs::remove_dir_all(&l.media).unwrap();
-        std::fs::create_dir_all(&l.media).unwrap();
+        // Emptied, not made again: another folder in its place would be an
+        // unmounted share's.
+        for show in std::fs::read_dir(&l.media).unwrap().flatten() {
+            std::fs::remove_dir_all(show.path()).unwrap();
+        }
         let id = scan(&l, ImportMode::Copy).await;
         confirm(&l, id).await;
         assert_eq!(placed(&l), both[1..]);
+        stop_franchises().await;
+    }
+
+    const SKYANIME: &str = "kaguya-sama.love.is.war.s02e03.1080p.web.h264-skyanime.mkv";
+
+    /// A folder a Mac wrote to over the network, scanned with hidden files
+    /// included: beside each video is a `._` file with its whole name.
+    #[tokio::test]
+    async fn a_macs_own_files_are_no_copies_of_the_episodes() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let folder = l.src.join(".anime/Kaguya-sama Love is War");
+        put(&folder.join(SKYANIME));
+        std::fs::write(folder.join(format!("._{SKYANIME}")), vec![0u8; 4096]).unwrap();
+
+        let id = scan_with(&l, ImportMode::Move, true).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        assert_eq!(s.stats.files, 1);
+        let report = confirm(&l, id).await;
+
+        assert_eq!(report.files_written, 1, "{:?}", report.groups);
+        assert_eq!(videos(&l.media), [SKYANIME]);
+        stop_franchises().await;
+    }
+
+    /// A name in Shift-JIS, as an old archive leaves it, can't be kept in
+    /// the library. The video stays where it is, and the log names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_that_is_not_utf8_is_left_out_and_logged() {
+        use std::os::unix::ffi::OsStrExt;
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let old = b"kaguya-sama.love.is.war.s02e04.\x82\xa9\x82\xae\x82\xe2.1080p.web.mkv";
+        let old = l.src.join(std::ffi::OsStr::from_bytes(old));
+        std::fs::write(&old, "an old name").unwrap();
+        put(&l.src.join(SKYANIME));
+
+        let id = scan(&l, ImportMode::Move).await;
+        let report = confirm(&l, id).await;
+
+        assert_eq!(report.files_written, 1, "{:?}", report.groups);
+        assert_eq!(videos(&l.media), [SKYANIME]);
+        let without_a_type: Vec<_> = walkdir::WalkDir::new(&l.media)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file() && e.path().extension().is_none())
+            .map(|e| e.into_path())
+            .collect();
+        assert_eq!(without_a_type, Vec::<PathBuf>::new());
+        assert!(old.exists(), "left where it is");
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM logs WHERE level = 'warn' AND message LIKE '%not valid UTF-8'",
+        )
+        .fetch_one(&l.state.db)
+        .await
+        .unwrap();
+        assert!(detail.contains("s02e04"), "{detail}");
         stop_franchises().await;
     }
 
@@ -1796,6 +2742,40 @@ mod imports {
         unsafe {
             std::env::remove_var("JIKAN_API_BASE");
         }
+        stop_franchises().await;
+    }
+
+    /// The same for a later season that only one of the folders dates. The
+    /// cards stay apart, since a year can mean another show.
+    #[tokio::test]
+    async fn of_a_dated_and_an_undated_season_the_better_copy_is_imported() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let better = "Bleach.S17E02.MULTi.1080p.BluRay.x265-KAF.mkv";
+        let worse = "Bleach (2004) - S17E02 - Episode 2 HDTV-720p.mkv";
+        let release = "Bleach.S17E01-E26.MULTi.1080p.BluRay.x265-KAF";
+        put(&l.src.join(release).join(better));
+        put(&l.src.join("Bleach (2004)/Season 17").join(worse));
+
+        let id = scan(&l, ImportMode::Move).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        let cards: Vec<_> = s
+            .groups
+            .iter()
+            .map(|g| (g.picked().map(|e| e.id), g.skipped))
+            .collect();
+        assert_eq!(cards, [(Some(116674), false), (Some(116674), false)]);
+        let report = confirm(&l, id).await;
+
+        assert_eq!(
+            (report.files_written, report.files_replaced),
+            (1, 0),
+            "{report:?}"
+        );
+        assert_eq!(videos(&l.media), [better]);
+        assert_eq!(videos(&l.src), [worse]);
         stop_franchises().await;
     }
 
@@ -2161,4 +3141,91 @@ async fn a_better_episode_still_replaces_the_librarys() {
     let report = lib.import(&s.id).await;
     assert_eq!(report.files_replaced, 1);
     assert!(!lib.held.exists());
+}
+
+/// A show whose own name is in brackets, which is where a release's group
+/// goes. Ryokan names its files with the brackets kept.
+#[tokio::test]
+async fn a_show_named_in_brackets_is_matched_by_that_name() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "[Oshi No Ko]/Season 01/[Oshi No Ko] - S01E01.mkv",
+            150672,
+            1,
+        ),
+        (
+            "[Oshi No Ko] Season 2/Season 01/[Oshi No Ko] Season 2 - S01E01.mkv",
+            166531,
+            1,
+        ),
+        // No show in the file name: the series folder has it.
+        ("[Oshi No Ko] Season 2/Season 01/S01E02.mkv", 166531, 2),
+        (
+            "[Oshi No Ko] Season 3/Season 01/[Oshi No Ko] Season 3 - S01E11.mkv",
+            182587,
+            11,
+        ),
+        (
+            "[Oshi no Ko] Final Season/Season 01/[Oshi no Ko] Final Season - S01E01.mkv",
+            209827,
+            1,
+        ),
+    ])
+    .await;
+
+    // Nothing says which show this is, so nothing is searched.
+    let (groups, unmatched) = manual_import::group_files(vec![
+        scanned("Season 2 - S01E01.mkv"),
+        scanned("Final Season/01.mkv"),
+        scanned("Plex/Anime/[Oshi No Ko] Season 2/S01E05.mkv"),
+    ]);
+    assert!(groups.is_empty(), "{groups:?}");
+    assert_eq!(unmatched.len(), 3);
+    stop_franchises().await;
+}
+
+/// The same show scanned from above the folder it is kept in, which is no
+/// show, whatever it is called.
+#[tokio::test]
+async fn the_folder_shows_are_kept_in_is_not_the_show() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "data/media/anime/[Oshi No Ko]/Season 01/S01E05.mkv",
+            150672,
+            5,
+        ),
+        (
+            "data/media/anime/[Oshi No Ko] Season 2/Season 01/S01E05.mkv",
+            166531,
+            5,
+        ),
+        (
+            "Shounen/[Oshi No Ko] Season 2/Season 01/S01E06.mkv",
+            166531,
+            6,
+        ),
+        ("Shounen/[Oshi No Ko] Season 2 - S01E07.mkv", 166531, 7),
+    ])
+    .await;
+    // Either could be the show here. The folder is proposed, to check.
+    for (path, id) in [
+        ("Shounen/[Oshi No Ko]/Season 01/S01E05.mkv", 170892),
+        ("Spice and Wolf/[Group] - S01E05.mkv", 145728),
+    ] {
+        assert_eq!(proposed(&[path]).await, [(id, Some(5), true)], "{path}");
+    }
+    // A file that has the folder's name settles it.
+    let got = proposed(&[
+        "Spice and Wolf/[Group] - S01E05.mkv",
+        "Spice and Wolf/[Group] Spice and Wolf - S01E06.mkv",
+    ])
+    .await;
+    assert_eq!(got, [(145728, Some(5), false), (145728, Some(6), false)]);
+    stop_franchises().await;
 }

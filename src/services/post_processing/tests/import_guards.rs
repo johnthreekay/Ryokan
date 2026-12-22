@@ -26,9 +26,10 @@ use super::run_once::{
 pub(super) struct ScriptedClient {
     items: Mutex<Vec<DownloadItem>>,
     files: HashMap<String, Vec<DownloadFile>>,
-    deleted: Mutex<Vec<String>>,
+    /// Each delete it was asked for, and whether the files go too.
+    deletes: Mutex<Vec<(String, bool)>>,
     lists: Mutex<u32>,
-    protocol: &'static str,
+    pub(super) protocol: &'static str,
     db: Option<sqlx::SqlitePool>,
     /// Run after the first `list_scoped` has its answer.
     after_first_list: Option<String>,
@@ -56,7 +57,7 @@ impl ScriptedClient {
         Self {
             items: Mutex::new(items),
             files: HashMap::new(),
-            deleted: Mutex::new(Vec::new()),
+            deletes: Mutex::new(Vec::new()),
             lists: Mutex::new(0),
             protocol: "torrent",
             db: None,
@@ -69,11 +70,12 @@ impl ScriptedClient {
         }
     }
 
-    pub(super) fn with_files(mut self, hash: &str, names: &[&str]) -> Self {
-        self.files.insert(
-            hash.to_string(),
-            names.iter().map(|name| done_file(name)).collect(),
-        );
+    pub(super) fn with_files(self, hash: &str, names: &[&str]) -> Self {
+        self.with_file_list(hash, names.iter().map(|name| done_file(name)).collect())
+    }
+
+    pub(super) fn with_file_list(mut self, hash: &str, files: Vec<DownloadFile>) -> Self {
+        self.files.insert(hash.to_string(), files);
         self
     }
 
@@ -95,7 +97,11 @@ impl ScriptedClient {
     }
 
     pub(super) fn deleted(&self) -> Vec<String> {
-        self.deleted.lock().unwrap().clone()
+        self.deletes().into_iter().map(|(hash, _)| hash).collect()
+    }
+
+    pub(super) fn deletes(&self) -> Vec<(String, bool)> {
+        self.deletes.lock().unwrap().clone()
     }
 
     async fn run(&self, sql: &Option<String>) {
@@ -161,8 +167,11 @@ impl DownloadClient for ScriptedClient {
     async fn resume(&self, _hash: &str) -> Result<(), String> {
         Ok(())
     }
-    async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
-        self.deleted.lock().unwrap().push(hash.to_string());
+    async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+        self.deletes
+            .lock()
+            .unwrap()
+            .push((hash.to_string(), delete_files));
         let held = self.hold_first_delete.lock().unwrap().take();
         if let Some(held) = held {
             held.asked.notify_one();
@@ -862,6 +871,70 @@ async fn a_usenet_job_with_no_file_list_is_imported_from_its_folder() {
     assert_eq!(landed(&fx).len(), 1);
 }
 
+/// A usenet post titled with its file's name (`<name>.mkv`). SABnzbd names
+/// the job folder after the title and, for a job of one file, reports that
+/// file, so folder and file have one name. The episode is imported from the
+/// job's folder, and the job beside it keeps its own.
+#[tokio::test]
+async fn a_usenet_job_titled_with_its_file_name_is_imported() {
+    use crate::services::download_client::sabnzbd::SabClient;
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let hash = "SABnzbd_nzo_mkv";
+    let title = "[G] Show Title - 02 (1080p) [A0B0C00B].mkv";
+    let neighbor = "[G] Show Title - 03 (1080p) [A0B0C00C].mkv";
+    let fx = seed_import_fixture(hash, title, &[2], false, &[]).await;
+    // The fixture's download folder is SABnzbd's complete folder.
+    for job in [title, neighbor] {
+        std::fs::create_dir_all(fx.source_dir.join(job)).unwrap();
+        write_sources(&fx, &[&format!("{job}/{job}")]);
+    }
+
+    let sab = MockServer::start().await;
+    let answers = [
+        (
+            "queue",
+            serde_json::json!({"status": false, "queue": {"slots": []}}),
+        ),
+        (
+            "history",
+            serde_json::json!({"status": true, "history": {"slots": [{
+                "nzo_id": hash,
+                "name": title,
+                "category": "anime",
+                "status": "Completed",
+                "storage": fx.source_dir.join(title).join(title),
+                "bytes": 13,
+            }]}}),
+        ),
+        ("get_files", serde_json::json!({"files": []})),
+    ];
+    for (mode, body) in answers {
+        Mock::given(method("GET"))
+            .and(query_param("mode", mode))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&sab)
+            .await;
+    }
+    let client = SabClient::new(&sab.uri(), "", "key", "anime");
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(landed(&fx), vec!["Show Title - S01E02.mkv".to_string()]);
+    assert!(
+        !fx.source_dir.join(title).exists(),
+        "the finished job's folder is cleaned up"
+    );
+    assert!(
+        fx.source_dir.join(neighbor).join(neighbor).is_file(),
+        "another job's download was touched"
+    );
+}
+
 /// A SABnzbd job saved in the complete folder every job shares: other
 /// jobs' videos are strangers, not files left behind, so the import is
 /// whole and the job is removed.
@@ -1024,7 +1097,10 @@ const WEB_480_TITLE: &str = "[New] Show Title - 01 (480p WEB-DL)";
 /// The fixture's download is a 480p web release of episode 1, and the
 /// library already holds a BluRay 1080p file for it, tagged as its own
 /// import left it. `automatic` says who chose the 480p release.
-async fn worse_release_over_a_better_file(hash: &str, automatic: bool) -> (ImportFixture, i64) {
+pub(super) async fn worse_release_over_a_better_file(
+    hash: &str,
+    automatic: bool,
+) -> (ImportFixture, i64) {
     let files = ["[New] Show Title - 01 (480p WEB-DL).mkv"];
     let fx = seed_import_fixture(hash, WEB_480_TITLE, &[1], false, &files).await;
     write_sources(&fx, &files);
@@ -1111,6 +1187,53 @@ async fn an_automatic_grab_does_not_replace_a_better_file() {
     .await
     .unwrap();
     assert_eq!(warned, 1);
+}
+
+/// A file can turn up on disk after the grab was decided, so the import too
+/// keeps a web release off a BluRay whose name does not say what it is.
+#[tokio::test]
+async fn an_automatic_web_grab_does_not_replace_a_file_of_unknown_source() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[New] Show Title - 01 [1080p CR WEB-DL AVC AAC]";
+    let files = ["[New] Show Title - 01 [1080p CR WEB-DL AVC AAC].mkv"];
+    let fx = seed_import_fixture("autounsure", title, &[1], false, &files).await;
+    write_sources(&fx, &files);
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 1);
+    // The library scan's row: the file's own name, and all its streams said.
+    let mut scanned = crate::services::source::ClassificationResult::unknown();
+    scanned.resolution = crate::services::source::Resolution::R1080p;
+    crate::models::episode_tags::record_grab(
+        &fx.db,
+        fx.series_id,
+        1,
+        &scanned,
+        "Show Title - S01E01.mkv",
+        "",
+        13,
+        false,
+    )
+    .await
+    .unwrap();
+    crate::models::episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+
+    let deleted = run_recording_deletes(&fx, "autounsure", &files).await;
+
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY], "the file stays");
+    assert_eq!(deleted, Vec::<String>::new());
+    let (state, reason, detail) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(state, "failed");
+    assert_eq!(reason, post_processing::NOT_AN_UPGRADE_REASON, "{detail:?}");
 }
 
 /// The refused grab took the episode's tag row over at grab time.
@@ -1496,6 +1619,95 @@ async fn a_worse_release_is_blocklisted_though_the_settings_changed() {
         (state.as_str(), reason.as_str()),
         ("failed", post_processing::NOT_AN_UPGRADE_REASON)
     );
+}
+
+/// One automatic grab of `new_title`, a pack or one release, for episode 1 of
+/// a show that ended years ago, whose file on disk came from `old_title`,
+/// chosen by Ryokan or by a person. The file's body after the import.
+async fn import_over(
+    hash: &str,
+    new_title: &str,
+    is_batch: bool,
+    old_title: &str,
+    old_automatic: bool,
+    specials_folder: bool,
+    page: &str,
+) -> String {
+    let files = ["Show Title - 01.mkv"];
+    let fx = seed_import_fixture(hash, new_title, &[1], is_batch, &files).await;
+    crate::models::nyaa_description_cache::upsert(&fx.db, hash, page).await;
+    write_sources(&fx, &files);
+    if specials_folder {
+        std::fs::create_dir_all(fx.media_root.path().join("Show Title/Specials")).unwrap();
+    }
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080', \
+         preferred_resolution = '1080' WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE series SET status = 'FINISHED', season_year = 2020, end_year = 2020")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    let old = seed_imported_grab(&fx, "oldfile", old_title, &[1], "hardlink").await;
+    if old_automatic {
+        grabbed_torrents::mark_automatic(&fx.db, old).await.unwrap();
+    }
+    write_library_episode(&fx, 1);
+    let quality = crate::services::source::classify_release_sync(old_title, None);
+    crate::models::episode_tags::record_grab(
+        &fx.db,
+        fx.series_id,
+        1,
+        &quality,
+        old_title,
+        "Old",
+        13,
+        false,
+    )
+    .await
+    .unwrap();
+    crate::models::episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+    crate::models::episode_tags::mark_grab_history_completed(
+        &fx.db,
+        fx.series_id,
+        1,
+        "Show Title - S01E01.mkv",
+        13,
+    )
+    .await
+    .unwrap();
+    // The new grab takes the tag row over, as at grab time.
+    fx.seed_grab_tags(new_title, &[1]).await;
+
+    run_recording_deletes(&fx, hash, &files).await;
+    library_bodies(&fx).join(" + ")
+}
+
+/// A 2160p release is no upgrade when the settings name 1080p, and the
+/// BluRay they ask for replaces a 2160p web file Ryokan chose, not one a
+/// person did.
+#[tokio::test]
+async fn an_automatic_import_keeps_to_the_resolution_the_settings_name() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const UHD: &str = "[Other] Show Title - 01 (WEB-DL 2160p)";
+    const WEB: &str = "[Old] Show Title - 01 (WEB-DL 1080p)";
+    const BD: &str = "[New] Show Title - 01 (BD 1080p)";
+    for (hash, new, old, old_automatic, kept) in [
+        ("uhdoverweb", UHD, WEB, true, OLD_BODY),
+        ("bdoverours", BD, UHD, true, "video content"),
+        ("bdovertheirs", BD, UHD, false, OLD_BODY),
+    ] {
+        let body = import_over(hash, new, false, old, old_automatic, false, "").await;
+        assert_eq!(body, kept, "{hash}");
+    }
 }
 
 /// The files of an automatic pack that are no upgrade are left out, the
@@ -2392,4 +2604,143 @@ async fn another_film_of_the_franchise_is_not_the_entrys_film() {
         ("pending".to_string(), vec![OLD_BODY.to_string()]),
         "another film replaced the entry's"
     );
+}
+
+/// An untagged pack reads as BluRay when its show ended years ago, and when
+/// the library folder holds specials. Neither says what the pack is, so it
+/// doesn't replace a 2160p file; one that says BD does, on its page too.
+#[tokio::test]
+async fn a_pack_that_does_not_say_its_source_replaces_no_2160p_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const UHD: &str = "[Old] Show Title - 01 (WEB-DL 2160p)";
+    const UNTAGGED: &str = "[New] Show Title - 01-06 [1080p AV1]";
+    const BD: &str = "[New] Show Title - 01-06 [BD 1080p AV1]";
+    const STATES: &str = "Video Source: BDMV";
+    const MENTIONS: &str = "### Main account with blu-ray encodes";
+    for (hash, pack, specials_folder, page, kept) in [
+        ("untagged", UNTAGGED, false, "", OLD_BODY),
+        ("untaggedspecials", UNTAGGED, true, "", OLD_BODY),
+        ("untaggedmention", UNTAGGED, true, MENTIONS, OLD_BODY),
+        ("untaggedpage", UNTAGGED, false, STATES, "video content"),
+        (
+            "untaggedpagespecials",
+            UNTAGGED,
+            true,
+            STATES,
+            "video content",
+        ),
+        ("bdpack", BD, false, "", "video content"),
+    ] {
+        let body = import_over(hash, pack, true, UHD, true, specials_folder, page).await;
+        assert_eq!(body, kept, "{hash}");
+    }
+}
+
+/// Episode 1 as WEB-1080p on disk, and a downloaded batch Ryokan chose
+/// itself over it: AAC files, no source in the title, `page` read by the
+/// search. The answer is the grab's state, the file bodies and the tag row.
+async fn import_unnamed_batch_with_page(
+    hash: &str,
+    page: &str,
+) -> (String, Vec<String>, (String, String, String)) {
+    const PROBE: &str = r#"{"streams":[{"codec_type":"video","codec_name":"hevc","width":1920,"height":1080,"pix_fmt":"yuv420p10le"},{"codec_type":"audio","codec_name":"aac"}]}"#;
+    let title = "[New] Show Title (01-12) [1080p][Batch]";
+    let files = ["[New] Show Title - 01 [1080p].mkv"];
+    let fx = seed_import_fixture(hash, title, &[1], true, &files).await;
+    write_sources(&fx, &files);
+    crate::models::nyaa_description_cache::upsert(&fx.db, hash, page).await;
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE series SET status = 'FINISHED', season_year = 2021, end_year = 2021 WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    let library_file = write_library_episode(&fx, 1);
+    let web_title = "[Old] Show Title - 01 [1080p WEB-DL]";
+    let web = crate::services::source::classify_release_sync(web_title, None);
+    crate::models::episode_tags::record_grab(
+        &fx.db,
+        fx.series_id,
+        1,
+        &web,
+        web_title,
+        "Old",
+        13,
+        false,
+    )
+    .await
+    .unwrap();
+    crate::models::episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+    // The cached probe stands in for ffprobe, for the download and for the
+    // file it lands as.
+    let source = fx.source_dir.join(files[0]);
+    let meta = std::fs::metadata(&source).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for path in [&source, &library_file] {
+        crate::models::media_probe_cache::upsert(
+            &fx.db,
+            path.to_str().unwrap(),
+            mtime,
+            meta.len() as i64,
+            PROBE,
+        )
+        .await;
+    }
+
+    run_recording_deletes(&fx, hash, &files).await;
+
+    let row = sqlx::query_as(
+        "SELECT release_title, quality_tag, classification_evidence \
+         FROM episode_quality_tags WHERE series_id = ? AND episode_number = 1",
+    )
+    .bind(fx.series_id)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    (grab_state(&fx, fx.grab_id).await, library_bodies(&fx), row)
+}
+
+/// The search took the batch on what its page said. The import has to know
+/// that too, or it refuses and blocklists what was just downloaded; and it
+/// has to record it, or the next batch of the kind replaces this one.
+#[tokio::test]
+async fn an_automatic_batch_whose_page_says_bluray_replaces_a_web_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (state, bodies, (release, quality, evidence)) =
+        import_unnamed_batch_with_page("pagesaysbd", "Video Source: BDMV").await;
+    assert_eq!(state, "imported");
+    assert_eq!(bodies, vec!["video content"]);
+    assert_eq!(release, "[New] Show Title (01-12) [1080p][Batch]");
+    assert_eq!(quality, "BD-1080p", "{evidence}");
+    // The files were probed, so they did look like WEB.
+    assert!(evidence.contains("AAC audio"), "{evidence}");
+}
+
+#[tokio::test]
+async fn an_automatic_batch_whose_page_only_mentions_bluray_is_refused() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (state, bodies, (release, quality, evidence)) =
+        import_unnamed_batch_with_page("pagementionsbd", "### Main account with blu-ray encodes")
+            .await;
+    assert_eq!(state, "failed");
+    assert_eq!(bodies, vec![OLD_BODY]);
+    assert_eq!(release, "[Old] Show Title - 01 [1080p WEB-DL]");
+    assert_eq!(quality, "WEB-1080p", "{evidence}");
 }

@@ -1,7 +1,7 @@
 //! The source pipeline's primitive types, re-exported from
 //! `services::source`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 // ───────────────────────────────────────────────────────────────────────────
 // Source
@@ -10,7 +10,7 @@ use serde::Serialize;
 /// Source of a release, independent of resolution. `rank()` orders
 /// `Unknown < Tv < Hdtv < Dvd < Web < BluRay`: BD encodes are the anime
 /// community's reference, WEB a notch below.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Source {
     Unknown,
     Tv,
@@ -191,7 +191,7 @@ impl Resolution {
 /// Which layer produced a piece of evidence. The per-origin cap and rule
 /// 1's tie-break key off it. Serialized as the lowercase name, the form
 /// stored in `episode_quality_tags.classification_evidence`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {
     Filename,
@@ -232,7 +232,7 @@ impl std::fmt::Display for Origin {
 /// temporal inference at most 0.75 (a tie-breaker), and ffprobe and the
 /// directory walk as measurements that can veto (rule 5). Raising a weak
 /// layer's values lets it override stronger signals.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceEvidence {
     pub source: Source,
     /// Evidence mass in the per-source sum, not a probability (see the type's
@@ -242,6 +242,11 @@ pub struct SourceEvidence {
     pub detail: String,
 }
 
+/// From this confidence up a release's page states the source: a `Source:`
+/// line or a disc's name. A word anywhere in the text is less: web releases'
+/// pages link to the group's "blu-ray encodes".
+const PAGE_STATES: f32 = 0.80;
+
 impl SourceEvidence {
     pub fn new(source: Source, confidence: f32, origin: Origin, detail: impl Into<String>) -> Self {
         Self {
@@ -249,6 +254,24 @@ impl SourceEvidence {
             confidence: confidence.clamp(0.0, 1.0),
             origin,
             detail: detail.into(),
+        }
+    }
+
+    /// Whether this only says what a release is likely to be: the show's
+    /// dates, a lossy audio codec (BluRay encodes carry AAC and DDP too), a
+    /// group whose row says it is not always so, or a word on its page. A
+    /// source token in the title, a `Source:` line on the page, a disc folder
+    /// and lossless audio say more.
+    pub fn is_guess(&self) -> bool {
+        match self.origin {
+            Origin::Temporal => true,
+            Origin::Ffprobe => self.source == Source::Web,
+            Origin::Filename => {
+                self.source == Source::Web && self.detail.starts_with("web audio (")
+            }
+            Origin::Group => self.confidence < super::STRONG_THRESHOLD,
+            Origin::Description => self.confidence < PAGE_STATES,
+            Origin::Dir => false,
         }
     }
 }
@@ -347,6 +370,23 @@ impl ClassificationResult {
         )
     }
 
+    /// Whether nothing states the source: it is `Unknown`, or every piece of
+    /// evidence for it is a guess ([`SourceEvidence::is_guess`]). One guess
+    /// alone comes out of the aggregator at confidence 1.0 with no review
+    /// flag, so neither of those tells. A source with no evidence for it (set
+    /// by hand, or stored before evidence was) is taken as stated.
+    pub fn source_is_a_guess(&self) -> bool {
+        if self.source == Source::Unknown {
+            return true;
+        }
+        let mut evidence = self
+            .evidence
+            .iter()
+            .filter(|e| e.source == self.source)
+            .peekable();
+        evidence.peek().is_some() && evidence.all(SourceEvidence::is_guess)
+    }
+
     /// 0 plain encode, 1 Remux, 2 BDMV. BDMV wins when both flags are set.
     pub fn bluray_tier(&self) -> u8 {
         if self.is_bdmv {
@@ -402,6 +442,82 @@ impl ClassificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Guesses ───────────────────────────────────────────────────────
+
+    #[test]
+    fn a_source_is_stated_once_one_piece_of_evidence_is_more_than_a_guess() {
+        let ev = SourceEvidence::new;
+        let read = |evidence: Vec<SourceEvidence>| super::super::aggregate(&evidence);
+        let guesses = [
+            ev(Source::Web, 0.75, Origin::Filename, "web audio (aac)"),
+            ev(Source::Web, 0.85, Origin::Group, "group table: EMBER"),
+            ev(
+                Source::Web,
+                0.75,
+                Origin::Temporal,
+                "airing + single episode",
+            ),
+            ev(
+                Source::Web,
+                0.80,
+                Origin::Ffprobe,
+                "E-AC-3 / DD+ audio codec",
+            ),
+            ev(Source::Web, 0.70, Origin::Description, "keyword: web-dl"),
+        ];
+        assert!(read(guesses.to_vec()).source_is_a_guess());
+        for stated in [
+            ev(Source::Web, 0.85, Origin::Filename, "keyword: web"),
+            ev(Source::Web, 0.90, Origin::Filename, "platform tag: cr"),
+            ev(Source::Web, 0.95, Origin::Group, "group table: SubsPlease"),
+            ev(Source::Web, 0.85, Origin::Description, "source: web-dl"),
+        ] {
+            let detail = stated.detail.clone();
+            let evidence = guesses.iter().cloned().chain([stated]).collect();
+            assert!(!read(evidence).source_is_a_guess(), "{detail}");
+        }
+        // Evidence for another source states nothing about this one.
+        let bd = read(vec![
+            ev(
+                Source::BluRay,
+                0.65,
+                Origin::Temporal,
+                "finished 1+ year ago + batch",
+            ),
+            ev(Source::Dvd, 0.40, Origin::Description, "keyword: dvd"),
+        ]);
+        assert_eq!(bd.source, Source::BluRay);
+        assert!(bd.source_is_a_guess());
+        assert!(ClassificationResult::unknown().source_is_a_guess());
+    }
+
+    #[test]
+    fn evidence_reads_back_from_its_stored_form() {
+        let evidence = vec![SourceEvidence::new(
+            Source::Web,
+            0.85,
+            Origin::Ffprobe,
+            "AAC audio without lossless track",
+        )];
+        let stored = serde_json::to_string(&evidence).unwrap();
+        let read = |evidence: &str| {
+            super::super::classification_from_stored_full(
+                "Web",
+                "1080p",
+                false,
+                false,
+                WebKind::Unknown,
+                1.0,
+                false,
+                evidence,
+            )
+        };
+        assert_eq!(read(&stored).evidence, evidence);
+        assert!(read(&stored).source_is_a_guess());
+        // A row written before evidence was stored.
+        assert!(!read("").source_is_a_guess());
+    }
 
     // ── Source ────────────────────────────────────────────────────────
 

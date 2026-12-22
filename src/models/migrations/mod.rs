@@ -919,6 +919,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .await
     .ok();
 
+    // List entries whose merge failed, for the next delta sync to retry
+    // (`external_sync::cursor::FailedEntries` as JSON).
+    sqlx::query(
+        "ALTER TABLE external_accounts ADD COLUMN sync_failed_entries TEXT NOT NULL DEFAULT ''",
+    )
+    .execute(db)
+    .await
+    .ok();
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS series_metadata_cache (
@@ -1023,6 +1032,23 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
 
     // Provider artwork never had a library series as its parent.
     crate::models::artwork_cache::detach_provider_refs(db).await?;
+
+    // The images Ryokan put into each series' folder, by content, so an
+    // import tells its own `poster.jpg` from somebody else's.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS library_artwork (
+            series_id INTEGER NOT NULL,
+            image_kind TEXT NOT NULL,
+            blob_hash TEXT NOT NULL,
+            PRIMARY KEY (series_id, image_kind, blob_hash),
+            FOREIGN KEY (series_id) REFERENCES series(id) ON DELETE CASCADE
+        )
+        "#,
+    )
+    .execute(db)
+    .await?;
+    crate::models::artwork_cache::note_library_artwork_from_refs(db).await?;
 
     // The latest grabbed release for each episode.
     sqlx::query(
@@ -2659,6 +2685,17 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // Whose season numbers Seerr sends (`anibridge::SeasonNumbers`).
+    sqlx::query("ALTER TABLE config ADD COLUMN sonarr_season_numbers TEXT NOT NULL DEFAULT 'tmdb'")
+        .execute(db)
+        .await
+        .ok();
+    // The series' monitor rows are a season request's and cover part of
+    // it (`monitoring::apply_season_request`).
+    sqlx::query("ALTER TABLE series ADD COLUMN monitored_by_part INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
     // A `services::theme` id: a built-in theme or a file in the data
     // folder's `themes/`.
     sqlx::query("ALTER TABLE config ADD COLUMN theme TEXT NOT NULL DEFAULT 'default'")
@@ -2718,6 +2755,19 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The folder last taken for the library (`services::library_root`).
+    for column in [
+        "library_root_path TEXT NOT NULL DEFAULT ''",
+        "library_root_inode INTEGER NOT NULL DEFAULT 0",
+        "library_root_entries INTEGER NOT NULL DEFAULT 0",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE config ADD COLUMN {column}"
+        )))
+        .execute(db)
+        .await
+        .ok();
+    }
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.

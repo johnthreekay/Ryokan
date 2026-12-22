@@ -485,6 +485,122 @@ fn a_pack_across_seasons_spans() {
 }
 
 #[test]
+fn the_final_season_is_a_season_of_its_own() {
+    let show = graph(
+        &[
+            tv(1, "Hoshi no Umi", "Sea of Stars", 25, 2013),
+            tv(
+                2,
+                "Hoshi no Umi Season 2",
+                "Sea of Stars Season 2",
+                12,
+                2017,
+            ),
+            tv(
+                3,
+                "Hoshi no Umi: The Final Season",
+                "Sea of Stars Final Season",
+                16,
+                2021,
+            ),
+            tv(
+                4,
+                "Hoshi no Umi: The Final Season Part 2",
+                "Sea of Stars Final Season Part 2",
+                12,
+                2022,
+            ),
+            tv(5, "Hoshi no Umi Gaiden: Minato", "", 2, 2015),
+        ],
+        &[(2, 1), (3, 2), (4, 3)],
+    );
+    let refused_for = |target: i64, title: &str| {
+        let v = verdict(&show, target, title);
+        assert!(
+            matches!(&v, Verdict::Rival(r) if r.entry == Some(3)),
+            "{title} for {target}: {v:?}"
+        );
+    };
+    // Both parts in one box, whose numbers fit neither.
+    for boxed in [
+        "[Group][Hoshi no Umi: The Final Season][01-28][1080p]",
+        "[Group] Hoshi no Umi (The Final Season) 01-28 [1080p]",
+    ] {
+        refused_for(1, boxed);
+        refused_for(2, boxed);
+        assert_eq!(verdict(&show, 3, boxed), Verdict::Spans, "{boxed}");
+        assert_eq!(verdict(&show, 4, boxed), Verdict::Spans, "{boxed}");
+    }
+    // Numbers the first season has as well, the words in the name or not.
+    for title in [
+        "[Group] Hoshi no Umi The Final Season - 08 [1080p]",
+        "[Group] Hoshi no Umi (The Final Season) - 08 [1080p]",
+        "[Group] Sea of Stars (Hoshi no Umi) - Final Season - 08 [1080p]",
+    ] {
+        refused_for(1, title);
+        assert_eq!(verdict(&show, 3, title), Verdict::Target, "{title}");
+    }
+    // A pack that lists the other seasons too is a pack across them.
+    assert_eq!(
+        verdict(
+            &show,
+            1,
+            "[Group] Hoshi no Umi S1-S3 + The Final Season [BD]"
+        ),
+        Verdict::Spans
+    );
+    // The first season's own releases, an episode's title included.
+    for title in [
+        "[Group] Hoshi no Umi - 08 [1080p]",
+        "[Group] Hoshi no Umi - S01E12 - The Final Season [1080p]",
+    ] {
+        assert_eq!(verdict(&show, 1, title), Verdict::Target, "{title}");
+    }
+    // A spin-off's own word in the name is not the final season's.
+    assert_eq!(
+        verdict(
+            &show,
+            5,
+            "[Group] Hoshi no Umi Gaiden Minato - The Final Season - 01"
+        ),
+        Verdict::Target
+    );
+}
+
+#[test]
+fn a_final_season_no_entry_is_named_after_says_nothing() {
+    let show = graph(
+        &[
+            tv(1, "Hoshi no Umi", "Sea of Stars", 25, 2013),
+            tv(
+                2,
+                "Hoshi no Umi Season 2",
+                "Sea of Stars Season 2",
+                12,
+                2017,
+            ),
+        ],
+        &[(2, 1)],
+    );
+    assert_eq!(
+        verdict(
+            &show,
+            1,
+            "[Group] Hoshi no Umi The Final Season - 08 [1080p]"
+        ),
+        Verdict::Target
+    );
+    assert_eq!(
+        verdict(
+            &show,
+            1,
+            "[Group] Hoshi no Umi The Final Season [01-37][1080p]"
+        ),
+        Verdict::Spans
+    );
+}
+
+#[test]
 fn a_curated_offset_places_a_special_in_the_absolute_numbering() {
     let mut aot = graph(
         &[
@@ -839,8 +955,488 @@ fn a_sequel_named_exactly_takes_a_title_tagged_with_the_first_season() {
     );
 }
 
+/// AniList's three Railgun series.
+fn railgun() -> FranchiseGraph {
+    graph(
+        &[
+            tv(
+                6213,
+                "Toaru Kagaku no Railgun",
+                "A Certain Scientific Railgun",
+                24,
+                2009,
+            ),
+            tv(
+                16049,
+                "Toaru Kagaku no Railgun S",
+                "A Certain Scientific Railgun S",
+                24,
+                2013,
+            ),
+            tv(
+                104462,
+                "Toaru Kagaku no Railgun T",
+                "A Certain Scientific Railgun T",
+                25,
+                2020,
+            ),
+        ],
+        &[(16049, 6213), (104462, 16049)],
+    )
+}
+
 #[test]
-fn a_name_that_runs_on_decides_only_by_words_that_name_an_entry() {
+fn a_season_tag_on_a_pack_does_not_hide_the_sequels_name() {
+    // The tag names no episode, so it stays in the name.
+    let g = railgun();
+    for (title, entry) in [
+        ("[Group] Toaru Kagaku no Railgun T S01 [BD 1080p]", 104462),
+        ("[Group] Toaru Kagaku no Railgun T S1 [BD 1080p]", 104462),
+        (
+            "[Group] Toaru Kagaku no Railgun T Season 1 [BD 1080p]",
+            104462,
+        ),
+        (
+            "[Group] Toaru Kagaku no Railgun T S01  - 01 ~ 25 [1080p]",
+            104462,
+        ),
+        // The tag after episode numbers or a volume, and a volume alone.
+        ("[Group] Toaru Kagaku no Railgun T Vol.8 [BD 1080p]", 104462),
+        ("[Group]Toaru_Kagaku_no_Railgun_T_24_ S01 [1080p]", 104462),
+        (
+            "[Group] Toaru Kagaku no Railgun T Vol.8 S01 [BD 1080p]",
+            104462,
+        ),
+        // The tag between two of the entry's names.
+        (
+            "[Group] A Certain Scientific Railgun S S01  - Toaru Kagaku no Railgun S [1080p]",
+            16049,
+        ),
+    ] {
+        assert_rival(verdict(&g, 6213, title), entry, Tier::NamesFully);
+        assert_eq!(verdict(&g, entry, title), Verdict::Target, "{title}");
+    }
+    for title in [
+        "[Group] Toaru Kagaku no Railgun S01 [BD 1080p]",
+        "[Group] A Certain Scientific Railgun S01  - Toaru Kagaku no Railgun [1080p]",
+        "[Group]_Toaru_Kagaku_no_Railgun_-_01~24_ S01 [1080p]",
+    ] {
+        assert_eq!(verdict(&g, 6213, title), Verdict::Target, "{title}");
+        for sequel in [16049, 104462] {
+            assert!(verdict(&g, sequel, title) != Verdict::Target, "{title}");
+        }
+    }
+}
+
+#[test]
+fn a_season_tag_that_repeats_the_ordinal_is_no_part_of_the_name() {
+    let g = graph(
+        &[
+            tv(1, "Show Title", "", 12, 2020),
+            tv(2, "Show Title 2nd Season", "", 12, 2021),
+            tv(3, "Show Title 2nd Season Part 2", "", 12, 2022),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    let title = "[G] Show Title 2nd Season S2 Part 2 [1080p]";
+    assert!(verdict(&g, 2, title).is_veto());
+    assert_eq!(verdict(&g, 3, title), Verdict::Target);
+}
+
+#[test]
+fn a_first_season_tag_alone_rules_no_later_entry_out() {
+    // As on AniList, with TVDB's seasons, so the tag fails the later
+    // entries outright.
+    let g = FranchiseGraph {
+        tvdb: [(14719, 1), (20474, 2), (20799, 2)]
+            .into_iter()
+            .map(|(id, season)| TvdbRow {
+                id,
+                tvdb_id: 262954,
+                season,
+                episode_offset: None,
+            })
+            .collect(),
+        ..graph(
+            &[
+                tv(
+                    14719,
+                    "JoJo no Kimyou na Bouken (TV)",
+                    "JoJo's Bizarre Adventure",
+                    26,
+                    2012,
+                ),
+                tv(
+                    20474,
+                    "JoJo no Kimyou na Bouken: Stardust Crusaders",
+                    "JoJo's Bizarre Adventure: Stardust Crusaders",
+                    24,
+                    2014,
+                ),
+                tv(
+                    20799,
+                    "JoJo no Kimyou na Bouken: Stardust Crusaders - Egypt-hen",
+                    "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+                    24,
+                    2015,
+                ),
+            ],
+            &[(20474, 14719), (20799, 20474)],
+        )
+    };
+    // The words name the later entry.
+    for (title, entry) in [
+        (
+            "[Group] JoJo no Kimyou na Bouken Stardust Crusaders S01 (BD 1080p)",
+            20474,
+        ),
+        (
+            "[Group] JoJo's Bizarre Adventure S01  - Stardust Crusaders [1080p]",
+            20474,
+        ),
+    ] {
+        assert_rival(verdict(&g, 14719, title), entry, Tier::NamesMore);
+        assert_eq!(verdict(&g, entry, title), Verdict::Target, "{title}");
+    }
+    let egypt = "[Group] JoJo no Kimyou na Bouken Stardust Crusaders Egypt Hen S01 (BD 1080p)";
+    assert_rival(verdict(&g, 20474, egypt), 20799, Tier::NamesMore);
+    // Or the year does.
+    let by_year = "[Group] JoJo's Bizarre Adventure S01 (2015) Stardust Crusaders [1080p]";
+    assert_rival(verdict(&g, 20474, by_year), 20799, Tier::Structure);
+}
+
+#[test]
+fn a_first_season_tag_still_says_which_entry_where_nothing_else_does() {
+    // A run that ends past the season with something counted in, though a
+    // longer namesake holds it whole.
+    let g = graph(
+        &[
+            tv(1, "Show Title", "", 25, 2020),
+            tv(2, "Show Title 2nd Season", "", 26, 2022),
+        ],
+        &[(2, 1)],
+    );
+    assert_eq!(
+        verdict(&g, 1, "[G] Show Title S01 [01-26] [BD 1080p]"),
+        Verdict::Target
+    );
+    // A film named as the series: the tag says the series.
+    let g = graph(
+        &[
+            tv(1, "Versailles no Bara", "The Rose of Versailles", 40, 1979),
+            Node {
+                english: "The Rose of Versailles",
+                ..movie(2, "Versailles no Bara (Movie)", 2025)
+            },
+        ],
+        &[(2, 1)],
+    );
+    assert_eq!(
+        verdict(&g, 1, "[G] The Rose of Versailles Season 1 [BD 1080p]"),
+        Verdict::Target
+    );
+}
+
+/// `rows` as `(entry, TVDB show, season, episodes before it)`.
+fn placed(graph: FranchiseGraph, rows: &[(i64, i64, i32, i32)]) -> FranchiseGraph {
+    FranchiseGraph {
+        tvdb: rows
+            .iter()
+            .map(|&(id, tvdb_id, season, before)| TvdbRow {
+                id,
+                tvdb_id,
+                season,
+                episode_offset: Some(before),
+            })
+            .collect(),
+        ..graph
+    }
+}
+
+#[test]
+fn a_first_season_tag_does_not_choose_between_a_series_and_its_remake() {
+    let ova = Node {
+        format: "OVA",
+        ..tv(1, "Show Title", "", 6, 1992)
+    };
+    for (older, newer) in [
+        (
+            tv(1, "Show Title", "", 26, 2001),
+            tv(2, "Show Title (2019)", "", 25, 2019),
+        ),
+        (
+            tv(1, "Show Title", "", 26, 2001),
+            tv(2, "Show Title: 1st Season", "", 25, 2019),
+        ),
+        (ova, tv(2, "Show Title (TV)", "", 26, 2015)),
+    ] {
+        let comes_in_volumes = older.format == "TV";
+        let remake = graph(&[older, newer], &[]);
+        // With TVDB's two shows, and with no TVDB data.
+        for g in [
+            placed(remake.clone(), &[(1, 100, 1, 0), (2, 200, 1, 0)]),
+            remake,
+        ] {
+            for title in [
+                "[Group] Show Title S01 [BD 1080p]",
+                "Show.Title.S01.1080p.BluRay.x265-GROUP",
+                "[Group] Show Title Season 1 [BD 1080p]",
+            ] {
+                assert_ambiguous(verdict(&g, 1, title), 2);
+                let remakes = verdict(&g, 2, title);
+                assert!(!remakes.is_veto(), "{title}: {remakes:?}");
+            }
+            // Nor does a disc volume, asked of the one it names. The other
+            // leaves it to a show, not to an OVA, which has no volumes.
+            let disc = "[Group] Show Title Vol. 1 [BD 1080p]";
+            assert_ambiguous(verdict(&g, 1, disc), 2);
+            assert_eq!(verdict(&g, 2, disc).is_veto(), comes_in_volumes);
+        }
+    }
+    // A name that keeps the year is the remake's.
+    let g = graph(
+        &[
+            tv(1, "Show Title", "", 26, 2001),
+            tv(2, "Show Title (2019)", "", 25, 2019),
+        ],
+        &[],
+    );
+    for title in [
+        "[Group] Show Title 2019 S01 [BD 1080p]",
+        "[Group] Show Title S01 (2019) [BD 1080p]",
+    ] {
+        assert!(verdict(&g, 1, title).is_veto(), "{title}");
+        assert_eq!(verdict(&g, 2, title), Verdict::Target, "{title}");
+    }
+}
+
+#[test]
+fn a_first_season_tag_still_chooses_where_only_one_entry_has_it() {
+    let nodes = [
+        tv(1, "Show Title", "", 12, 2021),
+        Node {
+            format: "ONA",
+            ..tv(2, "Show Title (2022)", "", 12, 2022)
+        },
+    ];
+    let g = graph(&nodes, &[(2, 1)]);
+    let title = "[Group] Show Title S01 [BD 1080p]";
+    // A second cour of the season TVDB files both in, and a sequel with no
+    // season 1.
+    for rows in [
+        &[(1, 100, 1, 0), (2, 100, 1, 12)][..],
+        &[(1, 100, 1, 0)][..],
+    ] {
+        let g = placed(g.clone(), rows);
+        assert_eq!(verdict(&g, 1, title), Verdict::Target);
+        assert!(verdict(&g, 2, title).is_veto());
+    }
+}
+
+#[test]
+fn a_name_cut_short_does_not_rule_out_a_later_part() {
+    let g = placed(
+        graph(
+            &[
+                tv(1, "Show Title", "", 12, 2021),
+                tv(2, "Show Title Part 2", "", 12, 2022),
+            ],
+            &[(2, 1)],
+        ),
+        &[(1, 100, 1, 0), (2, 100, 1, 12)],
+    );
+    let title = "[Group] Show Title - Season 01 Part 02 (WEB 1080p)";
+    let part = verdict(&g, 2, title);
+    assert!(!part.is_veto(), "{part:?}");
+    // The tag alone is the season's, whose first cour has the plain name.
+    let title = "[Group] Show Title S01 [BD 1080p]";
+    assert_eq!(verdict(&g, 1, title), Verdict::Target);
+}
+
+#[test]
+fn a_film_or_year_listed_beside_the_season_does_not_make_the_pack_the_films() {
+    let g = graph(
+        &[
+            tv(1, "Show Title", "", 25, 2022),
+            Node {
+                english: "Show Title: The Movie",
+                ..movie(2, "Show Title: Subtitle", 2023)
+            },
+        ],
+        &[(2, 1)],
+    );
+    for title in [
+        "[Group] Show Title (Complete) - Season 1, Specials & Movie [BD 1080p] {Batch}",
+        "Show Title S01 1080p BluRay x264 [GROUP] (Includes the Movie)",
+        "[Group] Show Title (S01+02+Movie) [BD 1080p] - Show Title + Subtitle (2023)",
+        "Show Title [Season 01] BROADCAST (June 2023)",
+    ] {
+        assert_eq!(verdict(&g, 1, title), Verdict::Target, "{title}");
+    }
+    // Listed by its subtitle, it is named as well as the series.
+    let listed = "[Group] Show Title S1+Specials+Subtitle Movie [BD 1080p]";
+    assert!(!verdict(&g, 1, listed).is_veto());
+    // The film's own name with the tag an indexer added.
+    let film = "[Group] Show Title Movie S01 [BD 1080p]";
+    assert!(verdict(&g, 1, film).is_veto());
+}
+
+#[test]
+fn extras_listed_beside_the_season_leave_the_pack_the_series() {
+    let extra = |id, romaji, format| Node {
+        format,
+        ..tv(id, romaji, "", 2, 2015)
+    };
+    let g = graph(
+        &[
+            tv(1, "Show Title", "", 12, 2015),
+            extra(2, "Show Title (OVA)", "OVA"),
+            extra(3, "Show Title Movie", "MOVIE"),
+            extra(4, "Show Title × SP", "SPECIAL"),
+        ],
+        &[(2, 1), (3, 1), (4, 1)],
+    );
+    for (title, extra) in [
+        ("[Group] Show Title S01 + OVA [BD 1080p]", 2),
+        ("[Group] Show Title S01+OVA [BD 1080p]", 2),
+        ("[Group] Show Title Season 1 + OVAs 1-2 [BD 1080p]", 2),
+        ("[Group] Show Title + OVA S01 [BD 1080p]", 2),
+        ("[Group] Show Title - S01+OVA [BD 1080p]", 2),
+        ("[Group] Show Title S01 + Movie [BD 1080p]", 3),
+        ("[Group] Show Title + Movie S01 [BD 1080p]", 3),
+        ("[Group] Show Title - S01+Movie [BD 1080p]", 3),
+        ("[Group] Show Title S01+SP [BD 1080p]", 4),
+        ("[Group] Show Title + SP S01 [BD 1080p]", 4),
+    ] {
+        assert_eq!(verdict(&g, 1, title), Verdict::Target, "{title}");
+        assert_rival(verdict(&g, extra, title), 1, Tier::NamesFully);
+    }
+    // An entry AniList titles by the plural.
+    let ovas = graph(
+        &[
+            tv(1, "Show Title", "", 12, 2015),
+            extra(2, "Show Title OVAs", "OVA"),
+        ],
+        &[(2, 1)],
+    );
+    for title in [
+        "[Group] Show Title S01+OVAs [BD 1080p]",
+        "[Group] Show Title S01 + OVAs (2015) [BD 1080p]",
+    ] {
+        assert_eq!(verdict(&ovas, 1, title), Verdict::Target, "{title}");
+        assert_rival(verdict(&ovas, 2, title), 1, Tier::NamesFully);
+    }
+    let own = "[Group] Show Title OVAs S01 [BD 1080p]";
+    assert!(verdict(&ovas, 1, own).is_veto());
+    assert_eq!(verdict(&ovas, 2, own), Verdict::Target);
+    // Without a plus the title may be the OVA's own.
+    for title in [
+        "[Group] Show Title S01 OVA [BD 1080p]",
+        "[Group] Show Title S01 & OVA [BD 1080p]",
+        "[Group] Show Title & OVA S01 [BD 1080p]",
+        "[Group] Show Title, OVA S01 [BD 1080p]",
+    ] {
+        assert!(!verdict(&g, 1, title).is_veto(), "{title}");
+        assert_ambiguous(verdict(&g, 2, title), 1);
+    }
+    // And these are.
+    for own in [
+        "[Group] Show Title OVA S01 [BD 1080p]",
+        "[Group] Show Title OVA + Specials S01 [BD 1080p]",
+    ] {
+        assert_eq!(verdict(&g, 2, own), Verdict::Target, "{own}");
+    }
+}
+
+#[test]
+fn extras_beside_an_added_tag_keep_the_sequels_season() {
+    let g = graph(
+        &[
+            tv(1, "Show Title", "", 12, 2013),
+            tv(2, "Show Title II", "", 10, 2014),
+        ],
+        &[(2, 1)],
+    );
+    let numbered = graph(
+        &[
+            tv(1, "Show Title", "", 13, 2014),
+            tv(2, "Show Title 2", "", 13, 2014),
+        ],
+        &[(2, 1)],
+    );
+    for (g, title) in [
+        (&g, "[Group] Show Title II S01 [BD 1080p]"),
+        (&g, "[Group] Show Title II S01 + OVA [BD 1080p]"),
+        (&g, "[Group] Show Title II + OVA S01 [BD 1080p]"),
+        (&numbered, "[Group] Show Title 2 S01+OVA [BD 1080p]"),
+        (&numbered, "[Group] Show Title 2 + OVA S01 [BD 1080p]"),
+        (
+            &numbered,
+            "[Group] Show Title 2 + 2 Specials S01 [BD 1080p]",
+        ),
+    ] {
+        assert!(verdict(g, 1, title).is_veto(), "{title}");
+        assert_eq!(verdict(g, 2, title), Verdict::Target, "{title}");
+    }
+}
+
+#[test]
+fn a_discs_year_does_not_take_a_first_season_from_its_series() {
+    let g = graph(
+        &[
+            tv(1, "Show Title", "", 13, 2010),
+            Node {
+                format: "OVA",
+                ..tv(2, "Show Title OVA", "", 10, 2020)
+            },
+        ],
+        &[(2, 1)],
+    );
+    for title in [
+        "[Group] Show Title Season 1 BD + Ovas 2020 ver.",
+        "[Group] Show Title S01 [BD 2020 1080p]",
+    ] {
+        assert_eq!(verdict(&g, 1, title), Verdict::Target, "{title}");
+    }
+}
+
+#[test]
+fn a_name_two_entries_share_is_not_one_of_theirs_run_on() {
+    let g = graph(
+        &[
+            tv(1, "Show Title", "Show Title (2017)", 12, 2017),
+            tv(2, "Show Title: Subtitle", "Show Title (2017)", 13, 2017),
+        ],
+        &[(2, 1)],
+    );
+    for title in [
+        "[Group] Show Title 2017 [BD 1080p]",
+        "[Group] Show Title 2017 S01 [BD 1080p]",
+        "[Group] Show Title 2017 Vol. 3 [BD 1080p]",
+    ] {
+        let verdict = verdict(&g, 1, title);
+        assert!(!verdict.is_veto(), "{title}: {verdict:?}");
+    }
+}
+
+#[test]
+fn a_film_does_not_take_its_namesakes_first_season() {
+    // A film titled as the series is but for the year: a pack tagged `S01`
+    // is the series', and `tied_entry` says so to the film.
+    let g = graph(
+        &[
+            movie(1, "Show Title", 2013),
+            tv(2, "Show Title (2017)", "", 25, 2017),
+        ],
+        &[],
+    );
+    let film = g.build(1, &[]).unwrap();
+    let parsed = release_title::parse("[Group] Show Title S01 [BD 1080p]");
+    assert_eq!(tied_entry(&film, &parsed).map(|tie| tie.entry), Some(2));
+}
+
+#[test]
+fn a_name_that_runs_on_decides_only_by_more_than_a_format_word() {
     // `Show + OVA` is the series with its OVA, not the entry titled
     // `Show OVA`, though the two clean to one name.
     let g = FranchiseGraph {
@@ -870,6 +1466,55 @@ fn a_name_that_runs_on_decides_only_by_words_that_name_an_entry() {
         ..FranchiseGraph::default()
     };
     assert!(!verdict(&g, 1, "BD Uchi no Maid ga Uzasugiru! + OVA").is_veto());
+
+    // Nor does a shorter title of the series, which the rest of its own
+    // name stands after.
+    let blade = |id, title: &str, short: &str, format: &str, episodes| GraphNode {
+        id,
+        title_romaji: title.to_string(),
+        synonyms: vec![short.to_string()],
+        format: format.to_string(),
+        episodes: Some(episodes),
+        season_year: Some(2009),
+        ..GraphNode::default()
+    };
+    let g = FranchiseGraph {
+        nodes: vec![
+            blade(
+                4719,
+                "Queen's Blade: Rurou no Senshi",
+                "Queen's Blade",
+                "TV",
+                12,
+            ),
+            blade(
+                6704,
+                "Queen's Blade: Rurou no Senshi Specials",
+                "Queen's Blade Specials",
+                "SPECIAL",
+                6,
+            ),
+        ],
+        edges: vec![GraphEdge {
+            from: 4719,
+            to: 6704,
+            relation: "SIDE_STORY".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    let pack = "[Group] Queen's Blade: Rurou no Senshi + Specials [BD 1080p]";
+    assert!(!verdict(&g, 4719, pack).is_veto());
+
+    // A generic word (`Ni`, `X`) is all that tells some sequels apart.
+    let g = graph(
+        &[
+            tv(6347, "Baka to Test to Shoukanjuu", "", 13, 2010),
+            tv(8516, "Baka to Test to Shoukanjuu Ni!", "", 13, 2011),
+        ],
+        &[(8516, 6347)],
+    );
+    let sequel = "[Group] Baka to Test to Shoukanjuu Ni! S01 [BD 1080p]";
+    assert_rival(verdict(&g, 6347, sequel), 8516, Tier::NamesFully);
 
     // A later season's tag is the title's own word on its season: the
     // first season's English name with `S02` is the second season's.
@@ -1018,6 +1663,11 @@ fn seasons_named_by_their_marks_alone_are_told_apart_by_them() {
     // Fewer marks than the target's prove nothing (groups drop them),
     // but the two are a tie.
     assert_ambiguous(verdict(&kon, 7791, "[Group] K-On! - 05 [720p].mkv"), 5680);
+    // A season tag hides neither the marks nor their absence.
+    let tagged = "[Group] K-On!! S01 [BD 1080p]";
+    assert_rival(verdict(&kon, 5680, tagged), 7791, Tier::NamesFully);
+    assert!(!verdict(&kon, 7791, tagged).is_veto());
+    assert!(!verdict(&kon, 5680, "[Group] K-On! S01 [BD 1080p]").is_veto());
     // No marks at all: either season's, as before.
     assert!(!verdict(&kon, 5680, "[Group] K-On - 05 [720p].mkv").is_veto());
     assert!(!verdict(&kon, 7791, "[Group] K-On - 05 [720p].mkv").is_veto());
@@ -1106,12 +1756,19 @@ fn a_note_that_finishes_an_entrys_name_names_that_entry() {
         "[Group] JoJo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) (01-24) [BD 1080p]";
     assert_rival(verdict(&g, 20474, pack), 20799, Tier::NamesFully);
 
+    // So are the words the name goes on with past a bracketed note.
+    let carried_on = "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - Battle in Egypt (Eps 1-24 + Specials)";
+    assert_rival(verdict(&g, 20474, carried_on), 20799, Tier::NamesFully);
+    assert_eq!(verdict(&g, 20799, carried_on), Verdict::Target);
+
     // A note that finishes only half the name finishes nothing, and
     // neither does one whose words are the target's own.
     for title in [
         "[Group] JoJo's Bizarre Adventure Stardust Crusaders (Egypt) - 05 [1080p]",
         "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - 05 [1080p]",
         "[Group] JoJo's Bizarre Adventure Stardust Crusaders - 05 [1080p]",
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - Full Series (Eps 1-24)",
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - 05 - Battle in Egypt [1080p]",
     ] {
         assert_eq!(verdict(&g, 20474, title), Verdict::Target, "{title}");
     }
@@ -1244,6 +1901,133 @@ fn a_year_the_target_had_ended_by_is_another_show_with_no_rival_in_reach() {
     }
 }
 
+/// AniList's 2023 Pocket Monsters, on the air, and the one entry it
+/// links to: no older series of the name is in reach.
+fn horizons() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(
+                158871,
+                "Pocket Monsters (2023)",
+                "Pokémon Horizons: The Series",
+                0,
+                2023,
+            ),
+            Node {
+                id: 162147,
+                romaji: "Pokémon Concierge",
+                english: "Pokémon Concierge",
+                format: "ONA",
+                episodes: 8,
+                year: 2023,
+            },
+        ],
+        &[],
+    );
+    g.nodes[0].episodes = None;
+    g.nodes[0].synonyms = vec![
+        "Pocket Monsters: Liko to Roy no Tabidachi".to_string(),
+        "Pokémon (2023)".to_string(),
+    ];
+    g.edges = vec![GraphEdge {
+        from: 162147,
+        to: 158871,
+        relation: "PARENT".to_string(),
+    }];
+    g
+}
+
+/// The packs of older series that SOSSubs titles with the name they share.
+const OLDER_SERIES_PACKS: [&str; 5] = [
+    "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB",
+    "[SOSSubs] Pocket Monsters (Pokemon) - Full Advanced Generation Series (Eps 1-192 + Movies 6-9 + Specials and Bonus Content) SOFTSUB",
+    "[SOSSubs] Pocket Monsters (Pokemon) - Full Original Series (Eps 1-279 + Movies 1-5, 20-22 + Specials and Bonus Content) SOFTSUB",
+    "[SOSSubs] Pocket Monsters (Pokemon) - Indigo League (Eps 01-82 + Movie 01, 20 & 21) HARDSUB",
+    "[SOSSubs] Pocket Monsters (Pokemon) - Orange League (Eps 083 - 118 + Ep 61, Movie 02, Mystery Dungeon 1-3, & Specials)  [UPDATED]",
+];
+
+#[test]
+fn a_bare_name_carried_on_is_not_the_show_titled_with_a_year() {
+    let g = horizons();
+    for title in OLDER_SERIES_PACKS {
+        match verdict(&g, 158871, title) {
+            Verdict::Rival(r) => {
+                assert_eq!((r.entry, r.tier), (None, Tier::NamesFully), "{title}");
+                assert!(r.title.starts_with("Pocket Monsters "), "{}", r.title);
+            }
+            other => panic!("{title}: {other:?}"),
+        }
+    }
+    let Verdict::Rival(r) = verdict(&g, 158871, OLDER_SERIES_PACKS[0]) else {
+        unreachable!()
+    };
+    assert_eq!(r.title, "Pocket Monsters Full Diamond & Pearl");
+    assert_eq!(
+        r.reason,
+        "the title goes on with diamond pearl, which no name of Pocket Monsters (2023) has"
+    );
+
+    // The bare name with nothing after it is the series' as before, and so
+    // are words that are its own, a pack's word for itself, and its year.
+    for title in [
+        "[Group] Pocket Monsters - 161 (1080p)",
+        "[Group] Pocket Monsters (Pokemon) - 161 (1080p)",
+        "[Group] Pocket Monsters (Pokemon) - 161 - Long Road (1080p)",
+        "[Group] Pocket Monsters (Pokemon) - Full Horizons Series (Eps 1-136)",
+        "[Group] Pocket Monsters (Pokemon) - Liko to Roy no Tabidachi (Eps 1-45)",
+        "[Group] Pocket Monsters (Pokemon) - Full Series (Eps 1-136)",
+        "[Group] Pocket Monsters 2023 (Pokemon) - Long Road (Eps 1-45)",
+        "[Group] Pocket Monsters (Pokemon) - Long Road (Eps 1-45) [2023]",
+        "[Some-Stuffs] Pocket Monsters (2023) 001-136 (1080p) [Batch]",
+    ] {
+        assert!(!verdict(&g, 158871, title).is_veto(), "{title}");
+    }
+}
+
+#[test]
+fn a_carried_on_name_is_compared_as_usual_when_the_bare_name_is_known() {
+    let pack = OLDER_SERIES_PACKS[3];
+    // A title the user gave the series.
+    let alternate = ["Pocket Monsters".to_string()];
+    let franchise = horizons().build(158871, &alternate).unwrap();
+    assert!(!identify(&franchise, pack).is_veto());
+    // The older series in reach: its name says whose the pack is.
+    let mut g = horizons();
+    g.nodes.extend(pocket_monsters().nodes);
+    g.edges.push(GraphEdge {
+        from: 158871,
+        to: 527,
+        relation: "ALTERNATIVE".to_string(),
+    });
+    g.nodes[0].episodes = Some(162);
+    assert_rival(verdict(&g, 158871, pack), 527, Tier::NamesFully);
+    // Numbers only the target has are its own arc's.
+    let arc = "[Group] Fairy Tail (FT) - Long Road (Eps 234-265)";
+    let mut fairy_tail = graph(
+        &[
+            tv(6702, "FAIRY TAIL", "Fairy Tail", 175, 2009),
+            tv(20626, "FAIRY TAIL (2014)", "Fairy Tail Series 2", 102, 2014),
+        ],
+        &[(20626, 6702)],
+    );
+    assert_eq!(verdict(&fairy_tail, 20626, arc), Verdict::Target);
+    // Numbers no entry has are no reason to take it for the later show.
+    let past = "[Group] Fairy Tail (FT) - Long Road (Eps 1-180)";
+    assert!(verdict(&fairy_tail, 20626, past).is_veto());
+    assert_eq!(verdict(&fairy_tail, 6702, past), Verdict::Spans);
+    fairy_tail.nodes[1].episodes = None;
+    assert!(verdict(&fairy_tail, 20626, past).is_veto());
+    // A target with no year in its titles: the words may be its arc's.
+    let g = pocket_monsters();
+    assert!(!verdict(&g, 527, pack).is_veto());
+    // A number that is part of the name is no year of the show.
+    let mut g = graph(&[tv(163135, "Maou 2099", "DEMON LORD 2099", 12, 2024)], &[]);
+    let title = "[Group] Maou (Demon Lord) - Long Road (Eps 1-12)";
+    assert!(!verdict(&g, 163135, title).is_veto());
+    g.nodes[0].title_romaji = "Maou (2024)".to_string();
+    assert!(verdict(&g, 163135, title).is_veto());
+}
+
 #[test]
 fn a_late_year_rules_nothing_out_when_the_run_may_not_be_over() {
     let title = "[Group] Pocket Monsters (2023) - 162 (1080p)";
@@ -1345,6 +2129,384 @@ fn a_pack_dated_after_every_entry_does_not_span_them() {
     // A pack that ends in the second season's year still spans.
     let second = "[Group] Spice and Wolf (2009) 01-25 [1080p]";
     assert_eq!(verdict(&g, 2966, second), Verdict::Spans);
+}
+
+#[test]
+fn a_pack_of_several_seasons_dated_after_the_run_is_another_shows() {
+    // The remake is in reach, so its year is some entry's.
+    let mut g = graph(
+        &[
+            tv(120, "Fruits Basket", "Fruits Basket", 26, 2001),
+            tv(
+                105334,
+                "Fruits Basket 1st Season",
+                "Fruits Basket",
+                25,
+                2019,
+            ),
+        ],
+        &[],
+    );
+    g.edges = vec![GraphEdge {
+        from: 120,
+        to: 105334,
+        relation: "ALTERNATIVE".to_string(),
+    }];
+    g.nodes[0].end_year = Some(2001);
+    g.nodes[1].end_year = Some(2019);
+    for title in [
+        "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]",
+        "[EMBER] Fruits Basket (2019-2022) (Season 1+2+3+Movie) (Complete) [BDRip] [1080p Dual Audio HEVC 10 bits] (Batch)",
+    ] {
+        assert_rival(verdict(&g, 120, title), 105334, Tier::Structure);
+        assert_eq!(verdict(&g, 105334, title), Verdict::Spans, "{title}");
+    }
+    // A range no entry holds alone is dated the same way, and is no
+    // single entry's.
+    let range = "[Group] Fruits Basket (2019) 01-50 [1080p]";
+    assert_other_show(verdict(&g, 120, range), "Fruits Basket (2019)");
+    assert_eq!(verdict(&g, 105334, range), Verdict::Spans);
+    // The 2001 series' year, or none, says nothing against it.
+    for title in [
+        "[Group] Fruits Basket (2001) S1 & S2 [480p]",
+        "[Group] Fruits Basket S1 & S2 & S3 [1080p]",
+    ] {
+        assert_eq!(verdict(&g, 120, title), Verdict::Spans, "{title}");
+    }
+}
+
+#[test]
+fn a_pack_is_dated_by_its_first_season_on_one_chain_too() {
+    // AniList has the 1979 series as the sequel of the 1973 one.
+    let mut g = graph(
+        &[
+            tv(501, "Doraemon", "", 26, 1973),
+            tv(2471, "Doraemon (1979)", "", 1787, 1979),
+        ],
+        &[(2471, 501)],
+    );
+    g.nodes[0].end_year = Some(1973);
+    g.nodes[1].end_year = Some(2005);
+    let later = "Doraemon (1979) - S01-S04 - Hindi+Tamil+Telugu dub (India) [ATTKC]";
+    assert_rival(verdict(&g, 501, later), 2471, Tier::Structure);
+    assert_eq!(verdict(&g, 2471, later), Verdict::Spans);
+
+    // A pack from the first season on is every season's, and so is one
+    // dated the year after it (Tokyo Ghoul began and ended in 2014).
+    let mut g = graph(
+        &[
+            tv(16498, "Shingeki no Kyojin", "Attack on Titan", 25, 2013),
+            tv(
+                20958,
+                "Shingeki no Kyojin Season 2",
+                "Attack on Titan Season 2",
+                12,
+                2017,
+            ),
+        ],
+        &[(20958, 16498)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([2013, 2017]) {
+        node.end_year = Some(end);
+    }
+    let whole = "[EMBER] Shingeki no Kyojin (2013-2021) (Season 1+2+3+4 {Part 1}) [BDRip] [1080p Dual Audio HEVC 10 bits] (Attack on Titan)";
+    for id in [16498, 20958] {
+        assert_eq!(verdict(&g, id, whole), Verdict::Spans, "{id}");
+    }
+
+    let mut g = graph(
+        &[
+            tv(20605, "Tokyo Ghoul", "Tokyo Ghoul", 12, 2014),
+            tv(20850, "Tokyo Ghoul √A", "Tokyo Ghoul √A", 12, 2015),
+        ],
+        &[(20850, 20605)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([2014, 2015]) {
+        node.end_year = Some(end);
+    }
+    let late = "[Deadmau- RAWS] Tokyo Ghoul / 東京喰種-トーキョーグール- (2015-2018) [S01-04 + OVA] [RUS] + [JAP] [XviD] BDRip 400p";
+    assert_eq!(verdict(&g, 20605, late), Verdict::Spans);
+}
+
+#[test]
+fn a_films_year_behind_the_seasons_dates_no_pack() {
+    let mut g = graph(
+        &[
+            tv(1, "Show", "", 12, 2013),
+            tv(2, "Show Season 2", "", 12, 2017),
+            tv(3, "Show Season 3", "", 12, 2018),
+            movie(4, "Show: Lost City", 2018),
+            movie(5, "Show: Last City", 2020),
+            tv(6, "Show Zero", "", 12, 2015),
+            movie(7, "Show Zero: Dawn", 2015),
+        ],
+        &[(2, 1), (3, 2), (4, 3), (5, 4)],
+    );
+    for (id, relation) in [(6, "ALTERNATIVE"), (7, "SIDE_STORY")] {
+        g.edges.push(GraphEdge {
+            from: 1,
+            to: id,
+            relation: relation.to_string(),
+        });
+    }
+    for node in &mut g.nodes {
+        node.end_year = node.season_year;
+    }
+    for title in [
+        "[Group] Show S01-S03 + Movie Last City 2020 [1080p]",
+        "[Group] Show S1+S2+S3 + Last City Movie (2020) [1080p]",
+        // The third season is of that year too, and no pack's first.
+        "[Group] Show S01-S03 + Film 2018 [1080p]",
+    ] {
+        assert_eq!(verdict(&g, 1, title), Verdict::Spans, "{title}");
+    }
+    for title in [
+        // The franchise has no film of that year: another show's pack.
+        "[Group] Show S01-S03 + Movie 2024 [1080p]",
+        // A series that is its own first season began that year.
+        "[Group] Show Zero S01-S03 + Movie 2015 [1080p]",
+        // The year is not behind the film.
+        "[Group] Show (2020) S01-S03 + Movie [1080p]",
+        "[Group] Show S01-S03 (2020) + Movie [1080p]",
+    ] {
+        assert!(verdict(&g, 1, title).is_veto(), "{title}");
+    }
+}
+
+/// AniList's three Doraemon series, each the sequel of the one before.
+/// The 1979 one ended in the year the 2005 one began, which is on the air
+/// with no episode count.
+fn doraemon() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(501, "Doraemon", "", 26, 1973),
+            Node {
+                format: "TV_SHORT",
+                ..tv(2471, "Doraemon (1979)", "Doraemon", 1787, 1979)
+            },
+            tv(8687, "Doraemon (2005)", "", 0, 2005),
+        ],
+        &[(2471, 501), (8687, 2471)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([Some(1973), Some(2005), None]) {
+        node.end_year = end;
+        node.title_native = "ドラえもん".to_string();
+    }
+    g.nodes[2].title_native = "ドラえもん (2005)".to_string();
+    g.nodes[2].episodes = None;
+    g
+}
+
+#[test]
+fn the_year_beside_the_name_is_the_show_that_began_in_it() {
+    let g = doraemon();
+    for title in [
+        "[Ommex] Doraemon (2005) Episode 946 [ENG SUB][1080p x265 AAC]",
+        "[NanakoRaws] Doraemon (2005) - 946 (NBN TV 1080p HEVC AAC)",
+        "[NanakoRaws] Doraemon (2005) S01E935 (NBN TV 1080p HEVC AAC)",
+        "[Xera] Doraemon (2005) - 857 (Story 1448 + 1228) (1080p) [90BC292B]",
+        "[ZG] Doraemon (2005) 143 (720p)",
+        "[shincaps] Doraemon (2005) - 001 (CS-EX1 1440x1080 MPEG2 AAC).ts",
+        "[Ommex] Doraemon (2005) Episodes 922-935 [ENG SUB][1080p x265 AAC]",
+    ] {
+        assert_eq!(verdict(&g, 8687, title), Verdict::Target, "{title}");
+        assert_rival(verdict(&g, 2471, title), 8687, Tier::Structure);
+        // Nor is it the 1979 series', seen from the first one.
+        assert_rival(verdict(&g, 501, title), 8687, Tier::Structure);
+        let is_dated = |id| {
+            is_target_by_year(
+                &g.build(id, &[]).unwrap(),
+                &crate::services::release_title::parse(title),
+            )
+        };
+        assert!(is_dated(8687) && !is_dated(2471), "{title}");
+    }
+    for title in [
+        "[BlueMoon] Doraemon (1979) - 1769 [480p][647B1F17].mkv",
+        "[NanakoRaws] Doraemon (1979) - 1661-1668 (EX-CS2 TV 1080p HEVC AAC)",
+        // A year of the run that no show began in.
+        "[NanakoRaws] Doraemon (1980) - 1670+768 (EX-CS2 1440x1080 x265 AAC).mkv",
+        "Doraemon - 0480 - Peach Boy Dumplings [Orange-Flash]",
+    ] {
+        assert_eq!(verdict(&g, 2471, title), Verdict::Target, "{title}");
+        assert_rival(
+            verdict(&g, 8687, title),
+            2471,
+            if title.contains("(19") {
+                Tier::Structure
+            } else {
+                Tier::NamesFully
+            },
+        );
+    }
+}
+
+#[test]
+fn a_later_shows_year_stands_whatever_its_numbers() {
+    // TVDB files both under one show, the 2014 series as seasons 5 to 7.
+    // Some groups call it season 2.
+    let mut g = graph(
+        &[
+            tv(6702, "FAIRY TAIL", "Fairy Tail", 175, 2009),
+            tv(20626, "FAIRY TAIL (2014)", "Fairy Tail (2014)", 102, 2014),
+        ],
+        &[(20626, 6702)],
+    );
+    g.nodes[0].end_year = Some(2013);
+    g.nodes[1].end_year = Some(2016);
+    let season = |id, season, before: i32| TvdbRow {
+        id,
+        tvdb_id: 114801,
+        season,
+        episode_offset: Some(-before),
+    };
+    g.tvdb = vec![
+        season(6702, 1, 0),
+        season(6702, 2, 48),
+        season(6702, 3, 96),
+        season(6702, 4, 150),
+        season(20626, 5, 0),
+        season(20626, 6, 51),
+        season(20626, 7, 90),
+    ];
+    let own = |id, title: &str| assert_eq!(verdict(&g, id, title), Verdict::Target, "{title}");
+    // Numbers that don't fit the 2014 series: another show, not named.
+    let misnumbered = "[Chinurarete Subs]Fairy Tail - S2 (2014) - 102 [10BIT][GERSUB]";
+    assert_other_show(verdict(&g, 6702, misnumbered), "Fairy Tail - S2 (2014)");
+    own(20626, misnumbered);
+    let weekly = "[DeadFish] Fairy Tail (2014) - 102 [720p][AAC].mp4";
+    assert_rival(verdict(&g, 6702, weekly), 20626, Tier::Structure);
+    own(20626, weekly);
+    // A pack of its seasons is none across the two series.
+    let pack = "[hose] Fairy Tail Season 5-7 (BD 1080p x264 Hi10P FLAC) [Dual Audio] | Fairy Tail Series 2 | FAIRY TAIL (2014)";
+    assert_rival(verdict(&g, 6702, pack), 20626, Tier::Structure);
+    let both = "[Judas] Fairy Tail (2009-2014) (Seasons 1-8 + OVAs) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs] (Batch)";
+    assert_eq!(verdict(&g, 6702, both), Verdict::Spans);
+    // The first series' year is on its own seasons.
+    own(
+        6702,
+        "[BlackRabbit] Fairy Tail (2009) - S02 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]",
+    );
+}
+
+#[test]
+fn a_year_of_the_run_is_a_later_shows_only_when_the_title_is_its_whole_name() {
+    // On the air from 2003 to 2006.
+    let with = |other: Node| {
+        let mut g = graph(&[tv(1, "Show", "", 100, 2003), other], &[(2, 1)]);
+        g.nodes[0].end_year = Some(2006);
+        g
+    };
+    let title = "[Group] Show (2005) - 45 [480p]";
+    let later = with(tv(2, "Show", "", 50, 2005));
+    assert_rival(verdict(&later, 1, title), 2, Tier::Structure);
+    // A later season's marker or a word of its name the title doesn't
+    // say (one letter is a word), a film, and a show that began in
+    // another year.
+    for other in [
+        tv(2, "Show 2nd Season", "", 50, 2005),
+        tv(2, "Show 2nd Cour", "", 50, 2005),
+        tv(2, "Show Gaiden", "", 50, 2005),
+        tv(2, "Show Z", "", 50, 2005),
+        movie(2, "Show", 2005),
+        tv(2, "Show", "", 50, 2004),
+    ] {
+        let v = verdict(&with(other), 1, title);
+        assert!(!v.is_veto(), "{v:?}");
+    }
+    // The user gave the series that year.
+    let alternate = ["Show (2005)".to_string()];
+    let named = later.build(1, &alternate).unwrap();
+    assert!(!identify(&named, title).is_veto());
+    // Nothing says when the series began.
+    let mut undated = later;
+    undated.nodes[0].season_year = None;
+    assert!(!verdict(&undated, 1, title).is_veto());
+}
+
+#[test]
+fn a_year_of_the_run_stays_with_the_series_only_the_name_says() {
+    // `Show G` ran into the year `Show` began again in.
+    let mut g = graph(
+        &[
+            tv(1, "Show G", "", 48, 2017),
+            tv(2, "Show (2018)", "Show", 52, 2018),
+        ],
+        &[(2, 1)],
+    );
+    g.nodes[0].end_year = Some(2018);
+    g.nodes[0].title_native = "番組G".to_string();
+    g.nodes[1].title_native = "番組".to_string();
+    for title in [
+        "[Group] Show G (2018) - 14 [1080p]",
+        "[Group] Show G S01 (2018) - 14 [1080p]",
+        "[Group] Show G Season 1 (2018) [1080p]",
+        "[Group] 番組G (2018) - 14 [1080p]",
+    ] {
+        let v = verdict(&g, 1, title);
+        assert!(!v.is_veto(), "{title}: {v:?}");
+    }
+    // Words neither goes by say nothing of the earlier one.
+    for title in [
+        "[Group] Show (2018) - 14 [1080p]",
+        "[Group] Show S01 (2018) - 14 [1080p]",
+        "[Group] New Show (2018) - 14 [1080p]",
+        "[Group] 番組 (2018) - 14 [1080p]",
+    ] {
+        assert_rival(verdict(&g, 1, title), 2, Tier::Structure);
+        assert_eq!(verdict(&g, 2, title), Verdict::Target, "{title}");
+    }
+}
+
+#[test]
+fn a_season_or_format_the_title_says_keeps_the_year_from_a_series_without_it() {
+    // A sequel told apart by a mark alone, and the first season on a disc
+    // of the next year.
+    let seasons = |sequel: &'static str| {
+        let mut g = graph(
+            &[tv(1, "Show", "", 12, 2014), tv(2, sequel, "", 12, 2015)],
+            &[(2, 1)],
+        );
+        g.nodes[0].end_year = Some(2014);
+        g.nodes[1].end_year = Some(2015);
+        g.tvdb = [(1, 1), (2, 2)]
+            .map(|(id, season)| TvdbRow {
+                id,
+                tvdb_id: 9,
+                season,
+                episode_offset: Some(0),
+            })
+            .to_vec();
+        g
+    };
+    let marked = seasons("Show!");
+    for title in [
+        "[Group] Show (2015) (Season 1) [BDRip]",
+        "[Group] Show S01E05 (2015) [1080p]",
+    ] {
+        let v = verdict(&marked, 1, title);
+        assert!(!v.is_veto(), "{title}: {v:?}");
+    }
+    let bare = "[Group] Show (2015) - 05 [1080p]";
+    assert_rival(verdict(&marked, 1, bare), 2, Tier::Structure);
+    // A year in the sequel's own title is its name, whatever season a
+    // group calls it.
+    let dated = seasons("Show (2015)");
+    assert_other_show(
+        verdict(&dated, 1, "[Group] Show (2015) - S01E05 [1080p]"),
+        "Show (2015)",
+    );
+
+    let ova = Node {
+        format: "OVA",
+        ..tv(1, "Show", "", 12, 2008)
+    };
+    let mut g = graph(&[ova, tv(2, "Show", "", 12, 2010)], &[(2, 1)]);
+    g.nodes[0].end_year = Some(2015);
+    let v = verdict(&g, 1, "[Group] Show OVA (2010) - 05 [720p]");
+    assert!(!v.is_veto(), "{v:?}");
+    let v = verdict(&g, 1, "[Group] Show (2010) - 05 [720p]");
+    assert_rival(v, 2, Tier::Structure);
 }
 
 /// A 2004 series that ended in 2011 and its 2026 remake, on the air with no
@@ -1986,4 +3148,423 @@ fn a_volume_is_read_off_a_shows_name_and_not_a_films() {
     let disc = "[ReinForce] Gintama. 2017 Vol 3 (BDRip 1920x1080 x264 FLAC)";
     let v = verdict(&gintama, 97889, disc);
     assert!(!v.is_veto(), "{v:?}");
+}
+
+/// The 1997 Berserk as its franchise walk finds it: AniList links it to
+/// the films that retell it, and the 2016 series, whose later season was
+/// numbered on from it, to the last of those.
+fn berserk() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(33, "Kenpuu Denki Berserk", "Berserk", 25, 1997),
+            movie(12115, "Berserk: Ougon Jidai-hen III - Kourin", 2013),
+            tv(21560, "Berserk", "Berserk (2016)", 12, 2016),
+            tv(97643, "Berserk 2", "Berserk 2", 12, 2017),
+        ],
+        &[(97643, 21560)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([1998, 2013, 2016, 2017]) {
+        node.end_year = Some(end);
+    }
+    for (from, to, relation) in [(33, 12115, "ALTERNATIVE"), (12115, 21560, "SEQUEL")] {
+        g.edges.push(GraphEdge {
+            from,
+            to,
+            relation: relation.to_string(),
+        });
+    }
+    g.around(33).expect("the 1997 series is a node")
+}
+
+#[test]
+fn a_remake_reached_past_another_telling_is_a_later_show() {
+    let g = berserk();
+    let franchise = g.build(33, &[]).unwrap();
+    assert!(franchise.entry(21560).is_some_and(|e| !e.on_chain));
+    for (title, posted) in [
+        ("[HorribleSubs] Berserk - 05 [1080p].mkv", 2016),
+        ("Berserk - 05 (1280x720 HEVC2 AAC).mkv", 2016),
+        ("Berserk 01-12 (1280x720 HEVC2 AAC) (Batch)", 2016),
+        (
+            "[Erai-raws] Berserk - 05 [1080p][Multiple Subtitle][10B2A837].mkv",
+            2017,
+        ),
+    ] {
+        // The name alone is either's: no veto.
+        assert!(!verdict(&g, 33, title).is_veto(), "{title}");
+        assert_eq!(
+            later(&g, 33, title, posted).as_deref(),
+            Some("Berserk (2016)"),
+            "{title}"
+        );
+    }
+    // What only the 1997 series can be.
+    for (title, posted) in [
+        ("[DeadFish] Berserk - Batch [BD][720p][MP4][AAC]", 2013),
+        ("[Group] Berserk 01-25 [1080p]", 2018),
+        ("[Group] Berserk (1997) - 05 [1080p]", 2019),
+        (
+            "[Erai-raws] Kenpuu Denki Berserk - 01 ~ 25 [1080p NF WEBRip HEVC AAC][MultiSub] [BATCH]",
+            2025,
+        ),
+        (
+            "Kenpuu Denki Berserk [BD JP, 1080p, x264 10-bit, AAC] [DEXA]",
+            2018,
+        ),
+    ] {
+        assert_eq!(later(&g, 33, title, posted), None, "{title}");
+    }
+}
+
+#[test]
+fn a_remakes_later_season_numbered_on_from_it_is_the_remakes() {
+    let g = berserk();
+    let title = "[HorribleSubs] Berserk - 17 [720p].mkv";
+    for posted in [Some(2017), None] {
+        assert_eq!(
+            later(&g, 33, title, posted).as_deref(),
+            Some("Berserk (2016)")
+        );
+    }
+    // The remake had 12 episodes until its second season began.
+    assert_eq!(later(&g, 33, title, 2016), None);
+    // And has 24 with it.
+    let last = "[Group] Berserk - 25 [720p]";
+    assert_eq!(later(&g, 33, last, 2018), None);
+    // A pack of both seasons is the remake's, one of the original's 25 is
+    // not.
+    for (pack, show) in [
+        (
+            "[Group] Berserk (01-24) [1080p] (Batch)",
+            Some("Berserk (2016)"),
+        ),
+        (
+            "[Group] Berserk (13-24) [1080p] (Batch)",
+            Some("Berserk (2016)"),
+        ),
+        ("[Group] Berserk (01-25) [1080p] (Batch)", None),
+        ("[Group] Berserk (05-24) [1080p] (Batch)", None),
+    ] {
+        assert_eq!(later(&g, 33, pack, 2018).as_deref(), show, "{pack}");
+    }
+}
+
+/// Attack on Titan with the Chinese name as the alternate title of
+/// `target`, which a person adds to find Chinese releases.
+fn aot_with_the_chinese_name(target: i64) -> Franchise {
+    graph(
+        &[
+            tv(16498, "Shingeki no Kyojin", "Attack on Titan", 25, 2013),
+            tv(
+                20958,
+                "Shingeki no Kyojin Season 2",
+                "Attack on Titan Season 2",
+                12,
+                2017,
+            ),
+            tv(
+                110277,
+                "Shingeki no Kyojin: The Final Season",
+                "Attack on Titan Final Season",
+                16,
+                2020,
+            ),
+            tv(
+                131681,
+                "Shingeki no Kyojin: The Final Season Part 2",
+                "Attack on Titan Final Season Part 2",
+                12,
+                2022,
+            ),
+            Node {
+                id: 146984,
+                romaji: "Shingeki no Kyojin: The Final Season - Kanketsu-hen Zenpen",
+                english: "Attack on Titan Final Season THE FINAL CHAPTERS Special 1",
+                format: "SPECIAL",
+                episodes: 1,
+                year: 2023,
+            },
+        ],
+        &[
+            (20958, 16498),
+            (110277, 20958),
+            (131681, 110277),
+            (146984, 131681),
+        ],
+    )
+    .build(
+        target,
+        &["进击的巨人".to_string(), "進擊的巨人".to_string()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_alternate_title_leaves_the_final_season_its_own() {
+    for (target, title) in [
+        (
+            16498,
+            "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        ),
+        (
+            20958,
+            "[NC-Raws] 进击的巨人 The Final Season Part 2 / Kyojin F Part 2 - 04 (B-Global 1920x1080 AVC AAC MKV)",
+        ),
+        (
+            20958,
+            "[NC-Raws] 进击的巨人 The Final Season Part 2（泰配版） / Thai ver. - 01 (B-Global 1920x1080 HEVC AAC MKV)",
+        ),
+    ] {
+        let v = identify(&aot_with_the_chinese_name(target), title);
+        assert!(
+            matches!(v, Verdict::Rival(_)),
+            "{title} for {target}: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn an_alternate_title_leaves_the_final_seasons_first_part_its_own() {
+    let title = "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)";
+    let v = identify(&aot_with_the_chinese_name(131681), title);
+    assert!(
+        matches!(&v, Verdict::Rival(r) if r.entry == Some(110277)),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn a_part_named_beside_the_final_season_is_that_parts() {
+    // The part in brackets of its own, or a word.
+    for title in [
+        "[7³ACG x Sakurato] Shingeki no Kyojin 進撃の巨人 The Final Season (Part.2) [BDRip 1080p x265 FLAC]",
+        "[Marchi&NB] Shingeki no Kyojin, The Final Season [Part Two] - Bluray (Arabic Subtitle)",
+    ] {
+        let v = identify(&aot_with_the_chinese_name(110277), title);
+        assert!(
+            matches!(&v, Verdict::Rival(r) if r.entry == Some(131681)),
+            "{title}: {v:?}"
+        );
+        let v = identify(&aot_with_the_chinese_name(131681), title);
+        assert_eq!(v, Verdict::Target, "{title}");
+    }
+    // Refused for another season in the name of the part it is.
+    let title = "[naiyas] Attack on Titan - Shingeki no Kyojin (The Final Season Part 2) - (WEBDL 1080p HEVC - 10 AAC Multiple Subtitle)";
+    for target in [16498, 20958] {
+        let v = identify(&aot_with_the_chinese_name(target), title);
+        assert!(
+            matches!(&v, Verdict::Rival(r) if r.entry == Some(131681)),
+            "{target}: {v:?}"
+        );
+    }
+    // A part no entry is named after is not the first one's either: RSS
+    // hands a refused release to the entry the refusal names.
+    let title =
+        "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv";
+    let v = identify(&aot_with_the_chinese_name(131681), title);
+    assert!(
+        !matches!(&v, Verdict::Rival(r) if r.entry == Some(110277)),
+        "{v:?}"
+    );
+    // Both parts in one box.
+    let title = "[Group] Shingeki no Kyojin (The Final Season Part 1+2) 01-28 [1080p]";
+    for target in [110277, 131681] {
+        let v = identify(&aot_with_the_chinese_name(target), title);
+        assert_eq!(v, Verdict::Spans, "{target}");
+    }
+}
+
+#[test]
+fn an_alternate_title_does_not_make_the_final_season_its_later_parts() {
+    // By the Chinese name every entry of the final season looks alike. The
+    // numbers are the first part's.
+    for (target, title) in [
+        (
+            146984,
+            "[酷漫404][进击的巨人.最终季][1080P][WEB][02][日配][简中日特效字幕(内嵌+外挂)][MKV][字幕组招人內详]",
+        ),
+        (
+            131681,
+            "[酷漫404][进击的巨人.最终季][1080P][WEB][02][日配][简中日特效字幕(内嵌+外挂)][MKV][字幕组招人內详]",
+        ),
+        (
+            131681,
+            "[酷漫404][进击的巨人.最终季][1080P][WEB][01-16][日配][简日对白字幕+特效注解字幕(内嵌+外挂)][HEVC-10bit AAC][MKV][字幕组招人內详]",
+        ),
+    ] {
+        let v = identify(&aot_with_the_chinese_name(target), title);
+        assert!(
+            matches!(&v, Verdict::Rival(r) if r.entry == Some(110277)),
+            "{title}: {v:?}"
+        );
+        let v = identify(&aot_with_the_chinese_name(110277), title);
+        assert!(!v.is_veto(), "{title}: {v:?}");
+    }
+    // The special's own, its full name in brackets.
+    let title = "[台配] 进击的巨人 The Final Season 完结篇  (Attack on Titan: The Final Season - Kanketsu-hen) (Mandarin Chinese Dub) [繁字][CHT][國語][国语][中文配音][中配版] (Season 4 Part 3) (Shingeki no Kyojin) (進擊的巨人 完結篇)";
+    let v = identify(&aot_with_the_chinese_name(146984), title);
+    assert_eq!(v, Verdict::Target);
+    // The second part's own: a number only it has, and its part.
+    for title in [
+        "[Group][进击的巨人.最终季][76][1080p]",
+        "[Group][进击的巨人.最终季 Part 2][02][1080p]",
+    ] {
+        let v = identify(&aot_with_the_chinese_name(131681), title);
+        assert!(!v.is_veto(), "{title}: {v:?}");
+    }
+}
+
+#[test]
+fn an_alternate_title_beside_the_series_name_keeps_the_final_seasons_parts_apart() {
+    // (the alternate title, the entry it is set on, another part's release)
+    for (alternate, target, title) in [
+        // Part 1's sixteen episodes and part 2's twelve, for a special.
+        (
+            "Shingeki no Kyojin",
+            146984,
+            "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+        ),
+        (
+            "Shingeki no Kyojin",
+            162314,
+            "[ShouryuuReppa] Shingeki no Kyojin (The Final Season Part 2) 1080p [HEVC][x265][10bit][AAC]",
+        ),
+        // The other special's file.
+        (
+            "Shingeki no Kyojin",
+            162314,
+            "[Raze] Shingeki no Kyojin (Attack on Titan) - The Final Season Part 3 - Part 1 x265 10bit 1080p 143.8561fps.mkv",
+        ),
+        (
+            "AoT",
+            162314,
+            "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 01 (1080p) [16A521B0].mkv",
+        ),
+        // Hand-written: part 1's pack, named like the DBD-Raws box.
+        (
+            "进击的巨人",
+            131681,
+            "[Group] 进击的巨人 最终季 / Shingeki no Kyojin The Final Season [01-16][1080p]",
+        ),
+        // The specials' files, for the twelve episodes of part 2.
+        (
+            "Shingeki no Kyojin",
+            131681,
+            "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv",
+        ),
+        (
+            "Shingeki no Kyojin",
+            131681,
+            "[BDMV] Shingeki no Kyojin The Final Season Ep. 88-89 [ITA]",
+        ),
+        // Part 1's pack, dated by the year it began.
+        (
+            "Attack on Titan",
+            131681,
+            "Attack on Titan/Shingeki no Kyojin The Final Season/Season 4/S04 - 2020 1080p WEBRip 10bits x265-Rapta",
+        ),
+        // The first special's file, the second called what both are.
+        (
+            "Shingeki no Kyojin: The Final Season Part 3",
+            162314,
+            "[Raze] Shingeki no Kyojin (Attack on Titan) - The Final Season Part 3 - Part 1 x265 10bit 1080p 143.8561fps.mkv",
+        ),
+    ] {
+        let graph: FranchiseGraph = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/franchises/shingeki-no-kyojin.json"
+        ))
+        .unwrap();
+        let franchise = graph.build(target, &[alternate.to_string()]).unwrap();
+        let v = identify(&franchise, title);
+        assert!(v != Verdict::Target, "{alternate} on {target}: {title}");
+    }
+}
+
+#[test]
+fn an_alternate_title_leaves_each_part_of_the_final_season_its_own_releases() {
+    let graph: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/franchises/shingeki-no-kyojin.json"
+    ))
+    .unwrap();
+    for alternate in [
+        "Shingeki no Kyojin",
+        "Attack on Titan",
+        "Attack on Titan Season 4",
+        "Attack on Titan Final Season",
+    ] {
+        for (target, title) in [
+            (
+                110277,
+                "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+            ),
+            (
+                131681,
+                "[ShouryuuReppa] Shingeki no Kyojin (The Final Season Part 2) 1080p [HEVC][x265][10bit][AAC]",
+            ),
+            (
+                131681,
+                "[Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season",
+            ),
+            (
+                146984,
+                "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 01 (1080p) [16A521B0].mkv",
+            ),
+            (
+                162314,
+                "Attack.on.Titan/Shingeki.no.Kyojin.The.Final.Season.Part.4.The.Final.Chapters.Special.2.1080p.CR.WEBRip.x264-Rapta",
+            ),
+        ] {
+            let franchise = graph.build(target, &[alternate.to_string()]).unwrap();
+            let v = identify(&franchise, title);
+            assert_eq!(v, Verdict::Target, "{alternate} on {target}: {title}");
+        }
+    }
+}
+
+/// Prowlarr's `S01` behind the words is no word on the season: they are.
+#[test]
+fn an_added_first_season_tag_does_not_hide_the_final_season() {
+    let mut show = graph(
+        &[
+            tv(1, "Hoshi no Umi", "Sea of Stars", 25, 2013),
+            tv(
+                2,
+                "Hoshi no Umi Season 2",
+                "Sea of Stars Season 2",
+                12,
+                2017,
+            ),
+            tv(
+                3,
+                "Hoshi no Umi: The Final Season",
+                "Sea of Stars Final Season",
+                16,
+                2021,
+            ),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    show.tvdb = [(1, 1), (2, 2), (3, 3)]
+        .into_iter()
+        .map(|(id, season)| TvdbRow {
+            id,
+            tvdb_id: 9,
+            season,
+            episode_offset: Some(0),
+        })
+        .collect();
+    for title in [
+        "[Group] Hoshi no Umi: The Final Season S01 [BD 1080p]",
+        "[Group] Hoshi no Umi (The Final Season) S01 [BD 1080p]",
+        "[Group] Hoshi no Umi The Final Season S01  - 01 ~ 16 [1080p]",
+    ] {
+        for other in [1, 2] {
+            let v = verdict(&show, other, title);
+            assert!(
+                matches!(&v, Verdict::Rival(r) if r.entry == Some(3)),
+                "{title} for {other}: {v:?}"
+            );
+        }
+        assert_eq!(verdict(&show, 3, title), Verdict::Target, "{title}");
+    }
 }

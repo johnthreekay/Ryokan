@@ -1,0 +1,940 @@
+---
+source: tests/identify_corpora.rs
+expression: "hits.join(\"\\n\")"
+---
+100182 Sword Art Online: Alicization
+    Sword Art Online Alicization - War of Underworld
+    Sword Art Online: Alicization - War of Underworld
+100182 Sword Art Online: Alicization
+    Sword Art Online Alicization - War of Underworld - S02E
+    Sword Art Online: Alicization - War of Underworld
+100182 Sword Art Online: Alicization
+    Sword Art Online: Alicization - War of Underworld
+    Sword Art Online: Alicization - War of Underworld
+10087 Fate/Zero
+    Fate Zero Einzbern Consultation Room Special
+    Fate/Zero: Onegai! Einzbern Soudanshitsu
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-Sama Wa Kokurasetai - Ultra Romantic
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-Sama Wa Kokurasetai - Ultra Romantic - Vol 1
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-Sama Wa Kokurasetai - Ultra Romantic - Vol 2
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-Sama Wa Kokurasetai - Ultra Romantic - Vol 3
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-Sama Wa Kokurasetai - Ultra Romantic - Vol 4
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-Sama Wa Kokurasetai - Ultra Romantic - Vol 5
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-Sama Wa Kokurasetai - Ultra Romantic - Vol 6
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-Sama wa Kokurasetai - First Kiss wa Owaranai
+    Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-sama wa Kokurasetai - First Kiss wa Owaranai
+    Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-sama wa Kokurasetai - Otona e no Kaidan
+    Kaguya-sama wa Kokurasetai: Otona e no Kaidan
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-sama wa Kokurasetai - Ultra Romantic
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-sama wa Kokurasetai - Ultra Romantic - Vol 1
+    Kaguya-sama wa Kokurasetai: Ultra Romantic
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-sama: Love Is War - Stairway to Adulthood
+    Kaguya-sama wa Kokurasetai: Otona e no Kaidan
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-sama: Love Is War - The First Kiss That Never Ends Season 1
+    Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-sama: Love Is War - The First Kiss That Never Ends 第1夜
+    Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai
+101921 Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen
+    Kaguya-sama: Love is War - The First Kiss That Never Ends
+    Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai
+101973 Meng Qi Shi Shen
+    Meng Qi Shi Shen - Huanxi Zhui Hun
+    Meng Qi Shi Shen: Huanxi Zhui Hun
+10278 THE IDOLM@STER
+    The iDOL M@STER Shiny Festa - Funky Note
+    The Idolm@ster: Shiny Festa
+10278 THE IDOLM@STER
+    The iDOL M@STER Shiny Festa - Groovy Tune
+    The Idolm@ster: Shiny Festa
+10278 THE IDOLM@STER
+    The iDOL M@STER Shiny Festa - Honey Sound
+    The Idolm@ster: Shiny Festa
+104461 Heya Camp△
+    Laid-Back Camp
+    Yuru Camp△
+105333 Dr. STONE
+    Dr Stone - Science Future
+    Dr. STONE: SCIENCE FUTURE
+105333 Dr. STONE
+    Dr Stone - Stone Wars
+    Dr. STONE: STONE WARS
+10588 Persona 4 the Animation
+    Persona 4 The Golden Animation
+    Persona 4 the Golden Animation
+108632 Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season
+    Re Zero kara Hajimeru Break Time
+    Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+110277 Shingeki no Kyojin: The Final Season
+    Attack on Titan - The Final Season - S04P03 - THE FINAL CHAPTERS - Special
+    Shingeki no Kyojin: Chimi Kyara Gekijou - Final
+110277 Shingeki no Kyojin: The Final Season
+    Attack on Titan - The Final Season - S04P04 - THE FINAL CHAPTERS - Special
+    Shingeki no Kyojin: Chimi Kyara Gekijou - Final
+110292 Chuunibyou demo Koi ga Shitai! Movie: Take On Me Mini-Drama - Koukai Chokuzen no... Kaiko Gekijou
+    Chuunibyou demo Koi ga Shitai! Ren Lite
+    Chuunibyou demo Koi ga Shitai! Ren
+112716 Muv-Luv Alternative
+    Muv-Luv Alternative - Total Eclipse
+    Muv-Luv Alternative: Total Eclipse
+113415 Jujutsu Kaisen
+    Jujutsu Kaisen - Shimetsu Kaiyuu - Zenpen
+    Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen
+113415 Jujutsu Kaisen
+    Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen
+    Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen
+113717 Ousama Ranking
+    Ousama Ranking Yuuki no Takarabako
+    Ousama Ranking: Yuuki no Takarabako
+113717 Ousama Ranking
+    Ousama Ranking Yuuki no Takarabako - NCED
+    Ousama Ranking: Yuuki no Takarabako
+113717 Ousama Ranking
+    Ousama Ranking Yuuki no Takarabako - NCOP
+    Ousama Ranking: Yuuki no Takarabako
+1138 Medarot
+    Medarot Damashii
+    Medarot Damashii
+116674 BLEACH: Sennen Kessen-hen
+    BLEACH Thousand-Year Blood War - The Calamity
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+116674 BLEACH: Sennen Kessen-hen
+    BLEACH: Thousand-Year Blood War - The Calamity
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+116674 BLEACH: Sennen Kessen-hen
+    Bleach - Sennen Kessen-hen Kashin-tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+116674 BLEACH: Sennen Kessen-hen
+    Bleach Sennen Kessen Hen - Kashin Tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+116674 BLEACH: Sennen Kessen-hen
+    Bleach Sennen Kessen-hen - Kashin-tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+116674 BLEACH: Sennen Kessen-hen
+    Bleach: Sennen Kessen Hen - Kashin Tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+116674 BLEACH: Sennen Kessen-hen
+    Bleach: Sennen Kessen Hen - Soukoku Tan
+    BLEACH: Sennen Kessen-hen - Soukoku-tan
+116674 BLEACH: Sennen Kessen-hen
+    Bleach: Sennen Kessen-hen - Ketsubetsu-tan
+    BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+11741 Fate/Zero 2nd Season
+    Fate Zero Einzbern Consultation Room Special
+    Fate/Zero: Onegai! Einzbern Soudanshitsu
+11757 Sword Art Online
+    Sword Art Online - Alicization
+    Sword Art Online: Alicization
+11757 Sword Art Online
+    Sword Art Online - Alicization - War of Underworld
+    Sword Art Online: Alicization
+118399 Hanyou no Yashahime
+    Yashahime - Princess Half-Demon - The Second Act
+    Hanyou no Yashahime: Ni no Shou
+119661 Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2
+    Re Zero kara Hajimeru Break Time
+    Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+120120 Tokyo Revengers
+    Tokyo Revengers - Santen Sensou Hen
+    Tokyo Revengers: Santen Sensou-hen
+120120 Tokyo Revengers
+    Tokyo Revengers - Tenjiku Hen
+    Tokyo Revengers: Tenjiku-hen
+120120 Tokyo Revengers
+    Tokyo Revengers: Santen Sensou Hen
+    Tokyo Revengers: Santen Sensou-hen
+120120 Tokyo Revengers
+    Tokyo Revengers: Seiya Kessen Hen
+    Tokyo Revengers: Seiya Kessen-hen
+120120 Tokyo Revengers
+    Tokyo Revengers: Tenjiku Hen
+    Tokyo Revengers: Tenjiku-hen
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re - Zero Kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re ZERO Starting Life in Another World - Re ZERO kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu OVAs
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Director's Cut
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Memory Snow
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - The Frozen Bond
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 6
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 7
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8v2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 9
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re Zero kara Hajimeru Isekai Seikatsu The Frozen Bond OVA 2 氷結の絆
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    Re:Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    ReZero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Memory Snow OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    ReZero kara Hajimeru Isekai Seikatsu - NCED1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    ReZero kara Hajimeru Isekai Seikatsu - NCOP1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Unofficial
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+120700 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 3
+    Re:Zero kara Hajimeru Isekai Seikatsu
+121 Hagane no Renkinjutsushi
+    FullMetal Alchemist - Brotherhood
+    Hagane no Renkinjutsushi: FULLMETAL ALCHEMIST
+121 Hagane no Renkinjutsushi
+    Fullmetal Alchemist - Brotherhood
+    Hagane no Renkinjutsushi: FULLMETAL ALCHEMIST
+121 Hagane no Renkinjutsushi
+    Fullmetal Alchemist - Brotherhood OVA
+    Hagane no Renkinjutsushi: FULLMETAL ALCHEMIST
+121 Hagane no Renkinjutsushi
+    Fullmetal Alchemist: Premium Collection
+    Hagane no Renkinjutsushi: PREMIUM COLLECTION
+122519 Wangzhe Rongyao: Rongyao Zhi Zhang
+    Wangzhe Rongyao: Rongyao Zhi Zhang - Mingyun Pian
+    Wangzhe Rongyao: Rongyao Zhi Zhang - Mingyun Pian
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re - Zero Kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re ZERO Starting Life in Another World - Re ZERO kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu OVAs
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - Director's Cut
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - Memory Snow
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - The Frozen Bond
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 6
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 7
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8v2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 9
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re Zero kara Hajimeru Isekai Seikatsu The Frozen Bond OVA 2 氷結の絆
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    ReZero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    ReZero kara Hajimeru Isekai Seikatsu - Memory Snow OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    ReZero kara Hajimeru Isekai Seikatsu - NCED1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    ReZero kara Hajimeru Isekai Seikatsu - NCOP1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    ReZero kara Hajimeru Isekai Seikatsu - Unofficial
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+128306 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season Part 2
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 3
+    Re:Zero kara Hajimeru Isekai Seikatsu
+131681 Shingeki no Kyojin: The Final Season Part 2
+    Attack on Titan - The Final Season - S04P03 - THE FINAL CHAPTERS - Special
+    Shingeki no Kyojin: Chimi Kyara Gekijou - Final
+131681 Shingeki no Kyojin: The Final Season Part 2
+    Attack on Titan - The Final Season - S04P04 - THE FINAL CHAPTERS - Special
+    Shingeki no Kyojin: Chimi Kyara Gekijou - Final
+135865 Youjo Senki II
+    Youjo Shenki 2
+    Youjo Shenki
+1397 Macross 7
+    Macross 7 Dynamite
+    Macross Dynamite 7
+1397 Macross 7
+    Macross 7 Encore
+    Macross 7 Encore
+1397 Macross 7
+    Macross 7 Plus
+    Macross 7 Plus
+140085 Shadowverse Flame
+    Shadowverse Flame - Seven Shadows Hen
+    Shadowverse Flame: Seven Shadows-hen
+142853 Tokyo Revengers: Seiya Kessen-hen
+    Tokyo Revengers - Santen Sensou Hen
+    Tokyo Revengers: Santen Sensou-hen
+142853 Tokyo Revengers: Seiya Kessen-hen
+    Tokyo Revengers - Tenjiku Hen
+    Tokyo Revengers: Tenjiku-hen
+142853 Tokyo Revengers: Seiya Kessen-hen
+    Tokyo Revengers: Santen Sensou Hen
+    Tokyo Revengers: Santen Sensou-hen
+142853 Tokyo Revengers: Seiya Kessen-hen
+    Tokyo Revengers: Tenjiku Hen
+    Tokyo Revengers: Tenjiku-hen
+14355 Yama no Susume
+    Yama no Susume - Next Summit
+    Yama no Susume: Next Summit
+145064 Jujutsu Kaisen 2nd Season
+    Jujutsu Kaisen - Shimetsu Kaiyuu - Zenpen
+    Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen
+145064 Jujutsu Kaisen 2nd Season
+    Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen
+    Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen
+14741 Chuunibyou demo Koi ga Shitai!
+    Love, Chunibyo & Other Delusions! Heart Throb
+    Chuunibyou demo Koi ga Shitai! Ren
+14741 Chuunibyou demo Koi ga Shitai!
+    Love, Chunibyo & Other Delusions:Heart Throb
+    Chuunibyou demo Koi ga Shitai! Ren
+151384 Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai
+    Kaguya-sama Love is War Stairway to Adulthood
+    Kaguya-sama wa Kokurasetai: Otona e no Kaidan
+151384 Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai
+    Kaguya-sama wa Kokurasetai Otona e no Kaidan
+    Kaguya-sama wa Kokurasetai: Otona e no Kaidan
+151384 Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai
+    Kaguya-sama wa Kokurasetai: Otona e no Kaidan
+    Kaguya-sama wa Kokurasetai: Otona e no Kaidan
+153288 Kaijuu 8-gou
+    Kaijuu 8-gou - Narumi no Heijitsu
+    Kaijuu 8-gou: Narumi no Heijitsu
+154587 Sousou no Frieren
+    Sousou no Frieren - Marumaru no Mahou
+    Sousou no Frieren: ●● no Mahou
+1559 Shijou Saikyou no Deshi Kenichi
+    Kenichi: The Mightiest Disciple - OVA - The Attack of Darkness
+    Shijou Saikyou no Deshi Kenichi OVA
+1564 Pocket Monsters Advanced Generation
+    Pocket Monsters Diamond & Pearl
+    Pocket Monsters Diamond & Pearl
+15687 Chuunibyou demo Koi ga Shitai! Lite
+    Chuunibyou demo Koi ga Shitai! Ren Lite
+    Chuunibyou demo Koi ga Shitai! Ren Lite
+15687 Chuunibyou demo Koi ga Shitai! Lite
+    Love, Chunibyo & Other Delusions! Heart Throb
+    Chuunibyou demo Koi ga Shitai! Ren
+15687 Chuunibyou demo Koi ga Shitai! Lite
+    Love, Chunibyo & Other Delusions:Heart Throb
+    Chuunibyou demo Koi ga Shitai! Ren
+1575 Code Geass: Hangyaku no Lelouch
+    CODE GEASS - Roze of the Recapture
+    Code Geass: Dakkan no Rozé
+1575 Code Geass: Hangyaku no Lelouch
+    Code Geass - Dakkan no Roze
+    Code Geass: Dakkan no Rozé
+159322 BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+    BLEACH Thousand-Year Blood War - The Calamity
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+159322 BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+    BLEACH: Thousand-Year Blood War - The Calamity
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+159322 BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+    Bleach - Sennen Kessen-hen Kashin-tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+159322 BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+    Bleach Sennen Kessen Hen - Kashin Tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+159322 BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+    Bleach Sennen Kessen-hen - Kashin-tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+159322 BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+    Bleach: Sennen Kessen Hen - Kashin Tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+159322 BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+    Bleach: Sennen Kessen Hen - Soukoku Tan
+    BLEACH: Sennen Kessen-hen - Soukoku-tan
+161645 Kusuriya no Hitorigoto
+    Maomao no Hitorigoto
+    Maomao no Hitorigoto
+163134 Re:Zero kara Hajimeru Isekai Seikatsu 3rd Season
+    Re Zero kara Hajimeru Break Time
+    Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+163329 Tokyo Revengers: Tenjiku-hen
+    Tokyo Revengers - Santen Sensou Hen
+    Tokyo Revengers: Santen Sensou-hen
+163329 Tokyo Revengers: Tenjiku-hen
+    Tokyo Revengers: Santen Sensou Hen
+    Tokyo Revengers: Santen Sensou-hen
+163329 Tokyo Revengers: Tenjiku-hen
+    Tokyo Revengers: Seiya Kessen Hen
+    Tokyo Revengers: Seiya Kessen-hen
+16498 Shingeki no Kyojin
+    Attack on Titan - Junior High
+    Shingeki! Kyojin Chuugakkou
+16498 Shingeki no Kyojin
+    Shingeki no Kyojin - Lost Girls OVA
+    Shingeki no Kyojin: LOST GIRLS
+169755 BLEACH: Sennen Kessen-hen - Soukoku-tan
+    BLEACH Thousand-Year Blood War - The Calamity
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+169755 BLEACH: Sennen Kessen-hen - Soukoku-tan
+    BLEACH: Thousand-Year Blood War - The Calamity
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+169755 BLEACH: Sennen Kessen-hen - Soukoku-tan
+    Bleach - Sennen Kessen-hen Kashin-tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+169755 BLEACH: Sennen Kessen-hen - Soukoku-tan
+    Bleach Sennen Kessen Hen - Kashin Tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+169755 BLEACH: Sennen Kessen-hen - Soukoku-tan
+    Bleach Sennen Kessen-hen - Kashin-tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+169755 BLEACH: Sennen Kessen-hen - Soukoku-tan
+    Bleach: Sennen Kessen Hen - Kashin Tan
+    BLEACH: Sennen Kessen-hen - Kashin-tan
+169755 BLEACH: Sennen Kessen-hen - Soukoku-tan
+    Bleach: Sennen Kessen-hen - Ketsubetsu-tan
+    BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+17074 Monogatari Series: Second Season
+    Nekomonogatari ~Kuro
+    Nekomonogatari (Kuro)
+172187 Shadowverse Flame: Arc-hen
+    Shadowverse Flame - Seven Shadows Hen
+    Shadowverse Flame: Seven Shadows-hen
+17265 Log Horizon
+    Log Horizon - Entaku Houkai
+    Log Horizon: Entaku Houkai
+176301 Kusuriya no Hitorigoto 2nd Season
+    Maomao no Hitorigoto
+    Maomao no Hitorigoto
+178754 Kaijuu 8-gou 2nd Season
+    Kaijuu 8-gou - Narumi no Heijitsu
+    Kaijuu 8-gou: Narumi no Heijitsu
+182255 Sousou no Frieren 2nd Season
+    Sousou no Frieren - Marumaru no Mahou
+    Sousou no Frieren: ●● no Mahou
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re - Zero Kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re ZERO Starting Life in Another World - Re ZERO kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Director's Cut
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Memory Snow
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - The Frozen Bond
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 6
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 7
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8v2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 9
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re Zero kara Hajimeru Isekai Seikatsu The Frozen Bond OVA 2 氷結の絆
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    Re:Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    ReZero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Memory Snow OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    ReZero kara Hajimeru Isekai Seikatsu - NCED1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    ReZero kara Hajimeru Isekai Seikatsu - NCOP1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Unofficial
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+182417 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 3rd Season
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 3
+    Re:Zero kara Hajimeru Isekai Seikatsu
+18413 Puchitto Gargantia
+    Suisei no Gargantia
+    Suisei no Gargantia
+185874 BLEACH: Sennen Kessen-hen - Kashin-tan
+    Bleach: Sennen Kessen Hen - Soukoku Tan
+    BLEACH: Sennen Kessen-hen - Soukoku-tan
+185874 BLEACH: Sennen Kessen-hen - Kashin-tan
+    Bleach: Sennen Kessen-hen - Ketsubetsu-tan
+    BLEACH: Sennen Kessen-hen - Ketsubetsu-tan
+18671 Chuunibyou demo Koi ga Shitai! Ren
+    Chuunibyou demo Koi ga Shitai! Ren Lite
+    Chuunibyou demo Koi ga Shitai! Ren Lite
+189046 Re:Zero kara Hajimeru Isekai Seikatsu 4th Season
+    Re Zero kara Hajimeru Break Time
+    Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+195516 Kusuriya no Hitorigoto 3rd Season
+    Maomao no Hitorigoto
+    Maomao no Hitorigoto
+20 NARUTO
+    Naruto Naruto Shippuden
+    NARUTO: Shippuuden
+20458 Mahouka Koukou no Rettousei
+    Mahouka Koukou no Rettousei - Raihousha Hen
+    Mahouka Koukou no Rettousei: Raihousha-hen
+20462 Hitsugi no Chaika
+    Hitsugi no Chaika Avenging Battle
+    Hitsugi no Chaika: AVENGING BATTLE
+20521 Hamatora THE ANIMATION
+    Hamatora - Re Hamatora
+    Re:_HAMATORA
+205909 Hotaru no Yomeiri
+    Hotaru no Yomeiri - Choitashi
+    Hotaru no Yomeiri: Choitashi
+205909 Hotaru no Yomeiri
+    Hotaru no Yomeiri - Choitashi Mini Anime
+    Hotaru no Yomeiri: Choitashi
+20843 SHOW BY ROCK!!
+    Show By Rock!! Stars!!
+    SHOW BY ROCK!! STARS!!
+20843 SHOW BY ROCK!!
+    Show by Rock!! Mashumairesh!!
+    SHOW BY ROCK!! Mashumairesh!!
+20879 Durarara!!×2 Ten
+    Durarara!!x2 Shou
+    Durarara!!×2 Shou
+20879 Durarara!!×2 Ten
+    Durarara!!x2 Shou - OVA
+    Durarara!!×2 Shou
+20880 Durarara!!×2 Ketsu
+    Durarara!!x2 Shou
+    Durarara!!×2 Shou
+20880 Durarara!!×2 Ketsu
+    Durarara!!x2 Shou - OVA
+    Durarara!!×2 Shou
+21 ONE PIECE
+    One Piece - Gyojin Tou-hen
+    ONE PIECE: Gyojin Tou-hen
+21236 Beyblade Burst
+    Beyblade Burst DB 04 - Sturm and Drang! Cyclone Ragnaruk!!
+    Beyblade Burst DB
+21284 Flying Witch
+    Flying Witch Petit
+    Flying Witch Petit
+21355 Re:Zero kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Break Time
+    Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+21507 Mob Psycho 100
+    Mob Psycho Mini
+    Mob Psycho mini
+21560 Berserk
+    Berserk - The Golden Age Arc MEMORIAL EDITION
+    Berserk: Ougon Jidai-hen - MEMORIAL EDITION
+21613 Youjo Senki
+    Youjo Shenki
+    Youjo Shenki
+21704 Bananya
+    Bananya - Around the World
+    Bananya: Around the World
+21745 Owarimonogatari (Ge)
+    Zoku Owarimonogatari
+    Zoku Owarimonogatari
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re - ZERO, Starting Life in Another World
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re - Zero Kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re - Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA fixed time
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re ZERO Starting Life in Another World - Re ZERO kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - Director's Cut
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - Memory Snow
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - The Frozen Bond
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 6
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 7
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8v2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 9
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re Zero kara Hajimeru Isekai Seikatsu The Frozen Bond OVA 2 氷結の絆
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re-Zero - Starting Life In Another World From Zero
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    Re:Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    ReZero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    ReZero kara Hajimeru Isekai Seikatsu - Memory Snow OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    ReZero kara Hajimeru Isekai Seikatsu - NCED1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    ReZero kara Hajimeru Isekai Seikatsu - NCOP1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    ReZero kara Hajimeru Isekai Seikatsu - Unofficial
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 1
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21780 Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+    ReZero kara Hajimeru Isekai Seikatsu - Vol 3
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re - ZERO, Starting Life in Another World
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re - Zero Kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re - Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA fixed time
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re ZERO Starting Life in Another World - Re ZERO kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Break Time
+    Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - Director's Cut
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - Memory Snow
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - The Frozen Bond
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 6
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 7
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 8v2
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu - Vol 9
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re Zero kara Hajimeru Isekai Seikatsu The Frozen Bond OVA 2 氷結の絆
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re-Zero - Starting Life In Another World From Zero
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re:Zero S01
+    Re:Zero kara Hajimeru Isekai Seikatsu
+21891 Re:Petit kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+    Re:Zero kara Hajimeru Isekai Seikatsu
+2229 Dragon Quest: Dai no Daibouken
+    Dragon Quest Legend of Hero Abel
+    Dragon Quest: Abel Yuusha Densetsu
+2403 Kodomo no Jikan
+    Kodomo no Jikan Ni Gakki
+    Kodomo no Jikan: Ni Gakki
+2605 Sayonara Zetsubou Sensei
+    Sayonara Zetsubou Sensei Jo - Zoku Zetsubou Shoujo Senshuu
+    Zoku Sayonara Zetsubou Sensei
+2819 Dragon Quest: Abel Yuusha Densetsu
+    Dragon Quest - Dai no Daibouken
+    Dragon Quest: Dai no Daibouken
+2819 Dragon Quest: Abel Yuusha Densetsu
+    Dragon Quest - The Adventure of Dai
+    Dragon Quest: Dai no Daibouken (2020)
+2963 Minami-ke
+    Minami-ke Okaeri
+    Minami-ke: Okaeri
+2963 Minami-ke
+    Minami-ke Okawari
+    Minami-ke: Okawari
+2966 Ookami to Koushinryou
+    Spice and Wolf - Merchant Meets the Wise Wolf
+    Ookami to Koushinryou: MERCHANT MEETS THE WISE WOLF
+3297 ARIA The ORIGINATION
+    Aria the Origination Picture Drama
+    ARIA The ORIGINATION Picture Drama
+3455 To LOVE-Ru
+    To Love-Ru Trouble - Darkness 2nd
+    To LOVE-Ru Darkness
+356 Fate/stay night
+    Fate Stay Night - Unlimited Blade Works
+    Fate/stay night: Unlimited Blade Works
+356 Fate/stay night
+    Fate Stay Night - Unlimited Blade Works TV-1
+    Fate/stay night: Unlimited Blade Works
+356 Fate/stay night
+    Fate strange Fake - S01
+    Fate/strange Fake
+4063 Sekirei
+    Sekirei - Pure Engagement
+    Sekirei: Pure Engagement
+481 Yu☆Gi☆Oh! Duel Monsters
+    Yu-Gi-Oh! Duel Monsters GX
+    Yu☆Gi☆Oh! Duel Monsters GX
+4898 Kuroshitsuji
+    Kuroshitsuji - Midori no Majo-hen
+    Kuroshitsuji: Midori no Majo-hen
+5114 Hagane no Renkinjutsushi: FULLMETAL ALCHEMIST
+    Fullmetal Alchemist Hiromu Arakawa 4-Koma Theater
+    Hagane no Renkinjutsushi: FULLMETAL ALCHEMIST - Arakawa Hiromu Kaki Oroshi 4-koma Gekijou
+518 Mahou no Princess Minky Momo
+    Mahou no Princess Minky Momo - Yume o Dakishimete
+    Mahou no Princess Minky Momo: Yume wo Dakishimete
+5337 Bakugan Battle Brawlers: New Vestroia
+    Bakugan Battle Brawlers Mechtanium Surge
+    Bakugan Battle Brawlers: Mechtanium Surge
+534 Slayers
+    Slayers Next Karaoke Otome no Inori
+    Slayers NEXT
+6205 Kämpfer
+    Kampfer: Fur die Liebe
+    Kämpfer für die Liebe
+7048 Crush Gear Nitro
+    Gekitou! Crush Gear Turbo!
+    Gekitou! Crush Gear TURBO
+7592 Nurarihyon no Mago
+    Nurarihyon no Mago Sennen Makyou
+    Nurarihyon no Mago: Sennen Makyou
+80 Kidou Senshi Gundam
+    Mobile Suit Gundam - Iron-Blooded Orphans
+    Kidou Senshi Gundam: Tekketsu no Orphans
+80 Kidou Senshi Gundam
+    Mobile Suit Gundam - The 08th MS Team
+    Kidou Senshi Gundam: Dai 08 MS Shotai
+80 Kidou Senshi Gundam
+    Mobile Suit Gundam - The Witch from Mercury
+    Kidou Senshi Gundam: Suisei no Majo
+8394 Cyborg 009
+    Cyborg 009 - The Cyborg Soldier
+    Cyborg 009: THE CYBORG SOLDIER
+856 Utawarerumono
+    Utawarerumono - Itsuwari no Kamen
+    Utawarerumono: Itsuwari no Kamen
+856 Utawarerumono
+    Utawarerumono - Itsuwari no Kamen - NCED1
+    Utawarerumono: Itsuwari no Kamen
+856 Utawarerumono
+    Utawarerumono - Itsuwari no Kamen - NCED2
+    Utawarerumono: Itsuwari no Kamen
+856 Utawarerumono
+    Utawarerumono - Itsuwari no Kamen - NCOP1
+    Utawarerumono: Itsuwari no Kamen
+856 Utawarerumono
+    Utawarerumono - Itsuwari no Kamen - NCOP2
+    Utawarerumono: Itsuwari no Kamen
+8624 Digimon Xros Wars
+    Digimon Xros Wars: Aku no Death General to Nanatsu no Oukoku
+    Digimon Xros Wars: Aku no Death General to Nanatsu no Oukoku
+8769 Ore no Imouto ga Konna ni Kawaii Wake ga Nai
+    Oreimo Animated Commentary
+    Ore no Imouto ga Konna ni Kawaii Wake ga Nai Animated Commentary
+9253 Steins;Gate
+    Steins;Gate - Soumei Eichi no Cognitive Computing
+    Steins;Gate: Soumei Eichi no Cognitive Computing
+934 Higurashi no Naku Koro ni
+    Higurashi - When They Cry - SOTSU
+    Higurashi no Naku Koro ni Sotsu
+97767 High School DxD HERO
+    High School DxD BorN
+    High School DxD BorN
+97767 High School DxD HERO
+    High School DxD New
+    High School DxD NEW
+98514 Uma Musume: Pretty Derby
+    Uma Musume Pretty Derby - BNW no Chikai
+    Uma Musume: BNW no Chikai
+98514 Uma Musume: Pretty Derby
+    Uma Musume Pretty Derby - Road to the Top!
+    Uma Musume: Pretty Derby - ROAD TO THE TOP
+98514 Uma Musume: Pretty Derby
+    Umamusume Pretty Derby - Road to the Top
+    Uma Musume: Pretty Derby - ROAD TO THE TOP
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen
+    Ao no Exorcist: Kyoto Fujouou-hen
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen - NCED
+    Ao no Exorcist: Kyoto Fujouou-hen
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen - NCOP
+    Ao no Exorcist: Kyoto Fujouou-hen
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen - OVA
+    Ao no Exorcist: Kyoto Fujouou-hen
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen - Vol
+    Ao no Exorcist: Kyoto Fujouou-hen
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen - Vol 1
+    Ao no Exorcist: Kyoto Fujouou-hen
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen - Vol 2
+    Ao no Exorcist: Kyoto Fujouou-hen
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen - Vol 3
+    Ao no Exorcist: Kyoto Fujouou-hen
+9919 Ao no Exorcist
+    Ao no Exorcist - Kyoto Fujouou-hen - Vol 4
+    Ao no Exorcist: Kyoto Fujouou-hen
+99420 Shoujo Shuumatsu Ryokou
+    Shoujo Shuumatsu Jugyou
+    Shoujo Shuumatsu Jugyou
+9969 Gintama'
+    Gintama - 3-nen Z-gumi Ginpachi-sensei
+    3-nen Z-gumi Ginpachi-sensei
+9969 Gintama'
+    Gintama - Mr Ginpachi's Zany Class
+    3-nen Z-gumi Ginpachi-sensei

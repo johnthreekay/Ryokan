@@ -14,7 +14,9 @@
 //!   without a word, so the add reads the link itself and hands over the file.
 //! - File priority is 0/1, and nothing takes effect until
 //!   `d.update_priorities(<hash>)` runs.
-//! - `d.erase` leaves the data on disk; the delete removes it itself.
+//! - `d.erase` leaves the data on disk; the delete removes the item's own
+//!   files itself. Another torrent can save into the same folder, so a
+//!   folder goes only when it is left empty.
 //! - `d.base_path` is empty on closed or stopped torrents and after a
 //!   restart: fall back to `d.directory + "/" + d.name`.
 //! - A pack's `d.directory` is its own folder, and `f.path` starts below
@@ -26,8 +28,8 @@
 
 use async_trait::async_trait;
 use reqwest::Client;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -212,6 +214,67 @@ impl RtorrentClient {
             });
         }
         Ok(out)
+    }
+
+    /// What a delete with files may remove for this item: its own files,
+    /// by its file list, less any that another item in the client holds.
+    /// `None` when the item is not listed or `safe_delete_target` refuses.
+    async fn data_to_delete(&self, info_hash: &str) -> Result<Option<ItemData>, String> {
+        // `d.is_multi_file=` tells a pack's own folder from a save root.
+        // If the call faults, retry without it: every item then reads as
+        // single-file, which only ever removes less.
+        let rows = match self
+            .main_view(&[
+                "d.hash=",
+                "d.base_path=",
+                "d.directory=",
+                "d.name=",
+                "d.is_multi_file=",
+            ])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.main_view(&["d.hash=", "d.base_path=", "d.directory=", "d.name="])
+                    .await?
+            }
+        };
+        let (own, others): (Vec<ItemPaths>, Vec<ItemPaths>) = rows
+            .iter()
+            .filter_map(|cols| ItemPaths::from_row(cols))
+            .partition(|item| item.hash.eq_ignore_ascii_case(info_hash));
+        let Some(item) = own.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(target) = safe_delete_target(
+            &item.base_path,
+            &item.directory,
+            &item.name,
+            item.multi_file == Some(true),
+        ) else {
+            return Ok(None);
+        };
+        let target = clean_path(&target);
+        let files = if item.multi_file == Some(false) {
+            vec![target.clone()]
+        } else {
+            let listed = self.file_list(info_hash).await?;
+            item.files_under(&target, &listed)
+        };
+
+        // A folder is named after the torrent, not its hash, so another
+        // torrent can live in it and even hold the same files. Only one
+        // whose own folder is above one of these files can.
+        let mut theirs: HashSet<PathBuf> = HashSet::new();
+        for other in &others {
+            let folder = clean_path(&other.directory);
+            theirs.extend(other.whole_paths());
+            if other.multi_file != Some(false) && files.iter().any(|f| f.starts_with(&folder)) {
+                let listed = self.file_list(&other.hash).await?;
+                theirs.extend(listed.iter().filter_map(|f| file_under(&folder, &f.path)));
+            }
+        }
+        Ok(Some(ItemData::new(target, files, &theirs)))
     }
 
     /// Whether the client holds this hash (duplicate adds are silent).
@@ -561,6 +624,20 @@ impl ItemPaths {
         })
     }
 
+    /// The item's files on disk, by its file list. One file named like
+    /// `target` is `target` itself unless the item is a pack.
+    fn files_under(&self, target: &Path, listed: &[FileRow]) -> Vec<PathBuf> {
+        if self.multi_file != Some(true)
+            && matches!(listed, [one] if target.file_name().is_some_and(|n| n == one.path.as_str()))
+        {
+            return vec![target.to_path_buf()];
+        }
+        listed
+            .iter()
+            .filter_map(|f| file_under(target, &f.path))
+            .collect()
+    }
+
     /// The item's own path, whichever way rTorrent gives it: the file of
     /// a single-file item, the folder of a pack.
     fn whole_paths(&self) -> Vec<PathBuf> {
@@ -580,6 +657,77 @@ impl ItemPaths {
 /// A path without trailing or doubled slashes.
 fn clean_path(path: &str) -> PathBuf {
     Path::new(path).components().collect()
+}
+
+/// `name` below `folder`, or `None` when it would not be: an absolute
+/// name or one with `..` in it.
+fn file_under(folder: &Path, name: &str) -> Option<PathBuf> {
+    let name = Path::new(name);
+    let stays = name
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    (stays && name.components().next().is_some()).then(|| folder.join(name).components().collect())
+}
+
+/// The files a delete removes and the folders it may leave empty.
+#[derive(Debug, PartialEq, Eq)]
+struct ItemData {
+    /// The item's own path in rtorrent, above or equal to every other here.
+    target: PathBuf,
+    files: Vec<PathBuf>,
+    /// The folders those files are in, up to the item's own, deepest
+    /// first. Each goes only when it is empty.
+    folders: Vec<PathBuf>,
+    /// How many of the item's files another item holds too.
+    shared: usize,
+    /// The paths of the client's other items.
+    others: Vec<PathBuf>,
+}
+
+impl ItemData {
+    /// `theirs` are the paths of the client's other items.
+    fn new(target: PathBuf, files: Vec<PathBuf>, theirs: &HashSet<PathBuf>) -> Self {
+        let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) =
+            files.into_iter().partition(|f| theirs.contains(f));
+        // A path sorts after every folder above it, so reversed order is
+        // deepest first.
+        let folders: BTreeSet<PathBuf> = own
+            .iter()
+            .flat_map(|f| f.ancestors().skip(1))
+            .filter(|dir| dir.starts_with(&target))
+            // Empty or not, a folder another item saves into is not left over.
+            .filter(|dir| !theirs.iter().any(|t| t.starts_with(dir)))
+            .map(Path::to_path_buf)
+            .collect();
+        Self {
+            files: own,
+            folders: folders.into_iter().rev().collect(),
+            shared: shared.len(),
+            others: theirs.iter().cloned().collect(),
+            target,
+        }
+    }
+
+    /// Blocking. A file that is gone already (a move-mode import took it)
+    /// is no error, and a folder holding anything else stays. The paths are
+    /// rtorrent's, and removed where Ryokan sees them.
+    fn remove(&self, download_path: &str) -> Option<DataLeft> {
+        let local = match find_data(&self.target, &self.others, download_path) {
+            Ok(local) => local,
+            Err(left) => return Some(left),
+        };
+        let seen_at = |path: &Path| match path.strip_prefix(&self.target) {
+            Ok(rest) if !rest.as_os_str().is_empty() => local.join(rest),
+            _ => local.clone(),
+        };
+        for file in &self.files {
+            let _ = std::fs::remove_file(seen_at(file));
+        }
+        for folder in &self.folders {
+            let _ = std::fs::remove_dir(seen_at(folder));
+        }
+        None
+    }
 }
 
 /// Why a delete with files removed none.
@@ -631,15 +779,15 @@ impl DataLeft {
     }
 }
 
-/// Blocking. Remove the data of a torrent rtorrent just let go of, or say
-/// why it stays. `target` is rtorrent's path for it, `others` those of the
-/// torrents it still has.
-fn remove_data(target: &Path, others: &[PathBuf], download_path: &str) -> Option<DataLeft> {
+/// Blocking. Where Ryokan sees the data of a torrent rtorrent just let go
+/// of, or why it stays. `target` is rtorrent's path for it, `others` those
+/// of the torrents it still has.
+fn find_data(target: &Path, others: &[PathBuf], download_path: &str) -> Result<PathBuf, DataLeft> {
     let map_of = |folder: &Path| ClientPathMap::of_folder(&folder.to_string_lossy(), download_path);
     let seen_at =
         |map: &ClientPathMap, path: &Path| PathBuf::from(map.apply(&path.to_string_lossy()));
 
-    let own = map_of(target.parent()?);
+    let own = map_of(target.parent().unwrap_or(target));
     let local = seen_at(&own, target);
     let mut maps: HashMap<&Path, ClientPathMap> = HashMap::new();
     for other in others {
@@ -648,8 +796,9 @@ fn remove_data(target: &Path, others: &[PathBuf], download_path: &str) -> Option
         };
         let map = maps.entry(folder).or_insert_with(|| map_of(folder));
         let theirs = seen_at(map, other);
-        if theirs.starts_with(&local) {
-            return Some(DataLeft::Shared);
+        // One in the item's own folder was compared with it file by file.
+        if theirs.starts_with(&local) && !other.starts_with(target) {
+            return Err(DataLeft::Shared);
         }
         // A folder Ryokan does not see is taken for the Download path itself,
         // which is right for one that is. Not when another torrent is found
@@ -657,20 +806,19 @@ fn remove_data(target: &Path, others: &[PathBuf], download_path: &str) -> Option
         // kept without its torrent) is not this one's. An item in `/` has no
         // folder to tell by.
         if own.guessed() && folder.parent().is_some() && !map.same_root(&own) && theirs.exists() {
-            return Some(DataLeft::OtherFolder);
+            return Err(DataLeft::OtherFolder);
         }
     }
 
-    if local.is_dir() {
-        let _ = std::fs::remove_dir_all(&local);
-    } else if local.exists() {
-        let _ = std::fs::remove_file(&local);
+    if local.exists() {
+        Ok(local)
     } else if !local.parent().is_some_and(|folder| folder.is_dir()) {
-        return Some(DataLeft::NoFolder(local));
+        Err(DataLeft::NoFolder(local))
     } else if own.guessed() {
-        return Some(DataLeft::NotFound(local));
+        Err(DataLeft::NotFound(local))
+    } else {
+        Ok(local)
     }
-    None
 }
 
 #[async_trait]
@@ -1033,57 +1181,30 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String> {
-        // d.erase leaves the data on disk: read the paths first, erase,
-        // then remove what `safe_delete_target` allows.
+        // d.erase leaves the data on disk: read what the item holds first,
+        // erase, then remove that. A failed read is an error before the
+        // erase, so nothing has changed and the delete can be tried again.
         let data = if delete_files {
-            // `d.is_multi_file=` tells a pack's own folder from a save root.
-            // If the call faults, retry without it: every item then reads
-            // as single-file, which only ever removes less.
-            let rows = match self
-                .main_view(&[
-                    "d.hash=",
-                    "d.base_path=",
-                    "d.directory=",
-                    "d.name=",
-                    "d.is_multi_file=",
-                ])
-                .await
-            {
-                Ok(rows) => rows,
-                Err(_) => {
-                    self.main_view(&["d.hash=", "d.base_path=", "d.directory=", "d.name="])
-                        .await?
-                }
-            };
-            let (own, others): (Vec<ItemPaths>, Vec<ItemPaths>) = rows
-                .iter()
-                .filter_map(|cols| ItemPaths::from_row(cols))
-                .partition(|item| item.hash.eq_ignore_ascii_case(info_hash));
-            own.first()
-                .and_then(|item| {
-                    safe_delete_target(
-                        &item.base_path,
-                        &item.directory,
-                        &item.name,
-                        item.multi_file == Some(true),
-                    )
-                })
-                .map(|target| {
-                    let others: Vec<PathBuf> =
-                        others.iter().flat_map(ItemPaths::whole_paths).collect();
-                    (clean_path(&target), others)
-                })
+            self.data_to_delete(info_hash).await?
         } else {
             None
         };
 
         self.call_on_torrent("d.erase", info_hash, &[]).await?;
 
-        if let Some((target, others)) = data {
+        if let Some(data) = data {
+            if data.shared > 0 {
+                tracing::info!(
+                    target: "ryokan::download_client::rtorrent",
+                    hash = info_hash,
+                    kept = data.shared,
+                    "another torrent in rTorrent holds some of the same files; they stay on disk"
+                );
+            }
             let download_path = self.download_path.clone();
             tokio::task::spawn_blocking(move || {
-                if let Some(left) = remove_data(&target, &others, &download_path) {
-                    left.log(&target);
+                if let Some(left) = data.remove(&download_path) {
+                    left.log(&data.target);
                 }
             })
             .await
@@ -1150,7 +1271,7 @@ impl DownloadClient for RtorrentClient {
 /// normalized, so `/` and `/downloads/` vs `/downloads` are caught), except
 /// a multi-file item's own folder. A `.meta` placeholder path is ignored.
 ///
-/// The path is rtorrent's own; `remove_data` turns it into Ryokan's.
+/// The path is rtorrent's own; `find_data` turns it into Ryokan's.
 ///
 /// Trusts the daemon: a `base_path` that is a symlink is not resolved.
 fn safe_delete_target(

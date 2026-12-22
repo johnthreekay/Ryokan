@@ -39,7 +39,7 @@ use crate::models::log::LogCategory;
 use crate::services::{datetime, logger};
 
 use helpers::Placed;
-pub use helpers::is_valid_entry_id;
+pub use helpers::{is_valid_entry_id, remove_empty_folders};
 pub use manifest::{MANIFEST_FILE, RecycleKind, RecycleManifest};
 
 /// Set when a delete was refused because the bin is unwritable. Cleared by
@@ -88,7 +88,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Cached for 30s so page loads don't keep waking a spun-down disk, and a
 /// hung network mount times out as unwritable. An empty path is never
 /// unwritable.
-pub async fn check_unwritable(bin_path: &str) -> bool {
+pub async fn check_unwritable(bin_path: &str, media_root: &str) -> bool {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() {
         return false;
@@ -100,7 +100,7 @@ pub async fn check_unwritable(bin_path: &str) -> bool {
         return *v;
     }
     let unwritable = !matches!(
-        tokio::time::timeout(PROBE_TIMEOUT, probe_writable(&bin)).await,
+        tokio::time::timeout(PROBE_TIMEOUT, probe_writable(&bin, media_root)).await,
         Ok(Ok(()))
     );
     *PROBE_CACHE.lock().unwrap() = Some((Instant::now(), bin, unwritable));
@@ -154,11 +154,14 @@ pub struct RecycleEntry {
     pub manifest: RecycleManifest,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PurgeReport {
     pub entries: u64,
     pub bytes: u64,
     pub date_dirs: u64,
+    /// What could not be deleted, such as a folder in a recycled series that
+    /// another user made. Everything else was.
+    pub left: Option<String>,
 }
 
 /// Move `path` into the recycle bin, or delete it when the bin is off.
@@ -259,6 +262,115 @@ pub async fn recycle(
         }
         Err(InnerErr::Io(msg)) => Err(msg),
     }
+}
+
+/// Why the bin could not take `paths` now, or `None`. An upgrade asks before
+/// it places its new file, which can be a copy of gigabytes, so one that
+/// waits for the bin copies nothing. `None` is no promise: [`recycle`] can
+/// still refuse. With the bin off there is nothing to ask.
+pub async fn refusal(bin_path: &str, media_root: &str, paths: &[PathBuf]) -> Option<String> {
+    let bin = PathBuf::from(bin_path.trim());
+    if bin.as_os_str().is_empty() || paths.is_empty() {
+        return None;
+    }
+    let probed = probe_writable(bin_path, media_root).await;
+    RECYCLE_UNWRITABLE.store(probed.is_err(), Ordering::Relaxed);
+    if let Err(e) = probed {
+        return Some(format!(
+            "the recycle bin {} is not writable: {e}",
+            bin.display()
+        ));
+    }
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || refusal_blocking(&bin, &paths))
+        .await
+        .unwrap_or_else(|e| Some(format!("recycle check panicked: {e}")))
+}
+
+fn refusal_blocking(bin: &Path, paths: &[PathBuf]) -> Option<String> {
+    let inside_bin = |path: &PathBuf| {
+        matches!(
+            (fs::canonicalize(bin), helpers::resolve_folder(path)),
+            (Ok(bin), Ok(path)) if path.starts_with(&bin)
+        )
+    };
+    if let Some(path) = paths.iter().find(|path| inside_bin(path)) {
+        return Some(format!(
+            "the recycle bin {} contains the library file {}",
+            bin.display(),
+            path.display()
+        ));
+    }
+    let needed = room_needed(bin, paths);
+    let free = crate::services::backup::free_bytes(bin)?;
+    (needed > free).then(|| {
+        format!(
+            "the recycle bin {} has {} free and what is replaced needs {}",
+            bin.display(),
+            human_bytes(free),
+            human_bytes(needed)
+        )
+    })
+}
+
+/// The most room the bin's disk needs while `paths` go into it one after
+/// the other. A rename needs none, and a copy to another mount the file's
+/// size. On the library's own disk that comes back when the original goes,
+/// before the next copy, so only the largest of those counts.
+fn room_needed(bin: &Path, paths: &[PathBuf]) -> u64 {
+    let (mut kept, mut largest) = (0, 0);
+    for path in paths {
+        let Some(dir) = path.parent() else { continue };
+        if same_filesystem(bin, dir) != Some(false) {
+            continue;
+        }
+        let one_disk = shares_room(bin, dir);
+        let mut comes_back = 0;
+        for file in helpers::companions(path).iter().chain([path]) {
+            let size = helpers::path_size(file);
+            if one_disk && is_only_link(file) {
+                comes_back += size;
+            } else {
+                kept += size;
+            }
+        }
+        largest = comes_back.max(largest);
+    }
+    kept + largest
+}
+
+/// Whether what is deleted in `dir` makes room in `bin`. Subvolumes of one
+/// btrfs disk, datasets of one ZFS pool and shares of one NAS disk have a
+/// device number each and report the same free size, give or take what a
+/// download writes between the two questions.
+#[cfg(unix)]
+fn shares_room(bin: &Path, dir: &Path) -> bool {
+    use crate::services::backup::free_bytes;
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| fs::metadata(path).ok().map(|m| m.dev());
+    let one_pool = || {
+        let (a, b) = free_bytes(bin).zip(free_bytes(dir))?;
+        Some(a.abs_diff(b) < 64 << 20)
+    };
+    device(bin) == device(dir) || one_pool() == Some(true)
+}
+
+#[cfg(not(unix))]
+fn shares_room(_bin: &Path, _dir: &Path) -> bool {
+    false
+}
+
+/// Whether deleting `file` frees its bytes: a download still seeding can
+/// hold them too.
+#[cfg(unix)]
+fn is_only_link(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(file).is_ok_and(|m| m.nlink() == 1)
+}
+
+#[cfg(not(unix))]
+fn is_only_link(_file: &Path) -> bool {
+    false
 }
 
 async fn log_direct_delete(db: &SqlitePool, path: &Path) {
@@ -458,7 +570,7 @@ fn recycle_blocking(
                 return Ok(Inner::Missing);
             }
         }
-        RecycleKind::SeriesFolder => match fs::symlink_metadata(path) {
+        RecycleKind::SeriesFolder | RecycleKind::SeasonFolder => match fs::symlink_metadata(path) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => {
                 return Err(InnerErr::Io(format!(
@@ -488,7 +600,8 @@ fn recycle_blocking(
     let bin = Path::new(bin);
 
     // Create the bin root first so the containment check below can
-    // canonicalize it on the first recycle too.
+    // canonicalize it on the first recycle too. `path` is there, so the
+    // media root it is in is as well.
     let bin_preexisted = bin.is_dir();
     fs::create_dir_all(bin)
         .map_err(|e| InnerErr::Unwritable(format!("create {}: {e}", bin.display())))?;
@@ -547,7 +660,7 @@ fn recycle_blocking(
     // Main payload last, so a mid-way failure more likely left it alone.
     let mut sources: Vec<PathBuf> = match kind {
         RecycleKind::Episode => helpers::companions(path),
-        RecycleKind::SeriesFolder => Vec::new(),
+        RecycleKind::SeriesFolder | RecycleKind::SeasonFolder => Vec::new(),
     };
     sources.push(path.to_path_buf());
 
@@ -639,8 +752,7 @@ fn rollback(moved: &[(PathBuf, PathBuf, Placed)], entry_dir: &Path) {
     }
 }
 
-/// `Some` says why part of a folder is still there: `remove_dir_all` stops
-/// at the first thing it can't remove, with what came before it gone.
+/// `Some` says what of a folder is still there and why.
 fn permanent_delete(kind: RecycleKind, path: &Path) -> io::Result<Option<String>> {
     match kind {
         RecycleKind::Episode => {
@@ -649,15 +761,8 @@ fn permanent_delete(kind: RecycleKind, path: &Path) -> io::Result<Option<String>
             }
             fs::remove_file(path).map(|()| None)
         }
-        RecycleKind::SeriesFolder => {
-            let size = helpers::path_size(path);
-            match fs::remove_dir_all(path) {
-                Ok(()) => Ok(None),
-                Err(e) if helpers::path_size(path) < size => {
-                    Ok(Some(format!("{}: {e}", path.display())))
-                }
-                Err(e) => Err(e),
-            }
+        RecycleKind::SeriesFolder | RecycleKind::SeasonFolder => {
+            helpers::remove_for_good(path).map_err(io::Error::other)
         }
     }
 }
@@ -854,7 +959,7 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
                 .map(|f| (entry.dir.join(f), parent.join(f)))
                 .collect()
         }
-        RecycleKind::SeriesFolder => {
+        RecycleKind::SeriesFolder | RecycleKind::SeasonFolder => {
             let Some(parent) = original.parent() else {
                 return Err("manifest original_path has no parent".to_string());
             };
@@ -864,7 +969,24 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
             let Some(folder) = entry.manifest.files.first() else {
                 return Err("manifest lists no folder".to_string());
             };
-            vec![(entry.dir.join(folder), original.clone())]
+            let folder = entry.dir.join(folder);
+            // A folder with nothing but empty folders in it is what a
+            // delete that only went in part leaves once its last files are
+            // gone, and is not in the way.
+            helpers::remove_empty_folders(&original);
+            // The season's episodes have entries of their own, and may be
+            // back already: what goes with them joins them.
+            let is_back = fs::symlink_metadata(&original).is_ok_and(|m| m.is_dir());
+            if entry.manifest.kind == RecycleKind::SeasonFolder && is_back {
+                fs::read_dir(&folder)
+                    .and_then(Iterator::collect::<io::Result<Vec<_>>>)
+                    .map_err(|e| format!("read {}: {e}", folder.display()))?
+                    .iter()
+                    .map(|child| (child.path(), original.join(child.file_name())))
+                    .collect()
+            } else {
+                vec![(folder, original.clone())]
+            }
         }
     };
 
@@ -892,7 +1014,7 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
         moved.push((src.clone(), dst.clone()));
     }
 
-    let _ = fs::remove_dir_all(&entry.dir);
+    let _ = helpers::remove_for_good(&entry.dir);
     if let Some(date_dir) = entry.dir.parent() {
         helpers::remove_dir_if_empty(date_dir);
     }
@@ -901,20 +1023,25 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
     })
 }
 
-/// Permanently delete one entry ("Delete now"). Returns bytes freed.
-pub async fn delete_entry(bin_path: &str, entry_id: &str) -> Result<u64, String> {
+/// Permanently delete one entry ("Delete now"). An error means it is still
+/// whole.
+pub async fn delete_entry(bin_path: &str, entry_id: &str) -> Result<PurgeReport, String> {
     let Some(entry) = find_entry(bin_path, entry_id).await? else {
         return Err("recycle entry not found".to_string());
     };
     invalidate_entry_count();
     tokio::task::spawn_blocking(move || {
-        let bytes = entry.manifest.size_bytes;
-        fs::remove_dir_all(&entry.dir)
-            .map_err(|e| format!("remove {}: {e}", entry.dir.display()))?;
+        let mut report = PurgeReport::default();
+        let mut removal = helpers::Removal::default();
+        purge_entry(&entry.dir, &mut report, &mut removal);
         if let Some(date_dir) = entry.dir.parent() {
             helpers::remove_dir_if_empty(date_dir);
         }
-        Ok(bytes)
+        report.left = removal.what_stayed();
+        match report.left {
+            Some(left) if report.entries == 0 => Err(format!("Could not delete {left}")),
+            _ => Ok(report),
+        }
     })
     .await
     .map_err(|e| format!("delete task panicked: {e}"))?
@@ -947,8 +1074,46 @@ pub async fn empty(bin_path: &str) -> Result<PurgeReport, String> {
         .map_err(|e| format!("empty task panicked: {e}"))?
 }
 
+/// Delete one entry's folder, past what can't be deleted. The manifest goes
+/// last, and only once some of the rest did: an entry that is listed can
+/// still be restored whole.
+fn purge_entry(dir: &Path, report: &mut PurgeReport, removal: &mut helpers::Removal) {
+    let is_folder = fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    let children = match fs::read_dir(dir) {
+        Ok(children) if is_folder => children,
+        // Not to be read, or a link, which only goes itself.
+        _ => {
+            removal.remove(dir, None);
+            return;
+        }
+    };
+    let manifest = dir.join(MANIFEST_FILE);
+    let size = read_manifest(dir)
+        .map(|m| m.size_bytes)
+        .unwrap_or_else(|_| helpers::path_size(dir));
+    let before = removal.removed;
+    let mut emptied = true;
+    for child in children.flatten() {
+        if child.path() != manifest {
+            emptied &= removal.remove(&child.path(), None);
+        }
+    }
+    if !emptied && removal.removed == before {
+        return;
+    }
+    let _ = fs::remove_file(&manifest);
+    let left = if emptied && removal.remove(dir, None) {
+        0
+    } else {
+        helpers::path_size(dir)
+    };
+    report.entries += 1;
+    report.bytes += size.saturating_sub(left);
+}
+
 /// `age_days = None` purges every date bucket; `Some(n)` only those whose
-/// date is more than `n` days before `today`.
+/// date is more than `n` days before `today`. What can't be deleted stays
+/// and stops nothing else, or the bin would never shrink again.
 fn purge_blocking(bin: &Path, today: Date, age_days: Option<i64>) -> Result<PurgeReport, String> {
     let date_dirs = match fs::read_dir(bin) {
         Ok(rd) => rd,
@@ -956,6 +1121,7 @@ fn purge_blocking(bin: &Path, today: Date, age_days: Option<i64>) -> Result<Purg
         Err(e) => return Err(format!("read {}: {e}", bin.display())),
     };
     let mut report = PurgeReport::default();
+    let mut removal = helpers::Removal::default();
     for date_entry in date_dirs.flatten() {
         let name = date_entry.file_name().to_string_lossy().into_owned();
         let Some(date) = parse_date_dir(&name) else {
@@ -970,21 +1136,21 @@ fn purge_blocking(bin: &Path, today: Date, age_days: Option<i64>) -> Result<Purg
             continue;
         }
         let dir = date_entry.path();
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let id = e.file_name().to_string_lossy().into_owned();
-                if !is_valid_entry_id(&id) {
-                    continue;
-                }
-                report.entries += 1;
-                report.bytes += read_manifest(&e.path())
-                    .map(|m| m.size_bytes)
-                    .unwrap_or_else(|_| helpers::path_size(&e.path()));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            removal.remove(&dir, None);
+            continue;
+        };
+        for e in entries.flatten() {
+            if is_valid_entry_id(&e.file_name().to_string_lossy()) {
+                purge_entry(&e.path(), &mut report, &mut removal);
+            } else {
+                removal.remove(&e.path(), None);
             }
         }
-        fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
-        report.date_dirs += 1;
+        // Not empty when an entry could not all go, which is noted.
+        report.date_dirs += u64::from(fs::remove_dir(&dir).is_ok());
     }
+    report.left = removal.what_stayed();
     Ok(report)
 }
 
@@ -997,13 +1163,18 @@ pub async fn summary(bin_path: &str) -> Result<(u64, u64), String> {
 
 /// Writability probe: creates the bin directory if needed and touches a
 /// probe file.
-pub async fn probe_writable(bin_path: &str) -> Result<(), String> {
+///
+/// No bin is created while the media root is missing
+/// (`post_processing::may_make_folder`).
+pub async fn probe_writable(bin_path: &str, media_root: &str) -> Result<(), String> {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() {
         return Err("recycle bin path is empty".to_string());
     }
+    let media_root = media_root.to_string();
     tokio::task::spawn_blocking(move || {
         let bin = Path::new(&bin);
+        crate::services::post_processing::may_make_folder(bin, &media_root)?;
         fs::create_dir_all(bin).map_err(|e| format!("create {}: {e}", bin.display()))?;
         let probe = bin.join(".ryokan-write-probe");
         fs::write(&probe, b"").map_err(|e| format!("write {}: {e}", probe.display()))?;

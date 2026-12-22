@@ -1426,10 +1426,11 @@ impl DownloadClient for AutoSearchRecordingClient {
     }
     async fn add_torrent_with_file_filter(
         &self,
-        _url: &str,
-        _hash: &str,
+        url: &str,
+        info_hash: &str,
         _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
+        self.add_torrent(url, info_hash).await?;
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
@@ -4381,6 +4382,265 @@ async fn mal_sourced_series_only_kitsu_answers_for_keep_their_links() {
     ryokan::services::jikan::reset_state_for_tests().await;
 }
 
+/// The 1997 Berserk in the library, with its franchise cached as the add's
+/// hydration leaves it: AniList leads to the 2016 series only through the
+/// films that retell the 1997 one, and to the 2017 season through that.
+async fn seed_berserk_1997(state: &AppState) {
+    let entry = |id, romaji: &str, english: &str, format: &str, episodes, years: (i32, i32)| {
+        let mut detail = detail_for(id, romaji);
+        detail.title_english = english.into();
+        detail.format = format.into();
+        detail.episodes = Some(episodes);
+        detail.season_year = Some(years.0);
+        detail.end_year = Some(years.1);
+        detail
+    };
+    let film = "Berserk: Ougon Jidai-hen III - Kourin";
+    let mut entries = [
+        entry(
+            33,
+            "Kenpuu Denki Berserk",
+            "Berserk",
+            "TV",
+            25,
+            (1997, 1998),
+        ),
+        entry(12115, film, "", "MOVIE", 1, (2013, 2013)),
+        entry(21560, "Berserk", "Berserk (2016)", "TV", 12, (2016, 2016)),
+        entry(97643, "Berserk 2", "Berserk 2", "TV", 12, (2017, 2017)),
+    ];
+    for (from, relation) in [(0, "ALTERNATIVE"), (1, "SEQUEL"), (2, "SEQUEL")] {
+        let to = entries[from + 1].clone();
+        entries[from].relations = vec![ryokan::services::anilist::RelatedEntry {
+            id: to.id,
+            id_mal: None,
+            title_romaji: to.title_romaji,
+            title_english: to.title_english,
+            title_native: to.title_native,
+            cover_url: String::new(),
+            format: to.format,
+            status: to.status,
+            status_display: String::new(),
+            episodes: to.episodes,
+            relation_type: relation.into(),
+            season_year: to.season_year,
+            media_type: "ANIME".into(),
+        }];
+    }
+    let series_id = seed_series_with_cache(state, 33, "Kenpuu Denki Berserk").await;
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, 33, None, &entries[0])
+        .await
+        .unwrap();
+    for detail in &entries {
+        ryokan::models::local_metadata::replace_relations_for_provider(
+            &state.db, detail.id, detail,
+        )
+        .await
+        .unwrap();
+        ryokan::models::metadata_cache::upsert_provider(&state.db, detail.id, None, detail)
+            .await
+            .unwrap();
+    }
+}
+
+/// A Nyaa answering every search with `releases`, each a title and the day
+/// it was posted.
+async fn nyaa_with(releases: &[(&str, &str)]) -> MockServer {
+    let rows: String = releases
+        .iter()
+        .enumerate()
+        .map(|(n, (title, posted))| {
+            let row = nyaa_row(
+                &format!("{:040x}", n + 1),
+                1 + n as u64,
+                title,
+                "1.4 GiB",
+                50,
+            );
+            assert!(row.contains("01 Apr 2024"));
+            row.replace("01 Apr 2024", posted)
+        })
+        .collect();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn searches_leave_a_remake_only_the_originals_films_lead_to() {
+    let _gate = ENV_LOCK.lock().await;
+    let state = build_state().await;
+    seed_berserk_1997(&state).await;
+    let client = install_recording_default_torrent_client(&state).await;
+
+    // The 2016 series' episode 5, and the 2017 season's fifth episode as
+    // two groups number it.
+    for (episode, releases) in [
+        (
+            5,
+            &[
+                ("[HorribleSubs] Berserk - 05 [1080p].mkv", "29 Jul 2016"),
+                ("Berserk - 05 (1280x720 HEVC2 AAC).mkv", "30 Jul 2016"),
+                (
+                    "[DeadFish] Berserk (2016) - 05 [720p][AAC].mp4",
+                    "08 Sep 2016",
+                ),
+                (
+                    "[BakedFish] Berserk (2017) - 05 [720p][AAC].mp4",
+                    "28 Apr 2017",
+                ),
+                (
+                    "[Erai-raws] Berserk - 05 [1080p][Multiple Subtitle][10B2A837].mkv",
+                    "29 Apr 2017",
+                ),
+            ][..],
+        ),
+        (
+            17,
+            &[("[HorribleSubs] Berserk - 17 [720p].mkv", "28 Apr 2017")][..],
+        ),
+    ] {
+        let server = nyaa_with(releases).await;
+        set_nyaa_base(&server.uri());
+        let result = auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((33, episode)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        let axum::response::Json(report) = result.expect("auto-search must succeed");
+        assert!(report.grabbed.is_empty(), "report={report:?}");
+        assert!(client.add_calls().is_empty());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.contains("could be a later show of the same name")
+                    && s.contains("(or Berserk (2016))")),
+            "report={report:?}"
+        );
+    }
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_batch_search_takes_the_originals_pack_and_not_the_remakes() {
+    let _gate = ENV_LOCK.lock().await;
+    let state = build_state().await;
+    seed_berserk_1997(&state).await;
+    let client = install_recording_default_torrent_client(&state).await;
+    let own =
+        "[Erai-raws] Kenpuu Denki Berserk - 01 ~ 25 [1080p NF WEBRip HEVC AAC][MultiSub] [BATCH]";
+    let releases = [
+        (
+            "[AnimeRG] Berserk (2016) Season 01 (EP 01-12) [1080p] [Dual-Audio] [Multi-Sub] [HEVC] [x265] [Batch] [pseudo]",
+            "27 Apr 2018",
+        ),
+        (
+            "[NewbSubs] Berserk 2016 01-12 (1080p Blu-ray Dual Audio x265 AAC) [NoobSubs]",
+            "02 Jun 2018",
+        ),
+        ("Berserk 01-12 (1280x720 HEVC2 AAC) (Batch)", "17 Sep 2016"),
+        (own, "04 Apr 2025"),
+    ];
+    // The remake's packs alone, then the original's among them.
+    for (listed, expected) in [(&releases[..3], &[][..]), (&releases[..], &[own][..])] {
+        let server = nyaa_with(listed).await;
+        set_nyaa_base(&server.uri());
+        let result = ryokan::handlers::library::search::search_batch_releases(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(33),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        let grabbed: Vec<String> = match result {
+            Ok(axum::response::Json(report)) => report
+                .grabbed
+                .into_iter()
+                .map(|g| g.release_title)
+                .collect(),
+            Err((status, message)) => {
+                assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{message}");
+                Vec::new()
+            }
+        };
+        assert_eq!(grabbed, expected);
+        assert_eq!(client.add_calls().len(), expected.len());
+    }
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn auto_search_episode_handler_tells_a_series_from_the_one_that_ended_as_it_began() {
+    let _gate = ENV_LOCK.lock().await;
+
+    // The 1979 series ended in 2005 with 1,787 episodes, and the one that
+    // began that year is past 900: both can miss an episode 946.
+    let title = "[Ommex] Doraemon (2005) Episode 946 [ENG SUB][1080p x265 AAC]";
+    let server = MockServer::start().await;
+    let html = nyaa_results_page(&nyaa_row(
+        "5757575757575757575757575757575757575757",
+        99212,
+        title,
+        "343.8 MiB",
+        200,
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let mut original = detail_for(2471, "Doraemon (1979)");
+    original.title_english = "Doraemon".into();
+    original.format = "TV_SHORT".into();
+    original.episodes = Some(1787);
+    original.season_year = Some(1979);
+    original.end_year = Some(2005);
+    let mut current = detail_for(8687, "Doraemon (2005)");
+    current.status = "RELEASING".into();
+    current.episodes = None;
+    current.season_year = Some(2005);
+    current.end_year = None;
+
+    for (wanted, other, relation, grabs) in [
+        (&original, &current, "SEQUEL", false),
+        (&current, &original, "PREQUEL", true),
+    ] {
+        let state = build_state().await;
+        let series_id = seed_series_with_cache(&state, wanted.id, &wanted.title_romaji).await;
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, wanted.id, None, wanted)
+            .await
+            .unwrap();
+        seed_relatives_in_caches(&state.db, wanted, &[(other, relation)]).await;
+        let client = install_recording_default_torrent_client(&state).await;
+
+        let result = auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((wanted.id, 946_i32)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        let axum::response::Json(report) = result.expect("auto-search must succeed");
+        assert_eq!(report.grabbed.len(), usize::from(grabs), "{report:?}");
+        assert_eq!(client.add_calls().len(), usize::from(grabs));
+        let named = report
+            .skipped
+            .iter()
+            .any(|s| s.contains("looks like Doraemon (2005)"));
+        assert_eq!(named, !grabs, "{report:?}");
+    }
+
+    unset_nyaa_base();
+}
+
 /// Hunter x Hunter 2011 tracked with the alternate title `Hunter x
 /// Hunter`, and `[DP] Hunter x Hunter - 003`: the name is the 1999
 /// series' exactly and, through the alternate, the 2011 one's too.
@@ -5048,6 +5308,77 @@ async fn interactive_search_lists_refused_groups_below_the_rest() {
         results[1].score > results[0].score,
         "the order is the filter's, not the score's"
     );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn auto_search_leaves_a_dub_alone_when_subs_are_preferred() {
+    // The dub is the only release of the episode: nothing is taken and the
+    // report names it, a person's list still shows it, and with dubs
+    // preferred it is grabbed.
+    let _gate = ENV_LOCK.lock().await;
+    const DUB: &str =
+        "[Yameii] Magical Explorer - S01E13 [English Dub] [CR WEB-DL 1080p H264 AAC] [FAFD333F]";
+    let (_server, state) = mock_every_query(
+        &nyaa_row(
+            "a340a340a340a340a340a340a340a340a340a340",
+            342,
+            DUB,
+            "1.0 GiB",
+            500,
+        ),
+        3320,
+        "Magical Explorer",
+        "",
+    )
+    .await;
+    let detail = detail_for(3320, "Magical Explorer");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let find = async |cfg: &Config| {
+        ryokan::services::auto_search::find_best_for_target_with_diag(
+            &state.db,
+            &detail,
+            cfg,
+            &SearchTarget::Episode(13),
+            false,
+            false,
+            &cfs,
+            &state.indexers,
+            None,
+            Asked::Automatically,
+        )
+        .await
+    };
+
+    let subs = default_config();
+    assert!(subs.prefer_subs, "the default");
+    let (best, diag) = find(&subs).await;
+    assert!(best.is_none(), "got {best:?}");
+    assert_eq!(diag.dub_only, [DUB], "{diag:?}");
+    let message = diag.describe("release").expect("a report line");
+    assert!(
+        message.contains("dubs without the original audio") && message.contains(DUB),
+        "{message}"
+    );
+
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &subs,
+        &SearchTarget::Episode(13),
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(release_summary(&listed).len(), 1, "{listed:?}");
+
+    let dubs = Config {
+        prefer_subs: false,
+        ..default_config()
+    };
+    let (best, diag) = find(&dubs).await;
+    assert_eq!(best.expect("the dub is taken").title, DUB, "{diag:?}");
     unset_nyaa_base();
 }
 
@@ -8091,6 +8422,109 @@ async fn add_torznab(state: &AppState, name: &str, uri: &str) {
     ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
 }
 
+/// Prowlarr's Nyaa ("Improve Sonarr compatibility") and AnimeBytes write
+/// `S01` after a sequel's name. Search batch for the first season, by the
+/// sequel's packs alone and then with one of its own beside them.
+#[tokio::test]
+async fn a_batch_search_takes_no_sequels_pack_an_indexer_tagged_s01() {
+    const SEQUELS: [&str; 4] = [
+        "[Nep_Blanc] A Certain Scientific Railgun S S01  - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed]",
+        "[MK] A Certain Scientific Railgun S S01 [BD 1080p][Hi10][Dual Audio]",
+        "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]",
+        "[Erai-raws] Toaru Kagaku no Railgun T S01  - 01 ~ 25 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+    ];
+    const OWN: &str = "[Exiled-Destiny] A Certain Scientific Railgun S01 [Dual Audio]";
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+
+    for own in [None, Some(OWN)] {
+        let titles: Vec<(&str, String)> = SEQUELS
+            .into_iter()
+            .chain(own)
+            .zip(0x2240..)
+            .map(|(title, n)| (title, format!("{n:040x}")))
+            .collect();
+        let tracker = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(torznab_items(&titles)))
+            .mount(&tracker)
+            .await;
+
+        let entry = |id: i64, romaji: &str, english: &str, episodes: i32, year: i32| {
+            let mut d = detail_for(id, romaji);
+            d.title_english = english.into();
+            d.episodes = Some(episodes);
+            d.season_year = Some(year);
+            d.end_year = Some(year);
+            d
+        };
+        let first = entry(
+            6213,
+            "Toaru Kagaku no Railgun",
+            "A Certain Scientific Railgun",
+            24,
+            2009,
+        );
+        let railgun_s = entry(
+            16049,
+            "Toaru Kagaku no Railgun S",
+            "A Certain Scientific Railgun S",
+            24,
+            2013,
+        );
+        let railgun_t = entry(
+            104462,
+            "Toaru Kagaku no Railgun T",
+            "A Certain Scientific Railgun T",
+            25,
+            2020,
+        );
+        let state = build_state().await;
+        let series_id =
+            ryokan::test_support::seed_series(&state.db, first.id, &first.title_romaji).await;
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, first.id, None, &first)
+            .await
+            .unwrap();
+        seed_relatives_in_caches(
+            &state.db,
+            &first,
+            &[(&railgun_s, "SEQUEL"), (&railgun_t, "SEQUEL")],
+        )
+        .await;
+        ryokan::models::config::save_config(&state.db, &default_config())
+            .await
+            .unwrap();
+        add_torznab(&state, "Prowlarr", &tracker.uri()).await;
+        let client = install_recording_default_torrent_client(&state).await;
+
+        let searched = ryokan::handlers::library::search::search_batch_releases(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(series_id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        match own {
+            None => {
+                let (status, message) = searched.expect_err("only the sequels' packs");
+                assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{message}");
+                assert!(client.add_calls().is_empty());
+            }
+            Some(own) => {
+                let axum::response::Json(report) = searched.expect("its own pack");
+                let grabbed: Vec<&str> = report
+                    .grabbed
+                    .iter()
+                    .map(|g| g.release_title.as_str())
+                    .collect();
+                assert_eq!(grabbed, [own], "{report:?}");
+                assert_eq!(client.add_calls().len(), 1);
+            }
+        }
+    }
+    unset_nyaa_base();
+}
+
 async fn down_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -8423,6 +8857,74 @@ async fn a_sequel_named_only_by_a_note_replaces_no_first_season_episode() {
     let calls = client.add_calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1, format!("{:040x}", 0x8822));
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_2160p_release_ranked_first_does_not_hide_the_upgrade_behind_it() {
+    // [GroupA] is the preferred group, so its 2160p release scores best. Neither
+    // the series search nor the sweep takes it over the 720p file, and both
+    // go on to the BluRay the cutoff asks for.
+    const UHD: &str = "[GroupA] Ceiling Show - 02 [WEB-DL 2160p].mkv";
+    const BD: &str = "[GroupB] Ceiling Show - 02 [BD 1080p].mkv";
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[(UHD, 0x8831), (BD, 0x8832)]).await;
+    let cfg = Config {
+        preferred_groups: "GroupA".into(),
+        ..default_config()
+    };
+    let bd_hash = format!("{:040x}", 0x8832);
+
+    let (state, series_id, client, _root) =
+        series_on_disk(9882, "Ceiling Show", &[(2, "(720p) [WEB]")], cfg.clone()).await;
+    let detail = detail_for(9882, "Ceiling Show");
+    let saved = ryokan::models::config::get_config(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (ranked, _) = ryokan::services::auto_search::find_ranked_for_target_with_diag(
+        &state.db,
+        &detail,
+        &saved,
+        &SearchTarget::Episode(2),
+        true,
+        true,
+        &[],
+        &state.indexers,
+        None,
+        Asked::Automatically,
+    )
+    .await;
+    assert_eq!(ranked[0].title, UHD, "the case under test: {ranked:?}");
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(
+        summary.upgrades_grabbed,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls()[0].1, bd_hash);
+
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM episode_quality_tags")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 2, true)
+        .await
+        .unwrap();
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [BD],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
     unset_nyaa_base();
 }
 
@@ -9495,7 +9997,6 @@ async fn the_franchise_pass_takes_no_number_of_the_sequels_own_season() {
         .await;
     let (best, _) = best_episode(&state, &detail, 1, true).await;
     assert_eq!(best.as_deref(), Some(COUNTED_ON_PACK));
-
     unset_nyaa_base();
 }
 
@@ -9602,4 +10103,1531 @@ async fn a_failed_usenet_job_is_replaced_by_the_torrent_of_its_title() {
     assert_eq!(torrents.len(), 1, "{logs}");
     // The 1080p, not the 720p (`9302`).
     assert!(torrents[0].contains("9301"), "{torrents:?}\n{logs}");
+}
+
+// ─── A library that is not mounted ─────────────────────────────────
+
+/// `episode` as an import of `name` leaves it on record.
+async fn record_in_library(db: &sqlx::SqlitePool, series_id: i64, episode: i32, name: &str) {
+    use ryokan::models::{episode_tags, grabbed_torrents};
+    let grab = grabbed_torrents::record_grab(
+        db,
+        &format!("{:040x}", 0xe000 + episode),
+        name,
+        series_id,
+        &[episode],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    grabbed_torrents::mark_imported(db, grab).await.unwrap();
+    let class = ryokan::services::source::classify_release_sync(name, None);
+    episode_tags::record_grab(db, series_id, episode, &class, name, "", 5, false)
+        .await
+        .unwrap();
+    episode_tags::mark_completed(db, series_id, &[episode])
+        .await
+        .unwrap();
+    episode_tags::mark_grab_history_completed(db, series_id, episode, name, 5)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_series_search_downloads_nothing_again_while_the_library_is_unmounted() {
+    // Episodes 1 to 3 are in the library and on record, 4 never was. The share
+    // is away and an empty folder is in its place: only 4 is searched for.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let title = "Yoru no Kurage wa Oyogenai";
+    let files = [
+        "[SubsPlease] Yoru no Kurage wa Oyogenai - 01 (1080p) [D98B8FB9].mkv",
+        "[SubsPlease] Yoru no Kurage wa Oyogenai - 02 (1080p) [939ACED3].mkv",
+        "[SubsPlease] Yoru no Kurage wa Oyogenai - 03 (1080p) [BC542271].mkv",
+    ];
+    let _nyaa = nyaa_listing(&[
+        (files[0], 0x9101),
+        (files[1], 0x9102),
+        (files[2], 0x9103),
+        (
+            "[Other] Yoru no Kurage wa Oyogenai - 04 (1080p).mkv",
+            0x9104,
+        ),
+    ])
+    .await;
+    let (state, series_id, client, disk) = series_on_disk(9831, title, &[], default_config()).await;
+    let root = disk.path().join("anime");
+    let folder = root.join(title);
+    std::fs::create_dir_all(&folder).unwrap();
+    sqlx::query("UPDATE config SET media_root = ? WHERE id = 1")
+        .bind(root.to_string_lossy().into_owned())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    for (episode, name) in (1..).zip(files) {
+        std::fs::write(folder.join(name), b"video").unwrap();
+        record_in_library(&state.db, series_id, episode, name).await;
+    }
+    for episode in 1..=4 {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    std::fs::rename(&root, disk.path().join("anime.nas")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    let report = search_series(&state, series_id).await;
+    let grabbed: Vec<&str> = report
+        .grabbed
+        .iter()
+        .map(|hit| hit.release_title.as_str())
+        .collect();
+    assert_eq!(
+        grabbed,
+        ["[Other] Yoru no Kurage wa Oyogenai - 04 (1080p).mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("Check that the library is mounted")),
+        "{report:?}"
+    );
+    unset_nyaa_base();
+}
+
+// ─── Search batch on one film of a franchise pack ──────────────────
+
+/// A client whose torrent holds `files`, or has no file list yet when that
+/// is empty. An add records its link and the files it was narrowed to,
+/// `None` for all of them.
+struct PackClient {
+    files: Vec<String>,
+    adds: StdMutex<Vec<(String, Option<Vec<String>>)>>,
+}
+
+#[async_trait]
+impl DownloadClient for PackClient {
+    async fn test(&self) -> Result<String, String> {
+        Ok("mock".into())
+    }
+    async fn add_torrent(&self, url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
+        self.adds.lock().unwrap().push((url.to_string(), None));
+        Ok(AddOutcome::Added)
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        url: &str,
+        _hash: &str,
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        if self.files.is_empty() {
+            self.adds.lock().unwrap().push((url.to_string(), None));
+            return Ok(SelectiveOutcome::AwaitingFiles);
+        }
+        let Some(kept) = pick(&self.files) else {
+            self.adds.lock().unwrap().push((url.to_string(), None));
+            return Ok(SelectiveOutcome::FullDownload);
+        };
+        let names = kept.iter().map(|&i| self.files[i].clone()).collect();
+        self.adds
+            .lock()
+            .unwrap()
+            .push((url.to_string(), Some(names)));
+        Ok(SelectiveOutcome::Filtered(kept))
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(vec![])
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(vec![])
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        _files: &[usize],
+        _wanted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+}
+
+async fn search_batch(
+    state: &AppState,
+    series_id: i64,
+) -> Result<ryokan::services::auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
+    ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .map(|report| report.0)
+}
+
+const TRILOGY_PACK: &str = "[DB] Kizumonogatari (Complete Movie Pack) [10bit BD1080p][HEVC-x265]";
+
+/// Parts 2 and 3 in the library, both with the alternate title the pack is
+/// found by, and a client that holds `files` of it.
+async fn films_and_client(files: Vec<String>) -> (AppState, Vec<i64>, std::sync::Arc<PackClient>) {
+    let state = build_state().await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    let mut films = Vec::new();
+    for (anilist_id, title) in [
+        (21399, "Kizumonogatari Part 2: Nekketsu"),
+        (21400, "Kizumonogatari Part 3: Reiketsu"),
+    ] {
+        let series_id = seed_series_with_cache(&state, anilist_id, title).await;
+        make_film(&state, series_id, anilist_id, title).await;
+        sqlx::query("UPDATE series SET alternate_titles = 'Kizumonogatari' WHERE id = ?")
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        films.push(series_id);
+    }
+    let client = std::sync::Arc::new(PackClient {
+        files,
+        adds: StdMutex::default(),
+    });
+    *state.download_clients.write().await = std::sync::Arc::new(DownloadClientPool {
+        clients: [(1, client.clone() as std::sync::Arc<dyn DownloadClient>)].into(),
+        default_torrent_id: Some(1),
+        default_usenet_id: None,
+    });
+    (state, films, client)
+}
+
+/// The client has no file list when the pack is sent: the grab still owes
+/// the narrowing, so no import takes it whole.
+#[tokio::test]
+async fn a_batch_search_owes_the_narrowing_while_the_file_list_is_late() {
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let _nyaa = nyaa_listing(&[(TRILOGY_PACK, 0x9201)]).await;
+    let (state, films, client) = films_and_client(Vec::new()).await;
+
+    let report = search_batch(&state, films[0]).await;
+    assert!(report.is_ok(), "{report:?}\n{}", dump_logs(&state.db).await);
+    assert_eq!(client.adds.lock().unwrap().len(), 1);
+    let owed: Vec<i64> = ryokan::models::grabbed_torrents::list_narrowing_owed(&state.db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|grab| grab.series_id)
+        .collect();
+    assert_eq!(owed, [films[0]]);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_batch_search_takes_only_its_own_film_out_of_a_trilogy_pack() {
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let _nyaa = nyaa_listing(&[(TRILOGY_PACK, 0x9201)]).await;
+    let file = |part: i32| format!("[DB]Kizumonogatari_-_{part:02}_(10bit_BD1080p_x265).mkv");
+    let (state, films, client) = films_and_client(vec![file(1), file(2), file(3)]).await;
+
+    let report = search_batch(&state, films[0]).await;
+    assert!(report.is_ok(), "{report:?}\n{}", dump_logs(&state.db).await);
+    let expected = [(
+        format!("https://nyaa.si/download/{}.torrent", 0x9201),
+        Some(vec![file(2)]),
+    )];
+    assert_eq!(*client.adds.lock().unwrap(), expected);
+
+    // The pack is downloading for Part 2. For Part 3 it is refused, and the
+    // files Part 2 left out stay as they are.
+    let (status, message) = search_batch(&state, films[1]).await.expect_err("refused");
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{message}");
+    assert_eq!(*client.adds.lock().unwrap(), expected);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn an_automatic_search_takes_no_season_zero_release_for_an_ona_series() {
+    // `S00E01` is the show's special, AniList's entry of its own. A person
+    // still sees it on episode 1's list.
+    use ryokan::services::auto_search::{
+        BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
+        find_best_for_target,
+    };
+    use ryokan::services::custom_formats::CompiledCustomFormat;
+    let _gate = ENV_LOCK.lock().await;
+    let _cache = ryokan::services::anibridge::TEST_CACHE_LOCK.lock().await;
+    ryokan::services::anibridge::seed_tvdb_placements_for_tests(&[(137667, 464419, 1, Some(0))])
+        .await;
+    let special = "Lord of Mysteries S00E01 Lord of Mysteries Special City of Silver 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)";
+    let pack = "Lord of Mysteries S00E18-E20 1440p CR WEB-DL H.264 E-AC-3 [MoodiSubs]";
+    let server = MockServer::start().await;
+    let rows = [
+        nyaa_row(&"1".repeat(40), 1901, special, "1.4 GiB", 183),
+        nyaa_row(&"2".repeat(40), 1902, pack, "4.2 GiB", 60),
+    ]
+    .concat();
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let mut detail = detail_for(137667, "Guimi Zhi Zhu: Xiaochou Pian");
+    detail.title_english = "Lord of Mysteries".into();
+    detail.format = "ONA".into();
+    detail.episodes = Some(13);
+    let cfg = default_config();
+    let cfs: Vec<CompiledCustomFormat> = vec![];
+    let episode = SearchTarget::Episode(1);
+
+    let best = find_best_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &episode,
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+        None,
+        Asked::Automatically,
+    )
+    .await;
+    assert!(best.is_none(), "{best:?}");
+    let best = find_best_batch_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert!(best.is_none(), "{best:?}");
+
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &episode,
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert!(listed.iter().any(|r| r.title == special), "{listed:?}");
+    let batches = collect_scored_batches_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+        BatchList::Interactive,
+    )
+    .await;
+    assert!(batches.iter().any(|r| r.title == pack), "{batches:?}");
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn an_automatic_search_for_a_one_episode_entry_leaves_the_next_entrys_episodes() {
+    // The first stage is one episode, and the group counts through.
+    use ryokan::services::auto_search::find_best_for_target;
+    use ryokan::services::custom_formats::CompiledCustomFormat;
+    let _gate = ENV_LOCK.lock().await;
+    let sixth = "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 06 (1080p) [3D378B86]";
+    let first = "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E01 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]";
+    let state = build_state().await;
+    let mut detail = detail_for(
+        190327,
+        "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+    );
+    detail.title_english = "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE".into();
+    detail.title_native = "ジョジョの奇妙な冒険 スティール・ボール・ラン 1st STAGE".into();
+    detail.synonyms = vec!["JoJo's Bizarre Adventure: Part 7\u{2013}Steel Ball Run".into()];
+    detail.format = "ONA".into();
+    detail.episodes = Some(1);
+    let cfg = default_config();
+    let cfs: Vec<CompiledCustomFormat> = vec![];
+    for (titles, taken) in [(vec![sixth], None), (vec![sixth, first], Some(first))] {
+        let server = MockServer::start().await;
+        let rows: String = titles
+            .iter()
+            .enumerate()
+            .map(|(i, title)| {
+                let hash = format!("{:x}", i + 3).repeat(40);
+                nyaa_row(
+                    &hash,
+                    2000 + i as u64,
+                    title,
+                    "1.4 GiB",
+                    900 - 800 * i as i32,
+                )
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(Listing(nyaa_results_page(&rows)))
+            .mount(&server)
+            .await;
+        set_nyaa_base(&server.uri());
+        let best = find_best_for_target(
+            &state.db,
+            &detail,
+            &cfg,
+            &SearchTarget::Single,
+            false,
+            false,
+            &cfs,
+            &state.indexers,
+            None,
+            Asked::Automatically,
+        )
+        .await;
+        assert_eq!(best.map(|b| b.title).as_deref(), taken);
+        unset_nyaa_base();
+    }
+}
+
+/// Three 2160p web files Ryokan chose, in a show that ended years ago and
+/// whose cutoff is BluRay 1080p, monitored so a series search looks at them.
+async fn series_with_2160p_files(
+    anilist_id: i64,
+    cfg: Config,
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let (state, series_id, client, root) = series_on_disk(
+        anilist_id,
+        "Ceiling Show",
+        &[
+            (1, "(2160p) [WEB]"),
+            (2, "(2160p) [WEB]"),
+            (3, "(2160p) [WEB]"),
+        ],
+        cfg,
+    )
+    .await;
+    sqlx::query("UPDATE series SET status = 'FINISHED', season_year = 2020, end_year = 2020")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    for ep in 1..=3 {
+        let title = format!("[GroupU] Ceiling Show - {ep:02} [WEB-DL 2160p]");
+        let quality = ryokan::services::source::classify_release_sync(&title, None);
+        ryokan::models::episode_tags::record_grab(
+            &state.db, series_id, ep, &quality, &title, "GroupU", 13, false,
+        )
+        .await
+        .unwrap();
+        ryokan::models::episode_tags::mark_completed(&state.db, series_id, &[ep])
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO grabbed_torrents \
+             (hash, torrent_name, series_id, episode_numbers, automatic, state) \
+             VALUES (?, ?, ?, ?, 1, 'imported')",
+        )
+        .bind(format!("{:040x}", 0x7000 + i64::from(ep)))
+        .bind(&title)
+        .bind(series_id)
+        .bind(format!("[{ep}]"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, ep, true)
+            .await
+            .unwrap();
+    }
+    (state, series_id, client, root)
+}
+
+#[tokio::test]
+async fn only_a_release_that_says_bluray_replaces_2160p_files_ryokan_chose() {
+    // The untagged pack reads as BluRay for the show's age alone. Neither the
+    // sweep nor the series search takes it, and ranked first, as the
+    // preferred group's, neither it nor a web release hides the BluRay behind.
+    const UNTAGGED: (&str, u64) = ("[GroupA] Ceiling Show - 01-03 [1080p AV1]", 0x8861);
+    const BD: (&str, u64) = ("[GroupB] Ceiling Show - 01-03 [BD 1080p AV1]", 0x8862);
+    const WEB_02: (&str, u64) = ("[GroupA] Ceiling Show - 02 [WEB-DL 1080p]", 0x8863);
+    const BD_02: (&str, u64) = ("[GroupB] Ceiling Show - 02 [BD 1080p AV1]", 0x8864);
+    let _gate = ENV_LOCK.lock().await;
+    let cfg = Config {
+        preferred_groups: "GroupA".into(),
+        ..default_config()
+    };
+    for (n, (offered, taken)) in [
+        (vec![UNTAGGED], None),
+        (vec![BD], Some(BD)),
+        (vec![UNTAGGED, BD], Some(BD)),
+        (vec![WEB_02, BD_02], Some(BD_02)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _nyaa = nyaa_listing(&offered).await;
+        let expected: Vec<String> = taken.iter().map(|(_, n)| format!("{n:040x}")).collect();
+        let hashes = |client: &AutoSearchRecordingClient| -> Vec<String> {
+            client.add_calls().into_iter().map(|c| c.1).collect()
+        };
+        let id = 9950 + 2 * n as i64;
+
+        let (state, _, client, _root) = series_with_2160p_files(id, cfg.clone()).await;
+        ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        assert_eq!(
+            hashes(&client),
+            expected,
+            "sweep of {offered:?}\n{}",
+            dump_logs(&state.db).await
+        );
+
+        let (state, series_id, client, _root) = series_with_2160p_files(id + 1, cfg.clone()).await;
+        let report = search_series(&state, series_id).await;
+        assert_eq!(
+            hashes(&client),
+            expected,
+            "series search of {offered:?}: {report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+// ─── A Seerr request's search ────────────────────────────────────
+
+/// Seerr asks for the current season of One Piece, which the library keeps
+/// at None. AniList has one entry for all of it, and its episode 1 search
+/// finds a TV special (`https://nyaa.si/view/726102`).
+#[tokio::test]
+async fn a_seerr_request_for_one_season_of_one_piece_searches_that_season() {
+    use ryokan::services::anibridge;
+    use tower::ServiceExt;
+    const KEY: &str = "test-sonarr-key-one-season";
+    const SPECIAL: &str = "[HorribleSubs] One Piece - Episode of Sabo - 01 [1080p].mkv";
+
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let page = nyaa_results_page(&format!(
+        "{}{}",
+        nyaa_row(
+            "973c46cb76055156b7aa03d6d368d5014e0eca29",
+            726102,
+            SPECIAL,
+            "2.4 GiB",
+            40,
+        ),
+        nyaa_row(
+            "1156115611561156115611561156115611561156",
+            99156,
+            "[Group] One Piece - 1156 (1080p) [WEB].mkv",
+            "1.4 GiB",
+            80,
+        ),
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    set_provider_bases(&server.uri());
+    anibridge::seed_mappings_for_tests(include_str!("fixtures/anibridge_seerr_seasons.json")).await;
+
+    let state = build_state().await;
+    let db = state.db.clone();
+    ryokan::test_support::seed_sonarr_enabled(&db, KEY).await;
+    let id = ryokan::test_support::seed_series(&db, 21, "ONE PIECE").await;
+    sqlx::query("UPDATE series SET status = 'RELEASING', monitor_mode = 'none' WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let detail = AnimeDetail {
+        status: "RELEASING".into(),
+        episodes: None,
+        season_year: Some(1999),
+        end_year: None,
+        next_airing_episode: Some(1181),
+        next_airing_at: Some(4_000_000_000),
+        ..detail_for(21, "ONE PIECE")
+    };
+    ryokan::models::metadata_cache::upsert(&db, id, 21, None, &detail)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let seasons: Vec<serde_json::Value> = (0..=23)
+        .map(|n| serde_json::json!({"seasonNumber": n, "monitored": n == 23}))
+        .collect();
+    let request = serde_json::json!({
+        "tvdbId": 81797,
+        "title": "One Piece",
+        "seasons": seasons,
+        "monitored": true,
+        "seriesType": "anime",
+        "addOptions": {"ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": true},
+    });
+    let response = ryokan::test_support::sonarr_router_with_series(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v3/series")
+                .header("x-api-key", KEY)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    let monitored = ryokan::models::monitoring::get_monitored_episode_numbers(&db, id)
+        .await
+        .unwrap();
+    assert_eq!(monitored.first(), Some(&1156), "{} on", monitored.len());
+    assert!(monitored.contains(&1180));
+
+    let calls = wait_for_add_calls(&client, 1).await;
+    let logs = dump_logs(&db).await;
+    assert_eq!(calls.len(), 1, "{logs}");
+    assert!(calls[0].1.starts_with("1156"), "{calls:?}");
+    assert!(logs.contains("| 25 target(s), allow_batch=true"), "{logs}");
+    unset_nyaa_base();
+    unset_provider_bases();
+}
+
+// ─── The release a file came from ──────────────────────────────────
+
+/// Real batches of Jujutsu Kaisen's first season, none naming its source.
+/// The show ended in 2021, so a search takes each for a BluRay.
+const SSA_BATCH: (&str, u64) = ("[SSA] Jujutsu Kaisen (1-24) [1080p][Batch]", 0x9101);
+const SSA_HEVC_BATCH: (&str, u64) = ("[SSA] Jujutsu Kaisen (1-24) [1080p HEVC] [Batch]", 0x9102);
+const RIP_TIME_BATCH: (&str, u64) = (
+    "[Rip Time] Jujutsu kaisen - 1-24 [1080p][Multiple Subtitle]",
+    0x9103,
+);
+const BD_BATCH: (&str, u64) = ("[GroupB] Jujutsu Kaisen (1-24) [BD 1080p][Batch]", 0x9104);
+
+/// Jujutsu Kaisen with episodes 1 and 2 on disk from [`SSA_BATCH`], as its
+/// import left them: AAC audio, so WEB-1080p. The two groups outrank others.
+async fn ssa_files_on_disk(
+    anilist_id: i64,
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    const EVIDENCE: &str = r#"[{"source":"BluRay","confidence":0.65,"origin":"temporal","detail":"finished 1+ year ago + batch"},{"source":"Web","confidence":0.85,"origin":"ffprobe","detail":"AAC audio without lossless track"}]"#;
+    let title = "Jujutsu Kaisen";
+    let (state, series_id, client, root) = series_on_disk(
+        anilist_id,
+        title,
+        &[(1, "(1080p)"), (2, "(1080p)")],
+        Config {
+            preferred_groups: "SSA, Rip Time".into(),
+            ..default_config()
+        },
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET episodes = 24, season_year = 2020, end_year = 2021 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let detail = AnimeDetail {
+        episodes: Some(24),
+        season_year: Some(2020),
+        end_year: Some(2021),
+        ..detail_for(anilist_id, title)
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    let grab = ryokan::models::grabbed_torrents::record_grab(
+        &state.db,
+        &format!("{:040x}", SSA_BATCH.1),
+        SSA_BATCH.0,
+        series_id,
+        &(1..=24).collect::<Vec<i32>>(),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ryokan::models::grabbed_torrents::mark_imported(&state.db, grab)
+        .await
+        .unwrap();
+    for episode in [1, 2] {
+        sqlx::query(
+            "INSERT INTO episode_quality_tags \
+             (series_id, episode_number, quality_tag, release_title, release_group, source, \
+              resolution, classification_confidence, classification_evidence, state) \
+             VALUES (?, ?, 'WEB-1080p', ?, 'SSA', 'Web', '1080p', 1.0, ?, 'completed')",
+        )
+        .bind(series_id)
+        .bind(episode)
+        .bind(SSA_BATCH.0)
+        .bind(EVIDENCE)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    (state, series_id, client, root)
+}
+
+/// Nyaa listing `rows`, their pages read before with nothing said there, so
+/// no page is asked for.
+async fn nyaa_listing_with_blank_pages(db: &sqlx::SqlitePool, rows: &[(&str, u64)]) -> MockServer {
+    for (_, n) in rows {
+        ryokan::models::nyaa_description_cache::upsert(db, &format!("{n:040x}"), "").await;
+    }
+    nyaa_listing(rows).await
+}
+
+#[tokio::test]
+async fn the_sweep_does_not_grab_a_files_own_release_again() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, _series_id, client, _root) = ssa_files_on_disk(9996).await;
+    let edited = ("[SSA] Jujutsu Kaisen (1-24) [BD 1080p][Batch]", SSA_BATCH.1);
+    // Its own release, two that are no more a BluRay than it, and its own
+    // under the title an edit could give it.
+    for rows in [
+        [SSA_BATCH, SSA_HEVC_BATCH, RIP_TIME_BATCH],
+        [edited, SSA_HEVC_BATCH, RIP_TIME_BATCH],
+    ] {
+        let _nyaa = nyaa_listing_with_blank_pages(&state.db, &rows).await;
+        let summary = ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        assert_eq!(summary.episodes_checked, 2);
+        assert_eq!(
+            client.add_calls(),
+            Vec::<(String, String)>::new(),
+            "{rows:?}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+
+    // None of them hides the BluRay ranked behind them.
+    let _nyaa = nyaa_listing_with_blank_pages(
+        &state.db,
+        &[SSA_BATCH, SSA_HEVC_BATCH, RIP_TIME_BATCH, BD_BATCH],
+    )
+    .await;
+    ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    let added: Vec<String> = client.add_calls().into_iter().map(|(_, h)| h).collect();
+    assert_eq!(
+        added,
+        [format!("{:040x}", BD_BATCH.1)],
+        "{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_series_search_does_not_grab_a_files_own_release_again() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = ssa_files_on_disk(9996).await;
+    for (rows, why) in [
+        (vec![SSA_BATCH], "Existing file is from this release"),
+        (
+            vec![SSA_HEVC_BATCH, RIP_TIME_BATCH],
+            "The release does not say it is a BluRay",
+        ),
+    ] {
+        let _nyaa = nyaa_listing_with_blank_pages(&state.db, &rows).await;
+        let report = search_series(&state, series_id).await;
+        assert!(
+            report.grabbed.is_empty() && client.add_calls().is_empty(),
+            "{report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+        assert_eq!(
+            report.skipped,
+            [format!("Episode 1: {why}"), format!("Episode 2: {why}")]
+        );
+    }
+
+    let _nyaa = nyaa_listing_with_blank_pages(
+        &state.db,
+        &[SSA_BATCH, SSA_HEVC_BATCH, RIP_TIME_BATCH, BD_BATCH],
+    )
+    .await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [BD_BATCH.0],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_sweep_leaves_a_file_whose_resolution_could_not_be_read() {
+    // With no ffprobe, or a file it cannot read, the scan has the show's
+    // dates alone: WEB by guess, no resolution. That is not a lower one.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let title = "Jujutsu Kaisen";
+    let year = ryokan::services::datetime::today().year();
+    for release in [
+        "[Erai-raws] Jujutsu Kaisen - 03 [1080p CR WEB-DL AVC AAC][MultiSub][93F5CC80]",
+        "[GroupB] Jujutsu Kaisen - 03 (480p)",
+    ] {
+        let (state, series_id, client, root) =
+            series_on_disk(9997, title, &[], default_config()).await;
+        std::fs::write(
+            root.path()
+                .join(title)
+                .join("Jujutsu Kaisen - S01E03 - About The Culling Game.mkv"),
+            b"x",
+        )
+        .unwrap();
+        sqlx::query("UPDATE series SET season_year = ?1, end_year = ?1 WHERE id = ?2")
+            .bind(year)
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let detail = AnimeDetail {
+            season_year: Some(year),
+            end_year: Some(year),
+            ..detail_for(9997, title)
+        };
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, 9997, None, &detail)
+            .await
+            .unwrap();
+        ryokan::services::post_processing::scan_library_for_unclassified(&state).await;
+        let row: (String, String) = sqlx::query_as(
+            "SELECT source, resolution FROM episode_quality_tags WHERE series_id = ?",
+        )
+        .bind(series_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(row, ("Web".to_string(), "Unknown".to_string()));
+
+        let _nyaa = nyaa_listing_with_blank_pages(&state.db, &[(release, 0x9301)]).await;
+        ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        assert_eq!(
+            client.add_calls(),
+            Vec::<(String, String)>::new(),
+            "{release}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_batch_whose_page_says_it_is_a_bluray_is_an_upgrade() {
+    // The title names no source and the show's age says BluRay. What decides
+    // is the release's own page, which the sweep and the search read.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let batch = (
+        "[GroupB] Jujutsu Kaisen (1-24) [1080p HEVC x265 10Bit][AAC] (Batch)",
+        0x9201,
+    );
+    // The last is what ASW's web batches say.
+    let mention =
+        "| Source | Video |\n| SubsPlease | HEVC |\n### Main account with blu-ray encodes";
+    for (by_sweep, said, taken) in [
+        (true, "Video Source: BDMV", true),
+        (false, "Video Source: BDMV", true),
+        (true, mention, false),
+        (false, mention, false),
+    ] {
+        let (state, series_id, client, _root) = ssa_files_on_disk(9996).await;
+        // A listing whose links lead to the mock, so the page is asked for.
+        let nyaa = MockServer::start().await;
+        let row = nyaa_row(
+            &format!("{:040x}", batch.1),
+            batch.1,
+            batch.0,
+            "2.0 GiB",
+            40,
+        );
+        let listing = nyaa_results_page(&row.replace("https://nyaa.si", &nyaa.uri()));
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(Listing(listing))
+            .mount(&nyaa)
+            .await;
+        set_nyaa_base(&nyaa.uri());
+        Mock::given(method("GET"))
+            .and(path(format!("/view/{}", batch.1)))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body><div id=\"torrent-description\">{said}</div></body></html>"
+            )))
+            .expect(1)
+            .mount(&nyaa)
+            .await;
+        if by_sweep {
+            ryokan::services::upgrade::run_once(&state)
+                .await
+                .expect("the sweep runs");
+        } else {
+            search_series(&state, series_id).await;
+        }
+        let added: Vec<String> = client.add_calls().into_iter().map(|(_, h)| h).collect();
+        let wanted: Vec<String> = taken
+            .then(|| format!("{:040x}", batch.1))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            added,
+            wanted,
+            "by_sweep={by_sweep}, {said}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+/// The files are episodes of a WEB release, and a batch that never says what
+/// it is reads as a BluRay by the show's age.
+#[tokio::test]
+async fn the_sweep_takes_no_bluray_by_guess_over_known_web_files() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = ssa_files_on_disk(9996).await;
+    for episode in [1, 2] {
+        sqlx::query(
+            "UPDATE episode_quality_tags SET release_title = ?, release_group = 'SubsPlease', \
+             classification_evidence = ? WHERE series_id = ? AND episode_number = ?",
+        )
+        .bind(format!("[SubsPlease] Jujutsu Kaisen - {episode:02} (1080p)"))
+        .bind(
+            r#"[{"source":"Web","confidence":0.95,"origin":"group","detail":"group table: SubsPlease"}]"#,
+        )
+        .bind(series_id)
+        .bind(episode)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+    for (rows, grabbed) in [
+        (vec![RIP_TIME_BATCH], vec![]),
+        (vec![RIP_TIME_BATCH, BD_BATCH], vec![BD_BATCH.1]),
+    ] {
+        let _nyaa = nyaa_listing_with_blank_pages(&state.db, &rows).await;
+        ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        let added: Vec<String> = client.add_calls().into_iter().map(|(_, h)| h).collect();
+        let expected: Vec<String> = grabbed.iter().map(|n| format!("{n:040x}")).collect();
+        assert_eq!(added, expected, "{rows:?}\n{}", dump_logs(&state.db).await);
+    }
+    unset_nyaa_base();
+}
+
+// ─── A film no release names ───────────────────────────────────────
+
+/// Relation, AniList id, romaji and English title, format, episodes.
+type Relative = (
+    &'static str,
+    i64,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<i32>,
+);
+
+/// A missing, monitored one-episode entry with these titles and relations.
+async fn single_entry(
+    anilist_id: i64,
+    romaji: &str,
+    synonyms: &[&str],
+    relations: &[Relative],
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let (state, series_id, client, root) =
+        series_on_disk(anilist_id, "Film", &[], default_config()).await;
+    make_film(&state, series_id, anilist_id, romaji).await;
+    let related = |&(relation, id, romaji, english, format, episodes): &Relative| {
+        ryokan::services::anilist::RelatedEntry {
+            id,
+            id_mal: None,
+            title_romaji: romaji.into(),
+            title_english: english.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: format.into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes,
+            relation_type: relation.into(),
+            season_year: None,
+            media_type: "ANIME".into(),
+        }
+    };
+    let detail = AnimeDetail {
+        format: "MOVIE".into(),
+        episodes: Some(1),
+        title_english: String::new(),
+        synonyms: synonyms.iter().map(|s| s.to_string()).collect(),
+        relations: relations.iter().map(related).collect(),
+        ..detail_for(anilist_id, romaji)
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+        .await
+        .unwrap();
+    (state, series_id, client, root)
+}
+
+const CONAN_OVA: &str = "Detective Conan OVA 1 - Conan vs Kid vs Yaiba";
+const CONAN_FILM: &str = "[GroupB] Meitantei Conan - Shikkoku no Sniper [1080p]";
+
+/// No release names the film, so the search goes on to pieces of its titles,
+/// and "Conan vs. Kid" is in an OVA's name too. The film's own subtitle
+/// still finds it.
+#[tokio::test]
+async fn a_piece_of_a_films_title_takes_no_other_entrys_release() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry(
+        9786,
+        "Meitantei Conan: Conan vs. Kid - Shikkoku no Sniper",
+        &["Detective Conan: Conan vs. Kid - Jet Black Sniper"],
+        &[("PARENT", 235, "Meitantei Conan", "Case Closed", "TV", None)],
+    )
+    .await;
+
+    let _nyaa = nyaa_listing(&[(CONAN_OVA, 0x9201)]).await;
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+
+    let _nyaa = nyaa_listing(&[(CONAN_OVA, 0x9201), (CONAN_FILM, 0x9202)]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [CONAN_FILM],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+const DBZ_SPECIALS: &str = "[Anime Time] Dragon Ball Z SP 1 & 2 (Colour Corrected) V2 [SoM] [BD] [Dual Audio] [1080p][HEVC 10bit x265][AAC,AC3][Eng Sub] [Batch]";
+
+/// The special's parent on AniList is Dragon Ball Super, so nothing says
+/// "Dragon Ball Z" is a show's name.
+#[tokio::test]
+async fn a_specials_show_name_takes_no_other_release_of_the_show() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry(
+        9787,
+        "Dragon Ball Z: The Real 4-D at Super Tenkaichi Budokai",
+        &[],
+        &[(
+            "PARENT",
+            21175,
+            "Dragon Ball Super",
+            "Dragon Ball Super",
+            "TV",
+            None,
+        )],
+    )
+    .await;
+    let _nyaa = nyaa_listing(&[
+        (DBZ_SPECIALS, 0x9301),
+        (
+            "Dragon Ball Z Movie 13 Remaster [Colors Corrected V1] (Bluray 1080p x265 10Bit Opus 2.0 Multi)",
+            0x9302,
+        ),
+    ])
+    .await;
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+/// A film cut from a series has the series' subtitle, so its other pieces
+/// are the show's names: they took its weekly episodes and season packs.
+#[tokio::test]
+async fn a_film_takes_no_episode_of_the_show_it_was_cut_from() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry(
+        176299,
+        "Uma Musume: Pretty Derby - ROAD TO THE TOP Movie",
+        &[
+            "Uma Musume: Pretty Derby RTTT",
+            "Umamusume: Pretty Derby - Road to the Top Theatrical Cut",
+        ],
+        &[
+            (
+                "ALTERNATIVE",
+                148370,
+                "Uma Musume: Pretty Derby - ROAD TO THE TOP",
+                "Umamusume: Pretty Derby - Road to the Top",
+                "ONA",
+                Some(4),
+            ),
+            (
+                "SEQUEL",
+                172420,
+                "Uma Musume: Pretty Derby - Shin Jidai no Tobira",
+                "Umamusume: Pretty Derby - Beginning of a New Era",
+                "MOVIE",
+                Some(1),
+            ),
+        ],
+    )
+    .await;
+    for title in [
+        "[SubsPlease] Uma Musume - Pretty Derby S3 - 09 (1080p) [54FFFDCB].mkv",
+        // The number is one the film could have.
+        "[Group] Uma Musume - Pretty Derby S3 - 01 (1080p)",
+        "[Okay-Subs] Uma Musume Pretty Derby S3 (BD 1080p) | Umamusume",
+    ] {
+        let _nyaa = nyaa_listing(&[(title, 0x9401)]).await;
+        let report = search_series(&state, series_id).await;
+        assert!(
+            report.grabbed.is_empty() && client.add_calls().is_empty(),
+            "{title}\n{report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+/// Groups leave "1st STAGE" out, so "Steel Ball Run" does name the first
+/// part, which is one episode. The numbers after it are the second part's.
+#[tokio::test]
+async fn a_one_episode_part_takes_no_later_episode() {
+    const FIRST: &str = "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E01 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]";
+    const FIFTH: &str =
+        "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 05 (1080p) [A96A9DB2]";
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry(
+        190327,
+        "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+        &["JoJo's Bizarre Adventure: Part 7–Steel Ball Run"],
+        &[
+            (
+                "PREQUEL",
+                146722,
+                "JoJo no Kimyou na Bouken: Stone Ocean Part 2",
+                "JoJo's Bizarre Adventure: STONE OCEAN Part 2",
+                "ONA",
+                Some(26),
+            ),
+            (
+                "SEQUEL",
+                210482,
+                "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE",
+                "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+                "ONA",
+                Some(11),
+            ),
+        ],
+    )
+    .await;
+
+    let _nyaa = nyaa_listing(&[(FIFTH, 0x9501)]).await;
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+
+    let _nyaa = nyaa_listing(&[(FIFTH, 0x9501), (FIRST, 0x9502)]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [FIRST],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+/// Groups number a set of films. The number is then the film's place in the
+/// set, not a later episode's: beside its own name, or in the alternate
+/// title a user gives it.
+#[tokio::test]
+async fn a_film_of_a_numbered_set_is_found_by_its_number() {
+    const BY_NAME: &str = "[Group] Kara no Kyoukai - 05 - Mujun Rasen [BD 1080p FLAC 5.1]";
+    const BY_NUMBER: &str = "[Group] Kara no Kyoukai - 05 [BD 1080p]";
+    const THE_NEXT: &str = "[Group] Kara no Kyoukai - 06 [BD 1080p]";
+    let _gate = ENV_LOCK.lock().await;
+    for (alternate, listed, taken) in [
+        ("", BY_NAME, Some(BY_NAME)),
+        ("", BY_NUMBER, None),
+        ("Kara no Kyoukai - 05", BY_NUMBER, Some(BY_NUMBER)),
+        ("Kara no Kyoukai - 05", THE_NEXT, None),
+    ] {
+        let (state, series_id, _client, _root) = single_entry(
+            4282,
+            "Kara no Kyoukai: Mujun Rasen",
+            &[],
+            &[
+                (
+                    "PREQUEL",
+                    4280,
+                    "Kara no Kyoukai: Garan no Dou",
+                    "the Garden of sinners Chapter 4: garan-no-dou. (The Hollow Shrine)",
+                    "MOVIE",
+                    Some(1),
+                ),
+                (
+                    "SEQUEL",
+                    5204,
+                    "Kara no Kyoukai: Boukyaku Rokuon",
+                    "the Garden of sinners Chapter 6: Fairy Tale. (Oblivion Recording)",
+                    "MOVIE",
+                    Some(1),
+                ),
+            ],
+        )
+        .await;
+        sqlx::query("UPDATE series SET alternate_titles = ? WHERE id = ?")
+            .bind(alternate)
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let _nyaa = nyaa_listing(&[(listed, 0x9601)]).await;
+        let report = search_series(&state, series_id).await;
+        assert_eq!(
+            grabbed_titles(&report),
+            Vec::from_iter(taken),
+            "{alternate:?} and {listed}\n{report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+/// An extra episode that is an entry of its own. The number is its place in
+/// the show, and its own name says which it is.
+#[tokio::test]
+async fn an_extra_episode_is_found_by_its_own_name() {
+    const RELEASE: &str =
+        "[Arid] Steins;Gate 0 - 24 - Valentine`s of Crystal Polymorphism - Bittersweet Intermedio";
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, _client, _root) = single_entry(
+        104174,
+        "Steins;Gate 0: Kesshou Takei no Valentine - Bittersweet Day",
+        &["Steins;Gate 0: Valentine's of Crystal Polymorphism -Bittersweet Intermedio-"],
+        &[(
+            "PARENT",
+            21127,
+            "Steins;Gate 0",
+            "Steins;Gate 0",
+            "TV",
+            Some(23),
+        )],
+    )
+    .await;
+    let _nyaa = nyaa_listing(&[(RELEASE, 0x9701)]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [RELEASE],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+/// Search batch for `target` in a fresh library, with one torznab indexer
+/// that answers every search with `title`: how many releases it grabbed.
+/// `others` are the relatives, each in the library as well when flagged.
+async fn batch_search_grabs(
+    title: &str,
+    target: &AnimeDetail,
+    others: &[(&AnimeDetail, &str, bool)],
+) -> usize {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(torznab_items(&[(title, format!("{:040x}", 0x99))])),
+        )
+        .mount(&tracker)
+        .await;
+    let state = build_state().await;
+    let library = std::iter::once(target).chain(others.iter().filter(|o| o.2).map(|o| o.0));
+    let mut target_id = None;
+    for detail in library {
+        let id =
+            ryokan::test_support::seed_series(&state.db, detail.id, &detail.title_romaji).await;
+        ryokan::models::metadata_cache::upsert(&state.db, id, detail.id, None, detail)
+            .await
+            .unwrap();
+        target_id.get_or_insert(id);
+    }
+    let relatives: Vec<_> = others.iter().map(|o| (o.0, o.1)).collect();
+    seed_relatives_in_caches(&state.db, target, &relatives).await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    add_torznab(&state, "Prowlarr", &tracker.uri()).await;
+    let client = install_recording_default_torrent_client(&state).await;
+    let _ = ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(target_id.expect("the target")),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await;
+    client.add_calls().len()
+}
+
+/// A first season's pack that lists the film in it is still that season's.
+#[tokio::test]
+async fn a_first_seasons_pack_that_lists_the_film_is_still_its_own() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+    let entry = |id: i64, romaji: &str, english: &str, format: &str, episodes: i32, year: i32| {
+        let mut d = detail_for(id, romaji);
+        d.title_english = english.into();
+        d.format = format.into();
+        d.episodes = Some(episodes);
+        d.season_year = Some(year);
+        d.end_year = Some(year);
+        d
+    };
+    let series = entry(1, "Cowboy Bebop", "Cowboy Bebop", "TV", 26, 1998);
+    let film = entry(
+        5,
+        "Cowboy Bebop: Tengoku no Tobira",
+        "Cowboy Bebop: The Movie - Knockin' on Heaven's Door",
+        "MOVIE",
+        1,
+        2001,
+    );
+    let title = "[Anime Chap] Cowboy Bebop (Complete Anime Collection) - Season 1, Specials &amp; Movie [BD 1080p] [Dual Audio] - {Batch}";
+    let grabs = batch_search_grabs(title, &series, &[(&film, "SIDE_STORY", false)]).await;
+    unset_nyaa_base();
+    assert_eq!(grabs, 1);
+}
+
+/// A pack that lists its OVA is the series' and not the OVA's, both in the
+/// library or not.
+#[tokio::test]
+async fn a_first_seasons_pack_that_lists_the_ova_is_not_grabbed_for_the_ova() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+    let entry = |id: i64, romaji: &str, english: &str, format: &str, episodes: i32, year: i32| {
+        let mut d = detail_for(id, romaji);
+        d.title_english = english.into();
+        d.format = format.into();
+        d.episodes = Some(episodes);
+        d.season_year = Some(year);
+        d.end_year = Some(2015);
+        d
+    };
+    let series = entry(
+        20966,
+        "Yamada-kun to 7-nin no Majo",
+        "Yamada and the Seven Witches",
+        "TV",
+        12,
+        2015,
+    );
+    let ova = entry(
+        20740,
+        "Yamada-kun to 7-nin no Majo (OVA)",
+        "Yamada and the Seven Witches (OVA)",
+        "OVA",
+        2,
+        2014,
+    );
+    let amagami = entry(8676, "Amagami SS", "Amagami SS", "TV", 25, 2010);
+    let amagami_ova = entry(9117, "Amagami SS OVA", "", "OVA", 6, 2011);
+    let fake = entry(
+        166617,
+        "Fate/strange Fake",
+        "Fate/strange Fake",
+        "TV",
+        13,
+        2015,
+    );
+    let dawn = entry(
+        154966,
+        "Fate/strange Fake: Whispers of Dawn",
+        "Fate/strange Fake -Whispers of Dawn-",
+        "SPECIAL",
+        1,
+        2015,
+    );
+    let mut wrong: Vec<String> = Vec::new();
+    for (title, series, ova) in [
+        (
+            "[Group] Yamada-kun to 7-nin no Majo S01 + OVA [BD 1080p]",
+            &series,
+            &ova,
+        ),
+        (
+            "[Group] Yamada-kun to 7-nin no Majo + OVA S01 [BD 1080p]",
+            &series,
+            &ova,
+        ),
+        (
+            "[Group] Yamada-kun to 7-nin no Majo - S01+OVA [BD 1080p]",
+            &series,
+            &ova,
+        ),
+        (
+            "[FLAV1N] Amagami SS - S01-S02+OVA (BD 1080p AV1 Opus) [Dual-Subs]",
+            &amagami,
+            &amagami_ova,
+        ),
+        (
+            "[Ironclad] Fate strange Fake - S01+Movie [BD.1080p.AV1] | Fate/Strange Fake (Dual-Audio, Multi-Subs)",
+            &fake,
+            &dawn,
+        ),
+    ] {
+        for both in [true, false] {
+            for (target, other, relation, expected) in
+                [(series, ova, "SIDE_STORY", 1), (ova, series, "PARENT", 0)]
+            {
+                let grabs = batch_search_grabs(title, target, &[(other, relation, both)]).await;
+                if grabs != expected {
+                    wrong.push(format!(
+                        "{grabs} grabs for {}, both in the library: {both} | {title}",
+                        target.title_romaji,
+                    ));
+                }
+            }
+        }
+    }
+    unset_nyaa_base();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `S01` pack that fits a series and its remake alike is grabbed for neither
+/// when both are in the library, and never for the older one: posted since
+/// the remake began, it may be the remake's.
+#[tokio::test]
+async fn an_older_series_does_not_take_its_remakes_first_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+    let entry = |id: i64, romaji: &str, english: &str, episodes: i32, years: (i32, i32)| {
+        let mut d = detail_for(id, romaji);
+        d.title_english = english.into();
+        d.episodes = Some(episodes);
+        d.season_year = Some(years.0);
+        d.end_year = Some(years.1);
+        d
+    };
+    let kenshin = [
+        entry(
+            45,
+            "Rurouni Kenshin: Meiji Kenkaku Romantan",
+            "Rurouni Kenshin",
+            94,
+            (1996, 1998),
+        ),
+        entry(
+            142877,
+            "Rurouni Kenshin: Meiji Kenkaku Romantan (2023)",
+            "Rurouni Kenshin (2023)",
+            24,
+            (2023, 2023),
+        ),
+    ];
+    let basket = [
+        entry(120, "Fruits Basket", "Fruits Basket", 26, (2001, 2001)),
+        entry(
+            105334,
+            "Fruits Basket: 1st Season",
+            "Fruits Basket (2019)",
+            25,
+            (2019, 2019),
+        ),
+    ];
+    let hunter = [
+        entry(136, "HUNTER×HUNTER", "Hunter x Hunter", 62, (1999, 2001)),
+        entry(
+            11061,
+            "HUNTER×HUNTER (2011)",
+            "Hunter x Hunter (2011)",
+            148,
+            (2011, 2014),
+        ),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    for (title, [old, new]) in [
+        ("[Group] Rurouni Kenshin S01 [WEB 1080p]", &kenshin),
+        (
+            "Fruits.Basket.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+            &basket,
+        ),
+        ("[Group] Fruits Basket S01 [BD 1080p][Dual Audio]", &basket),
+        (
+            "[Group] Hunter x Hunter S01 [BD 1080p][Dual Audio]",
+            &hunter,
+        ),
+    ] {
+        for (target, other) in [(old, new), (new, old)] {
+            for both in [true, false] {
+                let grabs =
+                    batch_search_grabs(title, target, &[(other, "ALTERNATIVE", both)]).await;
+                if grabs != usize::from(!both && target.id == new.id) {
+                    wrong.push(format!(
+                        "{grabs} grabs for the {} series, both in the library: {both} | {title}",
+                        target.season_year.unwrap(),
+                    ));
+                }
+            }
+        }
+    }
+    unset_nyaa_base();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

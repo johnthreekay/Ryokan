@@ -29,7 +29,7 @@ use super::auto_search::auto_expand_library_from_pack;
 ///
 /// A row written ahead (`ahead.id()`) is this request's own: no other
 /// grab holds the release.
-async fn joins_own_download(
+pub(super) async fn joins_own_download(
     db: &sqlx::SqlitePool,
     ahead: &crate::models::grabbed_torrents::AheadGrab,
     info_hash: &str,

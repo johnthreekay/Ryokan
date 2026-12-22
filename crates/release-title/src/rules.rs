@@ -7,7 +7,9 @@
 //! 2. The number after a ` - ` / `_-_`, when what follows it is a
 //!    boundary (bracket, metadata, another dash, the end), never title
 //!    text: `Series - 100 Years Quest - 05` is episode 5. A season marker
-//!    right before the dash binds the season (`S2 - 04`, `IV - 13`).
+//!    right before the dash binds the season (`S2 - 04`, `IV - 13`). Past
+//!    a mark of rules 3 and 4 only a number written like an episode
+//!    counts: `Episode 23 - ... - 2` is 23, `Marginal#4 - ... - 05` is 5.
 //! 3. `E05` / `EP05` / `Ep 05`.
 //! 4. `Episode 05`, `#05`, `第05话`, `04 of 12`.
 //! 5. `OVA 01` / `SP01` (a special).
@@ -20,10 +22,18 @@
 //! place is recorded as ambiguous for series-aware readers.
 
 use super::anchors::title_words;
-use super::lexer::{Group, Kind, Sep, Tok, lex};
+use super::lexer::{Group, Kind, Lexed, Sep, Tok, lex};
 use super::normalize::normalize;
-use super::vocab::{Class, classify, is_crc, word_ordinal};
+use super::vocab::{Class, classify, is_cjk_final_season, is_crc, word_ordinal};
 use super::{ClaimRule, EpisodeClaim, ParsedTitle, Seasons};
+
+/// An episode mark's number ([`Ctx::episode_marks`]).
+struct Mark {
+    /// The token holding the number.
+    at: usize,
+    value: i32,
+    digits: usize,
+}
 
 struct Ctx<'a> {
     text: &'a [char],
@@ -119,6 +129,68 @@ impl Ctx<'_> {
         self.episode_num(k)
     }
 
+    /// The episode marks with a number before token `end`: `E23`, `Episode
+    /// 23`, `#23`, `第23話`. A `#17` in running text (`#17 and #18`) is none,
+    /// and neither is an `Episode 0`, which films are named.
+    fn episode_marks(&self, end: usize) -> impl Iterator<Item = Mark> {
+        (0..end).filter_map(|i| {
+            if self.skip[i] || self.toks[i].depth > 0 || bonus_episode(self, i) {
+                return None;
+            }
+            let (at, value) = if self.class[i] == Class::CjkOrdinal {
+                let k = self.next(i)?;
+                let counter = self.next(k)?;
+                (self.class[counter] == Class::CjkEpisode).then_some(())?;
+                (k, self.episode_num(k)?)
+            } else {
+                let value = self.number_after_mark(i)?;
+                let at = match self.class[i] {
+                    Class::EpPrefix(..) => i,
+                    _ => self.next(i)?,
+                };
+                (at, value)
+            };
+            if value == 0 || self.toks[i].kind == Kind::Hash && !self.boundary_after(at) {
+                return None;
+            }
+            let digits = self.toks[at].text.chars().filter(char::is_ascii_digit);
+            Some(Mark {
+                at,
+                value: value as i32,
+                digits: digits.count(),
+            })
+        })
+    }
+
+    /// Whether the number `k`, after a dash, is written like an episode for
+    /// all that `mark` stands before it: zero-padded, or wider than the
+    /// mark's. The mark is then likely the show's (`Marginal#4 - Kiss kara
+    /// Tsukuru Big Bang - 05`, `- 12`).
+    fn outweighs(&self, k: usize, mark: &Mark) -> bool {
+        self.num(k)
+            .is_some_and(|(_, digits, _)| usize::from(digits) > mark.digits || self.zero_padded(k))
+    }
+
+    fn zero_padded(&self, k: usize) -> bool {
+        self.num(k)
+            .is_some_and(|(_, digits, _)| digits >= 2 && self.toks[k].text.starts_with('0'))
+    }
+
+    /// Whether the number `k` is a figure in a title (`10% Survival Rate`,
+    /// `100,000,000 Yen`), never an episode.
+    fn is_figure(&self, k: usize) -> bool {
+        let glued = |j: &usize| self.toks[*j].sep == Sep::None;
+        self.num(k).is_some()
+            && self.next(k).filter(glued).is_some_and(|j| {
+                self.toks[j].text == "%"
+                    || self.toks[j].kind == Kind::Comma
+                        && self
+                            .next(j)
+                            .filter(glued)
+                            .is_some_and(|m| self.toks[m].text == "000")
+            })
+    }
+
     /// Whether what follows token `i` ends an episode number: the end,
     /// a bracket, a dash, a separator, or a non-title word (metadata, end
     /// / special / extra / batch markers). A plain word is title text.
@@ -128,6 +200,7 @@ impl Ctx<'_> {
         };
         match self.toks[j].kind {
             Kind::Num { .. } | Kind::Decimal { .. } | Kind::RangeOp => false,
+            _ if self.is_figure(i) => false,
             Kind::Word => !matches!(
                 self.class[j],
                 Class::Plain
@@ -296,10 +369,112 @@ impl Ctx<'_> {
     }
 }
 
+/// The token after the season or part marker opening at token `i`:
+/// `Season 2`, `2nd Season`, `The Final Season`, `S2`, `Part 2`, `第2期`.
+fn after_season_marker(toks: &[Tok], i: usize) -> Option<usize> {
+    let class = |k: usize| toks.get(k).map(classify);
+    let lower = |k: usize| toks.get(k).map_or("", |t| t.lower.as_str());
+    let season_word = |k: usize| matches!(class(k), Some(Class::SeasonWord | Class::PartWord));
+    let i = if lower(i) == "the" { i + 1 } else { i };
+    match class(i)? {
+        Class::SeasonShort(_) | Class::TvSeason(_) | Class::CjkSeason(_) => Some(i + 1),
+        Class::SeasonWord | Class::PartWord => {
+            let numbered = toks.get(i + 1)?.num().is_some()
+                || matches!(class(i + 1)?, Class::WordNumber(_) | Class::Roman(_));
+            numbered.then_some(i + 2)
+        }
+        Class::CjkOrdinal => (toks.get(i + 1)?.num().is_some()
+            && matches!(lower(i + 2), "期" | "季"))
+        .then_some(i + 3),
+        first => {
+            let ordinal = matches!(first, Class::Ordinal(_))
+                || lower(i) == "final"
+                || word_ordinal(lower(i)).is_some();
+            (ordinal && season_word(i + 1)).then_some(i + 2)
+        }
+    }
+}
+
+/// Whether `text` is season or part markers and nothing else (`Season 2`,
+/// `Final Season Part 2`): it says which season, never which show.
+pub(super) fn is_season_words(text: &str) -> bool {
+    let toks = lex(&normalize(text).text).toks;
+    let mut i = 0;
+    while i < toks.len() {
+        let Some(next) = after_season_marker(&toks, i) else {
+            return false;
+        };
+        i = next;
+    }
+    i > 0
+}
+
+/// `[Oshi No Ko] Season 2 - S01E01`: the bracket's text, and the whole
+/// with the bracket's two marks taken out, when the bracket is the show's
+/// own name and not a group. It is the name when only season words or a
+/// bracketed year stand between it and an `SxxEyy` tag, so nothing else can
+/// be. One of those words or a ` - ` before the tag is needed (`[Group]
+/// S01E05` stays a group), and so is the tag (`[Group] S2 - 05`, `[Group] -
+/// 05`).
+fn name_out_of_brackets(text: &str, lexed: &Lexed) -> Option<(String, String)> {
+    let toks = &lexed.toks;
+    let open = toks.first().filter(|t| t.kind == Kind::Open('['))?;
+    let g = lexed.groups.iter().find(|g| g.id == open.group)?;
+    let close = toks.get(g.close)?;
+    if !toks[1..g.close]
+        .iter()
+        .any(|t| t.is_word() && classify(t) == Class::Plain && !is_crc(&t.text))
+    {
+        return None;
+    }
+    let mut i = g.close + 1;
+    let mut season_words = false;
+    let mut dash = false;
+    while !matches!(classify(toks.get(i)?), Class::Tag { .. }) {
+        if dash {
+            return None;
+        }
+        if let Some(next) = after_season_marker(toks, i) {
+            season_words = true;
+            i = next;
+        } else if toks[i].kind == Kind::SegDash {
+            dash = true;
+            i += 1;
+        } else if matches!(toks[i].kind, Kind::Open(_))
+            && matches!(toks.get(i + 2)?.kind, Kind::Close(_))
+            && toks[i + 1].num().is_some_and(|(v, d, _)| is_year(v, d))
+        {
+            i += 3;
+        } else {
+            return None;
+        }
+    }
+    if !season_words && !dash {
+        return None;
+    }
+    let inner: String = text.chars().take(close.start).skip(open.end).collect();
+    let rest: String = text.chars().skip(close.end).collect();
+    // `【推しの子】第2期`: glued to the name, the marker would not read.
+    let gap = if toks[g.close + 1].sep == Sep::None {
+        " "
+    } else {
+        ""
+    };
+    let name = inner.trim().to_string();
+    let whole = format!("{name}{gap}{rest}");
+    Some((name, whole))
+}
+
 pub(super) fn parse(title: &str) -> ParsedTitle {
-    let norm = normalize(title);
+    let mut norm = normalize(title);
+    let mut lexed = lex(&norm.text);
+    let mut bracketed_name = None;
+    if let Some((name, text)) = name_out_of_brackets(&norm.text, &lexed) {
+        lexed = lex(&text);
+        norm.text = text;
+        bracketed_name = Some(name);
+    }
     let text: Vec<char> = norm.text.chars().collect();
-    let lexed = lex(&norm.text);
     let mut class: Vec<Class> = lexed.toks.iter().map(classify).collect();
     // `3x3 Eyes`: a one-digit `NxN` that runs on into title words is the
     // name, not a tag (`Series Title 1x1`, `- 2x4 -` stay tags).
@@ -374,6 +549,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
 
     let mut out = ParsedTitle {
         single_file: norm.single_file,
+        bracketed_name,
         ..ParsedTitle::default()
     };
     out.group = leading_group(&mut ctx);
@@ -391,7 +567,10 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         is_year(v, d).then_some(v as i32)
     });
     out.year_range = year_range(&ctx);
-    out.name_year = name_year(&ctx);
+    if let Some((year, after_film)) = name_year(&ctx) {
+        out.name_year = Some(year);
+        out.name_year_after_film = after_film;
+    }
     out.hash = ctx
         .groups
         .iter()
@@ -408,16 +587,48 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         .next_back();
 
     out.half_episode = half_episode(&ctx);
+    // `Episode 23 - The Origin of Blind Obedience - 2`: past an episode mark
+    // a dash's number is the episode title's, unless it is written like an
+    // episode.
+    let mut by_dash = dash_claim(&ctx);
+    let dash_number = by_dash.as_ref().map(|(_, k)| *k);
+    let mut past_mark = None;
+    let mut marks = Vec::new();
+    if let Some((claim, k)) = &by_dash {
+        marks.extend(
+            ctx.episode_marks(*k)
+                .filter(|m| m.at < *k && m.value != claim.first),
+        );
+        if marks.iter().any(|m| !ctx.outweighs(*k, m)) {
+            past_mark = by_dash.take();
+        }
+    }
     out.episodes = if out.half_episode {
         None
     } else {
-        episode_claim(&ctx)
+        episode_claim(&ctx, by_dash.map(|(claim, _)| claim))
     };
     out.extra = extra(&ctx);
     if out.extra {
         out.episodes = None;
     }
+    let marked = out
+        .episodes
+        .as_ref()
+        .is_some_and(|c| matches!(c.rule, ClaimRule::EpisodePrefix | ClaimRule::EpisodeWord));
+    out.dash_past_mark = past_mark.filter(|_| marked).map(|(claim, _)| claim);
+    let claimed = out
+        .episodes
+        .as_ref()
+        .and_then(|claim| claimed_number(&ctx, claim, dash_number));
+    if let (Some(claim), Some(k)) = (&out.episodes, claimed) {
+        out.earlier_numbers = numbers_before(&ctx, k, claim);
+    }
+    if let (Some(claim), Some(k)) = (&out.dash_past_mark, dash_number) {
+        out.numbers_before_dash = numbers_before(&ctx, k, claim);
+    }
     out.seasons = seasons(&ctx);
+    (out.final_season, out.final_season_part) = final_season(&ctx);
     out.includes_specials = includes_specials(&ctx);
     (out.special, out.special_from_title_word) = special(&ctx, out.episodes.as_ref(), &out.seasons);
     out.tagged_special = tagged_special(&ctx, out.episodes.as_ref());
@@ -439,9 +650,27 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         out.resolution = bare_resolution(&ctx, out.episodes.as_ref());
     }
     out.title = primary_title(&ctx);
-    out.series_title = series_title(&ctx, out.episodes.as_ref());
-    out.name_notes = name_notes(&ctx, out.group.as_deref(), out.series_title.as_deref());
-    out.anchor_words = title_words(ctx.toks, &ctx.skip, &ctx.class);
+    let main = series_title(&ctx, out.episodes.as_ref());
+    out.carried_on = main.as_ref().and_then(|zone| continued_name(&ctx, zone));
+    out.name_notes = name_notes(
+        &ctx,
+        out.group.as_deref(),
+        main.as_ref().map(|zone| zone.text.as_str()),
+        out.carried_on.as_deref(),
+    );
+    out.series_title = main.map(|zone| zone.text);
+    let slot = |k| episode_slot(&ctx, k, out.episodes.as_ref(), out.ambiguous_number);
+    let leading = slot(0).and_then(|_| ctx.num(0));
+    let words = title_words(
+        ctx.toks,
+        &ctx.skip,
+        &ctx.class,
+        |k| marks.iter().any(|m| m.at == k),
+        claimed.filter(|_| marked),
+        |k| slot(k) == Some(Slot::Contested),
+    );
+    out.leading_number = leading.map(|(value, ..)| value as i32);
+    out.anchor_words = words;
     out
 }
 
@@ -462,7 +691,8 @@ fn year_range(ctx: &Ctx) -> bool {
 /// word or number of the name, with no metadata before it. An alternate
 /// name starts afresh (`Show - 01 [1080p] | Other Name (2026)`), and so
 /// does one inside a bracket (`Show - 01 1080p (Other Name (2026))`).
-fn name_year(ctx: &Ctx) -> Option<i32> {
+/// With `ParsedTitle::name_year_after_film`.
+fn name_year(ctx: &Ctx) -> Option<(i32, bool)> {
     let year = |k: usize| {
         ctx.num(k)
             .filter(|&(value, digits, _)| is_year(value, digits))
@@ -479,15 +709,16 @@ fn name_year(ctx: &Ctx) -> Option<i32> {
     (0..ctx.toks.len()).filter(|&i| !ctx.skip[i]).find_map(|i| {
         let found = year(i)?;
         let tok = &ctx.toks[i];
-        let from = match ctx.group(tok.group) {
+        let (from, span) = match ctx.group(tok.group) {
             Some(g) => {
-                let alone = ctx.content(g).iter().all(|&k| {
+                let content = ctx.content(g);
+                let alone = content.iter().all(|&k| {
                     year(k).is_some() || matches!(ctx.toks[k].kind, Kind::RangeOp | Kind::SegDash)
                 });
                 if !alone {
                     return None;
                 }
-                g.open
+                (g.open, content.len() > 1)
             }
             None => {
                 // `Cyberpunk 2077 Edgerunners`, `1979.04.03`: a word of
@@ -501,7 +732,8 @@ fn name_year(ctx: &Ctx) -> Option<i32> {
                 if goes_on {
                     return None;
                 }
-                i
+                let dash = next.is_some_and(|n| matches!(n.kind, Kind::RangeOp | Kind::SegDash));
+                (i, dash && year(i + 2).is_some())
             }
         };
         let inside = ctx
@@ -524,7 +756,22 @@ fn name_year(ctx: &Ctx) -> Option<i32> {
             .collect();
         let named = before.first().is_some_and(|&k| is_name(k))
             && !before.iter().any(|&k| ctx.class[k].is_meta());
-        named.then_some(found)
+        // What the pack holds, the last piece first.
+        let mut listed = before.iter().filter_map(|&k| match ctx.class[k] {
+            Class::Movie | Class::Movies => Some(true),
+            Class::SeasonWord
+            | Class::SeasonShort(_)
+            | Class::SeasonRange(..)
+            | Class::TvSeason(_)
+            | Class::CjkSeason(_)
+            | Class::Tag { .. }
+            | Class::EpPrefix(..) => Some(false),
+            _ => (ctx.toks[k].kind == Kind::RangeOp).then_some(false),
+        });
+        // A span starts with the first season's year (`S1-S4 + Movie 3
+        // (2015-2024)`).
+        let after_film = !span && listed.next() == Some(true) && listed.any(|film| !film);
+        named.then_some((found, after_film))
     })
 }
 
@@ -888,9 +1135,9 @@ pub(super) fn classify_word(lower: &str) -> Class {
 
 // ── Episode claim ──────────────────────────────────────────────────────
 
-fn episode_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
+fn episode_claim(ctx: &Ctx, by_dash: Option<EpisodeClaim>) -> Option<EpisodeClaim> {
     tag_claim(ctx)
-        .or_else(|| dash_claim(ctx))
+        .or(by_dash)
         .or_else(|| prefix_claim(ctx))
         .or_else(|| episode_word_claim(ctx))
         .or_else(|| special_number_claim(ctx))
@@ -968,7 +1215,8 @@ fn tag_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
     None
 }
 
-fn dash_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
+/// The dash's episode and the token its number is.
+fn dash_claim(ctx: &Ctx) -> Option<(EpisodeClaim, usize)> {
     for d in 0..ctx.toks.len() {
         // `Hunter X hunter 1999 -02- Encounter`: a number between two glued
         // dashes is the dash's episode.
@@ -983,7 +1231,10 @@ fn dash_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
             && ctx.toks[c].sep == Sep::None
             && ctx.next(c).is_none_or(|w| ctx.toks[w].sep != Sep::None)
         {
-            return Some(ctx.claim(a, a, ctx.season_marker_before(d), ClaimRule::Dash));
+            return Some((
+                ctx.claim(a, a, ctx.season_marker_before(d), ClaimRule::Dash),
+                k,
+            ));
         }
         if ctx.skip[d] || ctx.toks[d].kind != Kind::SegDash || ctx.toks[d].depth > 0 {
             continue;
@@ -1021,11 +1272,11 @@ fn dash_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
                 })
                 .and_then(|e| ctx.episode_num(e));
             if let Some(e) = later_episode {
-                return Some(ctx.claim(e, e, season, ClaimRule::Dash));
+                return Some((ctx.claim(e, e, season, ClaimRule::Dash), k));
             }
             // `- 05-06 The Title`: a range written tight is one even
             // before episode-title words.
-            return Some(ctx.range_claim(k, a, b, season, ClaimRule::Dash));
+            return Some((ctx.range_claim(k, a, b, season, ClaimRule::Dash), k));
         }
         // `Vol 01 - 06`: volumes, not an episode.
         if ctx
@@ -1063,9 +1314,9 @@ fn dash_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
                 claim.tight = false;
                 claim.glued = false;
                 claim.opens_before_dash = true;
-                return Some(claim);
+                return Some((claim, k));
             }
-            return Some(ctx.claim(a, a, season, ClaimRule::Dash));
+            return Some((ctx.claim(a, a, season, ClaimRule::Dash), k));
         }
     }
     None
@@ -1637,15 +1888,20 @@ fn seasons(ctx: &Ctx) -> Seasons {
     let mut hint_only = false;
     let mut part_pack = false;
     let mut part_is_volume = false;
+    let added_tag = lone_first_season_tag(ctx);
+    let mut names_later = false;
     for i in 0..ctx.toks.len() {
         if ctx.skip[i] {
             continue;
         }
+        let known = explicit.len();
         match ctx.class[i] {
             Class::Tag { season, .. } | Class::HalfTag(season) => {
                 tag.get_or_insert(season);
             }
             Class::SeasonRange(a, b) => explicit.extend(a..=b),
+            // Settled below, by what else the title says.
+            Class::SeasonShort(_) if added_tag == Some(i) => marker_seen = true,
             Class::SeasonShort(n) => {
                 explicit.push(n);
                 if let Some(b) = season_range_end(ctx, i, n) {
@@ -1656,6 +1912,11 @@ fn seasons(ctx: &Ctx) -> Seasons {
             Class::SeasonWord => match ctx.ordinal_before_season_word(i) {
                 // `2nd Season 12`: the number after is the episode.
                 Some(n) => explicit.push(n),
+                // `The Final Season 1-28` is one season, not 28.
+                None if is_final_season(ctx, i)
+                    && ctx
+                        .next(i)
+                        .is_some_and(|k| ctx.range_after(k, false).is_some()) => {}
                 None => season_word_numbers(ctx, i, &mut explicit),
             },
             Class::CjkOrdinal => {
@@ -1722,6 +1983,20 @@ fn seasons(ctx: &Ctx) -> Seasons {
             _ => {}
         }
         marker_seen |= !explicit.is_empty();
+        // A bracket after the tag can hold another name of the entry that
+        // counts otherwise (`Baki Hanma S01 (..., Baki Saison 3)`), unless
+        // it repeats the name's own number (`Show 2 S01 (第二季)`), and `S01 -
+        // Part II` is a part of the season.
+        let of_the_name = added_tag.is_some_and(|at| {
+            let own = ctx.prev(at).and_then(|p| ctx.num(p));
+            i < at || own.is_some_and(|(n, _, _)| explicit[known..] == [n])
+        }) || ctx.toks[i].depth == 0
+            && ctx.prev(i).is_none_or(|p| ctx.class[p] != Class::PartWord);
+        names_later |= of_the_name && explicit[known..].iter().any(|&n| n > 1);
+    }
+    // Beside a later season's marker in the name it is no second season.
+    if added_tag.is_some() && !names_later {
+        explicit.insert(0, 1);
     }
     let numbers: Vec<i32> = if let Some(t) = tag {
         vec![t as i32]
@@ -1746,7 +2021,139 @@ fn seasons(ctx: &Ctx) -> Seasons {
         part_is_volume,
         hint_only,
         part_pack,
+        loose_first: added_tag.is_some_and(|i| ctx.toks[i].depth == 0),
     }
+}
+
+/// The one `S01` of a title that writes no other `S` tag and does not list
+/// it with another season (`S1 + 2nd Season`; `S01 + OVA` lists no season).
+/// Prowlarr's and Jackett's Nyaa put it after any name they read no season
+/// in, so `Mob Psycho 100 II S01` is the second season's pack and not one
+/// of two seasons.
+fn lone_first_season_tag(ctx: &Ctx) -> Option<usize> {
+    let mut tags = (0..ctx.toks.len()).filter(|&i| {
+        !ctx.skip[i] && matches!(ctx.class[i], Class::SeasonShort(_) | Class::SeasonRange(..))
+    });
+    let at = tags.next()?;
+    let listed = |j: Option<usize>| {
+        j.is_some_and(|j| {
+            matches!(
+                ctx.toks[j].kind,
+                Kind::Plus | Kind::Amp | Kind::Comma | Kind::RangeOp
+            )
+        })
+    };
+    (matches!(ctx.class[at], Class::SeasonShort(1))
+        && tags.next().is_none()
+        && !listed(ctx.prev(at))
+        && ctx.next(at).is_none_or(|j| {
+            !listed(Some(j)) || lists_extras(ctx, j) && !extras_before_season(ctx, j)
+        }))
+    .then_some(at)
+}
+
+/// Whether the `+`, `&` or comma at `i` adds extras (`+ OVA`, `& 2
+/// Specials`, `+Movie`), and no season or film by its name (`+0 Movie`).
+fn lists_extras(ctx: &Ctx, i: usize) -> bool {
+    if !matches!(ctx.toks[i].kind, Kind::Plus | Kind::Amp | Kind::Comma) {
+        return false;
+    }
+    let Some(what) = ctx.next(i) else {
+        return false;
+    };
+    let special = |k: usize| matches!(ctx.class[k], Class::Special | Class::Sp);
+    is_extras_word(ctx, what) || ctx.num(what).is_some() && ctx.next(what).is_some_and(special)
+}
+
+/// Whether token `i` opens a list of extras that a season follows. One a plus
+/// opens between the name and its season tag (`Show 2 + OVA & Specials
+/// S01`) hides nothing: what is before it ends the name as it would right
+/// before the tag.
+fn extras_before_season(ctx: &Ctx, i: usize) -> bool {
+    lists_extras(ctx, i)
+        && std::iter::successors(ctx.next(i), |&j| ctx.next(j))
+            .find(|&j| !in_extras_list(ctx, j))
+            .is_some_and(|j| names_season(ctx, j))
+}
+
+/// Whether a season's name starts at `i` (`S01`, `Season 2`, `2nd Season`).
+fn names_season(ctx: &Ctx, i: usize) -> bool {
+    matches!(
+        ctx.class[i],
+        Class::SeasonShort(_) | Class::SeasonRange(..) | Class::SeasonWord
+    ) || ctx.next(i).is_some_and(|word| {
+        ctx.class[word] == Class::SeasonWord && ctx.ordinal_before_season_word(word).is_some()
+    })
+}
+
+/// Whether token `i` can stand in a list of extras (`+ OVA & 2 Specials`).
+fn in_extras_list(ctx: &Ctx, i: usize) -> bool {
+    matches!(
+        ctx.toks[i].kind,
+        Kind::Plus | Kind::Amp | Kind::Comma | Kind::Num { .. }
+    ) || ctx.toks[i].lower == "and"
+        || is_extras_word(ctx, i)
+}
+
+/// A word for what a pack holds beside its episodes (`OVA`, `Movies`,
+/// `NCED`, `Extras`). `Extra` alone opens names (`Extra Edition`).
+fn is_extras_word(ctx: &Ctx, i: usize) -> bool {
+    matches!(
+        ctx.class[i],
+        Class::Special | Class::Sp | Class::Movie | Class::Movies | Class::Extra
+    ) || ctx.toks[i].lower == "extras"
+}
+
+fn is_final_season(ctx: &Ctx, i: usize) -> bool {
+    ctx.class[i] == Class::SeasonWord && ctx.prev(i).is_some_and(|p| ctx.toks[p].lower == "final")
+        || is_cjk_final_season(&ctx.toks[i].lower)
+}
+
+/// `The Final Season` / `最终季` in the name or in brackets, and the part
+/// of it: the one written right after (`(The Final Season) - Part 1`), or
+/// after the number the season also has (`(Season 4) Part 2`). Not in an
+/// episode's own title (`Show - S01E12 - The Final Season`).
+fn final_season(ctx: &Ctx) -> (bool, Option<i32>) {
+    let mut past_episode = false;
+    let named: Vec<usize> = (0..ctx.toks.len())
+        .filter(|&i| !ctx.skip[i])
+        .filter(|&i| {
+            let top = ctx.toks[i].depth == 0;
+            past_episode |= top && ctx.marks_episode(i);
+            is_final_season(ctx, i) && !(top && past_episode)
+        })
+        .collect();
+    if named.is_empty() {
+        return (false, None);
+    }
+    let part = named.iter().find_map(|&i| part_after(ctx, i)).or_else(|| {
+        (0..ctx.toks.len())
+            .filter(|&i| !ctx.skip[i] && ctx.season_marker_before(i).is_some())
+            .find_map(|i| part_after(ctx, ctx.prev(i)?))
+    });
+    (true, part)
+}
+
+/// The part named next after token `i`, a dash or brackets between them or
+/// not: `Final Season Part 2`, `(Final Season) - Part 2`, `Final Season
+/// [Part Two]`.
+fn part_after(ctx: &Ctx, i: usize) -> Option<i32> {
+    let mut at = ctx.next(i)?;
+    while matches!(
+        ctx.toks[at].kind,
+        Kind::Open(_) | Kind::Close(_) | Kind::SegDash | Kind::LeadDash
+    ) {
+        at = ctx.next(at)?;
+    }
+    if ctx.class[at] != Class::PartWord {
+        return None;
+    }
+    let n = ctx.next(at)?;
+    let part = match ctx.class[n] {
+        Class::Roman(n) | Class::WordNumber(n) => n,
+        _ => ctx.num(n)?.0,
+    };
+    i32::try_from(part).ok()
 }
 
 /// The end of a season range starting at `S01` (token `i`): `S01-04`,
@@ -1810,6 +2217,8 @@ fn season_word_numbers(ctx: &Ctx, i: usize, out: &mut Vec<u32>) {
         let Some((v, _, _)) = ctx.num(m) else { return };
         match ctx.toks[op].kind {
             Kind::RangeOp if v > n && v <= MAX_SEASON => out.extend(n + 1..=v),
+            // `Season 3 + 2 OVAs S01`.
+            Kind::Plus if extras_before_season(ctx, op) => return,
             Kind::Comma | Kind::Alt | Kind::Amp | Kind::Plus => out.push(v),
             _ => return,
         }
@@ -1843,9 +2252,10 @@ pub(super) fn roman_before_colon(name: &str) -> Option<u32> {
 }
 
 /// An uppercase `II`..`IX` is a season marker when it ends the title (a
-/// bracket, dash, `|`, the end, or metadata follows) or is followed by an
-/// episode number, never mid-title (`Lupin III vs`, `Lupin III: The
-/// Castle`, `Date A Live IV x DanMachi`).
+/// bracket, dash, `|`, the end, metadata, or a volume's or disc's number
+/// follows) or is followed by an episode number, never mid-title (`Lupin
+/// III vs`, `Lupin III: The Castle`, `Date A Live IV x DanMachi`), and
+/// never the number of a volume or disc itself (`Vol. II`).
 fn roman_is_marker(ctx: &Ctx, i: usize) -> bool {
     // `Lupin III - Part 6 - 05`, `Lupin III: Part 6`: the part after the
     // dash or colon is the season and the numeral is the name.
@@ -1876,16 +2286,24 @@ fn roman_is_marker(ctx: &Ctx, i: usize) -> bool {
     // `Lupin III` is the character's name, never a season (`Lupin III -
     // Daisuke Jigen's Gravestone` would otherwise conflict with every
     // Lupin movie's season).
-    if ctx.toks[p].lower == "lupin" {
+    if ctx.toks[p].lower == "lupin" || names_a_volume(ctx, p) {
         return false;
     }
     let Some(n) = ctx.next(i) else { return true };
-    // `V` is a letter too often: only `DanMachi V - 13`.
+    // `V` is a letter too often: only `DanMachi V - 13`, or with a
+    // first-season tag between (`DanMachi V S01 - 01~15`).
     if matches!(ctx.class[i], Class::Roman(5)) {
-        return ctx.toks[n].kind == Kind::SegDash
-            && ctx
-                .next(n)
-                .is_some_and(|w| ctx.episode_num(w).is_some() || ctx.toks[w].text == "第");
+        let dash = if matches!(ctx.class[n], Class::SeasonShort(1)) {
+            ctx.next(n)
+        } else {
+            Some(n)
+        };
+        return dash.is_some_and(|d| {
+            ctx.toks[d].kind == Kind::SegDash
+                && ctx
+                    .next(d)
+                    .is_some_and(|w| ctx.episode_num(w).is_some() || ctx.toks[w].text == "第")
+        });
     }
     match ctx.toks[n].kind {
         Kind::Open(_)
@@ -1895,9 +2313,40 @@ fn roman_is_marker(ctx: &Ctx, i: usize) -> bool {
         | Kind::Comma
         | Kind::LeadDash => true,
         Kind::Num { .. } => true,
-        Kind::Word => ctx.class[n].is_meta() || matches!(ctx.class[n], Class::Batch | Class::End),
+        Kind::Plus => extras_before_season(ctx, n),
+        Kind::Word => {
+            ctx.class[n].is_meta()
+                || matches!(
+                    ctx.class[n],
+                    Class::Batch | Class::End | Class::SeasonShort(1)
+                )
+                || numbers_a_volume(ctx, n)
+        }
         _ => false,
     }
+}
+
+/// Whether the word at `i` is one a volume, disc or box is numbered after:
+/// `Vol`, `Disc`, `BD-BOX`, and `BOX` after metadata (`Blu-ray BOX`), since
+/// alone it is a title word (`Blue Box II`).
+fn names_a_volume(ctx: &Ctx, i: usize) -> bool {
+    ctx.class[i] == Class::VolWord
+        || match ctx.toks[i].lower.as_str() {
+            "disc" | "disk" | "bd-box" | "bdbox" | "dvd-box" | "dvdbox" => true,
+            "box" => ctx.prev(i).is_some_and(|p| ctx.class[p].is_meta()),
+            _ => false,
+        }
+}
+
+/// Whether a volume's or disc's number starts at token `i`: `Vol.1`, `Disc
+/// 2`, `Disc2`, `BD1`.
+fn numbers_a_volume(ctx: &Ctx, i: usize) -> bool {
+    let lower = ctx.toks[i].lower.as_str();
+    let glued_to = lower.trim_end_matches(|c: char| c.is_ascii_digit());
+    if glued_to.len() < lower.len() {
+        return matches!(glued_to, "vol" | "volume" | "disc" | "disk" | "bd" | "dvd");
+    }
+    names_a_volume(ctx, i) && ctx.next(i).is_some_and(|k| ctx.num(k).is_some())
 }
 
 // ── Specials ───────────────────────────────────────────────────────────
@@ -2270,11 +2719,18 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
                 Kind::Open(_) => true,
                 // `Stand By Me Doraemon 2 - Movie`: the number is the title's,
                 // and so it is before an episode written with a mark
-                // (`Steins;Gate 0 - 23β`).
+                // (`Steins;Gate 0 - 23β`). `Bleach 207 - 12th Division's New
+                // Captain` and `One Piece 160 - 10% Survival Rate!` are
+                // episode titles, `Gundam 00 - 2nd Season` a season.
                 Kind::SegDash => ctx.next(j).is_some_and(|w| {
-                    ctx.toks[w].is_word()
-                        && ctx.class[w] != Class::Movie
-                        && !ctx.toks[w].text.starts_with(|c: char| c.is_ascii_digit())
+                    ctx.is_figure(w)
+                        || ctx.toks[w].is_word()
+                            && ctx.class[w] != Class::Movie
+                            && (!ctx.toks[w].text.starts_with(|c: char| c.is_ascii_digit())
+                                || digits >= 2
+                                    && value > 0
+                                    && matches!(ctx.class[w], Class::Ordinal(1..))
+                                    && ctx.next(w).is_some_and(|t| ctx.class[t] == Class::Plain))
                 }),
                 // Scene names put metadata right after it:
                 // `Dragon.Ball.043.V2.480p.DBox`; an episode title follows a
@@ -2320,6 +2776,131 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
         }
     }
     found
+}
+
+/// A number where a library file's name writes its episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// The rules read another number, or could.
+    Contested,
+    /// No other number is in question.
+    Alone,
+}
+
+/// Whether number `k` stands where a person's own library writes the
+/// episode, and any other number is its title's: before a dash (`1075 - 20
+/// Years Worth of Prayers!`, `Show 23 - The Origin of Blind Obedience -
+/// 2`) or, opening the name, before a dot (`23. Title`). A later number is
+/// the episode after all when it is zero-padded (`86 - Eighty Six - 05`), or
+/// follows a dash or ends its part of the name and is as wide as this one:
+/// this one may be the show's (`86 - Eighty Six - 12`), a season's or a
+/// sequel's (`02 - 10 Title`, `Digimon Adventure 02 - 13 His Master's
+/// Voice`). No season or sequel has three digits, so before a title that
+/// goes on such a number stands (`151 - 100 Million Man!`). Whether a number
+/// that opens the name or follows the show's is itself the show's, only the
+/// series' names can say.
+fn episode_slot(
+    ctx: &Ctx,
+    k: usize,
+    claim: Option<&EpisodeClaim>,
+    ambiguous: Option<i32>,
+) -> Option<Slot> {
+    ctx.episode_num(k)?;
+    let (_, digits, _) = ctx.num(k)?;
+    if ctx.skip[k] || ctx.toks[k].depth > 0 {
+        return None;
+    }
+    let n = ctx.next(k)?;
+    let dashed = ctx.toks[n].kind == Kind::SegDash && ctx.toks[n].sep != Sep::None;
+    let end = ctx.toks[k].end;
+    let dotted = k == 0
+        && ctx.text.get(end) == Some(&'.')
+        && ctx.text.get(end + 1).is_some_and(|c| c.is_whitespace());
+    if !dashed && !dotted {
+        return None;
+    }
+    // The number the rules read: a dash's or `#2`, a bare one, or none (a
+    // dash's number before more title words, which a file name still reads).
+    let after = |kinds: &[Kind], value: Option<i32>| {
+        (k + 1..ctx.toks.len()).find(|&j| {
+            !ctx.skip[j]
+                && ctx.toks[j].depth == 0
+                && ctx
+                    .num(j)
+                    .is_some_and(|(v, ..)| value.is_none_or(|value| v as i32 == value))
+                && (kinds.is_empty()
+                    || ctx
+                        .prev(j)
+                        .is_some_and(|p| kinds.contains(&ctx.toks[p].kind)))
+        })
+    };
+    let other = match (claim, ambiguous) {
+        (Some(c), _) => {
+            let one_number = c.first == c.last && c.list.is_empty();
+            let unmarked = matches!(c.rule, ClaimRule::Dash | ClaimRule::EpisodeWord);
+            if !one_number || !unmarked {
+                return None;
+            }
+            Some(after(&[Kind::SegDash, Kind::Hash], Some(c.first))?)
+        }
+        (None, Some(bare)) => Some(after(&[], Some(bare))?),
+        (None, None) => after(&[Kind::SegDash], None),
+    };
+    let first_title_token = if dashed { ctx.next(n) } else { Some(n) };
+    let Some(j) = other else {
+        let named = first_title_token.is_some_and(|w| ctx.class[w] != Class::Movie);
+        return (k == 0 && named && (dashed || digits >= 2)).then_some(Slot::Alone);
+    };
+    let (_, other_digits, _) = ctx.num(j)?;
+    let title_goes_on = !ctx.boundary_after(j);
+    // `86 - 5`: two numbers and nothing else say nothing about which.
+    let has_title = title_goes_on || first_title_token != Some(j);
+    let after_dash = ctx
+        .prev(j)
+        .is_some_and(|p| ctx.toks[p].kind == Kind::SegDash);
+    let wins = has_title && other_digits < digits || title_goes_on && (digits >= 3 || !after_dash);
+    (wins && !ctx.zero_padded(j)).then_some(Slot::Contested)
+}
+
+/// The numbers other than the claim's written before token `end`, where its
+/// own is: each may be the episode, and the claim's its title's. In the open
+/// or alone in a bracket. A year is none, and neither is a season's, a part's
+/// or a volume's number.
+fn numbers_before(ctx: &Ctx, end: usize, claim: &EpisodeClaim) -> Vec<i32> {
+    let class_before = |i: usize| ctx.prev(i).map(|p| ctx.class[p]);
+    let alone = |i: usize| {
+        ctx.prev(i)
+            .is_some_and(|p| matches!(ctx.toks[p].kind, Kind::Open(_)))
+            && ctx
+                .next(i)
+                .is_some_and(|n| matches!(ctx.toks[n].kind, Kind::Close(_)))
+    };
+    (0..end)
+        .filter(|&i| !ctx.skip[i] && (ctx.toks[i].depth == 0 || alone(i)))
+        .filter(|&i| {
+            !matches!(
+                class_before(i),
+                Some(Class::SeasonWord | Class::PartWord | Class::VolWord)
+            )
+        })
+        .filter_map(|i| ctx.episode_num(i))
+        .map(|v| v as i32)
+        .filter(|v| *v > 0 && !(claim.first..=claim.last).contains(v))
+        .collect()
+}
+
+/// The token of the number `claim` reads. Where several tokens write it, the
+/// last: a wrong one only finds more numbers before it.
+fn claimed_number(ctx: &Ctx, claim: &EpisodeClaim, by_dash: Option<usize>) -> Option<usize> {
+    if claim.rule == ClaimRule::Dash {
+        return by_dash;
+    }
+    let first = claim.first as u32;
+    (0..ctx.toks.len()).rev().find(|&i| {
+        !ctx.skip[i]
+            && (ctx.num(i).is_some_and(|(v, ..)| v == first)
+                || matches!(ctx.class[i], Class::EpPrefix(v, _) if v == first))
+    })
 }
 
 /// Whether the tokens strictly between `from` and `to` are bracketed years
@@ -2371,10 +2952,8 @@ fn bare_resolution(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<u32> {
 /// (`[Airota][Yuru Camp Season 3][01]`) is read from the first bracket
 /// holding a title word, and the number it ends in stays when the episode
 /// has a bracket of its own (`[Mob Psycho 100][07]`).
-fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
-    let top: Vec<usize> = (0..ctx.toks.len())
-        .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
-        .collect();
+fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<TitleZone> {
+    let top = top_level(ctx);
     if top
         .iter()
         .any(|&i| ctx.toks[i].is_word() || ctx.num(i).is_some())
@@ -2387,7 +2966,7 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
     // not one (`[2019]`, `[01]`, `[1080P]`); the first with Latin letters
     // when several (`[GM-Team][国漫][Anime Title]`, `[SweetSub][冰之城墙][Koori
     // no Jouheki]`).
-    let mut titles: Vec<String> = Vec::new();
+    let mut titles: Vec<TitleZone> = Vec::new();
     for g in ctx.groups {
         let content: Vec<usize> = ctx
             .content(g)
@@ -2417,7 +2996,7 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
     }
     let latin = titles
         .iter()
-        .position(|t| t.chars().any(|c| c.is_ascii_alphabetic()));
+        .position(|t| t.text.chars().any(|c| c.is_ascii_alphabetic()));
     latin
         .or((!titles.is_empty()).then_some(0))
         .map(|at| titles.swap_remove(at))
@@ -2426,10 +3005,16 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
 /// Alternate names the title writes beside its main name, for
 /// `ParsedTitle::name_zones`: a bracket holding only title words
 /// (`Kimetsu no Yaiba (Demon Slayer) - 05`, the other title brackets of
-/// `[SweetSub][冰之城墙][Koori no Jouheki][18]`), and a ` | ` tail after
+/// `[SweetSub][冰之城墙][Koori no Jouheki][18]`), the words a name goes on
+/// with past such a bracket (`continued_name`), and a ` | ` tail after
 /// the metadata (`Show - 01 (1080p) | Alt Title`). The leading group, the
 /// group and the main name itself are never notes.
-fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&str>) -> Vec<String> {
+fn name_notes(
+    ctx: &Ctx,
+    group: Option<&str>,
+    main: Option<&str>,
+    carried_on: Option<&str>,
+) -> Vec<String> {
     let is_main = |text: &str| main.is_some_and(|m| m.eq_ignore_ascii_case(text));
     let is_group = |text: &str| group.is_some_and(|g| g.eq_ignore_ascii_case(text));
     let mut notes: Vec<String> = Vec::new();
@@ -2442,37 +3027,14 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&str>) -> Vec<String>
             notes.push(text);
         }
     };
-    for g in ctx.groups {
-        if g.kind == '{' {
-            continue;
-        }
-        let content = ctx.content(g);
-        let titled = content.iter().any(|&i| {
-            ctx.toks[i].is_word()
-                && ctx.class[i] == Class::Plain
-                && ctx.toks[i]
-                    .text
-                    .chars()
-                    .filter(|c| c.is_alphabetic())
-                    .count()
-                    >= 2
-                && !is_crc(&ctx.toks[i].text)
-        });
-        let plain = content.iter().all(|&i| match ctx.toks[i].kind {
-            Kind::Word => matches!(ctx.class[i], Class::Plain | Class::Of),
-            Kind::Num { .. } => true,
-            Kind::Other | Kind::Amp | Kind::Comma | Kind::Colon | Kind::LeadDash => true,
-            Kind::SegDash | Kind::Alt => true,
-            _ => false,
-        });
-        if titled && plain {
-            push(ctx.inner_text(g), &mut notes);
-        }
+    for g in ctx.groups.iter().filter(|g| holds_a_name(ctx, g)) {
+        push(ctx.inner_text(g), &mut notes);
+    }
+    if let Some(text) = carried_on {
+        push(text.to_string(), &mut notes);
     }
     // A ` | ` / ` / ` tail at top level, past the main name.
-    let top: Vec<usize> = (0..ctx.toks.len())
-        .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
-        .collect();
+    let top = top_level(ctx);
     if let Some(at) = top
         .iter()
         .rposition(|&i| ctx.toks[i].kind == Kind::Alt && ctx.toks[i].sep != Sep::None)
@@ -2502,11 +3064,79 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&str>) -> Vec<String>
     notes
 }
 
+/// The tokens outside every bracket.
+fn top_level(ctx: &Ctx) -> Vec<usize> {
+    (0..ctx.toks.len())
+        .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
+        .collect()
+}
+
+/// Whether a bracket holds title words and nothing else: an alternate name.
+fn holds_a_name(ctx: &Ctx, g: &Group) -> bool {
+    if g.kind == '{' {
+        return false;
+    }
+    let content = ctx.content(g);
+    let titled = content.iter().any(|&i| {
+        ctx.toks[i].is_word()
+            && ctx.class[i] == Class::Plain
+            && ctx.toks[i]
+                .text
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .count()
+                >= 2
+            && !is_crc(&ctx.toks[i].text)
+    });
+    titled
+        && content.iter().all(|&i| match ctx.toks[i].kind {
+            Kind::Word => matches!(ctx.class[i], Class::Plain | Class::Of),
+            Kind::Num { .. } => true,
+            Kind::Other | Kind::Amp | Kind::Comma | Kind::Colon | Kind::LeadDash => true,
+            Kind::SegDash | Kind::Alt => true,
+            _ => false,
+        })
+}
+
+/// What a name goes on with after the bracketed alternate name it stopped
+/// at: `Full Diamond & Pearl` of `Pocket Monsters (Pokemon) - Full Diamond
+/// & Pearl (Eps 1-193 + ...)`. A note and no part of the main name, since
+/// it may as well be an arc (`- Indigo League`) or the release's own words
+/// (`- Full Original Series`). Only right after the bracket and a dash, and
+/// only from a title word on: a number there is the episode (`- 0127c -`).
+fn continued_name(ctx: &Ctx, main: &TitleZone) -> Option<String> {
+    let open = main.stopped_at?;
+    let Kind::Open(_) = ctx.toks[open].kind else {
+        return None;
+    };
+    let g = ctx
+        .group(ctx.toks[open].group)
+        .filter(|g| holds_a_name(ctx, g))?;
+    let top = top_level(ctx);
+    let past = top.iter().position(|&i| i > g.close)?;
+    let (&dash, rest) = top[past..].split_first()?;
+    let first = *rest.first()?;
+    let goes_on = ctx.toks[dash].kind == Kind::SegDash
+        && ctx.toks[first].text.starts_with(char::is_alphabetic)
+        && matches!(ctx.class[first], Class::Plain | Class::Of);
+    if !goes_on {
+        return None;
+    }
+    title_zone(ctx, rest, false).map(|zone| zone.text)
+}
+
+/// The words [`title_zone`] read, and the token it stopped at (`None` at
+/// the end of the run).
+struct TitleZone {
+    text: String,
+    stopped_at: Option<usize>,
+}
+
 /// The title words of one run of tokens (top level, or one bracket's
 /// content), up to the first token that opens the episode or the
 /// metadata. `last_number_is_name`: the episode is somewhere else, so a
 /// number ending the run is not its place.
-fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<String> {
+fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<TitleZone> {
     // A word that can follow a title number and keep the title going
     // (`Mob Psycho 100 III`, `100 Season 1`, `Kaiju No. 8 Specials`), unlike
     // metadata, a version, `Final` / `END`, or an episode mark.
@@ -2545,6 +3175,8 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
     // the end; a word or number clears it.
     let mut punct_from: Option<usize> = None;
     let mut inner_bracket = false;
+    let mut stopped_at: Option<usize> = None;
+    let mut in_extras = false;
     for (at, &i) in run.iter().enumerate() {
         let tok = &ctx.toks[i];
         let next = run.get(at + 1).copied();
@@ -2592,6 +3224,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
             if out.is_empty() {
                 continue;
             }
+            stopped_at = Some(i);
             break;
         }
         // `U-17`, `Ranma 1/2`: a dash glued to a word and a number, or a
@@ -2629,7 +3262,34 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
             if out.is_empty() && metadata {
                 continue;
             }
+            stopped_at = Some(i);
             break;
+        }
+        // `[Group]  S01 [BDMV] Show`: a season tag before the brackets
+        // before the name.
+        if out.is_empty()
+            && matches!(ctx.class[i], Class::SeasonShort(_))
+            && ctx
+                .toks
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.kind, Kind::Open(_)))
+        {
+            continue;
+        }
+        // Extras a pack lists beside its season are no part of the name
+        // (`Show - S01+OVA`, `Show + 2 Specials S01`). It goes on with the
+        // season, or behind a dash or a ` | ` (`Show S01 + OVA | Alternate
+        // Title`).
+        if in_extras {
+            let season = names_season(ctx, i);
+            let more = matches!(tok.kind, Kind::SegDash | Kind::Alt)
+                && tok.sep != Sep::None
+                && next.is_some_and(|n| !is_extras_word(ctx, n));
+            if !season && !more {
+                continue;
+            }
+            in_extras = false;
+            sep = season.then_some(" ");
         }
         let word = tok.is_word();
         let number = ctx.num(i);
@@ -2640,6 +3300,10 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
             Kind::Alt if !out.is_empty() => sep = Some(" / "),
             // `KIZUMONOGATARI -Koyomi Vamp-`.
             Kind::LeadDash if !out.is_empty() => sep = Some(" "),
+            Kind::Plus if !out.is_empty() && lists_extras(ctx, i) => {
+                in_extras =
+                    run[..at].iter().any(|&j| names_season(ctx, j)) || extras_before_season(ctx, i);
+            }
             // In-title punctuation (`Sound!`, `Let's & Go!!`, `Diamond no
             // Ace: Act II`, `Tensei Kizoku, Kantei Skill`).
             Kind::Other | Kind::Amp | Kind::Comma | Kind::Colon if !out.is_empty() => {
@@ -2694,6 +3358,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
                         title_word(n)
                             || ctx.num(n).is_some()
                             || matches!(ctx.toks[n].kind, Kind::SegDash | Kind::Alt)
+                            || ctx.toks[n].kind == Kind::Plus && extras_before_season(ctx, n)
                             // `Saving 80,000 Gold`.
                             || ctx.toks[n].kind == Kind::Comma
                                 && ctx.toks[n].sep == Sep::None
@@ -2732,6 +3397,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
                         && !out.is_empty()
                         && !matches!(sep, Some("-" | "/"))
                     {
+                        stopped_at = Some(i);
                         break;
                     }
                 }
@@ -2750,7 +3416,10 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
         .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '&' | '-' | '~'))
         .trim()
         .to_string();
-    (!out.is_empty()).then_some(out)
+    (!out.is_empty()).then_some(TitleZone {
+        text: out,
+        stopped_at,
+    })
 }
 
 fn primary_title(ctx: &Ctx) -> Option<String> {

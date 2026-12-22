@@ -21,7 +21,7 @@ use sqlx::SqlitePool;
 use std::sync::LazyLock;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SONARR_KEY: &str = "test-sonarr-key-arr-e2e-1";
@@ -641,6 +641,60 @@ async fn a_specials_only_request_adds_the_specials_and_nothing_else() {
 }
 
 #[tokio::test]
+async fn a_specials_only_request_adds_the_specials_only_mal_lists() {
+    // Tensei Shitara Slime Datta Ken's real mappings: nine entries under
+    // Specials, five of them shorts AniList has no entry for.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    anibridge::seed_mappings_for_tests(include_str!("fixtures/anibridge_records.json")).await;
+    let mock = mock_anilist_detail_by_id().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/anime/\d+/full$"))
+        .respond_with(|req: &wiremock::Request| {
+            let id = req.url.path().split('/').nth(2).unwrap_or_default();
+            ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "mal_id": id.parse::<i64>().unwrap_or(0),
+                "title": format!("Fan Short {id}"),
+                "type": "Special",
+                "status": "Finished Airing",
+                "episodes": 1,
+            }}))
+        })
+        .mount(&mock)
+        .await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let (status, body) = post_json(
+        app,
+        "/api/v3/series",
+        SONARR_KEY,
+        seerr_request(352408, &[0]),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        tracked_anilist_ids(&db).await,
+        vec![
+            -59493, -58592, -49318, -45753, -39607, 106509, 108511, 139498, 161802
+        ]
+    );
+    let short = series::get_by_mal_id(&db, 58592).await.unwrap().unwrap();
+    assert_eq!(short.monitor_mode, "all");
+    assert_eq!(
+        series::tvdb_ids(&db, short.id).await.unwrap(),
+        Some((352408, 0))
+    );
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
 async fn a_request_naming_no_season_adds_the_seasons_without_the_specials() {
     // With no `seasons` at all the add takes the show's regular seasons,
     // not the Specials.
@@ -672,7 +726,8 @@ async fn a_request_naming_no_season_adds_the_seasons_without_the_specials() {
 /// What Seerr 3.5 posts for a request: every season of the show, the
 /// requested ones monitored.
 fn seerr_request(tvdb_id: i64, monitored_seasons: &[i32]) -> serde_json::Value {
-    let seasons: Vec<serde_json::Value> = (0..=2)
+    let last = monitored_seasons.iter().copied().max().unwrap_or(0).max(2);
+    let seasons: Vec<serde_json::Value> = (0..=last)
         .map(|n| json!({"seasonNumber": n, "monitored": monitored_seasons.contains(&n)}))
         .collect();
     json!({
@@ -798,6 +853,126 @@ async fn a_request_for_several_seasons_adds_and_monitors_each() {
     }
     // Seerr is answered with the earliest entry.
     assert_eq!(body["title"], "Fan Show 63001");
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_request_whose_season_is_not_listed_adds_nothing() {
+    // Seerr's request for a season the lookup didn't list: every season is
+    // there and none is monitored. Read as "the whole show", it added and
+    // searched every season.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    seed_show_with_specials().await;
+    let mock = mock_anilist_detail_by_id().await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let here = ryokan::test_support::seed_series(&db, 63001, "Fan Show 63001").await;
+    sqlx::query("UPDATE series SET episodes = 3, monitor_mode = 'none' WHERE id = ?")
+        .bind(here)
+        .execute(&db)
+        .await
+        .unwrap();
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let (status, _) = post_json(app, "/api/v3/series", SONARR_KEY, seerr_request(4300, &[])).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "Seerr shows it as failed");
+    assert_eq!(tracked_anilist_ids(&db).await, vec![63001]);
+    let row = series::get_by_id(&db, here).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode, "none", "the series here is left alone");
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM logs WHERE message LIKE '%nothing added for Fan Show%'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(logged, 1);
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+/// Requests `season` the way Seerr does: looks the show up, marks the
+/// requested number in the seasons it got and posts them back.
+async fn request_season_as_seerr(
+    app: &axum::Router,
+    tvdb_id: i64,
+    season: i64,
+) -> (Vec<i64>, StatusCode, serde_json::Value) {
+    let found = get_json(
+        app.clone(),
+        &format!("/api/v3/series/lookup?term=tvdb:{tvdb_id}"),
+        SONARR_KEY,
+    )
+    .await;
+    let mut show = found[0].clone();
+    let mut listed = Vec::new();
+    for s in show["seasons"].as_array_mut().unwrap() {
+        let number = s["seasonNumber"].as_i64().unwrap();
+        listed.push(number);
+        s["monitored"] = json!(number == season);
+    }
+    let (status, body) = post_json(
+        app.clone(),
+        "/api/v3/series",
+        SONARR_KEY,
+        json!({
+            "tvdbId": tvdb_id,
+            "title": show["title"],
+            "seasons": show["seasons"],
+            "monitored": true,
+            "seriesType": "anime",
+            "addOptions": {"ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": false},
+        }),
+    )
+    .await;
+    (listed, status, body)
+}
+
+#[tokio::test]
+async fn a_season_only_tmdb_numbers_adds_its_own_entry() {
+    // Seerr's Gintama Season 11 and Fate/Zero Season 2, with the real
+    // records: TVDB keeps both cours inside an earlier season.
+    let _gate = ENV_LOCK.lock().await;
+    for (tvdb_id, season, anilist_id, all_seasons) in [
+        (79895, 11, 101925, (0..=11).collect::<Vec<i64>>()),
+        (275798, 2, 11741, vec![0, 1, 2]),
+    ] {
+        anilist::reset_state_for_tests();
+        anibridge::seed_mappings_for_tests(include_str!(
+            "fixtures/anibridge_tmdb_only_seasons.json"
+        ))
+        .await;
+        let mock = mock_anilist_detail_by_id().await;
+        point_providers_at(&mock);
+        let db = in_memory_pool().await;
+        seed_sonarr_state(&db).await;
+        let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+
+        let (listed, status, body) = request_season_as_seerr(&app, tvdb_id, season).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            tracked_anilist_ids(&db).await,
+            vec![anilist_id],
+            "the requested season of {tvdb_id} and no other"
+        );
+        assert_eq!(listed, all_seasons, "{tvdb_id}");
+        let row = series::get_by_anilist_id(&db, anilist_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.monitor_mode, "all");
+        assert_eq!(
+            series::tvdb_ids(&db, row.id).await.unwrap(),
+            Some((tvdb_id, season as i32)),
+            "listed to Seerr under the season it asked for"
+        );
+    }
 
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -960,8 +1135,8 @@ async fn a_show_mapped_only_under_specials_still_resolves_without_a_season() {
 #[tokio::test]
 async fn a_later_request_never_moves_a_series_to_another_season() {
     // Season 1 is added under (4242, 1). Seerr then asks for season 2,
-    // which the mappings don't know: the title search lands on the
-    // season 1 row, and the request's ids must not be stored over it.
+    // which the mappings don't know: AniList's title search finds season 1,
+    // which is not what was asked for.
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
@@ -998,7 +1173,7 @@ async fn a_later_request_never_moves_a_series_to_another_season() {
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
     let app = sonarr_router_with_series(build_test_app_state(db, None));
-    for season in [1, 2] {
+    for (season, answer) in [(1, StatusCode::OK), (2, StatusCode::NOT_FOUND)] {
         let (status, body) = post_json(
             app.clone(),
             "/api/v3/series",
@@ -1011,7 +1186,7 @@ async fn a_later_request_never_moves_a_series_to_another_season() {
             }),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "season {season}: {body}");
+        assert_eq!(status, answer, "season {season}: {body}");
     }
     let listed = get_json(app, "/api/v3/series", SONARR_KEY).await;
     assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
@@ -1493,5 +1668,588 @@ async fn shim_ids_never_borrow_a_split_siblings_mapping_through_the_mal_id() {
         anibridge::resolve_tvdb(4040, Some(777)).await,
         Some((9300, 1))
     );
+    anibridge::clear_cache_for_tests().await;
+}
+
+// ─── Whose season numbers a request carries ─────────────────────────
+
+const BLEACH: i64 = 74796;
+const ONE_PIECE: i64 = 81797;
+/// Every record of these shows, as the mappings have them.
+const MAPPINGS: &str = include_str!("fixtures/anibridge_seerr_seasons.json");
+
+/// AniList with real episode counts for the two long entries (One Piece
+/// has none, only its next episode), and 13 for any other. One Piece is
+/// what every title search finds.
+async fn mock_anilist_series() -> MockServer {
+    let media = |id: i64| {
+        let mut answer = media_detail_response(id, &format!("Fan Show {id}"));
+        let mut media = answer["data"]["Media"].take();
+        media["format"] = json!("TV");
+        media["episodes"] = json!(13);
+        match id {
+            269 => media["episodes"] = json!(366),
+            21 => {
+                media["episodes"] = json!(null);
+                media["status"] = json!("RELEASING");
+                media["nextAiringEpisode"] =
+                    json!({"episode": 1181, "airingAt": 4_000_000_000_i64});
+            }
+            _ => {}
+        }
+        media
+    };
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let asked = &body["variables"];
+            let page = |ids: &[i64]| {
+                let media: Vec<_> = ids.iter().map(|id| media(*id)).collect();
+                json!({"data": {"Page": {"media": media}}})
+            };
+            let answer = if let Some(ids) = asked["ids"].as_array() {
+                page(&ids.iter().filter_map(|id| id.as_i64()).collect::<Vec<_>>())
+            } else if let Some(id) = asked["id"].as_i64() {
+                json!({"data": {"Media": media(id)}})
+            } else if body.to_string().contains("SEARCH_MATCH") {
+                page(&[21])
+            } else {
+                return ResponseTemplate::new(404);
+            };
+            // Requests are spaced by the limit AniList names.
+            ResponseTemplate::new(200)
+                .insert_header("X-RateLimit-Limit", "600")
+                .insert_header("X-RateLimit-Remaining", "600")
+                .set_body_json(answer)
+        })
+        .mount(&mock)
+        .await;
+    mock
+}
+
+async fn monitored_episodes(db: &SqlitePool, anilist_id: i64) -> Vec<i32> {
+    let row = series::get_by_anilist_id(db, anilist_id)
+        .await
+        .unwrap()
+        .expect("in the library");
+    ryokan::models::monitoring::get_monitored_episode_numbers(db, row.id)
+        .await
+        .unwrap()
+}
+
+async fn request_seasons(db: &SqlitePool, tvdb_id: i64, seasons: &[i32]) -> serde_json::Value {
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let request = seerr_request(tvdb_id, seasons);
+    let (status, body) = post_json(app, "/api/v3/series", SONARR_KEY, request).await;
+    assert_eq!(status, StatusCode::OK, "TVDB {tvdb_id} {seasons:?}: {body}");
+    body
+}
+
+/// Request one season of each show from an empty library, as a stock
+/// Seerr: `(TVDB id, season, the AniList entries it is)`.
+async fn assert_seasons_add(requests: &[(i64, i32, &[i64])]) {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(MAPPINGS).await;
+    let mock = mock_anilist_series().await;
+    point_providers_at(&mock);
+
+    for &(tvdb_id, season, entries) in requests {
+        let db = in_memory_pool().await;
+        seed_sonarr_state(&db).await;
+        let body = request_seasons(&db, tvdb_id, &[season]).await;
+        assert_eq!(tracked_anilist_ids(&db).await, entries, "TVDB {tvdb_id}");
+        for id in entries {
+            let row = series::get_by_anilist_id(&db, *id).await.unwrap().unwrap();
+            assert_eq!(row.monitor_mode, "all", "AniList {id}");
+            assert_eq!(monitored_episodes(&db, *id).await.len(), 13);
+            // What Seerr finds the request again by.
+            assert_eq!(
+                series::tvdb_ids(&db, row.id).await.unwrap(),
+                Some((tvdb_id, season))
+            );
+        }
+        assert_eq!(body["tvdbId"], tvdb_id);
+        assert_eq!(body["seasons"][0]["seasonNumber"], season);
+    }
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_requested_season_is_the_one_seerr_shows() {
+    // Seerr's numbers are TMDB's. Bleach season 2 is Thousand-Year Blood
+    // War there, and episodes 21 to 41 of the first series on TVDB.
+    assert_seasons_add(&[(BLEACH, 2, &[116674, 159322, 169755, 185874])]).await;
+}
+
+#[tokio::test]
+async fn a_second_series_tvdb_numbers_later_is_added_by_its_tmdb_season() {
+    assert_seasons_add(&[
+        // Monogatari's OFF & MONSTER, not the entries TVDB has in 5.
+        (102261, 5, &[173533]),
+        // The second series of Medabots and of Yu-Gi-Oh! ZEXAL.
+        (76906, 2, &[4052]),
+        (248049, 2, &[15489]),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn a_season_both_sites_cut_alike_is_added_as_before() {
+    assert_seasons_add(&[
+        (377543, 2, &[145064]),
+        // With a second cour that only its AniDB record places.
+        (358181, 1, &[103302, 108891]),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_for_one_season_of_a_long_series_monitors_that_season() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(MAPPINGS).await;
+    let mock = mock_anilist_series().await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+
+    request_seasons(&db, ONE_PIECE, &[2]).await;
+    assert_eq!(tracked_anilist_ids(&db).await, [21]);
+    let season_2: Vec<i32> = (62..=77).collect();
+    assert_eq!(monitored_episodes(&db, 21).await, season_2);
+    // Seerr asks for another season with another add.
+    request_seasons(&db, ONE_PIECE, &[1]).await;
+    let both: Vec<i32> = (1..=77).collect();
+    assert_eq!(monitored_episodes(&db, 21).await, both);
+
+    // A mode picked in Ryokan ends that.
+    let row = series::get_by_anilist_id(&db, 21).await.unwrap().unwrap();
+    ryokan::services::monitoring::apply_monitor_mode(
+        &db,
+        row.id,
+        ryokan::models::monitoring::MonitorMode::Existing,
+    )
+    .await
+    .unwrap();
+    request_seasons(&db, ONE_PIECE, &[3]).await;
+    assert!(monitored_episodes(&db, 21).await.is_empty());
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_specials_request_takes_only_the_specials_of_a_long_series() {
+    // TVDB has One Piece's episode 542 among the Specials, so the series
+    // is listed there beside the real ones.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(MAPPINGS).await;
+    let mock = mock_anilist_series().await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    request_seasons(&db, ONE_PIECE, &[2]).await;
+    request_seasons(&db, ONE_PIECE, &[0]).await;
+    let season_2_and_special: Vec<i32> = (62..=77).chain([542]).collect();
+    assert_eq!(monitored_episodes(&db, 21).await, season_2_and_special);
+
+    // The same with nothing in the library. A special that is an entry of
+    // its own is monitored whole.
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    request_seasons(&db, ONE_PIECE, &[0]).await;
+    assert_eq!(monitored_episodes(&db, 21).await, [542]);
+    assert_eq!(monitored_episodes(&db, 466).await.len(), 13);
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_title_guess_leaves_a_requested_part_alone() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(MAPPINGS).await;
+    let mock = mock_anilist_series().await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+
+    request_seasons(&db, ONE_PIECE, &[2]).await;
+    // An episode switched off by hand stays off through all of this.
+    let row = series::get_by_anilist_id(&db, 21).await.unwrap().unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&db, row.id, 62, false)
+        .await
+        .unwrap();
+    // A show the mappings lack, whose title search lands on One Piece: that
+    // one has a TVDB id of its own, so the request is not for it.
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let request = seerr_request(999_999, &[1]);
+    let (status, _) = post_json(app, "/api/v3/series", SONARR_KEY, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(tracked_anilist_ids(&db).await, [21]);
+    let left: Vec<i32> = (63..=77).collect();
+    assert_eq!(monitored_episodes(&db, 21).await, left);
+    request_seasons(&db, ONE_PIECE, &[1]).await;
+    let both: Vec<i32> = (1..=77).filter(|n| *n != 62).collect();
+    assert_eq!(monitored_episodes(&db, 21).await, both);
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_seerr_on_thetvdb_is_read_by_thetvdbs_numbers() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(MAPPINGS).await;
+    let mock = mock_anilist_series().await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    ryokan::models::config::set_sonarr_season_numbers(&db, anibridge::SeasonNumbers::Tvdb)
+        .await
+        .unwrap();
+
+    request_seasons(&db, BLEACH, &[2]).await;
+    assert_eq!(tracked_anilist_ids(&db).await, [269]);
+    let season_2: Vec<i32> = (21..=41).collect();
+    assert_eq!(monitored_episodes(&db, 269).await, season_2);
+    request_seasons(&db, BLEACH, &[17]).await;
+    assert_eq!(
+        tracked_anilist_ids(&db).await,
+        [269, 116674, 159322, 169755, 185874]
+    );
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn the_lookup_offers_a_season_only_tmdb_numbers() {
+    // Seerr's request is the lookup's season list with the wanted ones
+    // marked, so a number missing from it can't be asked for.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(
+        r#"{
+            "anilist:71001": {"tmdb_show:71:s1": {"1-13": "1-13"}, "tvdb_show:72:s1": {"1-13": "1-13"}},
+            "anilist:71002": {"tmdb_show:71:s2": {"1-13": "1-13"}, "tvdb_show:72:s1": {"1-13": "14-26"}}
+        }"#,
+    )
+    .await;
+    let mock = mock_anilist_series().await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let found = get_json(app, "/api/v3/series/lookup?term=tvdb:72", SONARR_KEY).await;
+    let numbers: Vec<i64> = found[0]["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seasonNumber"].as_i64().unwrap())
+        .collect();
+    assert_eq!(numbers, [1, 2]);
+    request_seasons(&db, 72, &[2]).await;
+    assert_eq!(tracked_anilist_ids(&db).await, [71002]);
+    anibridge::clear_cache_for_tests().await;
+}
+
+// ─── A request the mappings lack ────────────────────────────────────
+
+/// `(AniList id, romaji, english, format, episodes, year)`.
+type Hit = (
+    i64,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<i32>,
+    Option<i32>,
+);
+
+/// AniList answering any title search with `hits`, and each one's detail.
+async fn mock_title_search(hits: &'static [Hit]) -> MockServer {
+    let mock = MockServer::start().await;
+    let media = |(id, romaji, english, format, episodes, year): &Hit| {
+        json!({
+            "id": id,
+            "idMal": null,
+            "title": {"romaji": romaji, "english": english, "native": ""},
+            "coverImage": {"large": "https://example/cover.jpg"},
+            "format": format,
+            "status": "FINISHED",
+            "episodes": episodes,
+            "seasonYear": year,
+            "averageScore": null,
+        })
+    };
+    let found: Vec<serde_json::Value> = hits.iter().map(media).collect();
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("SEARCH_MATCH"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"Page": {"media": found}}})),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(id"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let id = body["variables"]["id"].as_i64().unwrap_or(0);
+            let mut answer = media_detail_response(id, "");
+            for (key, value) in hits
+                .iter()
+                .filter(|hit| hit.0 == id)
+                .flat_map(|hit| media(hit).as_object().cloned().unwrap_or_default())
+            {
+                if key != "coverImage" {
+                    answer["data"]["Media"][key] = value;
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(answer)
+        })
+        .mount(&mock)
+        .await;
+    mock
+}
+
+/// What Seerr posts for season 1 of a show it found nothing about in the
+/// lookup, and the answer's status.
+async fn request_show(db: &SqlitePool, tvdb_id: i64, title: &str, kind: &str) -> StatusCode {
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let request = json!({
+        "tvdbId": tvdb_id,
+        "title": title,
+        "seasons": [{"seasonNumber": 1, "monitored": true}],
+        "monitored": true,
+        "seriesType": kind,
+        "addOptions": {"ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": false},
+    });
+    post_json(app, "/api/v3/series", SONARR_KEY, request)
+        .await
+        .0
+}
+
+async fn request_film(db: &SqlitePool, tmdb_id: i64, title: &str, year: i32) -> StatusCode {
+    let app = radarr_router_with_movie(build_test_app_state(db.clone(), None));
+    let request = json!({
+        "title": title,
+        "titleSlug": tmdb_id.to_string(),
+        "minimumAvailability": "released",
+        "tmdbId": tmdb_id,
+        "year": year,
+        "monitored": true,
+        "addOptions": {"searchForMovie": false},
+    });
+    post_json(app, "/radarr/api/v3/movie", RADARR_KEY, request)
+        .await
+        .0
+}
+
+async fn refusals_logged(db: &SqlitePool, title: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE level = 'warn' AND message LIKE ?")
+        .bind(format!("%nothing added for {title}.%"))
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_request_for_something_that_is_no_anime_adds_nothing() {
+    // Seerr sends its one Sonarr and its one Radarr every request. The
+    // hits are AniList's real first ones (more of them beside
+    // `arr_title_match::fits`).
+    let _gate = ENV_LOCK.lock().await;
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    for (tvdb_id, title, hits) in [
+        (
+            371572,
+            "House of the Dragon",
+            &[(
+                112376,
+                "Dragon, Ie wo Kau.",
+                "Dragon Goes House-Hunting",
+                "TV",
+                Some(12),
+                Some(2021),
+            )][..],
+        ),
+        (
+            416744,
+            "The Bear",
+            &[(
+                104131,
+                "Mori no Kuma-san",
+                "The Bear",
+                "MOVIE",
+                Some(1),
+                None,
+            )],
+        ),
+        (12, "A Show AniList Lacks", &[]),
+    ] {
+        // Also when Seerr is set to send every series as anime.
+        for kind in ["standard", "anime"] {
+            anilist::reset_state_for_tests();
+            anibridge::seed_external_mappings_for_tests(&[], &[]).await;
+            point_providers_at(&mock_title_search(hits).await);
+            let status = request_show(&db, tvdb_id, title, kind).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{title}, {kind}");
+        }
+        assert_eq!(refusals_logged(&db, title).await, 2, "{title}");
+    }
+    assert!(tracked_anilist_ids(&db).await.is_empty());
+
+    let db = in_memory_pool().await;
+    seed_radarr_state(&db).await;
+    for (tmdb_id, title, year, hits) in [
+        (
+            402431,
+            "Wicked",
+            2024,
+            &[(
+                1107,
+                "Youjuu Toshi",
+                "Wicked City",
+                "MOVIE",
+                Some(1),
+                Some(1987),
+            )][..],
+        ),
+        (
+            823219,
+            "Flow",
+            2024,
+            &[(148590, "Flow", "Flow", "MOVIE", Some(1), None)],
+        ),
+    ] {
+        anilist::reset_state_for_tests();
+        anibridge::seed_external_mappings_for_tests(&[], &[]).await;
+        point_providers_at(&mock_title_search(hits).await);
+        let status = request_film(&db, tmdb_id, title, year).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{title}");
+        assert_eq!(refusals_logged(&db, title).await, 1, "{title}");
+    }
+    assert!(tracked_anilist_ids(&db).await.is_empty());
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_live_action_remake_is_not_the_anime() {
+    // The live-action One Piece has the anime's title, and an id of its
+    // own. The anime is in the library, kept at None.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(MAPPINGS).await;
+    let mock = mock_title_search(&[(21, "ONE PIECE", "ONE PIECE", "TV", None, Some(1999))]).await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let id = ryokan::test_support::seed_series(&db, 21, "ONE PIECE").await;
+    sqlx::query("UPDATE series SET episodes = 1180, monitor_mode = 'none' WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    for kind in ["standard", "anime"] {
+        let status = request_show(&db, 392276, "ONE PIECE", kind).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{kind}");
+    }
+    let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode, "none");
+    assert!(monitored_episodes(&db, 21).await.is_empty());
+
+    // A remake film, twenty years on.
+    anilist::reset_state_for_tests();
+    anibridge::seed_tmdb_movies_for_tests(&[(9323, Some(43), None)]).await;
+    let mock = mock_title_search(&[(
+        43,
+        "GHOST IN THE SHELL: Koukaku Kidoutai",
+        "Ghost in the Shell",
+        "MOVIE",
+        Some(1),
+        Some(1995),
+    )])
+    .await;
+    point_providers_at(&mock);
+    seed_radarr_state(&db).await;
+    for year in [2017, 1995] {
+        let status = request_film(&db, 315837, "Ghost in the Shell", year).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{year}");
+    }
+    assert_eq!(tracked_anilist_ids(&db).await, [21]);
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn an_anime_the_mappings_lack_is_added_by_its_own_title() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    // 64001 is a show the mappings have, of the same name as the new one.
+    anibridge::seed_external_mappings_for_tests(&[(4400, 1, Some(64001), None)], &[]).await;
+    let mock = mock_title_search(&[
+        (64000, "Fan Show Movie", "", "MOVIE", Some(1), Some(2026)),
+        (64001, "Fan Show", "", "TV", Some(26), Some(1996)),
+        (
+            64002,
+            "Fan Show",
+            "The Fan Show",
+            "TV",
+            Some(12),
+            Some(2026),
+        ),
+        (64003, "Fan Show", "", "MUSIC", Some(1), Some(2026)),
+        (64004, "Fan Show 2nd Season", "", "TV", None, None),
+    ])
+    .await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    assert_eq!(
+        request_show(&db, 4401, "Fan Show", "anime").await,
+        StatusCode::OK
+    );
+    assert_eq!(tracked_anilist_ids(&db).await, [64002]);
+    assert_eq!(monitored_episodes(&db, 64002).await.len(), 12);
+    let row = series::get_by_anilist_id(&db, 64002)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        series::tvdb_ids(&db, row.id).await.unwrap(),
+        Some((4401, 1))
+    );
+    // Seerr says it is no anime.
+    assert_eq!(
+        request_show(&db, 4402, "Fan Show", "standard").await,
+        StatusCode::NOT_FOUND
+    );
+
+    let db = in_memory_pool().await;
+    seed_radarr_state(&db).await;
+    assert_eq!(
+        request_film(&db, 4403, "Fan Show Movie", 2025).await,
+        StatusCode::OK
+    );
+    assert_eq!(tracked_anilist_ids(&db).await, [64000]);
+
+    // Two entries of that name the mappings lack: neither is certain.
+    anilist::reset_state_for_tests();
+    let mock = mock_title_search(&[
+        (64005, "Fan Pair", "", "TV", Some(12), Some(2026)),
+        (64006, "Fan Pair", "", "ONA", Some(12), Some(2025)),
+    ])
+    .await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    assert_eq!(
+        request_show(&db, 4404, "Fan Pair", "anime").await,
+        StatusCode::NOT_FOUND
+    );
+    assert!(tracked_anilist_ids(&db).await.is_empty());
     anibridge::clear_cache_for_tests().await;
 }

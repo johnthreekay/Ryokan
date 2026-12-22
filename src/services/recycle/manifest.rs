@@ -12,6 +12,9 @@ pub enum RecycleKind {
     Episode,
     /// An entire series folder moved as one unit.
     SeriesFolder,
+    /// What is left of a season folder once its episodes were deleted from a
+    /// series folder that stays: season.nfo, artwork, trickplay images.
+    SeasonFolder,
 }
 
 impl RecycleKind {
@@ -19,6 +22,7 @@ impl RecycleKind {
         match self {
             RecycleKind::Episode => "episode",
             RecycleKind::SeriesFolder => "series_folder",
+            RecycleKind::SeasonFolder => "season_folder",
         }
     }
 }

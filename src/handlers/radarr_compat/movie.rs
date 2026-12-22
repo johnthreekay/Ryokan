@@ -8,6 +8,7 @@ use axum::{
 
 use crate::AppState;
 use crate::handlers::arr_shared::LookupQuery;
+use crate::handlers::arr_title_match::{self, Wanted};
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
 use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service};
@@ -149,7 +150,7 @@ pub async fn add_movie(
             ));
         }
     } else {
-        // No mapping: fall back to an AniList title search.
+        // No mapping: the AniList film of that title and year.
         let search_title = body.title.as_deref().unwrap_or("");
         if search_title.is_empty() {
             return Err((
@@ -163,14 +164,15 @@ pub async fn add_movie(
             search_title
         );
 
-        let results = anilist::search_anime(search_title)
+        let found = arr_title_match::find(search_title, Wanted::Film { year: body.year })
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-
-        let best = results.first().ok_or((
-            StatusCode::NOT_FOUND,
-            format!("No AniList results for '{}'", search_title),
-        ))?;
+        let Some(best) = found else {
+            let year = body.year.unwrap_or(0);
+            let id = format!("tmdb_id={tmdb_id}, year={year}");
+            let why = "no AniList film has exactly its title and year";
+            return Err(arr_title_match::refuse(&state.db, search_title, &id, why).await);
+        };
 
         anilist::get_anime_detail(best.id)
             .await

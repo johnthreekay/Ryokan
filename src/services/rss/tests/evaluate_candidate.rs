@@ -84,6 +84,7 @@ fn bluray_cutoff() -> ClassificationResult {
 fn bluray_policy() -> source::UpgradePolicy {
     source::UpgradePolicy {
         cutoff: bluray_cutoff(),
+        resolution_ceiling: Resolution::R1080p,
         propers: source::ProperPolicy::PreferAndUpgrade,
         format_cutoff_score: 0,
         format_increment: 1,
@@ -100,6 +101,7 @@ fn gate<'a>(policy: &'a source::UpgradePolicy, item: &'a RssItem) -> UpgradeGate
         policy,
         cfs: &[],
         now_secs: 0,
+        incoming_title: &item.title,
         incoming_revision: media::parse_release_revision(&item.title),
         incoming_group: &item.group,
         incoming_cf_score: 0,
@@ -143,6 +145,7 @@ fn web_tag(ep: i32) -> (i32, EpisodeQualityTag) {
             manual_override: false,
             classification_evidence: String::new(),
             classification_attempted_at: None,
+            picked_by_ryokan: false,
         },
     )
 }

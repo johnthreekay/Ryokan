@@ -2145,30 +2145,37 @@ async fn async_main() {
                             )
                             .await
                             {
-                                Ok(report) if report.entries > 0 || report.date_dirs > 0 => {
-                                    services::logger::info(
-                                        &cleanup_db,
-                                        models::log::LogCategory::System,
-                                        &format!(
-                                            "Recycle bin purge removed {} entr{} ({})",
-                                            report.entries,
-                                            if report.entries == 1 { "y" } else { "ies" },
-                                            services::recycle::human_bytes(report.bytes)
-                                        ),
-                                        &format!(
-                                            "age_days={} date_dirs={} bytes={}",
-                                            cfg.recycle_bin_age_days,
-                                            report.date_dirs,
-                                            report.bytes
-                                        ),
-                                    )
-                                    .await;
+                                Ok(report) => {
+                                    if report.entries > 0 || report.date_dirs > 0 {
+                                        services::logger::info(
+                                            &cleanup_db,
+                                            models::log::LogCategory::System,
+                                            &format!(
+                                                "Recycle bin purge removed {} entr{} ({})",
+                                                report.entries,
+                                                if report.entries == 1 { "y" } else { "ies" },
+                                                services::recycle::human_bytes(report.bytes)
+                                            ),
+                                            &format!(
+                                                "age_days={} date_dirs={} bytes={}",
+                                                cfg.recycle_bin_age_days,
+                                                report.date_dirs,
+                                                report.bytes
+                                            ),
+                                        )
+                                        .await;
+                                    }
+                                    if let Some(left) = report.left {
+                                        tracing::warn!("Recycle bin purge could not delete {left}");
+                                        cleanup_errors.push(format!(
+                                            "recycle purge: could not delete {left}"
+                                        ));
+                                    }
                                 }
                                 Err(e) => {
                                     cleanup_errors.push(format!("recycle purge: {}", e));
                                     tracing::error!("Recycle bin purge failed: {}", e);
                                 }
-                                _ => {}
                             }
                         }
                         // An import that died mid-copy leaves `<dest>.ryokan-tmp`

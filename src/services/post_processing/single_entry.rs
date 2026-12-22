@@ -16,16 +16,45 @@
 //! (`BatchPlan::named_entries`). A film refused there is no failure of the
 //! series' import, and it is left behind only where a whole import deletes
 //! the download at once (move mode, usenet).
+//!
+//! One file ticked alone is a person's answer unless its name is a series'
+//! episode, one that leaves the show out included (`S01E01 - Title`,
+//! `Season 1/01 - Title`). A film word, the film's own title or a count no
+//! higher than the franchise's films makes it a film's.
+//!
+//! A run of films (`01` to `08`, each its own entry) keeps its numbers, one
+//! tagged as a TVDB season under another name included
+//! (`may_count_its_parts`: `Monogatari - S09E02 - Kizumonogatari` of
+//! three), and a film AniList gives several episodes is not read this way
+//! at all. Over the corpus's 761 multi-file packs and every one-episode
+//! entry of their franchises, a file numbered 1 was some such entry's in
+//! 3,344 pairs and is in 232; the 59 files found by name were all the right
+//! ones.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use regex_lite::Regex;
 use sqlx::SqlitePool;
 
 use crate::models::{metadata_cache, series::Series};
 use crate::services::identify::{self, Franchise};
+use crate::services::manual_import::parse;
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
 use crate::services::{grab_commit, media};
+
+/// The number `01 - The Harbor.mkv`, `01. The Harbor.mkv` and `01.mkv` begin
+/// at. The parser reads it into the title, so each such file would name a
+/// show of its own.
+static FIRST_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\[[^\]]*\]\s*)*(\d{1,3})(?:v\d)?[\s._\[(-]").expect("FIRST_NUMBER compiles")
+});
+
+/// What a nameless file has before its title: `13 - `, `S01E13 - `.
+static ITS_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:\[[^\]]*\]\s*)*(?:s\d{1,2})?(?:e|ep|episode\s*)?\d{1,3}(?:v\d)?[\s._-]+")
+        .expect("ITS_NUMBER compiles")
+});
 
 /// A video of the download.
 #[derive(Clone, Debug)]
@@ -132,13 +161,16 @@ pub(crate) fn read(
     struct Video<'a> {
         idx: usize,
         wanted: bool,
-        /// The file's own name, its folders left out.
+        /// The file's own name, its folders left out, and the folders.
         file: &'a str,
+        folder: &'a str,
         parsed: ParsedTitle,
         span: Option<media::EpisodeSpan>,
         /// The show the file names, by which a run is told from files that
         /// only share a folder (another job's, in a usenet client's).
         show: (String, bool),
+        /// The name begins at the number, with no show before it.
+        nameless: bool,
     }
     let videos: Vec<Video> = files
         .iter()
@@ -148,10 +180,14 @@ pub(crate) fn read(
                 && !super::is_sample_file(&f.name)
         })
         .map(|f| {
-            let base = f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name);
+            let (folder, base) = f.name.rsplit_once(['/', '\\']).unwrap_or(("", &f.name));
             let parsed = release_title::parse(base);
             let span = media::parse_file_path_for(&f.name, anchors);
             let show = parsed.series_title.as_deref().unwrap_or_default();
+            // Not `86 - Eighty-Six - S01E01`.
+            let begins_at_its_number = FIRST_NUMBER
+                .captures(base)
+                .is_some_and(|c| span.is_some_and(|s| c[1].parse() == Ok(s.first)));
             let show = (
                 crate::services::auto_search::normalize_title(show),
                 span.is_some_and(|s| s.special),
@@ -160,8 +196,10 @@ pub(crate) fn read(
                 idx: f.idx,
                 wanted: f.wanted,
                 file: base,
+                folder,
                 parsed,
                 span,
+                nameless: show.0.is_empty() || begins_at_its_number,
                 show,
             }
         })
@@ -212,13 +250,48 @@ pub(crate) fn read(
                 identify::may_count_its_parts(franchise, v.file, &v.parsed, *last)
             })
     };
+    let mut ticked = files.iter().filter(|f| f.wanted);
+    let ticked_alone = match (ticked.next(), ticked.next()) {
+        (Some(only), None) => videos.iter().find(|v| v.idx == only.idx),
+        _ => None,
+    };
+    // A season whose file names leave the show out: `S01E01 - ...`,
+    // `Season 1/01 - ...`. Its episode is no film, whoever ticks it. Films
+    // are named so too, and are told by a film word (`Movie 1 - Ephemeral
+    // Bond`) or by being no more than the franchise has.
+    let of_a_nameless_season = |v: &Video| {
+        let Some(span) = v.span.filter(|s| v.nameless && !s.special) else {
+            return false;
+        };
+        let beside_it: HashSet<i32> = videos
+            .iter()
+            .filter(|other| other.nameless && other.folder == v.folder)
+            .filter_map(|other| other.span.filter(|s| !s.special))
+            .map(|s| s.last)
+            .collect();
+        let films = franchise.map_or(0, Franchise::single_entries);
+        let last_folder = v.folder.rsplit(['/', '\\']).next().unwrap_or_default();
+        let has_a_season = span.season.is_some() || parse::folder_season(last_folder).is_some();
+        beside_it.len() > 1
+            && !super::counted_as_a_film(v.file, span.first)
+            && (has_a_season || beside_it.iter().any(|n| *n as usize > films))
+            && !franchise.is_some_and(|f| {
+                let title = release_title::parse(&ITS_NUMBER.replace(v.file, ""));
+                let title = title.series_title.unwrap_or_default();
+                identify::ends_a_name_of_the_target(f, &title)
+            })
+    };
     let runs_of_a_series: HashSet<&(String, bool)> = videos
         .iter()
         .filter(|v| in_a_run(v) && is_a_series(v))
         .map(|v| &v.show)
         .collect();
     if runs_of_a_series.is_empty() {
-        return SingleEntryFiles::default();
+        let a_season = ticked_alone.filter(|v| of_a_nameless_season(v));
+        return SingleEntryFiles {
+            entry: None,
+            others: a_season.map(|v| v.idx).into_iter().collect(),
+        };
     }
     // Beside a series, a file that names neither is the entry's only when
     // it is the one such file and says episode 1. Of two (a pack's films,
@@ -234,15 +307,10 @@ pub(crate) fn read(
     // One file ticked of the pack is a person's answer, unless its name is
     // a series' episode. A special of the show can be the entry: TVDB
     // numbers a film or an OVA that way.
-    let mut ticked = files.iter().filter(|f| f.wanted);
-    let the_only_one_ticked = match (ticked.next(), ticked.next()) {
-        (Some(only), None) => videos
-            .iter()
-            .find(|v| v.idx == only.idx)
-            .filter(|v| !of_a_series(v) || v.show.1 || v.show.0.is_empty())
-            .map(|v| v.idx),
-        _ => None,
-    };
+    let the_only_one_ticked = ticked_alone
+        .filter(|v| !of_a_series(v) || v.show.1 || v.show.0.is_empty())
+        .filter(|v| !of_a_nameless_season(v))
+        .map(|v| v.idx);
     let others = videos
         .iter()
         .filter(|v| v.span.is_some())
@@ -654,6 +722,86 @@ mod tests {
         assert_eq!(read_names(&names, title, Some(&show)).others.len(), 15);
         assert!(!one_ticked(&names, 12, title, &show).others.contains(&12));
         assert!(one_ticked(&names, 0, title, &show).others.contains(&0));
+    }
+
+    /// File names that leave the show out: a season's episode ticked for a
+    /// film is still the season's, and a film counted as one is the film.
+    #[test]
+    fn a_nameless_episode_ticked_alone_is_no_film() {
+        let show = franchise(
+            2,
+            &[
+                (1, "Show Title", "TV", 12),
+                (2, "Show Title: A Quiet Day", "MOVIE", 1),
+                (3, "Show Title: A Loud Day", "MOVIE", 1),
+            ],
+        );
+        let ticked = |names: &[String]| {
+            let read = one_ticked(names, 0, "Show Title: A Quiet Day", &show);
+            assert_eq!(read.entry, None, "{names:?}");
+            !read.others.contains(&0)
+        };
+        let run = |before: &str, last: i32| -> Vec<String> {
+            (1..=last)
+                .map(|n| format!("{before}{n:02} - Chapter Name {n}.mkv"))
+                .collect()
+        };
+        for before in ["S01E", "Season 1/", "Season 1/[Group] ", "", "TV/E"] {
+            assert!(!ticked(&run(before, 12)), "{before}");
+        }
+        for name in ["{}.mkv", "{} [1080p].mkv", "{}. The Harbor.mkv"] {
+            let names: Vec<String> = (1..=12)
+                .map(|n| name.replace("{}", &format!("{n:02}")))
+                .collect();
+            assert!(!ticked(&names), "{name}");
+        }
+        // A season says it, however few files there are.
+        assert!(!ticked(&run("S01E", 2)));
+        assert!(!ticked(&run("Season 1/", 2)));
+
+        assert!(ticked(&run("Movies/", 2)));
+        let mut both = run("Movies/", 2);
+        both.extend(run("TV/", 12));
+        assert!(ticked(&both));
+        let films: Vec<String> = (1..=4)
+            .map(|n| format!("Movie {n} - Chapter Name {n}.mkv"))
+            .collect();
+        assert!(ticked(&films));
+        // Its one file, and a season's last number with the film's name.
+        assert!(ticked(&run("", 1)));
+        assert!(ticked(&run("S01E", 1)));
+        for (before, film) in [
+            ("", "13 - A Quiet Day"),
+            ("S01E", "S01E13 - Show Title: A Quiet Day"),
+        ] {
+            let mut names = vec![format!("{film} [1080p].mkv")];
+            names.extend(run(before, 12));
+            assert!(ticked(&names), "{film}");
+        }
+    }
+
+    /// A show named by a number is not left out of its file names, and one
+    /// episode of its own number (`7 Seeds - 07`) is still the season's.
+    #[test]
+    fn a_show_named_by_a_number_is_read_as_named() {
+        for (title, number) in [("86 - Eighty-Six", 1), ("7 Seeds", 7)] {
+            let film = format!("{title}: A Quiet Day");
+            let show = franchise(2, &[(1, title, "TV", 12), (2, &film, "MOVIE", 1)]);
+            for tag in ["", "S01E"] {
+                let mut names: Vec<String> = (1..=12)
+                    .map(|n| format!("{title} - {tag}{n:02}.mkv"))
+                    .collect();
+                names.push(format!("{film}.mkv"));
+                let read = one_ticked(&names, number - 1, &film, &show);
+                assert_eq!(read.entry, None);
+                assert!(read.others.contains(&(number - 1)), "{names:?}");
+                assert_eq!(one_ticked(&names, 12, &film, &show).entry, Some(12));
+                // The film's file left out of the pack.
+                names.pop();
+                let read = one_ticked(&names, number - 1, &film, &show);
+                assert!(read.others.contains(&(number - 1)), "{names:?}");
+            }
+        }
     }
 
     #[test]

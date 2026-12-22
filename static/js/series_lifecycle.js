@@ -111,6 +111,14 @@ function performRemoveSeries(dbId) {
         })
     })
     .then(async r => {
+        if (window.ryokanProxyTimeout(r)) {
+            window.ryokanAlert({
+                title: 'Still removing',
+                body: 'The connection timed out, but Ryokan goes on with the removal. The series is gone from the library when it has finished.',
+            });
+            setBusyButton(btn, false);
+            return null;
+        }
         // JSON either way: the cleanup summary, or {ok:false, stage,
         // message}. A malformed body still yields a message.
         let data = {};
@@ -122,6 +130,7 @@ function performRemoveSeries(dbId) {
         return data;
     })
     .then(data => {
+        if (!data) return;
         // The series is gone either way. What the cleanup left behind (a
         // folder shared with another series, a folder that couldn't be
         // deleted, a download the client wouldn't drop) is toasted on the

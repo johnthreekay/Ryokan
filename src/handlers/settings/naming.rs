@@ -65,7 +65,7 @@ pub async fn naming_preview(
         };
         fields.insert(input_name.to_string(), entry);
     }
-    let (path, warning) = naming_path_preview(&media_root, &parts);
+    let (path, warning) = naming_path_preview(&media_root, &parts, &req.episode_file_format);
     Json(serde_json::json!({
         "ok": true,
         "fields": fields,

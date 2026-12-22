@@ -1214,6 +1214,37 @@ mod handler_endpoints {
         assert!(none.contains("seeders&#34;:0"), "{none}");
     }
 
+    /// So does a dub while subs are preferred, and only then.
+    #[test]
+    fn interactive_partial_marks_a_dub_when_subs_are_preferred() {
+        use askama::Template;
+
+        for prefer_subs in [true, false] {
+            let cfg = crate::models::config::Config {
+                prefer_subs,
+                ..Default::default()
+            };
+            let filter = crate::services::group_filter::GroupFilter::new(&cfg, "");
+            let html = super::super::interactive::test_helpers::build_filtered_partial_for_test(
+                vec![
+                    empty_search_result("[GroupA] Show - 01 [Dual Audio]", ""),
+                    empty_search_result("[GroupA] Show - 01 [English Dub]", ""),
+                ],
+                &filter,
+            )
+            .render()
+            .expect("partial renders");
+            let marked = usize::from(prefer_subs);
+            assert_eq!(html.matches(">dub only<").count(), marked, "{html}");
+            assert_eq!(
+                html.matches("title=\"Dub without the original audio")
+                    .count(),
+                marked,
+                "{html}"
+            );
+        }
+    }
+
     // ─── Interactive-search partial render ──────────────────────
 
     /// Each field reaches the rendered row, and `data-result` parses back

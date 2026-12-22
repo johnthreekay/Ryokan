@@ -270,15 +270,78 @@ fn finished_detail(
     }
 }
 
+/// Every word of the first season's name is in the second's.
+pub const YOUJO_SENKI_2: Sequel = Sequel {
+    anilist_id: 135865,
+    romaji: "Youjo Senki II",
+    english: "Saga of Tanya the Evil Season 2",
+    episodes: 12,
+    prequel_id: 21613,
+    prequel_romaji: "Youjo Senki",
+    prequel_english: "Saga of Tanya the Evil",
+    prequel_episodes: 12,
+};
+
+/// Cache the AniList detail of the library row `series_id` as the metadata
+/// sync leaves it, with `(id, romaji, english, episodes)` as its TV sequel,
+/// which is cached too and not in the library.
+pub async fn cache_sequel(db: &SqlitePool, series_id: i64, next: (i64, &str, &str, i32)) {
+    let row = crate::models::series::get_by_id(db, series_id)
+        .await
+        .expect("read the series row")
+        .expect("the series row");
+    let sequel = finished_detail(next.0, next.1, next.2, next.3);
+    let mut own = finished_detail(
+        row.anilist_id,
+        &row.title_romaji,
+        &row.title_english,
+        row.episodes.unwrap_or(12),
+    );
+    own.relations = vec![crate::services::anilist::RelatedEntry {
+        id: sequel.id,
+        id_mal: None,
+        title_romaji: sequel.title_romaji.clone(),
+        title_english: sequel.title_english.clone(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: sequel.episodes,
+        relation_type: "SEQUEL".to_string(),
+        season_year: None,
+        media_type: "ANIME".to_string(),
+    }];
+    crate::models::local_metadata::replace_relations_for_provider(db, own.id, &own)
+        .await
+        .expect("cache the relations");
+    crate::models::metadata_cache::upsert_provider(db, sequel.id, None, &sequel)
+        .await
+        .expect("cache the sequel's detail");
+    crate::models::metadata_cache::upsert(db, series_id, own.id, None, &own)
+        .await
+        .expect("cache the series' detail");
+}
+
 /// Seed `sequel` as the metadata sync leaves it: its detail cached, the
 /// offset from the PREQUEL walk and the prequel in the provider caches.
 /// Returns its id.
 pub async fn seed_sequel(db: &SqlitePool, sequel: &Sequel) -> i64 {
     let id = seed_series(db, sequel.anilist_id, sequel.english).await;
+    make_sequel(db, id, sequel).await;
+    id
+}
+
+/// Make the library row `id` the series [`seed_sequel`] seeds, in the
+/// folder it has.
+pub async fn make_sequel(db: &SqlitePool, id: i64, sequel: &Sequel) {
     sqlx::query(
-        "UPDATE series SET title_romaji = ?, title_english = ?, format = 'TV', episodes = ?, \
-         cumulative_prior_episodes = ?, cumulative_offset_source = 'walk' WHERE id = ?",
+        "UPDATE series SET anilist_id = ?, title = ?, title_romaji = ?, title_english = ?, \
+         format = 'TV', episodes = ?, cumulative_prior_episodes = ?, \
+         cumulative_offset_source = 'walk' WHERE id = ?",
     )
+    .bind(sequel.anilist_id)
+    .bind(sequel.english)
     .bind(sequel.romaji)
     .bind(sequel.english)
     .bind(sequel.episodes)
@@ -316,7 +379,6 @@ pub async fn seed_sequel(db: &SqlitePool, sequel: &Sequel) -> i64 {
     crate::models::metadata_cache::upsert(db, id, sequel.anilist_id, None, &detail)
         .await
         .expect("cache the sequel's detail");
-    id
 }
 
 /// A finished torrent as a client lists it, for a mock's `list_scoped`:
@@ -336,6 +398,47 @@ pub fn seeding_item(hash: &str) -> crate::services::download_client::DownloadIte
         state_kind: crate::services::download_client::DownloadItemState::Seeding,
         seeding_done: false,
     }
+}
+
+/// Make the library row `series_id` K-ON! as the metadata sync leaves it,
+/// in the folder `K-ON!`, with its second season K-ON!! in the provider
+/// caches and not in the library. Only a mark tells the two names apart.
+pub async fn make_k_on(db: &SqlitePool, series_id: i64) {
+    sqlx::query(
+        "UPDATE series SET anilist_id = 5680, title = 'K-ON!', title_romaji = 'K-ON!', \
+         title_english = 'K-ON!', folder_name = 'K-ON!', format = 'TV', episodes = 13, \
+         cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(db)
+    .await
+    .expect("make the row K-ON!");
+    let second = finished_detail(7791, "K-ON!!", "K-ON! Season 2", 26);
+    let mut first = finished_detail(5680, "K-ON!", "K-ON!", 13);
+    first.relations = vec![crate::services::anilist::RelatedEntry {
+        id: second.id,
+        id_mal: None,
+        title_romaji: second.title_romaji.clone(),
+        title_english: second.title_english.clone(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: second.episodes,
+        relation_type: "SEQUEL".to_string(),
+        season_year: Some(2010),
+        media_type: "ANIME".to_string(),
+    }];
+    crate::models::local_metadata::replace_relations_for_provider(db, first.id, &first)
+        .await
+        .expect("cache K-ON!'s relations");
+    crate::models::metadata_cache::upsert_provider(db, second.id, None, &second)
+        .await
+        .expect("cache K-ON!!'s detail");
+    crate::models::metadata_cache::upsert(db, series_id, first.id, None, &first)
+        .await
+        .expect("cache K-ON!'s detail");
 }
 
 /// Seed one `pending` `grabbed_torrents` row and return its id. An empty

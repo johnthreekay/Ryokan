@@ -29,7 +29,7 @@ use std::collections::HashSet;
 
 pub use anchors::{ExtraNumber, SeriesAnchors};
 pub use file_mode::ReleaseRevision;
-pub use normalize::fold;
+pub use normalize::{VIDEO_EXTENSIONS, fold};
 pub use vocab::roman_value;
 
 /// Ranges wider than this name no slots (`1-1000` mega-batches); the
@@ -115,6 +115,8 @@ pub struct Seasons {
     /// A top-level part marker right before a bracket (`Series Cour 2
     /// (WEB 1080p)`), which names a pack even without a season.
     pub part_pack: bool,
+    /// A lone `S01` outside brackets, where an indexer adds one of its own.
+    pub loose_first: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,6 +131,10 @@ pub struct ParsedTitle {
     /// subtitles and alternates kept, up to the episode or the metadata
     /// (`Kimetsu no Yaiba - Yuukaku-hen`).
     pub series_title: Option<String>,
+    /// The opening bracket's text, when it was read as the show's name for
+    /// want of any other (`[Oshi No Ko] Season 2 - S01E01`). A reader that
+    /// knows more, such as the folder, may take it for a group after all.
+    pub bracketed_name: Option<String>,
     pub year: Option<i32>,
     /// The year written beside the show's name (`Show (2023) - 05`, `Show
     /// 2016 01-12`, `[Show][2026][05]`, `Show S01 [2024-2025]`): when that
@@ -136,9 +142,19 @@ pub struct ParsedTitle {
     /// 2019]`, `(Channel 2013 Restored)`) or a date (`[2019.12.03]`),
     /// which `year` may be.
     pub name_year: Option<i32>,
+    /// `name_year` is a lone year behind a film the title lists after its
+    /// seasons or episodes (`Show S01-S04 + Film 2025`): the film's, or
+    /// the whole pack's (`Show Season Collection + Movie 2013`).
+    pub name_year_after_film: bool,
     /// Vertical resolution (1080 for `1080p` or `1920x1080`).
     pub resolution: Option<u32>,
     pub seasons: Seasons,
+    /// The title calls its season the last and gives no number for it
+    /// (`The Final Season`, `最终季`), in the name or a note beside it.
+    /// Which season that is, only the show's entries can say.
+    pub final_season: bool,
+    /// The part of it the title names right after those words.
+    pub final_season_part: Option<i32>,
     pub episodes: Option<EpisodeClaim>,
     /// A bare number right after the title (`[EA]Dark_Gathering_24_`,
     /// `Mob Psycho 100 (BD)`). Only series context can say whether it is
@@ -178,10 +194,29 @@ pub struct ParsedTitle {
     /// name: a TV series alone reads this, through
     /// [`ParsedTitle::is_special_for`].
     tagged_special: bool,
+
+    /// The number that opens the name, where it reads as a library file's
+    /// episode (`1075 - 20 Years Worth of Prayers!`, `rules::episode_slot`).
+    /// Only a file name's reading uses it, and only when the series' names
+    /// don't say the number is theirs (`86 - Eighty Six`).
+    leading_number: Option<i32>,
+    /// The dash's episode where `episodes` is an episode mark before it
+    /// (2 in `Episode 23 - The Origin of Blind Obedience - 2`): the one to
+    /// read where the mark is part of the show's name (`Monster #8 - 5`).
+    dash_past_mark: Option<EpisodeClaim>,
+    /// The other numbers written before the one `episodes` reads (23 in
+    /// `Show - 23 The Origin of Blind Obedience - 2`,
+    /// `rules::numbers_before`).
+    earlier_numbers: Vec<i32>,
+    /// The same for `dash_past_mark`.
+    numbers_before_dash: Vec<i32>,
     anchor_words: Vec<anchors::Word>,
     /// Alternate names written beside the main one (see
     /// [`ParsedTitle::name_zones`]).
     name_notes: Vec<String>,
+    /// The note of them that carries the name on
+    /// ([`NameZones::carried_on`]).
+    carried_on: Option<String>,
 }
 
 /// Where a title names its show, for readers that compare names: the
@@ -193,9 +228,15 @@ pub struct NameZones {
     /// too): `86 Part 2 | 86 Eighty-Six Part 2` is two names.
     pub names: Vec<String>,
     /// Bracketed alternate names (`(Demon Slayer)`, the other title
-    /// brackets of a bracket-only title) and a ` | ` tail after the
-    /// metadata. Weaker than a name: they only break ties.
+    /// brackets of a bracket-only title), the words that go on after one
+    /// (`Show (Other Name) - Long Road`) and a ` | ` tail after the
+    /// metadata. Weaker than a name: they only break ties, or finish a
+    /// name the main one starts.
     pub notes: Vec<String>,
+    /// The words of `notes` that go on after a bracketed alternate name.
+    /// They say more of which show it is, where a bracket may only write
+    /// its name another way.
+    pub carried_on: Option<String>,
 }
 
 /// The episodes a release holds for one series.
@@ -217,6 +258,12 @@ pub enum ReadingSource {
 
 pub fn parse(title: &str) -> ParsedTitle {
     rules::parse(title)
+}
+
+/// Whether `text` is season or part markers and nothing else (`Season 2`,
+/// `Final Season Part 2`): it says which season, never which show.
+pub fn is_season_words(text: &str) -> bool {
+    rules::is_season_words(text)
 }
 
 /// What a release source stores beside a title, from one parse: the
@@ -273,13 +320,20 @@ pub fn season_marker(name: &str) -> Option<i32> {
 
 /// [`season_marker`], except a season read only from a `Part N` / `Cour N`
 /// (`seasons.hint_only`): "Made in Abyss: Mezameru Shinpi Part 2" is a
-/// movie's second part, not season 2.
+/// movie's second part, not season 2. A name that is all brackets, as disc
+/// releases are called, is read by the bracket that names the show
+/// (`[BDMV][Mob Psycho 100 II][Vol.1-Vol.6 Fin]`): in any other one a
+/// numeral is an alternate title's.
 pub fn named_season(name: &str) -> Option<i32> {
     let parsed = parse(name);
     match parsed.season_hint().filter(|s| *s > 0) {
         Some(_) if parsed.seasons.hint_only => None,
         Some(season) => Some(season),
-        None => season_marker(name),
+        None => season_marker(name).or_else(|| {
+            let show = parsed.series_title.as_deref()?;
+            let unread = parsed.seasons.numbers.is_empty() && show != name;
+            unread.then(|| season_marker(show))?
+        }),
     }
 }
 
@@ -347,6 +401,14 @@ impl ParsedTitle {
         self.seasons.numbers.iter().any(|&n| n > 0) && !self.seasons.numbers.contains(&expected)
     }
 
+    /// Whether the title's only season is 0 (`S00E01`), where TVDB files a
+    /// show's specials. It is a place in the show's numbering and not a
+    /// name, so whose number it is depends on where the entry is filed
+    /// (`identify::takes_season_zero`); `OVA 01` is the format's call.
+    pub fn is_season_zero(&self) -> bool {
+        self.seasons.numbers == [0]
+    }
+
     /// Whether the release is a sequel ([`ParsedTitle::names_a_sequel`])
     /// and season `expected` of the series `anchors` name is the first (0,
     /// a series named by no season, is read as 1). Not for a series whose
@@ -372,10 +434,16 @@ impl ParsedTitle {
     /// claim (a loose range keeps its first number, a run longer than
     /// [`file_mode::MAX_FILE_SPAN`] is no file), else a bare number right
     /// after the title (a file name has no series context to doubt it),
-    /// never an extra, a half episode or a bare special.
+    /// never an extra, a half episode or a bare special. A number that
+    /// opens the name comes before both (`leading_number`).
     pub fn file_span(&self) -> Option<file_mode::EpisodeSpan> {
         if self.extra || self.half_episode {
             return None;
+        }
+        if let Some(n) = self.leading_number
+            && !self.special
+        {
+            return Some(file_mode::EpisodeSpan::single(None, n));
         }
         if let Some(claim) = &self.episodes {
             if claim.opens_before_dash {
@@ -384,6 +452,7 @@ impl ParsedTitle {
                     first: claim.last,
                     last: claim.last,
                     special: self.file_special(),
+                    marked_season: None,
                 });
             }
             let first = claim.list.first().copied().unwrap_or(claim.first);
@@ -412,13 +481,17 @@ impl ParsedTitle {
                 claim.last
             };
             // Only a tag names a file's season: the import and the scanner
-            // read `S3 - 01` as a relative episode with no season.
-            let season = claim.season.filter(|_| claim.rule == ClaimRule::Tag);
+            // read `S3 - 01` as a relative episode with no season. A part
+            // stated beside the marker may be what the number counts in.
+            let tagged = claim.rule == ClaimRule::Tag;
             return Some(file_mode::EpisodeSpan {
-                season,
+                season: claim.season.filter(|_| tagged),
                 first,
                 last,
                 special: self.file_special(),
+                marked_season: claim
+                    .season
+                    .filter(|_| !tagged && self.seasons.part.is_none()),
             });
         }
         // `Chihayafuru 2 - OVA - ...`: a bare special names no episode,
@@ -431,6 +504,7 @@ impl ParsedTitle {
             first: n,
             last: n,
             special: self.file_special(),
+            marked_season: None,
         })
     }
 
@@ -439,7 +513,8 @@ impl ParsedTitle {
     /// `None` when they say nothing (no name found, the episode came from
     /// a marked claim such as a dash or a tag, or nothing readable follows
     /// the name), `Some(Some(n))` for the number right after the name
-    /// (`[EA]Kaiju_No_8_08_` is 8), `Some(None)` when the number is the
+    /// (`[EA]Kaiju_No_8_08_` is 8; `One Piece 151 - 100 Million Man!` is
+    /// 151, whatever the dash's number), `Some(None)` when the number is the
     /// name's own (`Mob Psycho 100 (BD)`, a bare range or marker number
     /// written only inside the name).
     pub fn name_reading(&self, anchors: &SeriesAnchors, plain: i32) -> Option<Option<i32>> {
@@ -453,9 +528,14 @@ impl ParsedTitle {
             {
                 Some(None)
             }
-            Some(_) => None,
+            Some(_) => anchors
+                .contested_slot_after_name(&self.anchor_words)
+                .map(Some),
             None => {
-                if let Some(n) = anchors.episode_after_name(&self.anchor_words) {
+                if let Some(n) = anchors
+                    .episode_after_name(&self.anchor_words)
+                    .or_else(|| anchors.contested_slot_after_name(&self.anchor_words))
+                {
                     return Some(Some(n));
                 }
                 // `[EA]Fruits_Basket_2019_05_`, `K Project 05`: the name is
@@ -497,6 +577,71 @@ impl ParsedTitle {
         anchors::opens_on_extra_label(&self.anchor_words)
     }
 
+    /// Whether a file name's episode is one of two numbers, and the series'
+    /// names say which (`One Piece 151 - 100 Million Man!`, `Mob Psycho 100
+    /// - 12 Title`, `Monster #8 - 5`).
+    fn names_settle_it(&self) -> bool {
+        self.dash_past_mark.is_some() || self.anchor_words.iter().any(|w| w.contested_slot)
+    }
+
+    /// The episode claim for a series: the dash's where every episode mark
+    /// before it is part of the series' name.
+    fn claim_for(&self, anchors: &SeriesAnchors) -> Option<&EpisodeClaim> {
+        self.dash_past_mark
+            .as_ref()
+            .filter(|_| anchors.hold_the_marks(&self.anchor_words))
+            .or(self.episodes.as_ref())
+    }
+
+    /// Whether the number read may not be the file's episode, for a caller
+    /// about to delete the file. An earlier number that is no part of the
+    /// series' name can be the episode instead: an episode mark before a
+    /// dash's number (`Show E5 - Title - 10`), or any other number (`Show -
+    /// 23 The Origin of Blind Obedience - 2`, `Show (23) Title #2`). Which of
+    /// the two it is, the name does not say: `Show - 800 Million - 05` is the
+    /// same shape. And a mark that is part of the series' name says nothing
+    /// (`Marginal#4 - 07 Title`).
+    pub fn may_be_another_episode(&self, anchors: &SeriesAnchors) -> bool {
+        let words = &self.anchor_words;
+        let name_holds_marks = anchors.hold_the_marks(words);
+        let others = if self.dash_past_mark.is_some() && name_holds_marks {
+            &self.numbers_before_dash
+        } else {
+            let by_dash = self
+                .episodes
+                .as_ref()
+                .is_some_and(|c| c.rule == ClaimRule::Dash);
+            let read_off_the_name = (0..words.len())
+                .any(|at| words[at].claimed_mark && anchors.holds_the_mark(words, at));
+            if by_dash && !name_holds_marks || read_off_the_name {
+                return true;
+            }
+            &self.earlier_numbers
+        };
+        // The show's own, unless the file writes it more often than the name
+        // does (`3-gatsu no Lion - 03 Title - 2`, where `3-gatsu` is a word).
+        others.iter().any(|n| {
+            let text = n.to_string();
+            let in_words = words.iter().filter(|w| w.num.is_none() && w.text == text);
+            let alone = others.iter().filter(|other| *other == n);
+            alone.count() + in_words.count() > anchors.times_written(*n)
+        })
+    }
+
+    /// The same title for a known series: its claim ([`Self::claim_for`]),
+    /// and no leading number where the series' names say that number is the
+    /// show's, or that the show's name comes after it (`02 - Show - 5`).
+    fn read_for(mut self, anchors: &SeriesAnchors) -> Self {
+        self.episodes = self.claim_for(anchors).cloned();
+        if self
+            .leading_number
+            .is_some_and(|n| anchors.write_number(n) || anchors.are_written_in(&self.anchor_words))
+        {
+            self.leading_number = None;
+        }
+        self
+    }
+
     /// A file name's special flag: a marker that is part of the title
     /// before the first dash (`Kekkon Special - 01`) is the name.
     fn file_special(&self) -> bool {
@@ -520,6 +665,7 @@ impl ParsedTitle {
         NameZones {
             names,
             notes: self.name_notes.clone(),
+            carried_on: self.carried_on.clone(),
         }
     }
 
@@ -566,7 +712,7 @@ impl ParsedTitle {
     }
 
     /// The episodes for a known series: the title's own claim (unless a
-    /// bare range or marker number belongs to the name), else a bare
+    /// bare range, marker number or episode mark belongs to the name), else a bare
     /// number right after the longest alias found word for word. A
     /// special names no episode of a TV series; for any other format
     /// its number is the episode.
@@ -580,7 +726,7 @@ impl ParsedTitle {
         }
         // A bare range or marker number in the title text can be the
         // series' own (`Tatsuki Fujimoto 17-26`); the name vetoes it.
-        if let Some(claim) = &self.episodes
+        if let Some(claim) = self.claim_for(anchors)
             && !(matches!(claim.rule, ClaimRule::BareRange | ClaimRule::MarkerNumber)
                 && anchors.name_holds_numbers(&self.anchor_words, &[claim.first, claim.last]))
         {
@@ -796,6 +942,145 @@ mod tests {
                 .season_hint(),
             Some(6)
         );
+    }
+
+    #[test]
+    fn a_first_season_tag_beside_a_later_season_is_no_second_season() {
+        let seasons = |t: &str| super::parse(t).seasons.numbers;
+        assert_eq!(seasons("[Group] Mob Psycho 100 II S01 [BD 1080p]"), [2]);
+        assert_eq!(
+            seasons("[Group]_Show_Title_Season_02_ S01 (1920x1080_Blu-Ray_FLAC)"),
+            [2]
+        );
+        assert_eq!(
+            seasons(
+                "[Group] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka V S01  - 01~15 [1080p]"
+            ),
+            [5]
+        );
+        assert_eq!(seasons("[Group] Show Title S01 [BD 1080p]"), [1]);
+        // Extras listed after it are no season.
+        assert_eq!(seasons("[Group] Show Title II S01 + OVA [BD 1080p]"), [2]);
+        assert_eq!(
+            seasons("[Group] Show Title II S01 & 2 OVAs [BD 1080p]"),
+            [2]
+        );
+        // Nor do those listed before it hide the later season's marker.
+        assert_eq!(
+            seasons("[Group] Show Title II + Specials S01 [BD 1080p]"),
+            [2]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title Season 3 + 2 OVAs S01 [BD 1080p]"),
+            [3]
+        );
+        // Written as a list, or with a tag of its own, it is one.
+        assert_eq!(
+            seasons("[Group] Show Title S1 + 2nd Season [BD 1080p]"),
+            [1, 2]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title S1 + OVA + 2nd Season [BD 1080p]"),
+            [1, 2]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title S1, OVA & Season 2 [BD 1080p]"),
+            [1, 2]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title II S1 + 3rd Season [BD 1080p]"),
+            [1, 2, 3]
+        );
+        // The later season's marker can follow it in the name, but not in a
+        // bracket, which holds other names, nor as a part.
+        assert_eq!(
+            seasons(
+                "[AniArchive] Dubu Wangu 2 S01 [www][1920x1080][HEVC 10bit] (独步万古 第二季) (Glorious Revenge of Ye Feng 2)"
+            ),
+            [2]
+        );
+        assert_eq!(
+            seasons(
+                "[KanadeBestGirl] Hibike! Euphonium 3 S01 (BDRip 1080p AV1 JPN CHS CHT ENG Aliciä) / 吹响吧！上低音号 第三季 / 吹響吧！上低音號 第三季 / 简繁内封 / Sound! Euphonium 3"
+            ),
+            [3]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title S01  - Part II [BD 1080p]"),
+            [1, 2]
+        );
+        assert_eq!(
+            seasons(
+                "Baki Hanma S01 MULTi 1080p WEB AV1 E-AC-3 -Tsundere-Raws (NF) (VF, FRENCH, VOSTFR, Hanma Baki: Son of Ogre, Baki Saison 3)"
+            ),
+            [1, 3]
+        );
+        assert_eq!(seasons("[Group] Show Title S01-S02 [BD 1080p]"), [1, 2]);
+        assert_eq!(seasons("[Group] Show Title S01-03 OAV [BD]"), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_lone_first_season_tag_is_loose_outside_brackets() {
+        let loose = |t: &str| super::parse(t).seasons.loose_first;
+        assert!(loose("[Group] Show Title S01 [BD 1080p]"));
+        assert!(loose("[Group] Show Title Vol 1~2 S01 (BD 1080p)"));
+        assert!(loose("[Group]  S01 (2019) Show Title [BD 1080p]"));
+        assert!(loose("[Group] Show Title S01 + OVA [BD 1080p]"));
+        assert!(!loose("[Group] Show Title [S01] [BD 1080p]"));
+        assert!(!loose("[Group] Show Title (S01+02+Movie) [BD 1080p]"));
+        assert!(!loose("[Group] Show Title S02 [BD 1080p]"));
+        assert!(!loose("[Group] Show Title [BD 1080p]"));
+    }
+
+    #[test]
+    fn extras_a_plus_lists_beside_the_season_are_no_part_of_the_name() {
+        let names = |t: &str| {
+            let title = format!("[Group] {t} [BD 1080p]");
+            super::parse(&title).name_zones().names
+        };
+        for (title, name) in [
+            ("Show Title S01+OVA", "Show Title S01"),
+            ("Show Title - S01+OVA", "Show Title - S01"),
+            ("Show Title - S01 + OVA", "Show Title - S01"),
+            ("Show Title - S01+Movie", "Show Title - S01"),
+            ("Show Title - S01-S02+OVA", "Show Title - S01-S02"),
+            ("Show Title S01+SP", "Show Title S01"),
+            ("Show Title S01 + Extras", "Show Title S01"),
+            ("Show Title Season 1+OVAs+Specials", "Show Title Season 1"),
+            // Before the season, where a number still ends the name.
+            ("Show Title + OVA S01", "Show Title S01"),
+            ("Show Title + 2 OVAs & Specials S01", "Show Title S01"),
+            ("Show Title 2 + Specials S01", "Show Title 2 S01"),
+            // Between two seasons.
+            (
+                "Show Title S1 + OVA + 2nd Season",
+                "Show Title S1 2nd Season",
+            ),
+            // Not listed by a plus, or beside no season.
+            ("Show Title S01 OVA", "Show Title S01 OVA"),
+            ("Show Title 2 + OVA", "Show Title"),
+        ] {
+            assert_eq!(names(title), [name], "{title}");
+        }
+        // The name goes on behind them.
+        for (title, both) in [
+            (
+                "Show Title S01 + OVA | Other Name",
+                ["Show Title S01", "Other Name"],
+            ),
+            (
+                "Show Title - S01+OVA / Other Name",
+                ["Show Title - S01", "Other Name"],
+            ),
+        ] {
+            assert_eq!(names(title), both, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_season_tag_before_the_first_bracket_is_not_the_name() {
+        let names = |t: &str| super::parse(t).name_zones().names;
+        assert_eq!(names("[Group]  S01 [BDMV] Show Title"), ["Show Title"]);
     }
 
     #[test]
@@ -1145,6 +1430,48 @@ mod tests {
         let z = zones("Show - 01 (1080p) [A1B2C3D4] | Alt Title");
         assert_eq!(z.names, ["Show"]);
         assert_eq!(z.notes, ["Alt Title"]);
+        // What the name goes on with past a bracketed alternate name.
+        for (title, name, notes) in [
+            (
+                "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB",
+                "Pocket Monsters",
+                ["Pokemon", "Full Diamond & Pearl"].as_slice(),
+            ),
+            (
+                "[Raze] Shingeki no Kyojin (Attack on Titan) - The Final Season Part 3 - Part 1 x265 10bit 1080p 143.8561fps.mkv",
+                "Shingeki no Kyojin",
+                &["Attack on Titan", "The Final Season Part 3 - Part 1"],
+            ),
+            // The episode, with its own title or not, and metadata.
+            (
+                "[Group] Show (Other Name) - 05 - Long Road [1080p]",
+                "Show",
+                &["Other Name"],
+            ),
+            (
+                "[Group] Show (Other Name) - S01E05 - Long Road [1080p]",
+                "Show",
+                &["Other Name"],
+            ),
+            (
+                "Crayon Shin-chan (クレヨンしんちゃん) - 0127c - Japanese with English subtitles [DVD][ATTKC]",
+                "Crayon Shin-chan",
+                &["クレヨンしんちゃん"],
+            ),
+            // Past an episode or a bracket of metadata it is no name.
+            (
+                "[Group] Show - 05 (Other Name) - Long Road [1080p]",
+                "Show",
+                &["Other Name"],
+            ),
+            ("[Group] Show (BD 1080p) - Long Road", "Show", &[]),
+        ] {
+            let z = zones(title);
+            assert_eq!(z.names, [name], "{title}");
+            assert_eq!(z.notes, notes, "{title}");
+            // A bracket alone carries nothing on.
+            assert_eq!(z.carried_on.as_deref(), notes.get(1).copied(), "{title}");
+        }
         // Groups, metadata and CRCs are no notes; `Ranma 1/2` is one name.
         let z = zones(
             "[Erai-raws] Ranma 1/2 (2024) 3rd Season - 04 [1080p NF WEB-DL AVC AAC][MultiSub][29B988F4]",
@@ -1153,6 +1480,94 @@ mod tests {
         assert!(z.notes.is_empty(), "{:?}", z.notes);
         assert_eq!(zones("[Group][Show][01][1080p]").names, ["Show"]);
         assert!(zones("S02E04E05.720p.BluRay-FUTV").names.is_empty());
+    }
+
+    #[test]
+    fn a_final_season_is_read_from_the_name_and_its_notes() {
+        for title in [
+            "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+            "[AnimeRG] Shingeki no Kyojin (The Final Season) - 08 [1080p 10bit Dual Audio] (Attack on Titan - 67).mkv",
+            "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv",
+            "[Group][番組 最终季][01][1080p]",
+            "[Group][番組最終季][01][1080p]",
+            "[Group] Show - 05 [1080p] (Show The Final Season)",
+        ] {
+            assert!(super::parse(title).final_season, "{title}");
+        }
+        for title in [
+            "[Group] Show - 05 [1080p]",
+            "[Group] Show: The Final - 05 [1080p]",
+            "[Group] Show Season 3 - 12 FINAL [1080p]",
+            "[Group] Show - S01E12 - The Final Season [1080p]",
+        ] {
+            assert!(!super::parse(title).final_season, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_range_after_the_final_season_is_no_list_of_seasons() {
+        for (title, seasons) in [
+            (
+                "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+                &[][..],
+            ),
+            ("[Group] Show The Final Season 01-28 [1080p]", &[]),
+            // A lone number counts its parts.
+            (
+                "[AnaF] Shingeki no Kyojin - The Final Season 2 - 01 [B7F41CBC].mkv",
+                &[2],
+            ),
+            ("[Group] Show Season 1-4 [1080p]", &[1, 2, 3, 4]),
+        ] {
+            assert_eq!(super::parse(title).seasons.numbers, seasons, "{title}");
+        }
+    }
+
+    #[test]
+    fn the_final_seasons_part_is_the_one_named_right_after_it() {
+        for (title, part) in [
+            (
+                "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+                Some(1),
+            ),
+            (
+                "[7³ACG x Sakurato] Shingeki no Kyojin 進撃の巨人 The Final Season (Part.2) [BDRip 1080p x265 FLAC]",
+                Some(2),
+            ),
+            (
+                "[Marchi&NB] Shingeki no Kyojin, The Final Season [Part Two] - Bluray (Arabic Subtitle)",
+                Some(2),
+            ),
+            (
+                "[Dough-Fansubs] Beastars S03E01-12 [1080p NF WEB-DL AAC][Beastars Final Season Part 1]",
+                Some(1),
+            ),
+            // After the number the season also has.
+            (
+                "[Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season",
+                Some(2),
+            ),
+            (
+                "[Group] Show S04 Part 2 [1080p] (Show Final Season)",
+                Some(2),
+            ),
+            // An episode's own part.
+            (
+                "[Group] Show S04E05 - Name Part 2 [1080p] (Show Final Season)",
+                None,
+            ),
+            // The special's own two parts.
+            (
+                "[Anime Land] Shingeki no Kyojin (The Final Season – The Final Part) - Part 2 (1080p HEVC AAC) ARABIC [BFC8AD0A].mkv",
+                None,
+            ),
+            ("[Group] Show The Final Season [1080p]", None),
+            ("[Group] Show The Final Season - 02 [1080p]", None),
+            ("[Group] Show Part 2 - 05 [1080p]", None),
+            ("[Group] Show Season 3 Part 2 - 05 [1080p]", None),
+        ] {
+            assert_eq!(super::parse(title).final_season_part, part, "{title}");
+        }
     }
 
     #[test]
@@ -1267,6 +1682,72 @@ mod tests {
             "[Group] Show Name - 05 (1920x1080)",
         ] {
             assert_eq!(year(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_lone_year_behind_a_film_the_pack_lists_is_told_apart() {
+        for (title, year, after_film) in [
+            (
+                "[Xspitfire911] Kimetsu No Yaiba S01 > S04 + FILM Mugenjou Hen 2025 BDRIP 1080p X265 10bit VOSTFR",
+                2025,
+                true,
+            ),
+            (
+                "[TheFantastics] Psycho-Pass - S01 & S02 + Film 2015 VOSTFR (Bluray x264 10bits 1080p DTS / FLAC)",
+                2015,
+                true,
+            ),
+            // The show's year, which the title alone can't tell from the
+            // film's (of 2015).
+            (
+                "Date A Live Season Collection +OVA + Movie 2013 720p BluRay x264 10bit AAC-Shiniori",
+                2013,
+                true,
+            ),
+            ("[Group] Show 01-24 + Movie (2015) [1080p]", 2015, true),
+            // A span is the whole pack's.
+            (
+                "[SanKyuu] OVERLORD | オーバーロード S1-S4 + Movie 3 The Sacred Kingdom (2015-2024) [BD 1080p AV1 OPUS][Dual-Audio]",
+                2015,
+                false,
+            ),
+            (
+                "Osomatsu-san S1+S2+S3+Movies 2015-2020 720p BluRay WEB-DL x264 10bit AAC-Shiniori",
+                2015,
+                false,
+            ),
+            (
+                "[Group] Show S1-S3 + Movie 2015 - 2020 [1080p]",
+                2015,
+                false,
+            ),
+            // Beside the name, behind the seasons, behind an OVA.
+            (
+                "[EMBER] Fruits Basket (2019-2022) (Season 1+2+3+Movie) (Complete) [BDRip] [1080p Dual Audio HEVC 10 bits] (Batch)",
+                2019,
+                false,
+            ),
+            (
+                "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]",
+                2019,
+                false,
+            ),
+            ("[Group] Show Movie + S1 + S2 (2019) [1080p]", 2019, false),
+            (
+                "[jaaj] Clannad S01+S02+OVA (2007) (BD 1080p AV1 OPUS)",
+                2007,
+                false,
+            ),
+            // A film alone, dated as itself.
+            ("[Group] Show Movie 2015 [1080p]", 2015, false),
+        ] {
+            let parsed = super::parse(title);
+            assert_eq!(
+                (parsed.name_year, parsed.name_year_after_film),
+                (Some(year), after_film),
+                "{title}"
+            );
         }
     }
 

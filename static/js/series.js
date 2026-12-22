@@ -78,6 +78,32 @@ function syncEpisodeFooter() {
     footer.hidden = Array.from(footer.children).every(btn => btn.style.display === 'none');
 }
 
+// The episodes in the file `row` shows, its own included. A two-episode
+// file is on both rows, and a delete takes it for both.
+function episodesOfFile(rows, row) {
+    const file = (r) => r.querySelector('.ep-col-file')?.getAttribute('title') || '';
+    const name = file(row);
+    return Array.from(rows)
+        .filter((r) => r === row || (name && file(r) === name))
+        .map((r) => parseInt(r.querySelector('.ep-col-num')?.textContent.trim(), 10))
+        .filter((n) => !Number.isNaN(n))
+        .sort((a, b) => a - b);
+}
+
+function deleteFileBody(epNum, episodes, recycleOn) {
+    const restore = ' You can restore it from the Recycle Bin page until it is purged.';
+    if (episodes.length > 1) {
+        const names = `${episodes.slice(0, -1).join(', ')} and ${episodes[episodes.length - 1]}`;
+        return `Episodes ${names} are in one file. `
+            + (recycleOn
+                ? 'Move it to the recycle bin with all of them?' + restore
+                : 'Delete it from disk with all of them? This cannot be undone.');
+    }
+    return recycleOn
+        ? `Move the file for Episode ${epNum} to the recycle bin?` + restore
+        : `Delete the file for Episode ${epNum} from disk? This cannot be undone.`;
+}
+
 // The modal's Delete File button follows the row's `ep-row-have` class,
 // rerun after every row patch so a download that lands while the modal is
 // open shows the button. Its hx-post URL and confirm text are per episode,
@@ -90,11 +116,13 @@ function syncDeleteFileButton(epNum) {
     const deleteBtn = document.getElementById('btn-delete-file');
     if (!deleteBtn) return;
     let onDisk = false;
+    let episodes = [];
     const rows = document.querySelectorAll('.episode-table tbody tr');
     for (const row of rows) {
         const numCell = row.querySelector('.ep-col-num');
         if (!numCell || parseInt(numCell.textContent.trim()) !== epNum) continue;
         onDisk = row.classList.contains('ep-row-have');
+        episodes = episodesOfFile(rows, row);
         break;
     }
     deleteBtn.style.display = onDisk ? '' : 'none';
@@ -107,9 +135,7 @@ function syncDeleteFileButton(epNum) {
         const recycleOn = SD.recycleEnabled === 'true';
         deleteBtn.setAttribute(
             'data-ryokan-confirm-body',
-            recycleOn
-                ? `Move the file for Episode ${epNum} to the recycle bin? You can restore it from the Recycle Bin page until it is purged.`
-                : `Delete the file for Episode ${epNum} from disk? This cannot be undone.`,
+            deleteFileBody(epNum, episodes, recycleOn),
         );
         deleteBtn.setAttribute(
             'data-ryokan-confirm-yes',

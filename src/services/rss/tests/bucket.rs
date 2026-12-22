@@ -70,7 +70,6 @@ fn candidate(title: &str, score: i32) -> PendingCandidate {
         item,
         found,
         score,
-        unwanted_dub: false,
         new_episode_count: 1,
         is_upgrade: false,
         classification: ClassificationResult {
@@ -113,20 +112,6 @@ fn a_v1_and_its_v2_share_a_bucket_and_the_v2_wins_at_equal_score() {
         history.lower_revision(&v2.found, 2).map(|r| r.revision),
         Some(1)
     );
-}
-
-#[test]
-fn a_dub_alone_loses_a_tie_when_subs_are_preferred() {
-    let mut dub = candidate("[Zz] Test Series - S01E05 [English Dub] [1080p]", 100);
-    let dual = candidate("[Aa] Test Series S01E05 1080p Dual-Audio", 100);
-    // Against the group-name order, which is what settles a plain tie.
-    dub.item.group = "Zz".to_string();
-    dub.unwanted_dub = true;
-    assert_eq!(compare_candidates(&dub, &dual), Ordering::Less);
-    assert_eq!(compare_candidates(&dual, &dub), Ordering::Greater);
-    // Only a tie: the score still says what the user wants most.
-    dub.score = 200;
-    assert_eq!(compare_candidates(&dub, &dual), Ordering::Greater);
 }
 
 #[test]

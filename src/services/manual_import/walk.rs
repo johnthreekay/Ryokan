@@ -4,9 +4,12 @@
 //! Hidden entries are skipped and symlinks not followed unless asked for
 //! (*arr libraries often link media-side files to download-side originals,
 //! and following both imports the same bytes twice). Ryokan's media root
-//! and recycle bin are always excluded, so a walk over a folder holding
-//! them doesn't re-import tracked files. A release's sample clip is left
-//! out too: it reads as the episode it was cut from.
+//! and recycle bin are always excluded, also through a link that is
+//! followed, so a walk over a folder holding them doesn't re-import
+//! tracked files. A release's sample clip is left
+//! out too: it reads as the episode it was cut from. So are macOS's `._`
+//! files, which carry a video's whole name, and a video whose own name is
+//! not valid UTF-8, since nothing that reads the library could read it.
 //!
 //! IO and permission errors are counted per entry and skipped. Only a
 //! root that doesn't exist or isn't a directory fails the walk.
@@ -23,6 +26,9 @@ pub const DEFAULT_MAX_DEPTH: usize = 8;
 /// Most files per preview: far past any real collection, and it bounds the
 /// in-memory session when the root holds a huge unrelated tree.
 pub const MAX_FILES: usize = 50_000;
+
+/// Most left-out names kept for the log.
+const MAX_NAMED: usize = 50;
 
 /// Directory names that are never media, whatever the hidden toggle says
 /// (some aren't dot-prefixed): NAS sidecars, OS trash, Ryokan's copy
@@ -81,6 +87,8 @@ pub struct WalkStats {
     pub skipped_symlinks: usize,
     /// Sample clips (`post_processing::is_sample_file`).
     pub skipped_samples: usize,
+    /// Videos whose own name is not valid UTF-8 ([`WalkOutput::not_utf8`]).
+    pub skipped_not_utf8: usize,
     /// Regular files with a non-video extension.
     pub skipped_non_video: usize,
     /// Per-entry IO / permission errors.
@@ -106,6 +114,9 @@ pub struct WalkOutput {
     pub root: PathBuf,
     pub files: Vec<RawFile>,
     pub stats: WalkStats,
+    /// The first [`MAX_NAMED`] videos left out for a name that is not valid
+    /// UTF-8, relative to the root, so the log can say which to rename.
+    pub not_utf8: Vec<PathBuf>,
 }
 
 /// True for the files Ryokan imports: post-processing's video extensions,
@@ -116,7 +127,14 @@ pub fn is_library_file(name: &str) -> bool {
 }
 
 fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|s| s.starts_with('.'))
+    name.as_encoded_bytes().starts_with(b".")
+}
+
+/// The Finder metadata macOS writes beside each file on a share or an exFAT
+/// disk: `._Show - 01.mkv`, a few KB under the video's name and extension.
+/// Not what "include hidden files" asks for.
+fn is_apple_double(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._")
 }
 
 fn is_junk_dir(name: &std::ffi::OsStr) -> bool {
@@ -168,6 +186,16 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
         ));
     }
 
+    // Below a followed link the paths carry the link's name, not where it
+    // leads, so a folder or link is also compared by its real path. A file
+    // that is no link is where its folder is.
+    let linked_into_excluded = |e: &walkdir::DirEntry| {
+        opts.follow_symlinks
+            && (e.path_is_symlink() || e.file_type().is_dir())
+            && std::fs::canonicalize(e.path())
+                .is_ok_and(|real| excludes.iter().any(|ex| real.starts_with(ex)))
+    };
+
     let skips = Skips::default();
     let include_hidden = opts.include_hidden;
     let follow = opts.follow_symlinks;
@@ -185,7 +213,8 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
                 skips.hidden.set(skips.hidden.get() + 1);
                 return false;
             }
-            if e.file_type().is_dir() && is_junk_dir(name) {
+            let is_dir = e.file_type().is_dir();
+            if (is_dir && is_junk_dir(name)) || (!is_dir && is_apple_double(name)) {
                 skips.junk.set(skips.junk.get() + 1);
                 return false;
             }
@@ -193,7 +222,7 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
                 skips.symlinks.set(skips.symlinks.get() + 1);
                 return false;
             }
-            if excludes.iter().any(|ex| e.path().starts_with(ex)) {
+            if excludes.iter().any(|ex| e.path().starts_with(ex)) || linked_into_excluded(e) {
                 skips.excluded.set(skips.excluded.get() + 1);
                 return false;
             }
@@ -202,6 +231,7 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
 
     let mut stats = WalkStats::default();
     let mut files = Vec::new();
+    let mut not_utf8 = Vec::new();
     for entry in walker {
         let entry = match entry {
             Ok(e) => e,
@@ -227,6 +257,15 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
             .strip_prefix(&root)
             .map(Path::to_path_buf)
             .unwrap_or_else(|_| PathBuf::from(entry.file_name()));
+        // An old text encoding. What can be read of such a name is a guess,
+        // and the library would need another name for the file.
+        if entry.file_name().to_str().is_none() {
+            stats.skipped_not_utf8 += 1;
+            if not_utf8.len() < MAX_NAMED {
+                not_utf8.push(rel_path);
+            }
+            continue;
+        }
         // Relative, so a folder of that name above the root says nothing.
         if crate::services::post_processing::is_sample_file(&rel_path.to_string_lossy()) {
             stats.skipped_samples += 1;
@@ -256,7 +295,12 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
     stats.skipped_excluded = skips.excluded.get();
     stats.skipped_symlinks = skips.symlinks.get();
 
-    Ok(WalkOutput { root, files, stats })
+    Ok(WalkOutput {
+        root,
+        files,
+        stats,
+        not_utf8,
+    })
 }
 
 /// `spawn_blocking` wrapper: a deep tree on a network mount can stall
@@ -375,6 +419,65 @@ mod tests {
         assert_eq!(out.stats.skipped_hidden, 0);
     }
 
+    /// A share a Mac wrote to, scanned with hidden files included: each
+    /// video has a `._` twin that reads as the same episode.
+    #[test]
+    fn apple_double_files_are_never_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let name = "[Group] Jujutsu Kaisen 2nd Season - 01 [BD 1080p].mkv";
+        touch(&root.join(format!(".library/Jujutsu Kaisen S2/{name}")));
+        touch(&root.join(format!(".library/Jujutsu Kaisen S2/._{name}")));
+        touch(&root.join(".library/._Jujutsu Kaisen S2"));
+
+        let mut opts = WalkOptions::new(root);
+        opts.include_hidden = true;
+        let out = walk_blocking(&opts).unwrap();
+        assert_eq!(
+            rel_names(&out),
+            vec![format!(".library/Jujutsu Kaisen S2/{name}")]
+        );
+        assert_eq!(out.stats.skipped_junk, 2);
+        assert_eq!(out.stats.skipped_hidden, 0);
+    }
+
+    /// A name from a Shift-JIS archive. Filed under what can be read of it,
+    /// the video would have no extension.
+    #[cfg(unix)]
+    #[test]
+    fn a_video_whose_name_is_not_utf8_is_left_out_and_named() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let old =
+            std::ffi::OsStr::from_bytes(b"[Group] Mob Psycho 100 - 05 \x83\x82\x83\x75 [BD].mkv");
+        let folder = std::ffi::OsStr::from_bytes(b"\x83\x82\x83\x75");
+        touch(&root.join("Mob Psycho 100").join(old));
+        touch(&root.join("Mob Psycho 100/[Group] Mob Psycho 100 - 06 [BD].mkv"));
+        // Only the folder's name is old: the video's own is kept.
+        touch(
+            &root
+                .join(folder)
+                .join("[Group] Mob Psycho 100 - 07 [BD].mkv"),
+        );
+
+        let out = walk_blocking(&WalkOptions::new(root)).unwrap();
+        let names: Vec<_> = out
+            .files
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "[Group] Mob Psycho 100 - 06 [BD].mkv",
+                "[Group] Mob Psycho 100 - 07 [BD].mkv",
+            ]
+        );
+        assert_eq!(out.stats.skipped_not_utf8, 1);
+        assert_eq!(out.not_utf8, vec![Path::new("Mob Psycho 100").join(old)]);
+    }
+
     #[test]
     fn junk_dirs_are_always_skipped() {
         let tmp = tempfile::tempdir().unwrap();
@@ -402,6 +505,45 @@ mod tests {
         let out = walk_blocking(&opts).unwrap();
         assert_eq!(rel_names(&out), vec!["Other/Other - 01.mkv"]);
         assert_eq!(out.stats.skipped_excluded, 1);
+    }
+
+    /// Every link that can lead into the media root or the bin: to it, to a
+    /// folder in it, to a folder above it, and to one file in it. A link
+    /// to anywhere else is followed as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_link_does_not_lead_into_an_excluded_subtree() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("downloads");
+        let srv = tmp.path().join("srv");
+        let media = srv.join("anime");
+        let bin = srv.join("bin");
+        touch(&media.join("Show/Season 01/Show - S01E01.mkv"));
+        touch(&bin.join("2026-01-01/Show/Season 01/Show - S01E02.mkv"));
+        touch(&srv.join("other/Other - 01.mkv"));
+        touch(&root.join("Show/Show - 03.mkv"));
+        symlink(&media, root.join("library")).unwrap();
+        symlink(media.join("Show"), root.join("one show")).unwrap();
+        symlink(&bin, root.join("deleted")).unwrap();
+        symlink(&srv, root.join("srv")).unwrap();
+        symlink(
+            media.join("Show/Season 01/Show - S01E01.mkv"),
+            root.join("Show/Show - 01.mkv"),
+        )
+        .unwrap();
+
+        let mut opts = WalkOptions::new(&root);
+        opts.excludes = vec![media, bin];
+        opts.follow_symlinks = true;
+        let out = walk_blocking(&opts).unwrap();
+        assert_eq!(
+            rel_names(&out),
+            vec!["Show/Show - 03.mkv", "srv/other/Other - 01.mkv"]
+        );
+        // The four links, and the root and the bin again under `srv`.
+        assert_eq!(out.stats.skipped_excluded, 6);
+        assert_eq!(out.stats.errors, 0);
     }
 
     #[test]

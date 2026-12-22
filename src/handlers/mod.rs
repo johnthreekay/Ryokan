@@ -21,6 +21,7 @@ pub mod api_keys;
 pub mod arr_auth;
 pub mod arr_queue;
 pub mod arr_shared;
+mod arr_title_match;
 pub mod media;
 pub mod radarr_compat;
 pub mod scoped_auth;

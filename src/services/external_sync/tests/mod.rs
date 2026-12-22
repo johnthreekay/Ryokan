@@ -316,8 +316,66 @@ fn drop_entries_before_cursor_passes_all_when_cursor_missing() {
         custom_lists: Vec::new(),
     };
     let entries = vec![mk(1), mk(2), mk(3)];
-    let kept = drop_entries_before_cursor(entries, None);
+    let kept = drop_entries_before_cursor(entries, None, &FailedEntries::default(), 0);
     assert_eq!(kept.len(), 3);
+}
+
+/// A failed entry is due at the next pass, then waits as long again as it
+/// has been failing. A pass that didn't try it keeps it; one that merged it,
+/// or a list it is no longer on, drops it.
+#[test]
+fn a_failed_entry_backs_off_until_it_merges_or_leaves_the_list() {
+    // MAL ids, unmapped: the merge reports the sentinel, the list the id.
+    let mk = |mal_id: i64| SyncEntry {
+        provider_media_id: mal_id,
+        ..entry(
+            external_accounts::PROVIDER_MAL,
+            -mal_id,
+            NormalizedStatus::Planning,
+        )
+    };
+    let failing = |ids: &[i64]| MergeOutcome {
+        failed: ids
+            .iter()
+            .map(|id| (-id, "Jikan rate-limited".to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let listed = std::collections::HashSet::from([1, 2]);
+    // Everything on the list is older than the cursor.
+    let kept = |failed: &FailedEntries, now: i64| -> Vec<i64> {
+        drop_entries_before_cursor(vec![mk(1), mk(2)], Some(i64::MAX), failed, now)
+            .iter()
+            .map(|e| e.provider_media_id)
+            .collect()
+    };
+    const T0: i64 = 1_700_000_000;
+
+    let mut failed = FailedEntries::default();
+    assert_eq!(failed.to_json(), "");
+    failed.record_pass(&listed, &[mk(1), mk(2)], &failing(&[1]), T0);
+    assert_eq!(kept(&failed, T0), [1]);
+
+    // Failing for 900 s: not due for another 900.
+    failed.record_pass(&listed, &[mk(1)], &failing(&[1]), T0 + 900);
+    assert_eq!(kept(&failed, T0 + 1799), Vec::<i64>::new());
+    // A pass with nothing to merge leaves it waiting.
+    failed.record_pass(&listed, &[], &failing(&[]), T0 + 1799);
+    assert_eq!(kept(&failed, T0 + 1800), [1]);
+    failed.record_pass(&listed, &[mk(1)], &failing(&[1]), T0 + 1800);
+    assert_eq!(kept(&failed, T0 + 3599), Vec::<i64>::new());
+    assert_eq!(kept(&failed, T0 + 3600), [1]);
+
+    // What the account row stores reads back.
+    assert_eq!(FailedEntries::from_json(&failed.to_json()), failed);
+    assert_eq!(FailedEntries::from_json(""), FailedEntries::default());
+
+    let mut merged = failed.clone();
+    merged.record_pass(&listed, &[mk(1)], &failing(&[]), T0 + 3600);
+    assert_eq!(merged, FailedEntries::default());
+    let only_two = std::collections::HashSet::from([2]);
+    failed.record_pass(&only_two, &[], &failing(&[]), T0 + 3600);
+    assert_eq!(failed, FailedEntries::default());
 }
 
 #[tokio::test]
@@ -359,7 +417,7 @@ fn drop_entries_before_cursor_keeps_boundary_and_newer_entries() {
         custom_lists: Vec::new(),
     };
     let entries = vec![mk(50), mk(99), mk(100), mk(101), mk(200)];
-    let kept = drop_entries_before_cursor(entries, Some(100));
+    let kept = drop_entries_before_cursor(entries, Some(100), &FailedEntries::default(), 200);
     assert_eq!(kept.len(), 3, "boundary entry (100) must be kept");
     assert_eq!(kept[0].updated_at, 100);
     assert_eq!(kept[1].updated_at, 101);

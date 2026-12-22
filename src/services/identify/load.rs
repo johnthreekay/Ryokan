@@ -48,9 +48,10 @@ struct CacheKey {
     detail: (String, String, usize, Option<i32>),
 }
 
-/// Row counts and newest stamps of the two cache tables: any write moves
-/// one of them.
-type Fingerprint = (i64, String, i64, String);
+/// Row counts and newest stamps of the two cache tables (any write moves
+/// one of them), and whether the mappings are in: a franchise built before
+/// they are has no TVDB seasons.
+type Fingerprint = (i64, String, i64, String, bool);
 
 async fn fingerprint(db: &SqlitePool) -> Option<Fingerprint> {
     let row = sqlx::query(
@@ -68,6 +69,7 @@ async fn fingerprint(db: &SqlitePool) -> Option<Fingerprint> {
         row.get("rel_at"),
         row.get("meta_count"),
         row.get("meta_at"),
+        anibridge::tvdb_placements_if_loaded(0).await.is_some(),
     ))
 }
 
@@ -180,6 +182,32 @@ async fn load_with_print(
         store(&mut CACHE.lock().unwrap(), key, print, franchise.clone());
     }
     franchise
+}
+
+/// [`load_franchise`] with every entry the detail's own relations list. The
+/// caches can lack one, such as a sequel found through a neighbor's relations.
+pub async fn load_listed_franchise(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    offset: i32,
+    alternates: &[String],
+) -> Arc<Franchise> {
+    let franchise = load_franchise(db, detail, offset, alternates).await;
+    let missing: Vec<&RelatedEntry> = listed_entries(detail)
+        .filter(|rel| {
+            !franchise
+                .entries()
+                .iter()
+                .any(|e| same_relation_entry((e.id, e.mal_id), (rel.id, rel.id_mal)))
+        })
+        .collect();
+    if missing.is_empty() {
+        return franchise;
+    }
+    load_graph_with(db, detail, offset, &missing)
+        .await
+        .build(detail.id, alternates)
+        .map_or(franchise, Arc::new)
 }
 
 /// The franchise cached for `key`, when it was built from `print`.
@@ -438,6 +466,16 @@ impl GraphIndex<'_> {
 
 /// The graph [`load_franchise`] builds from.
 pub async fn load_graph(db: &SqlitePool, detail: &AnimeDetail, offset: i32) -> FranchiseGraph {
+    load_graph_with(db, detail, offset, &[]).await
+}
+
+/// [`load_graph`] with these relations of the detail beside the cached ones.
+async fn load_graph_with(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    offset: i32,
+    relations: &[&RelatedEntry],
+) -> FranchiseGraph {
     let mut walk = Walk::new(node_from_detail(detail));
     loop {
         let level = walk.level().to_vec();
@@ -461,6 +499,12 @@ pub async fn load_graph(db: &SqlitePool, detail: &AnimeDetail, offset: i32) -> F
         walk.step(edges.iter().map(|(edge, node)| (edge, Some(node.clone()))));
     }
     let (mut nodes, mut edges) = walk.finish();
+    for rel in relations {
+        nodes
+            .entry(rel.id)
+            .or_insert_with(|| node_from_related(rel));
+        edges.push(edge_to(detail, rel));
+    }
 
     // Full details (synonyms, end year) where the sweep cached them.
     let ids: Vec<i64> = nodes
@@ -527,24 +571,11 @@ impl Franchise {
     pub fn from_detail(detail: &AnimeDetail, alternates: &[String]) -> Franchise {
         let mut nodes = vec![node_from_detail(detail)];
         let mut edges = Vec::new();
-        for rel in &detail.relations {
-            if rel.media_type != "ANIME"
-                || same_relation_entry((rel.id, rel.id_mal), (detail.id, detail.id_mal))
-            {
-                continue;
-            }
-            let relation = Relation::parse(&rel.relation_type);
-            if !(relation.is_chain() || relation.is_side()) {
-                continue;
-            }
+        for rel in listed_entries(detail) {
             if !nodes.iter().any(|n| n.id == rel.id) {
                 nodes.push(node_from_related(rel));
             }
-            edges.push(GraphEdge {
-                from: detail.id,
-                to: rel.id,
-                relation: rel.relation_type.clone(),
-            });
+            edges.push(edge_to(detail, rel));
         }
         let offsets = anime_relations::offset_for(detail.id, detail.id_mal)
             .map(|o| OffsetRow {
@@ -561,6 +592,24 @@ impl Franchise {
         }
         .build(detail.id, alternates)
         .expect("the target is the first node")
+    }
+}
+
+/// The other entries of its franchise that a detail's relations list.
+fn listed_entries(detail: &AnimeDetail) -> impl Iterator<Item = &RelatedEntry> {
+    detail.relations.iter().filter(|rel| {
+        let relation = Relation::parse(&rel.relation_type);
+        rel.media_type == "ANIME"
+            && !same_relation_entry((rel.id, rel.id_mal), (detail.id, detail.id_mal))
+            && (relation.is_chain() || relation.is_side())
+    })
+}
+
+fn edge_to(detail: &AnimeDetail, rel: &RelatedEntry) -> GraphEdge {
+    GraphEdge {
+        from: detail.id,
+        to: rel.id,
+        relation: rel.relation_type.clone(),
     }
 }
 
@@ -708,6 +757,7 @@ fn node_from_row(row: &RelationRow) -> GraphNode {
 
 #[cfg(test)]
 mod tests {
+    use super::super::graph::Field;
     use super::*;
     use crate::models::{local_metadata, metadata_cache};
 
@@ -762,6 +812,36 @@ mod tests {
         metadata_cache::upsert_provider(db, d.id, d.id_mal, d)
             .await
             .unwrap();
+    }
+
+    /// An entry only the detail lists joins the cached franchise, which keeps
+    /// what the caches know of the others.
+    #[tokio::test]
+    async fn an_entry_only_the_detail_lists_joins_the_cached_ones() {
+        let db = test_pool().await;
+        let ova = (2, "SEQUEL", "OVA", 1);
+        cache(&db, &detail(1, "Show", "TV", 12, &[], &[ova])).await;
+        cache(&db, &detail(2, "Show OVA", "OVA", 1, &["Show Extra"], &[])).await;
+        let ids = |franchise: &Franchise| {
+            let mut ids: Vec<i64> = franchise.entries().iter().map(|e| e.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let listed = detail(
+            1,
+            "Show",
+            "TV",
+            12,
+            &[],
+            &[ova, (3, "SEQUEL", "TV", 12), (4, "CHARACTER", "ONA", 2)],
+        );
+        assert_eq!(ids(&*load_franchise(&db, &listed, 0, &[]).await), [1, 2]);
+        let franchise = load_listed_franchise(&db, &listed, 0, &[]).await;
+        assert_eq!(ids(&franchise), [1, 2, 3]);
+        assert!(
+            franchise.entry(2).unwrap().names.has(Field::Synonyms),
+            "the cached entry lost its names"
+        );
     }
 
     /// A search for the season before an announced sequel must not lose
@@ -1041,8 +1121,8 @@ mod tests {
                 &[],
             ))
         };
-        let a: Fingerprint = (1, "a".into(), 1, "a".into());
-        let b: Fingerprint = (2, "b".into(), 2, "b".into());
+        let a: Fingerprint = (1, "a".into(), 1, "a".into(), true);
+        let b: Fingerprint = (2, "b".into(), 2, "b".into(), true);
         let mut cache = LoadCache::new();
         store(&mut cache, key(1), &a, franchise(1));
         store(&mut cache, key(2), &a, franchise(2));

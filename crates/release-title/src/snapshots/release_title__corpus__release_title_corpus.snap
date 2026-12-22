@@ -1793,7 +1793,7 @@ VERTEX FORCE S01E04 SUBFRENCH 1080p CR WEB-DL AAC2.0 x264-Tsundere-Raws (VOSTFR)
 VERTEX FORCE S01E04 SUBFRENCH 720p CR WEB-DL AAC2.0 x264-Tsundere-Raws (VOSTFR)
     eps=4 season=1 group=Tsundere-Raws res=720 amb=- [] series=VERTEX FORCE
 Warau Salesman 1989 S01 + SPECIALS 1080p AMZN WEB-DL DDP2.0 H.264 ENG-SUB (Laughing Salesman, 笑ゥせぇるすまん)
-    eps=- season=1 group=- res=1080 amb=- [batch] series=Warau Salesman 1989 S01 SPECIALS
+    eps=- season=1 group=- res=1080 amb=- [batch] series=Warau Salesman 1989 S01
 Warehouse.13.S01E01
     eps=1 season=1 group=- res=- amb=- [] series=Warehouse 13
 Welcome to Series (2022) S04 (1080p AMZN Webrip x265 10bit EAC3 5 1 - DNU)[TAoE]
@@ -2153,7 +2153,7 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
 [ASW] Zombie Sagashitemasu - 04 [1080p HEVC x265 10Bit][AAC]
     eps=4 season=- group=ASW res=1080 amb=- [] series=Zombie Sagashitemasu
 [AceAres] Hitori no Shita - The Outcast S01-S03 + OVA + Special 1080p WEB-Rip AAC 2.0 x265
-    eps=- season=- group=AceAres res=1080 amb=- [batch] series=Hitori no Shita - The Outcast S01-S03 OVA Special
+    eps=- season=- group=AceAres res=1080 amb=- [batch] series=Hitori no Shita - The Outcast S01-S03
 [AgusiQ-TorrentS.pl] The.Name.of.the.Series.S01E05-E06.PL.1080i.Ralf [jans12]
     eps=5-6 season=1 group=jans12 res=1080 amb=- [batch] series=The Name of the Series
 [Airota&Nekomoe kissaten&LoliHouse] 映画 Yuru Camp ゆるキャン△ Movie [BDRip 1080p HEVC-10bit FLAC ASSx2]
@@ -2580,6 +2580,8 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
     eps=- season=- group=DBD-Raws res=1080 amb=- [batch] series=博人传 火影忍者新时代- / Boruto: Naruto Next Generations / BORUTO-ボルト- NARUTO NEXT GENERATIONS
 [DBD-Raws][机动战士高达 MS IGLOO 合集/Mobile Suit Gundam MS IGLOO Collection][1080P][BDRip][HEVC-10bit][简繁内封][FLACx2][MKV](機動戦士ガンダム MS IGLOO)
     eps=- season=- group=DBD-Raws res=1080 amb=- [batch] series=机动战士高达 MS IGLOO
+[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)
+    eps=1-28 season=- group=DBD-Raws res=1080 amb=- [batch] series=进击的巨人 最终季 / Shingeki no Kyojin: The Final Season / 進撃の巨人 The Final Season
 [DB] Makoto Shinkai Movie Collection [Dual Audio 10bit BD1080p][HEVC-x265] (The Place Promised in Our Early Days+5 Centimeters per Second+Children Who Chase Lost Voices+The Garden of Words+Your Name.+Weathering with You+Suzume no Tojimari)
     eps=- season=- group=DB res=1080 amb=- [batch] series=Makoto Shinkai Movie Collection
 [DB] Mob Psycho 100 (Complete Series+OVA+Special) [Dual Audio 10bit BD1080p][HEVC-x265]
@@ -3719,9 +3721,9 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
 [FFF] Series Title!! - S01E11 - Someday, With Sonarr
     eps=11 season=1 group=FFF res=- amb=- [] series=Series Title!!
 [FLAV1N] Amagami SS - S01-S02+OVA (BD 1080p AV1 Opus) [Dual-Subs]
-    eps=- season=- group=FLAV1N res=1080 amb=- [batch] series=Amagami SS - S01-S02OVA
+    eps=- season=- group=FLAV1N res=1080 amb=- [batch] series=Amagami SS - S01-S02
 [FLAV1N] Diamond no Ace - S01-S03+OVA (BD 1080p 10bit AV1 Opus) [Multi-Subs] | Ace of Diamond
-    eps=- season=- group=FLAV1N res=1080 amb=- [batch] series=Diamond no Ace - S01-S03OVA
+    eps=- season=- group=FLAV1N res=1080 amb=- [batch] series=Diamond no Ace - S01-S03
 [FLsnow][おねがいアイプリ/Onegai_Aipri][1080P][30][CHS/CHT&JPN]
     eps=30 season=- group=FLsnow res=1080 amb=- [] series=おねがいアイプリ / Onegai Aipri
 [FLsnow][おねがいアイプリ/Onegai_Aipri][720P][30][CHT&JPN]
@@ -3745,9 +3747,9 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
 [FS] Arifureta Shokugyou de Sekai Saikyou S2 - 01~12 [BD 1920x1080 x264 AAC][Sub_Esp][MP4]
     eps=1-12 season=2 group=FS res=1080 amb=- [batch] series=Arifureta Shokugyou de Sekai Saikyou S2
 [FS] Arifureta Shokugyou de Sekai Saikyou S2 - NCOP+NCED [BD 1280x720 x264 AAC][Sub_Esp][MP4]
-    eps=- season=2 group=FS res=720 amb=- [extra] series=Arifureta Shokugyou de Sekai Saikyou S2 - NCOPNCED
+    eps=- season=2 group=FS res=720 amb=- [extra] series=Arifureta Shokugyou de Sekai Saikyou S2 - NCOP
 [FS] Arifureta Shokugyou de Sekai Saikyou S2 - NCOP+NCED [BD 1920x1080 x264 AAC][Sub_Esp][MP4]
-    eps=- season=2 group=FS res=1080 amb=- [extra] series=Arifureta Shokugyou de Sekai Saikyou S2 - NCOPNCED
+    eps=- season=2 group=FS res=1080 amb=- [extra] series=Arifureta Shokugyou de Sekai Saikyou S2 - NCOP
 [FS] Bokutachi wa Benkyou ga Dekinai - OVA [1280x720 x264 AAC][Sub_Esp][MP4]
     eps=- season=- group=FS res=720 amb=- [special] series=Bokutachi wa Benkyou ga Dekinai - OVA
 [FS] Mashiro-iro Symphony - The Color of Lovers - 01~12 [BD 1920x1080 x264 AAC][Sub_Esp][MP4]
@@ -4290,6 +4292,8 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
     eps=5 season=2 group=Ironclad res=1080 amb=- [] series=Yasei no Last Boss ga Arawareta!
 [Isekai] Tensei Shitara Ken Deshita Season 2 - 04 (ADN WEB-DL 1080p AVC AAC) [10BE4777]
     eps=4 season=2 group=Isekai res=1080 amb=- [] series=Tensei Shitara Ken Deshita Season 2
+[JIGGYSUBS] Lupin III - Part 6 - ep08  PG-13 subs the way they were meant to be
+    eps=8 season=6 group=JIGGYSUBS res=- amb=- [] series=Lupin III - Part 6
 [JP-EN] Boruto : Naruto Next Generations S01 [2017 - 2023] COMPLETE 1080p BDRip x265 DTS-HD MA 2.0 Kira [SEV]
     eps=- season=1 group=JP-EN res=1080 amb=- [batch] series=Boruto : Naruto Next Generations S01
 [JPN-ENG] Kuroko no Basuke a.k.a Kuroko's Basketball [2012-2017] [S01-S03 + Movie - Last Game] COMPLETE (Series+Manga+OSTs+Extras) 1080p BDRip x265 PCM 2.0 Kira [SEV]
@@ -4441,7 +4445,7 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
 [Kawatare] Takopi's Original Sin (2025) - S01 (BD 1080p HEVC x265 FLAC 2.0) | Takopii no Genzai | タコピーの原罪
     eps=- season=1 group=Kawatare res=1080 amb=- [batch] series=Takopi's Original Sin
 [Kekkan] Amnesia - S01 + OVA (BDRip 1080p AV1) / アムネシア / 2013 / 01-12 / 01-13 / Special / Batch / σ
-    eps=1-12 season=1 group=Kekkan res=1080 amb=- [batch] series=Amnesia - S01 OVA
+    eps=1-12 season=1 group=Kekkan res=1080 amb=- [batch] series=Amnesia - S01
 [Kekkan] Doumo, Suki na Hito ni Horegusuri wo Irai sareta Majo desu. - S01E04 (WebRip 1080p AV1 Multi-Subs) / どうも、好きな人に惚れ薬を依頼された魔女です。 / Horemajo / 04
     eps=4 season=1 group=Kekkan res=1080 amb=- [] series=Doumo, Suki na Hito ni Horegusuri wo Irai sareta Majo desu
 [Kekkan] Kyouran Reijou Nia Liston - S01E03 (WebRip 1080p AV1 Multi-Subs) / 凶乱令嬢ニア・リストン / 03
@@ -5061,11 +5065,11 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
 [Skymoon-Raws][Anime Series 海賊王][1008][ViuTV][WEB-RIP][CHT][SRTx2][1080p][MKV]
     eps=1008 season=- group=Skymoon-Raws res=1080 amb=- [] series=Anime Series 海賊王
 [Sokudo] Kaijuu 8-gou | Kaiju No. 8 - S02 + OVA [1080p AV1][Dual Audio]
-    eps=- season=2 group=Sokudo res=1080 amb=8 [batch] series=Kaijuu 8-gou / Kaiju No 8 - S02 OVA
+    eps=- season=2 group=Sokudo res=1080 amb=8 [batch] series=Kaijuu 8-gou / Kaiju No 8 - S02
 [Sokudo] Mushoku Tensei Jobless Reincarnation S03 P1 v2 [1080p Dual Audio AV1] | Mushoku Tensei III: Isekai Ittara Honki Dasu, Dual-Audio, Multi-Subs, Batch)
     eps=- season=3 group=Sokudo res=1080 amb=- [batch] series=Mushoku Tensei Jobless Reincarnation S03 P1
 [Sokudo] The Seven Deadly Sins S01-S04+Movies [1080p BD/WEB AV1][dual audio]
-    eps=- season=- group=Sokudo res=1080 amb=- [batch] series=The Seven Deadly Sins S01-S04Movies
+    eps=- season=- group=Sokudo res=1080 amb=- [batch] series=The Seven Deadly Sins S01-S04
 [Soldado-Subs] Soar High! Isami (Tobe! Isami) - 08 (S01E08) (AMZN 1080p H264 E-AC3) [9DD5DBE5]
     eps=8 season=1 group=Soldado-Subs res=1080 amb=- [] series=Soar High! Isami
 [Some-Stuffs] Pocket Monsters (2023) 154 (1080p) [2FA35F60]
@@ -6037,7 +6041,7 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
 [WHP] Arknights Touin Kiro S02 v2 (BD 1920x816 AV1 DTS-HD FLAC) sub ita | Arknights: Perish in Frost
     eps=- season=2 group=WHP res=816 amb=- [batch] series=Arknights Touin Kiro S02
 [WIP] Hajime no Ippo - S1 + OVA and Specials - Boxer`s Fist, Champion Road, Kimura Tatsuya vs Mashiba Ryo [DVD]
-    eps=- season=1 group=WIP res=- amb=- [batch] series=Hajime no Ippo - S1 OVA and Specials - Boxer`s Fist, Champion Road, Kimura Tatsuya vs Mashiba Ryo
+    eps=- season=1 group=WIP res=- amb=- [batch] series=Hajime no Ippo - S1 - Boxer`s Fist, Champion Road, Kimura Tatsuya vs Mashiba Ryo
 [WIXOSS] Selector Ioth WIXOSS [Preview] [1080p YouTube]
     eps=- season=- group=WIXOSS res=1080 amb=- [extra] series=Selector Ioth WIXOSS
 [WZF]Demashitaa!_Powerpuff_Girls_Z_-_Capitulo_01~15[X264-AAC][784x576][Sub_Esp]

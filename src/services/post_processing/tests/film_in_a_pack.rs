@@ -1063,3 +1063,237 @@ async fn a_pack_of_the_series_alone_is_no_import_of_the_special() {
 
     assert_ne!(grab_state(&fx, fx.grab_id).await, "imported");
 }
+
+/// EMBER's pack (nyaa 1445583), whose file names leave the show out. The
+/// season's first episode ticked alone for the film (AniList 109190) is
+/// not the film, and what is on disk stays.
+#[tokio::test]
+async fn a_nameless_episode_ticked_for_a_film_replaces_nothing() {
+    use super::import_guards::{ScriptedClient, seeding};
+    use super::run_once::install_pool;
+    use crate::services::download_client::DownloadClient;
+
+    const PACK: &str = "[EMBER] Violet Evergarden (2018-2020) (Season 1 + OVA + Movies)";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let mut files = vec!["S01E01-'I Love You' and Auto Memory Dolls.mkv".to_string()];
+    files.extend((2..=13).map(|n| format!("S01E{n:02}.mkv")));
+    files.push("S01E14 [OVA].mkv".to_string());
+    let files = names(&files);
+    for (hash, is_batch) in [("namelessbatch", true), ("namelesssingle", false)] {
+        let fx = seed_import_fixture(hash, PACK, &[1], is_batch, &files).await;
+        let relations = vec![
+            relation(
+                21827,
+                "Violet Evergarden",
+                "Violet Evergarden",
+                "TV",
+                "PREQUEL",
+            ),
+            relation(
+                103047,
+                "Violet Evergarden Movie",
+                "Violet Evergarden: the Movie",
+                "MOVIE",
+                "SEQUEL",
+            ),
+        ];
+        become_entry(
+            &fx,
+            fx.series_id,
+            109190,
+            VIOLET_FILM,
+            "MOVIE",
+            1,
+            2019,
+            relations,
+        )
+        .await;
+        write_sources(&fx, &files);
+        let old = film_of_its_own(&fx, fx.series_id, FILM_RELEASE).await;
+        let client = std::sync::Arc::new(
+            ScriptedClient::new(vec![
+                seeding(hash, &fx.source_dir),
+                seeding("oldfilm", &fx.source_dir),
+            ])
+            .with_files(hash, &files)
+            .with_only_wanted(hash, &[0]),
+        );
+        install_pool(
+            &fx.state,
+            vec![(
+                1,
+                client.clone() as std::sync::Arc<dyn DownloadClient>,
+                true,
+            )],
+        )
+        .await;
+
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        crate::services::post_processing::run_once(&fx.state).await;
+        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
+
+        assert_eq!(videos_in(&fx, VIOLET_FILM_DIR), [OLD_BODY], "{hash}");
+        assert_eq!(client.deleted(), Vec::<String>::new(), "{hash}");
+        assert_eq!(grab_state(&fx, old).await, "imported", "{hash}");
+        assert_ne!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+    }
+}
+
+/// Move mode with Remove Completed on: a whole import leaves the client
+/// with its data at once.
+async fn removes_what_it_imports(fx: &ImportFixture) {
+    sqlx::query("UPDATE download_clients SET remove_completed = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE config SET post_processing_mode = 'move' WHERE id = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+}
+
+/// `[neoHEVC] Tamayura: More Aggressive [Season 2 + OVA]` (nyaa 1258676)
+/// grabbed for the special (AniList 20579), whose file is numbered
+/// `S02E08.5`. The series' episodes land, nothing can say the special is
+/// that file, and the download that holds its only copy stays.
+#[tokio::test]
+async fn a_picked_special_that_cant_be_read_is_not_deleted_with_the_pack() {
+    const RELEASE: &str =
+        "[neoHEVC] Tamayura: More Aggressive [Season 2 + OVA] [BD 1080p x265 HEVC AAC]";
+    const ROOT: &str = "[neoHEVC] Tamayura More Aggressive [Season 2] [BD 1080p x265 HEVC AAC]";
+    const SPECIAL: &str = "Tamayura: More Aggressive - Ichinichi dake no Shuugakuryokou, Nanode";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings =
+        placed_on_tvdb(&[(15731, 195571, 2, Some(0)), (20579, 195571, 0, Some(5))]).await;
+    let mut files = vec![format!(
+        "{ROOT}/OVA - Episode 8.5/Tamayura More Aggressive - S02E08.5.mkv"
+    )];
+    files.extend((1..=12).map(|n| format!("{ROOT}/Tamayura More Aggressive - S02E{n:02}.mkv")));
+    let files = names(&files);
+    let fx = seed_import_fixture("tamayura", RELEASE, &[1], true, &files).await;
+    let mut season = relation(15731, "Tamayura: More Aggressive", "", "TV", "PARENT");
+    season.episodes = Some(12);
+    become_entry(
+        &fx,
+        fx.series_id,
+        20579,
+        (SPECIAL, SPECIAL),
+        "OVA",
+        1,
+        2014,
+        vec![season],
+    )
+    .await;
+    write_sources(&fx, &files);
+    removes_what_it_imports(&fx).await;
+
+    let deleted = import(&fx, "tamayura", &files).await;
+
+    let mut landed = videos_in(&fx, "Tamayura_ More Aggressive");
+    landed.sort();
+    assert_eq!(landed, files[1..]);
+    assert_eq!(
+        videos_in(&fx, &SPECIAL.replace(':', "")),
+        Vec::<String>::new()
+    );
+    assert!(fx.source_dir.join(files[0]).is_file());
+    assert_eq!(deleted, Vec::<String>::new());
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_eq!(mode.as_deref(), Some("partial"));
+}
+
+/// The picked special landed, and one more file has no number. It may be
+/// another special, so the client keeps the pack unless the file's name or
+/// folder calls it an extra.
+#[tokio::test]
+async fn another_file_that_cant_be_read_keeps_the_pack_unless_it_is_an_extra() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = ippo_is_a_first_season().await;
+    for (hash, beside, is_kept) in [
+        (
+            "ipposecond",
+            "[Group] Hajime no Ippo - Kimura vs Mashiba [1080p].mkv",
+            true,
+        ),
+        (
+            "ippolabel",
+            "[Group] Hajime no Ippo - The Fighting! - NCOP [1080p].mkv",
+            false,
+        ),
+        (
+            "ippofolder",
+            "Extras/[Group] Hajime no Ippo - Staff Talk [1080p].mkv",
+            false,
+        ),
+    ] {
+        let mut files = numbered_through();
+        files[75] = beside.to_string();
+        let files = names(&files);
+        let release = "[Group] Hajime no Ippo - The Fighting! + Champion Road [1080p]";
+        let fx = special_grab(hash, release, (264, CHAMPION_ROAD), "PREQUEL", &files).await;
+        removes_what_it_imports(&fx).await;
+
+        let deleted = import(&fx, hash, &files).await;
+
+        assert_eq!(videos_in(&fx, IPPO_DIR).len(), 75, "{hash}");
+        let own = CHAMPION_ROAD.1.replace(':', "");
+        assert_eq!(videos_in(&fx, &own), [files[76]], "{hash}");
+        assert!(fx.source_dir.join(beside).is_file(), "{hash}");
+        let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+        let expected = if is_kept { "partial" } else { "move" };
+        assert_eq!(mode.as_deref(), Some(expected), "{hash}");
+        assert_eq!(deleted.is_empty(), is_kept, "{hash}: {deleted:?}");
+    }
+}
+
+/// Picked for the second season, the pack fills only the first: the
+/// season's own file has no number. It is no extra then, and the download
+/// that holds it stays, also for a series with numbered episodes.
+#[tokio::test]
+async fn a_pack_that_fills_only_the_series_it_brings_along_is_kept() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const SEQUEL: (&str, &str) = (
+        "Hajime no Ippo: New Challenger",
+        "Hajime no Ippo: New Challenger",
+    );
+    let files = [
+        "[Group] Hajime no Ippo - The Fighting! - 01 [1080p].mkv",
+        "[Group] Hajime no Ippo - The Fighting! - 02 [1080p].mkv",
+        "[Group] Hajime no Ippo - New Challenger [1080p].mkv",
+    ];
+    let release = "[Group] Hajime no Ippo - The Fighting! + New Challenger [1080p]";
+    let fx = seed_import_fixture("ipposequel", release, &[1], true, &files).await;
+    let first = relation(263, IPPO.0, IPPO.1, "TV", "PREQUEL");
+    become_entry(&fx, fx.series_id, 5258, SEQUEL, "TV", 26, 2009, vec![first]).await;
+    let first = crate::test_support::seed_series(&fx.db, 263, IPPO.1).await;
+    sqlx::query("UPDATE series SET folder_name = ?, format = 'TV', episodes = 75 WHERE id = ?")
+        .bind(IPPO_DIR)
+        .bind(first)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    grabbed_torrents::record_grab_series_routes(
+        &fx.db,
+        &[grabbed_torrents::GrabSeriesRoute {
+            grab_id: fx.grab_id,
+            series_id: first,
+            file_indices: vec![0, 1],
+            episode_numbers: vec![1, 2],
+            matched_subtitle: String::new(),
+            episode_offset: 0,
+        }],
+    )
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+    removes_what_it_imports(&fx).await;
+
+    let deleted = import(&fx, "ipposequel", &files).await;
+
+    assert_eq!(videos_in(&fx, IPPO_DIR).len(), 2);
+    assert!(fx.source_dir.join(files[2]).is_file());
+    let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_eq!(mode.as_deref(), Some("partial"));
+    assert_eq!(deleted, Vec::<String>::new());
+}

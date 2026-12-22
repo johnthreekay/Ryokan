@@ -9,7 +9,9 @@
 //!
 //! The cancel flag is checked between files, never inside a copy (which
 //! would leave a partial file). One import runs at a time ([`IMPORT_LOCK`]):
-//! two would race on folder names and the post-processing lock.
+//! two would race on folder names and the post-processing lock. A series'
+//! files are placed under its folder gate (`library_import_into`), so no
+//! download is imported into it meanwhile.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -30,7 +32,8 @@ use crate::services::naming;
 use crate::services::notifications::script;
 use crate::services::recycle;
 use crate::services::{
-    library_link, logger, media, metadata_sync, nfo, plexmatch, post_processing, progress,
+    library_link, library_root, logger, media, metadata_sync, nfo, plexmatch, post_processing,
+    progress,
 };
 
 /// One import at a time (`try_lock`: a second confirm gets "already
@@ -317,6 +320,40 @@ async fn resolve_series_row(
     Ok((row, created))
 }
 
+/// Claim the series' folder for this import. Waits for a download being
+/// imported into it, which can take minutes, and says so. `None` when the
+/// import is stopped first.
+async fn claim_folder(
+    series_id: i64,
+    title: &str,
+    stopped: impl Fn() -> bool,
+) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    let claim = post_processing::library_import_into(series_id);
+    tokio::pin!(claim);
+    let mut said = false;
+    loop {
+        tokio::select! {
+            biased;
+            claimed = &mut claim => return Some(claimed),
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+        if stopped() {
+            return None;
+        }
+        if !said {
+            said = true;
+            progress::emit(
+                "import",
+                "info",
+                format!("Waiting for a download of {title} to be imported"),
+                None,
+                false,
+            )
+            .await;
+        }
+    }
+}
+
 /// A series phase 1 placed files in, carried to phase 2.
 struct Touched {
     row: series::Series,
@@ -352,14 +389,12 @@ pub async fn run_import(
     if media_root.is_empty() {
         return Err("media root is not set".to_string());
     }
-    // A missing root is an unmounted share. Only folders below it are the
-    // import's to create (as in post-processing's `media_root_is_there`).
-    if !tokio::fs::metadata(&media_root)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
+    // An unmounted share takes no import, and only folders below the root
+    // are the import's to create.
+    if !library_root::media_root_is_there(&state.db, &cfg).await {
         return Err(format!(
-            "the media root {media_root} is not there, check that the library is mounted"
+            "the media root is not there. {}",
+            library_root::describe_not_there(&cfg)
         ));
     }
     let mode = sess.mode.as_str();
@@ -375,8 +410,8 @@ pub async fn run_import(
     let mut sync_wanted = false;
     let mut future_seasons_roots: Vec<i64> = Vec::new();
 
-    // Folders owned by a series row: a same-named folder on disk is a
-    // merge target, not a collision. Grows as this run creates series.
+    // Folders owned by a series row, which no other series may be given.
+    // Grows as this run creates series.
     let mut owned_folders: HashSet<String> = series::get_all(&state.db)
         .await
         .unwrap_or_default()
@@ -422,6 +457,18 @@ pub async fn run_import(
         // be stale, and projecting from it would re-import what is there.
         let mut group = stored.clone();
         super::resolve_existing(&state.db, &mut group).await;
+        // The claim on the series' folder, held until this group is done.
+        let mut filing = None;
+        let existing = group.existing.as_ref().filter(|_| !group.skipped);
+        if let Some((id, title)) = existing.map(|e| (e.id, e.title.clone())) {
+            filing = claim_folder(id, &title, stopped).await;
+            if filing.is_none() {
+                report.cancelled = true;
+                break;
+            }
+            // Again, for what a download it waited for brought.
+            super::resolve_existing(&state.db, &mut group).await;
+        }
         let group = &group;
         let ctx = ProjectionContext {
             media_root: &media_root,
@@ -469,6 +516,13 @@ pub async fn run_import(
                     continue;
                 }
             };
+        if filing.is_none() {
+            filing = claim_folder(row.id, &row.title, stopped).await;
+            if filing.is_none() {
+                report.cancelled = true;
+                break;
+            }
+        }
         gr.series_id = Some(row.id);
         // User-facing text follows the title language, not `series.title`.
         let series_title = nfo::title_for_preference(&row, &cfg.title_language);
@@ -477,7 +531,7 @@ pub async fn run_import(
 
         // Folder: a created series keeps the upsert's name unless an
         // unowned folder of that name exists (the preview showed the
-        // suffixed name). A tracked series with no folder, or an unusable
+        // suffixed name, which no other series has either). A tracked series with no folder, or an unusable
         // one (`.` / `..` from an old row, which would put files in or
         // above the media root), gets one the same way.
         let usable = media::usable_folder_name(&row.folder_name);
@@ -605,7 +659,9 @@ pub async fn run_import(
                         continue;
                     }
                     let dest = specials_dir.join(&file.file_name);
-                    if dest.exists() && !post_processing::files_share_inode(&file.path, &dest) {
+                    if post_processing::name_is_taken(&dest)
+                        && !post_processing::files_share_inode(&file.path, &dest)
+                    {
                         gr.errors.push(format!(
                             "{}: a different file is already in the Specials folder, left alone",
                             file.rel_path
@@ -697,6 +753,7 @@ pub async fn run_import(
                     first: ep,
                     last,
                     special: false,
+                    marked_season: None,
                 }
                 .label();
                 let old = post_processing::files_to_retire(
@@ -718,6 +775,29 @@ pub async fn run_import(
                         "{}: the file on disk holds {}, more than this file; left alone",
                         file.rel_path,
                         wider.span().label()
+                    ));
+                    report.files_failed += 1;
+                    done_files += 1;
+                    continue;
+                }
+                // The review judged this file against the qualities on
+                // record. One the library has no quality for yet was not
+                // among them.
+                let judged = |n: i32| {
+                    group
+                        .existing
+                        .as_ref()
+                        .and_then(|e| e.tags.get(&n))
+                        .is_some_and(|t| t.state == "completed")
+                };
+                if let Some(unjudged) = old
+                    .iter()
+                    .find(|f| !(f.episode_number..=f.episode_last).all(judged))
+                {
+                    gr.errors.push(format!(
+                        "{}: the library's file for {} has no quality on record yet, left alone",
+                        file.rel_path,
+                        unjudged.span().label()
                     ));
                     report.files_failed += 1;
                     done_files += 1;
@@ -777,7 +857,7 @@ pub async fn run_import(
             // swap would unlink it outside the recycle bin). The same inode
             // is a re-import and passes to `do_file_op`'s no-op, and a file
             // the Replace retires is gone by the swap.
-            if dest.exists()
+            if post_processing::name_is_taken(&dest)
                 && !post_processing::files_share_inode(&file.path, &dest)
                 && !old_files
                     .iter()
@@ -1538,6 +1618,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_import_into_an_unmounted_librarys_folder_is_refused() {
+        // The share is away and an empty folder is in its place. A folder
+        // made in it would also pass for the library from then on.
+        let f = fixture("hardlink", false).await;
+        let other = seed_series(&f.state.db, 7001, "Frieren").await;
+        let folder = f.media.join("Frieren");
+        fs::create_dir_all(&folder).unwrap();
+        let name = "Frieren - S01E01.mkv";
+        fs::write(folder.join(name), b"video").unwrap();
+        let class = source::classify_release_sync(name, None);
+        episode_tags::record_grab(&f.state.db, other, 1, &class, name, "", 5, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&f.state.db, other, &[1])
+            .await
+            .unwrap();
+        episode_tags::mark_grab_history_completed(&f.state.db, other, 1, name, 5)
+            .await
+            .unwrap();
+        fs::rename(&f.media, f.media.with_extension("nas")).unwrap();
+        fs::create_dir(&f.media).unwrap();
+
+        let id = ready_session(
+            &f.state,
+            &f.src,
+            ImportMode::Hardlink,
+            vec![group(
+                vec![candidate(
+                    &f.src,
+                    "Show/[G] Show - 01 [BD 1080p].mkv",
+                    Some(1),
+                )],
+                entry(100, "Show"),
+            )],
+        );
+        let error = run_import(f.state.clone(), id, OPTS).await.unwrap_err();
+        assert!(
+            error.contains("Check that the library is mounted"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(&f.media).unwrap().count(), 0);
+        let cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
+        assert!(!library_root::media_root_is_there(&f.state.db, &cfg).await);
+    }
+
+    #[tokio::test]
     async fn anilist_entries_sharing_a_mal_id_import_as_two_series() {
         // AniList splits Steel Ball Run into 1st STAGE and 2nd - 3rd STAGE,
         // both MAL 61469. Each group must get its own series, not merge
@@ -2034,6 +2160,33 @@ mod tests {
         assert_eq!(tags[&2].quality_tag, "BD-1080p");
     }
 
+    /// The scan reads both files as episode 2, and the second is episode 23,
+    /// "The Origin of Blind Obedience: 2".
+    #[tokio::test]
+    async fn a_replace_leaves_a_file_with_an_earlier_number() {
+        const SHOW: (i64, &str) = (113415, "Jujutsu Kaisen");
+        const OLD: &str = "Jujutsu Kaisen - 02 [480p].mkv";
+        const OTHER: &str = "Jujutsu Kaisen - 23 The Origin of Blind Obedience - 2.mkv";
+        let f = fixture("hardlink", false).await;
+        let (_, folder) = library_from_before(&f, SHOW, 2, &[OLD, OTHER]).await;
+
+        let report = import_one(
+            &f,
+            SHOW,
+            2,
+            "JJK/[Group] Jujutsu Kaisen - 02 [BD 1080p].mkv",
+        )
+        .await;
+
+        assert_eq!(
+            (report.files_replaced, report.files_failed),
+            (1, 0),
+            "{report:?}"
+        );
+        assert!(!folder.join(OLD).exists());
+        assert!(folder.join(OTHER).exists(), "episode 23 was deleted");
+    }
+
     /// A franchise in one folder, as its pack ships: the Picture Dramas
     /// and the sequel's episode 1 are not the first season's.
     #[tokio::test]
@@ -2278,6 +2431,59 @@ mod tests {
         assert!(named.exists(), "the file the link names was deleted");
     }
 
+    /// Two seasons kept in the second one's folder. The first season's
+    /// episode 2 has the same number, and every word of its name is in the
+    /// second's.
+    #[tokio::test]
+    async fn a_replace_in_a_sequels_folder_leaves_the_first_seasons_episode() {
+        use crate::services::anibridge;
+        use crate::test_support::YOUJO_SENKI_2;
+        const OLD: &str = "Season 01/[Erai-raws] Youjo Senki II - 02 [480p].mkv";
+        const FIRST_SEASON: [&str; 4] = [
+            "[HorribleSubs] Youjo Senki - 02 [1080p].mkv",
+            // Episode 5 to a scan that knows no series, 2 by its name.
+            "Youjo Senki - Episode 02 - Prologue - 5.mkv",
+            "[Judas] Youjo Senki - S01E02.mkv",
+            "Season 01/Saga of Tanya the Evil - S01E02.mkv",
+        ];
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(YOUJO_SENKI_2.anilist_id, 1, 2, Some(0))])
+            .await;
+        let f = fixture("hardlink", false).await;
+        let sid = crate::test_support::seed_sequel(&f.state.db, &YOUJO_SENKI_2).await;
+        let row = series::get_by_id(&f.state.db, sid).await.unwrap().unwrap();
+        let folder = f.media.join(&row.folder_name);
+        touch(&folder.join(OLD));
+        for name in FIRST_SEASON {
+            touch(&folder.join(name));
+        }
+        let class = source::classify_release_sync(OLD, None);
+        episode_tags::record_grab(&f.state.db, sid, 2, &class, OLD, "", 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[2])
+            .await
+            .unwrap();
+
+        let report = import_one(
+            &f,
+            (YOUJO_SENKI_2.anilist_id, YOUJO_SENKI_2.english),
+            2,
+            "Youjo Senki S2/[SubsPlease] Youjo Senki S2 - 02 (1080p).mkv",
+        )
+        .await;
+
+        assert_eq!(
+            (report.files_replaced, report.files_failed),
+            (1, 0),
+            "{report:?}"
+        );
+        assert!(!folder.join(OLD).exists(), "the season's old file is gone");
+        for name in FIRST_SEASON {
+            assert!(folder.join(name).exists(), "{name} was deleted");
+        }
+    }
+
     #[tokio::test]
     async fn a_replaced_grabs_release_does_not_tag_the_file_that_replaced_it() {
         // Episode 1 came from a DVD grab; the import replaces it with a BD
@@ -2452,6 +2658,215 @@ mod tests {
             !f.media.join("Show/Season 01").exists(),
             "the stranger's folder is untouched"
         );
+    }
+
+    /// Dororo (2019) and Dororo (1969), both "Dororo" in English.
+    fn the_two_dororos() -> (AnimeEntry, AnimeEntry) {
+        let of = |id: i64, romaji: &str, year: i32| {
+            let mut e = entry(id, "Dororo");
+            e.title_romaji = romaji.into();
+            e.season_year = Some(year);
+            e
+        };
+        (
+            of(101347, "Dororo", 2019),
+            of(5760, "Dororo to Hyakkimaru", 1969),
+        )
+    }
+
+    /// The folder each of the two has, and the episodes the scan reads in
+    /// it.
+    async fn dororo_folders(f: &Fixture) -> Vec<(String, Vec<i32>)> {
+        let root = f.media.to_string_lossy().into_owned();
+        let mut out = Vec::new();
+        for id in [101347, 5760] {
+            let row = series::get_by_anilist_id(&f.state.db, id)
+                .await
+                .unwrap()
+                .unwrap();
+            let episodes = media::scan_series_folder(&root, &row.folder_name)
+                .await
+                .iter()
+                .map(|f| f.episode_number)
+                .collect();
+            out.push((row.folder_name, episodes));
+        }
+        out
+    }
+
+    /// A stranger's `Dororo` in the media root pushes the first of the two
+    /// to `Dororo (2)`, which is then the first one's and not the second's.
+    #[tokio::test]
+    async fn two_same_titled_series_beside_a_stranger_folder_get_one_each() {
+        let f = fixture("copy", false).await;
+        touch(&f.media.join("Dororo/stranger.txt"));
+        let (new, old) = the_two_dororos();
+        let g1 = group(
+            vec![candidate(&f.src, "Dororo (2019)/Dororo - 01.mkv", Some(1))],
+            new,
+        );
+        let g2 = group(
+            vec![candidate(&f.src, "Dororo (1969)/Dororo - 02.mkv", Some(2))],
+            old,
+        );
+        let id = ready_session(&f.state, &f.src, ImportMode::Copy, vec![g1, g2]);
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(report.files_written, 2, "{report:?}");
+        assert_eq!(
+            dororo_folders(&f).await,
+            vec![
+                ("Dororo (2)".to_string(), vec![1]),
+                ("Dororo (3)".to_string(), vec![2]),
+            ]
+        );
+        let left: Vec<_> = fs::read_dir(f.media.join("Dororo"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, vec!["stranger.txt"]);
+    }
+
+    /// The same two in imports of their own, another day.
+    #[tokio::test]
+    async fn a_later_import_does_not_take_a_same_titled_series_folder() {
+        let f = fixture("copy", false).await;
+        touch(&f.media.join("Dororo/stranger.txt"));
+        let (new, old) = the_two_dororos();
+        for (rel, episode, entry) in [
+            ("Dororo/Dororo - 01 [BD 1080p].mkv", 1, new),
+            ("Dororo to Hyakkimaru/Dororo to Hyakkimaru - 02.mkv", 2, old),
+        ] {
+            let g = group(vec![candidate(&f.src, rel, Some(episode))], entry);
+            let id = ready_session(&f.state, &f.src, ImportMode::Copy, vec![g]);
+            run_import(f.state.clone(), id, OPTS).await.unwrap();
+        }
+        assert_eq!(
+            dororo_folders(&f).await,
+            vec![
+                ("Dororo (2)".to_string(), vec![1]),
+                ("Dororo (3)".to_string(), vec![2]),
+            ]
+        );
+    }
+
+    /// Bleach with episodes 14 and 15 as a file each, and a file holding
+    /// both to import. `tagged` are the releases on record.
+    async fn import_a_double_over(
+        tagged: &[(i32, &str)],
+        on_disk: [&str; 2],
+    ) -> (Fixture, ImportReport, Vec<bool>) {
+        let f = fixture("hardlink", true).await;
+        let sid = seed_series(&f.state.db, 269, "Bleach").await;
+        let season = f.media.join("Bleach/Season 01");
+        for name in on_disk {
+            touch(&season.join(name));
+        }
+        for (ep, release) in tagged {
+            let class = source::classify_release_sync(release, None);
+            episode_tags::record_grab(&f.state.db, sid, *ep, &class, release, "", 1, false)
+                .await
+                .unwrap();
+            episode_tags::mark_completed(&f.state.db, sid, &[*ep])
+                .await
+                .unwrap();
+        }
+        let mut file = candidate(
+            &f.src,
+            "Bleach/[Group] Bleach - 014-015 [WEB 720p].mkv",
+            Some(14),
+        );
+        file.episode_count = 2;
+        let mut g = group(vec![file], entry(269, "Bleach"));
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        let kept = on_disk.map(|name| season.join(name).exists()).to_vec();
+        (f, report, kept)
+    }
+
+    const BLEACH_14_DVD: &str = "[Group] Bleach - 014 [DVD 480p].mkv";
+    const BLEACH_15_DVD: &str = "[Group] Bleach - 015 [DVD 480p].mkv";
+    const BLEACH_15_REMUX: &str = "[Group] Bleach - 015 [BD 1080p Remux].mkv";
+
+    /// The file of two beats the first episode's DVD and not the second's
+    /// Remux, so neither goes.
+    #[tokio::test]
+    async fn a_double_does_not_replace_a_better_second_episode() {
+        let (_f, report, kept) = import_a_double_over(
+            &[(14, BLEACH_14_DVD), (15, BLEACH_15_REMUX)],
+            [BLEACH_14_DVD, BLEACH_15_REMUX],
+        )
+        .await;
+        assert_eq!(kept, vec![true, true], "{report:?}");
+        assert_eq!(
+            (report.files_replaced, report.files_written),
+            (0, 0),
+            "{report:?}"
+        );
+
+        let (_f, report, kept) = import_a_double_over(
+            &[(14, BLEACH_14_DVD), (15, BLEACH_15_DVD)],
+            [BLEACH_14_DVD, BLEACH_15_DVD],
+        )
+        .await;
+        assert_eq!(kept, vec![false, false], "{report:?}");
+        assert_eq!(report.files_replaced, 1, "{report:?}");
+    }
+
+    /// The second episode's file is in the library with nothing on record
+    /// for it (put there by hand since the last scan), so nobody compared
+    /// it with the new one.
+    #[tokio::test]
+    async fn a_double_does_not_replace_a_file_with_no_quality_on_record() {
+        let (_f, report, kept) =
+            import_a_double_over(&[(14, BLEACH_14_DVD)], [BLEACH_14_DVD, BLEACH_15_REMUX]).await;
+        assert_eq!(kept, vec![true, true], "{report:?}");
+        assert_eq!(report.files_failed, 1, "{report:?}");
+        assert!(
+            report.groups[0].errors[0].contains("no quality on record"),
+            "{:?}",
+            report.groups[0].errors
+        );
+    }
+
+    /// A library link whose target is offline still has its name: neither a
+    /// special nor an episode is put in its place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_import_does_not_replace_a_link_whose_target_is_offline() {
+        for mode in [ImportMode::Hardlink, ImportMode::Copy, ImportMode::Move] {
+            let f = fixture("hardlink", false).await;
+            let sid = seed_series(&f.state.db, 100, "Show").await;
+            sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+                .bind(sid)
+                .execute(&f.state.db)
+                .await
+                .unwrap();
+            let special = "[G] Show - OVA 01 [BD 1080p].mkv";
+            let episode = "[G] Show - 01 [BD 1080p].mkv";
+            let links = [
+                f.media.join("Show/Specials").join(special),
+                f.media.join("Show/Season 01").join(episode),
+            ];
+            for link in &links {
+                fs::create_dir_all(link.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink("/mnt/offline-drive/video.mkv", link).unwrap();
+            }
+            let mut ova = candidate(&f.src, &format!("Show/{special}"), Some(1));
+            ova.special = true;
+            let first = candidate(&f.src, &format!("Show/{episode}"), Some(1));
+            let g = group(vec![ova, first], entry(100, "Show"));
+            let id = ready_session(&f.state, &f.src, mode, vec![g]);
+            let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+            assert_eq!(report.files_written, 0, "{mode:?}: {report:?}");
+            for link in &links {
+                assert!(link.is_symlink(), "{mode:?}: {}", link.display());
+            }
+            for name in [special, episode] {
+                assert!(f.src.join("Show").join(name).exists(), "{mode:?}: {name}");
+            }
+        }
     }
 
     #[tokio::test]

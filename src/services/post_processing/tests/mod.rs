@@ -7,6 +7,7 @@ mod batch_import_live;
 mod batch_preflight;
 mod classify_scan;
 mod client_cleanup;
+mod cut_short;
 mod ended_grab_rows;
 mod file_ops;
 mod filenames;
@@ -16,16 +17,23 @@ mod grab_claims_episode;
 mod hashless;
 mod import_guards;
 mod import_places;
+mod library_import_at_once;
 mod library_names;
 #[cfg(unix)]
 mod library_refuses;
 #[cfg(unix)]
+mod library_use;
+#[cfg(unix)]
 mod linked_library;
 mod lone_video;
 mod media_server_files;
+mod name_taken;
 mod owed_narrowing;
 mod own_season;
+mod pack_corpus;
+mod pack_names;
 mod pack_subtitles;
+mod retire_waits;
 mod run_once;
 mod sabnzbd_failures;
 mod sabnzbd_output;
@@ -33,6 +41,8 @@ mod script_at_work;
 mod seed_rules;
 mod tvdb_tags;
 mod unstamped;
+#[cfg(unix)]
+mod unusable_files;
 mod walk_video_files;
 
 /// Serializes every test that takes the production `POST_PROC_LOCK`,

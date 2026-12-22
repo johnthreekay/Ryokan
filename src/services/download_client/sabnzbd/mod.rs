@@ -1522,6 +1522,38 @@ mod tests {
         }
     }
 
+    /// A title that is a file name gives the job folder and the one file
+    /// in it the same name. The folder is the job's, never the file.
+    #[test]
+    fn canonical_job_path_of_a_title_that_is_a_file_name_is_its_folder() {
+        for title in [
+            "[Group] Show Title - 02 (1080p) [A0B0C00B].mkv",
+            "[Group] Show Title - 02 (1080p) [A0B0C00B].MP4",
+        ] {
+            let folder = format!("/downloads/complete/ryokan/{title}");
+            let second = format!("{folder}.1");
+            for folder in [folder, second] {
+                assert_eq!(
+                    canonical_job_path(&format!("{folder}/{title}"), title),
+                    folder
+                );
+                assert_eq!(
+                    canonical_job_path(&format!("{folder}/a1b2c3.mkv"), title),
+                    folder
+                );
+                // Several files: SABnzbd gives the folder itself.
+                assert_eq!(canonical_job_path(&folder, title), folder);
+            }
+        }
+    }
+
+    /// Without a video extension the last part is a folder.
+    #[test]
+    fn canonical_job_path_keeps_a_title_named_folder_inside_the_job_folder() {
+        let storage = "/downloads/complete/MyJob.S01/MyJob.S01";
+        assert_eq!(canonical_job_path(storage, "MyJob.S01"), storage);
+    }
+
     #[test]
     fn canonical_job_path_handles_empty_inputs() {
         assert_eq!(canonical_job_path("", "MyJob"), "");

@@ -154,6 +154,122 @@ async fn a_missing_media_root_never_fails_what_waits_for_it() {
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
 }
 
+/// "Show Title" with episodes 1 and 2 in the library and on record, and a
+/// finished download of episode 3. The media root is a folder that can be
+/// moved away. Returns it and the season folder.
+async fn library_with_a_waiting_download(
+    label: &str,
+) -> (ImportFixture, std::path::PathBuf, std::path::PathBuf) {
+    use crate::models::{episode_tags, grabbed_torrents};
+
+    let files = ["[G] Show Title - 03.mkv"];
+    let fx = seed_import_fixture(label, "[G] Show Title - 03", &[3], false, &files).await;
+    write_sources(&fx, &files);
+    let root = fx.media_root.path().join("nas").join("anime");
+    let season = root.join("Show Title").join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    set_media_root(&fx, &root).await;
+    for episode in [1, 2] {
+        let release = format!("[G] Show Title - {episode:02}");
+        let name = format!("Show Title - S01E{episode:02}.mkv");
+        std::fs::write(season.join(&name), OLD_BODY).unwrap();
+        let size = OLD_BODY.len() as i64;
+        let class = crate::services::source::classify_release_sync(&release, None);
+        let grab =
+            grabbed_torrents::record_grab(&fx.db, &name, &release, fx.series_id, &[episode], false)
+                .await
+                .unwrap()
+                .unwrap();
+        grabbed_torrents::mark_imported(&fx.db, grab).await.unwrap();
+        episode_tags::record_grab(
+            &fx.db,
+            fx.series_id,
+            episode,
+            &class,
+            &release,
+            "",
+            size,
+            false,
+        )
+        .await
+        .unwrap();
+        episode_tags::mark_completed(&fx.db, fx.series_id, &[episode])
+            .await
+            .unwrap();
+        episode_tags::mark_grab_history_completed(&fx.db, fx.series_id, episode, &name, size)
+            .await
+            .unwrap();
+    }
+    (fx, root, season)
+}
+
+/// An unmounted share that leaves an empty folder where the media root was:
+/// the import waits rather than landing there, and the classify scan does
+/// not take the episodes on record for gone.
+#[tokio::test]
+async fn an_empty_folder_in_the_librarys_place_takes_no_import() {
+    use crate::models::episode_tags;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, root, season) = library_with_a_waiting_download("rootempty").await;
+    let away = root.with_extension("nas");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    post_processing::run_once(&fx.state).await;
+    post_processing::scan_series_for_unclassified(&fx.state, fx.series_id).await;
+
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        0,
+        "the import wrote under the mount point"
+    );
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    for episode in [1, 2] {
+        assert!(
+            episode_tags::is_completed(&fx.db, fx.series_id, episode).await,
+            "episode {episode} was written off"
+        );
+    }
+
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(season.join("Show Title - S01E03.mkv").is_file());
+}
+
+/// A library started over on a new, empty disk. The media root is set to a
+/// path that does not exist and back, as the log says to, and an import pass
+/// runs between the two saves: what waits for the library goes on waiting,
+/// then lands in it.
+#[tokio::test]
+async fn a_download_waits_out_a_media_root_that_is_set_again() {
+    use crate::models::config;
+    use crate::services::library_root::describe_not_there;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, root, season) = library_with_a_waiting_download("rootsetagain").await;
+    std::fs::rename(&root, root.with_extension("old")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+
+    let mut cfg = config::get_config(&fx.db).await.unwrap().unwrap();
+    let says = describe_not_there(&cfg);
+    assert!(says.contains("doesn't exist, such as /none,"), "{says}");
+    cfg.media_root = "/none".to_string();
+    config::save_config(&fx.db, &cfg).await.unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+
+    cfg.media_root = root.to_string_lossy().into_owned();
+    config::save_config(&fx.db, &cfg).await.unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(season.join("Show Title - S01E03.mkv").is_file());
+}
+
 /// The root is looked for before each file. A share that drops mid-pack is
 /// not made again on the local disk. Here the root goes away once the
 /// first file has landed.
@@ -1859,4 +1975,128 @@ async fn a_volume_packs_mini_anime_folder_never_replaces_earlier_episodes() {
         "the mini-anime shorts replaced the real episodes 9 and 10: {:?}",
         landed(&fx)
     );
+}
+
+/// A template the settings page accepts, whose names the scan reads as
+/// episode 8 for this show, and the show set up with it.
+const YEAR_TEMPLATE: &str = "{series.title} ({series.year}) {episode.number:00}{ext}";
+const TEAM_08: &str = "Kidou Senshi Gundam: Dai 08 MS Shoutai";
+
+async fn seed_team_08(hash: &str, episode: i32) -> ImportFixture {
+    use crate::services::naming::{TemplateKind, validate};
+
+    validate(TemplateKind::EpisodeFile, YEAR_TEMPLATE).expect("the template is accepted");
+    let title = format!("[New] {TEAM_08} - {episode:02} (1080p)");
+    let file = format!("{title}.mkv");
+    let fx = seed_import_fixture(hash, &title, &[episode], false, &[&file]).await;
+    sqlx::query(
+        "UPDATE series SET title = ?1, title_romaji = ?1, season_year = 1996, episodes = 12 \
+         WHERE id = ?2",
+    )
+    .bind(TEAM_08)
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE config SET episode_file_format = ? WHERE id = 1")
+        .bind(YEAR_TEMPLATE)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &[&file]);
+    fx
+}
+
+/// The series folder's files by the episode the scan reads each as.
+async fn episodes_on_disk(fx: &ImportFixture) -> Vec<(i32, String)> {
+    let root = fx.media_root.path().to_string_lossy().into_owned();
+    let mut found: Vec<(i32, String)> =
+        crate::services::media::scan_series_folder(&root, "Show Title")
+            .await
+            .into_iter()
+            .map(|f| (f.episode_number, f.filename))
+            .collect();
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn an_import_is_read_back_as_its_episode_whatever_number_the_title_has() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_team_08("team08e3", 3).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let on_disk = episodes_on_disk(&fx).await;
+    assert_eq!(on_disk.len(), 1, "{on_disk:?}");
+    assert_eq!(on_disk[0].0, 3, "{on_disk:?}");
+}
+
+/// The names the template gave this show's files before, each read as
+/// episode 8. Importing episode 8 takes none of them for an old copy.
+#[tokio::test]
+async fn an_import_keeps_other_episodes_whose_names_read_as_its_own() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_team_08("team08e8", 8).await;
+    let earlier: Vec<std::path::PathBuf> = (1..=7)
+        .map(|n| {
+            let name = format!("Kidou Senshi Gundam_ Dai 08 MS Shoutai (1996) {n:02}.mkv");
+            write_in_series(&fx, &format!("Season 01/{name}"))
+        })
+        .collect();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    for path in &earlier {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap_or_default(),
+            OLD_BODY,
+            "{}",
+            path.display()
+        );
+    }
+    let on_disk = episodes_on_disk(&fx).await;
+    assert_eq!(on_disk.len(), 8, "{on_disk:?}");
+}
+
+/// A library can keep its files as links to another drive. While that
+/// drive is offline the link still has the special's name, and a new
+/// special does not take its place.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_special_does_not_replace_a_link_whose_target_is_offline() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (i, mode) in ["hardlink", "copy", "move"].into_iter().enumerate() {
+        let file = "[Group] Show Title - OVA 01 (1080p).mkv";
+        let title = "[Group] Show Title - OVA 01 (1080p)";
+        let hash = format!("offlinespecial{i}");
+        let fx = seed_import_fixture(&hash, title, &[3], false, &[file]).await;
+        sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+            .bind(fx.series_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE config SET post_processing_mode = ? WHERE id = 1")
+            .bind(mode)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        write_sources(&fx, &[file]);
+        let specials = series_dir(&fx).join(post_processing::SPECIALS_FOLDER);
+        std::fs::create_dir_all(&specials).unwrap();
+        let link = specials.join("Show Title - S00E01.mkv");
+        let offline = std::path::Path::new("/mnt/offline-drive/Show Title - S00E01.mkv");
+        std::os::unix::fs::symlink(offline, &link).unwrap();
+
+        let deleted = run_recording_deletes(&fx, &hash, &[file]).await;
+
+        assert_eq!(std::fs::read_link(&link).unwrap(), offline, "{mode}");
+        assert_eq!(std::fs::read_dir(&specials).unwrap().count(), 1, "{mode}");
+        let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+        assert_eq!(state, "failed", "{mode}: {reason}");
+        assert_eq!(deleted, Vec::<String>::new(), "{mode}");
+        assert!(fx.source_dir.join(file).exists(), "{mode}");
+    }
 }

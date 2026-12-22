@@ -869,6 +869,34 @@ async fn the_series_list_lifts_the_global_block_for_its_groups() {
     assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
 }
 
+#[tokio::test]
+async fn a_pushed_dub_is_skipped_only_when_subs_are_preferred() {
+    let dub = push("[GroupA] Test Show - 04 [English Dub] [1080p]", 'a');
+    let (app, db, seen) = watched_app(Answer::Accept).await;
+    let (status, body) = post_payload(app.clone(), &dub).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(
+        body.contains("Dub without the original audio"),
+        "body: {body}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(grab_rows(&db).await.is_empty());
+
+    // Dual audio has the original too.
+    let dual = push("[GroupA] Test Show - 04 [Dual Audio] [1080p]", 'b');
+    let (_, body) = post_payload(app, &dual).await;
+    assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
+
+    let (app, db, _) = watched_app(Answer::Accept).await;
+    sqlx::query("UPDATE config SET prefer_subs = 0 WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (_, body) = post_payload(app, &dub).await;
+    assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
+}
+
 // ── A push is judged as RSS judges a feed item ──
 //
 // Monitoring, the file on disk and what is downloading all count, and a
@@ -1635,4 +1663,67 @@ async fn a_push_for_a_series_that_has_not_aired_is_skipped() {
     .await;
     assert!(!body.contains("skipped"), "{body}");
     assert_eq!(adds(&count), 1);
+}
+
+#[tokio::test]
+async fn a_push_tagged_season_zero_is_a_films_and_no_episode_of_an_ona_series() {
+    let (state, id, count) = pushed_app(
+        "Guimi Zhi Zhu: Xiaochou Pian",
+        "Lord of Mysteries",
+        13,
+        "FINISHED",
+    )
+    .await;
+    let shape = async |format: &str, episodes: i32| {
+        sqlx::query("UPDATE series SET format = ?, episodes = ? WHERE id = ?")
+            .bind(format)
+            .bind(episodes)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    };
+    let special = "Lord of Mysteries S00E01 Lord of Mysteries Special City of Silver 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)";
+    let pack = "Lord of Mysteries S00E18-E20 1440p CR WEB-DL H.264 E-AC-3 [MoodiSubs]";
+    for format in ["ONA", "OVA"] {
+        shape(format, 13).await;
+        for title in [special, pack] {
+            let (status, body) =
+                post_payload(autobrr_webhook_router(state.clone()), &push(title, 'a')).await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            assert!(body.contains("skipped"), "{format} {title}: {body}");
+        }
+    }
+    assert_eq!(adds(&count), 0);
+    assert!(grab_rows(&state.db).await.is_empty());
+
+    // The series' own episode is taken, and so is a film's `S00E01`.
+    shape("ONA", 13).await;
+    let (_, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "Lord of Mysteries S01E02 1080p CR WEB-DL AAC2.0 H.264-VARYG",
+            'b',
+        ),
+    )
+    .await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    sqlx::query(
+        "UPDATE series SET title = 'Mirai no Mirai', title_romaji = 'Mirai no Mirai', title_english = 'Mirai' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    shape("MOVIE", 1).await;
+    let (_, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "Mirai S00E01 Mirai 1080p CR WEB-DL AAC2.0 H.264-VARYG (Mirai no Mirai)",
+            'c',
+        ),
+    )
+    .await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 2);
 }

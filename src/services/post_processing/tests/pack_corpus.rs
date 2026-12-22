@@ -1,0 +1,494 @@
+//! Packs of the vendored AnimeTosho corpus imported whole, with the relations
+//! and TVDB places vendored beside them and no provider to ask.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use flate2::read::GzDecoder;
+use serde_json::Value;
+
+use super::POST_PROC_TEST_SERIALIZER;
+use super::import_guards::{ScriptedClient, cache_detail, done_file, seeding};
+use super::run_once::{ImportFixture, install_pool, seed_import_fixture, state_and_reason};
+use crate::models::pending_grabs::PendingGrab;
+use crate::models::{grabbed_torrents, metadata_cache, series};
+use crate::services::anilist::{self, AnimeDetail, RelatedEntry};
+use crate::services::download_client::{DownloadClient, DownloadFile};
+use crate::services::identify::{FranchiseGraph, GraphNode};
+use crate::services::{anibridge, anime_relations, grab_commit, post_processing};
+
+/// Point every metadata provider at a dead address, for good: a background
+/// task can outlive the test that started it.
+pub(super) fn close_providers() {
+    for base in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+    }
+}
+
+fn corpus(file: &str) -> BufReader<GzDecoder<std::fs::File>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/animetosho-corpus")
+        .join(file);
+    BufReader::new(GzDecoder::new(std::fs::File::open(path).unwrap()))
+}
+
+fn graph() -> FranchiseGraph {
+    let mut vendored: Value = serde_json::from_reader(corpus("franchises.json.gz")).unwrap();
+    serde_json::from_value(vendored["graph"].take()).unwrap()
+}
+
+/// The title and file names of the pack whose title starts so.
+fn pack(starts: &str) -> (String, Vec<String>) {
+    corpus("file-lists.jsonl.gz")
+        .lines()
+        .find_map(|line| {
+            let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let title = row["title"].as_str()?.to_string();
+            title.starts_with(starts).then(|| {
+                let files = row["files"].as_array().unwrap();
+                let names = files.iter().map(|f| f[0].as_str().unwrap().to_string());
+                (title, names.collect())
+            })
+        })
+        .unwrap()
+}
+
+fn detail(graph: &FranchiseGraph, node: &GraphNode, base: &AnimeDetail) -> AnimeDetail {
+    let relations = graph
+        .edges
+        .iter()
+        .filter(|e| e.from == node.id)
+        .filter_map(|e| Some((e, graph.nodes.iter().find(|n| n.id == e.to)?)))
+        .map(|(edge, to)| RelatedEntry {
+            id: to.id,
+            id_mal: None,
+            title_romaji: to.title_romaji.clone(),
+            title_english: to.title_english.clone(),
+            title_native: to.title_native.clone(),
+            cover_url: String::new(),
+            format: to.format.clone(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: to.episodes,
+            relation_type: edge.relation.clone(),
+            season_year: to.season_year,
+            media_type: "ANIME".to_string(),
+        })
+        .collect();
+    AnimeDetail {
+        id: node.id,
+        id_mal: None,
+        title_romaji: node.title_romaji.clone(),
+        title_english: node.title_english.clone(),
+        title_native: node.title_native.clone(),
+        synonyms: node.synonyms.clone(),
+        format: node.format.clone(),
+        episodes: node.episodes,
+        season_year: node.season_year,
+        end_year: node.end_year,
+        relations,
+        ..base.clone()
+    }
+}
+
+/// A pack grabbed for an entry whose franchise the caches hold.
+struct GrabbedPack {
+    fx: ImportFixture,
+    hash: &'static str,
+    title: String,
+    files: Vec<String>,
+}
+
+/// The pack for `target`, with the `library` entries there too.
+async fn grabbed(hash: &'static str, target: i64, library: &[i64], starts: &str) -> GrabbedPack {
+    close_providers();
+    let (title, files) = pack(starts);
+    let graph = graph();
+    let around = graph.around(target).unwrap();
+    let node = |id: i64| graph.nodes.iter().find(|n| n.id == id).unwrap();
+    let names: Vec<&str> = files.iter().map(String::as_str).collect();
+    let episodes: Vec<i32> = (1..=node(target).episodes.unwrap()).collect();
+    let fx = seed_import_fixture(hash, &title, &episodes, true, &names).await;
+    cache_detail(&fx, 12).await;
+    let base = metadata_cache::get_by_series_id(&fx.db, fx.series_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .detail;
+    let places: Vec<_> = around
+        .tvdb
+        .iter()
+        .map(|t| (t.id, t.tvdb_id, t.season, t.episode_offset))
+        .collect();
+    anibridge::seed_tvdb_placements_for_tests(&places).await;
+    for node in &around.nodes {
+        let detail = detail(&graph, node, &base);
+        metadata_cache::upsert_provider(&fx.db, node.id, None, &detail)
+            .await
+            .unwrap();
+        crate::models::local_metadata::replace_relations_for_provider(&fx.db, node.id, &detail)
+            .await
+            .unwrap();
+    }
+    for id in std::iter::once(&target).chain(library) {
+        let node = node(*id);
+        let row = if *id == target {
+            fx.series_id
+        } else {
+            crate::test_support::seed_series(&fx.db, *id, &format!("Entry {id}")).await
+        };
+        sqlx::query(
+            "UPDATE series SET anilist_id = ?, title_romaji = ?, title_english = ?, format = ?, \
+             episodes = ?, status = 'FINISHED' WHERE id = ?",
+        )
+        .bind(id)
+        .bind(&node.title_romaji)
+        .bind(&node.title_english)
+        .bind(&node.format)
+        .bind(node.episodes)
+        .bind(row)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        let detail = detail(&graph, node, &base);
+        metadata_cache::upsert(&fx.db, row, *id, None, &detail)
+            .await
+            .unwrap();
+        anilist::seed_detail_cache_for_tests(*id, detail).await;
+        store_offset(&fx.db, row, *id).await;
+    }
+    GrabbedPack {
+        fx,
+        hash,
+        title,
+        files,
+    }
+}
+
+/// How many episodes come before the entry's own, stored as the library does.
+async fn store_offset(db: &sqlx::SqlitePool, row: i64, id: i64) {
+    let (episodes, found) = anime_relations::cumulative_prior_episodes(db, id, None)
+        .await
+        .unwrap();
+    let series = series::get_by_id(db, row).await.unwrap().unwrap();
+    let season = found.tag_season_to_store(&series, id, episodes).await;
+    series::update_cumulative_prior_episodes(db, row, episodes, found.stored(), season, true)
+        .await
+        .unwrap();
+}
+
+/// Import the pack for `target` with the `library` entries there too. Returns
+/// the last part of each imported file's old name by the AniList id of the
+/// series it landed in, and the grab's state.
+async fn import(
+    hash: &'static str,
+    target: i64,
+    library: &[i64],
+    starts: &str,
+) -> (BTreeMap<i64, Vec<String>>, String) {
+    let pack = grabbed(hash, target, library, starts).await;
+    let landed = import_downloaded(&pack, |_| true).await;
+    let state = state_and_reason(&pack.fx.db, pack.fx.grab_id).await.0;
+    (landed, state)
+}
+
+/// [`import`] with only the files `ticked` takes confirmed in the picker.
+async fn import_ticked(
+    hash: &'static str,
+    target: i64,
+    library: &[i64],
+    starts: &str,
+    ticked: impl Fn(&str) -> bool,
+) -> BTreeMap<i64, Vec<String>> {
+    let pack = grabbed(hash, target, library, starts).await;
+    let GrabbedPack {
+        fx, title, files, ..
+    } = &pack;
+    // The commit writes the grab's row.
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let row = series::get_by_id(&fx.db, fx.series_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.anilist_id, target);
+    let listed: Vec<Value> = files
+        .iter()
+        .map(|name| serde_json::json!({ "name": name, "size": 1 }))
+        .collect();
+    let pending = PendingGrab {
+        preview_id: "pv-1".to_string(),
+        wanted_indices_json: String::new(),
+        info_hash: hash.to_string(),
+        client_kind: "qbittorrent".to_string(),
+        indexer_id: None,
+        series_id: Some(fx.series_id),
+        created_at: 0,
+        heartbeat_at: 0,
+        file_list_json: serde_json::to_string(&listed).unwrap(),
+        release_metadata_json: String::new(),
+        error_message: String::new(),
+        we_added_torrent: true,
+        download_client_id: Some(1),
+    };
+    let wanted: Vec<usize> = (0..files.len()).filter(|i| ticked(&files[*i])).collect();
+    let selected = grab_commit::selected_file_names(files.iter().map(String::as_str), &wanted);
+    let grab = grab_commit::commit_grab_and_expand(&fx.state, &pending, selected, title, true)
+        .await
+        .unwrap();
+    // The expansion runs on after the commit.
+    for _ in 0..200 {
+        let routes = grabbed_torrents::get_series_routes(&fx.db, grab)
+            .await
+            .unwrap();
+        if !routes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    import_downloaded(&pack, ticked).await
+}
+
+/// Import what `wanted` takes of the pack, all of it downloaded.
+async fn import_downloaded(
+    pack: &GrabbedPack,
+    wanted: impl Fn(&str) -> bool,
+) -> BTreeMap<i64, Vec<String>> {
+    let fx = &pack.fx;
+    for name in pack.files.iter().filter(|name| wanted(name)) {
+        let path = fx.source_dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, name).unwrap();
+    }
+    let listed = pack
+        .files
+        .iter()
+        .map(|name| DownloadFile {
+            wanted: wanted(name),
+            ..done_file(name)
+        })
+        .collect();
+    let client = Arc::new(
+        ScriptedClient::new(vec![seeding(pack.hash, &fx.source_dir)])
+            .with_file_list(pack.hash, listed),
+    );
+    install_pool(
+        &fx.state,
+        vec![(1, client as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+
+    post_processing::run_once(&fx.state).await;
+    landed_by_series(fx).await
+}
+
+/// Each library file is a copy that holds its old name. Specials are left out.
+async fn landed_by_series(fx: &ImportFixture) -> BTreeMap<i64, Vec<String>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT anilist_id, folder_name FROM series")
+        .fetch_all(&fx.db)
+        .await
+        .unwrap();
+    let mut out = BTreeMap::new();
+    for (id, folder) in rows {
+        let season = fx.media_root.path().join(folder).join("Season 01");
+        let mut paths: Vec<_> = std::fs::read_dir(season)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "mkv"))
+            .collect();
+        paths.sort();
+        let names = paths.iter().map(|p| {
+            let name = std::fs::read_to_string(p).unwrap();
+            name.rsplit('/').next().unwrap().to_string()
+        });
+        out.insert(id, names.collect());
+    }
+    out
+}
+
+/// The `S01E01` tags of the files a series got.
+fn tags(landed: &BTreeMap<i64, Vec<String>>, id: i64) -> Vec<String> {
+    let tag = regex_lite::Regex::new(r"S\d\dE\d\d").unwrap();
+    let names = landed.get(&id).into_iter().flatten();
+    names
+        .map(|name| tag.find(name).unwrap().as_str().to_string())
+        .collect()
+}
+
+/// The number behind `before` in the names of the files a series got, in the
+/// library's order.
+fn numbers(landed: &BTreeMap<i64, Vec<String>>, id: i64, before: &str) -> Vec<i32> {
+    let names = landed.get(&id).into_iter().flatten();
+    names
+        .map(|name| {
+            let (_, rest) = name.split_once(before).unwrap_or_else(|| panic!("{name}"));
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().unwrap_or_else(|_| panic!("{name}"))
+        })
+        .collect()
+}
+
+fn run(season: i32, episodes: std::ops::RangeInclusive<i32>) -> Vec<String> {
+    episodes.map(|n| format!("S{season:02}E{n:02}")).collect()
+}
+
+/// The 2000 OVA is season 2 of a TVDB show of its own, and its seven episodes
+/// are not the first seven of the 2012 series' second season.
+#[tokio::test]
+async fn a_season_goes_to_the_shows_own_and_not_to_an_ova_of_that_number() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, stardust, egypt, ova) = (14719, 20474, 20799, 665);
+    let (landed, state) = import(
+        "jojopack",
+        first,
+        &[egypt, ova],
+        "[Sergio00166] JoJo's Bizarre Adventure 001-190 (BD",
+    )
+    .await;
+
+    assert_eq!(state, "imported");
+    assert_eq!(tags(&landed, first), run(1, 1..=26));
+    assert_eq!(tags(&landed, stardust), run(2, 1..=24));
+    assert_eq!(tags(&landed, egypt), run(2, 25..=48));
+    assert_eq!(tags(&landed, ova), Vec::<String>::new());
+}
+
+/// The first season has ten episodes and its OVA is tagged `S01E11`: not the
+/// spin-off's eleventh, and not a second file for the second season's OVA.
+#[tokio::test]
+async fn an_ova_numbered_past_its_season_stays_in_the_download() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second, ova, spin_off) = (21202, 21699, 97996, 150075);
+    let (landed, state) = import(
+        "konosubapack",
+        second,
+        &[spin_off],
+        "[Cerberus] Kono Subarashii Sekai ni Shukufuku wo! (KonoSuba)",
+    )
+    .await;
+
+    assert_eq!(state, "imported");
+    assert_eq!(tags(&landed, second), run(2, 1..=10));
+    assert_eq!(tags(&landed, first), run(1, 1..=10));
+    assert_eq!(tags(&landed, ova), ["S02E11"]);
+    assert_eq!(tags(&landed, spin_off), Vec::<String>::new());
+}
+
+/// `Dragon Ball Z - S01E01` says nothing Dragon Ball Z Kai is not called too.
+/// The pack's other seasons say whose it is.
+#[tokio::test]
+async fn a_first_season_goes_with_the_later_ones_of_its_name() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let kai = 6033;
+    let (landed, _) = import("dbzpack", kai, &[], "Dragon Ball Z Complete").await;
+    assert_eq!(landed[&kai], Vec::<String>::new());
+}
+
+/// Of `Mob Psycho 100 II - 01` to `- 13`, only the last is past the first
+/// season's twelve.
+#[tokio::test]
+async fn a_named_second_season_keeps_its_own_numbers() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (21507, 101338);
+    let (landed, state) = import("mobpack", first, &[], "[Breeze] Mob Psycho 100 Season 1+2").await;
+
+    assert_eq!(state, "imported");
+    assert_eq!(tags(&landed, first), run(1, 1..=12));
+    let second = numbers(&landed, second, " II - ");
+    assert_eq!(second, (1..=13).collect::<Vec<_>>());
+}
+
+/// Its files ticked alone say nothing of another season. The rest of the
+/// client's list does.
+#[tokio::test]
+async fn a_second_season_ticked_alone_goes_to_its_series() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (21507, 101338);
+    for (hash, starts, folder, before) in [
+        (
+            "mobticked",
+            "[Breeze] Mob Psycho 100 Season 1+2",
+            "Season 2/",
+            " II - ",
+        ),
+        (
+            "mobtickedtoo",
+            "[ShafinKun] Mob Psycho 100 Complete",
+            "Mob Psycho 100 (Season 2)",
+            " S2 - ",
+        ),
+    ] {
+        let ticked = |name: &str| name.starts_with(folder);
+        let landed = import_ticked(hash, first, &[second], starts, ticked).await;
+
+        assert_eq!(landed[&first], Vec::<String>::new(), "{starts}");
+        let second = numbers(&landed, second, before);
+        assert_eq!(second, (1..=13).collect::<Vec<_>>(), "{starts}");
+    }
+}
+
+/// `S02E11 OVA` is past the second season's ten, and no reason to file that
+/// season's first ten anywhere else.
+#[tokio::test]
+async fn an_ova_past_the_second_season_leaves_the_season_whole() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (21202, 21699);
+    let (landed, state) = import(
+        "konosubafirst",
+        first,
+        &[],
+        "[Cerberus] Kono Subarashii Sekai ni Shukufuku wo! (KonoSuba)",
+    )
+    .await;
+
+    assert_eq!(state, "imported");
+    assert_eq!(tags(&landed, first)[..10], run(1, 1..=10));
+    assert_eq!(tags(&landed, second), run(2, 1..=10));
+}
+
+/// Both packs count from the show's first episode, and the page they are
+/// grabbed from is the second season's.
+#[tokio::test]
+async fn a_pack_counted_from_the_first_season_is_split_where_the_second_begins() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (10087, 11741);
+    let (landed, state) = import("fatepack", second, &[], "Fate/Zero + SP").await;
+    assert_eq!(state, "imported");
+    let of = |id| numbers(&landed, id, "Fate_Zero_-_");
+    assert_eq!(of(first), (1..=13).collect::<Vec<_>>());
+    assert_eq!(of(second), (14..=25).collect::<Vec<_>>());
+
+    let (first, second, third) = (140960, 142838, 158927);
+    let starts = "[SweetSpot] Spy x Family (01-38)";
+    let (landed, state) = import("spypack", second, &[], starts).await;
+    assert_eq!(state, "imported");
+    let of = |id, before| numbers(&landed, id, before);
+    assert_eq!(of(first, "Family - "), (1..=12).collect::<Vec<_>>());
+    assert_eq!(of(second, "Family - "), (13..=25).collect::<Vec<_>>());
+    assert_eq!(of(third, "Family S2 - "), (1..=12).collect::<Vec<_>>());
+}
+
+/// `Clannad After Story 2x01` to `2x24` is the target's by name, however many
+/// episodes Clannad has before it. `2x25` is an entry of its own on AniList.
+#[tokio::test]
+async fn a_pack_of_two_tagged_seasons_is_filed_from_the_second() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (2167, 4181);
+    let (landed, state) = import("clannadpack", second, &[first], "[Cerberus] Clannad").await;
+
+    assert_eq!(state, "imported");
+    let firsts = numbers(&landed, first, "Clannad 1x");
+    assert_eq!(firsts, (1..=23).collect::<Vec<_>>());
+    let seconds = numbers(&landed, second, "After Story 2x");
+    assert_eq!(seconds[..24], (1..=24).collect::<Vec<_>>());
+}

@@ -117,15 +117,20 @@ pub async fn commit_grab_and_expand(
         }
         None => (GrabSeries::default(), true),
     };
-    let listed: Vec<crate::handlers::grab::PreviewFile> =
-        serde_json::from_str(&row.file_list_json).unwrap_or_default();
+    let mut whole_list: Vec<String> =
+        serde_json::from_str::<Vec<crate::handlers::grab::PreviewFile>>(&row.file_list_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
     series.numbering = series.numbering_of(
         release_title,
-        listed
-            .iter()
-            .map(|f| f.name.as_str())
-            .chain(filenames.iter().map(String::as_str)),
+        whole_list.iter().chain(&filenames).map(String::as_str),
     );
+    // Read beside the ticked files by position.
+    if whole_list.len() != filenames.len() {
+        whole_list = filenames.clone();
+    }
     let numbering = series.numbering;
     let ep_nums = if tags_are_read {
         committed_episodes(&state.db, series_id, release_title, &filenames, &series).await
@@ -294,6 +299,7 @@ pub async fn commit_grab_and_expand(
                 grab_id,
                 title_task,
                 filenames,
+                whole_list,
                 numbering,
             )
             .await;
@@ -999,12 +1005,13 @@ pub(crate) fn grab_list_numbering(
 
 /// The library slots a file's parsed span lands in, by the import's rule
 /// (`resolve_episode`): a `SxxExx` name is already relative, and a bare number
-/// is read as the series' numbering says.
+/// is read as the numbering says.
 pub(crate) fn file_slot_episodes(
     span: crate::services::media::EpisodeSpan,
     numbering: impl Into<Numbering>,
 ) -> impl Iterator<Item = i32> {
-    let offset = numbering.into().file_offset(span.season, span.first);
+    let numbering = numbering.into();
+    let offset = numbering.file_offset(numbering.season_of(&span), span.first);
     // The import gives a span whose first episode is no slot nothing at
     // all (`resolve_episode`), a split part's `01-02` included.
     let first = span.first - offset;
@@ -1031,6 +1038,7 @@ async fn run_auto_expand(
     grab_id: i64,
     title: String,
     filenames: Vec<String>,
+    whole_list: Vec<String>,
     numbering: Numbering,
 ) {
     // A MAL-fallback series (negative id) gets a Jikan-shaped detail;
@@ -1084,7 +1092,16 @@ async fn run_auto_expand(
         size_bytes: 0,
     };
     let newly_added = auto_expand::expand_from_picked_files(
-        &db, &filenames, &detail, series_id, &ep_nums, grab_id, &title, &ctx, numbering,
+        &db,
+        &filenames,
+        &whole_list,
+        &detail,
+        series_id,
+        &ep_nums,
+        grab_id,
+        &title,
+        &ctx,
+        numbering,
     )
     .await;
     if newly_added > 0 {
@@ -1630,6 +1647,16 @@ mod tests {
             file_slot_episodes(span(Some(1), 25), cour.numbering).collect::<Vec<_>>(),
             vec![13]
         );
+        // The picker's files, for a release whose markers count as tags.
+        let marked = |series: &GrabSeries, n: i32| {
+            episode_numbers_for_commit("", &[format!("[Group] Show Title S1 - {n}.mkv")], series)
+        };
+        let as_tags = cour
+            .clone()
+            .with_numbering(cour.numbering.with_marks_as_tags());
+        assert_eq!(marked(&as_tags, 25), vec![13]);
+        assert!(marked(&as_tags, 12).is_empty(), "the first cour's");
+        assert_eq!(marked(&cour, 12), vec![12]);
         assert!(
             file_slot_episodes(span(Some(1), 12), cour.numbering)
                 .next()
@@ -1683,6 +1710,7 @@ mod tests {
             first: 1,
             last: 2,
             special: false,
+            marked_season: None,
         };
         assert!(file_slot_episodes(multi, sbr.numbering).next().is_none());
         assert_eq!(

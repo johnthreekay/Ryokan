@@ -26,7 +26,9 @@
 //!   cut between files in move mode has lost its sources),
 //! * a manual import, which treats the stop as its Cancel: the file being
 //!   placed is finished and what landed is tagged,
-//! * a custom script run, which is stopped rather than waited for.
+//! * a custom script run, which is stopped rather than waited for,
+//! * a delete of library files or a restore ([`to_the_end`]): between the
+//!   files and the rows about them the library shows episodes it has not.
 //!
 //! [`begin`] refuses once a stop is asked for, for loops that can simply
 //! not start their next unit. [`hold`] is always granted, for work under
@@ -166,6 +168,25 @@ pub fn hold(what: impl Into<String>) -> Hold {
 /// [`Shutdown::begin`] on the process's own state.
 pub fn begin(what: impl Into<String>) -> Option<Hold> {
     GLOBAL.begin(what)
+}
+
+/// Run `work` to its end, held, and answer what it answers. For a request
+/// that moves library files and then writes down what it did: a handler's
+/// future is dropped when its connection closes, which a reverse proxy does
+/// after a minute while a season is still being copied into the recycle bin.
+pub async fn to_the_end<T: Send + 'static>(
+    what: impl Into<String>,
+    work: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let held = hold(what);
+    let task = tokio::spawn(async move {
+        let _held = held;
+        work.await
+    });
+    match task.await {
+        Ok(answer) => answer,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
 }
 
 #[cfg(test)]

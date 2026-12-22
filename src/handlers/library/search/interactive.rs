@@ -12,12 +12,13 @@ use axum_htmx::HxRequest;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags};
-use crate::services::{auto_search, logger, progress};
+use crate::services::{auto_search, grab_narrowing, logger, progress};
 
 use super::super::reconcile::{
     resolve_error_status, resolve_series_context, resolve_tracked_series,
 };
 use super::auto_search::{AutoSearchQuery, display_title_for_progress};
+use super::grab::{joins_own_download, narrows_to_series};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::group_filter::GroupFilter;
 
@@ -50,13 +51,13 @@ struct InteractiveSearchRow {
     /// (`services::identify`); the list already sorted it below the
     /// series' own releases.
     looks_like: Option<String>,
-    /// Set when the series' group filter refuses this release's group;
-    /// the collector already sank it below the rest.
+    /// Set when automatic grabs would refuse this release (its group, or a
+    /// dub); the collector already sank it below the rest.
     group_note: Option<GroupNote>,
 }
 
-/// The row tag for a release the group filter refuses, and the reason
-/// its tooltip gives.
+/// The row tag for a release `GroupFilter` refuses, and the reason its
+/// tooltip gives.
 struct GroupNote {
     tag: &'static str,
     reason: String,
@@ -131,10 +132,13 @@ fn build_interactive_search_partial(
                 .filter(|i| i.verdict == crate::services::auto_search::IdentityVerdict::Rival)
                 .and_then(|i| i.looks_like())
                 .map(str::to_string);
-            let group_note = filter.check(&result.group).err().map(|refusal| GroupNote {
-                tag: refusal.tag(),
-                reason: refusal.reason(&result.group),
-            });
+            let group_note = filter
+                .check(&result.title, &result.group)
+                .err()
+                .map(|refusal| GroupNote {
+                    tag: refusal.tag(),
+                    reason: refusal.reason(&result.group),
+                });
             InteractiveSearchRow {
                 result,
                 score_class,
@@ -422,7 +426,7 @@ fn render_interactive_partial(
     Ok(Html(html).into_response())
 }
 
-/// The group filter for the series an interactive request names: row
+/// The release filter for the series an interactive request names: row
 /// reads only, never a metadata fetch, so cache hits can afford it. A
 /// failed read falls back to the global filter, or none; it only decides
 /// the row marks and order.
@@ -439,7 +443,7 @@ async fn group_filter_for_request(state: &AppState, request_id: i64) -> GroupFil
     GroupFilter::for_series(&cfg, row.as_ref())
 }
 
-/// The per-episode and batch lists' answer: the releases the group filter
+/// The per-episode and batch lists' answer: the releases the filter
 /// refuses sunk below the rest (again, since a cached list may predate a
 /// filter change), then the partial or the JSON list.
 fn respond_with_results(
@@ -773,7 +777,13 @@ async fn search_and_send_batch(
                     return Err((axum::http::StatusCode::BAD_REQUEST, why));
                 }
             };
-            let url = if !result.magnet.is_empty() {
+            // A pack of a franchise's films or seasons is narrowed to this
+            // entry's files, as on the other grab paths. The `.torrent`
+            // link then goes first: it carries the file list.
+            let wants_selective = narrows_to_series(&*qbit, &result.info_hash, &detail);
+            let url = if wants_selective && !result.torrent.is_empty() {
+                result.torrent.clone()
+            } else if !result.magnet.is_empty() {
                 result.magnet.clone()
             } else {
                 result.torrent.clone()
@@ -833,31 +843,56 @@ async fn search_and_send_batch(
                 }
                 return Err((axum::http::StatusCode::NOT_FOUND, message));
             }
-            // The id the client knows the download by: the info hash, or
-            // SABnzbd's `nzo_id` for an NZB. `add_torrent` would drop it.
-            let added = qbit.add_torrent_returning_id(&url, &result.info_hash).await;
-            let effective_hash = match &added {
-                Ok((_, id)) => id.clone(),
-                Err(_) => String::new(),
-            };
-            if let Err(e) = added {
-                ahead.refused().await;
-                if let Some(h) = &progress_handle {
-                    let h = h.clone();
-                    let err = e.clone();
-                    tokio::spawn(async move {
-                        h.emit(
-                            "error",
-                            "error",
-                            "qBittorrent rejected the torrent",
-                            Some(err),
-                            true,
-                        )
-                        .await;
-                    });
+            let joins_own = wants_selective
+                && match joins_own_download(
+                    &state.db,
+                    &ahead,
+                    &result.info_hash,
+                    series_id_for_grab,
+                )
+                .await
+                {
+                    Ok(joins_own) => joins_own,
+                    Err((status, message)) => {
+                        if let Some(h) = &progress_handle {
+                            h.emit("done", "warn", &message, None, true).await;
+                        }
+                        return Err((status, message));
+                    }
+                };
+            let wants_selective = wants_selective && !joins_own;
+            let added = match grab_narrowing::add(
+                &state.db,
+                &*qbit,
+                &ahead,
+                &url,
+                &result.info_hash,
+                &result.title,
+                wants_selective.then_some(&detail),
+            )
+            .await
+            {
+                Ok(added) => added,
+                Err(e) => {
+                    ahead.refused().await;
+                    if let Some(h) = &progress_handle {
+                        let h = h.clone();
+                        let err = e.clone();
+                        tokio::spawn(async move {
+                            h.emit(
+                                "error",
+                                "error",
+                                "qBittorrent rejected the torrent",
+                                Some(err),
+                                true,
+                            )
+                            .await;
+                        });
+                    }
+                    return Err((axum::http::StatusCode::BAD_GATEWAY, e));
                 }
-                return Err((axum::http::StatusCode::BAD_GATEWAY, e));
-            }
+            };
+            let effective_hash = added.hash.clone();
             let classification = crate::services::source::classify_release(
                 &state.db,
                 &result.title,
@@ -880,10 +915,11 @@ async fn search_and_send_batch(
                 LogCategory::Grab,
                 &format!("Grabbed batch: {}", result.title),
                 &format!(
-                    "group={}, score={}, tier={}{}",
+                    "group={}, score={}, tier={}{}{}",
                     result.group,
                     result.score,
                     tier_label,
+                    added.log_suffix(),
                     crate::services::auto_search::MatchProvenance::log_suffix(
                         result.match_provenance.as_ref()
                     )
@@ -913,6 +949,9 @@ async fn search_and_send_batch(
                     .await
                     .ok()
                     .flatten();
+                added
+                    .recorded(&state.db, &qbit, grab_id, &result.title, &detail)
+                    .await;
                 // As in `grab::grab_batch_result`: an OK has a grab
                 // behind it.
                 if grab_id.is_none()
@@ -986,6 +1025,10 @@ async fn search_and_send_batch(
                     )
                     .await;
                 }
+            } else {
+                added
+                    .recorded(&state.db, &qbit, None, &result.title, &detail)
+                    .await;
             }
             if let Some(h) = &progress_handle {
                 h.emit(

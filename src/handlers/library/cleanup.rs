@@ -5,6 +5,7 @@
 //!
 //! [`crud::remove_series`]: super::crud::remove_series
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
@@ -12,9 +13,9 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::{config, grabbed_torrents, series};
 use crate::services::media::{self, EpisodeFile, FolderScan};
-use crate::services::own_season;
 use crate::services::post_processing::client_cleanup::DownloadDeleter;
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
+use crate::services::{library_root, own_season};
 
 /// What deleting a series' files takes from its folder. The remove dialog
 /// and the delete both read this one plan, so the dialog counts exactly
@@ -44,18 +45,17 @@ impl FolderPlan {
     }
 
     pub(super) async fn read(db: &SqlitePool, series_id: i64, scan: FolderScan) -> Self {
-        let (files, other_seasons) =
-            own_season::files_to_delete(db, series_id, scan.episodes).await;
-        let whole = other_seasons == 0 && scan.read_whole;
-        let mut bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+        let size = |files: &[EpisodeFile]| files.iter().map(|f| f.size_bytes).sum::<u64>();
+        let go = own_season::files_to_delete(db, series_id, scan.episodes, &scan.others).await;
+        let whole = go.stay == 0 && !go.foreign_others && scan.read_whole;
+        let mut bytes = size(&go.files);
         if whole {
-            bytes += scan.unnumbered_bytes;
-            bytes += scan.specials.iter().map(|f| f.size_bytes).sum::<u64>();
+            bytes += size(&scan.specials) + size(&scan.others);
         }
         Self {
             whole,
-            files,
-            others: other_seasons + scan.specials.len() + scan.unnumbered,
+            others: go.stay + scan.specials.len() + scan.others.len(),
+            files: go.files,
             bytes,
         }
     }
@@ -95,6 +95,9 @@ pub struct SeriesCleanupReport {
     /// `"shared"`, the reason for `"kept"`, what stayed for the `_partly`
     /// ones, or the error.
     pub folder_detail: String,
+    /// How many episode files in the folder were found to be the series'
+    /// own. A `"kept"` folder with none lost nothing.
+    pub own_files: usize,
     /// `"skipped"` (no media server), `"refreshed"` or `"error"`.
     pub jellyfin_status: &'static str,
 }
@@ -111,12 +114,14 @@ impl SeriesCleanupReport {
     }
 
     /// Everything of the series itself is gone, whether or not its folder
-    /// stays for other videos.
+    /// stays for other videos. Not when none of them could be told to be
+    /// the series' own: its episodes may be among them.
     pub fn own_files_gone(&self) -> bool {
-        matches!(
-            self.folder_status,
-            "recycled" | "removed" | "missing" | "kept"
-        )
+        match self.folder_status {
+            "recycled" | "removed" | "missing" => true,
+            "kept" => self.own_files > 0,
+            _ => false,
+        }
     }
 
     /// One line saying what was left behind, for when `is_clean()` is
@@ -138,6 +143,10 @@ impl SeriesCleanupReport {
                 "part of the folder could not be deleted: {}",
                 self.folder_detail
             )),
+            "kept" if self.own_files == 0 => parts.push(format!(
+                "nothing was deleted from the series folder: {}",
+                self.folder_detail
+            )),
             "kept" => parts.push(format!("series folder kept: {}", self.folder_detail)),
             "error" => parts.push(format!("folder error: {}", self.folder_detail)),
             _ => {}
@@ -153,10 +162,10 @@ impl SeriesCleanupReport {
     }
 }
 
-/// What the cleanup answers, with nothing touched, while a download is
-/// being imported into the series.
-pub const IMPORT_RUNNING: &str =
-    "A download of this series is being imported right now. Try again when it has finished.";
+/// What the cleanup answers, with nothing touched, while a download or
+/// Library Import is filing into the series, or while an earlier delete of
+/// its files still runs (its request may have timed out).
+pub const IMPORT_RUNNING: &str = "An import or another delete of this series is running right now. Try again when it has finished.";
 
 /// Delete a series' downloads and folder, for a removal with
 /// `delete_files`. In order:
@@ -173,7 +182,8 @@ pub const IMPORT_RUNNING: &str =
 ///    This guard is security-critical: a corrupted `folder_name`
 ///    (`"../escape"`) would otherwise delete any directory. The folder
 ///    goes whole only when it is the series' alone ([`FolderPlan`]).
-///    Otherwise its own episode files go and the folder stays.
+///    Otherwise its own episode files go, with the season folders that
+///    leaves without a video, and the series folder stays.
 /// 4. Ask the media server to rescan (best effort).
 ///
 /// The row is not removed here: callers do that last
@@ -331,6 +341,7 @@ async fn cleanup_files(
         torrent_failures: Vec::new(),
         folder_status: "skipped",
         folder_detail: String::new(),
+        own_files: 0,
         jellyfin_status: "skipped",
     };
 
@@ -475,97 +486,110 @@ async fn cleanup_files(
         && !folder_name.trim().is_empty()
     {
         let series_dir = std::path::Path::new(root).join(folder_name);
-        match tokio::fs::canonicalize(root).await {
-            Ok(media_root_canon) => match tokio::fs::canonicalize(&series_dir).await {
-                // Strictly inside: a folder resolving to the root itself
-                // would take every series with it.
-                Ok(series_canon)
-                    if series_canon.starts_with(&media_root_canon)
-                        && series_canon != media_root_canon =>
-                {
-                    // Read now, not before the clients' deletes: those can
-                    // take minutes.
-                    let plan = FolderPlan::of(&state.db, series_id, root, folder_name).await;
-                    if !plan.whole {
-                        let kept = delete_own_files(
-                            state,
-                            series_id,
-                            series_title,
-                            recycle_bin_path,
-                            &series_canon,
-                            &plan,
-                        )
-                        .await;
-                        (report.folder_status, report.folder_detail) = match kept {
-                            Ok(()) => ("kept", plan.kept_because()),
-                            Err((err, true)) => ("removed_partly", err),
-                            Err((err, false)) => ("error", err),
-                        };
-                    } else {
-                        // Into the bin when one is set; a permanent delete
-                        // when not. An unwritable bin refuses (Err).
-                        match recycle::recycle(
-                            &state.db,
-                            recycle_bin_path,
-                            RecycleKind::SeriesFolder,
-                            Some(series_id),
-                            series_title,
-                            &series_canon,
-                        )
-                        .await
-                        {
-                            Ok(RecycleOutcome::Recycled { entry_id }) => {
-                                report.folder_status = "recycled";
-                                report.folder_detail = format!(
-                                    "{} (recycle entry {})",
-                                    series_canon.display(),
-                                    entry_id
-                                );
-                            }
-                            Ok(RecycleOutcome::RecycledPartly { left, .. }) => {
-                                report.folder_status = "recycled_partly";
-                                report.folder_detail = left;
-                            }
-                            Ok(RecycleOutcome::DeletedPartly { left }) => {
-                                report.folder_status = "removed_partly";
-                                report.folder_detail = left;
-                            }
-                            Ok(RecycleOutcome::DirectDeleted) => {
-                                report.folder_status = "removed";
-                                report.folder_detail = series_canon.display().to_string();
-                            }
-                            Ok(RecycleOutcome::Missing) => {
-                                report.folder_status = "missing";
-                                report.folder_detail = series_canon.display().to_string();
-                            }
-                            Err(err) => {
-                                report.folder_status = "error";
-                                report.folder_detail =
-                                    format!("{}: {}", series_canon.display(), err);
+        // In the empty folder an unmounted share leaves, no file of the
+        // series is gone: they are only not to be seen.
+        let cfg = config::Config {
+            media_root: root.to_string(),
+            recycle_bin_path: recycle_bin_path.to_string(),
+            ..Default::default()
+        };
+        if !library_root::media_root_is_there(&state.db, &cfg).await {
+            report.folder_status = "error";
+            report.folder_detail = library_root::describe_not_there(&cfg);
+        } else {
+            match tokio::fs::canonicalize(root).await {
+                Ok(media_root_canon) => match tokio::fs::canonicalize(&series_dir).await {
+                    // Strictly inside: a folder resolving to the root itself
+                    // would take every series with it.
+                    Ok(series_canon)
+                        if series_canon.starts_with(&media_root_canon)
+                            && series_canon != media_root_canon =>
+                    {
+                        // Read now, not before the clients' deletes: those can
+                        // take minutes.
+                        let plan = FolderPlan::of(&state.db, series_id, root, folder_name).await;
+                        report.own_files = plan.files.len();
+                        if !plan.whole {
+                            let kept = delete_own_files(
+                                state,
+                                series_id,
+                                series_title,
+                                recycle_bin_path,
+                                &series_canon,
+                                &plan,
+                            )
+                            .await;
+                            (report.folder_status, report.folder_detail) = match kept {
+                                Ok(()) => ("kept", plan.kept_because()),
+                                Err((err, true)) => ("removed_partly", err),
+                                Err((err, false)) => ("error", err),
+                            };
+                        } else {
+                            // Into the bin when one is set; a permanent delete
+                            // when not. An unwritable bin refuses (Err).
+                            match recycle::recycle(
+                                &state.db,
+                                recycle_bin_path,
+                                RecycleKind::SeriesFolder,
+                                Some(series_id),
+                                series_title,
+                                &series_canon,
+                            )
+                            .await
+                            {
+                                Ok(RecycleOutcome::Recycled { entry_id }) => {
+                                    report.folder_status = "recycled";
+                                    report.folder_detail = format!(
+                                        "{} (recycle entry {})",
+                                        series_canon.display(),
+                                        entry_id
+                                    );
+                                }
+                                Ok(RecycleOutcome::RecycledPartly { left, .. }) => {
+                                    report.folder_status = "recycled_partly";
+                                    report.folder_detail = left;
+                                }
+                                Ok(RecycleOutcome::DeletedPartly { left }) => {
+                                    report.folder_status = "removed_partly";
+                                    report.folder_detail = left;
+                                }
+                                Ok(RecycleOutcome::DirectDeleted) => {
+                                    report.folder_status = "removed";
+                                    report.folder_detail = series_canon.display().to_string();
+                                }
+                                Ok(RecycleOutcome::Missing) => {
+                                    report.folder_status = "missing";
+                                    report.folder_detail = series_canon.display().to_string();
+                                }
+                                Err(err) => {
+                                    report.folder_status = "error";
+                                    report.folder_detail =
+                                        format!("{}: {}", series_canon.display(), err);
+                                }
                             }
                         }
                     }
-                }
-                Ok(other) => {
-                    report.folder_status = "refused";
-                    report.folder_detail = format!(
-                        "resolves outside media root: {} -> {}",
-                        series_dir.display(),
-                        other.display()
-                    );
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    report.folder_status = "missing";
-                    report.folder_detail = series_dir.display().to_string();
-                }
+                    Ok(other) => {
+                        report.folder_status = "refused";
+                        report.folder_detail = format!(
+                            "resolves outside media root: {} -> {}",
+                            series_dir.display(),
+                            other.display()
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        report.folder_status = "missing";
+                        report.folder_detail = series_dir.display().to_string();
+                    }
+                    Err(err) => {
+                        report.folder_status = "error";
+                        report.folder_detail = format!("{}: {}", series_dir.display(), err);
+                    }
+                },
                 Err(err) => {
                     report.folder_status = "error";
-                    report.folder_detail = format!("{}: {}", series_dir.display(), err);
+                    report.folder_detail = format!("media_root canonicalize: {}", err);
                 }
-            },
-            Err(err) => {
-                report.folder_status = "error";
-                report.folder_detail = format!("media_root canonicalize: {}", err);
             }
         }
     }
@@ -583,9 +607,9 @@ async fn cleanup_files(
 }
 
 /// Delete the plan's files, each with its sidecars, and the season folders
-/// that leaves empty. `series_dir` is canonical and stays. One file's
-/// failure doesn't stop the rest: the error counts them and quotes the
-/// first, and says whether any other file did go.
+/// that leaves with no more than [`only_leftovers`]. `series_dir` is
+/// canonical and stays. One file's failure doesn't stop the rest: the error
+/// counts them and quotes the first, and says whether any other file did go.
 async fn delete_own_files(
     state: &AppState,
     series_id: i64,
@@ -595,7 +619,7 @@ async fn delete_own_files(
     plan: &FolderPlan,
 ) -> Result<(), (String, bool)> {
     let mut failures: Vec<String> = Vec::new();
-    let mut emptied: std::collections::BTreeSet<PathBuf> = Default::default();
+    let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
     for file in &plan.files {
         let result = match own_file_path(series_dir, &file.filename).await {
             Ok(Some(path)) => {
@@ -621,17 +645,25 @@ async fn delete_own_files(
         }
     }
     let root = series_dir.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
-        for dir in &emptied {
-            let mut dir = dir.as_path();
-            // `remove_dir` refuses a folder that still holds anything.
-            while dir != root && dir.starts_with(&root) && std::fs::remove_dir(dir).is_ok() {
-                let Some(parent) = dir.parent() else { break };
-                dir = parent;
-            }
+    let left_over = tokio::task::spawn_blocking(move || leftover_folders(&root, &emptied))
+        .await
+        .unwrap_or_default();
+    for folder in left_over {
+        // The episodes are gone whatever comes of this: `recycle` logs what
+        // stays in part.
+        if let Err(e) = recycle::recycle(
+            &state.db,
+            recycle_bin_path,
+            RecycleKind::SeasonFolder,
+            Some(series_id),
+            series_title,
+            &folder,
+        )
+        .await
+        {
+            tracing::warn!("series delete: {} stays: {e}", folder.display());
         }
-    })
-    .await;
+    }
 
     // The .plexmatch lists the folder's episode files.
     if let (Ok(Some(cfg)), Ok(Some(row))) = (
@@ -652,6 +684,88 @@ async fn delete_own_files(
             failures.len() < plan.files.len(),
         )),
     }
+}
+
+/// Of the folders files were deleted from, the outermost ones below `root`
+/// with nothing but leftovers in them. The empty ones are removed at once.
+fn leftover_folders(root: &Path, emptied: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    for dir in emptied {
+        let below_root = |dir: &&Path| *dir != root && dir.starts_with(root);
+        let outermost = dir
+            .ancestors()
+            .take_while(below_root)
+            .take_while(|dir| only_leftovers(dir))
+            .last();
+        found.extend(outermost.map(Path::to_path_buf));
+    }
+    found.retain(|dir| !recycle::remove_empty_folders(dir));
+    found
+}
+
+/// A folder of no use without its episodes: all that is in it is what Ryokan
+/// or a media server made for them. Any other file, or a link, keeps it.
+fn only_leftovers(dir: &Path) -> bool {
+    let trickplay = has_extension(dir, &["trickplay"]);
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.into_iter().all(|entry| {
+            let Ok(entry) = entry else { return false };
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(ty) if ty.is_dir() && trickplay => only_images(&path),
+                Ok(ty) if ty.is_dir() => only_leftovers(&path),
+                Ok(ty) if ty.is_file() && trickplay => is_image(&path),
+                Ok(ty) if ty.is_file() => is_season_file(&path),
+                _ => false,
+            }
+        })
+    })
+}
+
+/// A width's folder in a trickplay folder (`320 - 10x10/0.jpg`).
+fn only_images(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.into_iter().all(|entry| {
+            entry.is_ok_and(|e| e.file_type().is_ok_and(|ty| ty.is_file()) && is_image(&e.path()))
+        })
+    })
+}
+
+fn is_image(path: &Path) -> bool {
+    has_extension(path, &["jpg", "jpeg", "png", "webp", "tbn"])
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+/// `season.nfo`, or artwork under one of the names media servers give a
+/// season's (`folder.jpg`, `season01-poster.jpg`, `fanart2.jpg`).
+fn is_season_file(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if name.eq_ignore_ascii_case("season.nfo") {
+        return true;
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = stem.to_ascii_lowercase();
+    let art = [
+        "folder",
+        "poster",
+        "cover",
+        "banner",
+        "fanart",
+        "backdrop",
+        "landscape",
+        "thumb",
+        "logo",
+        "clearlogo",
+        "clearart",
+    ];
+    is_image(path)
+        && (art.contains(&stem.trim_end_matches(|c: char| c.is_ascii_digit()))
+            || stem.starts_with("season"))
 }
 
 /// The path of a series' file, `None` when it is gone. Its folder must
@@ -1377,6 +1491,31 @@ mod shared_folder_tests {
         anibridge::clear_cache_for_tests().await;
     }
 
+    /// TVDB's first season of SPY x FAMILY is two entries of 12 and 13
+    /// episodes, and only the first is being removed.
+    #[tokio::test]
+    async fn removing_the_first_cour_leaves_the_second_in_the_season_folder() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (21507, 405920, 1, 1, 12),
+            (142838, 405920, 1, 13, 25),
+        ])
+        .await;
+        let season: Vec<String> = (1..=25)
+            .map(|e| format!("Season 1/SPY x FAMILY - S01E{e:02}.mkv"))
+            .collect();
+        let files: Vec<&str> = season.iter().map(String::as_str).collect();
+        let library = Library::with(&files, false).await;
+        assert_eq!(
+            library.dialog().await,
+            "Its 12 episode files (12 KiB) will be deleted from disk. The series folder stays: \
+             13 other videos in it may belong to another season."
+        );
+        assert_eq!(library.remove().await["folder"], "kept");
+        assert_eq!(library.left(), [&["Season 1"], &files[12..]].concat());
+        anibridge::clear_cache_for_tests().await;
+    }
+
     /// A season on a mount that dropped reads as an empty folder: the scan
     /// can't say the folder is the series' alone.
     #[cfg(unix)]
@@ -1440,6 +1579,7 @@ mod shared_folder_tests {
             reason.starts_with("part of the folder could not be deleted: 1 of 2 episode files"),
             "{reason}"
         );
+        assert!(outcome.failed[0].files_deleted);
         assert!(!library.show().join(OWN[0]).exists());
         assert!(library.show().join(other).exists());
         let tags = episode_tags::get_for_series(&library.db, library.id)
@@ -1447,6 +1587,481 @@ mod shared_folder_tests {
             .unwrap();
         assert_eq!(tags.into_keys().collect::<Vec<_>>(), [9]);
         anibridge::clear_cache_for_tests().await;
+    }
+
+    /// A season kept as disc files is in containers the library doesn't
+    /// list. It is no less somebody's.
+    #[tokio::test]
+    async fn a_season_in_another_container_keeps_the_folder() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 1, Some(0))]).await;
+        let mut seasons: Vec<String> = ["m2ts", "mov", "ogm", "mpg", "iso", "rmvb"]
+            .iter()
+            .map(|ext| format!("Season 2/[Judas] Mob Psycho 100 - S02E01.{ext}"))
+            .collect();
+        seasons.push("Season 2/BDMV/STREAM/00001.m2ts".to_string());
+        seasons.push("Discs/Mob Psycho 100 S2.iso".to_string());
+        for second in &seasons {
+            let library = Library::with(&[OWN[0], OWN[1], second.as_str()], false).await;
+            assert_eq!(
+                library.dialog().await,
+                "Its 2 episode files (2 KiB) will be deleted from disk. The series folder stays: \
+                 1 other video in it may belong to another season.",
+                "{second}"
+            );
+            assert_eq!(library.remove().await["folder"], "kept", "{second}");
+            assert!(library.show().join(second).is_file(), "{second}");
+            assert!(!library.show().join("Season 1").exists(), "{second}");
+        }
+        // The other way round: the second season goes, and the first is
+        // the one on disc.
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 2, Some(0))]).await;
+        let first = "Season 1/[Judas] Mob Psycho 100 - S01E05.m2ts";
+        let library = Library::with(&[SECOND_SEASON[0], first], false).await;
+        sqlx::query("UPDATE series SET title_romaji = 'Mob Psycho 100 II' WHERE id = ?")
+            .bind(library.id)
+            .execute(&library.db)
+            .await
+            .unwrap();
+        assert_eq!(library.remove().await["folder"], "kept");
+        assert_eq!(library.left(), ["Season 1", first]);
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// Every disc calls its files alike, so what says the season is the
+    /// folder the disc was put in as it was released, or the image's name.
+    #[tokio::test]
+    async fn a_later_seasons_disc_in_its_release_folder_keeps_the_folder() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 1, Some(0))]).await;
+        for second in [
+            "Season 2 [BDMV]/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 S2/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 Season 2/BDMV/STREAM/00001.m2ts",
+            "[BDMV] Mob Psycho 100 II/BDMV/STREAM/00001.m2ts",
+            "[BDMV][Mob Psycho 100 II][Vol.1-Vol.6 Fin]/Vol.1/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 II/VIDEO_TS/VTS_01_1.VOB",
+            "Mob Psycho 100 II Vol.1/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 II/Season 01/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 II/Mob Psycho 100 - NCOP.mkv",
+            "Discs/Mob Psycho 100 II Vol.1.iso",
+            "Season 1/Mob Psycho 100 II Vol.1.iso",
+        ] {
+            let library = Library::with(&[OWN[0], OWN[1], second], false).await;
+            assert_eq!(
+                library.dialog().await,
+                "Its 2 episode files (2 KiB) will be deleted from disk. The series folder stays: \
+                 1 other video in it may belong to another season.",
+                "{second}"
+            );
+            assert_eq!(library.remove().await["folder"], "kept", "{second}");
+            assert!(library.show().join(second).is_file(), "{second}");
+            assert!(!library.show().join(OWN[0]).exists(), "{second}");
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// The second season with a disc of its own in such a folder. Its
+    /// episodes are tagged `S01` as Ryokan names them, and the show's name
+    /// tells them from the first season's.
+    #[tokio::test]
+    async fn a_later_seasons_own_disc_goes_with_it() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 2, Some(0))]).await;
+        let disc = "[BDMV] Mob Psycho 100 II/BDMV/STREAM/00001.m2ts";
+        let own = "Season 01/Mob Psycho 100 II - S01E03.mkv";
+        for (files, folder) in [
+            (vec![own, disc], "removed"),
+            (vec![own, disc, OWN[0]], "kept"),
+            (
+                vec![disc, "Mob Psycho 100 S1 [BDMV]/BDMV/STREAM/00001.m2ts"],
+                "kept",
+            ),
+        ] {
+            let library = Library::with(&files, false).await;
+            sqlx::query("UPDATE series SET title_romaji = 'Mob Psycho 100 II' WHERE id = ?")
+                .bind(library.id)
+                .execute(&library.db)
+                .await
+                .unwrap();
+            assert_eq!(library.remove().await["folder"], folder, "{files:?}");
+            assert!(!library.show().join(own).exists(), "{files:?}");
+            if folder == "kept" {
+                assert!(library.show().join(files.last().unwrap()).is_file());
+            }
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// The disc files and extras of the series itself number discs,
+    /// volumes and titles, not seasons: a folder that is the series' alone
+    /// still goes whole.
+    #[tokio::test]
+    async fn a_series_own_discs_and_extras_go_with_its_folder() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 1, Some(0))]).await;
+        for own in [
+            "BDMV/STREAM/00002.m2ts",
+            "Disc 2/BDMV/STREAM/00120.m2ts",
+            "Season 1/BDMV/STREAM/00003.m2ts",
+            "Disc 2/VIDEO_TS/VTS_02_1.VOB",
+            "Mob Psycho 100 Vol.2.iso",
+            "Mob Psycho 100 Disc 2.iso",
+            "Mob Psycho 100/BDMV/STREAM/00002.m2ts",
+            "[BDMV] Mob Psycho 100 Vol.2/BDMV/STREAM/00002.m2ts",
+            "[BDMV][Mob Psycho 100][Vol.1-Vol.6 Fin]/Vol.2/BDMV/STREAM/00002.m2ts",
+            "Mob Psycho 100 Volume II/BDMV/STREAM/00002.m2ts",
+            "Mob Psycho 100 Season 1 [BDMV]/Disc 2/BDMV/STREAM/00002.m2ts",
+            "Mob Psycho 100 [BD-BOX 2]/BDMV/STREAM/00002.m2ts",
+            "Mob Psycho 100 (2016)/Disc II/VIDEO_TS/VTS_02_1.VOB",
+            "[Moozzi2] Mob Psycho 100 [ BD-BOX 2 ].iso",
+            "Season 1/[Judas] Mob Psycho 100 - S01E12.m2ts",
+            "Season 1/[Judas] Mob Psycho 100 - NCOP.mkv",
+            "Mob Psycho 100 - 05.ogm",
+            "Extras/Mob Psycho 100 - PV2.mov",
+            "Specials/Mob Psycho 100 - S00E02.m2ts",
+        ] {
+            let library = Library::with(&[OWN[0], OWN[1], own], false).await;
+            assert_eq!(
+                library.dialog().await,
+                "The series folder and its 2 episode files and 1 other video (3 KiB) \
+                 will be deleted from disk.",
+                "{own}"
+            );
+            assert_eq!(library.remove().await["folder"], "removed", "{own}");
+            assert!(!library.show().exists(), "{own}");
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// A later part's season folder, its episodes counted on from the part
+    /// before: the opening beside them is no more another season's than
+    /// they are.
+    #[tokio::test]
+    async fn a_split_seasons_extras_go_with_its_episodes() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 1, Some(0))]).await;
+        let library = Library::with(
+            &[
+                "Season 06/Steel Ball Run - S06E08.mkv",
+                "Season 06/Steel Ball Run - NCOP.mkv",
+            ],
+            false,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE series SET cumulative_prior_episodes = 1, \
+             cumulative_offset_source = 'split', cumulative_offset_season = 6 WHERE id = ?",
+        )
+        .bind(library.id)
+        .execute(&library.db)
+        .await
+        .unwrap();
+        assert_eq!(library.remove().await["folder"], "removed");
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    async fn tag(library: &Library, episodes: &[i32]) {
+        let unknown = crate::services::source::ClassificationResult::unknown();
+        for &episode in episodes {
+            episode_tags::record_grab(
+                &library.db,
+                library.id,
+                episode,
+                &unknown,
+                "x",
+                "",
+                1,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        episode_tags::mark_completed(&library.db, library.id, episodes)
+            .await
+            .unwrap();
+    }
+
+    async fn tagged(library: &Library) -> Vec<i32> {
+        let tags = episode_tags::get_for_series(&library.db, library.id)
+            .await
+            .unwrap();
+        let mut tagged: Vec<i32> = tags.into_keys().collect();
+        tagged.sort();
+        tagged
+    }
+
+    /// The empty folder an unmounted share leaves holds none of the series'
+    /// files, and that is no delete: they are still on the share.
+    #[tokio::test]
+    async fn a_delete_while_the_library_is_not_mounted_is_a_failure() {
+        let library = Library::with(&OWN, false).await;
+        tag(&library, &[5, 9]).await;
+        for episode in [5, 9] {
+            episode_tags::mark_grab_history_completed(
+                &library.db,
+                library.id,
+                episode,
+                OWN[0],
+                1024,
+            )
+            .await
+            .unwrap();
+        }
+        let away = library.root.path().join("nas");
+        std::fs::rename(library.media(), &away).unwrap();
+        std::fs::create_dir(library.media()).unwrap();
+
+        let outcome = library.bulk_delete(false).await;
+
+        assert!(outcome.succeeded.is_empty(), "{outcome:?}");
+        let failed = &outcome.failed[0];
+        assert!(
+            failed.reason.contains("Check that the library is mounted"),
+            "{failed:?}"
+        );
+        assert!(!failed.files_deleted && !failed.removed);
+        assert_eq!(tagged(&library).await, [5, 9]);
+
+        std::fs::remove_dir(library.media()).unwrap();
+        std::fs::rename(&away, library.media()).unwrap();
+        assert_eq!(library.bulk_delete(false).await.failed.len(), 0);
+        assert!(tagged(&library).await.is_empty());
+        assert!(!library.show().join(OWN[0]).exists());
+    }
+
+    /// "Season 3 Part 2" over a folder with the whole third season: none of
+    /// the files can be told to be this part's, so none goes and the
+    /// answer can't be that they did.
+    #[tokio::test]
+    async fn a_files_only_delete_that_finds_no_own_file_is_a_failure() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 3, Some(12))]).await;
+        let files: Vec<String> = (13..=22)
+            .map(|n| format!("Season 03/Attack on Titan - S03E{n}.mkv"))
+            .collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let library = Library::with(&files, false).await;
+        sqlx::query(
+            "UPDATE series SET title_english = 'Attack on Titan Season 3 Part 2' WHERE id = ?",
+        )
+        .bind(library.id)
+        .execute(&library.db)
+        .await
+        .unwrap();
+        tag(&library, &[1, 2, 10]).await;
+
+        let outcome = library.bulk_delete(false).await;
+
+        assert!(outcome.succeeded.is_empty(), "{outcome:?}");
+        let failed = &outcome.failed[0];
+        assert_eq!(
+            failed.reason,
+            "nothing was deleted from the series folder: \
+             10 other videos in it may belong to another season"
+        );
+        assert!(!failed.files_deleted && !failed.removed);
+        assert_eq!(tagged(&library).await, [1, 2, 10]);
+        for file in files {
+            assert!(library.show().join(file).is_file(), "{file}");
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// A media server's trickplay images and the season's own nfo and
+    /// poster are nothing without the episodes.
+    #[tokio::test]
+    async fn what_is_left_of_an_emptied_season_folder_goes_too() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 1, Some(0))]).await;
+        let tiles = "Season 1/[Judas] Mob Psycho 100 - S01E05.trickplay/320 - 10x10/0.jpg";
+        let leftovers = [
+            "Season 1/season.nfo",
+            "Season 1/folder.jpg",
+            "Season 1/season01-poster.jpg",
+            tiles,
+        ];
+        for (bin, extra) in [
+            (false, None),
+            (true, None),
+            (true, Some("Season 1/notes.txt")),
+            (false, Some("Season 1/cover art/scan 01.png")),
+        ] {
+            let library = Library::with(&all_seasons(), bin).await;
+            library.put("tvshow.nfo");
+            for file in leftovers.iter().chain(&extra) {
+                library.put(file);
+            }
+
+            assert_eq!(library.remove().await["folder"], "kept");
+
+            if let Some(extra) = extra {
+                for file in leftovers.iter().chain([&extra]) {
+                    assert!(library.show().join(file).is_file(), "{extra}: {file}");
+                }
+                assert!(!library.show().join(OWN[0]).exists());
+                continue;
+            }
+            assert_eq!(library.left(), THE_REST, "bin={bin}");
+            if bin {
+                let bin = library.root.path().join("bin");
+                let entries = crate::services::recycle::list_entries(bin.to_str().unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(entries.len(), 3);
+                assert!(
+                    entries.iter().any(|e| e.dir.join(tiles).is_file()),
+                    "the images can be restored"
+                );
+            }
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// The images a root-run media server made can't be moved out of the
+    /// season folder, but go with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_users_trickplay_folder_goes_into_the_bin_with_its_season() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 1, Some(0))]).await;
+        let library = Library::with(&all_seasons(), true).await;
+        library.put("tvshow.nfo");
+        let tiles = "Season 1/[Judas] Mob Psycho 100 - S01E05.trickplay/0.jpg";
+        library.put(tiles);
+        let folder = library.show().join(tiles);
+        let Some(locked) = crate::test_support::LockedFolders::new(&[folder.parent().unwrap()])
+        else {
+            return;
+        };
+
+        assert_eq!(library.remove().await["folder"], "kept");
+
+        assert_eq!(library.left(), THE_REST);
+        drop(locked);
+        for entry in walk_files(&library.root.path().join("bin")) {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = entry.parent().unwrap();
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                out.extend(walk_files(&entry.path()));
+            } else {
+                out.push(entry.path());
+            }
+        }
+        out
+    }
+
+    /// A state whose media server takes a second over a rescan, which the
+    /// cleanup asks for between the files and the rows.
+    async fn with_slow_media_server(db: &SqlitePool) -> (crate::AppState, wiremock::MockServer) {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let server = MockServer::start().await;
+        let slow = ResponseTemplate::new(204).set_delay(std::time::Duration::from_secs(1));
+        Mock::given(any()).respond_with(slow).mount(&server).await;
+        let state = build_test_app_state(db.clone(), None);
+        *state.jellyfin.write().await = Some(crate::services::jellyfin::JellyfinClient::new(
+            crate::services::jellyfin::MediaServerKind::Jellyfin,
+            &server.uri(),
+            "key",
+        ));
+        (state, server)
+    }
+
+    /// A reverse proxy's time limit: the connection closes, and the handler's
+    /// future is dropped where it waits.
+    async fn cut<T>(request: impl Future<Output = T>) {
+        let limit = std::time::Duration::from_millis(500);
+        let answer = tokio::time::timeout(limit, request).await;
+        assert!(answer.is_err(), "cut before it answered");
+        assert!(
+            !crate::services::shutdown::global().in_progress().is_empty(),
+            "a stop waits for what goes on"
+        );
+    }
+
+    async fn eventually(db: &SqlitePool, sql: &'static str) -> bool {
+        for _ in 0..200 {
+            if sqlx::query_scalar::<_, bool>(sql)
+                .fetch_one(db)
+                .await
+                .unwrap()
+            {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_removal_whose_request_is_cut_is_still_carried_out() {
+        let library = Library::with(&OWN, true).await;
+        let (state, _server) = with_slow_media_server(&library.db).await;
+        let form = RemoveSeriesForm {
+            id: library.id,
+            delete_files: Some(true),
+            add_exclusion: Some(true),
+        };
+
+        cut(remove_series(State(state), Json(form))).await;
+
+        assert!(
+            eventually(&library.db, "SELECT COUNT(*) = 0 FROM series").await,
+            "the series stays, and says every episode is there"
+        );
+        assert!(!library.show().exists());
+        assert!(
+            eventually(
+                &library.db,
+                "SELECT COUNT(*) = 1 FROM external_sync_exclusions"
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bulk_delete_whose_request_is_cut_is_still_carried_out() {
+        for remove in [true, false] {
+            let library = Library::with(&OWN, true).await;
+            tag(&library, &[5, 9]).await;
+            let other = seed_series(&library.db, 101_347, "Kusuriya no Hitorigoto").await;
+            let folder = library.media().join("Kusuriya no Hitorigoto");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Kusuriya no Hitorigoto - S01E01.mkv"), b"1").unwrap();
+            let (state, _server) = with_slow_media_server(&library.db).await;
+            let request = BulkDeleteRequest {
+                series_ids: vec![library.id, other],
+                delete_files: true,
+                remove_series: remove,
+                add_exclusion: false,
+            };
+
+            cut(bulk_delete(State(state), Json(request))).await;
+
+            let done = if remove {
+                "SELECT COUNT(*) = 0 FROM series"
+            } else {
+                "SELECT COUNT(*) = 0 FROM episode_quality_tags"
+            };
+            assert!(eventually(&library.db, done).await, "remove={remove}");
+            assert!(!library.show().exists());
+            // The series after the one that was cut.
+            for _ in 0..200 {
+                if !folder.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(!folder.exists(), "remove={remove}");
+        }
     }
 
     #[cfg(unix)]

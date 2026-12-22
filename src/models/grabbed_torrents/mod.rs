@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use sqlx::{Row, SqlitePool};
 
 mod usenet_post;
@@ -981,6 +983,19 @@ pub async fn imported_source_paths_for_series(
         .collect())
 }
 
+/// The library folders of the series a grab was for: its own, and each one
+/// auto-expand gave a part of it to.
+pub async fn series_folders(db: &SqlitePool, grab_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT folder_name FROM series \
+         WHERE id = (SELECT series_id FROM grabbed_torrents WHERE id = ?1) \
+            OR id IN (SELECT series_id FROM grabbed_torrent_series WHERE grab_id = ?1)",
+    )
+    .bind(grab_id)
+    .fetch_all(db)
+    .await
+}
+
 /// A grab's `client_content_path`, where a delete looks for the
 /// download-side copy. Empty when unknown.
 pub async fn get_client_content_path(db: &SqlitePool, grab_id: i64) -> String {
@@ -1284,6 +1299,31 @@ pub async fn list_narrowing_owed(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>,
     .fetch_all(db)
     .await?;
     Ok(rows.iter().map(row_to_grab).collect())
+}
+
+/// The releases of `series_id` (of every series for `None`) whose imported
+/// grabs were all Ryokan's own choice ([`is_automatic`]), as (series id,
+/// release title). A title a person ever picked is not among them.
+pub async fn titles_picked_by_ryokan(
+    db: &SqlitePool,
+    series_id: Option<i64>,
+) -> Result<HashSet<(i64, String)>, sqlx::Error> {
+    let which = match series_id {
+        Some(_) => "series_id = ?1",
+        None => "?1 IS NULL AND series_id IS NOT NULL",
+    };
+    // `+state` keeps SQLite off the state index, which holds every import.
+    let sql = format!(
+        "SELECT series_id, torrent_name FROM grabbed_torrents \
+         WHERE {which} AND +state = 'imported' \
+         GROUP BY series_id, torrent_name \
+         HAVING MIN(COALESCE(automatic, 0)) = 1"
+    );
+    let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(series_id)
+        .fetch_all(db)
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Whether the grab imports only the files its routes name
@@ -2512,8 +2552,8 @@ pub struct GrabbedTorrentWithSeries {
     /// How many grabs this one superseded.
     pub replaces_count: i64,
     /// Why a `failed` row is on the blocklist: `misgrab`,
-    /// `import_stalled`, `client_error`, `not_an_upgrade`, or empty for
-    /// an import failure.
+    /// `import_stalled`, `client_error`, `not_an_upgrade`,
+    /// `unusable_file`, or empty for an import failure.
     pub failure_reason: String,
 }
 
@@ -2539,6 +2579,7 @@ impl GrabbedTorrentWithSeries {
             crate::services::post_processing::IMPORT_STALLED_REASON => "Import stalled",
             crate::services::redownload::CLIENT_ERROR_REASON => "Download failed",
             crate::services::post_processing::NOT_AN_UPGRADE_REASON => "Not an upgrade",
+            crate::services::post_processing::UNUSABLE_FILE_REASON => "Unusable file",
             NOT_FETCHED => "Not fetched",
             other => other,
         }

@@ -173,7 +173,8 @@ async fn a_double_episode_over_a_locked_folder(hash: &str, bin: Option<&Path>) {
     if !refuses {
         return;
     }
-    assert_ne!(grab_state(&fx, fx.grab_id).await, "imported");
+    // A lock can be lifted, so the release is not to blame.
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "pending");
     for path in [&five, &its_subtitles, &six] {
         assert_eq!(
             std::fs::read_to_string(path).unwrap_or_default(),

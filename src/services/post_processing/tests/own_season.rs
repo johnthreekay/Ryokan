@@ -363,3 +363,125 @@ async fn an_import_leaves_the_next_part_s_unmarked_files() {
     }
     anibridge::clear_cache_for_tests().await;
 }
+
+/// Packs put the show's name, a year or an arc in the folder beside the
+/// season (`[ShafinKun] K-On!`), or tell their seasons apart by the name
+/// alone (`K-On!` and `K-On!!`). Episode 1 of K-ON! replaces its own old
+/// file, never K-ON!!'s in the folder next to it.
+#[tokio::test]
+async fn an_upgrade_leaves_a_file_in_a_folder_named_for_another_season() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let mut lost = Vec::new();
+    for (hash, own, other) in [
+        (
+            "f282year",
+            "K-ON! Season 1 (2009)/[Trix] K-ON! - 01 (BD 1080p AV1) [5062F898].mkv",
+            "K-ON! Season 2 (2010)/[Trix] K-ON!! - 01 (BD 1080p AV1) [FD600E1A].mkv",
+        ),
+        (
+            "f282short",
+            "K-ON! S1/[Trix] K-ON! - 01 (BD 1080p AV1) [5062F898].mkv",
+            "K-ON! S2/[Trix] K-ON!! - 01 (BD 1080p AV1) [FD600E1A].mkv",
+        ),
+        (
+            "f282marks",
+            "K-On!/K-ON! Ep 01 - Dissolution!.mkv",
+            "K-On!!/K-ON!! Ep 01 - Seniors!.mkv",
+        ),
+    ] {
+        let files = ["[MTBB] K-ON! - 01 (BD 1080p) [D923AA0B].mkv"];
+        let title = "[MTBB] K-ON! - 01 (BD 1080p)";
+        let fx = seed_import_fixture(hash, title, &[1], false, &files).await;
+        crate::test_support::make_k_on(&fx.db, fx.series_id).await;
+        write_sources(&fx, &files);
+        let series_dir = fx.media_root.path().join("K-ON!");
+        let (own, other) = (series_dir.join(own), series_dir.join(other));
+        for path in [&own, &other] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, OLD_BODY).unwrap();
+        }
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert!(!own.exists(), "{}: the old file stayed", own.display());
+        if !other.exists() {
+            lost.push(other);
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "importing K-ON!'s episode 1 deleted K-ON!!'s: {lost:#?}"
+    );
+}
+
+/// A sequel's own files in the folder packs ship them in, under its
+/// English title: a better episode 1 takes the old one's place, and does
+/// not land beside it. The mappings have K-ON!! in season 2 twice, so the
+/// season alone would not say whose the file is.
+#[tokio::test]
+async fn an_upgrade_replaces_a_sequel_s_file_in_a_folder_of_its_own_title() {
+    use crate::services::anibridge;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_placements_for_tests(&[
+        (7791, 87501, 2, Some(-2)),
+        (7791, 87501, 2, Some(0)),
+    ])
+    .await;
+    let files = ["[MTBB] K-ON!! - 01 (BD 1080p).mkv"];
+    let title = "[MTBB] K-ON!! - 01 (BD 1080p)";
+    let fx = seed_import_fixture("f282sequel", title, &[1], false, &files).await;
+    sqlx::query(
+        "UPDATE series SET anilist_id = 7791, title = 'K-ON!!', title_romaji = 'K-ON!!', \
+         title_english = 'K-ON! Season 2', folder_name = 'K-ON!!', episodes = 26, \
+         cumulative_prior_episodes = 13, cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+    let old = fx
+        .media_root
+        .path()
+        .join("K-ON!!/K-ON! Season 2 (2010)/[Trix] K-ON!! - 01 (BD 1080p AV1) [FD600E1A].mkv");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, OLD_BODY).unwrap();
+
+    post_processing::run_once(&fx.state).await;
+    anibridge::clear_cache_for_tests().await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(!old.exists(), "the old file was left beside the new one");
+}
+
+/// A tag row would put K-ON!!'s episode on K-ON!'s page as downloaded.
+#[tokio::test]
+async fn the_classify_sweep_tags_no_episode_from_a_folder_named_for_another_entry() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_import_fixture("f282sweep", "[MTBB] K-ON! - 09", &[9], false, &[]).await;
+    crate::test_support::make_k_on(&fx.db, fx.series_id).await;
+    let folder = fx.media_root.path().join("K-ON!");
+    for rel in [
+        "K-On!/K-ON! Ep 01 - Dissolution!.mkv",
+        "K-On!!/K-ON!! Ep 01 - Seniors!.mkv",
+        "K-On!!/K-ON!! Ep 02 - Clean Up!.mkv",
+    ] {
+        let path = folder.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, OLD_BODY).unwrap();
+    }
+
+    post_processing::scan_series_for_unclassified(&fx.state, fx.series_id).await;
+
+    let rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT episode_number FROM episode_quality_tags WHERE series_id = ? \
+         AND state = 'completed' ORDER BY episode_number",
+    )
+    .bind(fx.series_id)
+    .fetch_all(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(rows, [1]);
+}

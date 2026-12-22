@@ -12,11 +12,11 @@ use crate::{
     models::{config, episode_tags, local_metadata, mal_entry_titles, monitoring, rss, series},
     services::grab_commit::GrabSeries,
     services::group_filter::GroupFilter,
-    services::scoring::{self, DubMarker},
+    services::scoring,
     services::source::{self, ClassificationResult, Resolution, Source},
     services::upgrade::GrabsSeen,
     services::{
-        anilist::AnimeDetail, auto_search, identify, indexers, logger, media,
+        anilist::AnimeDetail, auto_search, identify, indexers, library_root, logger, media,
         monitoring as monitoring_service, numbering, own_season, quality, release_title,
     },
 };
@@ -341,17 +341,8 @@ impl EntryName {
     fn qualifying(segment: &str) -> Option<Self> {
         let normalized = auto_search::normalize_title(segment);
         let words: Vec<String> = normalized.split_whitespace().map(str::to_string).collect();
-        let distinctive: HashSet<&str> = words
-            .iter()
-            .map(String::as_str)
-            .filter(|w| {
-                w.chars().count() > 1
-                    && !auto_search::is_generic_title_token(w)
-                    && !auto_search::is_season_marker_token(w)
-                    && !w.chars().all(|c| c.is_ascii_digit())
-            })
-            .collect();
-        (distinctive.len() >= 2).then_some(Self { normalized, words })
+        let distinctive = auto_search::distinctive_words(&normalized).len();
+        (distinctive >= 2).then_some(Self { normalized, words })
     }
 }
 
@@ -366,9 +357,6 @@ struct PendingCandidate {
     /// The item's source classification, computed once in the upgrade
     /// gate and reused by the grab.
     classification: ClassificationResult,
-    /// The title is a dub without the original audio, and the user prefers
-    /// subs: it loses a tie to any other release of its episode.
-    unwanted_dub: bool,
 }
 
 impl SeriesMeta {
@@ -570,6 +558,28 @@ impl SeriesMeta {
             .with_specials_as_episodes(!media::is_tv_format(&self.series.format));
         }
         self
+    }
+
+    /// Whether a season 0 tag (`S00E01`) is another entry's special and no
+    /// episode of this series (`identify::takes_season_zero`).
+    fn is_another_entrys_special(&self, title: &release_title::ParsedTitle) -> bool {
+        title.is_season_zero()
+            && !identify::takes_season_zero(
+                &self.series.format,
+                self.series.episodes,
+                self.franchise.as_deref(),
+            )
+    }
+
+    /// The episodes `title` gives, read by this series' names.
+    fn reading(&self, title: &release_title::ParsedTitle) -> release_title::SeriesReading {
+        if self.is_another_entrys_special(title) {
+            return release_title::SeriesReading {
+                episodes: HashSet::new(),
+                via: release_title::ReadingSource::None,
+            };
+        }
+        title.for_series(&self.anchors)
     }
 
     fn with_franchise(mut self, franchise: Option<Arc<identify::Franchise>>) -> Self {
@@ -1013,8 +1023,8 @@ async fn named_metas(
     metas
 }
 
-/// What keeps a title that names no episode from being a one-episode
-/// entry's one release (`SeriesMeta::whole_entry_refusal`).
+/// What keeps a title from being a one-episode entry's one release
+/// (`SeriesMeta::whole_entry_refusal` for one that names no episode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WholeEntryRefusal {
     /// The title states a year the entry cannot have: another film or
@@ -1025,6 +1035,9 @@ pub enum WholeEntryRefusal {
     /// Another entry of the franchise, or a library series outside it,
     /// can claim the title as well.
     Claimed(identify::Tie),
+    /// The title counts past the entry
+    /// (`identify::counts_past_the_target`): another entry's episode.
+    PastTheEntry(i32),
 }
 
 impl WholeEntryRefusal {
@@ -1034,6 +1047,7 @@ impl WholeEntryRefusal {
             Self::OtherYear(year) => format!("dated {year}"),
             Self::WithSpecials => "a series with its specials".to_string(),
             Self::Claimed(tie) => format!("also {}", tie.title),
+            Self::PastTheEntry(number) => format!("numbered {number}"),
         }
     }
 }
@@ -1103,8 +1117,8 @@ impl WholeEntry {
         Self { metas }
     }
 
-    /// What keeps `title`, which names no episode, from being the
-    /// entry's one release.
+    /// What keeps `title` from being the entry's one release when no
+    /// number says it is.
     pub fn refusal(&self, title: &str) -> Option<WholeEntryRefusal> {
         let parsed = parse_release(&title_item(title));
         let item_tokens = auto_search::token_set(&parsed.normalized_title);
@@ -1567,7 +1581,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
 
         matched += 1;
 
-        // The group filter, monitoring, the file on disk and what is
+        // The release filter, monitoring, the file on disk and what is
         // downloading: one refusal, in the gate's own words.
         let accepted = match gates.judge(&item, &found).await {
             Ok(accepted) => accepted,
@@ -1595,10 +1609,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             }
         };
 
-        let unwanted_dub =
-            cfg.prefer_subs && scoring::dub_marker(&item.title) == Some(DubMarker::DubOnly);
         pending.push(PendingCandidate {
-            unwanted_dub,
             item,
             item_key,
             found,
@@ -2471,7 +2482,7 @@ impl<'a> Gates<'a> {
             ));
         }
         if let Err(refusal) =
-            GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.group)
+            GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.title, &item.group)
         {
             return Err(refusal.reason(&item.group));
         }
@@ -2500,6 +2511,16 @@ impl<'a> Gates<'a> {
         {
             return Err("Special release of a TV series".to_string());
         }
+        if self
+            .all_meta
+            .iter()
+            .find(|m| m.series.id == found.series.id)
+            .is_some_and(|m| m.is_another_entrys_special(&found.parsed.title))
+        {
+            return Err(
+                "Tagged season 0, a special of the show and no episode of this series".to_string(),
+            );
+        }
 
         let monitored_eps = if let Some(cached) = self.monitored_cache.get(&found.series.id) {
             cached.clone()
@@ -2523,13 +2544,15 @@ impl<'a> Gates<'a> {
         let (disk_files, unclear) = if let Some(cached) = self.disk_cache.get(&found.series.id) {
             cached
         } else {
-            let files = own_season::read_files(
+            let files = library_root::held_files(
                 db,
+                self.cfg,
                 found.series.id,
+                &found.series.folder_name,
                 i64::from(found.series.episodes.unwrap_or(0)),
-                media::scan_series_folder(&self.cfg.media_root, &found.series.folder_name).await,
             )
-            .await;
+            .await
+            .files;
             self.disk_cache
                 .entry(found.series.id)
                 .or_insert((files.present(), files.unclear_episodes()))
@@ -2574,6 +2597,12 @@ impl<'a> Gates<'a> {
         {
             return Err("Not a BluRay release, and finished series take BluRay only".to_string());
         }
+        let classification = if disk_files.is_empty() {
+            classification
+        } else {
+            source::ask_page_of_guessed_bluray(db, classification, &item.info_hash, &item.link)
+                .await
+        };
         // The release's Custom Format total, for the upgrade gate's
         // comparison with the file on disk. No size (a feed gives none)
         // and no SeaDex on either side: the file on disk has no hash to
@@ -2594,6 +2623,7 @@ impl<'a> Gates<'a> {
             policy: &self.policy,
             cfs: &self.cfs,
             now_secs: self.now_secs,
+            incoming_title: &item.title,
             incoming_revision: media::parse_release_revision(&item.title),
             incoming_group: &item.group,
             incoming_cf_score,
@@ -3051,7 +3081,6 @@ fn compare_candidates(a: &PendingCandidate, b: &PendingCandidate) -> Ordering {
     let revision = |c: &PendingCandidate| media::parse_release_revision(&c.item.title).version;
     a.score
         .cmp(&b.score)
-        .then_with(|| b.unwanted_dub.cmp(&a.unwanted_dub))
         .then_with(|| revision(a).cmp(&revision(b)))
         .then_with(|| (!a.item.is_batch).cmp(&(!b.item.is_batch)))
         .then_with(|| resolution_rank(&a.item.resolution).cmp(&resolution_rank(&b.item.resolution)))
@@ -3227,6 +3256,7 @@ pub(crate) struct UpgradeGate<'a> {
     pub cfs: &'a [crate::services::custom_formats::CompiledCustomFormat],
     /// Unix seconds "now", for the file-age window.
     pub now_secs: i64,
+    pub incoming_title: &'a str,
     pub incoming_revision: media::ReleaseRevision,
     pub incoming_group: &'a str,
     pub incoming_cf_score: i32,
@@ -3443,7 +3473,7 @@ fn evaluate_candidate(
 /// revision and group from its release title, its Custom Format total,
 /// and its age from the file's mtime. A file with no tag row has no known
 /// group, so a revision can never replace it (Sonarr's "existing release
-/// group is unknown"), while quality and score upgrades still can.
+/// group is unknown"), and no score, while quality upgrades still can.
 fn episode_is_upgradeable(
     ep: &i32,
     parsed_eps: &HashSet<i32>,
@@ -3457,7 +3487,7 @@ fn episode_is_upgradeable(
         return Err(source::UpgradeRejection::ExistingUnclassified);
     };
     if gate.unclear.contains(ep) {
-        return Err(source::UpgradeRejection::SeasonUnclear);
+        return Err(own_season::SeriesFiles::refusal(existing));
     }
     if !gate.series_allows_upgrades {
         return Err(source::UpgradeRejection::SeriesUpgradesOff);
@@ -3505,15 +3535,18 @@ fn episode_is_upgradeable(
     });
     let existing_file = source::ExistingFile {
         classification: &existing_classification,
+        release_title: if scorable { release_title } else { "" },
         revision: media::parse_release_revision(release_title),
         release_group,
         cf_score: existing_cf_score,
         age_days: existing
             .modified_secs
             .map(|m| (gate.now_secs - m).max(0) / 86_400),
+        picked_by_ryokan: tag.is_some_and(|t| t.picked_by_ryokan),
     };
     let candidate = source::UpgradeCandidate {
         classification: incoming,
+        title: gate.incoming_title,
         revision: gate.incoming_revision,
         release_group: gate.incoming_group,
         cf_score: gate.incoming_cf_score,
@@ -3648,7 +3681,7 @@ fn match_against(
     };
 
     let siblings = related_family(meta, all_meta);
-    let reading = parsed.title.for_series(&meta.anchors);
+    let reading = meta.reading(&parsed.title);
     // The release holds one of the row's own titles whole: its number
     // is the entry's own.
     let own_name = meta
@@ -3774,13 +3807,13 @@ impl SeriesMatch {
 
 /// `best_series_match`, then `identify` on the winner. When another entry
 /// of the winner's franchise fits the release better, that entry takes it
-/// if it is a tracked series the release also matches; otherwise only a
-/// tracked series that the year in the title is does. Never a runner-up by
-/// score: the runner-up is the series the release fits worse. When
-/// another tracked series fits it just as well (a tie), neither takes it,
-/// as Sonarr rejects a release two library series match. A tie
-/// with an untracked entry is the winner's, unless the title's name says
-/// more than both.
+/// if it is a tracked series the release also matches and its own
+/// franchise agrees; otherwise only a tracked series that the year in the
+/// title is does. Never a runner-up by score: the runner-up is the series
+/// the release fits worse. When another tracked series fits it just as
+/// well (a tie), neither takes it, as Sonarr rejects a release two library
+/// series match. A tie with an untracked entry is the winner's, unless the
+/// title's name says more than both.
 fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMatch {
     let Some(winner) = best_series_match(item, all_meta) else {
         return SeriesMatch::None;
@@ -3792,23 +3825,26 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
     else {
         return SeriesMatch::Found(winner);
     };
-    // The library row that is franchise entry `entry`, if any.
-    let row_for = |entry: i64| {
-        all_meta.iter().find(|m| {
-            m.series.id != winner.series.id
-                && (m.series.anilist_id == entry
-                    || franchise
-                        .entry(entry)
-                        .and_then(|e| e.mal_id)
-                        .is_some_and(|mal| m.series.anilist_id < 0 && m.series.mal_id == Some(mal)))
-        })
+    // Whether a library row is entry `entry` of `franchise`.
+    let is_entry = |row: &series::Series, franchise: &identify::Franchise, entry: i64| {
+        row.anilist_id == entry
+            || franchise
+                .entry(entry)
+                .and_then(|e| e.mal_id)
+                .is_some_and(|mal| row.anilist_id < 0 && row.mal_id == Some(mal))
     };
-    let rival = match identify::identify_parsed(franchise, &winner.parsed.title) {
+    // The other library row that is that entry, if any.
+    let row_for = |franchise: &identify::Franchise, entry: i64| {
+        all_meta
+            .iter()
+            .find(|m| m.series.id != winner.series.id && is_entry(&m.series, franchise, entry))
+    };
+    let mut rival = match identify::identify_parsed(franchise, &winner.parsed.title) {
         identify::Verdict::Rival(rival) => rival,
         // A tracked sequel with nothing out is no other reading: every
         // weekly of the season before it would be refused for it.
         identify::Verdict::Ambiguous { entry, title }
-            if row_for(entry).is_some_and(|m| m.out_before_start != Some(0)) =>
+            if row_for(franchise, entry).is_some_and(|m| m.out_before_start != Some(0)) =>
         {
             return SeriesMatch::Tied {
                 winner,
@@ -3825,7 +3861,7 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
         }
         _ => return SeriesMatch::Found(winner),
     };
-    if let Some(row) = rival.entry.and_then(row_for) {
+    if let Some(row) = rival.entry.and_then(|entry| row_for(franchise, entry)) {
         let parsed = parse_release(item);
         let item_tokens = auto_search::token_set(&parsed.normalized_title);
         let item_core_tokens = auto_search::token_set(&parsed.core_title);
@@ -3838,8 +3874,41 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
             collapsed: &parsed.collapsed_title,
             collapsed_core: &parsed.collapsed_core_title,
         };
-        if let Some((_, _, result)) = match_against(&parsed, &item_view, row, all_meta) {
-            return SeriesMatch::Found(result);
+        let matched = |row| match_against(&parsed, &item_view, row, all_meta).map(|(_, _, m)| m);
+        if let Some(result) = matched(row) {
+            // The row's franchise is asked as well. To Railgun S, `Railgun T
+            // S01` is the first season's by its tag; to the first season it
+            // is Railgun T's by its name.
+            let Some((theirs, identify::Verdict::Rival(second))) = row
+                .franchise
+                .as_ref()
+                .map(|f| (f, identify::identify_parsed(f, &winner.parsed.title)))
+            else {
+                return SeriesMatch::Found(result);
+            };
+            // A third series it names has to take the release as its own: a
+            // tie is no reason to pass it on twice.
+            if let Some(third) = second.entry.and_then(|entry| row_for(theirs, entry))
+                && third.franchise.as_ref().is_some_and(|f| {
+                    matches!(
+                        identify::identify_parsed(f, &winner.parsed.title),
+                        identify::Verdict::Target | identify::Verdict::Spans
+                    )
+                })
+                && let Some(result) = matched(third)
+            {
+                return SeriesMatch::Found(result);
+            }
+            // The name says more than a season tag: `New Game!! S01` is the
+            // second season's, which TVDB has as season 2.
+            let names_winner = second
+                .entry
+                .is_some_and(|entry| is_entry(&winner.series, theirs, entry));
+            match (rival.tier.is_by_name(), second.tier.is_by_name()) {
+                (true, false) => return SeriesMatch::Found(result),
+                (false, true) if names_winner => return SeriesMatch::Found(winner),
+                _ => rival = second,
+            }
         }
     }
     // The winner's franchise need not hold the show the title is about,

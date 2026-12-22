@@ -86,6 +86,13 @@
                 <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Sonarr server.</div>
                 {% endif %}
             {% endcall %}
+            {% call ui::field("Season numbers", for_id = "sonarr_season_numbers", field_hint = "Where Seerr gets its series metadata: TMDB, unless you changed the metadata provider in Seerr. The two number seasons differently, so with the wrong one a request can add another season.") %}
+                <select name="sonarr_season_numbers" id="sonarr_season_numbers">
+                    {% for n in crate::services::anibridge::SeasonNumbers::ALL %}
+                    <option value="{{ n.as_str() }}"{% if sonarr_season_numbers == n %} selected{% endif %}>{{ n.label() }}</option>
+                    {% endfor %}
+                </select>
+            {% endcall %}
         {% endcall %}
 
         {% call ui::card("Seerr (Radarr API Compatibility)") %}

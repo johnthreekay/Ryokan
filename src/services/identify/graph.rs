@@ -187,15 +187,32 @@ impl NameFields {
     ];
 }
 
+/// A season of a TVDB show that holds an entry. The number alone says which
+/// only within one show: an OVA can be season 2 of a show of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TvdbPlace {
+    pub show: i64,
+    pub season: i32,
+    /// The offset from the entry's episodes to the season's, when known.
+    pub before: Option<i32>,
+}
+
+impl TvdbPlace {
+    /// Whether an episode of the season is one of the entry's `count`.
+    pub fn holds(&self, count: Option<i32>, episode: i32) -> Option<bool> {
+        let (before, count) = self.before.zip(count)?;
+        Some((before + 1..=before + count).contains(&episode))
+    }
+}
+
 /// Where one entry's episodes sit in each numbering a release may use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Frames {
     /// Episodes before this entry along its TV PREQUEL chain (a curated
     /// offset when there is one).
     pub absolute: i32,
-    /// The TVDB seasons (never season 0, the specials), each with the
-    /// offset from the entry's episodes to the season's when known.
-    pub tvdb: Vec<(i32, Option<i32>)>,
+    /// The TVDB seasons, never season 0, the specials.
+    pub tvdb: Vec<TvdbPlace>,
     /// The TVDB show those seasons are of, when it is one show.
     pub tvdb_show: Option<i64>,
     /// The first year of the TVDB show (`JoJo's Bizarre Adventure (2012)`
@@ -203,6 +220,13 @@ pub(super) struct Frames {
     pub tvdb_start_year: Option<i32>,
     /// The numberings the entry shares with others, and its numbers there.
     pub spans: Vec<Span>,
+}
+
+impl Frames {
+    /// The TVDB shows whose season 1 holds the entry.
+    pub fn first_season_of(&self) -> impl Iterator<Item = i64> + '_ {
+        self.tvdb.iter().filter(|p| p.season == 1).map(|p| p.show)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -222,12 +246,18 @@ pub struct EntryCard {
     /// season; season 1 for a first TV entry with neither.
     pub(super) seasons: Vec<i32>,
     pub(super) parts: Vec<i32>,
+    /// Whether a name of the entry calls it the final season. `None` in a
+    /// franchise with no entry named so, where a title's `The Final
+    /// Season` picks out nothing.
+    pub(super) final_season: Option<bool>,
     /// A movie series' part number (`Kizumonogatari II`).
     pub(super) sequence: Option<i32>,
     pub(super) frames: Frames,
     /// Reached from the target through `PREQUEL` / `SEQUEL` / `PARENT`
     /// edges alone (the target included).
     pub on_chain: bool,
+    /// The entries its `SEQUEL` edges lead to.
+    pub(super) sequels: Vec<i64>,
     /// The entry's Latin titles (romaji, English, synonyms, the target's
     /// alternates) as `names::clean_title` reads them: a title that is exactly
     /// one of these names the entry outright, as Sonarr matches a series.
@@ -254,7 +284,7 @@ impl EntryCard {
     /// beside the seasons.
     pub fn seasons_in_a_pack(&self) -> Vec<i32> {
         if matches!(self.format.as_str(), "OVA" | "SPECIAL") {
-            self.frames.tvdb.iter().map(|&(season, _)| season).collect()
+            self.frames.tvdb.iter().map(|place| place.season).collect()
         } else {
             self.seasons.clone()
         }
@@ -271,6 +301,18 @@ impl EntryCard {
 pub struct Franchise {
     pub(super) target: usize,
     pub(super) entries: Vec<EntryCard>,
+    /// The target's place among specials (or OVAs, or ONAs) that are one
+    /// release each and follow one another: 2 for the second of two, 1
+    /// for one that follows a series. Always 1 for a film: a film is
+    /// numbered by its own name (`EntryCard::sequence`), and the fifth
+    /// Detective Conan film is no `Detective Conan 005`.
+    pub(super) place_in_run: i32,
+    /// The target is filed among a show's specials
+    /// ([`FranchiseGraph::is_among_specials`]).
+    pub(super) among_specials: bool,
+    /// The franchise without the target's alternate titles, for a target
+    /// whose own titles call it the final season.
+    pub(super) own_titled: Option<Box<Franchise>>,
 }
 
 impl Franchise {
@@ -282,8 +324,30 @@ impl Franchise {
         &self.entries
     }
 
+    /// How many of its entries are one release each: films, one-episode
+    /// OVAs and specials.
+    pub fn single_entries(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_single_entry()).count()
+    }
+
     pub fn entry(&self, id: i64) -> Option<&EntryCard> {
         self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Every entry reached from `entry` through `SEQUEL` edges.
+    pub(super) fn seasons_after(&self, entry: &EntryCard) -> Vec<&EntryCard> {
+        let mut seen: HashSet<i64> = HashSet::from([entry.id]);
+        let mut queue = entry.sequels.clone();
+        let mut after = Vec::new();
+        while let Some(id) = queue.pop() {
+            if seen.insert(id)
+                && let Some(next) = self.entry(id)
+            {
+                queue.extend(&next.sequels);
+                after.push(next);
+            }
+        }
+        after
     }
 
     /// Whether an entry of the target's main chain besides it is known to
@@ -293,7 +357,7 @@ impl Franchise {
         self.entries.iter().enumerate().any(|(i, entry)| {
             i != self.target
                 && entry.on_chain
-                && entry.frames.tvdb.iter().any(|(s, _)| *s == season)
+                && entry.frames.tvdb.iter().any(|place| place.season == season)
         })
     }
 }
@@ -368,7 +432,11 @@ impl FranchiseGraph {
                 .filter(|r| r.id == entry.id && r.season > 0)
             {
                 shows.insert(row.tvdb_id);
-                entry.frames.tvdb.push((row.season, row.episode_offset));
+                entry.frames.tvdb.push(TvdbPlace {
+                    show: row.tvdb_id,
+                    season: row.season,
+                    before: row.episode_offset,
+                });
                 if !entry.seasons.contains(&row.season) {
                     entry.seasons.push(row.season);
                 }
@@ -383,9 +451,53 @@ impl FranchiseGraph {
         }
         let chain = self.chain_from(target);
         let mut spans = shared::spans_of(self);
+        let has_final_season = entries.iter().any(|e| e.final_season == Some(true));
         for entry in &mut entries {
             entry.on_chain = chain.contains(&entry.id);
+            entry.final_season = entry.final_season.filter(|_| has_final_season);
             entry.frames.spans = spans.remove(&entry.id).unwrap_or_default();
+        }
+        for edge in &self.edges {
+            let (before, after) = match Relation::parse(&edge.relation) {
+                Relation::Sequel => (edge.from, edge.to),
+                Relation::Prequel => (edge.to, edge.from),
+                _ => continue,
+            };
+            if let Some(entry) = entries.iter_mut().find(|e| e.id == before)
+                && !entry.sequels.contains(&after)
+            {
+                entry.sequels.push(after);
+            }
+        }
+        let final_season = entries[target_index].final_season == Some(true);
+        let own_titled = if final_season && !alternates.is_empty() {
+            self.build_with_names(target, &[], names)
+                .filter(|own| own.target().final_season == Some(true))
+                .map(Box::new)
+        } else {
+            None
+        };
+        // The final season is its own part 1 once another entry is named its
+        // part 2: `The Final Season Part 2` is not it. By its own titles: a
+        // special that a person also calls `The Final Season` is no part 1.
+        let second_parts: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.final_season == Some(true) && e.parts.contains(&2))
+            .flat_map(|e| e.exact_names.iter().cloned())
+            .collect();
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let own_names = match &own_titled {
+                Some(own) if i == target_index => &own.target().exact_names,
+                _ => &entry.exact_names,
+            };
+            if entry.final_season == Some(true)
+                && entry.parts.is_empty()
+                && own_names
+                    .iter()
+                    .any(|name| second_parts.contains(&format!("{name}part2")))
+            {
+                entry.parts.push(1);
+            }
         }
         // A first TV entry with no season marker and no TVDB row is
         // season 1 by convention. Not one whose TV prequels were passed
@@ -402,8 +514,57 @@ impl FranchiseGraph {
         }
         Some(Franchise {
             target: target_index,
+            place_in_run: self.place_in_run(target, &entries),
+            among_specials: self.is_among_specials(&entries[target_index]),
             entries,
+            own_titled,
         })
+    }
+
+    /// Whether TVDB files `entry` in season 0, the specials of a show. One
+    /// it files in a regular season as well (an OVA with a show of its own)
+    /// only when season 0 starts with it. An entry not in the mappings goes
+    /// by its name (`Quanzhi Gaoshou Specials`).
+    fn is_among_specials(&self, entry: &EntryCard) -> bool {
+        let mut placed = self.tvdb.iter().filter(|r| r.id == entry.id).peekable();
+        if placed.peek().is_none() {
+            return [&entry.names.romaji, &entry.names.english]
+                .into_iter()
+                .flatten()
+                .any(|name| name.format_word);
+        }
+        let (specials, regular): (Vec<&TvdbRow>, Vec<&TvdbRow>) =
+            placed.partition(|r| r.season == 0);
+        !specials.is_empty()
+            && (regular.is_empty() || specials.iter().any(|r| r.episode_offset == Some(0)))
+    }
+
+    /// `Franchise::place_in_run` for `target`.
+    fn place_in_run(&self, target: i64, entries: &[EntryCard]) -> i32 {
+        let card = |id: i64| {
+            entries
+                .iter()
+                .find(|e| e.id == id && e.is_single_entry() && e.format != "MOVIE")
+        };
+        let mut run: Vec<i64> = vec![target];
+        while let Some(entry) = run.last().and_then(|id| card(*id)) {
+            let before = self
+                .edges
+                .iter()
+                .filter_map(|edge| match Relation::parse(&edge.relation) {
+                    Relation::Prequel if edge.from == entry.id => Some(edge.to),
+                    Relation::Sequel if edge.to == entry.id => Some(edge.from),
+                    _ => None,
+                })
+                .find(|id| {
+                    !run.contains(id) && card(*id).is_some_and(|e| e.format == entry.format)
+                });
+            match before {
+                Some(id) => run.push(id),
+                None => break,
+            }
+        }
+        i32::try_from(run.len()).unwrap_or(i32::MAX)
     }
 
     /// Every node reached from `start` through chain edges: prequels and
@@ -559,6 +720,10 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
             }
         }
     }
+    let final_season = NameFields::ALL
+        .iter()
+        .flat_map(|field| names.get(*field))
+        .any(|form| form.final_season);
     let title = [&node.title_romaji, &node.title_english, &node.title_native]
         .into_iter()
         .find(|t| !t.trim().is_empty())
@@ -594,12 +759,14 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         names,
         seasons,
         parts,
+        final_season: Some(final_season),
         sequence,
         frames: Frames {
             absolute,
             ..Frames::default()
         },
         on_chain: false,
+        sequels: Vec::new(),
         exact_names,
         marked_names,
     }
@@ -796,7 +963,12 @@ mod tests {
         };
         let f = graph.build(3, &[]).unwrap();
         let egypt = f.entry(3).unwrap();
-        assert_eq!(egypt.frames.tvdb, [(2, Some(24))]);
+        let place = TvdbPlace {
+            show: 262954,
+            season: 2,
+            before: Some(24),
+        };
+        assert_eq!(egypt.frames.tvdb, [place]);
         assert_eq!(egypt.frames.tvdb_start_year, Some(2012));
         assert_eq!(egypt.seasons, [2]);
         let rohan = f.entry(4).unwrap();

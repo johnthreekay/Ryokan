@@ -94,6 +94,7 @@ pub(super) async fn lookup_by_external_id(
     anibridge::require_loaded().await?;
 
     let season_entries = anibridge::lookup_tvdb_seasons(tvdb_id).await;
+    let season_numbers = anibridge::season_numbers(tvdb_id).await;
 
     if season_entries.is_empty() {
         tracing::warn!(
@@ -127,16 +128,13 @@ pub(super) async fn lookup_by_external_id(
         .map(|d| d.cover_url.clone())
         .unwrap_or_default();
 
-    // Build a seasons array — one season per anibridge entry. Season 0
-    // is the show's Specials and is listed as such, as Sonarr does.
+    // Seerr requests a season by sending this list back with it marked, so
+    // a season TMDB numbers and TVDB doesn't has to be in it. Season 0 is
+    // the show's Specials and is listed as such, as Sonarr does.
     let mut seasons = Vec::new();
-    for (season_num, _ids) in &season_entries {
-        let sn = *season_num;
-        if seasons.iter().any(|s: &SonarrSeason| s.season_number == sn) {
-            continue;
-        }
+    for season_number in season_numbers {
         seasons.push(SonarrSeason {
-            season_number: sn,
+            season_number,
             monitored: false,
             statistics: SonarrSeasonStats {
                 episode_file_count: 0,

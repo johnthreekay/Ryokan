@@ -1756,6 +1756,227 @@ fn a_series_disc_release_is_not_its_one_episode_namesake() {
     }
 }
 
+/// Prowlarr's Nyaa and AnimeBytes write `S01` after a sequel's name too:
+/// the pack is not the first season's, whether or not the sequel is in the
+/// library.
+#[test]
+fn a_sequels_pack_tagged_as_a_first_season_is_not_the_first_seasons() {
+    let railgun = small_graph(
+        &[
+            (
+                6213,
+                "Toaru Kagaku no Railgun",
+                "A Certain Scientific Railgun",
+                "TV",
+                24,
+                2009,
+            ),
+            (
+                104462,
+                "Toaru Kagaku no Railgun T",
+                "A Certain Scientific Railgun T",
+                "TV",
+                25,
+                2020,
+            ),
+        ],
+        &[(6213, 104462, "SEQUEL"), (104462, 6213, "PREQUEL")],
+    );
+    let first = fixture_metas(&railgun, &[(1, 6213)]);
+    let both = fixture_metas(&railgun, &[(1, 6213), (2, 104462)]);
+    let taken_by = |title: &str, metas: &[SeriesMeta]| {
+        identified_series_match(&item(title), metas)
+            .found()
+            .filter(|m| m.alias_score >= 1.0)
+            .map(|m| m.series.id)
+    };
+    for title in [
+        "[GJM] To Aru Kagaku no Railgun T S01 (A Certain Scientific Railgun T) (inofficial batch)",
+        "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]",
+        "[Erai-raws] Toaru Kagaku no Railgun T S01  - 01 ~ 25 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+        "[EA]Toaru_Kagaku_no_Railgun_T_24_ S01 [1920x1080][Hi10p][373BAEBF].mkv",
+    ] {
+        assert_eq!(taken_by(title, &first), None, "{title}");
+        assert_eq!(taken_by(title, &both), Some(2), "{title}");
+    }
+    let own = "[Exiled-Destiny] A Certain Scientific Railgun S01 [Dual Audio]";
+    assert_eq!(taken_by(own, &first), Some(1));
+    assert_eq!(taken_by(own, &both), Some(1));
+}
+
+/// The same with a later season as the oldest row, which wins the name's
+/// tie: no season takes a pack its own franchise says is another's by its
+/// name, whichever of them was added first.
+#[test]
+fn a_sequels_pack_tagged_as_a_first_season_is_not_passed_on_to_the_first() {
+    // Each entry's TVDB show and season.
+    let placed = |mut graph: FranchiseGraph, seasons: &[(i64, i64, i32)]| {
+        graph.tvdb = seasons
+            .iter()
+            .map(
+                |&(id, tvdb_id, season)| crate::services::identify::TvdbRow {
+                    id,
+                    tvdb_id,
+                    season,
+                    episode_offset: Some(0),
+                },
+            )
+            .collect();
+        graph
+    };
+    let railgun = placed(
+        small_graph(
+            &[
+                (
+                    6213,
+                    "Toaru Kagaku no Railgun",
+                    "A Certain Scientific Railgun",
+                    "TV",
+                    24,
+                    2009,
+                ),
+                (
+                    16049,
+                    "Toaru Kagaku no Railgun S",
+                    "A Certain Scientific Railgun S",
+                    "TV",
+                    24,
+                    2013,
+                ),
+                (
+                    104462,
+                    "Toaru Kagaku no Railgun T",
+                    "A Certain Scientific Railgun T",
+                    "TV",
+                    25,
+                    2020,
+                ),
+            ],
+            &[
+                (6213, 16049, "SEQUEL"),
+                (16049, 6213, "PREQUEL"),
+                (16049, 104462, "SEQUEL"),
+                (104462, 16049, "PREQUEL"),
+            ],
+        ),
+        &[(6213, 114921, 1), (16049, 114921, 2), (104462, 114921, 3)],
+    );
+    let new_game = placed(
+        small_graph(
+            &[
+                (21455, "NEW GAME!", "NEW GAME!", "TV", 12, 2016),
+                (98292, "NEW GAME!!", "NEW GAME!!", "TV", 12, 2017),
+            ],
+            &[(21455, 98292, "SEQUEL"), (98292, 21455, "PREQUEL")],
+        ),
+        &[(21455, 311900, 1), (98292, 311900, 2)],
+    );
+    let villainess = placed(
+        small_graph(
+            &[
+                (
+                    104647,
+                    "Otome Game no Hametsu Flag shika Nai Akuyaku Reijou ni Tensei shiteshimatta…",
+                    "My Next Life as a Villainess: All Routes Lead to Doom!",
+                    "TV",
+                    12,
+                    2020,
+                ),
+                (
+                    120209,
+                    "Otome Game no Hametsu Flag shika Nai Akuyaku Reijou ni Tensei shiteshimatta… X",
+                    "My Next Life as a Villainess: All Routes Lead to Doom! X",
+                    "TV",
+                    12,
+                    2021,
+                ),
+            ],
+            &[(104647, 120209, "SEQUEL"), (120209, 104647, "PREQUEL")],
+        ),
+        &[(104647, 371437, 1), (120209, 371437, 2)],
+    );
+    let my_hero = placed(
+        small_graph(
+            &[
+                (
+                    21459,
+                    "Boku no Hero Academia",
+                    "My Hero Academia",
+                    "TV",
+                    13,
+                    2016,
+                ),
+                (
+                    182896,
+                    "Boku no Hero Academia FINAL SEASON",
+                    "My Hero Academia FINAL SEASON",
+                    "TV",
+                    11,
+                    2025,
+                ),
+                (
+                    185736,
+                    "Vigilante: Boku no Hero Academia ILLEGALS",
+                    "My Hero Academia: Vigilantes",
+                    "TV",
+                    13,
+                    2025,
+                ),
+            ],
+            &[
+                (21459, 182896, "SEQUEL"),
+                (182896, 21459, "PREQUEL"),
+                (21459, 185736, "SPIN_OFF"),
+                (185736, 21459, "PARENT"),
+            ],
+        ),
+        &[(21459, 305074, 1), (182896, 305074, 8), (185736, 458058, 1)],
+    );
+    let t = "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]";
+    let s = "[MK] A Certain Scientific Railgun S S01 [BD 1080p][Hi10][Dual Audio]";
+    let s_romaji = "[UQW] Toaru Kagaku no Railgun S S01 [BDRip 1080p AVC-YUV420P10 FLAC]";
+    let two = "[HorribleSubs] New Game!! S01 [Unoffical Batch] [480p]";
+    let x = "[Golumpa] My Next Life as a Villainess S01  - All Routes Lead to Doom! X - 12 END (Otome Game no Hametsu Flag shika Nai Akuyaku Reijou ni Tensei shiteshimatta... X) [English Dub] [CR-Dub 1080p x264 AAC] [MKV] [9359AE33]";
+    // To the final season the tag says its spin-off, whose name this isn't.
+    let last = "[ToonsHub] My Hero Academia FINAL SEASON S01E12 1080p BILI WEB-DL AAC2.0 H.265 (Boku no Hero Academia FINAL SEASON, Multi-Subs)";
+    let mut wrong = Vec::new();
+    // The library in the order it was added, oldest first.
+    for (graph, title, library, expected) in [
+        (&railgun, t, &[16049i64, 6213][..], None),
+        (&railgun, t, &[6213, 16049], None),
+        (&railgun, t, &[16049, 6213, 104462], Some(104462)),
+        (&railgun, s, &[104462, 6213], None),
+        (&railgun, s, &[104462, 16049, 6213], Some(16049)),
+        (&railgun, s_romaji, &[104462, 16049, 6213], Some(16049)),
+        (&new_game, two, &[98292, 21455], Some(98292)),
+        (&new_game, two, &[21455, 98292], Some(98292)),
+        (&villainess, x, &[104647], None),
+        (&villainess, x, &[104647, 120209], Some(120209)),
+        (&my_hero, last, &[21459, 182896], Some(182896)),
+        (&my_hero, last, &[21459, 182896, 185736], Some(182896)),
+    ] {
+        let rows: Vec<(i64, i64)> = (1..).zip(library.iter().copied()).collect();
+        let taken_by = identified_series_match(&item(title), &fixture_metas(graph, &rows))
+            .found()
+            .map(|m| m.series.anilist_id);
+        if taken_by != expected {
+            wrong.push(format!(
+                "{taken_by:?}, not {expected:?}, of {library:?} | {title}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A row added from MAL is the entry the other season names by AniList id.
+    const NEW_GAME_2_MAL: i64 = 34914;
+    let mut graph = new_game;
+    graph.nodes[1].mal_id = Some(NEW_GAME_2_MAL);
+    let mut metas = fixture_metas(&graph, &[(1, 98292), (2, 21455)]);
+    metas[0].series.anilist_id = -NEW_GAME_2_MAL;
+    let found = identified_series_match(&item(two), &metas).found();
+    assert_eq!(found.map(|m| m.series.id), Some(1));
+}
+
 /// "Golden Kamuy 2nd Season OVA" cuts to "Golden Kamuy" and season 2 like
 /// the season's own name, but an `S2` weekly does not name the OVA.
 #[test]
@@ -2166,4 +2387,174 @@ fn a_recap_whose_title_lost_its_dot_is_not_the_finale() {
     }
     let finale = "[SubsPlease] Chitose-kun wa Ramune Bin no Naka - 13 (1080p) [8BA43FA4].mkv";
     assert_eq!(episodes_taken(finale, &metas), vec![13]);
+}
+
+#[test]
+fn a_first_season_tag_does_not_choose_between_a_series_and_its_remake() {
+    let g = small_graph(
+        &[
+            (120, "Fruits Basket", "Fruits Basket", "TV", 26, 2001),
+            (
+                105334,
+                "Fruits Basket: 1st Season",
+                "Fruits Basket (2019)",
+                "TV",
+                25,
+                2019,
+            ),
+            (136, "Hunter x Hunter", "Hunter x Hunter", "TV", 62, 1999),
+            (
+                11061,
+                "Hunter x Hunter (2011)",
+                "Hunter x Hunter (2011)",
+                "TV",
+                148,
+                2011,
+            ),
+            (
+                45,
+                "Rurouni Kenshin: Meiji Kenkaku Romantan",
+                "Rurouni Kenshin",
+                "TV",
+                94,
+                1996,
+            ),
+            (
+                142877,
+                "Rurouni Kenshin: Meiji Kenkaku Romantan (2023)",
+                "Rurouni Kenshin (2023)",
+                "TV",
+                24,
+                2023,
+            ),
+        ],
+        &[
+            (120, 105334, "ALTERNATIVE"),
+            (105334, 120, "ALTERNATIVE"),
+            (136, 11061, "ALTERNATIVE"),
+            (11061, 136, "ALTERNATIVE"),
+            (45, 142877, "ALTERNATIVE"),
+            (142877, 45, "ALTERNATIVE"),
+        ],
+    );
+    let new = fixture_metas(&g, &[(2, 105334), (4, 11061), (6, 142877)]);
+    let all = fixture_metas(
+        &g,
+        &[
+            (1, 120),
+            (2, 105334),
+            (3, 136),
+            (4, 11061),
+            (5, 45),
+            (6, 142877),
+        ],
+    );
+    let takes = |t: &str, m: &[SeriesMeta]| {
+        identified_series_match(&item(t), m)
+            .found()
+            .map(|m| m.series.id)
+    };
+    for t in [
+        "Fruits.Basket.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+        "Hunter.X.Hunter.S01.1080p.Blu-Ray.10-Bit.Dual-Audio.DTS-HD.x265-iAHD",
+        "Rurouni Kenshin S01 1080p CR WEB-DL AAC2.0 H 264-VARYG",
+        "Rurouni Kenshin S01 1080p CR WEB-DL AAC2.0 H 264-VARYG (Rurouni Kenshin: Meiji Kenkaku Romantan, Dual-Audio, Multi-Subs)",
+        "[Group] Fruits Basket S01 [BD 1080p][Dual Audio]",
+        "[Group] Hunter x Hunter S01 [BD 1080p][Dual Audio]",
+        "[Group] Rurouni Kenshin S01 [WEB 1080p]",
+    ] {
+        assert_eq!(takes(t, &all), None, "both tracked: {t}");
+        assert!(takes(t, &new).is_some(), "the remake alone: {t}");
+    }
+}
+
+/// Extras a pack lists beside its season say nothing against the series, nor
+/// for the entry they are named after, tracked or not.
+#[test]
+fn a_season_pack_that_lists_extras_is_the_series() {
+    let g = small_graph(
+        &[
+            (8676, "Amagami SS", "Amagami SS", "TV", 25, 2010),
+            (9117, "Amagami SS OVA", "", "OVA", 6, 2011),
+            (
+                166617,
+                "Fate/strange Fake",
+                "Fate/strange Fake",
+                "TV",
+                13,
+                2026,
+            ),
+            (
+                154966,
+                "Fate/strange Fake: Whispers of Dawn",
+                "Fate/strange Fake -Whispers of Dawn-",
+                "SPECIAL",
+                1,
+                2023,
+            ),
+            (1852, "Hidamari Sketch", "Hidamari Sketch", "TV", 12, 2007),
+            (
+                11237,
+                "Hidamari Sketch × SP",
+                "Hidamari Sketch x SP",
+                "SPECIAL",
+                2,
+                2011,
+            ),
+            (1, "Show Title", "", "TV", 12, 2015),
+            (2, "Show Title OVA", "", "OVA", 2, 2015),
+            (3, "Show Title Movie", "", "MOVIE", 1, 2016),
+        ],
+        &[
+            (8676, 9117, "SIDE_STORY"),
+            (9117, 8676, "PARENT"),
+            (166617, 154966, "PREQUEL"),
+            (154966, 166617, "SEQUEL"),
+            (1852, 11237, "SIDE_STORY"),
+            (11237, 1852, "PARENT"),
+            (1, 2, "SIDE_STORY"),
+            (2, 1, "PARENT"),
+            (1, 3, "SIDE_STORY"),
+            (3, 1, "PARENT"),
+        ],
+    );
+    let mut wrong = Vec::new();
+    for (title, series, extra) in [
+        (
+            "[FLAV1N] Amagami SS - S01-S02+OVA (BD 1080p AV1 Opus) [Dual-Subs]",
+            8676,
+            9117,
+        ),
+        (
+            "[Ironclad] Fate strange Fake - S01+Movie [BD.1080p.AV1] | Fate/Strange Fake (Dual-Audio, Multi-Subs)",
+            166617,
+            154966,
+        ),
+        ("[Group] Hidamari Sketch S01+SP [BD 1080p]", 1852, 11237),
+        ("[Group] Hidamari Sketch - S01+SP [BD 1080p]", 1852, 11237),
+        ("[Group] Hidamari Sketch + SP S01 [BD 1080p]", 1852, 11237),
+        ("[Group] Show Title - S01+OVA [BD 1080p]", 1, 2),
+        ("[Group] Show Title - S01 + OVA [BD 1080p]", 1, 2),
+        ("[Group] Show Title - S01-S02+OVA [BD 1080p]", 1, 2),
+        ("[Group] Show Title - S01-S02 + OVA [BD 1080p]", 1, 2),
+        ("[Group] Show Title S01+OVA [BD 1080p]", 1, 2),
+        ("[Group] Show Title + OVA S01 [BD 1080p]", 1, 2),
+        ("[Group] Show Title Season 1+OVA [BD 1080p]", 1, 2),
+        ("[Group] Show Title S01 + Extras [BD 1080p]", 1, 2),
+        ("[Group] Show Title - TV+OVA [BD 1080p]", 1, 2),
+        ("[Group] Show Title - S01+Movie [BD 1080p]", 1, 3),
+        ("[Group] Show Title - S01 [BD 1080p]", 1, 2),
+    ] {
+        for tracked in [&[(10, series)][..], &[(10, series), (20, extra)]] {
+            let metas = fixture_metas(&g, tracked);
+            let taken_by = identified_series_match(&item(title), &metas)
+                .found()
+                .filter(|m| m.alias_score >= 1.0)
+                .map(|m| m.series.id);
+            if taken_by != Some(10) {
+                wrong.push(format!("{taken_by:?} of {} | {title}", tracked.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

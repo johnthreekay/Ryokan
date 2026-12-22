@@ -71,6 +71,7 @@ fn found_for(title: &str) -> MatchResult {
 fn policy(propers: ProperPolicy) -> UpgradePolicy {
     UpgradePolicy {
         cutoff: source::cutoff_classification(Source::BluRay, Resolution::R1080p, false, false),
+        resolution_ceiling: Resolution::R1080p,
         propers,
         format_cutoff_score: 0,
         format_increment: 1,

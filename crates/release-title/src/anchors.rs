@@ -22,6 +22,14 @@ pub(super) struct Word {
     /// A season marker (`S2`, `II`, `4th`), skipped between the name and
     /// the episode.
     pub season_marker: bool,
+    /// A number before a dash, where the rules read a later one that looks
+    /// like the episode title's (`rules::episode_slot`).
+    pub contested_slot: bool,
+    /// The number of an episode mark (`E23`, `Episode 23`, `#23`) before a
+    /// dash whose number names another episode.
+    pub mark: bool,
+    /// The number of the episode mark the title is read by.
+    pub claimed_mark: bool,
 }
 
 /// Aliases of one series, normalized once and reused for every title.
@@ -245,6 +253,80 @@ impl SeriesAnchors {
         })
     }
 
+    /// Whether every episode mark in `words` belongs to one of the names
+    /// ([`Self::holds_the_mark`]).
+    pub(super) fn hold_the_marks(&self, words: &[Word]) -> bool {
+        (0..words.len())
+            .filter(|&at| words[at].mark)
+            .all(|at| self.holds_the_mark(words, at))
+    }
+
+    /// Whether the mark `words[at]` stands there as a name writes it, after
+    /// the same words (`Marginal#4 - 05` for "MARGINAL#4: KISS kara Tsukuru
+    /// Big Bang").
+    pub(super) fn holds_the_mark(&self, words: &[Word], at: usize) -> bool {
+        self.seqs.iter().any(|seq| {
+            // A name that opens with the number (`86`) says so only where
+            // the title does too.
+            (0..seq.len().min(at + 1))
+                .filter(|&n| n > 0 || at == 0)
+                .any(|n| {
+                    words[at - n..=at]
+                        .iter()
+                        .zip(&seq[..=n])
+                        .all(|(a, b)| &a.text == b)
+                })
+        })
+    }
+
+    /// Whether one of the names writes the number `n`, so that an `n` in a
+    /// file's name may be the show's.
+    pub(super) fn write_number(&self, n: i32) -> bool {
+        self.seqs
+            .iter()
+            .flatten()
+            .any(|w| w.parse::<i32>().is_ok_and(|v| v == n))
+    }
+
+    /// How often one name writes the number `n`: "3-gatsu no Lion" writes one
+    /// `3`, so a second one is not the show's.
+    pub(super) fn times_written(&self, n: i32) -> usize {
+        let is_n = |w: &&String| w.parse::<i32>().is_ok_and(|v| v == n);
+        let times = |seq: &Vec<String>| seq.iter().filter(is_n).count();
+        self.seqs.iter().map(times).max().unwrap_or(0)
+    }
+
+    /// Whether one of the names is written anywhere in `words`.
+    pub(super) fn are_written_in(&self, words: &[Word]) -> bool {
+        self.seqs.iter().any(|seq| {
+            words
+                .windows(seq.len())
+                .any(|win| win.iter().zip(seq).all(|(a, b)| &a.text == b))
+        })
+    }
+
+    /// The number right after the name that opens `words`, before a dash,
+    /// where a later number is the episode title's (`One Piece 151 - 100
+    /// Million Man!`). Never a number one of the names writes: `Mob Psycho
+    /// 100 - 12 Title` may be found by a shorter name.
+    pub(super) fn contested_slot_after_name(&self, words: &[Word]) -> Option<i32> {
+        let mut at = self
+            .seqs
+            .iter()
+            .filter(|seq| {
+                seq.len() <= words.len() && words.iter().zip(*seq).all(|(a, b)| &a.text == b)
+            })
+            .map(Vec::len)
+            .max()?;
+        if words.get(at).is_some_and(|w| w.season_marker) {
+            at += 1;
+        }
+        let word = words.get(at).filter(|w| w.contested_slot)?;
+        let (value, digits) = word.num?;
+        let value = value as i32;
+        ((2..=4).contains(&digits) && value > 0 && !self.write_number(value)).then_some(value)
+    }
+
     /// The episode right after the longest alias found in `words`.
     pub(super) fn episode_after_name(&self, words: &[Word]) -> Option<i32> {
         let mut best: Option<(usize, usize)> = None; // (alias length, index after it)
@@ -344,12 +426,21 @@ fn alias_words(alias: &str) -> Vec<String> {
 }
 
 /// Builds the title words from depth-0 tokens (skipping the leading group).
-pub(super) fn title_words(toks: &[super::lexer::Tok], skip: &[bool], class: &[Class]) -> Vec<Word> {
+pub(super) fn title_words(
+    toks: &[super::lexer::Tok],
+    skip: &[bool],
+    class: &[Class],
+    mark: impl Fn(usize) -> bool,
+    claimed_mark: Option<usize>,
+    contested_slot: impl Fn(usize) -> bool,
+) -> Vec<Word> {
     let mut out = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
         if skip[i] || tok.depth > 0 {
             continue;
         }
+        let mark = mark(i);
+        let claimed_mark = claimed_mark == Some(i);
         match tok.kind {
             Kind::Word => {
                 let marker = matches!(
@@ -361,6 +452,9 @@ pub(super) fn title_words(toks: &[super::lexer::Tok], skip: &[bool], class: &[Cl
                         text: part.to_string(),
                         num: None,
                         season_marker: marker,
+                        contested_slot: false,
+                        mark,
+                        claimed_mark,
                     });
                 }
             }
@@ -368,17 +462,26 @@ pub(super) fn title_words(toks: &[super::lexer::Tok], skip: &[bool], class: &[Cl
                 text: value.to_string(),
                 num: Some((value, digits)),
                 season_marker: false,
+                contested_slot: contested_slot(i),
+                mark,
+                claimed_mark,
             }),
             Kind::Decimal { .. } => out.push(Word {
                 text: tok.lower.clone(),
                 num: None,
                 season_marker: false,
+                contested_slot: false,
+                mark: false,
+                claimed_mark: false,
             }),
             // Kept so `S01-04` never reads as a marker then episode 4.
             Kind::RangeOp => out.push(Word {
                 text: "-".into(),
                 num: None,
                 season_marker: false,
+                contested_slot: false,
+                mark: false,
+                claimed_mark: false,
             }),
             _ => {}
         }
@@ -430,6 +533,56 @@ mod tests {
             [5]
         );
         assert!(read("[EA]Kaiju_No_8_[1080p]", &["Kaiju No. 8"]).is_empty());
+    }
+
+    /// "MARGINAL#4" writes an episode mark in the show's own name.
+    #[test]
+    fn an_episode_mark_inside_the_name_is_not() {
+        let marginal = ["MARGINAL#4: KISS kara Tsukuru Big Bang"];
+        for (title, names, want) in [
+            (
+                "[HorribleSubs] Marginal#4 - Kiss kara Tsukuru Big Bang - 05 [1080p].mkv",
+                &marginal[..],
+                5,
+            ),
+            (
+                "[HorribleSubs] Marginal#4 - Kiss kara Tsukuru Big Bang - 12 [1080p].mkv",
+                &marginal[..],
+                12,
+            ),
+            ("[Group] Marginal#4 - 05 [1080p].mkv", &marginal[..], 5),
+            ("[Group] Marginal#4 - 5 [1080p].mkv", &marginal[..], 5),
+            ("[Group] Monster #8 - 5 [1080p].mkv", &["Monster #8"][..], 5),
+            // A mark that is not the name's is the episode.
+            (
+                "Jujutsu Kaisen - Episode 23 - The Origin of Blind Obedience - 2.mkv",
+                &["JUJUTSU KAISEN"][..],
+                23,
+            ),
+        ] {
+            assert_eq!(read(title, names), [want], "{title}");
+        }
+        // The title alone says it too where the number is written like an
+        // episode.
+        for (title, want) in [
+            (
+                "[Group] Marginal#4 - Kiss kara Tsukuru Big Bang - 05 [1080p].mkv",
+                5,
+            ),
+            (
+                "[Group] Marginal#4 - Kiss kara Tsukuru Big Bang - 12 [1080p].mkv",
+                12,
+            ),
+        ] {
+            assert_eq!(
+                parse(title)
+                    .release_episodes()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                [want],
+                "{title}"
+            );
+        }
     }
 
     #[test]

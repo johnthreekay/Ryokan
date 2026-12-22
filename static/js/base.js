@@ -1195,6 +1195,13 @@ function bindModalKeys(kind, handler) {
     }
 })();
 
+// A reverse proxy stopped waiting for the answer (504, or Cloudflare's 524).
+// A delete or a restore goes on in Ryokan all the same, so its caller says
+// that and not that it failed.
+window.ryokanProxyTimeout = function (response) {
+    return response.status === 504 || response.status === 524;
+};
+
 // Sticky progress toast backed by /api/progress/{id}. The caller mints a
 // `progressId`, passes it to the trigger endpoint, and hands it here; the
 // toast follows the job's events to its terminal state.

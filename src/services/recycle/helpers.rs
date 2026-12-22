@@ -5,6 +5,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::services::media::is_video_file;
+
 /// Suffix of an in-flight cross-filesystem copy, so a partial file never
 /// sits at the final name. The same suffix post-processing uses.
 pub(super) const TMP_SUFFIX: &str = ".ryokan-tmp";
@@ -18,21 +20,6 @@ pub(super) fn new_entry_id() -> String {
 /// [`new_entry_id`] mints is accepted, so a crafted id can't walk the tree.
 pub fn is_valid_entry_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// A file the library scan counts as an episode by its extension
-/// (`media::is_library_file`'s list): a video, or a `.strm` stub.
-fn is_episode_file(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            [
-                "mkv", "mp4", "avi", "wmv", "flv", "webm", "m4v", "ts", "strm",
-            ]
-            .iter()
-            .any(|v| ext.eq_ignore_ascii_case(v))
-        })
 }
 
 /// A regular file, or a symlink standing in for one. The library scan
@@ -82,7 +69,8 @@ pub fn companions(main: &Path) -> Vec<PathBuf> {
             };
             match name.strip_prefix(stem) {
                 Some(rest) => {
-                    (rest.starts_with('.') || rest.starts_with('-')) && !is_episode_file(name)
+                    (rest.starts_with('.') || rest.starts_with('-'))
+                        && !is_video_file(Path::new(name))
                 }
                 None => false,
             }
@@ -135,30 +123,47 @@ pub(super) fn place(src: &Path, dst: &Path, force_copy: bool) -> io::Result<Plac
 /// may the copy be dropped: after a partial removal it is the only one.
 pub(super) fn remove_copied(src: &Path, copy: &Path) -> Result<Option<String>, String> {
     let mut removal = Removal::default();
-    removal.remove(src, copy);
-    let Some(mut left) = removal.first_left else {
-        return Ok(None);
-    };
-    if removal.left > 1 {
-        left.push_str(&format!(", and {} more", removal.left - 1));
-    }
-    if removal.removed == 0 {
-        Err(left)
-    } else {
-        Ok(Some(left))
-    }
+    removal.remove(src, Some(copy));
+    removal.outcome()
 }
 
+/// Delete `path` for good, with the same answer as [`remove_copied`].
+/// `fs::remove_dir_all` stops at the first thing it can't remove, and what
+/// it reaches before that depends on the order the folder is listed in.
+pub(super) fn remove_for_good(path: &Path) -> Result<Option<String>, String> {
+    let mut removal = Removal::default();
+    removal.remove(path, None);
+    removal.outcome()
+}
+
+/// A removal that goes on past what it can't remove.
 #[derive(Default)]
-struct Removal {
-    removed: usize,
+pub(super) struct Removal {
+    pub(super) removed: usize,
     left: usize,
     first_left: Option<String>,
 }
 
 impl Removal {
-    /// `true` when nothing is at `path` any more.
-    fn remove(&mut self, path: &Path, copy: &Path) -> bool {
+    /// What stayed: the first of it with the reason, and how much more.
+    pub(super) fn what_stayed(&self) -> Option<String> {
+        let first = self.first_left.as_ref()?;
+        Some(match self.left {
+            1 => first.clone(),
+            n => format!("{first}, and {} more", n - 1),
+        })
+    }
+
+    fn outcome(self) -> Result<Option<String>, String> {
+        match self.what_stayed() {
+            Some(left) if self.removed == 0 => Err(left),
+            stayed => Ok(stayed),
+        }
+    }
+
+    /// `true` when nothing is at `path` any more. With a `copy`, a file it
+    /// doesn't hold in full stays.
+    pub(super) fn remove(&mut self, path: &Path, copy: Option<&Path>) -> bool {
         match self.try_remove(path, copy) {
             Ok(gone) => {
                 self.removed += usize::from(gone);
@@ -178,14 +183,15 @@ impl Removal {
     }
 
     /// `Ok(false)` for a folder that something inside keeps.
-    fn try_remove(&mut self, path: &Path, copy: &Path) -> io::Result<bool> {
+    fn try_remove(&mut self, path: &Path, copy: Option<&Path>) -> io::Result<bool> {
         let ty = fs::symlink_metadata(path)?.file_type();
         if ty.is_dir() {
             let entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
             let mut emptied = true;
             for entry in entries {
                 let name = entry.file_name();
-                emptied &= self.remove(&path.join(&name), &copy.join(&name));
+                let copy = copy.map(|copy| copy.join(&name));
+                emptied &= self.remove(&path.join(&name), copy.as_deref());
             }
             if emptied {
                 fs::remove_dir(path)?;
@@ -193,7 +199,7 @@ impl Removal {
             return Ok(emptied);
         }
         // Another program can write into the folder while it is copied.
-        if ty.is_file() && verify_size(path, copy).is_err() {
+        if ty.is_file() && copy.is_some_and(|copy| verify_size(path, copy).is_err()) {
             return Err(io::Error::other("changed after it was copied"));
         }
         fs::remove_file(path)?;
@@ -334,6 +340,28 @@ pub(super) fn path_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+/// Remove a folder that holds nothing but empty folders. `false`, with
+/// nothing touched, when there is a file or a link in it or it can't all be
+/// read.
+pub fn remove_empty_folders(root: &Path) -> bool {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
+        out.push(dir.to_path_buf());
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.into_iter().all(|entry| {
+                entry.is_ok_and(|e| {
+                    e.file_type().is_ok_and(|ty| ty.is_dir()) && collect(&e.path(), out)
+                })
+            })
+        })
+    }
+    let is_folder = fs::symlink_metadata(root).is_ok_and(|m| m.is_dir());
+    let mut folders = Vec::new();
+    // `remove_dir` refuses one that something was put into meanwhile.
+    is_folder
+        && collect(root, &mut folders)
+        && folders.iter().rev().all(|dir| fs::remove_dir(dir).is_ok())
 }
 
 /// Remove a directory if empty, ignoring every failure.

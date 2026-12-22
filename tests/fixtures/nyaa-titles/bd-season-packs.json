@@ -274,6 +274,7 @@
         "seasons": [
           4
         ],
+        "final_season": true,
         "resolution": 1080
       },
       "verified": "hand"

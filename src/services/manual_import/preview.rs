@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{CandidateFile, ExistingSeries, ImportSession, SeriesGroup};
+use super::{CandidateFile, ExistingSeries, ExistingTag, ImportSession, SeriesGroup};
 use crate::services::library_link::pick_title;
 use crate::services::recycle::human_bytes;
 use crate::services::{media, naming, post_processing, source};
@@ -201,6 +201,15 @@ pub struct ProjectionContext<'a> {
     pub episode_file_format: &'a str,
 }
 
+impl ProjectionContext<'_> {
+    /// Whether a tracked series has the folder `name`, in any case.
+    fn owns_folder(&self, name: &str) -> bool {
+        self.owned_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(name))
+    }
+}
+
 /// The folder name `series::upsert` would generate for an entry: the
 /// series-folder template in the preferred title language.
 pub fn default_folder_name(
@@ -284,41 +293,30 @@ pub fn import_file_name(
     naming::episode_file(episode_file_format, &ctx).file_name
 }
 
-/// A folder name that collides with nothing: the plain name when free (or
-/// owned by a series row, which is a merge), else ` (2)`, ` (3)`, ...
-/// Returns whether a suffix was needed.
+/// The folder of a series that has none yet: the plain name when no folder
+/// on disk and no other series has it, else ` (2)`, ` (3)`, ... Another
+/// series' folder is never free, since two series in one folder read each
+/// other's files. Returns whether a suffix was needed.
 pub fn unique_folder_name(base: &str, ctx: &ProjectionContext<'_>) -> (String, bool) {
-    let taken = |name: &str| ctx.disk_folders.contains(name) && !ctx.owned_folders.contains(name);
-    if !taken(base) {
-        return (base.to_string(), false);
-    }
-    for n in 2..1000 {
-        let candidate = format!("{base} ({n})");
-        if !taken(&candidate) {
-            return (candidate, true);
-        }
-    }
-    (format!("{base} ({})", ctx.disk_folders.len() + 2), true)
+    let name = crate::models::series::unique_folder_among(base.to_string(), None, |n| {
+        ctx.disk_folders.contains(n) || ctx.owns_folder(n)
+    });
+    let suffixed = name != base;
+    (name, suffixed)
 }
 
 /// The folder a new series' files land in, picked as the import picks it:
 /// `series::upsert`'s name no other row has (`base (year)`, `base (2)`,
 /// ...), then [`unique_folder_name`] around a stranger folder on disk.
-/// [`unique_folder_name`] alone would treat another row's folder as a
-/// merge target. Returns whether either step suffixed.
+/// Returns whether either step suffixed.
 fn new_series_folder_name(
     entry: &crate::services::anilist::AnimeEntry,
     ctx: &ProjectionContext<'_>,
 ) -> (String, bool) {
     let base = default_folder_name(entry, ctx);
-    let owned: HashSet<String> = ctx
-        .owned_folders
-        .iter()
-        .map(|f| f.to_ascii_lowercase())
-        .collect();
     let row_name =
         crate::models::series::unique_folder_among(base.clone(), entry.season_year, |n| {
-            owned.contains(&n.to_ascii_lowercase())
+            ctx.owns_folder(n)
         });
     let (folder, disk_suffixed) = unique_folder_name(&row_name, ctx);
     let suffixed = disk_suffixed || row_name != base;
@@ -427,42 +425,52 @@ pub fn episode_losers(groups: &[SeriesGroup]) -> Vec<HashSet<usize>> {
 }
 
 /// What the library's tags say about importing one numbered file, with the
-/// quality it holds for that episode (empty when it holds none).
+/// quality it holds for the file's episodes (empty when it holds none).
+///
+/// Every episode the file holds is asked about: a Replace retires the
+/// library's file of each, so the new one has to beat them all.
 fn episode_status(f: &CandidateFile, existing: Option<&ExistingSeries>) -> (FileStatus, String) {
-    let first = f.episode.unwrap_or_default();
-    let tags = existing.map(|e| &e.tags);
-    // A pin on any episode the file holds pins it.
-    let pinned = tags.is_some_and(|tags| {
-        f.episodes()
-            .any(|n| tags.get(&n).is_some_and(|t| t.manual_override))
-    });
-    let tag = tags.and_then(|tags| tags.get(&first));
-    let status = match tag {
-        _ if pinned => FileStatus::Pinned,
-        None => FileStatus::Import,
-        Some(t) if t.state == "grabbed" => FileStatus::Downloading,
-        // A failed / cleared tag holds no file; import as new.
-        Some(t) if t.state != "completed" => FileStatus::Import,
-        Some(t) => {
-            let incoming = source::classify_release_sync(&f.file_name, None);
-            // Quality, or the same quality in a newer revision. No group
-            // rule: the user reviews the preview.
-            if source::is_valid_upgrade(&t.classification, &incoming)
+    let tags: Vec<&ExistingTag> = existing
+        .map(|e| f.episodes().filter_map(|n| e.tags.get(&n)).collect())
+        .unwrap_or_default();
+    // A failed or cleared tag holds no file.
+    let on_disk: Vec<&ExistingTag> = tags
+        .iter()
+        .copied()
+        .filter(|t| t.state == "completed")
+        .collect();
+    let status = if tags.iter().any(|t| t.manual_override) {
+        FileStatus::Pinned
+    } else if tags.iter().any(|t| t.state == "grabbed") {
+        FileStatus::Downloading
+    } else if on_disk.is_empty() {
+        FileStatus::Import
+    } else {
+        let incoming = source::classify_release_sync(&f.file_name, None);
+        // Quality, or the same quality in a newer revision. No group rule:
+        // the user reviews the preview.
+        let beats = |t: &ExistingTag| {
+            source::is_valid_upgrade(&t.classification, &incoming)
                 || source::upgrade_policy::is_revision_upgrade(
                     &t.classification,
                     &t.release_title,
                     &incoming,
                     &f.file_name,
                 )
-            {
-                FileStatus::WouldReplace
-            } else {
-                FileStatus::AlreadyPresent
-            }
+        };
+        if on_disk.iter().all(|t| beats(t)) {
+            FileStatus::WouldReplace
+        } else {
+            FileStatus::AlreadyPresent
         }
     };
-    let held = tag.map(|t| t.quality_label.clone()).unwrap_or_default();
-    (status, held)
+    let mut held: Vec<&str> = Vec::new();
+    for t in if on_disk.is_empty() { &tags } else { &on_disk } {
+        if !held.contains(&t.quality_label.as_str()) {
+            held.push(&t.quality_label);
+        }
+    }
+    (status, held.join(", "))
 }
 
 /// Whether importing `f` as an episode would replace the library's file.
@@ -471,11 +479,37 @@ pub(super) fn would_replace(f: &CandidateFile, existing: Option<&ExistingSeries>
 }
 
 /// Every group's projection, for a whole review.
+///
+/// As the import goes group by group, a new series' folder is another
+/// series' for the groups after it, and a second group of the same series
+/// shares it.
 pub fn project_groups(groups: &[SeriesGroup], ctx: &ProjectionContext<'_>) -> Vec<GroupView> {
+    let mut owned = ctx.owned_folders.clone();
+    let mut given: HashMap<i64, String> = HashMap::new();
     groups
         .iter()
         .zip(&episode_losers(groups))
-        .map(|(g, losers)| project_group_among(g, losers, ctx))
+        .map(|(g, losers)| {
+            let series = series_of(g);
+            if let Some(own) = series.and_then(|id| given.get(&id)) {
+                owned.remove(own);
+            }
+            let ctx = ProjectionContext {
+                owned_folders: &owned,
+                ..*ctx
+            };
+            let view = project_group_among(g, losers, &ctx);
+            if let Some(id) = series
+                && view.kind == GroupKind::New
+                && view.counts.writes() > 0
+            {
+                given.insert(id, view.folder_name.clone());
+            }
+            if let Some(own) = series.and_then(|id| given.get(&id)) {
+                owned.insert(own.clone());
+            }
+            view
+        })
         .collect()
 }
 
@@ -559,7 +593,9 @@ pub fn project_group_among(
                     .join(&folder_name)
                     .join(dest_sub)
                     .join(&dest_name);
-                if dest.exists() && !post_processing::files_share_inode(&f.path, &dest) {
+                if post_processing::name_is_taken(&dest)
+                    && !post_processing::files_share_inode(&f.path, &dest)
+                {
                     status = FileStatus::AlreadyOnDisk;
                 }
             }
@@ -690,9 +726,7 @@ pub fn summarize(session: &ImportSession, views: &[GroupView]) -> SessionSummary
 mod tests {
     use super::*;
     use crate::services::anilist::AnimeEntry;
-    use crate::services::manual_import::{
-        CandidateFile, ExistingSeries, ExistingTag, parse::TitleSource,
-    };
+    use crate::services::manual_import::{CandidateFile, ExistingSeries, parse::TitleSource};
     use crate::services::source::{ClassificationResult, Resolution, Source};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -850,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_collision_suffixes_unless_owned() {
+    fn folder_collision_suffixes() {
         let mut disk = HashSet::new();
         disk.insert("Show".to_string());
         let owned = HashSet::new();
@@ -858,11 +892,157 @@ mod tests {
         assert_eq!(name, "Show (2)");
         assert!(collided);
 
-        let mut owned = HashSet::new();
-        owned.insert("Show".to_string());
+        // Another series' folder is no freer than a stranger's, whether it
+        // is on disk yet or not.
+        let owned: HashSet<String> = ["show (2)".to_string()].into_iter().collect();
         let (name, collided) = unique_folder_name("Show", &ctx(&owned, &disk));
-        assert_eq!(name, "Show");
+        assert_eq!(name, "Show (3)");
+        assert!(collided);
+
+        let (name, collided) = unique_folder_name("Other", &ctx(&owned, &disk));
+        assert_eq!(name, "Other");
         assert!(!collided);
+
+        // The suffix fits a name that is as long as a name can be.
+        let long = "n".repeat(naming::MAX_COMPONENT_BYTES);
+        let disk: HashSet<String> = [long.clone()].into_iter().collect();
+        let (name, _) = unique_folder_name(&long, &ctx(&owned, &disk));
+        assert!(name.ends_with(" (2)"), "{name}");
+        assert!(name.len() <= naming::MAX_COMPONENT_BYTES, "{name}");
+    }
+
+    /// Two series called Dororo in English and a stranger's `Dororo` in the
+    /// media root: the review gives each a folder of its own, as the import
+    /// does. A second folder of the first one is the same series.
+    #[test]
+    fn new_series_of_one_review_do_not_share_a_folder() {
+        let owned = HashSet::new();
+        let disk: HashSet<String> = ["Dororo".to_string()].into_iter().collect();
+        let of = |name: &str, episode: i32, id: i64, year: i32| {
+            let mut e = entry(id, "Dororo", "Dororo");
+            e.season_year = Some(year);
+            group(vec![file(name, Some(episode))], vec![e], Some(0))
+        };
+        let groups = [
+            of("Dororo - 01.mkv", 1, 101347, 2019),
+            of("Dororo (1969) - 01.mkv", 1, 5760, 1969),
+            of("Dororo - 02.mkv", 2, 101347, 2019),
+        ];
+        let views = project_groups(&groups, &ctx(&owned, &disk));
+        let folders: Vec<&str> = views.iter().map(|v| v.folder_name.as_str()).collect();
+        assert_eq!(folders, vec!["Dororo (2)", "Dororo (3)", "Dororo (2)"]);
+
+        // A group that writes nothing takes no folder.
+        let mut left_out = groups.clone();
+        left_out[0].files[0].selected = false;
+        left_out[2].files[0].selected = false;
+        let views = project_groups(&left_out, &ctx(&owned, &disk));
+        assert_eq!(views[1].folder_name, "Dororo (2)");
+    }
+
+    /// A Replace takes the library's file of every episode the new file
+    /// holds, so each of them is judged.
+    #[test]
+    fn a_file_of_two_episodes_is_judged_against_both() {
+        let tag = |release: &str, state: &str| {
+            let classification = source::classify_release_sync(release, None);
+            ExistingTag {
+                quality_label: classification.label(),
+                release_title: release.into(),
+                state: state.into(),
+                manual_override: false,
+                classification,
+            }
+        };
+        let dvd = "[Group] Bleach - 014 [DVD 480p].mkv";
+        let remux = "[Group] Bleach - 015 [BD 1080p Remux].mkv";
+        let status_of = |first: Option<ExistingTag>, second: Option<ExistingTag>| {
+            let mut f = file("[Group] Bleach - 014-015 [WEB 720p].mkv", Some(14));
+            f.episode_count = 2;
+            let mut g = group(vec![f], vec![entry(1, "Show", "Show")], Some(0));
+            g.existing = Some(ExistingSeries {
+                id: 5,
+                anilist_id: 1,
+                title: "Show".into(),
+                title_romaji: "Show".into(),
+                title_english: "Show".into(),
+                title_native: String::new(),
+                folder_name: "Show".into(),
+                season_year: Some(2004),
+                tags: [(14, first), (15, second)]
+                    .into_iter()
+                    .filter_map(|(n, t)| Some((n, t?)))
+                    .collect(),
+            });
+            let (owned, disk) = (HashSet::new(), HashSet::new());
+            let v = project_group(&g, &ctx(&owned, &disk)).files.remove(0);
+            (v.status, v.existing_quality)
+        };
+        let done = |release: &str| Some(tag(release, "completed"));
+
+        let (status, have) = status_of(done(dvd), done(remux));
+        assert_eq!(status, FileStatus::AlreadyPresent);
+        assert_eq!(have, "DVD-480p, BD-1080p Remux");
+        assert_eq!(
+            status_of(done(remux), done(dvd)).0,
+            FileStatus::AlreadyPresent
+        );
+        assert_eq!(
+            status_of(done(dvd), done(dvd)),
+            (FileStatus::WouldReplace, "DVD-480p".to_string())
+        );
+        // An episode with no file asks for nothing.
+        assert_eq!(status_of(done(dvd), None).0, FileStatus::WouldReplace);
+        assert_eq!(status_of(None, done(dvd)).0, FileStatus::WouldReplace);
+        assert_eq!(status_of(None, done(remux)).0, FileStatus::AlreadyPresent);
+        assert_eq!(
+            status_of(done(dvd), Some(tag(remux, "failed"))),
+            (FileStatus::WouldReplace, "DVD-480p".to_string())
+        );
+        assert_eq!(status_of(None, None).0, FileStatus::Import);
+        // A download on its way for either one is waited for.
+        assert_eq!(
+            status_of(done(dvd), Some(tag(remux, "grabbed"))).0,
+            FileStatus::Downloading
+        );
+    }
+
+    /// A link at the destination whose target is offline is a file the
+    /// import must not take the place of.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_offline_drive_counts_as_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = "[G] Show - 01 [1080p].mkv";
+        let season = tmp.path().join("Show/Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        std::os::unix::fs::symlink("/mnt/offline-drive/Show - 01.mkv", season.join(name)).unwrap();
+        let mut g = group(
+            vec![
+                file(name, Some(1)),
+                file("[G] Show - 02 [1080p].mkv", Some(2)),
+            ],
+            vec![entry(1, "Show", "Show")],
+            Some(0),
+        );
+        g.existing = Some(ExistingSeries {
+            id: 5,
+            anilist_id: 1,
+            title: "Show".into(),
+            title_romaji: "Show".into(),
+            title_english: "Show".into(),
+            title_native: String::new(),
+            folder_name: "Show".into(),
+            season_year: Some(2020),
+            tags: HashMap::new(),
+        });
+        let owned: HashSet<String> = ["Show".to_string()].into_iter().collect();
+        let mut c = ctx(&owned, &owned);
+        let root = tmp.path().to_string_lossy().into_owned();
+        c.media_root = &root;
+        let v = project_group(&g, &c);
+        assert_eq!(v.files[0].status, FileStatus::AlreadyOnDisk);
+        assert_eq!(v.files[1].status, FileStatus::Import);
     }
 
     #[test]

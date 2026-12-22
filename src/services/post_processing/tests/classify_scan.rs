@@ -352,6 +352,28 @@ async fn a_file_of_an_unknown_season_writes_no_row_until_the_season_is_known() {
     crate::services::anibridge::clear_cache_for_tests().await;
 }
 
+/// A special numbered like the episode is not the episode's file: it
+/// writes no row, and it does not keep one whose file is gone.
+#[tokio::test]
+async fn a_special_is_no_file_of_the_episode_it_is_numbered_as() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+        .bind(lib.series_id)
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    let release = "[BH25] Show Title - 05 (1080p)";
+    lib.imported(5, release, "Show Title - S01E05.mkv", 5).await;
+    lib.put("[BH25] Show Title - Special 5 (1080p).mkv", 6);
+    lib.put("[BH25] Show Title - Special 6 (1080p).mkv", 6);
+
+    lib.scan().await;
+
+    assert_eq!(lib.tag(5).await, None);
+    assert_eq!(lib.tag(6).await, None);
+}
+
 // ── `grabbed` rows with nothing downloading ──────────────────────────
 //
 // Every search skips an episode whose row is `grabbed`. With no download

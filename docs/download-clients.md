@@ -108,7 +108,7 @@ When you delete or upgrade an episode in Ryokan, a torrent with seeding rules st
 
 These boxes are on by default:
 
-- **Remove completed downloads**: once a download has been imported and the client reports it has finished seeding, Ryokan removes it from the client along with its files. Your library keeps its own copy. Ryokan removes Usenet downloads, and torrents imported in Move mode, straight after import.
+- **Remove completed downloads**: once a download has been imported and the client reports it has finished seeding, Ryokan removes it from the client along with its files. Your library keeps its own copy. If the library uses the download's own file, because the client saves into your library or the episode is a link to the download, Ryokan removes the download and leaves the file. Ryokan removes Usenet downloads, and torrents imported in Move mode, straight after import.
 - **Remove failed downloads**: when the client reports a download as failed, Ryokan removes it before searching for a replacement. Either way, Ryokan blocklists the release, unless SABnzbd never got its NZB file from the indexer. For a Usenet download that means the one post that failed: another post of the same release, or its torrent, can still be grabbed. Only SABnzbd has this box. A download that runs into a problem, such as a full disk, stays in the client. Fix the problem, then resume the torrent there, or press **Retry** in SABnzbd's history. Ryokan imports the download when it's done. If it can't be saved, delete it in the client and pick another release for the episode.
 
 Ryokan never removes downloads that were only partly imported, or torrents you paused yourself.

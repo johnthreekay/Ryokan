@@ -1,0 +1,1370 @@
+//! Which files of a pack belong to another entry of the franchise.
+//!
+//! A pack of several seasons numbers each from 1 and says which one a file
+//! is only in the file's name (`Code Geass - 01`, `Code Geass Season 2 -
+//! 01`). [`super::identify`] answers for a release title. Here the files of
+//! one download answer for each other: a name is held against the target only
+//! beside files that name another entry than it does, so a pack whose files
+//! all carry one name is the release's own business, however it spells it.
+//!
+//! # The rules
+//!
+//! `identify` answers for a release title. The files of one download also
+//! answer for each other, and `pack.rs` uses that both ways: a file is
+//! another entry's only beside files that are not (a pack with one name
+//! throughout is never judged, whatever it is called), and then weaker
+//! evidence is enough.
+//!
+//! - **The name counts, never the number.** `13` to `24` can be the target's
+//!   own or the next season's, which the numbering rules decide.
+//! - **A name counts when two files with different episodes carry it**, and
+//!   only what stands before the number: an episode's title can hold another
+//!   entry's words (`43 Final Battle Tokyo II`, `11 - Road to Berlin`).
+//! - **Three strengths** (`Says`). Something of the other entry's that the
+//!   target lacks is enough alone. One word of it (`Code Geass R2`), or a
+//!   name that only says less than the target's, holds only beside the
+//!   target's own files with the same episode numbers: without those it is a
+//!   spelling, or one season named two ways. It is decided for a name, not a
+//!   file, so the episodes past the other season's last number go with
+//!   theirs.
+//! - **A name no entry has** (`Code Geass R1`, `White Album 2`, `Show
+//!   Eyecatch`) is not the target's beside the target's fuller or exact name
+//!   with the same number. A season tag is no such difference where TVDB
+//!   gives the target both (`Bleach - S01E01` and `S02E01`;
+//!   `File::target_in`).
+//! - **Names of different words are not compared.** `Nekomonogatari ~Shiro~`
+//!   and `Kabukimonogatari` are arcs of one series. A name with none of the
+//!   target's words and one no entry has is not judged.
+//! - **The marks are read off the file name** (`with_its_marks`): the parsed
+//!   name ends at the `+` of `Seitokaichou!+!`. What they say is
+//!   `marked_rival`'s to judge.
+//! - **The owner's titles hold every word of the name**, except a word the
+//!   target's own files say too, which is how the release spells the show
+//!   (`To Aru` for `Toaru`). `White Album 2` is no season of `White Album`
+//!   but a show AniList does not link to it. The entries are held against
+//!   each other by every name they have, whatever fields the target lacks: a
+//!   season announced last month has no English title, and `S02E02` of an
+//!   English pack was an OVA's for having the English name among its
+//!   synonyms.
+//! - **A season tag counts in the target's own TVDB show** (`Frames.tvdb`
+//!   keeps the show beside the season). Season 2 of JoJo's Bizarre Adventure
+//!   is Stardust Crusaders, and the 2000 OVA is season 2 of a show of its
+//!   own: when the target's show has the season, an entry only another show
+//!   has there is no candidate for the tag alone (`only_elsewhere`). An entry
+//!   another show has is still found by its name (`Show By Rock!!
+//!   Mashumairesh!!`). The tag may mean the other show after all, when the
+//!   run is too long for this one's season or the name is exactly the other's
+//!   title: then the file is `Unclear`.
+//! - **An episode past the end of its season is nobody's** (KonoSuba's
+//!   `S01E11 OVA` of ten): the spin-off with twelve episodes does not get it.
+//!   The numbers are compared before the entries of other shows are dropped,
+//!   so that it stays `Unclear`.
+//! - **An untold first season goes with the later ones of its name.** `Dragon
+//!   Ball Z - S01E01` could be Dragon Ball Z Kai's, but not beside `Dragon
+//!   Ball Z - S06E21`, which is Dragon Ball Z's. And a TV series' pack with
+//!   no episode of it holds no special of it, but for one with its exact
+//!   title (`Overlord S00E45`).
+//! - **`FileOwner::Unclear`** is another entry's file that no single entry
+//!   answers to (that one, or `Love Live! 2nd Season` with two). It is left,
+//!   never guessed: a place in a range of numbers does not claim it either
+//!   (`SiblingMatch::by_number`).
+//! - **`OwnerEntry::tagged`** is where the season tag says the owner's
+//!   numbers count from. `S02E01` of a series TVDB splits is its episode 21,
+//!   not its first, so auto-expand takes that offset alone, and leaves files
+//!   of two such seasons behind (a route has one offset).
+//! - **A run counted from the show's first episode is not in the target's
+//!   numbers** (`give_back_earlier_episodes`). `Fate/Zero - 01` to `- 25` in
+//!   a pack of the second season is twelve episodes after thirteen: the run
+//!   starts at or below the target's offset (`counts_on`, 0 unless its
+//!   numbers are read either way) and ends past its own last number. Under an
+//!   earlier entry's exact title, ending where the target does and with no
+//!   gap behind the offset, it is split there; any other such run is
+//!   `Unclear`. A run that names the target is left alone, since its numbers
+//!   can go on into the next entry, and a pack with one name throughout is
+//!   not judged here either.
+//! - **The names' reading replaces the older one**
+//!   (`auto_expand::prefer_names`), offset included. A range of numbers takes
+//!   `Mob Psycho 100 II - 13` alone, past the first season's twelve, as
+//!   episode 1. Where the names leave the offset open, what a range took of
+//!   the entry is left too.
+//! - **The client's whole list is read, whatever is ticked** (`whole_list`,
+//!   from `PendingGrab.file_list_json` for the picker). The second season's
+//!   files ticked alone all carry one name, which is no other entry's.
+//! - **The franchise is the cached one with what the detail lists beside it**
+//!   (`load_listed_franchise`): the caches can lack a sequel found through a
+//!   neighbor's relations, and a franchise of the detail's relations alone
+//!   has no TVDB seasons to read a tag by.
+//! - `tests/identify_corpora.rs::PACKS` holds real packs with the entries
+//!   their files go to.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::graph::{EntryCard, Franchise, NameFields, TvdbPlace};
+use super::names::{clean_title, marked_title};
+use super::structure::Fit;
+use super::{Evidence, PreparedTitle, Tier, TitleView, Verdict, identify_prepared};
+use crate::services::release_title::{self, ParsedTitle};
+use crate::services::{auto_search, media};
+
+/// What a file that is not the target's belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOwner {
+    /// This entry and no other.
+    Entry(OwnerEntry),
+    /// Another entry, but the name fits several (`Love Live! 2nd Season -
+    /// 01` in a franchise with two of them).
+    Unclear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerEntry {
+    pub id: i64,
+    pub title: String,
+    /// How many earlier episodes the file numbers of this entry may count on
+    /// from: 0, then its place in the franchise's and in TVDB's numbering.
+    pub offsets: Vec<i32>,
+    /// The one of them this file's season tag gives, when TVDB has the entry
+    /// there and the number is one of its episodes.
+    pub tagged: Option<i32>,
+}
+
+/// How a name says it is not the target's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Says {
+    /// Something of the other entry's that the target lacks.
+    Outright,
+    /// One word of the other entry's (`Code Geass R2`), which can also be a
+    /// spelling the target's titles don't have.
+    AWord,
+    /// Only less than the target's own names do.
+    Less,
+}
+
+/// The show's name as a file writes it, whether it is the target's to the
+/// last mark, and its season and part.
+type Name = (Vec<String>, bool, Option<i32>, Option<i32>);
+
+/// One episode file, read for the comparison.
+struct File {
+    index: usize,
+    episodes: (i32, i32),
+    name: Name,
+    title: PreparedTitle,
+    /// Set when the name is not the target's.
+    other: Option<Says>,
+    /// The one other entry the name is the title of, to the last mark, and
+    /// whether marks are what tells it from the target.
+    titled: Option<i64>,
+    by_marks: bool,
+    /// The target's words the name holds, whether it states the marker a
+    /// name of the target carries, whether it states the target's later season,
+    /// and whether it is the target's name alone, to the last mark.
+    said: HashSet<String>,
+    states_marker: bool,
+    states_season: bool,
+    verbatim: bool,
+    /// The TVDB shows that have the target at this episode of the season the
+    /// name states, the first when it states none.
+    target_in: HashSet<i64>,
+    /// Whether the number has no season tag to count within.
+    bare: bool,
+}
+
+/// For each file of a download, what it belongs to when that is not the
+/// franchise's target. `names` is the client's whole file list, a file the
+/// client skips included: what a skipped file is called still says what the
+/// names of the others mean. Only numbered episode files are judged by name,
+/// and an episode the target's numbering merely can't hold stays the target's.
+///
+/// `counts_on` is how many earlier episodes a file of the target may count on
+/// from, where its numbers are read either way; 0 where they are not.
+pub fn files_of_other_entries(
+    franchise: &Franchise,
+    names: &[String],
+    counts_on: i32,
+) -> Vec<Option<FileOwner>> {
+    let mut out = vec![None; names.len()];
+    if franchise.entries().len() < 2 {
+        return out;
+    }
+    let mut files: Vec<File> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| read(franchise, index, name))
+        .collect();
+
+    // An episode's own title can hold a word or a number of another entry's
+    // name (`43 Final Battle Tokyo II`). The show's name is on every file.
+    let repeated: Vec<bool> = files
+        .iter()
+        .map(|f| {
+            files
+                .iter()
+                .any(|o| o.index != f.index && o.name == f.name && o.episodes != f.episodes)
+        })
+        .collect();
+    let mut repeated = repeated.into_iter();
+    files.retain(|_| repeated.next().unwrap_or(false));
+
+    // The weaker readings hold only beside the target's own files, seen by
+    // both having the same episode numbers. What holds for one file of a name
+    // holds for the name.
+    let a_word = names_beside(&files, |f, own| {
+        f.other == Some(Says::AWord) && matches!(own.other, None | Some(Says::Less))
+    });
+    let less = names_beside(&files, |f, own| {
+        f.other == Some(Says::Less) && own.other.is_none() && own.names_target_better_than(f)
+    });
+    for file in &mut files {
+        match file.other {
+            Some(Says::AWord) if !a_word.contains(&file.name) => file.other = None,
+            Some(Says::Less) if !less.contains(&file.name) => file.other = None,
+            _ => {}
+        }
+    }
+    // A name no entry has says nothing by itself (`Code Geass R1`, `White
+    // Album 2`). Beside the target's fuller or exact name with the same
+    // number it is not the target's. A season is no such difference: TVDB
+    // gives one entry several.
+    let lacking = names_beside(&files, |f, own| {
+        f.other.is_none()
+            && !f.said.is_empty()
+            && own.other.is_none()
+            && (own.says_more_than(f) || own.is_exact_beside(f))
+    });
+    for file in &mut files {
+        if file.other.is_none() && lacking.contains(&file.name) {
+            file.other = Some(Says::Less);
+        }
+    }
+
+    // A word the target's own files say too (`To Aru` for `Toaru`) is how
+    // this release spells the show, and tells no entry from another.
+    let spelling: HashSet<&String> = files
+        .iter()
+        .filter(|f| f.other.is_none())
+        .flat_map(|f| &f.title.view.latin)
+        .collect();
+    let last_of = |name: &Name| {
+        let named = files.iter().filter(|f| f.name == *name);
+        named.map(|f| f.episodes.1).max().unwrap_or(0)
+    };
+    let mut owners: Vec<Option<Option<i64>>> = files
+        .iter()
+        .map(|f| {
+            f.other.map(|_| {
+                f.titled
+                    .filter(|_| f.by_marks)
+                    .or_else(|| the_one(franchise, f, last_of(&f.name), &spelling))
+            })
+        })
+        .collect();
+    // One name throughout: nothing to compare.
+    if owners.windows(2).all(|pair| pair[0] == pair[1]) {
+        return out;
+    }
+    // `Dragon Ball Z - S01E01` could be Dragon Ball Z Kai's. Beside a
+    // `Dragon Ball Z - S06E01` that is Dragon Ball Z's, it is not.
+    let given: HashSet<(&Vec<String>, i64)> = files
+        .iter()
+        .zip(&owners)
+        .filter_map(|(f, owner)| Some((&f.name.0, (*owner)??)))
+        .collect();
+    for (owner, f) in owners.iter_mut().zip(&files) {
+        if f.other.is_none()
+            && !f.states_season
+            && !f.states_marker
+            && f.titled.is_some_and(|id| given.contains(&(&f.name.0, id)))
+        {
+            *owner = Some(f.titled);
+        }
+    }
+    give_back_earlier_episodes(franchise, &files, &mut owners, counts_on);
+    for (file, owner) in files.iter().zip(owners) {
+        let Some(entry) = owner else {
+            continue;
+        };
+        out[file.index] = Some(match entry.and_then(|id| franchise.entry(id)) {
+            Some(entry) => FileOwner::Entry(OwnerEntry {
+                id: entry.id,
+                title: entry.title.clone(),
+                offsets: [0, entry.frames.absolute]
+                    .into_iter()
+                    .chain(
+                        entry
+                            .frames
+                            .tvdb
+                            .iter()
+                            .filter_map(|place| tvdb_place(entry, place.season)?.before),
+                    )
+                    .collect(),
+                tagged: tagged_season(&file.title.view)
+                    .filter(|season| holds(entry, *season, file.episodes.0) == Some(true))
+                    .and_then(|season| tvdb_place(entry, season)?.before),
+            }),
+            None => FileOwner::Unclear,
+        });
+    }
+    // A pack with no episode of the series has no special of it either, but
+    // for one with its exact title.
+    let target = franchise.target();
+    if target.is_tv() {
+        let special: Vec<Option<bool>> = names
+            .iter()
+            .map(|name| span_of(name).map(|span| span.special))
+            .collect();
+        let has_none = special
+            .iter()
+            .zip(&out)
+            .all(|(special, owner)| *special != Some(false) || owner.is_some());
+        for ((owner, name), special) in out.iter_mut().zip(names).zip(special) {
+            if has_none && special == Some(true) && !Written::on(name, target) {
+                *owner = Some(FileOwner::Unclear);
+            }
+        }
+    }
+    out
+}
+
+/// `Fate/Zero - 01` to `- 25` in a pack of the second season: twelve episodes
+/// after thirteen. The run begins below `counts_on` and ends past the target's
+/// own last number, so it is not in the target's numbers. Filed by them, the
+/// first season would land as the second and the rest as a third.
+///
+/// Under an earlier entry's exact title, and ending where the target does, the
+/// run is the show counted from its first episode, and what is past `counts_on`
+/// is the target's. Any other run of this kind is not known. One that names the
+/// target is left alone: its numbers can run on into the next entry.
+fn give_back_earlier_episodes(
+    franchise: &Franchise,
+    files: &[File],
+    owners: &mut [Option<Option<i64>>],
+    counts_on: i32,
+) {
+    let Some(count) = franchise.target().episodes.filter(|n| *n > 0) else {
+        return;
+    };
+    if counts_on <= 0 {
+        return;
+    }
+    let of_a_run = |f: &File, owner: &Option<Option<i64>>| {
+        owner.is_none() && f.bare && !f.verbatim && !f.states_marker && !f.states_season
+    };
+    let mut runs: HashMap<&Name, BTreeSet<i32>> = HashMap::new();
+    for (f, _) in files
+        .iter()
+        .zip(owners.iter())
+        .filter(|(f, owner)| of_a_run(f, owner))
+    {
+        let numbers = runs.entry(&f.name).or_default();
+        numbers.extend(f.episodes.0..=f.episodes.1);
+    }
+    // A disc can hold one episode more than AniList counts.
+    runs.retain(|_, numbers| {
+        numbers.first().is_some_and(|first| *first <= counts_on)
+            && numbers
+                .last()
+                .is_some_and(|last| *last > counts_on.max(count + 1))
+    });
+    let last = counts_on + count;
+    for (f, owner) in files.iter().zip(owners) {
+        let Some(numbers) = runs.get(&f.name).filter(|_| of_a_run(f, owner)) else {
+            continue;
+        };
+        let counted_from = f
+            .titled
+            .and_then(|id| franchise.entry(id))
+            .filter(|_| numbers.last() == Some(&last))
+            .filter(|_| (counts_on + 1..=last).all(|n| numbers.contains(&n)));
+        *owner = match counted_from {
+            Some(_) if f.episodes.0 > counts_on => None,
+            Some(entry)
+                if entry.frames.absolute == 0
+                    && entry.episodes.is_some_and(|n| f.episodes.1 <= n) =>
+            {
+                Some(Some(entry.id))
+            }
+            _ => Some(None),
+        };
+    }
+}
+
+fn span_of(path: &str) -> Option<media::EpisodeSpan> {
+    if !auto_search::is_media_filename(path) {
+        return None;
+    }
+    media::parse_file_path_for(path, &release_title::SeriesAnchors::default())
+}
+
+/// The names of the files `holds` is true of beside another file with one of
+/// their episode numbers.
+fn names_beside(files: &[File], holds: impl Fn(&File, &File) -> bool) -> HashSet<Name> {
+    files
+        .iter()
+        .filter(|f| {
+            files
+                .iter()
+                .any(|own| own.shares_a_number(f) && holds(f, own))
+        })
+        .map(|f| f.name.clone())
+        .collect()
+}
+
+impl File {
+    fn shares_a_number(&self, other: &File) -> bool {
+        self.episodes.0 <= other.episodes.1 && other.episodes.0 <= self.episodes.1
+    }
+
+    fn says_more_than(&self, other: &File) -> bool {
+        self.said.len() > other.said.len() && self.said.is_superset(&other.said)
+    }
+
+    /// Never across names of different words: the arcs of one series
+    /// (`Nekomonogatari ~Shiro~`, `Kabukimonogatari`) are all its own. A later
+    /// season's tag is no better a name than the first's when TVDB has the
+    /// target in both.
+    fn names_target_better_than(&self, other: &File) -> bool {
+        self.says_more_than(other)
+            || self.is_exact_beside(other)
+            || self.said.is_superset(&other.said)
+                && (self.states_marker && !other.states_marker
+                    || self.states_season
+                        && !other.states_season
+                        && self.target_in.is_disjoint(&other.target_in))
+    }
+
+    fn is_exact_beside(&self, other: &File) -> bool {
+        self.verbatim && !other.verbatim && self.said.is_superset(&other.said)
+    }
+}
+
+fn read(franchise: &Franchise, index: usize, path: &str) -> Option<File> {
+    let span = span_of(path).filter(|span| !span.special)?;
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let mut parsed = release_title::parse(base);
+    if parsed.movie {
+        return None;
+    }
+    // Numbers alone never make a file another entry's: the numbering rules
+    // read `13` to `24` as the target's own or as the next season's.
+    parsed.episodes = None;
+    parsed.ambiguous_number = parsed
+        .ambiguous_number
+        .filter(|n| !(span.first..=span.last).contains(n));
+    let written = Written::of(base, &parsed)?;
+    let mut title = PreparedTitle::of(&parsed);
+    let marked: Vec<_> = written.marked().cloned().collect();
+    if let Some(untagged) = &mut title.untagged {
+        untagged.marked.clone_from(&marked);
+    }
+    title.view.marked = marked;
+    let target = franchise.target();
+    let own = Evidence::own(target, &title.view);
+    let verbatim = franchise
+        .entries()
+        .iter()
+        .all(|e| written.is_titled(e) == (e.id == target.id));
+    // A name with none of the target's words and one that no entry has is an
+    // arc's or another show's: a word shared with an entry says too little.
+    let foreign = |word: &String| {
+        !franchise
+            .entries()
+            .iter()
+            .any(|e| Evidence::own(e, &title.view).said.contains(word))
+    };
+    if own.said.is_empty() && title.view.latin.iter().any(foreign) {
+        return None;
+    }
+    let marked_rival = title.view.marked_rival(franchise);
+    let other = marked_rival
+        .filter(|(_, on_purpose)| *on_purpose)
+        .map(|_| Says::Outright)
+        .into_iter()
+        .chain(by_identity(franchise, &title).filter(|says| !(verbatim && *says == Says::Less)))
+        .chain(by_a_word(franchise, &title.view, &own))
+        .min();
+    let mut exactly = franchise.entries().iter().filter(|e| written.is_titled(e));
+    let titled = match (exactly.next(), exactly.next()) {
+        (Some(only), None) if only.id != target.id => Some(only.id),
+        _ => None,
+    };
+    let season = title.view.claims.season.unwrap_or(1);
+    let target_in = target
+        .frames
+        .tvdb
+        .iter()
+        .filter(|p| p.season == season && p.holds(target.episodes, span.first) != Some(false))
+        .map(|p| p.show)
+        .collect();
+    Some(File {
+        index,
+        target_in,
+        bare: span.season.is_none(),
+        episodes: (span.first, span.last),
+        other,
+        states_marker: own.names_stated_marker,
+        // `S01` is what a group writes on every entry.
+        states_season: own.fits.season == Some(Fit::Yes)
+            && title.view.claims.season.is_some_and(|s| s > 1),
+        said: own.said,
+        verbatim,
+        titled,
+        // A season stated beside the name says more than an exact title where
+        // more than the marks tells the entries apart.
+        by_marks: marked_rival.is_some(),
+        name: (
+            written.0.into_iter().map(|(clean, _)| clean).collect(),
+            verbatim,
+            title.view.claims.season,
+            title.view.claims.part,
+        ),
+        title,
+    })
+}
+
+/// The show's names as a file writes them, each as `names::clean_title` and
+/// `names::marked_title` read it.
+struct Written(Vec<(String, String)>);
+
+impl Written {
+    /// `None` for `11 - Road to Berlin.mkv`: its only words are the
+    /// episode's title, which comes after the number.
+    fn of(base: &str, parsed: &ParsedTitle) -> Option<Self> {
+        let first = parsed.series_title.as_deref()?.split_whitespace().next()?;
+        let start = base.find(first)?;
+        let mut depth = 0;
+        let numbered = base[..start].chars().any(|c| {
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && c.is_ascii_digit()
+        });
+        (!numbered).then(|| {
+            Self(
+                parsed
+                    .name_zones()
+                    .names
+                    .iter()
+                    .map(|name| {
+                        let clean = clean_title(name);
+                        // The parsed name ends at the `+` of `!+!`.
+                        let whole = with_its_marks(&base[start..], name);
+                        let marked = if clean_title(whole) == clean {
+                            marked_title(whole)
+                        } else {
+                            marked_title(name)
+                        };
+                        (clean, marked)
+                    })
+                    .collect(),
+            )
+        })
+    }
+
+    /// Whether the file is named as `entry` is titled.
+    fn on(path: &str, entry: &EntryCard) -> bool {
+        let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        Self::of(base, &release_title::parse(base)).is_some_and(|name| name.is_titled(entry))
+    }
+
+    /// The names with a mark. One without says nothing of marks.
+    fn marked(&self) -> impl Iterator<Item = &(String, String)> {
+        self.0.iter().filter(|(clean, marked)| marked != clean)
+    }
+
+    /// Whether a name is one of `entry`'s titles, to the last mark it writes.
+    fn is_titled(&self, entry: &EntryCard) -> bool {
+        self.0.iter().any(|(clean, marked)| {
+            if clean == marked {
+                entry.exact_names.contains(clean)
+            } else {
+                entry.marked_names.contains(marked)
+            }
+        })
+    }
+}
+
+/// The start of `text` that holds `name` and the marks after its last word.
+fn with_its_marks<'a>(text: &'a str, name: &str) -> &'a str {
+    let mut left = name.chars().filter(|c| c.is_alphanumeric()).count();
+    let end = text.char_indices().find_map(|(at, c)| {
+        let word = c.is_alphanumeric();
+        if left == 0 && (word || c.is_whitespace() || "_-[(".contains(c)) {
+            return Some(at);
+        }
+        left -= usize::from(word);
+        None
+    });
+    &text[..end.unwrap_or(text.len())]
+}
+
+/// [`super::identify`]'s own answer.
+fn by_identity(franchise: &Franchise, title: &PreparedTitle) -> Option<Says> {
+    let names = title.view.exact_in(franchise);
+    match identify_prepared(franchise, title) {
+        Verdict::Rival(rival) => match rival.tier {
+            Tier::Structure | Tier::NamesMore => Some(Says::Outright),
+            Tier::NamesFully
+                if rival
+                    .entry
+                    .and_then(|id| franchise.entry(id))
+                    .is_some_and(|r| TitleView::names_past(&names, r, franchise.target())) =>
+            {
+                Some(Says::Outright)
+            }
+            Tier::NamesFully | Tier::Marker => Some(Says::Less),
+        },
+        Verdict::Ambiguous { .. } => Some(Says::Less),
+        Verdict::Target | Verdict::Spans | Verdict::Neither => None,
+    }
+}
+
+/// Every word of the name is another entry's, one of them not the target's:
+/// too little for a release title, which can hold a word of anything.
+fn by_a_word(franchise: &Franchise, title: &TitleView, own: &Evidence) -> Option<Says> {
+    let target = franchise.target();
+    let more = |r: &Evidence| {
+        !r.fits.incompatible()
+            && r.said.len() > own.said.len()
+            && r.said.is_superset(&own.said)
+            && title.latin.iter().all(|word| r.said.contains(word))
+    };
+    let another = franchise
+        .entries()
+        .iter()
+        .filter(|e| e.id != target.id)
+        .any(|e| more(&Evidence::against(e, target, title)));
+    (another && !own.said.is_empty()).then_some(Says::AWord)
+}
+
+/// The one entry beside the target that a name means: it fits what the name
+/// states, holds every word of it that is not the release's `spelling` of the
+/// show, and every other such entry has more in its titles that the name
+/// leaves out. `None` when two are left. `last` is the highest episode of the
+/// files with this name.
+fn the_one(
+    franchise: &Franchise,
+    file: &File,
+    last: i32,
+    spelling: &HashSet<&String>,
+) -> Option<i64> {
+    let (title, episode) = (&file.title.view, file.episodes.0);
+    let target = franchise.target();
+    let mut fitting: Vec<Evidence> = franchise
+        .entries()
+        .iter()
+        .filter(|e| e.id != target.id)
+        .map(|e| Evidence::own(e, title))
+        .filter(|r| {
+            !r.said.is_empty()
+                && !r.fits.incompatible()
+                && title
+                    .latin
+                    .iter()
+                    .all(|word| r.said.contains(word) || spelling.contains(word))
+        })
+        .collect();
+    // A season tag counts in the target's own TVDB show. When that show has the
+    // season, an entry only another show has in one of that number is not it
+    // for the tag alone (an OVA that is season 2 of its own show). The tag may
+    // still be the other show's: when the run is too long for this one's
+    // season, or the name is exactly the other's title. Then it is not known.
+    let in_season = |e: &EntryCard| title.claims.season.is_some_and(|s| at_home(e, target, s));
+    let season_here: Vec<Evidence> = franchise
+        .entries()
+        .iter()
+        .filter(|e| e.id != target.id && in_season(e))
+        .map(|e| Evidence::own(e, title))
+        .collect();
+    let by_tag_alone = |r: &Evidence| {
+        title
+            .claims
+            .season
+            .is_some_and(|season| only_elsewhere(r.entry, target, season))
+            && season_here.iter().any(|h| r.said.is_subset(&h.said))
+    };
+    if let Some(season) = title.claims.season {
+        let too_long = !fits_run(franchise, target, season, last);
+        let names = title.exact_in(franchise);
+        let is_exactly = |e: &EntryCard| TitleView::is_exactly(&names, e);
+        let titled_here = season_here.iter().any(|h| is_exactly(h.entry));
+        if fitting.iter().any(|r| {
+            by_tag_alone(r)
+                && fits_run(franchise, r.entry, season, last)
+                && (too_long || is_exactly(r.entry) && !titled_here)
+        }) {
+            return None;
+        }
+    }
+    // TVDB's season 3 is several entries, each with its part of the numbers.
+    let elsewhere = |e: &EntryCard| {
+        tagged_season(title).is_some_and(|season| holds(e, season, episode) == Some(false))
+    };
+    if fitting.iter().any(|r| !elsewhere(r.entry)) {
+        fitting.retain(|r| !elsewhere(r.entry));
+    }
+    // After the numbers: an episode past the end of the season is not the
+    // spin-off's for being within its count.
+    fitting.retain(|r| !by_tag_alone(r));
+    fitting.retain(|r| r.fits.confirmed());
+    let unsaid: Vec<(i64, Vec<BTreeSet<String>>)> = fitting
+        .iter()
+        .map(|r| (r.entry.id, unsaid_names(r.entry, title)))
+        .collect();
+    let covers = |a: &[BTreeSet<String>], b: &[BTreeSet<String>]| {
+        !a.is_empty()
+            && b.iter()
+                .all(|theirs| a.iter().any(|ours| ours.is_subset(theirs)))
+    };
+    unsaid
+        .iter()
+        .find(|(id, ours)| {
+            unsaid
+                .iter()
+                .filter(|(other, _)| other != id)
+                .all(|(_, theirs)| covers(ours, theirs) && !covers(theirs, ours))
+        })
+        .map(|(id, _)| *id)
+}
+
+/// The season a name states for its numbers to count in. A name that states
+/// the part too (`Season 2 Part 2 - 01`) numbers from that.
+fn tagged_season(title: &TitleView) -> Option<i32> {
+    title.claims.season.filter(|_| title.claims.part.is_none())
+}
+
+/// Whether TVDB has the entry at this episode of a season. `None` when its
+/// place there or its length is not known.
+fn holds(entry: &EntryCard, season: i32, episode: i32) -> Option<bool> {
+    let place = tvdb_place(entry, season)?;
+    place.holds(entry.episodes, episode)
+}
+
+/// Whether `season` of a TVDB show `of` is in has the entry.
+fn at_home(entry: &EntryCard, of: &EntryCard, season: i32) -> bool {
+    entry
+        .frames
+        .tvdb
+        .iter()
+        .any(|p| p.season == season && of.frames.tvdb.iter().any(|o| o.show == p.show))
+}
+
+/// Whether nothing but a place in another TVDB show than the target's makes
+/// the entry one of `season`.
+fn only_elsewhere(entry: &EntryCard, target: &EntryCard, season: i32) -> bool {
+    entry.frames.tvdb.iter().any(|p| p.season == season)
+        && !at_home(entry, target, season)
+        && !NameFields::CANONICAL
+            .iter()
+            .flat_map(|field| entry.names.get(*field))
+            .any(|form| form.season == Some(season))
+}
+
+/// Whether `season` of `of`'s TVDB show goes up to episode `last`, one more
+/// allowed for a disc's extra. True when its length is not known.
+fn fits_run(franchise: &Franchise, of: &EntryCard, season: i32, last: i32) -> bool {
+    let mut ends = franchise
+        .entries()
+        .iter()
+        .filter(|e| at_home(e, of, season))
+        .map(|e| {
+            let (place, count) = tvdb_place(e, season).zip(e.episodes)?;
+            Some(place.before? + count)
+        });
+    ends.any(|end| end.is_none_or(|end| last <= end + 1))
+}
+
+/// Where in a TVDB season the entry's own episodes begin. `None` when the
+/// mappings give it two places there: then neither is known.
+fn tvdb_place(entry: &EntryCard, season: i32) -> Option<TvdbPlace> {
+    let mut places = entry
+        .frames
+        .tvdb
+        .iter()
+        .filter(|p| p.season == season && p.before.is_some());
+    let first = *places.next()?;
+    places
+        .all(|place| place.before == first.before)
+        .then_some(first)
+}
+
+/// What each of an entry's titles says that the file's name does not: words,
+/// and a sequel marker or a format word as one more each.
+fn unsaid_names(entry: &EntryCard, title: &TitleView) -> Vec<BTreeSet<String>> {
+    NameFields::CANONICAL
+        .iter()
+        .flat_map(|field| entry.names.get(*field))
+        .filter(|form| !form.is_empty() && form.cjk.iter().all(|c| title.says_cjk(c)))
+        .map(|form| {
+            let marker = form
+                .sequel_marker()
+                .filter(|m| !title.claims.states(*m))
+                .map(|_| "#marker".to_string());
+            let format = form.format_word.then(|| "#format".to_string());
+            form.latin
+                .iter()
+                .filter(|word| !title.says_latin(word))
+                .cloned()
+                .chain(marker)
+                .chain(format)
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graph::{FranchiseGraph, GraphEdge, GraphNode, TvdbRow};
+    use super::*;
+
+    fn franchise(target: i64, entries: &[(i64, &str, &str, i32)]) -> Franchise {
+        franchise_graph(entries).build(target, &[]).unwrap()
+    }
+
+    fn franchise_graph(entries: &[(i64, &str, &str, i32)]) -> FranchiseGraph {
+        let nodes = entries
+            .iter()
+            .map(|&(id, title, format, episodes)| GraphNode {
+                id,
+                title_romaji: title.to_string(),
+                format: format.to_string(),
+                episodes: Some(episodes),
+                ..GraphNode::default()
+            })
+            .collect();
+        // Each entry the sequel of the one before it.
+        let edges = entries
+            .windows(2)
+            .map(|pair| GraphEdge {
+                from: pair[1].0,
+                to: pair[0].0,
+                relation: "PREQUEL".to_string(),
+            })
+            .collect();
+        FranchiseGraph {
+            nodes,
+            edges,
+            ..FranchiseGraph::default()
+        }
+    }
+
+    /// `name` with `{}` as the episode, for each episode.
+    fn run(name: &str, episodes: std::ops::RangeInclusive<i32>) -> Vec<String> {
+        episodes
+            .map(|n| name.replace("{}", &format!("{n:02}")))
+            .collect()
+    }
+
+    /// Who the files of `runs` belong to, one answer for each run: `None`
+    /// for the target, 0 for another entry that is not known.
+    fn owners(franchise: &Franchise, runs: &[Vec<String>]) -> Vec<Option<i64>> {
+        owners_counting_on(franchise, runs, 0)
+    }
+
+    fn owners_counting_on(
+        franchise: &Franchise,
+        runs: &[Vec<String>],
+        counts_on: i32,
+    ) -> Vec<Option<i64>> {
+        let owners = files_of_other_entries(franchise, &runs.concat(), counts_on);
+        let mut from = 0;
+        runs.iter()
+            .map(|run| {
+                let of_run: Vec<Option<i64>> = owners[from..from + run.len()]
+                    .iter()
+                    .map(|o| match o {
+                        None => None,
+                        Some(FileOwner::Unclear) => Some(0),
+                        Some(FileOwner::Entry(e)) => Some(e.id),
+                    })
+                    .collect();
+                from += run.len();
+                assert!(
+                    of_run.windows(2).all(|w| w[0] == w[1]),
+                    "{run:?}: {of_run:?}"
+                );
+                of_run[0]
+            })
+            .collect()
+    }
+
+    const OKUSAMA: [(i64, &str, &str, i32); 3] = [
+        (20984, "Okusama ga Seitokaichou!", "TV", 12),
+        (900_001, "Okusama ga Seitokaichou! OVA", "OVA", 1),
+        (21610, "Okusama ga Seitokaichou!+!", "TV", 12),
+    ];
+    const K_ON: [(i64, &str, &str, i32); 2] =
+        [(5680, "K-ON!", "TV", 13), (7791, "K-ON!!", "TV", 26)];
+    const KINIRO: [(i64, &str, &str, i32); 2] = [
+        (16732, "Kiniro Mosaic", "TV", 12),
+        (20654, "Hello!! Kiniro Mosaic", "TV", 12),
+    ];
+    const MOB: [(i64, &str, &str, i32); 3] = [
+        (21507, "Mob Psycho 100", "TV", 12),
+        (101_338, "Mob Psycho 100 II", "TV", 13),
+        (140_439, "Mob Psycho 100 III", "TV", 12),
+    ];
+    const GEASS: [(i64, &str, &str, i32); 2] = [
+        (1575, "Code Geass: Hangyaku no Lelouch", "TV", 25),
+        (2904, "Code Geass: Hangyaku no Lelouch R2", "TV", 25),
+    ];
+
+    #[test]
+    fn each_season_of_a_pack_is_told_by_its_name_whichever_was_grabbed() {
+        let okusama = [
+            run("S1/Okusama Ga Seitokaichou! - {}.mkv", 1..=12),
+            run("S2/Okusama Ga Seitokaichou!+! - {}.mkv", 1..=12),
+        ];
+        assert_eq!(
+            owners(&franchise(20984, &OKUSAMA), &okusama),
+            [None, Some(21610)]
+        );
+        assert_eq!(
+            owners(&franchise(21610, &OKUSAMA), &okusama),
+            [Some(20984), None]
+        );
+
+        let k_on = [
+            run("K-On! - {}.mp4", 1..=13),
+            run("K-On!! - {}.mp4", 1..=26),
+        ];
+        assert_eq!(owners(&franchise(5680, &K_ON), &k_on), [None, Some(7791)]);
+        assert_eq!(owners(&franchise(7791, &K_ON), &k_on), [Some(5680), None]);
+
+        let kiniro = [
+            run("[HorribleSubs] Kiniro Mosaic - {} [1080p].mkv", 1..=12),
+            run(
+                "[HorribleSubs] Hello!! Kiniro Mosaic - {} [1080p].mkv",
+                1..=12,
+            ),
+        ];
+        assert_eq!(
+            owners(&franchise(16732, &KINIRO), &kiniro),
+            [None, Some(20654)]
+        );
+        assert_eq!(
+            owners(&franchise(20654, &KINIRO), &kiniro),
+            [Some(16732), None]
+        );
+
+        let mob = [
+            run("[DB]Mob Psycho 100_-_{}_(10bit_BD1080p_x265).mkv", 1..=12),
+            run(
+                "[DB]Mob Psycho 100 II_-_{}_(10bit_BD1080p_x265).mkv",
+                1..=13,
+            ),
+            run(
+                "[DB]Mob Psycho 100 III_-_{}_(10bit_BD1080p_x265).mkv",
+                1..=12,
+            ),
+        ];
+        assert_eq!(
+            owners(&franchise(101_338, &MOB), &mob),
+            [Some(21507), None, Some(140_439)]
+        );
+
+        let geass = [
+            run("Code Geass R1 Episode {} - The Day.mkv", 1..=25),
+            run("Code Geass R2 Episode {} - The Day.mkv", 1..=25),
+        ];
+        assert_eq!(owners(&franchise(1575, &GEASS), &geass), [None, Some(2904)]);
+        assert_eq!(owners(&franchise(2904, &GEASS), &geass), [Some(0), None]);
+
+        // The files past the other season's last number go with their name.
+        let geass = [
+            run("Code Geass R1 - {}.mkv", 1..=25),
+            run("Code Geass R2 - {}.mkv", 1..=12),
+        ];
+        assert_eq!(owners(&franchise(2904, &GEASS), &geass), [Some(0), None]);
+
+        let entries = GEASS.map(|(id, title, _, episodes)| (id, title, episodes));
+        let places = [(1575, 1, 0), (2904, 2, 0)];
+        let geass = [
+            run("Code Geass - {}.mkv", 1..=25),
+            run("Code Geass Season 2 - {}.mkv", 1..=25),
+        ];
+        assert_eq!(
+            owners(&placed(1575, &entries, &places), &geass),
+            [None, Some(2904)]
+        );
+        assert_eq!(
+            owners(&placed(2904, &entries, &places), &geass),
+            [Some(1575), None]
+        );
+    }
+
+    /// A release whose files all carry one name was judged by its title, or
+    /// picked by a person.
+    #[test]
+    fn a_pack_with_one_name_is_not_judged() {
+        for (target, name) in [
+            (5680, "K-On!! - {}.mp4"),
+            (7791, "K-On! - {}.mp4"),
+            (7791, "K-On!! - {}.mp4"),
+        ] {
+            assert_eq!(
+                owners(&franchise(target, &K_ON), &[run(name, 1..=26)]),
+                [None],
+                "{name} for {target}"
+            );
+        }
+    }
+
+    /// The first files of a season named one way and the rest another hold
+    /// different numbers: one season, not two.
+    #[test]
+    fn a_season_named_two_ways_stays_whole() {
+        let files = [
+            run("[G] Mob Psycho 100 - {}.mkv", 1..=6),
+            run("[G] Mob Psycho 100 II - {}.mkv", 7..=13),
+        ];
+        assert_eq!(owners(&franchise(101_338, &MOB), &files), [None, None]);
+    }
+
+    #[test]
+    fn an_episodes_own_title_names_no_entry() {
+        let mut files = run("Code Geass {} The Day (BDRip 1080p).mkv", 1..=42);
+        files.push("Code Geass 43 Final Battle Tokyo II (BDRip 1080p).mkv".to_string());
+        files.push("11 - Hangyaku no Lelouch R2.mkv".to_string());
+        assert_eq!(owners(&franchise(1575, &GEASS), &[files]), [None]);
+    }
+
+    /// One entry can hold several of TVDB's seasons.
+    #[test]
+    fn the_tvdb_seasons_of_one_entry_are_all_its_own() {
+        let entries = [
+            (269, "BLEACH", 366),
+            (116_674, "BLEACH: Sennen Kessen-hen", 13),
+        ];
+        let places = [(269, 1, 0), (269, 2, 20), (116_674, 17, 0)];
+        let files = [
+            run("Bleach - S01E{}.mkv", 1..=20),
+            run("Bleach - S02E{}.mkv", 1..=21),
+        ];
+        assert_eq!(
+            owners(&placed(269, &entries, &places), &files),
+            [None, None]
+        );
+    }
+
+    /// A word on every file is the release's spelling of the show. One on the
+    /// other files alone can name a show the franchise does not hold
+    /// (`White Album 2` is no season of `White Album`).
+    #[test]
+    fn a_word_no_title_has_is_unclear_unless_the_targets_files_say_it() {
+        let index = [
+            (4654, "Toaru Majutsu no Index", "TV", 24),
+            (8937, "Toaru Majutsu no Index II", "TV", 24),
+        ];
+        let files = [
+            run("To_Aru_Majutsu_no_Index_-_{}.mkv", 1..=24),
+            run("To_Aru_Majutsu_no_Index_II_-_{}.mkv", 1..=24),
+        ];
+        assert_eq!(owners(&franchise(4654, &index), &files), [None, Some(8937)]);
+
+        let mut album = franchise_graph(&[
+            (4720, "WHITE ALBUM", "TV", 13),
+            (6165, "WHITE ALBUM 2nd Season", "TV", 13),
+        ]);
+        album.nodes[1].synonyms = vec!["White Album Second Season".to_string()];
+        album.tvdb = tvdb_rows(&[(4720, 1, 0), (6165, 1, 13)]);
+        let files = [
+            run("(Hi10)_White_Album_-_{}_(BD_1080p)_(Coalgirls).mkv", 1..=13),
+            run(
+                "(Hi10)_White_Album_2_-_{}_(BD_1080p)_(Coalgirls).mkv",
+                1..=13,
+            ),
+        ];
+        assert_eq!(
+            owners(&album.build(4720, &[]).unwrap(), &files),
+            [None, Some(0)]
+        );
+    }
+
+    /// The arcs of one series go by their own names, one of them close to
+    /// another entry's title.
+    #[test]
+    fn an_arc_named_like_another_entry_stays_with_its_series() {
+        let entries = [
+            (15689, "Nekomonogatari (Kuro)", "TV", 4),
+            (17074, "Monogatari Series: Second Season", "TV", 26),
+        ];
+        let files = [
+            run("Kabukimonogatari - {}.mkv", 1..=4),
+            run("Nekomonogatari ~Shiro~ - {}.mkv", 1..=5),
+        ];
+        assert_eq!(owners(&franchise(17074, &entries), &files), [None, None]);
+
+        let mut graph = franchise_graph(&entries);
+        graph.nodes[1].synonyms = vec![
+            "Nekomonogatari White".to_string(),
+            "Kabukimonogatari".to_string(),
+        ];
+        let franchise = graph.build(17074, &[]).unwrap();
+        assert_eq!(owners(&franchise, &files), [None, None]);
+    }
+
+    /// `Love Live! 2nd Season` is the second season of two series of the
+    /// franchise.
+    #[test]
+    fn a_name_two_entries_answer_to_is_unclear() {
+        let entries = [
+            (1, "Love Live! School idol project", "TV", 13),
+            (2, "Love Live! School idol project 2nd Season", "TV", 13),
+            (3, "Love Live! Sunshine!! 2nd Season", "TV", 13),
+        ];
+        let files = [
+            run("[G] Love Live! - {}.mkv", 1..=13),
+            run("[G] Love Live! 2nd Season - {}.mkv", 1..=13),
+        ];
+        assert_eq!(owners(&franchise(1, &entries), &files), [None, Some(0)]);
+    }
+
+    /// From (entry, season, episodes of the season before its own).
+    fn tvdb_rows(rows: &[(i64, i32, i32)]) -> Vec<TvdbRow> {
+        rows.iter()
+            .map(|&(id, season, before)| TvdbRow {
+                id,
+                tvdb_id: 9,
+                season,
+                episode_offset: Some(before),
+            })
+            .collect()
+    }
+
+    fn placed(target: i64, entries: &[(i64, &str, i32)], tvdb: &[(i64, i32, i32)]) -> Franchise {
+        placed_graph(entries, tvdb).build(target, &[]).unwrap()
+    }
+
+    fn placed_graph(entries: &[(i64, &str, i32)], tvdb: &[(i64, i32, i32)]) -> FranchiseGraph {
+        FranchiseGraph {
+            nodes: entries
+                .iter()
+                .map(|&(id, title, episodes)| GraphNode {
+                    id,
+                    title_romaji: title.to_string(),
+                    format: "TV".to_string(),
+                    episodes: Some(episodes),
+                    ..GraphNode::default()
+                })
+                .collect(),
+            tvdb: tvdb_rows(tvdb),
+            ..FranchiseGraph::default()
+        }
+    }
+
+    /// TVDB numbers both halves of a season on, and its number says which
+    /// half a file is of.
+    #[test]
+    fn a_seasons_halves_are_told_by_their_numbers() {
+        let entries = [
+            (1, "Show", 12),
+            (2, "Show Season 2", 12),
+            (3, "Show Season 2 Part 2", 10),
+        ];
+        let franchise = placed(1, &entries, &[(1, 1, 0), (2, 2, 0), (3, 2, 12)]);
+        let files = [
+            run("Show - S01E{}.mkv", 1..=12),
+            run("Show - S02E{}.mkv", 1..=12),
+            run("Show - S02E{}.mkv", 13..=22),
+        ];
+        assert_eq!(owners(&franchise, &files), [None, Some(2), Some(3)]);
+        // A name that states the half counts from it.
+        let files = [
+            run("Show - {}.mkv", 1..=12),
+            run("Show Season 2 - {}.mkv", 1..=12),
+            run("Show Season 2 Part 2 - {}.mkv", 1..=10),
+        ];
+        assert_eq!(owners(&franchise, &files), [None, Some(2), Some(3)]);
+    }
+
+    /// `placed`, with the entries in `apart` in a TVDB show of their own.
+    fn placed_apart(
+        target: i64,
+        entries: &[(i64, &str, i32)],
+        tvdb: &[(i64, i32, i32)],
+        apart: &[i64],
+    ) -> Franchise {
+        let mut graph = placed_graph(entries, tvdb);
+        for row in &mut graph.tvdb {
+            if apart.contains(&row.id) {
+                row.tvdb_id = 10;
+            }
+        }
+        graph.build(target, &[]).unwrap()
+    }
+
+    /// An OVA can be season 2 of a TVDB show of its own. `S02` in a pack of
+    /// this show is not that, whether or not the number fits the OVA.
+    #[test]
+    fn a_season_tag_counts_in_the_targets_own_tvdb_show() {
+        let entries = [
+            (1, "Show (TV)", 12),
+            (2, "Show: Second Arc", 12),
+            (3, "Show (OVA)", 6),
+            (4, "Show: Side Tale", 14),
+        ];
+        let places = [(1, 1, 0), (2, 2, 0), (3, 2, 0), (4, 1, 0)];
+        let franchise = placed_apart(1, &entries, &places, &[3, 4]);
+        let files = [
+            run("Show - S01E{}.mkv", 1..=12),
+            run("Show - S02E{}.mkv", 1..=12),
+        ];
+        assert_eq!(owners(&franchise, &files), [None, Some(2)]);
+        // One past the end of the first season is not the spin-off's.
+        let franchise = placed_apart(2, &entries, &places, &[3, 4]);
+        let files = [
+            run("Show - S01E{}.mkv", 1..=12),
+            run("Show - S01E{} OVA.mkv", 13..=13),
+            run("Show: Second Arc - S02E{}.mkv", 1..=12),
+        ];
+        assert_eq!(owners(&franchise, &files), [Some(1), Some(0), None]);
+    }
+
+    /// The run is too long for the show's own second season and fits the other
+    /// show's: which of the two is meant is not known.
+    #[test]
+    fn a_run_only_the_other_tvdb_show_has_room_for_is_unclear() {
+        let entries = [
+            (1, "Show", 12),
+            (2, "Show 2nd Season", 12),
+            (3, "Show (1990)", 40),
+        ];
+        let places = [(1, 1, 0), (2, 2, 0), (3, 2, 0)];
+        let franchise = placed_apart(1, &entries, &places, &[3]);
+        let files = [
+            run("Show - S01E{}.mkv", 1..=12),
+            run("Show - S02E{}.mkv", 1..=40),
+        ];
+        assert_eq!(owners(&franchise, &files), [None, Some(0)]);
+    }
+
+    /// TVDB has one entry in both seasons. Its `S02` files name it no better
+    /// than its `S01` files do, so a namesake does not get those.
+    #[test]
+    fn the_first_of_the_targets_tvdb_seasons_stays_its_own_beside_the_second() {
+        let entries = [(1, "Show", 40), (2, "Show: Petit", 12)];
+        let franchise = placed(1, &entries, &[(1, 1, 0), (1, 2, -20)]);
+        let files = [
+            run("Show - S01E{}.mkv", 1..=20),
+            run("Show - S02E{}.mkv", 1..=20),
+        ];
+        assert_eq!(owners(&franchise, &files), [None, None]);
+    }
+
+    /// `S02E01` of an entry TVDB has in two seasons is its episode 21, as the
+    /// tag says, and a number outside the season says nothing.
+    #[test]
+    fn a_season_tag_says_where_the_owners_numbers_count_from() {
+        let entries = [(1, "Show Next", 12), (2, "Show", 40)];
+        let franchise = placed(1, &entries, &[(1, 3, 0), (2, 1, 0), (2, 2, -20)]);
+        let tagged = |name: &str, episodes| {
+            let mut files = run("Show Next - {}.mkv", 1..=12);
+            files.extend(run(name, episodes));
+            match files_of_other_entries(&franchise, &files, 0).pop().unwrap() {
+                Some(FileOwner::Entry(owner)) => (owner.id, owner.tagged),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(tagged("Show - S02E{}.mkv", 1..=20), (2, Some(-20)));
+        assert_eq!(tagged("Show - S01E{}.mkv", 1..=20), (2, Some(0)));
+        assert_eq!(tagged("Show - {}.mkv", 1..=20), (2, None));
+    }
+
+    /// `Show Z - S01E01` could be Show Z New's. Beside a `Show Z - S02E01`
+    /// that is Show Z's it is not, and the pack's specials are not either.
+    #[test]
+    fn a_first_season_goes_with_the_later_seasons_of_its_exact_name() {
+        let entries = [(1, "Show Z New", 20), (2, "Show Z", 40)];
+        let places = [(1, 1, 0), (2, 1, 0), (2, 2, -20)];
+        let franchise = placed_apart(1, &entries, &places, &[2]);
+        let files = [
+            run("Show Z - S01E{}.mkv", 1..=20),
+            run("Show Z - S02E{}.mkv", 1..=20),
+            run("Show Z - S00E{}.mkv", 1..=2),
+        ];
+        assert_eq!(owners(&franchise, &files), [Some(2), Some(2), Some(0)]);
+        let files = [
+            run("Show Z - S01E{}.mkv", 1..=20),
+            run("Show Z - S02E{}.mkv", 1..=20),
+            run("Show Z New - S00E{}.mkv", 1..=2),
+        ];
+        assert_eq!(owners(&franchise, &files), [Some(2), Some(2), None]);
+        // With episodes of its own there, the specials can be the target's.
+        let files = [
+            run("Show Z New - S01E{}.mkv", 1..=20),
+            run("Show Z - S02E{}.mkv", 1..=20),
+            run("Show Z - S00E{}.mkv", 1..=2),
+        ];
+        assert_eq!(owners(&franchise, &files), [None, Some(2), None]);
+    }
+
+    /// The mappings place each of two seasons at both halves of TVDB's first
+    /// one, which rules neither out, and a spin-off does not get the files.
+    #[test]
+    fn an_entry_with_two_places_in_a_season_has_none() {
+        let entries = [
+            (1, "Show", 12),
+            (2, "Show 2nd Season", 12),
+            (3, "Show 3rd Season", 12),
+            (4, "Show Petit", 12),
+        ];
+        let places = [
+            (1, 1, 0),
+            (1, 1, 12),
+            (2, 1, 0),
+            (2, 1, 12),
+            (3, 2, 0),
+            (4, 1, 0),
+        ];
+        let franchise = placed(3, &entries, &places);
+        let files = [
+            run("Show - S01E{}.mkv", 1..=24),
+            run("Show - S02E{}.mkv", 1..=12),
+        ];
+        assert_eq!(owners(&franchise, &files), [Some(1), None]);
+        let Some(FileOwner::Entry(first)) =
+            &files_of_other_entries(&franchise, &files.concat(), 0)[12]
+        else {
+            unreachable!()
+        };
+        assert!(!first.offsets.contains(&12), "{first:?}");
+    }
+
+    /// Two seasons in one run, in a pack of the second.
+    #[test]
+    fn a_run_counted_from_the_first_season_is_split_where_the_target_begins() {
+        let franchise = franchise(
+            2,
+            &[
+                (1, "Fate/Zero", "TV", 13),
+                (2, "Fate/Zero 2nd Season", "TV", 12),
+                (3, "Fate/Zero Einzbern Consultation Room", "ONA", 6),
+            ],
+        );
+        let pack = |name: &str, last| {
+            [
+                run(name, 1..=13),
+                run(name, 14..=last),
+                run("Fate Zero Einzbern Consultation Room - {}.mkv", 1..=6),
+            ]
+        };
+        let both = pack("Fate Zero - {}.mkv", 25);
+        let owners =
+            |files: &[Vec<String>], counts_on| owners_counting_on(&franchise, files, counts_on);
+        assert_eq!(owners(&both, 13), [Some(1), None, Some(3)]);
+        // Numbers the target reads as its own say nothing of an earlier season.
+        assert_eq!(owners(&both, 0), [None, None, Some(3)]);
+        // It ends somewhere else, or has a gap: where it counts from is not known.
+        let short = pack("Fate Zero - {}.mkv", 22);
+        assert_eq!(owners(&short, 13), [Some(0), Some(0), Some(3)]);
+        let mut gap = both.clone();
+        gap[1].remove(3);
+        assert_eq!(owners(&gap, 13), [Some(0), Some(0), Some(3)]);
+        // The target's own name can run on into the next entry.
+        let named = pack("Fate Zero 2nd Season - {}.mkv", 25);
+        assert_eq!(owners(&named, 13), [None, None, Some(3)]);
+    }
+}

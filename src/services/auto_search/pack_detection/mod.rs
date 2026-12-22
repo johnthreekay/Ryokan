@@ -44,6 +44,31 @@ pub struct SiblingMatch {
     /// a merged long episode and push the sibling past `parent_cap + 1`.
     /// For the numeric packing: the start of the sibling's range.
     pub episode_offset: i32,
+    /// Whether nothing but where the files' numbers fall gives them to this
+    /// sibling.
+    pub by_number: bool,
+}
+
+impl SiblingMatch {
+    /// `rel` with no files yet.
+    pub(crate) fn of(rel: &RelatedEntry) -> Self {
+        Self {
+            anilist_id: rel.id,
+            mal_id: rel.id_mal,
+            title_romaji: rel.title_romaji.clone(),
+            title_english: rel.title_english.clone(),
+            title_native: rel.title_native.clone(),
+            cover_url: rel.cover_url.clone(),
+            format: rel.format.clone(),
+            status: rel.status.clone(),
+            episodes: rel.episodes,
+            season_year: rel.season_year,
+            matched_subtitle: String::new(),
+            file_indices: Vec::new(),
+            episode_offset: 0,
+            by_number: false,
+        }
+    }
 }
 
 /// Relation types that can be in-pack siblings. Excludes source material
@@ -51,7 +76,7 @@ pub struct SiblingMatch {
 /// appears in an anime torrent, and the noisy `CHARACTER` / `OTHER`. A
 /// cheap pre-filter only: the subtitle match and the episode-count cap do
 /// the real false-positive filtering.
-pub(super) fn is_pack_candidate_relation(relation_type: &str) -> bool {
+pub(crate) fn is_pack_candidate_relation(relation_type: &str) -> bool {
     !matches!(
         relation_type,
         "ADAPTATION" | "SOURCE" | "COMPILATION" | "CONTAINS" | "CHARACTER" | "OTHER"
@@ -438,6 +463,7 @@ fn detect_siblings(
             file_indices,
             // Set by the offset pass below.
             episode_offset: 0,
+            by_number: false,
         });
     }
 
@@ -1069,6 +1095,7 @@ fn detect_sibling_via_episode_range(
             matched_subtitle: "episode-range fallback (filename subtitle match)".to_string(),
             file_indices,
             episode_offset: 0, // set by the caller's offset pass
+            by_number: false,
         });
     }
 
@@ -1196,6 +1223,7 @@ fn detect_sibling_via_episode_range(
             // of the sibling's first episode would file every later one
             // an episode too low.
             episode_offset: base,
+            by_number: true,
         });
         base += winner.sib_cap;
     }

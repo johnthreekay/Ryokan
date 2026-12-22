@@ -11,8 +11,10 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, monitoring, series};
-use crate::services::upgrade::GrabsSeen;
-use crate::services::{anilist, auto_search, grab_narrowing, logger, media, nyaa, progress};
+use crate::services::upgrade::{GrabbedReleases, GrabsSeen};
+use crate::services::{
+    anilist, auto_search, grab_narrowing, library_root, logger, media, nyaa, progress,
+};
 
 use super::super::reconcile::{
     maybe_hydrate_cumulative_offset, resolve_error_status, resolve_series_context_by,
@@ -470,6 +472,10 @@ async fn run_auto_search_targets_with_upgrades(
     } else {
         crate::services::indexers::private_tracker_ids(&state.indexers).await
     };
+    let releases = match series_id {
+        Some(sid) if !upgrades.disk_files.is_empty() => GrabbedReleases::read(&state.db, sid).await,
+        _ => GrabbedReleases::default(),
+    };
 
     let (_, _, detail) = resolve_series_context_by(&state.db, request_id, by_anilist)
         .await
@@ -774,6 +780,49 @@ async fn run_auto_search_targets_with_upgrades(
                 }),
             )
             .await;
+            // Only a file on disk is judged against, so only then is the
+            // page worth a request.
+            let incoming_classification = if upgrades.disk_files.is_empty() {
+                incoming_classification
+            } else {
+                crate::services::source::ask_page_of_guessed_bluray(
+                    &state.db,
+                    incoming_classification,
+                    &result.info_hash,
+                    &result.link,
+                )
+                .await
+            };
+            // No upgrade of the target's file for a reason of its own, or
+            // past the resolution ceiling, it says nothing about the releases
+            // behind it. Over a file past the ceiling, only a release known to
+            // reach the cutoff is taken, wherever that one ranks.
+            if let Some(ep_num) = judged
+                && let Some(existing) = upgrades.classifications.get(&ep_num)
+                && let Err(rejection) = crate::services::upgrade::judge_release_for_episode(
+                    &upgrade_policy,
+                    &cfs,
+                    existing,
+                    upgrades.quality_tags.get(&ep_num),
+                    upgrades.disk_files.iter().find(|f| f.holds(ep_num)),
+                    &incoming_classification,
+                    &result,
+                    &releases,
+                )
+                && (rejection.tries_the_next()
+                    || upgrade_policy.past_ceiling(&incoming_classification)
+                    || upgrade_policy.past_ceiling(existing))
+            {
+                logger::debug(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    &format!("{label}: passed over a release: {rejection}"),
+                    &result.title,
+                )
+                .await;
+                passed_over.get_or_insert(rejection.message());
+                continue;
+            }
             // Series-relative, every episode a batch or a
             // multi-episode release covers.
             let ep_nums = match &grab_series {
@@ -787,6 +836,7 @@ async fn run_auto_search_targets_with_upgrades(
                 cfs: &cfs,
                 quality_tags: &upgrades.quality_tags,
                 disk_files: &upgrades.disk_files,
+                releases: &releases,
                 unclear: &upgrades.unclear,
                 series_allows_upgrades: upgrades.allow_upgrades,
                 private_tracker_blocked: result
@@ -888,6 +938,7 @@ async fn run_auto_search_targets_with_upgrades(
                         upgrades.disk_files.iter().find(|f| f.holds(*ep_num)),
                         &incoming_classification,
                         &result,
+                        &releases,
                     ) {
                         Ok(kind) => {
                             logger::info(
@@ -1340,7 +1391,7 @@ async fn run_auto_search_targets_with_upgrades(
                             &state.db,
                             LogCategory::AutoSearch,
                             &format!(
-                                "Skipped {} release(s) that did not name the series exactly, fit another entry better or as well, or came from a group the group filter leaves out for {}",
+                                "Skipped {} release(s) that did not name the series exactly, fit another entry better or as well, came from a group the group filter leaves out, or are dubs for {}",
                                 fuzzy_only.len(),
                                 label
                             ),
@@ -1512,11 +1563,12 @@ pub(crate) async fn search_series(
         .as_ref()
         .map(|s| s.folder_name.clone())
         .unwrap_or_default();
-    let files = crate::services::own_season::read_files(
+    let library_root::HeldFiles { files, unseen } = library_root::held_files(
         &state.db,
+        &cfg,
         tracked.as_ref().map_or(0, |s| s.id),
+        &folder_name,
         i64::from(tracked.as_ref().and_then(|s| s.episodes).unwrap_or(0)),
-        media::scan_series_folder(&cfg.media_root, &folder_name).await,
     )
     .await;
     let existing_eps: Vec<i32> = files.present_episodes().into_iter().collect();
@@ -1586,9 +1638,6 @@ pub(crate) async fn search_series(
     };
 
     // Also include upgrade targets: episodes on disk below the quality cutoff.
-    let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
-        crate::services::source::parse_cutoff_source(&cfg.cutoff_source);
-    let cutoff_resolution = crate::services::source::Resolution::from_str(&cfg.cutoff_resolution);
     let upgrade_candidates = match &scope {
         SearchScope::Monitored => upgrade_candidate_episodes(
             tracked.as_ref(),
@@ -1610,10 +1659,7 @@ pub(crate) async fn search_series(
     let upgrade_targets = auto_search::build_upgrade_targets(
         &files.own,
         &upgrade_candidates,
-        cutoff_source,
-        cutoff_resolution,
-        cutoff_is_remux,
-        cutoff_is_bdmv,
+        &crate::services::source::UpgradePolicy::from_config(&cfg),
         &quality_tags,
     );
     // Merge upgrade targets (avoid duplicates with missing targets).
@@ -1682,7 +1728,7 @@ pub(crate) async fn search_series(
     let state_clone = state.clone();
     let progress_for_task = progress_handle.clone();
     let handle = tokio::spawn(progress::run_with_progress(progress_for_task, async move {
-        let result = run_auto_search_targets_with_upgrades(
+        let mut result = run_auto_search_targets_with_upgrades(
             &state_clone,
             request_id,
             by_anilist,
@@ -1694,6 +1740,9 @@ pub(crate) async fn search_series(
             nyaa::Asked::Automatically,
         )
         .await;
+        if let (Ok(report), Some(unseen)) = (&mut result, unseen) {
+            report.notes.push(unseen);
+        }
         emit_auto_search_terminal(&result).await;
         result
     }));

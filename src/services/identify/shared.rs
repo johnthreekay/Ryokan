@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use super::graph::{EntryCard, Franchise, FranchiseGraph, NameFields};
 use super::structure::Fit;
-use super::{Evidence, Rival, Tier, TitleView, Verdict, unsaid_in};
+use super::{Evidence, ExactName, Rival, Tier, TitleView, Verdict, unsaid_in};
 use crate::services::anime_relations;
 
 /// A numbering entries share.
@@ -116,8 +116,9 @@ pub(super) fn holders(
     view: &TitleView,
     all: &[Evidence],
 ) -> Vec<Option<usize>> {
+    let names = view.exact_in(franchise);
     (0..all.len())
-        .map(|i| holder(franchise, view, all, i))
+        .map(|i| holder(franchise, view, &names, all, i))
         .collect()
 }
 
@@ -183,7 +184,13 @@ fn in_a_name(entry: &EntryCard, number: i32) -> bool {
 /// the number only by another way of counting than the one the two share.
 /// `None` when nothing says so, or when the title tells entry `i` apart
 /// (`S4 Part 2 - 05` is the second cour's own fifth).
-fn holder(franchise: &Franchise, view: &TitleView, all: &[Evidence], i: usize) -> Option<usize> {
+fn holder(
+    franchise: &Franchise,
+    view: &TitleView,
+    names: &[&ExactName],
+    all: &[Evidence],
+    i: usize,
+) -> Option<usize> {
     let numbers = view.claims.episodes?;
     let entries = franchise.entries();
     let entry = &entries[i];
@@ -222,7 +229,7 @@ fn holder(franchise: &Franchise, view: &TitleView, all: &[Evidence], i: usize) -
                         && theirs.beside(span)
                         && one_season(span, theirs, entry, other)
                         && !names_another(view, entry, other)
-                        && !told_apart(view, entry, other, theirs.first < span.first)
+                        && !told_apart(view, names, entry, other, theirs.first < span.first)
                 })
             })
     })
@@ -304,7 +311,13 @@ fn names_another(view: &TitleView, entry: &EntryCard, other: &EntryCard) -> bool
 /// season or part marker, or a name that runs on from `other`'s; for the
 /// later of the two (`after`), also its name in the notes or a note that
 /// finishes it.
-fn told_apart(view: &TitleView, entry: &EntryCard, other: &EntryCard, after: bool) -> bool {
+fn told_apart(
+    view: &TitleView,
+    names: &[&ExactName],
+    entry: &EntryCard,
+    other: &EntryCard,
+    after: bool,
+) -> bool {
     let ours = Evidence::against(entry, other, view).said;
     // Named by a field `other`'s data lacks: only a season tag says that
     // the number is one of the season both are in.
@@ -318,7 +331,7 @@ fn told_apart(view: &TitleView, entry: &EntryCard, other: &EntryCard, after: boo
             .flatten()
             .any(|p| part_of(entry, *p) && !part_of(other, *p))
         || states_marker_of(view, entry, other)
-        || view.names_past(entry, other)
+        || TitleView::names_past(names, entry, other)
         || after
             && (view.notes_name(entry) && !view.notes_name(other)
                 || view.note_completes(entry, other).is_some())

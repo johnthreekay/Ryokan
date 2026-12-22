@@ -868,6 +868,22 @@ pub async fn cached_anime_detail(id: i64) -> Option<AnimeDetail> {
     })
 }
 
+/// Test-only: forget every memoized detail, so a test can take AniList
+/// down after a fetch.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn clear_detail_cache_for_tests() {
+    DETAIL_CACHE.write().await.clear();
+}
+
+/// Test-only: seed the detail cache, fresh for its 15-minute TTL.
+#[cfg(test)]
+pub async fn seed_detail_cache_for_tests(id: i64, detail: AnimeDetail) {
+    remember_details(
+        &mut *DETAIL_CACHE.write().await,
+        [AnimeDetail { id, ..detail }],
+    );
+}
+
 pub async fn get_anime_detail_with_options(
     id: i64,
     mal_id_hint: Option<i64>,

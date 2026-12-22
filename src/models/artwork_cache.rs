@@ -145,6 +145,58 @@ pub async fn detach_provider_refs(db: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Notes that the image with this hash is one Ryokan puts into the series'
+/// library folder.
+pub async fn note_library_artwork(
+    db: &SqlitePool,
+    series_id: i64,
+    image_kind: &str,
+    blob_hash: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO library_artwork (series_id, image_kind, blob_hash)
+         VALUES (?, ?, ?)",
+    )
+    .bind(series_id)
+    .bind(image_kind)
+    .bind(blob_hash)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The hashes of every image of that kind Ryokan put into the series'
+/// library folder, the ones since replaced too.
+pub async fn library_artwork(
+    db: &SqlitePool,
+    series_id: i64,
+    image_kind: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT blob_hash FROM library_artwork WHERE series_id = ? AND image_kind = ?",
+    )
+    .bind(series_id)
+    .bind(image_kind)
+    .fetch_all(db)
+    .await
+}
+
+/// Startup step: versions before `library_artwork` wrote each series'
+/// cached cover and banner and noted nothing, so the cached ones count as
+/// noted. Run on every start, which also catches an image fetched and not
+/// yet written. Idempotent.
+pub async fn note_library_artwork_from_refs(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO library_artwork (series_id, image_kind, blob_hash)
+         SELECT parent_id, image_kind, blob_hash FROM image_refs
+         WHERE parent_kind = 'series' AND image_kind IN ('cover', 'banner')
+           AND parent_id IN (SELECT id FROM series)",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// What a reference holds now. `cache_image` reads it before asking the
 /// image's host: to skip the request, to make it conditional, and to
 /// keep the stamp (and so the served URL) of an image whose bytes did

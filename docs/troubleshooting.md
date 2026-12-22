@@ -40,7 +40,26 @@ The download finished but the file hasn't been placed in your library yet.
 
 If it still can't find or read the files after 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with **Give up on stuck imports after (hours)** under Settings → General. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
 
-If the problem is your library, Ryokan waits as long as it takes and imports once it is fixed. That covers a media root that is missing, like a network share that isn't mounted, a full disk, and a folder Ryokan can't write to.
+If the problem is your library, Ryokan waits as long as it takes and imports once it is fixed. That covers a media root that is missing, like a network share that isn't mounted, a full disk, and a folder Ryokan can't write to. See [The library's disk or share isn't mounted](#the-librarys-disk-or-share-isnt-mounted).
+
+### The library's disk or share isn't mounted
+
+A share that isn't mounted often leaves an empty folder in its place. If your media root is missing or empty, or holds far fewer folders than it did, Ryokan takes it for an unmounted share. Until the library is back:
+
+- finished downloads wait, and are imported once it's there
+- episodes already in the library are not downloaded again
+- Library Import and restoring from the recycle bin are refused.
+
+Mount the library again, and restart the container if you use Docker. Nothing else is needed.
+
+If the folder is right as it is, for example because you started over on a new disk:
+
+1. Open Settings → General, change **Media root path** to a path that doesn't exist, such as `/none`, and save. Ryokan says it isn't accessible, which is fine here.
+2. Change it back and save again.
+
+Don't use another real folder for the first step, and don't leave the path blank. Ryokan would import finished downloads into that folder, or mark them as done without importing them.
+
+**Files under the mount point.** Older versions of Ryokan could import into that empty folder. Those episodes are on the local disk, and you can't see them while the share is mounted. To find them, stop Ryokan, unmount the share, and look in the folder it's mounted on. In Docker, that's the folder on the host. Move what you find somewhere else, mount the share, and then move it into the library or delete it.
 
 ### Episode shows as downloading with nothing in the queue
 
@@ -69,11 +88,17 @@ If one series keeps getting misgrabs, release groups probably call it something 
 
 To decide each case yourself, turn off **Remove and blocklist detected misgrabs** under Settings → General.
 
+### A download is on the blocklist as "Unusable file"
+
+Ryokan checks each file before it goes into the library. It refuses a file that has no video ffprobe can read, which is usually a broken or fake upload. It also refuses a release it chose by itself when the video is far shorter than an episode of the series.
+
+The download stays in the client, so you can play the file and see. If it's fine, bring it in with [Library Import](manual-import.md).
+
 ### Files ending in .ryokan-tmp or .ryokan-new in the library
 
 An interrupted import leaves these behind, for example after a power cut. Ryokan cleans them up once they're more than two hours old. A newer one may be a copy in progress, so leave it.
 
-A `.ryokan-new` file is a complete episode that was about to replace an older one. It goes to the recycle bin if you have one. To keep it, rename it in the season folder: remove the leading dot and the `.ryokan-new` ending.
+A `.ryokan-new` file is a complete episode that was about to replace an older one. When it came from a download that is still being imported, Ryokan finishes the job at its next start. Any other goes to the recycle bin if you have one. To keep it, rename it in the season folder: remove the leading dot and the `.ryokan-new` ending.
 
 ## Searching
 
@@ -92,6 +117,8 @@ Automatic search only picks a release whose name contains one of the series' tit
 If one is right, open the series page, click **Edit** in the toolbar, add that name under **Alternate titles**, and click **Save**. Then search again. See [What automatic search will and will not grab](scoring.md#what-automatic-search-will-and-will-not-grab).
 
 When the toast says releases "came from a group the group filter leaves out", their groups aren't on your list. Check **Only grab from groups** on the series page (click **Edit** in the toolbar), or **Preferred groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
+
+When it says releases "are dubs without the original audio", **Audio preference** is set to **Prefer Subs**, so Ryokan leaves dubs to you. Grab one from interactive search, or switch to **Prefer Dubs** under Settings → Quality & Releases. See [Dubs](scoring.md#dubs).
 
 ### Nyaa is limiting Ryokan
 
@@ -140,7 +167,7 @@ Linking the account again doesn't help, because linking counts against the same 
 
 ### Episode or series deleted by accident
 
-If you have a recycle bin set under Settings → General, click **Library** in the sidebar, then **Recycle Bin** under it. Each deleted episode or series folder has a **Restore** button. A season deleted from a folder it shares with other seasons is listed as separate episodes.
+If you have a recycle bin set under Settings → General, click **Library** in the sidebar, then **Recycle Bin** under it. Each deleted episode or series folder has a **Restore** button. A season deleted from a folder it shares with other seasons is listed as separate episodes, with what was left in its season folder beside them.
 
 Restoring a series folder brings back the files but not the library entry. Add the series again and Ryokan finds the files.
 

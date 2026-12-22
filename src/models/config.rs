@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 
+use crate::services::anibridge::SeasonNumbers;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Legacy single-client choice. The client pool reads the
@@ -394,6 +396,30 @@ pub async fn set_search_default_sort(db: &SqlitePool, slug: &str) -> Result<(), 
         .map(|_| ())
 }
 
+/// Whose season numbers Seerr's requests carry: TMDB's, which is Seerr's
+/// own default, or TheTVDB's. Outside [`Config`] like the two around it.
+pub async fn get_sonarr_season_numbers(db: &SqlitePool) -> SeasonNumbers {
+    sqlx::query_scalar::<_, String>("SELECT sonarr_season_numbers FROM config WHERE id = 1")
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|slug| SeasonNumbers::from_slug(&slug))
+        .unwrap_or(SeasonNumbers::Tmdb)
+}
+
+/// Store whose season numbers Seerr sends. The config row has to exist.
+pub async fn set_sonarr_season_numbers(
+    db: &SqlitePool,
+    numbers: SeasonNumbers,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE config SET sonarr_season_numbers = ? WHERE id = 1")
+        .bind(numbers.as_str())
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// The id of the theme the interface is drawn in (`services::theme`), or
 /// the default theme with no row yet or an empty value.
 pub async fn get_theme(db: &SqlitePool) -> String {
@@ -414,6 +440,44 @@ pub async fn set_theme(db: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .map(|_| ())
+}
+
+/// A folder taken for the library (`services::library_root`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct LibraryRoot {
+    pub path: String,
+    /// 0 where there is none to read.
+    pub inode: i64,
+    /// How many series folders, and whatever else is not hidden, it holds.
+    pub entries: i64,
+}
+
+/// The media root as it was last taken for the library. `None` before the
+/// first time. A saved change of the media root turns its path into
+/// "(set since)", which is no media root's (`save_config`).
+pub async fn get_library_root_seen(db: &SqlitePool) -> Option<LibraryRoot> {
+    sqlx::query_as::<_, LibraryRoot>(
+        "SELECT library_root_path AS path, library_root_inode AS inode, \
+         library_root_entries AS entries FROM config WHERE id = 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .filter(|root| !root.path.is_empty())
+}
+
+pub async fn set_library_root_seen(db: &SqlitePool, root: &LibraryRoot) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE config SET library_root_path = ?, library_root_inode = ?, \
+         library_root_entries = ? WHERE id = 1",
+    )
+    .bind(&root.path)
+    .bind(root.inode)
+    .bind(root.entries)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// The two config values the series-folder template needs at add time.
@@ -584,6 +648,8 @@ pub async fn save_config(db: &SqlitePool, config: &Config) -> Result<(), sqlx::E
             quality_cutoff = excluded.quality_cutoff,
             finished_series_quality = excluded.finished_series_quality,
             media_root = excluded.media_root,
+            library_root_path = CASE WHEN media_root = excluded.media_root
+                THEN library_root_path ELSE '(set since)' END,
             title_language = excluded.title_language,
             force_mal_fallback = excluded.force_mal_fallback,
             rss_enabled = excluded.rss_enabled,

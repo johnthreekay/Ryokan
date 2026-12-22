@@ -12,7 +12,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, series};
 use crate::services::numbering::{Numbering, Reading};
 use crate::services::source::{self, SeriesContext};
-use crate::services::{logger, media};
+use crate::services::{library_root, logger, media};
 
 use super::POST_PROC_LOCK;
 
@@ -302,6 +302,12 @@ async fn scan_for_unclassified(
         if cfg.media_root.is_empty() {
             return report;
         }
+        // Read as the library, the empty folder an unmounted share leaves
+        // says every file is gone.
+        if !library_root::media_root_is_there(&state.db, &cfg).await {
+            library_root::warn_not_there(&state.db, &cfg).await;
+            return report;
+        }
 
         let tracked = match only_series_id {
             // Deleted between spawn and run: nothing to do.
@@ -336,7 +342,8 @@ async fn scan_for_unclassified(
             let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
             let series_root = Path::new(&cfg.media_root).join(&row.folder_name);
             // The series' own files and those whose season is unclear,
-            // never another season's (`own_season`).
+            // never another season's nor a special numbered like an episode
+            // (`own_season`).
             let files = crate::services::own_season::read_files(
                 &state.db,
                 row.id,
@@ -344,7 +351,7 @@ async fn scan_for_unclassified(
                 disk_files.clone(),
             )
             .await;
-            let present = files.present();
+            let present = files.own_or_maybe();
             settle_rows_with_no_download(state, &cfg, row, Some(&series_root), &present, dead_rows)
                 .await;
             let mut existing = episode_tags::get_for_series(&state.db, row.id)
@@ -389,9 +396,9 @@ async fn scan_for_unclassified(
                 super::split_by_own_name(&state.db, row, shared).await
             };
 
-            // Another season's file is not in `held`. One that may yet
-            // turn out to be keeps a row that is there and writes none: a
-            // tag row says the episode is here.
+            // Another season's file and a special's are not in `held`. One
+            // that may yet turn out to be keeps a row that is there and
+            // writes none: a tag row says the episode is here.
             let own_files = files.own.len();
             for (at, file) in files.held().enumerate() {
                 if files.is_undecided(file) {
@@ -665,13 +672,7 @@ async fn settle_rows_with_no_download(
         media_root.is_dir()
             && match &root {
                 None => true,
-                // Not there at all is known. A link that leads nowhere
-                // is there, and may be a mount that dropped: listing it
-                // fails, like any folder that cannot be read.
-                Some(root) => match std::fs::symlink_metadata(root) {
-                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-                    Ok(_) => folder_read_whole(root, 0),
-                },
+                Some(root) => library_root::series_folder_says_all(root),
             }
     })
     .await

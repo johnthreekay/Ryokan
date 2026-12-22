@@ -33,7 +33,7 @@ use crate::handlers::library::reconcile::populate_series_cover_urls;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, local_metadata, monitoring, series};
 use crate::services::own_season::SeriesFiles;
-use crate::services::source::{self, Resolution};
+use crate::services::source;
 use crate::services::{
     auto_search, logger, media, monitoring as monitoring_service, naming, own_season, progress,
     upgrade,
@@ -168,9 +168,7 @@ fn build_cutoff_rows(
     tags_by_series: &HashMap<i64, HashMap<i32, episode_tags::EpisodeQualityTag>>,
     downloading: &HashMap<i64, HashSet<i32>>,
 ) -> Vec<WantedRow> {
-    let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
-        source::parse_cutoff_source(&cfg.cutoff_source);
-    let cutoff_resolution = Resolution::from_str(&cfg.cutoff_resolution);
+    let policy = source::UpgradePolicy::from_config(cfg);
     let empty = HashMap::new();
     let mut rows = Vec::new();
     for s in library {
@@ -188,15 +186,7 @@ fn build_cutoff_rows(
             .flat_map(|f| f.episodes())
             .filter(|ep| !on_its_way.is_some_and(|d| d.contains(ep)))
             .collect();
-        let targets = auto_search::build_upgrade_targets(
-            files,
-            &on_disk,
-            cutoff_source,
-            cutoff_resolution,
-            cutoff_is_remux,
-            cutoff_is_bdmv,
-            tags,
-        );
+        let targets = auto_search::build_upgrade_targets(files, &on_disk, &policy, tags);
         let slots: Vec<WantedSlot> = targets
             .into_iter()
             .filter_map(|(t, existing)| match t {

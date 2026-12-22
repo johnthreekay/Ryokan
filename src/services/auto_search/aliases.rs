@@ -9,10 +9,10 @@ use std::sync::{Arc, LazyLock};
 
 use regex_lite::Regex;
 
-use crate::services::anilist::AnimeDetail;
+use crate::services::anilist::{AnimeDetail, RelatedEntry};
 use crate::services::identify::{self, Franchise};
 use crate::services::media;
-use crate::services::numbering::Numbering;
+use crate::services::numbering::{Numbering, season_tag};
 use crate::services::release_title::{self, SeriesAnchors};
 use crate::services::rss;
 
@@ -571,35 +571,105 @@ impl GatePrecompute {
     }
 
     /// For a film or one-episode entry searched as one release: judge a
-    /// title that names no episode by RSS's rule (`rss::WholeEntry`). `None`
-    /// for every other search, including a batch list's `Single` target over
-    /// a series with several episodes.
+    /// title that names no episode of it by RSS's rule (`rss::WholeEntry`).
+    /// `None` for every other search, including a batch list's `Single`
+    /// target over a series with several episodes.
     pub fn with_whole_entry(mut self, whole_entry: Option<Arc<rss::WholeEntry>>) -> Self {
         self.whole_entry = whole_entry;
         self
     }
 
     /// What keeps `title` from being a film's or one-episode entry's one
-    /// release: it names no episode and a series of the same name can claim
-    /// it too, or it is a series with its OVA. A series' disc release names
-    /// no episode either (`[Asenshi] Little Witch Academia [BD 810p AAC]` is
-    /// the 25-episode series, not the 2013 film). `None` with no such entry,
-    /// for an episode target, or for a title that names an episode.
+    /// release. `None` with no such entry, and for an episode target.
+    ///
+    /// - It names no episode, and a series of the same name can claim it
+    ///   too, or it is a series with its OVA. A series' disc release names
+    ///   no episode either (`[Asenshi] Little Witch Academia [BD 810p AAC]`
+    ///   is the 25-episode series, not the 2013 film).
+    /// - It counts past the entry (`Steel Ball Run - JoJo's Bizarre
+    ///   Adventure 06` for the one-episode 1st STAGE): the next entry's
+    ///   episode, whether or not that entry is known. Unless the title
+    ///   says the entry's whole name and nothing else can claim it: a
+    ///   resolution or a group's own count then reads as a number
+    ///   (`Slayers Premium 2001 - 063`). A special's number is left alone,
+    ///   it counts the show's specials.
     pub fn whole_entry_refusal(
         &self,
         title: &str,
         target: &SearchTarget,
     ) -> Option<rss::WholeEntryRefusal> {
         let whole_entry = self.whole_entry.as_ref()?;
-        if !matches!(target, SearchTarget::Single)
-            || !release_title::parse(title)
-                .for_series(&self.anchors)
-                .episodes
-                .is_empty()
-        {
+        if !matches!(target, SearchTarget::Single) {
             return None;
         }
+        let parsed = release_title::parse(title);
+        let episodes = parsed.for_series(&self.anchors).episodes;
+        if let (Some(&first), Some(&last)) = (episodes.iter().min(), episodes.iter().max()) {
+            let franchise = self.franchise.as_ref()?;
+            if parsed.is_special_for(&self.anchors)
+                || !identify::counts_past_the_target(franchise, first, last)
+            {
+                return None;
+            }
+            if !identify::names_the_target_all_the_same(franchise, &parsed, first) {
+                return Some(rss::WholeEntryRefusal::PastTheEntry(first));
+            }
+        }
         whole_entry.refusal(title)
+    }
+
+    /// Whether `release` is a special of the show and no episode of the
+    /// series: any special for a TV series, and for the other formats one
+    /// tagged season 0, unless the series is filed there itself
+    /// (`identify::takes_season_zero`).
+    pub fn is_a_special_beside(&self, release: &release_title::ParsedTitle) -> bool {
+        if !self.anchors.specials_are_episodes() {
+            return release.is_special_for(&self.anchors);
+        }
+        release.is_season_zero()
+            && !self.franchise.as_deref().is_some_and(|f| {
+                identify::takes_season_zero(&f.target().format, f.target().episodes, Some(f))
+            })
+    }
+
+    /// The number of `title`, matched by `name`, a piece of the entry's
+    /// titles, when it is a later episode than the first, which a film or
+    /// one-episode entry does not have. `None` for every other search, as
+    /// [`Self::whole_entry_refusal`], which knows the entry's own numbers and
+    /// lets them pass. On a piece they are not enough.
+    ///
+    /// Not every number is an episode's. A special's is its place among the
+    /// franchise's (`S00E03`, `OVA 02`). A film's in its set is part of `name`
+    /// (a synonym) or stands alone before it (`Kara no Kyoukai - 05 - Mujun
+    /// Rasen`). And the second of two specials in a row is `02`
+    /// (`identify::place_in_run`).
+    pub fn names_a_later_episode(
+        &self,
+        title: &str,
+        name: &str,
+        target: &SearchTarget,
+    ) -> Option<i32> {
+        if self.whole_entry.is_none() || !matches!(target, SearchTarget::Single) {
+            return None;
+        }
+        let episodes_of = |text: &str| {
+            release_title::parse(text)
+                .for_series(&self.anchors)
+                .episodes
+        };
+        let parsed = release_title::parse(title);
+        let episodes = parsed.for_series(&self.anchors).episodes;
+        let first = episodes.iter().min().copied().filter(|n| *n > 1)?;
+        if parsed.special {
+            return None;
+        }
+        let place_in_run = self.franchise.as_deref().map(identify::place_in_run);
+        let place_in_a_set = episodes == episodes_of(name)
+            || episodes.len() == 1
+                && season_tag(&parsed).is_none()
+                && (place_in_run == Some(first)
+                    || from_name_on(title, name).is_some_and(|rest| episodes_of(rest).is_empty()));
+        (!place_in_a_set).then_some(first)
     }
 
     pub fn anchors(&self) -> &SeriesAnchors {
@@ -635,6 +705,187 @@ pub fn collect_extended_aliases(detail: &AnimeDetail) -> Vec<String> {
         .into_iter()
         .filter(|s| !primary_lower.contains(&s.to_lowercase()))
         .collect()
+}
+
+/// Names of the show for the episode check of the extended pass
+/// ([`GatePrecompute::build_with_anchors`]): the franchise's, and the pieces
+/// [`collect_extended_aliases_for_single`] leaves out. No release is matched
+/// by those, but a number after one is an episode's: the 06 of `Steel Ball
+/// Run - JoJo's Bizarre Adventure 06`.
+pub fn names_before_a_number(detail: &AnimeDetail) -> Vec<String> {
+    [franchise_names(detail), collect_extended_aliases(detail)].concat()
+}
+
+/// [`collect_extended_aliases`] for an automatic search for a film or a
+/// one-episode entry (`SearchTarget::Single`), without the pieces of a title
+/// that name less than the entry ([`EntryPieces::names_the_entry`]).
+///
+/// An episode target can use such a piece, because the release has to carry
+/// the episode's number too. One release has none to check, so the piece
+/// alone would decide: "Dragon Ball Z" out of "Dragon Ball Z: The Real 4-D
+/// at Super Tenkaichi Budokai" takes any Dragon Ball Z release.
+pub fn collect_extended_aliases_for_single(detail: &AnimeDetail) -> Vec<String> {
+    let synonyms: HashSet<String> = detail.synonyms.iter().map(|s| normalize_title(s)).collect();
+    let pieces = EntryPieces::of(detail);
+    collect_extended_aliases(detail)
+        .into_iter()
+        .filter(|alias| {
+            let alias = normalize_title(alias);
+            synonyms.contains(&alias) || pieces.names_the_entry(&alias)
+        })
+        .collect()
+}
+
+/// An entry's titles beside its related entries', to tell a piece that is
+/// the entry's own name from one it shares. Each title is its
+/// [`title_parts`], normalized.
+struct EntryPieces {
+    own: Vec<Vec<String>>,
+    related: Vec<Vec<String>>,
+    /// Those of the entries this one follows from.
+    earlier: Vec<Vec<String>>,
+}
+
+impl EntryPieces {
+    fn of(detail: &AnimeDetail) -> Self {
+        fn parts(title: &str) -> Vec<String> {
+            title_parts(title)
+                .iter()
+                .map(|part| normalize_title(part))
+                .collect()
+        }
+        let related = related_anime_titles(detail);
+        Self {
+            own: collect_aliases(detail)
+                .iter()
+                .chain(&detail.synonyms)
+                .filter(|title| !related.contains(&normalize_title(title)))
+                .map(|title| parts(title))
+                .collect(),
+            related: related_anime(detail)
+                .flat_map(titles_of)
+                .map(|title| parts(title))
+                .collect(),
+            earlier: earlier_entries(detail)
+                .flat_map(titles_of)
+                .map(|title| parts(title))
+                .collect(),
+        }
+    }
+
+    /// Whether `piece` (normalized) says which entry it is. It does when one
+    /// of the entry's titles ends on it, or goes on with nothing that says
+    /// more: "Space Travelers" of "Space Travelers: The Animation", not
+    /// "Conan vs. Kid" of "Conan vs. Kid - Shikkoku no Sniper". One of a
+    /// numbered set does as well ("Sinners of the System Case 1").
+    ///
+    /// Not when an earlier entry has the piece in the same place: "Crown
+    /// Handler" of "Crown Handler - Chapter 5" is chapter 4's too. Nor when
+    /// it has fewer than two words of its own: "The Beginning" of the Tiger
+    /// & Bunny film is in "B: The Beginning".
+    fn names_the_entry(&self, piece: &str) -> bool {
+        if distinctive_words(piece).len() < 2 {
+            return false;
+        }
+        let earlier_ends_on_it = || {
+            self.earlier
+                .iter()
+                .any(|parts| parts.last().is_some_and(|last| last == piece))
+        };
+        let earlier_goes_on_from_it = || {
+            self.earlier.iter().flatten().any(|part| {
+                part.strip_prefix(piece)
+                    .is_some_and(|more| more.is_empty() || more.starts_with(' '))
+            })
+        };
+        self.own.iter().any(|parts| {
+            let Some(at) = parts.iter().position(|part| part == piece) else {
+                return false;
+            };
+            let rest = &parts[at + 1..];
+            if rest.is_empty() {
+                return !earlier_ends_on_it();
+            }
+            // Words a related entry has too still say more than the piece:
+            // the film cut from "Uma Musume: Pretty Derby - ROAD TO THE TOP"
+            // ends on the same subtitle, and "Pretty Derby" is the show.
+            rest.iter()
+                .all(|part| !says_more(part) || self.is_a_shared_label(part))
+                && !earlier_goes_on_from_it()
+        }) || self.is_one_of_a_numbered_set(piece)
+    }
+
+    /// Whether a related entry has `part`, a numbered label, under another
+    /// number: "1st STAGE" beside "2nd & 3rd STAGE". Groups leave the first
+    /// one's out.
+    fn is_a_shared_label(&self, part: &str) -> bool {
+        numbered_label(part).is_some_and(|(label, number)| {
+            self.related
+                .iter()
+                .flatten()
+                .filter_map(|other| numbered_label(other))
+                .any(|(other, n)| other == label && n != number)
+        })
+    }
+
+    /// Whether a related entry's title holds `piece` under another number.
+    fn is_one_of_a_numbered_set(&self, piece: &str) -> bool {
+        fn numbered(part: &str) -> Option<(&str, u32)> {
+            let (name, number) = part.rsplit_once(' ')?;
+            Some((name, number.parse().ok()?))
+        }
+        numbered(piece).is_some_and(|(name, number)| {
+            self.related
+                .iter()
+                .flatten()
+                .filter_map(|part| numbered(part))
+                .any(|(other, n)| other == name && n != number)
+        })
+    }
+}
+
+/// The words of a normalized name that can tell it from another: not
+/// generic (`the`, `no`, `movie`), a season or part marker (`season`, `2nd`,
+/// `ii`), a number or a single letter.
+pub(crate) fn distinctive_words(name: &str) -> HashSet<&str> {
+    name.split_whitespace()
+        .filter(|word| {
+            word.chars().count() > 1
+                && !is_generic_title_token(word)
+                && !is_season_marker_token(word)
+                && !word.chars().all(|c| c.is_ascii_digit())
+        })
+        .collect()
+}
+
+/// Whether the rest of a title (normalized) says anything a piece before it
+/// does not. A number does ("Movie 2").
+fn says_more(part: &str) -> bool {
+    part.split_whitespace()
+        .any(|word| !is_generic_title_token(word) && !is_season_marker_token(word))
+}
+
+/// The raw `title` from where it first says `name`.
+fn from_name_on<'t>(title: &'t str, name: &str) -> Option<&'t str> {
+    let name = format!("{} ", normalize_title(name));
+    title
+        .char_indices()
+        .filter(|(at, c)| {
+            c.is_alphanumeric() && !title[..*at].ends_with(|before: char| before.is_alphanumeric())
+        })
+        .map(|(at, _)| &title[at..])
+        .find(|rest| format!("{} ", normalize_title(rest)).starts_with(&name))
+}
+
+/// A title part's words and its numbers apart: `stage` and `2nd 3rd` for
+/// "2nd & 3rd STAGE". `None` with no number, or with only a marker beside
+/// it ("Chapter 1").
+fn numbered_label(part: &str) -> Option<(String, String)> {
+    let (numbers, label): (Vec<&str>, Vec<&str>) = part
+        .split_whitespace()
+        .partition(|word| word.starts_with(|c: char| c.is_ascii_digit()));
+    let label = label.join(" ");
+    (!numbers.is_empty() && says_more(&label)).then(|| (label, numbers.join(" ")))
 }
 
 /// The entry's own names inside its compound primary titles (never the
@@ -705,23 +956,10 @@ fn own_name_segments(
 /// A segment that is one of the series' own full titles or synonyms is not
 /// returned.
 pub fn franchise_names(detail: &AnimeDetail) -> Vec<String> {
-    let earlier: Vec<&crate::services::anilist::RelatedEntry> = detail
-        .relations
-        .iter()
-        .filter(|rel| {
-            rel.media_type.eq_ignore_ascii_case("ANIME")
-                && ["PREQUEL", "PARENT", "PARENT_STORY"]
-                    .iter()
-                    .any(|t| rel.relation_type.eq_ignore_ascii_case(t))
-        })
-        .collect();
-    if earlier.is_empty() {
+    let earlier_titles: Vec<&String> = earlier_entries(detail).flat_map(titles_of).collect();
+    if earlier_titles.is_empty() {
         return Vec::new();
     }
-    let earlier_titles: Vec<&String> = earlier
-        .iter()
-        .flat_map(|rel| [&rel.title_romaji, &rel.title_english, &rel.title_native])
-        .collect();
     // The first segment of each earlier entry's compound titles. A title
     // with no delimiter counts only whole: it may start with the entry's own
     // name ("STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE").
@@ -832,13 +1070,32 @@ fn title_parts(title: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every related anime entry's titles, normalized.
-fn related_anime_titles(detail: &AnimeDetail) -> HashSet<String> {
+/// Every related anime entry.
+fn related_anime(detail: &AnimeDetail) -> impl Iterator<Item = &RelatedEntry> {
     detail
         .relations
         .iter()
         .filter(|rel| rel.media_type.eq_ignore_ascii_case("ANIME"))
-        .flat_map(|rel| [&rel.title_romaji, &rel.title_english, &rel.title_native])
+}
+
+/// The entries this one follows from: its prequels and parents (AniList
+/// `PARENT`, MAL `PARENT_STORY`).
+fn earlier_entries(detail: &AnimeDetail) -> impl Iterator<Item = &RelatedEntry> {
+    related_anime(detail).filter(|rel| {
+        ["PREQUEL", "PARENT", "PARENT_STORY"]
+            .iter()
+            .any(|t| rel.relation_type.eq_ignore_ascii_case(t))
+    })
+}
+
+fn titles_of(rel: &RelatedEntry) -> [&String; 3] {
+    [&rel.title_romaji, &rel.title_english, &rel.title_native]
+}
+
+/// Every related anime entry's titles, normalized.
+fn related_anime_titles(detail: &AnimeDetail) -> HashSet<String> {
+    related_anime(detail)
+        .flat_map(titles_of)
         .map(|title| normalize_title(title))
         .filter(|title| !title.is_empty())
         .collect()
@@ -1155,7 +1412,7 @@ fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     let name_ends_in_a_letter = segments.first().is_some_and(|name| {
         let normalized = normalize_title(name);
         let words: Vec<&str> = normalized.split_whitespace().collect();
-        matches!(words[..], [.., before, last]
+        matches!(*before_tag(&words), [.., before, last]
             if last.len() == 1
                 && last.chars().all(|c| c.is_ascii_alphabetic())
                 && !known.contains(last)
@@ -1206,6 +1463,22 @@ pub(super) fn tail_names_something_else(title: &str, names: &[String]) -> bool {
             .iter()
             .flat_map(|name| name_words(name))
             .any(|word| tail.contains(&word))
+}
+
+/// A name's words without the season tag or volume it ends in (`Railgun T
+/// S01`, `Railgun T Vol 8`), nor the numbers before that (`Railgun T 24
+/// S01`).
+fn before_tag<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
+    let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
+    let mut name = words;
+    loop {
+        name = match name {
+            [rest @ .., tag] if tag.strip_prefix('s').is_some_and(number) => rest,
+            [rest @ .., "season" | "vol", n] if number(n) => rest,
+            [rest @ .., n] if name.len() < words.len() && number(n) => rest,
+            _ => return name,
+        };
+    }
 }
 
 /// Words that mark a season, part or arc after a series title: what tells a
@@ -1314,7 +1587,7 @@ pub fn classify_match_detailed(
         }
 
         let parsed = parsed_title.for_series(&gate.anchors).episodes;
-        if parsed.is_empty() {
+        if parsed.is_empty() || gate.is_a_special_beside(parsed_title) {
             return MatchOutcome::NoMatch;
         }
         // Three or more numbers is a pack, allowed only when asked for (the
@@ -1468,6 +1741,14 @@ mod tests {
             "[Group] Toaru Kagaku no Railgun S - S01E05 [1080p]",
             "A Certain Scientific Railgun T S01E05 1080p FUNI WEB-DL AAC2.0 H.264-KS",
             "[Group] Toaru Kagaku no Railgun T - S01 [BD 1080p] (Batch)",
+            // Prowlarr's Nyaa and AnimeBytes write the tag after the name.
+            "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]",
+            "[D3] A Certain Scientific Railgun T S01  - MMR V (BD RMX 1080p FLAC)",
+            "[EA]Toaru_Kagaku_no_Railgun_T_01-25_End_ S01 [1920x1080][Hi10p]",
+            "[EA]Toaru_Kagaku_no_Railgun_T_24_ S01 [1920x1080][Hi10p][373BAEBF].mkv",
+            "[Misaka-Fans] Toaru Kagaku no Railgun T Vol.8 BDRip S01 [x265 Ma10p FLAC AAC]",
+            "[Group] Toaru Kagaku no Railgun T Season 1 [BD 1080p]",
+            "[Group] Toaru Kagaku no Railgun T Vol.8 S01 [BD 1080p]",
             "[Nep_Blanc] A Certain Scientific Railgun S - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed]",
         ] {
             assert!(names_more_than_the_series(title, &railgun), "{title}");
@@ -1475,6 +1756,8 @@ mod tests {
         for title in [
             "[Group] Toaru Kagaku no Railgun - S01E05 [1080p]",
             "[Group] Toaru Kagaku no Railgun - 05 [1080p].mkv",
+            "[Nep_Blanc] A Certain Scientific Railgun S01  - Toaru Kagaku no Railgun [1080p] [x265] [10Bit] [Dual Audio] [Subbed] V2",
+            "[WZF]Toaru_Kagaku_no_Railgun_-_01~24 S01 [HD][X264-AAC][848x480][Sub_Esp][MP4]",
             // An episode title, whatever it starts or ends with.
             "[Group] Toaru Kagaku no Railgun - Level 5 A - 05 [1080p]",
         ] {
@@ -2940,6 +3223,179 @@ mod tests {
         }
     }
 
+    /// The gate of one entry with where TVDB files it: `(season, offset)`.
+    fn gate_of(
+        names: &[&str],
+        format: &str,
+        episodes: i32,
+        placed: &[(i32, i32)],
+    ) -> (Vec<String>, GatePrecompute) {
+        use crate::services::identify::{FranchiseGraph, GraphNode, TvdbRow};
+        let graph = FranchiseGraph {
+            nodes: vec![GraphNode {
+                id: 1,
+                title_romaji: names[0].to_string(),
+                title_english: names[1].to_string(),
+                format: format.to_string(),
+                episodes: Some(episodes),
+                ..GraphNode::default()
+            }],
+            tvdb: placed
+                .iter()
+                .map(|&(season, offset)| TvdbRow {
+                    id: 1,
+                    tvdb_id: 9,
+                    season,
+                    episode_offset: Some(offset),
+                })
+                .collect(),
+            ..FranchiseGraph::default()
+        };
+        let aliases: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let gate = GatePrecompute::build(&aliases)
+            .with_series_format(format)
+            .with_franchise(Arc::new(graph.build(1, &[]).unwrap()));
+        (aliases, gate)
+    }
+
+    const CITY_OF_SILVER: &str = "Lord of Mysteries S00E01 Lord of Mysteries Special City of Silver 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)";
+
+    /// TVDB files the ONA in season 1, so season 0 holds its specials,
+    /// which AniList has as an entry of their own.
+    #[test]
+    fn a_season_zero_tag_is_no_episode_of_a_series_with_a_season_of_its_own() {
+        let lom = ["Guimi Zhi Zhu: Xiaochou Pian", "Lord of Mysteries"];
+        let link_click = ["Shiguang Dailiren", "Link Click"];
+        let agency = ["Lee Shi Zhentan Shiwusuo", "Lee's Detective Agency"];
+        let own = [(1, 0)];
+        for (names, format, episodes, placed, title, episode) in [
+            (lom, "ONA", 13, &own[..], CITY_OF_SILVER, 1),
+            (
+                lom,
+                "ONA",
+                13,
+                &own[..],
+                "Lord of Mysteries S00E03 Lord of Mysteries Special The Marked Hunt Part 2 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)",
+                3,
+            ),
+            // Mappings that don't have the entry, or are not in yet.
+            (lom, "ONA", 13, &[][..], CITY_OF_SILVER, 1),
+            (lom, "OVA", 13, &[][..], CITY_OF_SILVER, 1),
+            (
+                link_click,
+                "ONA",
+                11,
+                &own[..],
+                "[Dae] Link Click - S00E03 (WEB AVC 1080p AAC) (Link Click: The Daily Life in Lightime)",
+                3,
+            ),
+            (
+                agency,
+                "ONA",
+                6,
+                &[][..],
+                "Lee's Detective Agency S00E03 1080p WEB x264 AAC -Tsundere-Raws (CR) (Multi-Subs, VOSTFR, A Holiday of Two Hours)",
+                3,
+            ),
+            // Twelve episodes in season 1, the thirteenth in season 0.
+            (lom, "ONA", 13, &[(1, 0), (0, -12)][..], CITY_OF_SILVER, 1),
+        ] {
+            let (aliases, gate) = gate_of(&names, format, episodes, placed);
+            let target = SearchTarget::Episode(episode);
+            assert!(
+                !matches_target(title, &aliases, &gate, &target, 1, false, 0),
+                "{format} {placed:?}: {title}"
+            );
+            assert!(gate.is_a_special_beside(&release_title::parse(title)));
+        }
+        // The specials pack, which a batch search takes by name alone.
+        let (_, gate) = gate_of(&lom, "ONA", 13, &own);
+        assert!(gate.is_a_special_beside(&release_title::parse(
+            "Lord of Mysteries S00E18-E20 1440p CR WEB-DL H.264 E-AC-3 [MoodiSubs]"
+        )));
+        // The series' own episode, and the name form, which counts the
+        // entry's own episodes for any format but TV.
+        for title in [
+            "Lord of Mysteries S01E01 1080p CR WEB-DL AAC2.0 H.264-VARYG",
+            "[Group] Lord of Mysteries OVA 01 [1080p]",
+        ] {
+            assert!(
+                !gate.is_a_special_beside(&release_title::parse(title)),
+                "{title}"
+            );
+        }
+    }
+
+    /// Films, one-episode entries and the entries TVDB files among a
+    /// show's specials are what the tag is for.
+    #[test]
+    fn a_season_zero_tag_names_a_film_and_an_entry_filed_among_the_specials() {
+        for (names, format, episodes, placed, title, target) in [
+            (
+                [
+                    "HUNTER\u{d7}HUNTER: THE LAST MISSION",
+                    "Hunter x Hunter: The Last Mission",
+                ],
+                "MOVIE",
+                1,
+                &[][..],
+                "Hunter.x.Hunter.2011.The.Last.Mission.S00E02.1080p-Hi10P.BluRay.FLAC5.1.x264-CTR.[BA20236F].mkv",
+                SearchTarget::Single,
+            ),
+            (
+                ["Haikyuu!!: Lev Kenzan!", "HAIKYU!!: Lev Appears!"],
+                "OVA",
+                1,
+                &[(0, 0)][..],
+                "[Poopoo] Haikyu S00E01 (WEB 1080p HEVC AC3) | HAIKYU!!: Lev Appears! | Haikyuu!!: Lev Kenzan! | The Arrival of Lev",
+                SearchTarget::Single,
+            ),
+            (
+                [
+                    "Bokutachi wa Benkyou ga Dekinai OVAs",
+                    "We Never Learn: BOKUBEN OVA",
+                ],
+                "OVA",
+                2,
+                &[(0, 0)][..],
+                "[Moxie] We Never Learn: BOKUBEN S00E01-E02 (BD Remux 1080p x264 8-bit FLAC) | We Never Learn OVAs | Bokutachi wa Benkyou ga Dekinai OVAs",
+                SearchTarget::Episode(1),
+            ),
+            (
+                [
+                    "Go-toubun no Hanayome\u{223d}",
+                    "The Quintessential Quintuplets\u{223d}",
+                ],
+                "SPECIAL",
+                2,
+                &[][..],
+                "[Yameii] The Quintessential Quintuplets - S00E02 [English Dub] [CR WEB-DL 1080p H264 AAC] [102F59B4] (5-toubun no Hanayome\u{223d} | 5-toubun no Hanayome*)",
+                SearchTarget::Episode(2),
+            ),
+        ] {
+            let (aliases, gate) = gate_of(&names, format, episodes, placed);
+            assert!(
+                !gate.is_a_special_beside(&release_title::parse(title)),
+                "{title}"
+            );
+            assert!(
+                matches_target(title, &aliases, &gate, &target, 1, true, 0),
+                "{placed:?}: {title}"
+            );
+        }
+        // The specials' own entry, which TVDB has as S00E18 to E20 and the
+        // group from S00E01, by the mappings or else by its name.
+        let specials = ["Guimi Zhi Zhu Specials", "Lord of Mysteries Specials"];
+        for placed in [&[(0, 17)][..], &[]] {
+            let (_, gate) = gate_of(&specials, "ONA", 3, placed);
+            assert!(!gate.is_a_special_beside(&release_title::parse(CITY_OF_SILVER)));
+        }
+        let (_, film) = gate_of(&["Mirai no Mirai", "Mirai"], "MOVIE", 1, &[]);
+        assert!(!film.is_a_special_beside(&release_title::parse(
+            "Mirai S00E01 Mirai 1080p CR WEB-DL AAC2.0 H.264-VARYG (Mirai no Mirai)"
+        )));
+    }
+
     #[test]
     fn a_later_shows_release_is_not_the_ended_series_episode() {
         use crate::services::identify::{FranchiseGraph, GraphNode};
@@ -2987,6 +3443,103 @@ mod tests {
             ),
             MatchOutcome::Matched(_, Some(_))
         ));
+    }
+
+    #[test]
+    fn a_box_of_the_final_season_is_not_the_first_seasons() {
+        use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode};
+        let node = |id, romaji: &str, english: &str, native: &str, episodes, year| GraphNode {
+            id,
+            title_romaji: romaji.to_string(),
+            title_english: english.to_string(),
+            title_native: native.to_string(),
+            format: "TV".to_string(),
+            episodes: Some(episodes),
+            season_year: Some(year),
+            ..GraphNode::default()
+        };
+        let graph = FranchiseGraph {
+            nodes: vec![
+                node(
+                    16498,
+                    "Shingeki no Kyojin",
+                    "Attack on Titan",
+                    "進撃の巨人",
+                    25,
+                    2013,
+                ),
+                node(
+                    110277,
+                    "Shingeki no Kyojin: The Final Season",
+                    "Attack on Titan Final Season",
+                    "進撃の巨人 The Final Season",
+                    16,
+                    2021,
+                ),
+                node(
+                    131681,
+                    "Shingeki no Kyojin: The Final Season Part 2",
+                    "Attack on Titan Final Season Part 2",
+                    "進撃の巨人 The Final Season Part 2",
+                    12,
+                    2022,
+                ),
+            ],
+            edges: [(110277, 16498), (131681, 110277)]
+                .map(|(from, to)| GraphEdge {
+                    from,
+                    to,
+                    relation: "PREQUEL".to_string(),
+                })
+                .to_vec(),
+            ..FranchiseGraph::default()
+        };
+        // The alternate titles a person adds to find Chinese releases.
+        let chinese = ["进击的巨人", "進擊的巨人"].map(String::from);
+        let outcome = |id: i64, own: &[&str], alternates: &[String], title: &str, target| {
+            let mut aliases: Vec<String> = own.iter().map(|a| a.to_string()).collect();
+            aliases.extend_from_slice(alternates);
+            let gate = GatePrecompute::build(&aliases)
+                .with_franchise(Arc::new(graph.build(id, alternates).unwrap()));
+            classify_match_detailed(title, &aliases, &gate, &target, 0, true, 0)
+        };
+        let first = ["Shingeki no Kyojin", "Attack on Titan"];
+        let boxed = "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)";
+        for (title, target) in [
+            (boxed, SearchTarget::Episode(1)),
+            (boxed, SearchTarget::Episode(25)),
+            (
+                "[AnimeRG] Shingeki no Kyojin (The Final Season) - 08 [1080p 10bit Dual Audio] (Attack on Titan - 67).mkv",
+                SearchTarget::Episode(8),
+            ),
+            (
+                "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+                SearchTarget::Single,
+            ),
+            // Dated by the year it began, for the first season's batch grab.
+            (
+                "Attack on Titan/Shingeki no Kyojin The Final Season/Season 4/S04 - 2020 1080p WEBRip 10bits x265-Rapta",
+                SearchTarget::Single,
+            ),
+        ] {
+            for alternates in [&[][..], &chinese] {
+                match outcome(16498, &first, alternates, title, target.clone()) {
+                    MatchOutcome::Rival(_, rival) => assert_eq!(rival.entry, Some(110277)),
+                    other => panic!("{title} with {alternates:?}: {other:?}"),
+                }
+            }
+        }
+        // The final season's own search keeps it.
+        let own = [
+            "Shingeki no Kyojin: The Final Season",
+            "Attack on Titan Final Season",
+        ];
+        for alternates in [&[][..], &chinese] {
+            assert!(matches!(
+                outcome(110277, &own, alternates, boxed, SearchTarget::Episode(1)),
+                MatchOutcome::Matched(_, Some(_))
+            ));
+        }
     }
 
     #[test]

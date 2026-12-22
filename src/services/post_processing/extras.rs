@@ -340,7 +340,7 @@ pub async fn import_subtitles(
                 suffix.push_str(tag);
             }
             let dest = dest_dir.join(format!("{dest_stem}{suffix}.{}", candidate.ext));
-            if dest.exists() {
+            if super::name_is_taken(&dest) {
                 report.skipped += 1;
                 continue;
             }
@@ -531,6 +531,31 @@ mod tests {
         );
     }
 
+    /// The video's name is read with the series' names, and so is the
+    /// subtitle's: `One Piece 151 - 100 Million Man!` is 151 in both.
+    #[test]
+    fn a_number_in_the_episode_title_keeps_the_subtitle_with_its_video() {
+        let root = Path::new("/downloads/pack");
+        let anchors = SeriesAnchors::new(&["ONE PIECE"]);
+        let video = root.join("[Group] One Piece 151 - 100 Million Man! (1080p).mkv");
+        let span = media::parse_episode_span_for(
+            "[group] one piece 151 - 100 million man! (1080p).mkv",
+            &anchors,
+        );
+        let candidates: Vec<PathBuf> = [
+            "Subs/One Piece 151 - 100 Million Man!.ass",
+            "Subs/One Piece 100 - Rebel Warrior Kohza!.ass",
+        ]
+        .iter()
+        .map(|n| root.join(n))
+        .collect();
+        let videos = [&*video, Path::new("[Group] One Piece 100 (1080p).mkv")];
+        assert_eq!(
+            find_subtitles(&video, span, &anchors, &candidates, &videos),
+            [root.join("Subs/One Piece 151 - 100 Million Man!.ass")]
+        );
+    }
+
     #[test]
     fn subtitles_match_by_name_folder_or_lone_video() {
         let root = Path::new("/downloads/pack");
@@ -581,6 +606,30 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("a.srt"), dir.path().join("link.srt")).unwrap();
         let walked = walk_extras(dir.path(), &parse_extensions("srt"));
         assert_eq!(walked.len(), 1);
+    }
+
+    /// A subtitle's name can be a link to a drive that is offline, as the
+    /// episode's file can.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_subtitle_does_not_replace_a_link_whose_target_is_offline() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let video = src_dir.path().join("[Group] Show - 01 (1080p).mkv");
+        std::fs::write(&video, b"v").unwrap();
+        std::fs::write(src_dir.path().join("[Group] Show - 01 (1080p).ass"), b"s").unwrap();
+        let dest = dest_dir.path().join("Show - S01E01 - Title.mkv");
+        let link = dest_dir.path().join("Show - S01E01 - Title.ass");
+        std::os::unix::fs::symlink("/mnt/offline-drive/Show - 01.ass", &link).unwrap();
+        let candidates = walk_extras(src_dir.path(), &parse_extensions("ass"));
+        let span = media::parse_episode_span("[group] show - 01 (1080p).mkv");
+        for mode in ["hardlink", "copy", "move"] {
+            let names = named("Show");
+            let report =
+                import_subtitles(mode, &video, &dest, span, &names, &candidates, &[&video]).await;
+            assert_eq!((report.imported.len(), report.skipped), (0, 1), "{mode}");
+            assert!(link.is_symlink(), "{mode}");
+        }
     }
 
     #[tokio::test]

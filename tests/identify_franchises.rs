@@ -197,6 +197,34 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[Erai-raws] Fruits Basket the Final - 12 [1080p].mkv",
         Target,
     ),
+    // The same on a pack of the remake's three seasons, which spans the
+    // remake's entries and none of the 2001 series'.
+    (
+        "fruits-basket",
+        120,
+        "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]",
+        Rival(Structure, 105334),
+    ),
+    (
+        "fruits-basket",
+        105334,
+        "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]",
+        Spans,
+    ),
+    // A pack dated by the first season it holds.
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[EMBER] Shingeki no Kyojin (2013-2021) (Season 1+2+3+4 {Part 1}) [BDRip] [1080p Dual Audio HEVC 10 bits] (Attack on Titan)",
+        Spans,
+    ),
+    // The year is the film's, listed behind the seasons.
+    (
+        "kimetsu-no-yaiba",
+        101922,
+        "[Xspitfire911] Kimetsu No Yaiba S01 > S04 + FILM Mugenjou Hen 2025 BDRIP 1080p X265 10bit VOSTFR",
+        Spans,
+    ),
     // Same words, both long enough, but the name is the 1999 series'
     // exactly (the 2011 one is `HUNTER×HUNTER (2011)`): Sonarr's reading.
     // An alternate title on the 2011 series restores the tie.
@@ -398,6 +426,147 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         16498,
         "[CameEsp] Shingeki no Kyojin - The Final Season (2023) - 02 [1080p][ESP-ENG][mkv].mkv",
         AnotherShow,
+    ),
+    // A box of the final season's three parts, counted from 1. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        20958,
+        "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        Spans,
+    ),
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        Spans,
+    ),
+    // The same box, its range right after the words. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+        Target,
+    ),
+    (
+        "shingeki-no-kyojin",
+        146984,
+        "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+        Rival(NamesFully, 110277),
+    ),
+    // The final season in brackets, beside the first season's name. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[AnimeRG] Shingeki no Kyojin (The Final Season) - 08 [1080p 10bit Dual Audio] (Attack on Titan - 67).mkv",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[AnimeRG] Shingeki no Kyojin (The Final Season) - 08 [1080p 10bit Dual Audio] (Attack on Titan - 67).mkv",
+        Target,
+    ),
+    // Dated by the year it began, where AniList has the next. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "Attack on Titan/Shingeki no Kyojin The Final Season/Season 4/S04 - 2020 1080p WEBRip 10bits x265-Rapta",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "Attack on Titan/Shingeki no Kyojin The Final Season/Season 4/S04 - 2020 1080p WEBRip 10bits x265-Rapta",
+        Target,
+    ),
+    // One part of it, the words in brackets and the part after them. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+        Target,
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[Marchi&NB] Shingeki no Kyojin, The Final Season [Part Two] - Bluray (Arabic Subtitle)",
+        Rival(Structure, 131681),
+    ),
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[Marchi&NB] Shingeki no Kyojin, The Final Season [Part Two] - Bluray (Arabic Subtitle)",
+        Target,
+    ),
+    // The part after the season's number. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season",
+        Rival(Structure, 131681),
+    ),
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season",
+        Target,
+    ),
+    // Its last special keeps the release that counts the specials. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        162314,
+        "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv",
+        Target,
+    ),
+    // The other special, its part in brackets and the show's tag. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        146984,
+        "[Yacef] Shingeki no Kyojin (Attack on Titan): The Final Season Part 3 - SP2 (S04E30) (WEB - HEVC x265 10bit)",
+        Rival(Structure, 162314),
+    ),
+    // Its second part, not season 2 and not its last special. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        20958,
+        "[AnaF] Shingeki no Kyojin - The Final Season 2 - 01 [B7F41CBC].mkv",
+        Rival(Structure, 131681),
+    ),
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[AnaF] Shingeki no Kyojin - The Final Season 2 - 01 [B7F41CBC].mkv",
+        Target,
+    ),
+    (
+        "shingeki-no-kyojin",
+        162314,
+        "[AnaF] Shingeki no Kyojin - The Final Season 2 - 01 [B7F41CBC].mkv",
+        Rival(Structure, 131681),
     ),
     // The show's first year, on its second season.
     (
@@ -738,6 +907,63 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         97645,
         "[Ohys-Raws] Tales of Zestiria - The Cross - 13 END (MX 1280x720 x264 AAC).mp4",
         Rival(NamesFully, 21221),
+    ),
+    // `S01` on a later entry's pack: Prowlarr's answers from Nyaa.
+    (
+        "jojo",
+        14719,
+        "[Moozzi2] JoJo no Kimyou na Bouken Stardust Crusaders S01 (BD 1920x1080 x265-10Bit DTS-HDMA) - TV + SP",
+        Rival(NamesMore, 20474),
+    ),
+    (
+        "jojo",
+        14719,
+        "[HorribleRips] JoJo's Bizarre Adventure S01  - Stardust Crusaders [1080p]",
+        Rival(NamesMore, 20474),
+    ),
+    (
+        "jojo",
+        20474,
+        "[Moozzi2] JoJo no Kimyou na Bouken Stardust Crusaders Egypt Hen S01 (BD 1920x1080 x265-10Bit 2Audio) - TV + SP",
+        Rival(NamesMore, 20799),
+    ),
+    (
+        "jojo",
+        20474,
+        "[HorribleSubs] JoJo's Bizarre Adventure S01 (2015) Stardust Crusaders Egypt Arc - Battle in Egypt - JoJo no Kimyou na Bouken ~ Batch 25-48 (1-24) [480p].mkv (Soft) ~ [WolfPack]",
+        Rival(Structure, 20799),
+    ),
+    (
+        "jojo",
+        20474,
+        "[HorribleSubs] JoJo's Bizarre Adventure S01 (2014) Stardust Crusaders - JoJo no Kimyou na Bouken ~ Batch 1-24 [480p].mkv (Soft) ~ [WolfPack]",
+        Target,
+    ),
+    // A remake is released as `S01` too: the tag chooses neither, however
+    // exactly the rest is the older series' name.
+    (
+        "fruits-basket",
+        120,
+        "Fruits.Basket.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+        Ambiguous(105334),
+    ),
+    (
+        "fruits-basket",
+        105334,
+        "Fruits.Basket.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+        Ambiguous(120),
+    ),
+    (
+        "hunter-x-hunter",
+        136,
+        "Hunter.X.Hunter.S01.1080p.Blu-Ray.10-Bit.Dual-Audio.DTS-HD.x265-iAHD",
+        Ambiguous(11061),
+    ),
+    (
+        "hunter-x-hunter",
+        11061,
+        "Hunter.X.Hunter.S01.1080p.Blu-Ray.10-Bit.Dual-Audio.DTS-HD.x265-iAHD",
+        Ambiguous(136),
     ),
 ];
 

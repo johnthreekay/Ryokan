@@ -1,7 +1,7 @@
 //! Readings the previous parsers got wrong, one named test per reason,
 //! each with a few titles. The corpus snapshot pins the rest.
 
-use super::parse;
+use super::{named_season, parse};
 
 fn episodes(title: &str) -> Vec<i32> {
     let mut eps: Vec<i32> = parse(title).release_episodes().into_iter().collect();
@@ -533,5 +533,164 @@ fn a_tag_a_lone_digit_and_recap_is_a_half_episode() {
     ] {
         assert!(!parse(title).half_episode, "{title}");
         assert_eq!(episodes(title), vec![ep], "{title}");
+    }
+}
+
+/// A numeral before a volume's or disc's number is the season; one after
+/// `Vol` or `Disc` is the volume's.
+#[test]
+fn roman_season_beside_a_volume() {
+    for name in [
+        "Mob Psycho 100 II Vol.1.iso",
+        "Mob Psycho 100 II Vol. 1-6 [BDMV]",
+        "Mob Psycho 100 II Volume 1",
+        "Mob Psycho 100 II Disc 1",
+        "Mob Psycho 100 II Disc2",
+        "Mob Psycho 100 II BD1",
+        "MOB_PSYCHO_100_II_VOL1",
+        "[BDMV][Mob Psycho 100 II][Vol.1-Vol.6 Fin]",
+        "Blue Box II [BDMV]",
+    ] {
+        assert_eq!(named_season(name), Some(2), "{name}");
+    }
+    for name in [
+        "Volume II",
+        "Mob Psycho 100 Vol.II",
+        "Mob Psycho 100 Vol. II Disc 1",
+        "Mob Psycho 100 Disc II [BDMV]",
+        "Mob Psycho 100 BD-BOX II",
+        "Mob Psycho 100 Blu-ray BOX II",
+        "Mob Psycho 100 Vol.2.iso",
+        "Mob Psycho 100 Disc 2",
+        "[BDMV][Mob Psycho 100][Vol.2]",
+        "[BDMV][Mob Psycho 100][Mob Psycho 100 II][Vol.2]",
+        "Lupin III Vol.2",
+    ] {
+        assert_eq!(named_season(name), None, "{name}");
+    }
+    // As one that writes the season out.
+    for name in ["Show II Vol.1 [BD 1080p]", "Show S2 Vol.1 [BD 1080p]"] {
+        let parsed = parse(name);
+        assert_eq!(parsed.season_hint(), Some(2), "{name}");
+        assert_eq!(parsed.seasons.part, Some(1), "{name}");
+        assert!(parsed.seasons.part_is_volume && parsed.is_batch(), "{name}");
+        assert!(episodes(name).is_empty(), "{name}");
+    }
+}
+
+/// A name that opens with the show's own title in brackets, as AniList
+/// writes `[Oshi no Ko]` and Ryokan names its files: season words, a year
+/// or a dash alone between the bracket and the tag leave nothing else to
+/// be the show.
+#[test]
+fn bracketed_show_name_is_not_a_group() {
+    for (name, title, season, ep) in [
+        ("[Oshi No Ko] - S01E01.mkv", "Oshi No Ko", 1, 1),
+        (
+            "[Oshi No Ko] Season 2 - S01E01.mkv",
+            "Oshi No Ko Season 2",
+            1,
+            1,
+        ),
+        (
+            "[Oshi no Ko] 2nd Season - S01E13.mkv",
+            "Oshi no Ko 2nd Season",
+            1,
+            13,
+        ),
+        (
+            "[Oshi no Ko] Final Season - S01E01.mkv",
+            "Oshi no Ko Final Season",
+            1,
+            1,
+        ),
+        (
+            "[Oshi_No_Ko]_3rd_Season_-_S01E02.mkv",
+            "Oshi No Ko 3rd Season",
+            1,
+            2,
+        ),
+        (
+            "[Oshi No Ko] - S02E05 - Aqua [WEBDL-1080p].mkv",
+            "Oshi No Ko",
+            2,
+            5,
+        ),
+        ("【OSHI NO KO】 - S02E05.mkv", "OSHI NO KO", 2, 5),
+        ("【推しの子】第2期 - S01E01.mkv", "推しの子 第2期", 1, 1),
+        // The year is in `name_year`, as for any other name.
+        ("[Oshi No Ko] (2023) - S01E05.mkv", "Oshi No Ko", 1, 5),
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.series_title.as_deref(), Some(title), "{name}");
+        assert_eq!(parsed.group, None, "{name}");
+        let bracket = parsed.bracketed_name.as_deref();
+        assert!(bracket.is_some_and(|b| !b.contains("eason")), "{name}");
+        assert_eq!(
+            parsed.episodes.map(|c| (c.season, c.first)),
+            Some((Some(season), ep)),
+            "{name}"
+        );
+        assert!(parsed.single_file, "{name}");
+    }
+    // A group's own bracket stays one: a plain number is a release's
+    // episode, a tag right after the bracket has no name in front of it,
+    // and any other word is the show.
+    for name in [
+        "[Group] Oshi no Ko S2 - 05 (1080p).mkv",
+        "[Group] Oshi no Ko - S02E05 (1080p).mkv",
+        "[Group] S01E05.mkv",
+        "[Group] S2 - 05.mkv",
+        "[Group] - 05.mkv",
+        "[Group] 05.mkv",
+        "[Group] 86 - S01E05.mkv",
+        "[Group] Second Season Blues - S01E05.mkv",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.group.as_deref(), Some("Group"), "{name}");
+        assert_eq!(parsed.bracketed_name, None, "{name}");
+    }
+    // Metadata and checksums in front are no show's name.
+    for (name, title) in [
+        ("[1080p] - S01E05.mkv", None),
+        ("[ABCDEF12] Season 2 - S01E05.mkv", Some("Season 2")),
+    ] {
+        assert_eq!(parse(name).series_title.as_deref(), title, "{name}");
+    }
+}
+
+/// Season words alone never name a show.
+#[test]
+fn season_words_alone() {
+    for text in [
+        "Season 2",
+        "season 02",
+        "2nd Season",
+        "Second Season",
+        "Final Season",
+        "The Final Season Part 2",
+        "Season Two",
+        "Season II",
+        "S2",
+        "Part 2",
+        "2nd Cour",
+        "第2期",
+        "第三季",
+    ] {
+        assert!(super::is_season_words(text), "{text}");
+    }
+    for text in [
+        "",
+        "Season",
+        "Final Fantasy",
+        "The Four Seasons",
+        "Oshi no Ko Season 2",
+        "Season 2 Oshi no Ko",
+        "86",
+        "II",
+        "One",
+        "Specials",
+    ] {
+        assert!(!super::is_season_words(text), "{text}");
     }
 }

@@ -13,8 +13,9 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
+use super::matching::{is_quoted, name_mark, normalize_title, title_marks};
 use crate::services::post_processing::SPECIALS_FOLDER;
-use crate::services::{library_link, media};
+use crate::services::{library_link, media, release_title};
 
 /// Where a file's title hint came from, shown in the preview so a wrong
 /// match can be explained.
@@ -47,6 +48,10 @@ pub struct ParsedFile {
     /// only.
     pub year: Option<i32>,
     pub group: Option<String>,
+    /// The title is a folder's, and a bracket below it could be the show's
+    /// name as well (`Shounen/[Oshi No Ko] - S01E05.mkv` reads like `Spice
+    /// and Wolf/[Group] - S01E05.mkv`).
+    pub over_bracket: bool,
 }
 
 /// Folder names that group episodes rather than name a series. The
@@ -89,11 +94,57 @@ static RE_FOLDER_SEASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:season|series|s)\s*(\d{1,3})$").expect("RE_FOLDER_SEASON compiles")
 });
 
-/// A four-digit year in the 1900s/2000s with a non-digit on both sides
-/// (so `1080p` and `S2024E01`-style runs don't match).
+/// A four-digit year in the 1900s/2000s standing by itself, so none of
+/// `1080p`, `1920x1080`, `S2024E01` or a CRC's `D8F2048F` is one.
 static RE_YEAR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})(?:[^0-9]|$)").expect("RE_YEAR compiles")
+    Regex::new(r"(?:^|[^0-9A-Za-z])((?:19|20)\d{2})(?:[^0-9A-Za-z×]|$)").expect("RE_YEAR compiles")
 });
+
+/// Words that name a folder of many shows (`Anime`, `TV Shows`, `Completed
+/// Downloads`). A folder named by these alone says nothing about which show
+/// a file is.
+const COLLECTION_WORDS: &[&str] = &[
+    "airing",
+    "anime",
+    "animes",
+    "collection",
+    "complete",
+    "completed",
+    "current",
+    "currently",
+    "done",
+    "download",
+    "downloads",
+    "dub",
+    "dubbed",
+    "finished",
+    "import",
+    "imports",
+    "kids",
+    "library",
+    "media",
+    "misc",
+    "new",
+    "old",
+    "ongoing",
+    "other",
+    "seasonal",
+    "series",
+    "show",
+    "shows",
+    "sorted",
+    "subbed",
+    "torrent",
+    "torrents",
+    "tv",
+    "unsorted",
+    "unwatched",
+    "usenet",
+    "video",
+    "videos",
+    "watched",
+    "watching",
+];
 
 /// Parsed "titles" that are really episode markers (`Episode 07.mkv`
 /// reads as title "Episode"); they fall through to the folder.
@@ -108,7 +159,8 @@ fn looks_like_title(s: &str) -> bool {
         return false;
     }
     let lower = t.to_lowercase();
-    !NOT_A_TITLE.contains(&lower.as_str())
+    // `Season 2`: searched alone, it finds whichever show lists one first.
+    !NOT_A_TITLE.contains(&lower.as_str()) && !release_title::is_season_words(t)
 }
 
 pub fn is_season_folder(name: &str) -> bool {
@@ -236,7 +288,7 @@ fn season_from_series_folder(rel_path: &Path, file_title: &str) -> Option<i32> {
     while let Some(dir) = cur {
         let name = dir.file_name().and_then(|n| n.to_str())?;
         if !is_season_folder(name) {
-            let folder_title = title_from_folder(name)?;
+            let folder_title = title_from_folder(name).or_else(|| bracketed_title(name))?;
             let (clean, marker) = split_season_marker(&folder_title);
             return marker.filter(|_| same_show(&clean, file_title));
         }
@@ -257,6 +309,22 @@ fn season_from_folders(rel_path: &Path) -> Option<i32> {
         cur = dir.parent();
     }
     None
+}
+
+/// The season words a title closes with (`Show Final Season Part 2`).
+fn closing_season_words(title: &str) -> Option<&str> {
+    title
+        .rmatch_indices(' ')
+        .take(6)
+        .map(|(at, _)| &title[at + 1..])
+        .filter(|words| release_title::is_season_words(words))
+        .last()
+}
+
+/// The show's name in `title`, for comparing: its season words left out.
+fn show_name(title: &str) -> String {
+    let name = closing_season_words(title).map_or(title, |w| &title[..title.len() - w.len()]);
+    normalize_title(&split_season_marker(name).0)
 }
 
 /// First plausible year in `s`.
@@ -309,28 +377,281 @@ fn title_from_folder(name: &str) -> Option<String> {
     if let Some(t) = library_link::extract_anime_title(&cleaned)
         && looks_like_title(&t)
     {
-        return Some(t);
+        return Some(with_closing_marks(&cleaned, &t));
     }
     looks_like_title(&cleaned).then_some(cleaned)
 }
 
-/// The nearest ancestor folder of `rel_path` that names a series, with
-/// its raw name for the year hint.
-fn parent_title(rel_path: &Path) -> Option<(String, String)> {
+/// `[Oshi No Ko] Season 2` as a title: a folder whose only name is in its
+/// opening bracket, which could as well be a group's (`[Group] Season 2`).
+/// The caller needs a second sign that it is the show.
+fn bracketed_title(name: &str) -> Option<String> {
+    let rest = clean_folder_name(name);
+    if !rest.is_empty() && !release_title::is_season_words(&rest) {
+        return None;
+    }
+    let (inner, _) = name.trim().strip_prefix('[')?.split_once(']')?;
+    let inner = inner.trim();
+    (looks_like_title(inner) && !RE_RELEASE_TOKEN.is_match(inner))
+        .then(|| with_season_words(inner, Some(&rest)))
+}
+
+/// `title` with the season words found below or beside it, unless it
+/// already ends with them.
+fn with_season_words(title: &str, words: Option<&str>) -> String {
+    match words {
+        Some(w) if !w.is_empty() && !title.to_lowercase().ends_with(&w.to_lowercase()) => {
+            format!("{title} {w}")
+        }
+        _ => title.to_string(),
+    }
+}
+
+/// Whether a folder's title only says where shows are kept (`Anime`, `TV
+/// Shows 2024`). A number alone is a show's name (`86 Season 2`).
+fn is_collection(title: &str) -> bool {
+    let name = show_name(title);
+    let mut words = name
+        .split(' ')
+        .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
+        .peekable();
+    words.peek().is_some() && words.all(|w| COLLECTION_WORDS.contains(&w))
+}
+
+/// Whether a bracket's title says a later season (`[Oshi No Ko] Season 2`)
+/// whose episodes count as `season` 1. That is a library with one series per
+/// AniList entry, Ryokan's own naming included, and never a group's release.
+fn is_an_entrys_name(title: &str, season: Option<i32>) -> bool {
+    season == Some(1)
+        && closing_season_words(title).is_some()
+        && release_title::season_marker(title).is_none_or(|n| n > 1)
+}
+
+/// Whether a folder above `path` names a show in plain text, and another
+/// than `bracket`, which then is a group's (`Spice and Wolf/[Group] -
+/// S01E05.mkv`). The nearest folder with a name decides. It names no other
+/// show when it has the bracket's own name (`Oshi no Ko S01-S03`), or only
+/// says where shows are kept (`Anime`), whatever that one is in.
+fn another_show_above(path: &Path, bracket: &str) -> bool {
+    let own = format!(" {} ", show_name(bracket));
+    let folders = path.ancestors().skip(1);
+    for name in folders.filter_map(|dir| dir.file_name()?.to_str()) {
+        if is_season_folder(name) {
+            continue;
+        }
+        let plain = title_from_folder(name);
+        let named = plain.clone().or_else(|| bracketed_title(name));
+        if named.is_some_and(|t| format!(" {} ", show_name(&t)).contains(&own)) {
+            return false;
+        }
+        if let Some(t) = plain {
+            return !is_collection(&t);
+        }
+    }
+    false
+}
+
+/// A folder's name as a file's title.
+struct ParentTitle<'a> {
+    title: String,
+    /// The folder's raw name, for the year hint.
+    folder: &'a str,
+    /// See [`ParsedFile::over_bracket`].
+    over_bracket: bool,
+}
+
+/// The nearest ancestor folder of `rel_path` that names a series. Season
+/// words passed on the way up (`Show/Final Season/01.mkv`), or given in
+/// `words` from the file's own name, stay on the title: without them the
+/// file would read as the show's first season.
+///
+/// None when that folder only says where shows are kept: searched, "Anime"
+/// finds some show with the word in its name, and nothing says it is wrong.
+fn parent_title(rel_path: &Path, mut words: Option<String>) -> Option<ParentTitle<'_>> {
+    let mut cur = rel_path.parent();
+    let mut below = "";
+    let mut over_bracket = false;
+    while let Some(dir) = cur {
+        let name = dir.file_name().and_then(|n| n.to_str())?;
+        if !is_season_folder(name) {
+            let mut title = title_from_folder(name);
+            if title.is_none()
+                && is_season_folder(below)
+                && let Some(t) = bracketed_title(name)
+            {
+                // `Season 01` right below marks this one as a series folder.
+                // `Specials` or `Subs` can be in any.
+                let season = folder_season(below);
+                if season.is_some()
+                    && (is_an_entrys_name(&t, season) || !another_show_above(dir, &t))
+                {
+                    title = Some(t);
+                } else {
+                    over_bracket = true;
+                }
+            }
+            if let Some(t) = title {
+                return (!is_collection(&t)).then(|| ParentTitle {
+                    title: with_season_words(&t, words.as_deref()),
+                    folder: name,
+                    over_bracket,
+                });
+            }
+            let rest = clean_folder_name(name);
+            if words.is_none() && release_title::is_season_words(&rest) {
+                words = Some(rest);
+            }
+        }
+        below = name;
+        cur = dir.parent();
+    }
+    None
+}
+
+/// The folder above a file that names the show `title`, climbing past
+/// season-style folders, with the title as the folder has it.
+pub fn series_folder<'a>(rel_path: &'a Path, title: &str) -> Option<(&'a Path, String)> {
     let mut cur = rel_path.parent();
     while let Some(dir) = cur {
-        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
-            if !is_season_folder(name)
-                && let Some(t) = title_from_folder(name)
-            {
-                return Some((t, name.to_string()));
-            }
-        } else {
-            break;
+        let name = dir.file_name().and_then(|n| n.to_str())?;
+        if !is_season_folder(name) {
+            let title_there = title_from_folder(name).or_else(|| bracketed_title(name))?;
+            let (folder, _) = split_season_marker(&title_there);
+            return (normalize_title(&folder) == normalize_title(title)).then_some((dir, folder));
         }
         cur = dir.parent();
     }
     None
+}
+
+/// The folder one library keeps the show `title` in: its series folder, or
+/// the scanned folder itself when that holds the `Season N` folders. `None`
+/// for a file loose among others.
+pub fn library_folder<'a>(rel_path: &'a Path, title: &str) -> Option<&'a Path> {
+    if let Some((dir, _)) = series_folder(rel_path, title) {
+        return Some(dir);
+    }
+    let mut dirs = rel_path.ancestors().skip(1).peekable();
+    let in_season_folder = dirs.peek().is_some_and(|d| !d.as_os_str().is_empty());
+    let above = dirs.find(|d| {
+        d.file_name()
+            .and_then(|n| n.to_str())
+            .is_none_or(|n| !is_season_folder(n))
+    })?;
+    (in_season_folder && above.as_os_str().is_empty()).then_some(above)
+}
+
+/// The absolute number Sonarr's anime format puts after the episode tag
+/// (`Show - S02E14 - 034 - Title.mkv`).
+pub fn absolute_after_tag(file_name: &str) -> Option<i32> {
+    RE_ABSOLUTE_AFTER_TAG
+        .captures(file_name)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse().ok())
+}
+
+static RE_ABSOLUTE_AFTER_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bS\d{1,2}E\d{1,4}\s+-\s+(\d{3,4})(?:\s+-\s|\s*[\[(.]|$)")
+        .expect("RE_ABSOLUTE_AFTER_TAG compiles")
+});
+
+/// True when the file name itself carries an `S02E05` tag.
+pub fn has_episode_tag(file_name: &str) -> bool {
+    RE_EPISODE_TAG.is_match(file_name)
+}
+
+static RE_EPISODE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^a-z0-9])S\d{1,2}[\s._-]?E\d").expect("RE_EPISODE_TAG compiles")
+});
+
+/// `title`, or the series folder's spelling of it when the folder has
+/// punctuation the file leaves out (`New Game!!/New Game - 01.mkv`).
+///
+/// `Show!!/Show! - 01.mkv` may hold another season, so there the file's own
+/// spelling stands.
+pub fn spelled_as_folder(rel_path: &Path, title: &str) -> String {
+    let marks = title_marks(title).concat();
+    if let Some((_, folder)) = series_folder(rel_path, title)
+        && let Some(more) = title_marks(&folder).concat().strip_prefix(&marks)
+        && !more.is_empty()
+        && (marks.is_empty() || !more.starts_with(['!', '?']))
+    {
+        return folder;
+    }
+    title.to_string()
+}
+
+/// `title` with the symbols that close it in `name` (`Show ♭ - 01`), which
+/// the release-title reading takes for separators. One after a season marker
+/// is not the name's.
+fn with_closing_marks(name: &str, title: &str) -> String {
+    let is_symbol = |c: char| name_mark(c).is_some_and(|m| !matches!(m, '!' | '?'));
+    if !name.contains(is_symbol) || split_season_marker(title).1.is_some() {
+        return title.to_string();
+    }
+    let wanted = normalize_title(title);
+    let mut in_word = false;
+    let title_end = name.char_indices().find_map(|(i, c)| {
+        let word_ends = in_word && !c.is_alphanumeric();
+        in_word = c.is_alphanumeric();
+        (word_ends && normalize_title(&clean_folder_name(&name[..i])) == wanted).then_some(i)
+    });
+    let Some(title_end) = title_end else {
+        return title.to_string();
+    };
+
+    let (named, after) = name.split_at(title_end);
+    let quoted = is_quoted(named);
+    let mut end = 0;
+    let mut spaced = false;
+    for (i, c) in after.char_indices() {
+        match name_mark(c) {
+            // `Show #5`, `Show + OVA`.
+            Some('#' | '+') if spaced => break,
+            Some('\'') if quoted => break,
+            Some(_) => {
+                end = i + c.len_utf8();
+                spaced = false;
+            }
+            None if matches!(c, ' ' | '_' | '.') => spaced = true,
+            // The symbol opens the next word (`Show ☆Special☆`).
+            None if c.is_alphanumeric() && end > 0 && end == i => return title.to_string(),
+            None => break,
+        }
+    }
+    if end == 0 {
+        return title.to_string();
+    }
+    let bare = title.trim_end_matches(|c: char| !c.is_alphanumeric());
+    format!("{bare}{}", after[..end].replace(['_', '.'], " "))
+}
+
+/// The year `name` puts right after `title` (`Hunter x Hunter (2011) - 01`,
+/// `Hunter.x.Hunter.2011.S01E01`), which says which of the shows called that
+/// it is. A year further on belongs to the episode or the release.
+fn year_after_title(name: &str, title: &str) -> Option<i32> {
+    let title = normalize_title(title);
+    let mut from = 0;
+    while let Some(year) = RE_YEAR.captures(&name[from..]).and_then(|c| c.get(1)) {
+        let (head, _) = split_season_marker(&clean_folder_name(&name[..from + year.start()]));
+        if normalize_title(&head) == title {
+            return year.as_str().parse().ok();
+        }
+        from += year.end();
+    }
+    None
+}
+
+/// The year that tells the file's show from another of the same title: its
+/// series folder's, else the one after the title in its own name.
+pub fn show_year(rel_path: &Path, title: &str) -> Option<i32> {
+    let named = |p: &Path| {
+        let name = p.file_name().and_then(|n| n.to_str())?;
+        year_after_title(name, title)
+    };
+    series_folder(rel_path, title)
+        .and_then(|(dir, _)| named(dir))
+        .or_else(|| named(rel_path))
 }
 
 /// Parse one candidate file. `rel_path` is relative to the walk root
@@ -357,15 +678,32 @@ pub fn parse_file_under(root: &Path, rel_path: &Path) -> ParsedFile {
     // `Interview 04.mkv` names an extra of the folder's show. Only asked of
     // file names: `Picture Drama/01.mkv` must not become the show's own 1.
     let names_a_show = !parsed.names_only_an_extra();
-    let mut title = parsed
+    let own_title = parsed
         .series_title
-        .map(|s| s.trim().to_string())
-        .filter(|s| names_a_show && looks_like_title(s));
+        .map(|s| with_closing_marks(&stem, s.trim()));
+    let mut season_words = own_title
+        .clone()
+        .filter(|s| release_title::is_season_words(s));
+    let mut title = own_title.filter(|s| names_a_show && looks_like_title(s));
     let mut year = parsed.year.or_else(|| year_hint(&stem));
-    let group = parsed
+    let mut group = parsed
         .group
         .map(|g| g.trim().to_string())
         .filter(|g| !g.is_empty());
+
+    let mut over_bracket = false;
+    if let Some(bracket) = parsed.bracketed_name
+        && !title.as_deref().is_some_and(|t| {
+            is_an_entrys_name(t, parsed.episodes.as_ref().and_then(|claim| claim.season))
+        })
+        && another_show_above(rel_path, &bracket)
+    {
+        over_bracket = true;
+        season_words = title
+            .take()
+            .and_then(|t| closing_season_words(&t).map(str::to_string));
+        group = group.or(Some(bracket));
+    }
 
     // A file under an extras folder (`Show/Extras/Preview 01.mkv`) holds
     // no episode, whatever it is called.
@@ -380,13 +718,12 @@ pub fn parse_file_under(root: &Path, rel_path: &Path) -> ParsedFile {
         TitleSource::None
     };
     if title.is_none()
-        && let Some((t, folder_raw)) = parent_title(rel_path)
+        && let Some(parent) = parent_title(rel_path, season_words)
     {
-        title = Some(t);
+        title = Some(parent.title);
         title_source = TitleSource::ParentFolder;
-        if year.is_none() {
-            year = year_hint(&folder_raw);
-        }
+        year = year.or_else(|| year_hint(parent.folder));
+        over_bracket |= parent.over_bracket;
     }
 
     // A season marker in the title leaves it (AniList can't match it) and
@@ -442,6 +779,7 @@ pub fn parse_file_under(root: &Path, rel_path: &Path) -> ParsedFile {
         special_by_place,
         year,
         group,
+        over_bracket,
     }
 }
 
@@ -451,6 +789,95 @@ mod tests {
 
     fn p(s: &str) -> ParsedFile {
         parse_file(Path::new(s))
+    }
+
+    #[test]
+    fn the_symbols_that_close_a_title_stay_with_it() {
+        for (name, title) in [
+            (
+                "Saenai Heroine no Sodatekata ♭ - S01E01 - Episode 1.mkv",
+                "Saenai Heroine no Sodatekata ♭",
+            ),
+            ("[G] Gintama° - 05 [1080p].mkv", "Gintama°"),
+            ("[G] Dog Days' - 05 [1080p].mkv", "Dog Days'"),
+            (
+                "Kamisama.Hajimemashita◎.S01E01.1080p.WEB-DL.mkv",
+                "Kamisama Hajimemashita◎",
+            ),
+            ("[G]_Yuru_Yuri♪♪_-_05.mkv", "Yuru Yuri♪♪"),
+            ("SHOW BY ROCK!!# S01E01.mkv", "SHOW BY ROCK!!#"),
+            ("Working'!! - 05.mkv", "Working'!!"),
+            ("Show♭ S2 - 05.mkv", "Show♭"),
+            (
+                "Go-toubun no Hanayome ∬ 1080p BD/01.mkv",
+                "Go-toubun no Hanayome ∬",
+            ),
+            // A symbol of what follows, in brackets, or that ends a quote.
+            ("[G] 'Show' Episode 31 'Title' (1080p).mkv", "Show"),
+            ("[G] 'Show Season 2' Episode 09 Title (1080p).mkv", "Show"),
+            ("Show #5 [1080p].mkv", "Show"),
+            ("Show - ♪ Song ♪ - 05.mkv", "Show - ♪ Song ♪"),
+            ("Show (BD 1920×1080) - 05.mkv", "Show"),
+            ("Show - 05 ★.mkv", "Show"),
+        ] {
+            assert_eq!(p(name).title.as_deref(), Some(title), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_folder_with_more_of_the_name_spells_it() {
+        let spelled = |rel: &str, title: &str| spelled_as_folder(Path::new(rel), title);
+        assert_eq!(spelled("Show ♭/Show - 01.mkv", "Show"), "Show ♭");
+        assert_eq!(spelled("Show!!#/Show!! - 01.mkv", "Show!!"), "Show!!#");
+        assert_eq!(
+            spelled("Show! Sub!!/Show! Sub - 01.mkv", "Show! Sub"),
+            "Show! Sub!!"
+        );
+        // Two seasons are called so.
+        assert_eq!(spelled("Show!!/Show! - 01.mkv", "Show!"), "Show!");
+        assert_eq!(spelled("Show/Show!! - 01.mkv", "Show!!"), "Show!!");
+        assert_eq!(spelled("Other ♭/Show - 01.mkv", "Show"), "Show");
+        // Nothing more in it.
+        assert_eq!(
+            spelled("Show_ Sub/Show Sub - 01.mkv", "Show Sub"),
+            "Show Sub"
+        );
+    }
+
+    #[test]
+    fn a_show_is_kept_in_its_own_folder_or_the_scanned_one() {
+        let folder = |rel: &'static str| {
+            library_folder(Path::new(rel), "Show").map(|d| d.to_str().unwrap().to_string())
+        };
+        assert_eq!(
+            folder("a/Show/Season 2/Show - S02E01.mkv").as_deref(),
+            Some("a/Show")
+        );
+        assert_eq!(
+            folder("Show (2004)/Show - S02E01.mkv").as_deref(),
+            Some("Show (2004)")
+        );
+        assert_eq!(folder("Season 2/Show - S02E01.mkv").as_deref(), Some(""));
+        assert_eq!(folder("Show - S02E01.mkv"), None);
+        assert_eq!(folder("downloads/Show - S02E01.mkv"), None);
+        assert_eq!(folder("downloads/Season 2/Show - S02E01.mkv"), None);
+    }
+
+    #[test]
+    fn the_number_after_the_tag_is_the_absolute_one() {
+        for (name, want) in [
+            ("Bleach (2004) - S02E14 - 034 - Title [BD].mkv", Some(34)),
+            ("Show - S02E01 - 009.mkv", Some(9)),
+            ("Show - S02E01 - 1071 (1080p).mkv", Some(1071)),
+            // The start of an episode's title.
+            ("Show - S02E01 - 100 Years Later.mkv", None),
+            ("Show - S02E01 - Title.mkv", None),
+            ("Show - 034.mkv", None),
+        ] {
+            assert_eq!(absolute_after_tag(name), want, "{name}");
+        }
+        assert!(has_episode_tag("Bleach.S17E02.MULTi.1080p.mkv"));
+        assert!(!has_episode_tag("[G] Fairy Tail S2 - 05 [1080p].mkv"));
     }
 
     #[test]
@@ -542,6 +969,257 @@ mod tests {
     }
 
     #[test]
+    fn season_words_never_stand_in_for_the_show() {
+        for (path, title, source, season) in [
+            // The bracket is the show's name.
+            (
+                "[Oshi No Ko]/Season 01/[Oshi No Ko] - S01E01.mkv",
+                Some("Oshi No Ko"),
+                TitleSource::Filename,
+                Some(1),
+            ),
+            (
+                "[Oshi No Ko] Season 2/Season 01/[Oshi No Ko] Season 2 - S01E01.mkv",
+                Some("Oshi No Ko Season 2"),
+                TitleSource::Filename,
+                Some(1),
+            ),
+            (
+                "[Oshi No Ko] Season 2/Season 01/S01E01.mkv",
+                Some("Oshi No Ko Season 2"),
+                TitleSource::ParentFolder,
+                Some(1),
+            ),
+            (
+                "[Oshi No Ko] Season 2/Oshi no Ko - 05.mkv",
+                Some("Oshi no Ko"),
+                TitleSource::Filename,
+                Some(2),
+            ),
+            // The bracket may as well be a group's, and no season folder
+            // below says otherwise.
+            (
+                "[Oshi No Ko] Season 2/S01E01.mkv",
+                None,
+                TitleSource::None,
+                Some(1),
+            ),
+            ("[Group]/01.mkv", None, TitleSource::None, None),
+            (
+                "[1080p BD]/Season 01/01.mkv",
+                None,
+                TitleSource::None,
+                Some(1),
+            ),
+            // The show is the folder above, and its season words stay.
+            (
+                "Spice and Wolf/[Group] Season 2/01.mkv",
+                Some("Spice and Wolf"),
+                TitleSource::ParentFolder,
+                Some(2),
+            ),
+            (
+                "Spice and Wolf/[Group] S2 - 05 (1080p).mkv",
+                Some("Spice and Wolf"),
+                TitleSource::ParentFolder,
+                Some(2),
+            ),
+            (
+                "Attack on Titan/Final Season/Final Season - 05.mkv",
+                Some("Attack on Titan Final Season"),
+                TitleSource::ParentFolder,
+                None,
+            ),
+            (
+                "Attack on Titan/Final Season [1080p BD]/05.mkv",
+                Some("Attack on Titan Final Season"),
+                TitleSource::ParentFolder,
+                None,
+            ),
+            ("Season 2 - S01E01.mkv", None, TitleSource::None, Some(1)),
+        ] {
+            let f = p(path);
+            assert_eq!(
+                (f.title.as_deref(), f.title_source, f.season),
+                (title, source, season),
+                "{path}"
+            );
+        }
+        // A group's bracket in front of an episode is still a group's.
+        let f = p("Spice and Wolf/[Group] S01E05.mkv");
+        assert_eq!(f.title.as_deref(), Some("Spice and Wolf"));
+        assert_eq!(f.group.as_deref(), Some("Group"));
+    }
+
+    /// The bracket is the only name in the file or the folder, but a folder
+    /// above names a show outright: the bracket was a group's.
+    #[test]
+    fn a_folder_that_names_the_show_outranks_a_bracket() {
+        for (path, title, group) in [
+            (
+                "Spice and Wolf/[Group] - S01E05.mkv",
+                "Spice and Wolf",
+                Some("Group"),
+            ),
+            (
+                "Spice and Wolf/Season 01/[Group] - S01E05.mkv",
+                "Spice and Wolf",
+                Some("Group"),
+            ),
+            (
+                "Plex/Anime/Spice and Wolf/[Group] - S01E05.mkv",
+                "Spice and Wolf",
+                Some("Group"),
+            ),
+            (
+                "Spice and Wolf/[Group] Season 2 - S02E05.mkv",
+                "Spice and Wolf",
+                Some("Group"),
+            ),
+            (
+                "Plex/Anime/Spice and Wolf/[Group]/Season 1/01.mkv",
+                "Spice and Wolf",
+                None,
+            ),
+            (
+                "Spice and Wolf/[Group] Season 2/Specials/01.mkv",
+                "Spice and Wolf",
+                None,
+            ),
+            // The series folder has the bracket's name, whatever the folder
+            // it is kept in is called.
+            (
+                "Shounen/[Oshi No Ko] Season 2/Season 01/[Oshi No Ko] Season 2 - S01E01.mkv",
+                "Oshi No Ko Season 2",
+                None,
+            ),
+            (
+                "Shounen/[Oshi no Ko] Final Season/Season 01/[Oshi no Ko] Final Season - S01E01.mkv",
+                "Oshi no Ko Final Season",
+                None,
+            ),
+            (
+                "Oshi no Ko (2023)/[Oshi No Ko] - S01E01.mkv",
+                "Oshi No Ko",
+                None,
+            ),
+            (
+                "Oshi no Ko S01-S03/[Oshi No Ko] Season 2 - S01E05.mkv",
+                "Oshi No Ko Season 2",
+                None,
+            ),
+            // A later season counted as season 1 is no group's release.
+            (
+                "Shounen/[Oshi No Ko] Season 2/Season 01/S01E05.mkv",
+                "Oshi No Ko Season 2",
+                None,
+            ),
+            (
+                "Shounen/[Oshi No Ko] Season 2 - S01E05.mkv",
+                "Oshi No Ko Season 2",
+                None,
+            ),
+            (
+                "Shounen/[Oshi no Ko] Final Season/Season 01/S01E01.mkv",
+                "Oshi no Ko Final Season",
+                None,
+            ),
+            // A folder of many shows names none, whatever it is in.
+            ("Anime/[Oshi No Ko] - S01E01.mkv", "Oshi No Ko", None),
+            ("Plex/Anime/[Oshi No Ko] - S01E05.mkv", "Oshi No Ko", None),
+            (
+                "data/media/anime/[Oshi No Ko]/Season 01/S01E05.mkv",
+                "Oshi No Ko",
+                None,
+            ),
+            (
+                "data/media/anime/[Oshi No Ko] Season 2/Season 01/S01E05.mkv",
+                "Oshi No Ko Season 2",
+                None,
+            ),
+            (
+                "data/media/anime/[Oshi No Ko] Season 2 - S01E05.mkv",
+                "Oshi No Ko Season 2",
+                None,
+            ),
+            (
+                "Completed Downloads/[Oshi No Ko] Season 2 - S01E01.mkv",
+                "Oshi No Ko Season 2",
+                None,
+            ),
+            (
+                "Anime 2024/[Oshi No Ko] Season 2/Season 01/S01E02.mkv",
+                "Oshi No Ko Season 2",
+                None,
+            ),
+        ] {
+            let f = p(path);
+            assert_eq!(
+                (f.title.as_deref(), f.group.as_deref()),
+                (Some(title), group),
+                "{path}"
+            );
+        }
+        // `Specials` can be in any folder, so it does not make this a
+        // series folder.
+        assert_eq!(p("[Group]/Specials/01.mkv").title, None);
+    }
+
+    /// Searched, "Anime" finds some show with the word in its name.
+    #[test]
+    fn a_folder_of_many_shows_is_never_the_title() {
+        for path in [
+            "anime/S01E05.mkv",
+            "Plex/Anime/S01E05.mkv",
+            "Completed Downloads/01.mkv",
+            "TV Shows 2024/Season 01/S01E05.mkv",
+            "Anime/Final Season/05.mkv",
+            // Not in a season folder, so this may be a group's bracket.
+            "Anime/[Oshi No Ko] Season 2/S01E05.mkv",
+            "Plex/Anime/[Oshi No Ko] Season 2/S01E05.mkv",
+        ] {
+            let f = p(path);
+            assert_eq!(
+                (f.title, f.title_source),
+                (None, TitleSource::None),
+                "{path}"
+            );
+        }
+        for (path, title) in [
+            ("Anime/86 Season 2/01.mkv", "86 Season 2"),
+            ("Anime/New Game!/01.mkv", "New Game!"),
+            ("Anime/Library War/01.mkv", "Library War"),
+        ] {
+            assert_eq!(p(path).title.as_deref(), Some(title), "{path}");
+        }
+    }
+
+    /// Where the bracket could be the show as well, the review says to look.
+    #[test]
+    fn a_folder_taken_over_a_bracket_is_told() {
+        for (path, over) in [
+            ("Shounen/[Oshi No Ko] - S01E05.mkv", true),
+            ("Shounen/[Oshi No Ko]/Season 01/S01E05.mkv", true),
+            ("Shounen/[Oshi No Ko] Season 2/Specials/S00E01.mkv", true),
+            ("Spice and Wolf/[Group] - S01E05.mkv", true),
+            // Nothing says these brackets are a name.
+            ("Spice and Wolf/[Group]/01.mkv", false),
+            ("Spice and Wolf/[Group] S01E05.mkv", false),
+            ("Spice and Wolf/[Group] S2 - 05 (1080p).mkv", false),
+            ("Spice and Wolf/[1080p BD]/Season 01/01.mkv", false),
+            // The bracket won, or the file has the name itself.
+            ("Anime/[Oshi No Ko] - S01E05.mkv", false),
+            ("Shounen/[Oshi No Ko] Season 2/Season 01/S01E05.mkv", false),
+            (
+                "Spice and Wolf/[Group]/Season 1/Spice and Wolf - 01.mkv",
+                false,
+            ),
+        ] {
+            assert_eq!(p(path).over_bracket, over, "{path}");
+        }
+    }
+
+    #[test]
     fn release_style_filename_parses_title_episode_group_from_name() {
         let f = p("Downloads/[SubsPlease] Tempal - Item no Chikara - 05 (1080p) [6B7CE65D].mkv");
         assert_eq!(f.title.as_deref(), Some("Tempal - Item no Chikara"));
@@ -603,6 +1281,11 @@ mod tests {
         assert_eq!(year_hint("Show - 01 [1080p x264]"), None);
         assert_eq!(year_hint("Show 2160p"), None);
         assert_eq!(year_hint("Show (2016) 1080p"), Some(2016));
+        let name =
+            "[BlurayDesuYo] Noragami Aragoto - NCED02 (BD 1920x1080 10bit FLAC) [D8F2048F].mkv";
+        assert_eq!(year_hint(name), None);
+        let file = "[BlurayDesuYo] Noragami Aragoto - 01 (BD 1920x1080 10bit FLAC) [304EC063].mkv";
+        assert_eq!(show_year(Path::new(file), "Noragami Aragoto"), None);
     }
 
     #[test]

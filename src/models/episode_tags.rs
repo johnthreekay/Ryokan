@@ -1,5 +1,6 @@
 use sqlx::{Row, SqlitePool};
 
+use crate::models::grabbed_torrents;
 use crate::services::auto_search::{MatchProvenance, history_summary};
 use crate::services::source::ClassificationResult;
 
@@ -141,6 +142,11 @@ pub struct EpisodeQualityTag {
     /// after a grab-time write. The library sweep skips an unknown-source
     /// row that has it, so an undecidable file isn't re-probed every pass.
     pub classification_attempted_at: Option<String>,
+    /// Ryokan chose `release_title` itself
+    /// (`grabbed_torrents::titles_picked_by_ryokan`). Not a column: the
+    /// readers below fill it in.
+    #[sqlx(skip)]
+    pub picked_by_ryokan: bool,
 }
 
 /// Record a grab: a history row, and an upsert of the episode's tag row.
@@ -327,8 +333,17 @@ pub async fn get_for_series(
     .bind(series_id)
     .fetch_all(db)
     .await?;
+    let picked = grabbed_torrents::titles_picked_by_ryokan(db, Some(series_id))
+        .await
+        .unwrap_or_default();
 
-    Ok(rows.into_iter().map(|t| (t.episode_number, t)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|mut t| {
+            t.picked_by_ryokan = picked.contains(&(series_id, t.release_title.clone()));
+            (t.episode_number, t)
+        })
+        .collect())
 }
 
 /// Every series' quality tags in one query, keyed by series id then
@@ -352,11 +367,15 @@ pub async fn get_for_all_series(
     )
     .fetch_all(db)
     .await?;
+    let picked = grabbed_torrents::titles_picked_by_ryokan(db, None)
+        .await
+        .unwrap_or_default();
     let mut out: std::collections::HashMap<i64, std::collections::HashMap<i32, EpisodeQualityTag>> =
         std::collections::HashMap::new();
     for row in rows {
         let series_id: i64 = row.try_get("series_id")?;
-        let tag = <EpisodeQualityTag as sqlx::FromRow<_>>::from_row(&row)?;
+        let mut tag = <EpisodeQualityTag as sqlx::FromRow<_>>::from_row(&row)?;
+        tag.picked_by_ryokan = picked.contains(&(series_id, tag.release_title.clone()));
         out.entry(series_id)
             .or_default()
             .insert(tag.episode_number, tag);
@@ -1351,6 +1370,33 @@ pub async fn is_completed(db: &SqlitePool, series_id: i64, episode_number: i32) 
     .is_ok_and(|n| n > 0)
 }
 
+/// The series' episodes whose tag row is `completed`.
+pub async fn completed_episodes(db: &SqlitePool, series_id: i64) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT episode_number FROM episode_quality_tags \
+         WHERE series_id = ? AND state = 'completed' AND episode_number > 0",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Whether any series has an episode whose file was seen in the library: a
+/// `completed` tag row with a history row that names the file. A download
+/// finished with post-processing off has only the first. True on a failed
+/// read.
+pub async fn any_library_file_on_record(db: &SqlitePool) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS (SELECT 1 FROM episode_quality_tags t \
+         JOIN episode_grab_history h \
+           ON h.series_id = t.series_id AND h.episode_number = t.episode_number \
+         WHERE t.state = 'completed' AND h.state = 'completed' AND h.file_name != '')",
+    )
+    .fetch_one(db)
+    .await
+    .map_or(true, |found| found != 0)
+}
+
 /// One history row as (series, episode, release title, state).
 pub async fn history_row(
     db: &SqlitePool,
@@ -1808,6 +1854,52 @@ mod tests {
     use super::*;
     use crate::models::series;
     use crate::services::source::{Resolution, Source};
+
+    /// A tag says Ryokan picked its release only when every imported grab of
+    /// that title was automatic.
+    #[tokio::test]
+    async fn a_tag_knows_whether_ryokan_picked_its_release() {
+        let db = crate::test_support::in_memory_pool().await;
+        let id = seed_series(&db).await;
+        let web = crate::services::source::classify_release_sync("[G] Show - 01 (1080p)", None);
+        for (ep, title) in [
+            (1, "ours"),
+            (2, "theirs"),
+            (3, "both"),
+            (4, "coming"),
+            (5, ""),
+        ] {
+            record_grab(&db, id, ep, &web, title, "G", 13, false)
+                .await
+                .unwrap();
+        }
+        for (hash, title, automatic, state) in [
+            ("a1", "ours", 1, "imported"),
+            ("a2", "theirs", 0, "imported"),
+            ("a3", "both", 1, "imported"),
+            ("a4", "both", 0, "imported"),
+            ("a5", "coming", 1, "pending"),
+        ] {
+            sqlx::query(
+                "INSERT INTO grabbed_torrents (hash, torrent_name, series_id, automatic, state) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(hash)
+            .bind(title)
+            .bind(id)
+            .bind(automatic)
+            .bind(state)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let one = get_for_series(&db, id).await.unwrap();
+        let all = get_for_all_series(&db).await.unwrap();
+        for tags in [&one, &all[&id]] {
+            let picked: Vec<bool> = (1..=5).map(|ep| tags[&ep].picked_by_ryokan).collect();
+            assert_eq!(picked, [true, false, false, false, false]);
+        }
+    }
 
     async fn seed_series(db: &SqlitePool) -> i64 {
         let (id, _) = series::upsert(
