@@ -346,6 +346,61 @@ async fn relate_later(
     .await;
 }
 
+/// Nothing in a new release of the bare name says which of the two it is, so
+/// neither takes it, whichever was added first.
+#[tokio::test]
+async fn a_bare_name_two_library_shows_have_is_neithers() {
+    let _serial = SYNC_SERIAL.lock().await;
+    for newest_first in [true, false] {
+        let db = in_memory_pool().await;
+        let original = ("Pocket Monsters", "Pokémon");
+        let (of_1997, of_2023) = if newest_first {
+            let of_2023 = seed_2023(&db).await;
+            let of_1997 = seed_cached(&db, 527, original, 276, (1997, 2002)).await;
+            (of_1997, of_2023)
+        } else {
+            let of_1997 = seed_cached(&db, 527, original, 276, (1997, 2002)).await;
+            (of_1997, seed_2023(&db).await)
+        };
+        let of_the_year = "[Group] Pocket Monsters (1997) - 121 [480p]";
+        let (summary, _, decisions) =
+            sync(&db, &["[Group] Pocket Monsters - 120", WEEKLY, of_the_year]).await;
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        let mut taken: Vec<(String, i64)> = pending
+            .iter()
+            .map(|grab| (grab.hash.clone(), grab.series_id))
+            .collect();
+        taken.sort_unstable();
+        assert_eq!(
+            taken,
+            [(hash(2), of_2023), (hash(3), of_1997)],
+            "{summary:?}\n{decisions:#?}"
+        );
+        let bare = decisions
+            .iter()
+            .find(|d| d.title == "[Group] Pocket Monsters - 120")
+            .expect("a decision on the bare name");
+        assert!(
+            bare.reason
+                .starts_with("Could be Pocket Monsters (2023), a later show of the same name"),
+            "{}",
+            bare.reason
+        );
+    }
+}
+
+/// With one of the two in the library there is no choice to make.
+#[tokio::test]
+async fn a_bare_name_one_library_show_has_is_its() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let of_2023 = seed_2023(&db).await;
+    let (summary, hashes, decisions) = sync(&db, &["[Group] Pocket Monsters - 120"]).await;
+    assert_eq!(hashes, [hash(1)], "{summary:?}\n{decisions:#?}");
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    assert_eq!(pending[0].series_id, of_2023);
+}
+
 /// The 2023 and the 2019 series, each titled with its year. AniList links
 /// neither to the other.
 async fn seed_2023(db: &sqlx::SqlitePool) -> i64 {

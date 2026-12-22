@@ -1284,7 +1284,9 @@ async fn identify_franchise_queries_do_not_scan_provider_caches() {
            (SELECT COUNT(*) FROM provider_relations_cache) AS rel_count, \
            (SELECT COALESCE(MAX(cached_at), '') FROM provider_relations_cache) AS rel_at, \
            (SELECT COUNT(*) FROM provider_metadata_cache) AS meta_count, \
-           (SELECT COALESCE(MAX(cached_at), '') FROM provider_metadata_cache) AS meta_at";
+           (SELECT COALESCE(MAX(cached_at), '') FROM provider_metadata_cache) AS meta_at, \
+           (SELECT COUNT(*) FROM series) AS series_count, \
+           (SELECT COALESCE(MAX(id), 0) FROM series) AS series_newest";
     let relation_rows = "SELECT provider_id, related_provider_id, related_mal_id, relation_type, \
              title_romaji, title_english, title_native, format, episodes, season_year \
              FROM provider_relations_cache \

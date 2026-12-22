@@ -7,15 +7,18 @@
 //! query per level: chain edges (`PREQUEL` / `SEQUEL` / `PARENT`) up to
 //! [`MAX_CHAIN`] entries, one hop through side stories, spin-offs,
 //! alternatives and summaries, each side entry's own prequels and
-//! sequels, and an alternative's alternatives of the target's name. TVDB placements come from anibridge's
-//! loaded mappings, curated offsets from anime-relations. No network: an
-//! entry the caches don't hold is simply not in the franchise, which can
-//! only cost a veto.
+//! sequels, and an alternative's alternatives of the target's name. A
+//! library series of that name AniList links by no edge (the 2023 Pocket
+//! Monsters to the 1997 one) comes in as an entry beside them. TVDB
+//! placements come from anibridge's loaded mappings, curated offsets from
+//! anime-relations. No network: an entry the caches don't hold is simply
+//! not in the franchise, which can only cost a veto.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use sqlx::{Row, SqlitePool};
+use tokio::sync::OnceCell;
 
 use crate::models::local_metadata::{self, same_relation_entry};
 use crate::services::anilist::{AnimeDetail, RelatedEntry, leave_out_episode_zero};
@@ -49,10 +52,11 @@ struct CacheKey {
     detail: (String, String, usize, Option<i32>),
 }
 
-/// Row counts and newest stamps of the two cache tables (any write moves
-/// one of them), and whether the mappings are in: a franchise built before
-/// they are has no TVDB seasons.
-type Fingerprint = (i64, String, i64, String, bool);
+/// Row counts and newest stamps of the two cache tables, the count and
+/// newest id of the library's series (a cache write and a series added or
+/// removed each move one of them), and whether the mappings are in: a
+/// franchise built before they are has no TVDB seasons.
+type Fingerprint = (i64, String, i64, String, i64, i64, bool);
 
 async fn fingerprint(db: &SqlitePool) -> Option<Fingerprint> {
     let row = sqlx::query(
@@ -60,7 +64,9 @@ async fn fingerprint(db: &SqlitePool) -> Option<Fingerprint> {
            (SELECT COUNT(*) FROM provider_relations_cache) AS rel_count, \
            (SELECT COALESCE(MAX(cached_at), '') FROM provider_relations_cache) AS rel_at, \
            (SELECT COUNT(*) FROM provider_metadata_cache) AS meta_count, \
-           (SELECT COALESCE(MAX(cached_at), '') FROM provider_metadata_cache) AS meta_at",
+           (SELECT COALESCE(MAX(cached_at), '') FROM provider_metadata_cache) AS meta_at, \
+           (SELECT COUNT(*) FROM series) AS series_count, \
+           (SELECT COALESCE(MAX(id), 0) FROM series) AS series_newest",
     )
     .fetch_one(db)
     .await
@@ -70,8 +76,63 @@ async fn fingerprint(db: &SqlitePool) -> Option<Fingerprint> {
         row.get("rel_at"),
         row.get("meta_count"),
         row.get("meta_at"),
+        row.get("series_count"),
+        row.get("series_newest"),
         anibridge::tvdb_placements_if_loaded(0).await.is_some(),
     ))
+}
+
+/// The library's series by their titles, years aside ([`undated_names`]).
+/// Read once for a batch of franchises, and not at all when each is cached.
+#[derive(Default)]
+struct Library(OnceCell<HashMap<String, Vec<GraphNode>>>);
+
+impl Library {
+    /// The library series that carry one of `detail`'s titles, itself aside
+    /// (its MAL-fallback row too, when the library holds it twice).
+    /// AniList need not link two shows of one name, and a release of the
+    /// bare name is either's when both are in the library.
+    async fn namesakes(&self, db: &SqlitePool, detail: &AnimeDetail) -> Vec<GraphNode> {
+        let by_name = self.0.get_or_init(|| library_by_name(db)).await;
+        let mut found: BTreeMap<i64, GraphNode> = BTreeMap::new();
+        for name in undated_names(&node_from_detail(detail)) {
+            for node in by_name.get(&name).into_iter().flatten() {
+                found.entry(node.id).or_insert_with(|| node.clone());
+            }
+        }
+        let own = (detail.id, detail.id_mal);
+        found.retain(|_, node| !same_relation_entry((node.id, node.mal_id), own));
+        found.into_values().collect()
+    }
+}
+
+async fn library_by_name(db: &SqlitePool) -> HashMap<String, Vec<GraphNode>> {
+    let mut by_name: HashMap<String, Vec<GraphNode>> = HashMap::new();
+    let rows = sqlx::query(
+        "SELECT anilist_id, mal_id, title_romaji, title_english, title_native, format, \
+         episodes, season_year, end_year FROM series",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    for row in rows {
+        let node = GraphNode {
+            id: row.get("anilist_id"),
+            mal_id: row.get("mal_id"),
+            title_romaji: row.get("title_romaji"),
+            title_english: row.get("title_english"),
+            title_native: row.get("title_native"),
+            format: row.get("format"),
+            episodes: row.get("episodes"),
+            season_year: row.get("season_year"),
+            end_year: row.get("end_year"),
+            ..GraphNode::default()
+        };
+        for name in undated_names(&node) {
+            by_name.entry(name).or_default().push(node.clone());
+        }
+    }
+    by_name
 }
 
 /// The franchise around `detail`, with the library row's absolute
@@ -84,7 +145,8 @@ pub async fn load_franchise(
     alternates: &[String],
 ) -> Arc<Franchise> {
     let print = fingerprint(db).await;
-    load_with_print(db, detail, offset, alternates, print.as_ref()).await
+    let library = Library::default();
+    load_with_print(db, detail, offset, alternates, &library, print.as_ref()).await
 }
 
 /// [`load_franchise`] for every library row the metadata cache holds a
@@ -129,6 +191,7 @@ pub async fn load_franchises_for_details(
         return out;
     }
     let print = fingerprint(db).await;
+    let library = Library::default();
     for row in rows {
         let Some(detail) = details.get(&row.id) else {
             continue;
@@ -138,6 +201,7 @@ pub async fn load_franchises_for_details(
             detail,
             row.cumulative_prior_episodes,
             &row.alternate_title_list(),
+            &library,
             print.as_ref(),
         )
         .await;
@@ -151,6 +215,7 @@ async fn load_with_print(
     detail: &AnimeDetail,
     offset: i32,
     alternates: &[String],
+    library: &Library,
     print: Option<&Fingerprint>,
 ) -> Arc<Franchise> {
     let key = CacheKey {
@@ -169,16 +234,25 @@ async fn load_with_print(
     {
         return franchise;
     }
-    let graph = load_graph(db, detail, offset).await;
-    // Nothing cached beyond the target (a series added before its first
-    // metadata sweep): the detail's own relations are better than none.
-    let franchise = Arc::new(if graph.nodes.len() <= 1 {
-        Franchise::from_detail(detail, alternates)
-    } else {
+    let namesakes = library.namesakes(db, detail).await;
+    let mut graph = load_graph(db, detail, offset, namesakes).await;
+    // No edge cached (a series added before its first metadata sweep): the
+    // detail's own relations are better than none.
+    if graph.edges.is_empty() {
+        let loaded = std::mem::replace(&mut graph, own_graph(detail));
+        for node in loaded.nodes {
+            let id = (node.id, node.mal_id);
+            let known = |n: &GraphNode| same_relation_entry((n.id, n.mal_id), id);
+            if !graph.nodes.iter().any(known) {
+                graph.nodes.push(node);
+            }
+        }
+    }
+    let franchise = Arc::new(
         graph
             .build(detail.id, alternates)
-            .unwrap_or_else(|| Franchise::from_detail(detail, alternates))
-    });
+            .unwrap_or_else(|| Franchise::from_detail(detail, alternates)),
+    );
     if let Some(print) = print {
         store(&mut CACHE.lock().unwrap(), key, print, franchise.clone());
     }
@@ -205,7 +279,8 @@ pub async fn load_listed_franchise(
     if missing.is_empty() {
         return franchise;
     }
-    load_graph_with(db, detail, offset, &missing)
+    let namesakes = Library::default().namesakes(db, detail).await;
+    load_graph_with(db, detail, offset, namesakes, &missing)
         .await
         .build(detail.id, alternates)
         .map_or(franchise, Arc::new)
@@ -494,9 +569,15 @@ impl GraphIndex<'_> {
     }
 }
 
-/// The graph [`load_franchise`] builds from.
-pub async fn load_graph(db: &SqlitePool, detail: &AnimeDetail, offset: i32) -> FranchiseGraph {
-    load_graph_with(db, detail, offset, &[]).await
+/// The graph [`load_franchise`] builds from. `namesakes` are entries that
+/// belong in it whether the walk reaches them or not.
+pub async fn load_graph(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    offset: i32,
+    namesakes: Vec<GraphNode>,
+) -> FranchiseGraph {
+    load_graph_with(db, detail, offset, namesakes, &[]).await
 }
 
 /// [`load_graph`] with these relations of the detail beside the cached ones.
@@ -504,6 +585,7 @@ async fn load_graph_with(
     db: &SqlitePool,
     detail: &AnimeDetail,
     offset: i32,
+    namesakes: Vec<GraphNode>,
     relations: &[&RelatedEntry],
 ) -> FranchiseGraph {
     let mut walk = Walk::new(node_from_detail(detail));
@@ -529,6 +611,9 @@ async fn load_graph_with(
         walk.step(edges.iter().map(|(edge, node)| (edge, Some(node.clone()))));
     }
     let (mut nodes, mut edges) = walk.finish();
+    for node in namesakes {
+        nodes.entry(node.id).or_insert(node);
+    }
     for rel in relations {
         nodes
             .entry(rel.id)
@@ -599,29 +684,34 @@ impl Franchise {
     /// database: no synonyms for the relatives, no TVDB rows, no walk past
     /// one hop.
     pub fn from_detail(detail: &AnimeDetail, alternates: &[String]) -> Franchise {
-        let mut nodes = vec![node_from_detail(detail)];
-        let mut edges = Vec::new();
-        for rel in listed_entries(detail) {
-            if !nodes.iter().any(|n| n.id == rel.id) {
-                nodes.push(node_from_related(rel));
-            }
-            edges.push(edge_to(detail, rel));
+        own_graph(detail)
+            .build(detail.id, alternates)
+            .expect("the target is the first node")
+    }
+}
+
+/// The graph of [`Franchise::from_detail`].
+fn own_graph(detail: &AnimeDetail) -> FranchiseGraph {
+    let mut nodes = vec![node_from_detail(detail)];
+    let mut edges = Vec::new();
+    for rel in listed_entries(detail) {
+        if !nodes.iter().any(|n| n.id == rel.id) {
+            nodes.push(node_from_related(rel));
         }
-        let offsets = anime_relations::offset_for(detail.id, detail.id_mal)
-            .map(|o| OffsetRow {
-                id: detail.id,
-                episodes: o.episodes,
-            })
-            .into_iter()
-            .collect();
-        FranchiseGraph {
-            nodes,
-            edges,
-            tvdb: Vec::new(),
-            offsets,
-        }
-        .build(detail.id, alternates)
-        .expect("the target is the first node")
+        edges.push(edge_to(detail, rel));
+    }
+    let offsets = anime_relations::offset_for(detail.id, detail.id_mal)
+        .map(|o| OffsetRow {
+            id: detail.id,
+            episodes: o.episodes,
+        })
+        .into_iter()
+        .collect();
+    FranchiseGraph {
+        nodes,
+        edges,
+        tvdb: Vec::new(),
+        offsets,
     }
 }
 
@@ -947,7 +1037,7 @@ mod tests {
         );
         cache(&db, &season).await;
         cache(&db, &part_2).await;
-        let franchise = load_graph(&db, &season, 0)
+        let franchise = load_graph(&db, &season, 0, Vec::new())
             .await
             .build(146065, &[])
             .unwrap();
@@ -991,7 +1081,7 @@ mod tests {
         }
         // From the third season, the prequels come through the reverse
         // edges the cache writes.
-        let graph = load_graph(&db, &s3, 0).await;
+        let graph = load_graph(&db, &s3, 0, Vec::new()).await;
         let mut ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, 2, 3, 10, 12, 13]);
@@ -1053,12 +1143,55 @@ mod tests {
             .await
             .unwrap();
         }
-        let graph = load_graph(&db, &details[1], 0).await;
+        let graph = load_graph(&db, &details[1], 0, Vec::new()).await;
         let mut ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, 2, 3, 4]);
         let franchise = graph.build(2, &[]).unwrap();
         assert!(!franchise.entry(3).unwrap().on_chain);
+    }
+
+    /// AniList links the 2023 Pocket Monsters to nothing the walk takes. With
+    /// a row of its name in the library it is an entry all the same, and one
+    /// added after the franchise was cached is not missed.
+    #[tokio::test]
+    async fn a_library_series_of_the_same_name_is_an_entry_with_no_edge() {
+        let db = test_pool().await;
+        let s1 = detail(1, "Show", "TV", 276, &[], &[(2, "SEQUEL", "TV", 12)]);
+        let ids = |franchise: &Arc<Franchise>| -> Vec<i64> {
+            let mut ids: Vec<i64> = franchise.entries().iter().map(|e| e.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let add = async |id: i64, title: &str| {
+            sqlx::query(
+                "INSERT INTO series (anilist_id, title, title_romaji, folder_name, format, \
+                 season_year) VALUES (?1, ?2, ?2, ?2, 'TV', 2023)",
+            )
+            .bind(id)
+            .bind(title)
+            .execute(&db)
+            .await
+            .unwrap();
+        };
+        add(1, "Show").await;
+        add(8, "Show Time (2023)").await;
+        // Before the first sweep the relations are the detail's own.
+        assert_eq!(ids(&load_franchise(&db, &s1, 0, &[]).await), [1, 2]);
+        add(9, "Show (2023)").await;
+        let franchise = load_franchise(&db, &s1, 0, &[]).await;
+        assert_eq!(ids(&franchise), [1, 2, 9]);
+        assert!(!franchise.entry(9).unwrap().on_chain);
+        cache(&db, &s1).await;
+        assert_eq!(ids(&load_franchise(&db, &s1, 0, &[]).await), [1, 2, 9]);
+        // One anime under both its ids is no namesake of itself.
+        let mut twin = detail(-90, "Show (2023)", "TV", 12, &[], &[]);
+        twin.id_mal = Some(90);
+        sqlx::query("UPDATE series SET mal_id = 90 WHERE anilist_id = 9")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(ids(&load_franchise(&db, &twin, 0, &[]).await), [-90, 1]);
     }
 
     /// An entry the chain reaches after a side edge did is walked as the
@@ -1079,7 +1212,7 @@ mod tests {
         for d in [&s1, &s2, &s3] {
             cache(&db, d).await;
         }
-        let graph = load_graph(&db, &s1, 0).await;
+        let graph = load_graph(&db, &s1, 0, Vec::new()).await;
         let mut ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, 2, 3, 4]);
@@ -1207,8 +1340,8 @@ mod tests {
                 &[],
             ))
         };
-        let a: Fingerprint = (1, "a".into(), 1, "a".into(), true);
-        let b: Fingerprint = (2, "b".into(), 2, "b".into(), true);
+        let a: Fingerprint = (1, "a".into(), 1, "a".into(), 1, 1, true);
+        let b: Fingerprint = (2, "b".into(), 2, "b".into(), 1, 1, true);
         let mut cache = LoadCache::new();
         store(&mut cache, key(1), &a, franchise(1));
         store(&mut cache, key(2), &a, franchise(2));
@@ -1244,7 +1377,7 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
-        let graph = load_graph(&db, &s1, 0).await;
+        let graph = load_graph(&db, &s1, 0, Vec::new()).await;
         let mut ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, 2]);
