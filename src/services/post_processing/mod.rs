@@ -3367,11 +3367,14 @@ async fn import_torrent(
                         != crate::services::grab_commit::ListNumbering::TitlesOwn;
             let Some(span) = parsed.or(fallback) else {
                 // An extra: not the import's to place, so not left behind
-                // (but see `own_unread` after the loop). Beside a film or
-                // special something has to call it one: the next film's
-                // file has no number either.
+                // (but see `own_unread` after the loop). Two kinds of file
+                // are one only when a folder or label says so. Beside a
+                // film or special the next film's has no number either, and
+                // a half episode (`S02E08.5`) is often a special.
+                let maybe_wanted = for_one_entry
+                    || crate::services::release_title::parse(filename_only).half_episode;
                 let a_stranger = files_from_walk && !claims_by_name(*file_idx, None);
-                if !for_one_entry || a_stranger || film::is_an_extra(file, &series_anchors) {
+                if !maybe_wanted || a_stranger || film::is_an_extra(file, &series_anchors) {
                     settled.insert(*file_idx);
                     if target_series_id == grab.series_id {
                         own_unread.push(*file_idx);

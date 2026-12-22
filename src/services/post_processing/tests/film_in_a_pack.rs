@@ -4,15 +4,18 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::models::{episode_tags, grabbed_torrents, metadata_cache, series};
 use crate::services::anilist::RelatedEntry;
+use crate::services::download_client::DownloadClient;
 
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{
-    OLD_BODY, cache_detail, grab_state, run_recording_deletes, seed_imported_grab,
+    OLD_BODY, ScriptedClient, cache_detail, grab_state, run_recording_deletes, seed_imported_grab,
+    seeding,
 };
-use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason};
+use super::run_once::{ImportFixture, install_pool, seed_import_fixture, state_and_reason};
 
 const PACK: &str = "[Sokudo] Jujutsu Kaisen S1+0 Movie [1080p BD AV1][dual audio]";
 const FILM_FILE: &str = "[Sokudo] Jujutsu Kaisen 0 [1080p BD AV1][multi audio].mkv";
@@ -1152,32 +1155,44 @@ async fn removes_what_it_imports(fx: &ImportFixture) {
         .unwrap();
 }
 
-/// `[neoHEVC] Tamayura: More Aggressive [Season 2 + OVA]` (nyaa 1258676)
-/// grabbed for the special (AniList 20579), whose file is numbered
-/// `S02E08.5`. The series' episodes land, nothing can say the special is
-/// that file, and the download that holds its only copy stays.
-#[tokio::test]
-async fn a_picked_special_that_cant_be_read_is_not_deleted_with_the_pack() {
-    const RELEASE: &str =
-        "[neoHEVC] Tamayura: More Aggressive [Season 2 + OVA] [BD 1080p x265 HEVC AAC]";
+/// nyaa 1258676: the series (AniList 15731) and its special (20579), whose
+/// file is numbered `S02E08.5`.
+const TAMAYURA: &str =
+    "[neoHEVC] Tamayura: More Aggressive [Season 2 + OVA] [BD 1080p x265 HEVC AAC]";
+const TAMAYURA_SPECIAL: &str =
+    "Tamayura: More Aggressive - Ichinichi dake no Shuugakuryokou, Nanode";
+
+/// The pack's files, the special's first.
+fn tamayura_files() -> Vec<String> {
     const ROOT: &str = "[neoHEVC] Tamayura More Aggressive [Season 2] [BD 1080p x265 HEVC AAC]";
-    const SPECIAL: &str = "Tamayura: More Aggressive - Ichinichi dake no Shuugakuryokou, Nanode";
-    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let _mappings =
-        placed_on_tvdb(&[(15731, 195571, 2, Some(0)), (20579, 195571, 0, Some(5))]).await;
     let mut files = vec![format!(
         "{ROOT}/OVA - Episode 8.5/Tamayura More Aggressive - S02E08.5.mkv"
     )];
     files.extend((1..=12).map(|n| format!("{ROOT}/Tamayura More Aggressive - S02E{n:02}.mkv")));
+    files
+}
+
+async fn tamayura_on_tvdb() -> tokio::sync::MutexGuard<'static, ()> {
+    placed_on_tvdb(&[(15731, 195571, 2, Some(0)), (20579, 195571, 0, Some(5))]).await
+}
+
+/// The pack grabbed for the special. The series' episodes land, nothing can
+/// say the special is that file, and the download that holds its only copy
+/// stays.
+#[tokio::test]
+async fn a_picked_special_that_cant_be_read_is_not_deleted_with_the_pack() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = tamayura_on_tvdb().await;
+    let files = tamayura_files();
     let files = names(&files);
-    let fx = seed_import_fixture("tamayura", RELEASE, &[1], true, &files).await;
+    let fx = seed_import_fixture("tamayura", TAMAYURA, &[1], true, &files).await;
     let mut season = relation(15731, "Tamayura: More Aggressive", "", "TV", "PARENT");
     season.episodes = Some(12);
     become_entry(
         &fx,
         fx.series_id,
         20579,
-        (SPECIAL, SPECIAL),
+        (TAMAYURA_SPECIAL, TAMAYURA_SPECIAL),
         "OVA",
         1,
         2014,
@@ -1193,7 +1208,7 @@ async fn a_picked_special_that_cant_be_read_is_not_deleted_with_the_pack() {
     landed.sort();
     assert_eq!(landed, files[1..]);
     assert_eq!(
-        videos_in(&fx, &SPECIAL.replace(':', "")),
+        videos_in(&fx, &TAMAYURA_SPECIAL.replace(':', "")),
         Vec::<String>::new()
     );
     assert!(fx.source_dir.join(files[0]).is_file());
@@ -1296,4 +1311,132 @@ async fn a_pack_that_fills_only_the_series_it_brings_along_is_kept() {
     let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
     assert_eq!(mode.as_deref(), Some("partial"));
     assert_eq!(deleted, Vec::<String>::new());
+}
+
+/// The same pack grabbed for the series, with the special in the library.
+/// The twelve episodes land, `S02E08.5` is none of them, and the download
+/// that holds its only copy stays.
+#[tokio::test]
+async fn a_season_packs_half_episode_is_not_deleted_with_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = tamayura_on_tvdb().await;
+    let files = tamayura_files();
+    let files = names(&files);
+    let episodes: Vec<i32> = (1..=12).collect();
+    let fx = seed_import_fixture("tamayuratv", TAMAYURA, &episodes, true, &files).await;
+    become_entry(
+        &fx,
+        fx.series_id,
+        15731,
+        ("Tamayura: More Aggressive", "Tamayura: More Aggressive"),
+        "TV",
+        12,
+        2013,
+        vec![relation(20579, TAMAYURA_SPECIAL, "", "OVA", "SIDE_STORY")],
+    )
+    .await;
+    let special = crate::test_support::seed_series(&fx.db, 20579, TAMAYURA_SPECIAL).await;
+    sqlx::query("UPDATE series SET format = 'OVA', episodes = 1 WHERE id = ?")
+        .bind(special)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &files);
+    removes_what_it_imports(&fx).await;
+
+    let deleted = import(&fx, "tamayuratv", &files).await;
+
+    let mut landed = videos_in(&fx, "Tamayura More Aggressive");
+    landed.sort();
+    assert_eq!(landed, files[1..]);
+    assert!(fx.source_dir.join(files[0]).is_file());
+    assert_eq!(deleted, Vec::<String>::new());
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_eq!(mode.as_deref(), Some("partial"));
+}
+
+/// Of what a season pack holds beside its episodes, only a half episode
+/// nothing calls an extra keeps the download.
+#[tokio::test]
+async fn a_season_packs_extras_do_not_keep_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, beside, is_kept) in [
+        ("halfplain", "[Group] Show Title - 02.5 [1080p].mkv", true),
+        (
+            "halffolder",
+            "Extras/[Group] Show Title - 02.5 [1080p].mkv",
+            false,
+        ),
+        (
+            "halflabel",
+            "[Group] Show Title - 02.5 Preview [1080p].mkv",
+            false,
+        ),
+        (
+            "nonumber",
+            "[Group] Show Title - Staff Talk [1080p].mkv",
+            false,
+        ),
+    ] {
+        let files = [
+            "[Group] Show Title - 01 [1080p].mkv",
+            "[Group] Show Title - 02 [1080p].mkv",
+            "[Group] Show Title - 03 [1080p].mkv",
+            beside,
+        ];
+        let release = "[Group] Show Title - 01 ~ 03 [1080p]";
+        let fx = seed_import_fixture(hash, release, &[1, 2, 3], true, &files).await;
+        write_sources(&fx, &files);
+        removes_what_it_imports(&fx).await;
+
+        let deleted = import(&fx, hash, &files).await;
+
+        assert_eq!(videos_in(&fx, "Show Title").len(), 3, "{hash}");
+        assert!(fx.source_dir.join(beside).is_file(), "{hash}");
+        let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+        let expected = if is_kept { "partial" } else { "move" };
+        assert_eq!(mode.as_deref(), Some(expected), "{hash}");
+        assert_eq!(deleted.is_empty(), is_kept, "{hash}: {deleted:?}");
+    }
+}
+
+/// A half episode beside the one episode a grab is for is the download's
+/// own, except in a usenet folder every job shares, where it is another
+/// job's unless the grab is a pack.
+#[tokio::test]
+async fn a_half_episode_of_another_usenet_job_does_not_keep_this_one() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["Show Title - 05.mkv", "Show Title - 05.5.mkv"];
+    for (hash, protocol, is_batch, is_kept) in [
+        ("halfbeside", "torrent", false, true),
+        ("SABnzbd_nzo_halfsingle", "usenet", false, false),
+        ("SABnzbd_nzo_halfpack", "usenet", true, true),
+    ] {
+        let fx = seed_import_fixture(hash, "Show Title - 05", &[5], is_batch, &files).await;
+        write_sources(&fx, &files);
+        removes_what_it_imports(&fx).await;
+        let mut client = ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]);
+        if protocol == "usenet" {
+            client.protocol = "usenet";
+        } else {
+            client = client.with_files(hash, &files);
+        }
+        let client = Arc::new(client);
+        install_pool(
+            &fx.state,
+            vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+        )
+        .await;
+        no_provider_answers();
+
+        crate::services::post_processing::run_once(&fx.state).await;
+
+        assert_eq!(videos_in(&fx, "Show Title"), [files[0]], "{hash}");
+        assert!(fx.source_dir.join(files[1]).is_file(), "{hash}");
+        let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+        let expected = if is_kept { "partial" } else { "move" };
+        assert_eq!(mode.as_deref(), Some(expected), "{hash}");
+        assert_eq!(client.deleted().is_empty(), is_kept, "{hash}");
+    }
 }
