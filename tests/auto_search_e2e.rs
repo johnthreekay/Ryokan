@@ -7929,6 +7929,74 @@ async fn a_sequel_named_only_by_a_note_replaces_no_first_season_episode() {
     unset_nyaa_base();
 }
 
+#[tokio::test]
+async fn a_2160p_release_ranked_first_does_not_hide_the_upgrade_behind_it() {
+    // [GroupA] is the preferred group, so its 2160p release scores best. Neither
+    // the series search nor the sweep takes it over the 720p file, and both
+    // go on to the BluRay the cutoff asks for.
+    const UHD: &str = "[GroupA] Ceiling Show - 02 [WEB-DL 2160p].mkv";
+    const BD: &str = "[GroupB] Ceiling Show - 02 [BD 1080p].mkv";
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[(UHD, 0x8831), (BD, 0x8832)]).await;
+    let cfg = Config {
+        preferred_groups: "GroupA".into(),
+        ..default_config()
+    };
+    let bd_hash = format!("{:040x}", 0x8832);
+
+    let (state, series_id, client, _root) =
+        series_on_disk(9882, "Ceiling Show", &[(2, "(720p) [WEB]")], cfg.clone()).await;
+    let detail = detail_for(9882, "Ceiling Show");
+    let saved = ryokan::models::config::get_config(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let (ranked, _) = ryokan::services::auto_search::find_ranked_for_target_with_diag(
+        &state.db,
+        &detail,
+        &saved,
+        &SearchTarget::Episode(2),
+        true,
+        true,
+        &[],
+        &state.indexers,
+        None,
+        Asked::Automatically,
+    )
+    .await;
+    assert_eq!(ranked[0].title, UHD, "the case under test: {ranked:?}");
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(
+        summary.upgrades_grabbed,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls()[0].1, bd_hash);
+
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM episode_quality_tags")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 2, true)
+        .await
+        .unwrap();
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [BD],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
 /// A second library series under the same media root, with `files` as
 /// in [`series_on_disk`].
 async fn add_series_on_disk(
@@ -9046,4 +9114,113 @@ async fn an_automatic_search_for_a_one_episode_entry_leaves_the_next_entrys_epis
         assert_eq!(best.map(|b| b.title).as_deref(), taken);
         unset_nyaa_base();
     }
+}
+
+/// Three 2160p web files Ryokan chose, in a show that ended years ago and
+/// whose cutoff is BluRay 1080p, monitored so a series search looks at them.
+async fn series_with_2160p_files(
+    anilist_id: i64,
+    cfg: Config,
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let (state, series_id, client, root) = series_on_disk(
+        anilist_id,
+        "Ceiling Show",
+        &[
+            (1, "(2160p) [WEB]"),
+            (2, "(2160p) [WEB]"),
+            (3, "(2160p) [WEB]"),
+        ],
+        cfg,
+    )
+    .await;
+    sqlx::query("UPDATE series SET status = 'FINISHED', season_year = 2020, end_year = 2020")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    for ep in 1..=3 {
+        let title = format!("[GroupU] Ceiling Show - {ep:02} [WEB-DL 2160p]");
+        let quality = ryokan::services::source::classify_release_sync(&title, None);
+        ryokan::models::episode_tags::record_grab(
+            &state.db, series_id, ep, &quality, &title, "GroupU", 13, false,
+        )
+        .await
+        .unwrap();
+        ryokan::models::episode_tags::mark_completed(&state.db, series_id, &[ep])
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO grabbed_torrents \
+             (hash, torrent_name, series_id, episode_numbers, automatic, state) \
+             VALUES (?, ?, ?, ?, 1, 'imported')",
+        )
+        .bind(format!("{:040x}", 0x7000 + i64::from(ep)))
+        .bind(&title)
+        .bind(series_id)
+        .bind(format!("[{ep}]"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, ep, true)
+            .await
+            .unwrap();
+    }
+    (state, series_id, client, root)
+}
+
+#[tokio::test]
+async fn only_a_release_that_says_bluray_replaces_2160p_files_ryokan_chose() {
+    // The untagged pack reads as BluRay for the show's age alone. Neither the
+    // sweep nor the series search takes it, and ranked first, as the
+    // preferred group's, neither it nor a web release hides the BluRay behind.
+    const UNTAGGED: (&str, u64) = ("[GroupA] Ceiling Show - 01-03 [1080p AV1]", 0x8861);
+    const BD: (&str, u64) = ("[GroupB] Ceiling Show - 01-03 [BD 1080p AV1]", 0x8862);
+    const WEB_02: (&str, u64) = ("[GroupA] Ceiling Show - 02 [WEB-DL 1080p]", 0x8863);
+    const BD_02: (&str, u64) = ("[GroupB] Ceiling Show - 02 [BD 1080p AV1]", 0x8864);
+    let _gate = ENV_LOCK.lock().await;
+    let cfg = Config {
+        preferred_groups: "GroupA".into(),
+        ..default_config()
+    };
+    for (n, (offered, taken)) in [
+        (vec![UNTAGGED], None),
+        (vec![BD], Some(BD)),
+        (vec![UNTAGGED, BD], Some(BD)),
+        (vec![WEB_02, BD_02], Some(BD_02)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _nyaa = nyaa_listing(&offered).await;
+        let expected: Vec<String> = taken.iter().map(|(_, n)| format!("{n:040x}")).collect();
+        let hashes = |client: &AutoSearchRecordingClient| -> Vec<String> {
+            client.add_calls().into_iter().map(|c| c.1).collect()
+        };
+        let id = 9950 + 2 * n as i64;
+
+        let (state, _, client, _root) = series_with_2160p_files(id, cfg.clone()).await;
+        ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        assert_eq!(
+            hashes(&client),
+            expected,
+            "sweep of {offered:?}\n{}",
+            dump_logs(&state.db).await
+        );
+
+        let (state, series_id, client, _root) = series_with_2160p_files(id + 1, cfg.clone()).await;
+        let report = search_series(&state, series_id).await;
+        assert_eq!(
+            hashes(&client),
+            expected,
+            "series search of {offered:?}: {report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
 }

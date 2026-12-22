@@ -3573,6 +3573,7 @@ fn episode_is_upgradeable(
         age_days: existing
             .modified_secs
             .map(|m| (gate.now_secs - m).max(0) / 86_400),
+        picked_by_ryokan: tag.is_some_and(|t| t.picked_by_ryokan),
     };
     let candidate = source::UpgradeCandidate {
         classification: incoming,

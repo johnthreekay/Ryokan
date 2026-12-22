@@ -998,6 +998,110 @@ async fn a_dub_does_not_replace_a_subbed_file_as_an_upgrade() {
     );
 }
 
+// ── A resolution nobody asked for ────────────────────────────────────
+
+/// iQIYI's 4K stream, which Doomdos posts beside each 1080p episode.
+const COUNCIL_2160P: &str = "[Doomdos] - Seitokai ni mo Ana wa Aru! - S01E09 [2160p IQ WEB-DL] [Even the Student Council Has Its Holes!]";
+const COUNCIL_WEB: &str = "[GroupA] Seitokai ni mo Ana wa Aru! - 09 (1080p)";
+const COUNCIL_BD: &str = "[GroupB] Seitokai ni mo Ana wa Aru! - 09 (BD 1080p)";
+
+/// Seitokai ni mo Ana wa Aru! under the default settings (1080p preferred,
+/// cutoff BluRay 1080p), after a sync that took `first` for episode 9 and an
+/// import that landed it.
+async fn council_rig(media_root: &std::path::Path, first: &str) -> Rig {
+    let rig = Rig::with_config(config::Config {
+        rss_enabled: false,
+        media_root: media_root.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .await;
+    rig.series(9242, "Seitokai ni mo Ana wa Aru!", 12, "RELEASING")
+        .await;
+    rig.serve(&[item(first, &hash(0xc0))]).await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xc0)],
+        "{:#?}",
+        rig.decisions().await
+    );
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series")
+        .fetch_one(&rig.db)
+        .await
+        .unwrap();
+    let folder = media_root.join(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Seitokai ni mo Ana wa Aru! - S01E09.mkv"), b"x").unwrap();
+    for sql in [
+        "UPDATE grabbed_torrents SET state = 'imported'",
+        "UPDATE episode_quality_tags SET state = 'completed'",
+    ] {
+        sqlx::query(sql).execute(&rig.db).await.unwrap();
+    }
+    rig
+}
+
+#[tokio::test]
+async fn a_2160p_web_release_does_not_replace_a_1080p_episode_on_its_way_to_the_bluray() {
+    let media_root = tempfile::tempdir().unwrap();
+    let rig = council_rig(media_root.path(), COUNCIL_WEB).await;
+    rig.serve(&[item(COUNCIL_2160P, &hash(0xc1))]).await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), vec![hash(0xc0)], "{decisions:#?}");
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("above the cutoff and preferred resolution")),
+        "{decisions:#?}"
+    );
+    rig.serve(&[item(COUNCIL_BD, &hash(0xc2))]).await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0xc0), hash(0xc2)]);
+
+    // With 2160p preferred it is what the user asked for.
+    let media_root = tempfile::tempdir().unwrap();
+    let rig = council_rig(media_root.path(), COUNCIL_WEB).await;
+    let mut cfg = config::get_config(&rig.db).await.unwrap().unwrap();
+    cfg.preferred_resolution = "2160".into();
+    config::save_config(&rig.db, &cfg).await.unwrap();
+    rig.serve(&[item(COUNCIL_2160P, &hash(0xc1))]).await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0xc0), hash(0xc1)]);
+}
+
+#[tokio::test]
+async fn the_bluray_replaces_a_2160p_episode_only_when_ryokan_chose_that() {
+    // The 2160p release was all there was for the missing episode.
+    for by_hand in [false, true] {
+        let media_root = tempfile::tempdir().unwrap();
+        let rig = council_rig(media_root.path(), COUNCIL_2160P).await;
+        if by_hand {
+            sqlx::query("UPDATE grabbed_torrents SET automatic = 0")
+                .execute(&rig.db)
+                .await
+                .unwrap();
+        }
+        rig.serve(&[item(COUNCIL_WEB, &hash(0xc1))]).await;
+        rig.sync().await;
+        assert_eq!(rig.client.added(), vec![hash(0xc0)], "by hand: {by_hand}");
+
+        rig.serve(&[item(COUNCIL_BD, &hash(0xc2))]).await;
+        rig.sync().await;
+        let want = if by_hand {
+            vec![hash(0xc0)]
+        } else {
+            vec![hash(0xc0), hash(0xc2)]
+        };
+        assert_eq!(
+            rig.client.added(),
+            want,
+            "by hand: {by_hand}\n{:#?}",
+            rig.decisions().await
+        );
+    }
+}
+
 // ── Hashes and Usenet ────────────────────────────────────────────────
 
 /// A feed item whose only download is `url` (no hash, no magnet).

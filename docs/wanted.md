@@ -45,7 +45,7 @@ On AniList, each new season is a separate entry linked to the previous one as it
 
 ## Quality Cutoff Unmet
 
-This page lists episodes you have at a quality below your cutoff (Settings → Quality & Releases), along with the quality of the current file. Only series that allow upgrades show up here. The daily upgrade search works through the same list.
+This page lists episodes you have at a quality below your cutoff (Settings → Quality & Releases), along with the quality of the current file. A 2160p WEB file can be on it too, when your cutoff is a 1080p BluRay and Ryokan picked that file itself. Only series that allow upgrades show up here. The daily upgrade search works through the same list.
 
 ## Searching
 
@@ -78,4 +78,4 @@ Ryokan doesn't search for missing episodes on a schedule. RSS picks up new episo
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-22.*

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::models::episode_tags::EpisodeQualityTag;
 use crate::services::anilist::AnimeDetail;
 use crate::services::media;
-use crate::services::source::{self, ClassificationResult, Resolution, Source};
+use crate::services::source::{ClassificationResult, Resolution, Source, UpgradePolicy};
 
 use super::resolve_existing_classification;
 
@@ -114,27 +114,17 @@ pub fn searchable_episodes(
         .collect()
 }
 
-/// Candidate episodes on disk below the quality cutoff. Each file's quality
+/// Candidate episodes on disk below the quality cutoff
+/// (`UpgradePolicy::below_cutoff`). Each file's quality
 /// comes from `resolve_existing_classification` (the tag row's structured
 /// columns, else its release title, else the file name).
 pub fn build_upgrade_targets(
     disk_files: &[media::EpisodeFile],
     candidate_episodes: &[i32],
-    cutoff_source: Source,
-    cutoff_resolution: Resolution,
-    cutoff_is_remux: bool,
-    cutoff_is_bdmv: bool,
+    policy: &UpgradePolicy,
     quality_tags: &HashMap<i32, EpisodeQualityTag>,
 ) -> Vec<(SearchTarget, ClassificationResult)> {
     let candidates: HashSet<i32> = candidate_episodes.iter().copied().collect();
-    let cutoff = source::cutoff_classification(
-        cutoff_source,
-        cutoff_resolution,
-        cutoff_is_remux,
-        cutoff_is_bdmv,
-    );
-    let cutoff_rank = cutoff.rank();
-
     let mut targets = Vec::new();
     for file in disk_files {
         if !candidates.contains(&file.episode_number) {
@@ -167,7 +157,10 @@ pub fn build_upgrade_targets(
         if existing.source == Source::Unknown && existing.resolution == Resolution::Unknown {
             continue;
         }
-        if existing.rank() < cutoff_rank {
+        let picked_by_ryokan = quality_tags
+            .get(&file.episode_number)
+            .is_some_and(|t| t.picked_by_ryokan);
+        if policy.below_cutoff(&existing, picked_by_ryokan) {
             targets.push((SearchTarget::Episode(file.episode_number), existing));
         }
     }

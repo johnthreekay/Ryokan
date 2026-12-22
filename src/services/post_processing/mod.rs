@@ -1528,6 +1528,9 @@ async fn automatic_replacement_refusal(
         ),
     };
 
+    let picked = grabbed_torrents::titles_picked_by_ryokan(&state.db, Some(ctx.series.id))
+        .await
+        .unwrap_or_default();
     for (path, span) in existing {
         let file_name = path
             .file_name()
@@ -1610,6 +1613,7 @@ async fn automatic_replacement_refusal(
                 )
             }),
             age_days: None,
+            picked_by_ryokan: picked.contains(&(ctx.series.id, title.clone())),
         };
         if let Err(rejection) = source::judge_upgrade(&policy, &on_disk, &candidate, false) {
             return Some(rejection);

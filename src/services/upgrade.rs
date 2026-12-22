@@ -4,7 +4,7 @@ use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, metadata_cache, series};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
-use crate::services::source::{self, ClassificationResult, Resolution};
+use crate::services::source::{self, ClassificationResult};
 use crate::services::{auto_search, logger, media, own_season};
 
 static UPGRADE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
@@ -158,6 +158,7 @@ pub fn judge_release_for_episode(
             )
         }),
         age_days: None,
+        picked_by_ryokan: tag.is_some_and(|t| t.picked_by_ryokan),
     };
     let candidate = source::UpgradeCandidate {
         classification: incoming_classification,
@@ -455,11 +456,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
-    let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
-        source::parse_cutoff_source(&cfg.cutoff_source);
-    let cutoff_resolution = Resolution::from_str(&cfg.cutoff_resolution);
-    // The full upgrade decision for each candidate. The quality cutoff
-    // above picks the targets.
+    // Its quality cutoff picks the targets, and it judges each candidate.
     let policy = source::UpgradePolicy::from_config(&cfg);
     if !policy.has_quality_cutoff() {
         return Ok(UpgradeSummary {
@@ -627,15 +624,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             .filter(|ep| !downloading.contains(ep))
             .collect();
 
-        let upgrade_targets = auto_search::build_upgrade_targets(
-            &files.own,
-            &on_disk_eps,
-            cutoff_source,
-            cutoff_resolution,
-            cutoff_is_remux,
-            cutoff_is_bdmv,
-            &quality_tags,
-        );
+        let upgrade_targets =
+            auto_search::build_upgrade_targets(&files.own, &on_disk_eps, &policy, &quality_tags);
         // Targets are quality-only, as in Sonarr: a file at the quality
         // cutoff but under the Custom Format cutoff is reached through RSS.
         // Sweeping it would burn a daily search that can never succeed.
@@ -772,10 +762,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 series_allows_upgrades: true,
                 private_tracker_blocked: false,
             };
-            // The best release that may be grabbed. Each check but the last
-            // ends the target. A release that covers an episode it may not
-            // replace gives way to the next, so a refused pack does not hide
-            // the single-episode release ranked behind it.
+            // The best release that may be grabbed. A release above the
+            // resolutions the settings name, one refused over a file above
+            // them, or one that covers an episode it may not replace gives way
+            // to the next, so it does not hide the release ranked behind it.
+            // The other checks end the target.
             let mut picked = None;
             for result in ranked {
                 if let auto_search::SearchTarget::Episode(n) = &target
@@ -864,6 +855,15 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                                 &result.title,
                             )
                             .await;
+                            // One past the resolution ceiling says nothing
+                            // about the releases ranked behind it. Over a file
+                            // past it, only a release known to reach the cutoff
+                            // is taken, wherever that one ranks.
+                            if policy.past_ceiling(&incoming_classification)
+                                || policy.past_ceiling(existing_classification)
+                            {
+                                continue;
+                            }
                             break;
                         }
                     }

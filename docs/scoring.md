@@ -73,6 +73,8 @@ Ryokan replaces an episode you already have when a release is better in one of t
 
 **Quality.** A higher source or resolution, while the file is below your cutoff. Once the file meets the cutoff, quality alone won't replace it. WEB-DL and WEBRip releases of the same resolution count as the same quality.
 
+An upgrade never goes above your cutoff resolution, or your preferred resolution if that's higher. With both at 1080p, a 2160p release doesn't replace your file. Ryokan can still grab a 2160p release for an episode you don't have. If your cutoff is BluRay and that release was a WEB one, a 1080p BluRay replaces it later. A release that doesn't say where it's from isn't enough for that, even if it's a pack of an older show. A 2160p release you picked yourself stays.
+
 **Revision.** A v2, PROPER or REPACK of the same release from the same group. This replaces the file even if it already meets the cutoff. Through RSS, this only happens while the file is less than a week old. A v2 from a different group is ignored.
 
 **Custom Format score.** A release of the same quality with a higher Custom Format score, until the file's score reaches **Upgrade until Custom Format score**. The new release has to score higher by at least the **Minimum Custom Format score increment**. The default cutoff of 0 turns this off for any file scoring 0 or more. This also happens only through RSS, and only for files Ryokan grabbed itself.

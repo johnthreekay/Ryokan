@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use sqlx::{Row, SqlitePool};
 
 #[derive(Debug, Clone)]
@@ -1186,6 +1188,31 @@ pub async fn list_narrowing_owed(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>,
     .fetch_all(db)
     .await?;
     Ok(rows.iter().map(row_to_grab).collect())
+}
+
+/// The releases of `series_id` (of every series for `None`) whose imported
+/// grabs were all Ryokan's own choice ([`is_automatic`]), as (series id,
+/// release title). A title a person ever picked is not among them.
+pub async fn titles_picked_by_ryokan(
+    db: &SqlitePool,
+    series_id: Option<i64>,
+) -> Result<HashSet<(i64, String)>, sqlx::Error> {
+    let which = match series_id {
+        Some(_) => "series_id = ?1",
+        None => "?1 IS NULL AND series_id IS NOT NULL",
+    };
+    // `+state` keeps SQLite off the state index, which holds every import.
+    let sql = format!(
+        "SELECT series_id, torrent_name FROM grabbed_torrents \
+         WHERE {which} AND +state = 'imported' \
+         GROUP BY series_id, torrent_name \
+         HAVING MIN(COALESCE(automatic, 0)) = 1"
+    );
+    let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(series_id)
+        .fetch_all(db)
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Whether the grab imports only the files its routes name

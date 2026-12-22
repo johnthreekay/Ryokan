@@ -15,7 +15,7 @@
 //! disk can change before the download finishes. A release a person picked
 //! is not judged.
 
-use super::{ClassificationResult, Resolution, Source};
+use super::{ClassificationResult, Origin, Resolution, Source, SourceEvidence};
 use crate::models::config::Config;
 use crate::services::media::ReleaseRevision;
 
@@ -68,6 +68,10 @@ pub struct UpgradePolicy {
     /// Quality cutoff: a file at or above this rank is only replaced by
     /// a revision or a better Custom Format score, never by quality.
     pub cutoff: ClassificationResult,
+    /// The highest resolution an upgrade may bring: the cutoff's, or the
+    /// preferred one when that is higher. `Unknown` is no limit (the cutoff
+    /// names no resolution).
+    pub resolution_ceiling: Resolution,
     pub propers: ProperPolicy,
     /// "Upgrade until Custom Format score": a file whose score reaches
     /// this is not replaced for score. Sonarr's `CutoffFormatScore`.
@@ -81,13 +85,22 @@ impl UpgradePolicy {
     pub fn from_config(cfg: &Config) -> Self {
         let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
             super::parse_cutoff_source(&cfg.cutoff_source);
+        let cutoff_resolution = Resolution::from_str(&cfg.cutoff_resolution);
+        let preferred = Resolution::from_str(&cfg.preferred_resolution);
         Self {
             cutoff: super::cutoff_classification(
                 cutoff_source,
-                Resolution::from_str(&cfg.cutoff_resolution),
+                cutoff_resolution,
                 cutoff_is_remux,
                 cutoff_is_bdmv,
             ),
+            resolution_ceiling: if cutoff_resolution != Resolution::Unknown
+                && preferred.rank() > cutoff_resolution.rank()
+            {
+                preferred
+            } else {
+                cutoff_resolution
+            },
             propers: ProperPolicy::from_str(&cfg.proper_policy),
             format_cutoff_score: cfg.custom_format_cutoff_score,
             format_increment: cfg.custom_format_upgrade_increment,
@@ -99,6 +112,53 @@ impl UpgradePolicy {
     pub fn has_quality_cutoff(&self) -> bool {
         self.cutoff.source != Source::Unknown || self.cutoff.resolution != Resolution::Unknown
     }
+
+    /// Above every resolution the settings name.
+    pub fn past_ceiling(&self, quality: &ClassificationResult) -> bool {
+        self.resolution_ceiling != Resolution::Unknown
+            && quality.resolution.rank() > self.resolution_ceiling.rank()
+    }
+
+    /// Whether the file is still to be replaced by a better quality.
+    ///
+    /// A file past the ceiling outranks the cutoff by its resolution alone,
+    /// so a 2160p web file would keep out the 1080p BluRay the cutoff asks
+    /// for. When Ryokan chose that file itself, its source decides instead.
+    /// One a person chose is theirs to keep.
+    pub fn below_cutoff(&self, file: &ClassificationResult, picked_by_ryokan: bool) -> bool {
+        if picked_by_ryokan && self.past_ceiling(file) && file.source != Source::Unknown {
+            return source_rank(file) < source_rank(&self.cutoff);
+        }
+        file.rank() < self.cutoff.rank()
+    }
+
+    /// Whether the release is known to have all the cutoff asks for, within
+    /// the ceiling.
+    fn reaches_cutoff(&self, release: &ClassificationResult) -> bool {
+        !self.past_ceiling(release)
+            && names_its_source(release)
+            && release.resolution.rank() >= self.cutoff.resolution.rank()
+            && source_rank(release) >= source_rank(&self.cutoff)
+    }
+}
+
+/// Whether the release itself says what its source is: its title, group,
+/// description or tracks. An untagged pack reads as BluRay when its show
+/// ended last year, and at import also when the series' library folder has a
+/// `Specials` folder, and is as often a web one.
+fn names_its_source(release: &ClassificationResult) -> bool {
+    let own: Vec<SourceEvidence> = release
+        .evidence
+        .iter()
+        .filter(|e| !matches!(e.origin, Origin::Temporal | Origin::Dir))
+        .cloned()
+        .collect();
+    !release.needs_review && super::aggregate(&own).source == release.source
+}
+
+/// The rank without its resolution.
+fn source_rank(quality: &ClassificationResult) -> (u8, u8) {
+    (quality.source.rank(), quality.bluray_tier())
 }
 
 /// What is on disk for the episode, as far as the tag row and the
@@ -117,6 +177,10 @@ pub struct ExistingFile<'a> {
     /// Age of the file for the RSS revision window. `None` when the
     /// caller has no file date (the manual-import preview).
     pub age_days: Option<i64>,
+    /// Ryokan chose the release the file came from
+    /// (`grabbed_torrents::titles_picked_by_ryokan`). False when a person
+    /// did, and when nothing says.
+    pub picked_by_ryokan: bool,
 }
 
 /// The release under consideration.
@@ -168,6 +232,8 @@ pub enum UpgradeRejection {
     BdmvCrossing,
     LowerQuality,
     CutoffMet,
+    /// The release is past [`UpgradePolicy::resolution_ceiling`].
+    AboveResolutionCeiling,
     RevisionUpgradesDisabled,
     RevisionGroupUnknown,
     RevisionGroupMismatch,
@@ -205,6 +271,9 @@ impl UpgradeRejection {
             }
             Self::LowerQuality => "Existing file is higher quality".to_string(),
             Self::CutoffMet => "Existing file meets the quality cutoff".to_string(),
+            Self::AboveResolutionCeiling => {
+                "Release is above the cutoff and preferred resolution".to_string()
+            }
             Self::RevisionUpgradesDisabled => "Revision upgrades are disabled".to_string(),
             Self::RevisionGroupUnknown => {
                 "Release group is unknown; a revision must come from the group that made the file"
@@ -239,11 +308,14 @@ impl std::fmt::Display for UpgradeRejection {
 ///
 /// 1. A file the classifier could not place is never replaced
 ///    automatically.
-/// 2. Higher quality: allowed while the file is below the cutoff and
-///    the candidate is not a BDMV crossing; rejected as "cutoff met"
+/// 2. Higher quality: allowed while the file is below the cutoff, the
+///    candidate is not a BDMV crossing and its resolution is not past
+///    [`UpgradePolicy::resolution_ceiling`]; rejected as "cutoff met"
 ///    otherwise, even when the Custom Format cutoff is unmet (only a
 ///    same-quality release can satisfy that one).
-/// 3. Lower quality: rejected.
+/// 3. Lower quality: rejected, except that a file past the ceiling which
+///    Ryokan chose gives way to a release known to reach the cutoff, when the
+///    file's own source does not ([`UpgradePolicy::below_cutoff`]).
 /// 4. Same quality, newer revision (with the proper policy on):
 ///    allowed when it comes from the same release group as the file,
 ///    the policy permits upgrades, and, through RSS, the file is not
@@ -269,6 +341,7 @@ pub fn judge_upgrade(
     }
     let existing_rank = existing_cls.rank();
     let candidate_rank = candidate_cls.rank();
+    let below_cutoff = policy.below_cutoff(existing_cls, existing.picked_by_ryokan);
     match candidate_rank.cmp(&existing_rank) {
         std::cmp::Ordering::Greater => {
             // The rank is higher, so the only thing `is_valid_upgrade`
@@ -276,13 +349,24 @@ pub fn judge_upgrade(
             if !super::is_valid_upgrade(existing_cls, candidate_cls) {
                 return Err(UpgradeRejection::BdmvCrossing);
             }
-            if existing_rank < policy.cutoff.rank() {
-                Ok(UpgradeKind::Quality)
-            } else {
+            if !below_cutoff {
                 Err(UpgradeRejection::CutoffMet)
+            } else if policy.past_ceiling(candidate_cls) {
+                Err(UpgradeRejection::AboveResolutionCeiling)
+            } else {
+                Ok(UpgradeKind::Quality)
             }
         }
-        std::cmp::Ordering::Less => Err(UpgradeRejection::LowerQuality),
+        std::cmp::Ordering::Less => {
+            // Below the cutoff and yet the higher rank: past the ceiling.
+            if !(below_cutoff && policy.reaches_cutoff(candidate_cls)) {
+                Err(UpgradeRejection::LowerQuality)
+            } else if candidate_cls.is_bdmv && !existing_cls.is_bdmv {
+                Err(UpgradeRejection::BdmvCrossing)
+            } else {
+                Ok(UpgradeKind::Quality)
+            }
+        }
         std::cmp::Ordering::Equal => {
             let prefer = policy.propers.prefers_revisions();
             if prefer && candidate.revision.is_newer_than(existing.revision) {
@@ -351,7 +435,7 @@ mod tests {
             is_bdmv,
             confidence: 1.0,
             needs_review: false,
-            evidence: Vec::new(),
+            evidence: vec![SourceEvidence::new(source, 0.95, Origin::Filename, "title")],
             decision_rule: DecisionRule::Empty,
         }
     }
@@ -365,6 +449,7 @@ mod tests {
 
     fn policy(cutoff: ClassificationResult) -> UpgradePolicy {
         UpgradePolicy {
+            resolution_ceiling: cutoff.resolution,
             cutoff,
             propers: ProperPolicy::PreferAndUpgrade,
             format_cutoff_score: 0,
@@ -387,6 +472,7 @@ mod tests {
             release_group: group,
             cf_score: Some(0),
             age_days: Some(1),
+            picked_by_ryokan: false,
         }
     }
 
@@ -423,6 +509,212 @@ mod tests {
             judge_upgrade(&p, &existing(&e, 1, "A"), &candidate(&c, 1, "B"), false),
             Err(UpgradeRejection::CutoffMet)
         );
+    }
+
+    fn web2160() -> ClassificationResult {
+        cls(Source::Web, Resolution::R2160p, false, false)
+    }
+
+    #[test]
+    fn a_release_above_the_cutoff_and_preferred_resolution_is_no_upgrade() {
+        // `[Doomdos] ... [2160p IQ WEB-DL]` with the default settings, over
+        // Erai-raws' WEB 1080p and over an older 720p file.
+        let default = UpgradePolicy::from_config(&Config::default());
+        assert_eq!(default.cutoff.rank(), bd1080().rank());
+        assert_eq!(default.resolution_ceiling, Resolution::R1080p);
+        let uhd_bd = cls(Source::BluRay, Resolution::R2160p, false, false);
+        for on_disk in [
+            web1080(),
+            cls(Source::Web, Resolution::R720p, false, false),
+            cls(Source::Dvd, Resolution::R480p, false, false),
+        ] {
+            for offered in [web2160(), uhd_bd.clone()] {
+                assert_eq!(
+                    judge_upgrade(
+                        &default,
+                        &existing(&on_disk, 1, "A"),
+                        &candidate(&offered, 1, "B"),
+                        true
+                    ),
+                    Err(UpgradeRejection::AboveResolutionCeiling),
+                    "{} over {}",
+                    offered.label(),
+                    on_disk.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_2160p_release_is_an_upgrade_when_the_settings_name_2160p() {
+        for (cutoff, preferred) in [("2160", "1080"), ("1080", "2160"), ("", "1080")] {
+            let p = UpgradePolicy::from_config(&Config {
+                cutoff_resolution: cutoff.into(),
+                preferred_resolution: preferred.into(),
+                ..Config::default()
+            });
+            assert!(!p.past_ceiling(&web2160()), "{cutoff} / {preferred}");
+        }
+        let p = UpgradePolicy::from_config(&Config {
+            preferred_resolution: "2160".into(),
+            ..Config::default()
+        });
+        let (e, c) = (web1080(), web2160());
+        assert_eq!(
+            judge_upgrade(&p, &existing(&e, 1, "A"), &candidate(&c, 1, "B"), true),
+            Ok(UpgradeKind::Quality)
+        );
+        // Asked for, the 2160p file is not past anything: a 1080p BluRay
+        // doesn't replace it.
+        let mut file = existing(&c, 1, "B");
+        file.picked_by_ryokan = true;
+        assert_eq!(
+            judge_upgrade(&p, &file, &candidate(&bd1080(), 1, "C"), true),
+            Err(UpgradeRejection::LowerQuality)
+        );
+    }
+
+    #[test]
+    fn the_cutoff_replaces_a_file_above_it_only_when_ryokan_chose_that_file() {
+        let p = policy(bd1080());
+        let e = web2160();
+        let bd = bd1080();
+        let remux = cls(Source::BluRay, Resolution::R1080p, true, false);
+        let mut ours = existing(&e, 1, "Doomdos");
+        ours.picked_by_ryokan = true;
+        for reaches in [&bd, &remux] {
+            assert_eq!(
+                judge_upgrade(&p, &ours, &candidate(reaches, 1, "B"), true),
+                Ok(UpgradeKind::Quality),
+                "{}",
+                reaches.label()
+            );
+        }
+        // Nothing short of the cutoff does, nor another 2160p release, nor
+        // a disc image.
+        let bd720 = cls(Source::BluRay, Resolution::R720p, false, false);
+        let bdmv = cls(Source::BluRay, Resolution::R1080p, false, true);
+        let bd2160 = cls(Source::BluRay, Resolution::R2160p, false, false);
+        for (offered, why) in [
+            (web1080(), UpgradeRejection::LowerQuality),
+            (bd720, UpgradeRejection::LowerQuality),
+            (bdmv, UpgradeRejection::BdmvCrossing),
+            (bd2160, UpgradeRejection::AboveResolutionCeiling),
+        ] {
+            assert_eq!(
+                judge_upgrade(&p, &ours, &candidate(&offered, 1, "B"), true),
+                Err(why),
+                "{}",
+                offered.label()
+            );
+        }
+        // A person's 2160p file stays, and so does one of unknown origin.
+        assert_eq!(
+            judge_upgrade(
+                &p,
+                &existing(&e, 1, "Doomdos"),
+                &candidate(&bd, 1, "B"),
+                true
+            ),
+            Err(UpgradeRejection::LowerQuality)
+        );
+        // Once the BluRay is there, the 2160p release doesn't come back.
+        assert_eq!(
+            judge_upgrade(
+                &p,
+                &existing(&bd, 1, "B"),
+                &candidate(&e, 1, "Doomdos"),
+                true
+            ),
+            Err(UpgradeRejection::CutoffMet)
+        );
+    }
+
+    #[test]
+    fn only_a_release_that_names_its_source_replaces_a_file_above_the_cutoff() {
+        let p = policy(bd1080());
+        let e = web2160();
+        let mut ours = existing(&e, 1, "A");
+        ours.picked_by_ryokan = true;
+        let verdict = |evidence: &[(Source, f32, Origin)]| {
+            let evidence: Vec<SourceEvidence> = evidence
+                .iter()
+                .map(|(source, mass, origin)| SourceEvidence::new(*source, *mass, *origin, ""))
+                .collect();
+            let mut offered = crate::services::source::aggregate(&evidence);
+            offered.resolution = Resolution::R1080p;
+            assert_eq!(offered.rank(), bd1080().rank(), "{evidence:?}");
+            judge_upgrade(&p, &ours, &candidate(&offered, 1, "B"), true)
+        };
+        let age = (Source::BluRay, 0.65, Origin::Temporal);
+        let folder = (Source::BluRay, 0.80, Origin::Dir);
+        for known in [
+            (Source::BluRay, 0.95, Origin::Filename),
+            (Source::BluRay, 0.95, Origin::Group),
+            (Source::BluRay, 0.85, Origin::Description),
+            (Source::BluRay, 0.90, Origin::Ffprobe),
+        ] {
+            assert_eq!(verdict(&[known]), Ok(UpgradeKind::Quality), "{known:?}");
+            assert_eq!(verdict(&[known, age, folder]), Ok(UpgradeKind::Quality));
+        }
+        let opus_pack = [age, folder];
+        // The tracks say web, outvoted by the age and the folder.
+        let web_tracks = (Source::Web, 0.80, Origin::Ffprobe);
+        let web_pack = [age, folder, web_tracks];
+        // BluRay in the title, web by its group: flagged for review.
+        let disputed = [
+            (Source::BluRay, 0.95, Origin::Filename),
+            (Source::Web, 0.95, Origin::Group),
+        ];
+        for unknown in [
+            &opus_pack[..1],
+            &opus_pack[1..],
+            &opus_pack,
+            &web_pack,
+            &disputed,
+        ] {
+            assert_eq!(
+                verdict(unknown),
+                Err(UpgradeRejection::LowerQuality),
+                "{unknown:?}"
+            );
+        }
+        // Over a file within the ceiling the age still counts.
+        let by_age = crate::services::source::aggregate(&[SourceEvidence::new(
+            Source::BluRay,
+            0.65,
+            Origin::Temporal,
+            "",
+        )]);
+        let by_age = ClassificationResult {
+            resolution: Resolution::R1080p,
+            ..by_age
+        };
+        let e = web1080();
+        assert_eq!(
+            judge_upgrade(&p, &existing(&e, 1, "A"), &candidate(&by_age, 1, "B"), true),
+            Ok(UpgradeKind::Quality)
+        );
+    }
+
+    #[test]
+    fn a_file_above_the_cutoff_with_the_cutoffs_source_has_met_it() {
+        // Cutoff WEB 1080p: a 2160p web file Ryokan chose is not swapped
+        // for a smaller one of the same kind, nor for a BluRay.
+        let p = policy(web1080());
+        let e = web2160();
+        let mut file = existing(&e, 1, "A");
+        file.picked_by_ryokan = true;
+        assert!(!p.below_cutoff(&e, true));
+        for offered in [web1080(), bd1080()] {
+            assert_eq!(
+                judge_upgrade(&p, &file, &candidate(&offered, 1, "B"), true),
+                Err(UpgradeRejection::LowerQuality)
+            );
+        }
+        // One whose source nobody could read is left alone too.
+        let unread = cls(Source::Unknown, Resolution::R2160p, false, false);
+        assert!(!policy(bd1080()).below_cutoff(&unread, true));
     }
 
     #[test]

@@ -731,6 +731,34 @@ async fn run_auto_search_targets_with_upgrades(
                 }),
             )
             .await;
+            // Past the resolution ceiling it seldom is an upgrade of the
+            // target's file, and says nothing about the releases behind it.
+            // Over a file past it, only a release known to reach the cutoff
+            // is taken, wherever that one ranks.
+            if let Some(ep_num) = judged
+                && let Some(existing) = upgrades.classifications.get(&ep_num)
+                && (upgrade_policy.past_ceiling(&incoming_classification)
+                    || upgrade_policy.past_ceiling(existing))
+                && let Err(rejection) = crate::services::upgrade::judge_release_for_episode(
+                    &upgrade_policy,
+                    &cfs,
+                    existing,
+                    upgrades.quality_tags.get(&ep_num),
+                    upgrades.disk_files.iter().find(|f| f.holds(ep_num)),
+                    &incoming_classification,
+                    &result,
+                )
+            {
+                logger::debug(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    &format!("{label}: passed over a release: {rejection}"),
+                    &result.title,
+                )
+                .await;
+                passed_over.get_or_insert(rejection.message());
+                continue;
+            }
             // Series-relative, every episode a batch or a
             // multi-episode release covers.
             let ep_nums = match &grab_series {
@@ -1536,9 +1564,6 @@ pub(crate) async fn search_series(
     };
 
     // Also include upgrade targets: episodes on disk below the quality cutoff.
-    let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
-        crate::services::source::parse_cutoff_source(&cfg.cutoff_source);
-    let cutoff_resolution = crate::services::source::Resolution::from_str(&cfg.cutoff_resolution);
     let upgrade_candidates = match &scope {
         SearchScope::Monitored => upgrade_candidate_episodes(
             tracked.as_ref(),
@@ -1560,10 +1585,7 @@ pub(crate) async fn search_series(
     let upgrade_targets = auto_search::build_upgrade_targets(
         &files.own,
         &upgrade_candidates,
-        cutoff_source,
-        cutoff_resolution,
-        cutoff_is_remux,
-        cutoff_is_bdmv,
+        &crate::services::source::UpgradePolicy::from_config(&cfg),
         &quality_tags,
     );
     // Merge upgrade targets (avoid duplicates with missing targets).

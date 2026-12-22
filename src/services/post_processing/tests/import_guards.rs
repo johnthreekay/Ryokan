@@ -1177,6 +1177,93 @@ async fn an_automatic_upgrade_still_replaces_the_file() {
     assert_eq!(grab_state(&fx, old).await, "replaced");
 }
 
+/// One automatic grab of `new_title`, a pack or one release, for episode 1 of
+/// a show that ended years ago, whose file on disk came from `old_title`,
+/// chosen by Ryokan or by a person. The file's body after the import.
+async fn import_over(
+    hash: &str,
+    new_title: &str,
+    is_batch: bool,
+    old_title: &str,
+    old_automatic: bool,
+    specials_folder: bool,
+) -> String {
+    let files = ["Show Title - 01.mkv"];
+    let fx = seed_import_fixture(hash, new_title, &[1], is_batch, &files).await;
+    write_sources(&fx, &files);
+    if specials_folder {
+        std::fs::create_dir_all(fx.media_root.path().join("Show Title/Specials")).unwrap();
+    }
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080', \
+         preferred_resolution = '1080' WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE series SET status = 'FINISHED', season_year = 2020, end_year = 2020")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    let old = seed_imported_grab(&fx, "oldfile", old_title, &[1], "hardlink").await;
+    if old_automatic {
+        grabbed_torrents::mark_automatic(&fx.db, old).await.unwrap();
+    }
+    write_library_episode(&fx, 1);
+    let quality = crate::services::source::classify_release_sync(old_title, None);
+    crate::models::episode_tags::record_grab(
+        &fx.db,
+        fx.series_id,
+        1,
+        &quality,
+        old_title,
+        "Old",
+        13,
+        false,
+    )
+    .await
+    .unwrap();
+    crate::models::episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+    crate::models::episode_tags::mark_grab_history_completed(
+        &fx.db,
+        fx.series_id,
+        1,
+        "Show Title - S01E01.mkv",
+        13,
+    )
+    .await
+    .unwrap();
+    // The new grab takes the tag row over, as at grab time.
+    fx.seed_grab_tags(new_title, &[1]).await;
+
+    run_recording_deletes(&fx, hash, &files).await;
+    library_bodies(&fx).join(" + ")
+}
+
+/// A 2160p release is no upgrade when the settings name 1080p, and the
+/// BluRay they ask for replaces a 2160p web file Ryokan chose, not one a
+/// person did.
+#[tokio::test]
+async fn an_automatic_import_keeps_to_the_resolution_the_settings_name() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const UHD: &str = "[Other] Show Title - 01 (WEB-DL 2160p)";
+    const WEB: &str = "[Old] Show Title - 01 (WEB-DL 1080p)";
+    const BD: &str = "[New] Show Title - 01 (BD 1080p)";
+    for (hash, new, old, old_automatic, kept) in [
+        ("uhdoverweb", UHD, WEB, true, OLD_BODY),
+        ("bdoverours", BD, UHD, true, "video content"),
+        ("bdovertheirs", BD, UHD, false, OLD_BODY),
+    ] {
+        let body = import_over(hash, new, false, old, old_automatic, false).await;
+        assert_eq!(body, kept, "{hash}");
+    }
+}
+
 /// The files of an automatic pack that are no upgrade are left out, the
 /// rest lands, and the download is kept.
 #[tokio::test]
@@ -2070,4 +2157,23 @@ async fn another_film_of_the_franchise_is_not_the_entrys_film() {
         ("pending".to_string(), vec![OLD_BODY.to_string()]),
         "another film replaced the entry's"
     );
+}
+
+/// An untagged pack reads as BluRay when its show ended years ago, and when
+/// the library folder holds specials. Neither says what the pack is, so it
+/// doesn't replace a 2160p file; one that says BD does.
+#[tokio::test]
+async fn a_pack_that_does_not_say_its_source_replaces_no_2160p_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const UHD: &str = "[Old] Show Title - 01 (WEB-DL 2160p)";
+    const UNTAGGED: &str = "[New] Show Title - 01-06 [1080p AV1]";
+    const BD: &str = "[New] Show Title - 01-06 [BD 1080p AV1]";
+    for (hash, pack, specials_folder, kept) in [
+        ("untagged", UNTAGGED, false, OLD_BODY),
+        ("untaggedspecials", UNTAGGED, true, OLD_BODY),
+        ("bdpack", BD, false, "video content"),
+    ] {
+        let body = import_over(hash, pack, true, UHD, true, specials_folder).await;
+        assert_eq!(body, kept, "{hash}");
+    }
 }

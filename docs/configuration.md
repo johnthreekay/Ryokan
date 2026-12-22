@@ -200,7 +200,7 @@ These settings decide which release Ryokan picks when several match an episode. 
 - **Preferred / blocked groups**: releases from preferred groups score higher, the first group on the list the most. Ryokan never grabs releases from blocked groups automatically. They still show in manual search, and last in interactive search on a series page.
 - **Only grab from preferred groups**: RSS, automatic search, upgrades, batches and autobrr only pick up releases from preferred groups. Interactive search lists the others last. A series can have its own list instead, under **Only grab from groups** in its **Edit** dialog. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 - **Preferred resolution / source**: releases at the preferred resolution and source score highest. Others still match, with a lower score. Resolution outweighs source.
-- **Cutoff source / resolution**: once a file reaches the cutoff, Ryokan stops looking for a better one.
+- **Cutoff source / resolution**: once a file reaches the cutoff, Ryokan stops looking for a better one. Upgrades don't go above the cutoff resolution, or the preferred resolution if that's higher.
 - **Finished series**: a second cutoff for series AniList marks as finished. A common setup is WEB while a show airs and BluRay afterwards.
 - **Propers and repacks**: what to do with a v2, PROPER or REPACK of a release you already have. See [Replacing a file you already have](scoring.md#replacing-a-file-you-already-have).
     - *Prefer and upgrade* (default): scores it higher, and replaces your file when it comes from the same group.

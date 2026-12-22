@@ -3678,6 +3678,7 @@ mod tests {
             manual_override,
             classification_evidence: String::new(),
             classification_attempted_at: None,
+            picked_by_ryokan: false,
         }
     }
 
@@ -3706,10 +3707,7 @@ mod tests {
         let targets = build_upgrade_targets(
             &[file],
             &[1],
-            Source::BluRay,
-            Resolution::R1080p,
-            false,
-            false,
+            &source::UpgradePolicy::from_config(&Config::default()),
             &tags,
         );
         assert!(
@@ -3729,10 +3727,7 @@ mod tests {
         let targets = build_upgrade_targets(
             &[file],
             &[1],
-            Source::BluRay,
-            Resolution::R1080p,
-            false,
-            false,
+            &source::UpgradePolicy::from_config(&Config::default()),
             &tags,
         );
         assert_eq!(targets.len(), 1, "auto-classified row should be upgraded");
@@ -3750,10 +3745,7 @@ mod tests {
         let targets = build_upgrade_targets(
             &[file],
             &[1],
-            Source::BluRay,
-            Resolution::R1080p,
-            false,
-            false,
+            &source::UpgradePolicy::from_config(&Config::default()),
             &tags,
         );
         assert!(
@@ -3761,6 +3753,25 @@ mod tests {
             "a grabbed slot is an upgrade in flight, got {} target(s)",
             targets.len()
         );
+    }
+
+    // A 2160p web file is a target only while the BluRay the cutoff asks for
+    // may replace it, which is when Ryokan picked it.
+    #[test]
+    fn build_upgrade_targets_takes_a_file_above_the_cutoff_only_when_ryokan_picked_it() {
+        for picked_by_ryokan in [true, false] {
+            let mut tag = pinned_720p_web_tag(false);
+            tag.release_title = "[Group] Show - 01 [WEB-DL 2160p].mkv".to_string();
+            tag.resolution = "2160p".to_string();
+            tag.picked_by_ryokan = picked_by_ryokan;
+            let targets = build_upgrade_targets(
+                &[dummy_720p_episode_file(1)],
+                &[1],
+                &source::UpgradePolicy::from_config(&Config::default()),
+                &std::collections::HashMap::from([(1_i32, tag)]),
+            );
+            assert_eq!(targets.len(), usize::from(picked_by_ryokan));
+        }
     }
 
     // ── Search override resolver + token append ──────────────────────
