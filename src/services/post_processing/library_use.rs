@@ -93,6 +93,34 @@ async fn library_file_of(
     grab_id: i64,
     listed: Option<String>,
 ) -> Result<Option<PathBuf>, String> {
+    let folders = grabbed_torrents::series_folders(db, grab_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut places = grabbed_torrents::get_imported_source_paths(db, grab_id).await;
+    places.push(grabbed_torrents::get_client_content_path(db, grab_id).await);
+    places.extend(listed);
+    library_file_in(db, folders, places).await
+}
+
+/// [`library_file_of`] for a download known by its hash alone and lying at
+/// `path`: a job in the queue, whatever became of its grabs.
+pub(super) async fn library_file_at(
+    db: &sqlx::SqlitePool,
+    hash: &str,
+    path: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let folders = grabbed_torrents::series_folders_of_hash(db, hash)
+        .await
+        .map_err(|e| e.to_string())?;
+    library_file_in(db, folders, vec![path.display().to_string()]).await
+}
+
+/// A video in one of the series `folders` that lies at one of `places`.
+async fn library_file_in(
+    db: &sqlx::SqlitePool,
+    folders: Vec<String>,
+    places: Vec<String>,
+) -> Result<Option<PathBuf>, String> {
     let cfg = config::get_config(db)
         .await
         .map_err(|e| e.to_string())?
@@ -106,16 +134,11 @@ async fn library_file_of(
     if !library_root::media_root_is_there(db, &cfg).await {
         return Err(library_root::describe_not_there(&cfg));
     }
-    let folders: Vec<PathBuf> = grabbed_torrents::series_folders(db, grab_id)
-        .await
-        .map_err(|e| e.to_string())?
+    let folders: Vec<PathBuf> = folders
         .into_iter()
         .filter(|folder| media::usable_folder_name(folder))
         .map(|folder| Path::new(media_root).join(folder))
         .collect();
-    let mut places = grabbed_torrents::get_imported_source_paths(db, grab_id).await;
-    places.push(grabbed_torrents::get_client_content_path(db, grab_id).await);
-    places.extend(listed);
     tokio::task::spawn_blocking(move || {
         let own = OwnFiles::at(&places);
         let mut inside = HashMap::new();

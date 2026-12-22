@@ -492,8 +492,16 @@ async fn finished_output(
     } else if reported == Reported::Unclear || tokio::fs::symlink_metadata(&path).await.is_err() {
         // Not deleted whatever the other clients say.
         None
+    } else if let Some(other) = another_downloads(state, &clients, client_id, hash, &path).await {
+        Some(other)
     } else {
-        another_downloads(state, &clients, client_id, hash, &path).await
+        // An episode can be a link into the job's folder.
+        match library_use::library_file_at(&state.db, hash, &path).await {
+            Ok(used) => used.map(|file| format!("the library uses them ({})", file.display())),
+            Err(e) => Some(format!(
+                "could not check whether the library uses them: {e}"
+            )),
+        }
     };
     let cfg = config::get_config(&state.db).await.ok().flatten();
     Some(JobOutput {

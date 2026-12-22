@@ -996,6 +996,23 @@ pub async fn series_folders(db: &SqlitePool, grab_id: i64) -> Result<Vec<String>
     .await
 }
 
+/// [`series_folders`] of every grab with `hash`, in any state.
+pub async fn series_folders_of_hash(
+    db: &SqlitePool,
+    hash: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT folder_name FROM series WHERE id IN ( \
+             SELECT series_id FROM grabbed_torrents WHERE hash = ?1 COLLATE NOCASE \
+             UNION \
+             SELECT s.series_id FROM grabbed_torrent_series s \
+             JOIN grabbed_torrents g ON g.id = s.grab_id WHERE g.hash = ?1 COLLATE NOCASE)",
+    )
+    .bind(hash)
+    .fetch_all(db)
+    .await
+}
+
 /// A grab's `client_content_path`, where a delete looks for the
 /// download-side copy. Empty when unknown.
 pub async fn get_client_content_path(db: &SqlitePool, grab_id: i64) -> String {

@@ -902,3 +902,27 @@ async fn files_ryokan_cannot_find_are_said_to_be_missing() {
         }
     }
 }
+
+/// An episode in the library can be a link into the job's folder, and the
+/// folder is all there is of it then.
+#[tokio::test]
+async fn a_job_the_library_links_to_keeps_its_files() {
+    for cancel in [false, true] {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        let (own, _) = two_jobs(&fx);
+        let season = fx.media_root.path().join("Show Title/Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        let episode = season.join("Show Title - S01E05.mkv");
+        std::os::unix::fs::symlink(own.join(format!("{RELEASE}.mkv")), &episode).unwrap();
+        sab.set(vec![], vec![finished(JOB, RELEASE, &own)]);
+
+        let (left, missing) = rid_of(&fx, cancel).await;
+
+        assert_eq!((left.as_deref(), missing), (own.to_str(), None));
+        assert_eq!(sab.deleted(), vec![JOB]);
+        assert!(episode.exists());
+        let said = details(&fx, "Removed '").await;
+        assert!(said[0].contains("the library uses them"), "{said:?}");
+    }
+}
