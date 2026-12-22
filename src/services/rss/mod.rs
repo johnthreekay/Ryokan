@@ -3190,11 +3190,18 @@ impl<'a> Gates<'a> {
         {
             return Err("Not aired yet, so this is another season or show".to_string());
         }
-        // A feed and a push carry new releases, so a remake that has begun
-        // can be the one meant.
+        // A remake that has begun can be the one meant, but not by a release
+        // posted before it: a feed made from a search lists those as well.
+        // With no day given (a push) it counts as posted today, and so does
+        // one posted before this series began too: it is neither's.
+        let began = found.series.season_year;
+        let posted = item
+            .posted
+            .map(|day| day.year())
+            .filter(|year| began.is_some_and(|began| *year >= began));
         if let Some(later) = meta
             .and_then(|m| m.franchise.as_ref())
-            .and_then(|f| identify::later_namesake(f, &found.parsed.title, None))
+            .and_then(|f| identify::later_namesake(f, &found.parsed.title, posted))
         {
             return Err(format!(
                 "Could be {}, a later show of the same name",

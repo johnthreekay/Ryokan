@@ -101,16 +101,19 @@ fn hash(n: usize) -> String {
     format!("{n:040x}")
 }
 
-fn feed_body(titles: &[&str]) -> String {
-    let items: String = titles
+/// A feed's releases by title, each with the day it was posted when the feed
+/// gives one.
+fn feed_body(releases: &[(&str, Option<&str>)]) -> String {
+    let items: String = releases
         .iter()
         .enumerate()
-        .map(|(n, title)| {
+        .map(|(n, (title, posted))| {
             let hash = hash(n + 1);
             let title = title.replace('&', "&amp;");
+            let posted = posted.map_or(String::new(), |day| format!("<pubDate>{day}</pubDate>"));
             format!(
                 "<item><title>{title}</title><link>https://feed.example/view/{n}</link>\
-                 <guid>guid-{n}</guid>\
+                 <guid>guid-{n}</guid>{posted}\
                  <nyaa:magneturi>magnet:?xt=urn:btih:{hash}</nyaa:magneturi>\
                  <nyaa:infohash>{hash}</nyaa:infohash></item>"
             )
@@ -190,12 +193,20 @@ async fn sync(
     db: &sqlx::SqlitePool,
     titles: &[&str],
 ) -> (SyncSummary, Vec<String>, Vec<rss::RssDecision>) {
+    let undated: Vec<_> = titles.iter().map(|title| (*title, None)).collect();
+    sync_dated(db, &undated).await
+}
+
+async fn sync_dated(
+    db: &sqlx::SqlitePool,
+    releases: &[(&str, Option<&str>)],
+) -> (SyncSummary, Vec<String>, Vec<rss::RssDecision>) {
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/feed"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_string(feed_body(titles))
+                .set_body_string(feed_body(releases))
                 .insert_header("content-type", "application/rss+xml"),
         )
         .mount(&mock)
@@ -390,6 +401,45 @@ async fn a_bare_name_two_library_shows_have_is_neithers() {
             bare.reason
         );
     }
+}
+
+/// Posted before the later show began, the bare name is taken for the
+/// original's. A feed made from a search lists such releases for years.
+#[tokio::test]
+async fn a_bare_name_posted_before_the_later_show_is_the_originals() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let old = "[animeisdead] Pocket Monsters - 001 [0200E555]";
+    let since = "Pocket Monsters - 031 - Digder ga ippai! [v2-RAW-WinxBloom1980][664D0050].mp4";
+    let releases = [
+        (old, Some("Thu, 01 Mar 2018 12:00:00 -0000")),
+        (since, Some("Sun, 22 Sep 2024 12:00:00 -0000")),
+    ];
+    for newest_first in [true, false] {
+        let db = in_memory_pool().await;
+        let of_1997 = if newest_first {
+            seed_2023(&db).await;
+            seed_1997(&db).await
+        } else {
+            let of_1997 = seed_1997(&db).await;
+            seed_2023(&db).await;
+            of_1997
+        };
+        let (summary, hashes, decisions) = sync_dated(&db, &releases).await;
+        assert_eq!(hashes, [hash(1)], "{summary:?}\n{decisions:#?}");
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        assert_eq!(pending[0].series_id, of_1997);
+        assert_eq!(pending[0].episode_numbers, [1]);
+        let left = decisions.iter().find(|d| d.title == since).unwrap();
+        let why = "Could be Pocket Monsters (2023), a later show of the same name";
+        assert!(left.reason.starts_with(why), "{}", left.reason);
+    }
+
+    // Before the 2019 series began it is not that one's either.
+    let db = in_memory_pool().await;
+    seed_2019(&db).await;
+    seed_2023(&db).await;
+    let (_, hashes, decisions) = sync_dated(&db, &releases).await;
+    assert!(hashes.is_empty(), "{decisions:#?}");
 }
 
 /// With one of the two in the library there is no choice to make.

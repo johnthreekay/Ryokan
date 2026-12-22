@@ -1806,7 +1806,10 @@ pub fn lists_another_entry(franchise: &Franchise, title: &str) -> bool {
 /// Knight Rayearth (2026)` leaves the bare name to the original. Groups
 /// that write no year post the remake under that name all the same, so a
 /// release posted since the remake began may be either's, and an automatic
-/// path leaves it. One posted earlier can only be the original's.
+/// path leaves it. One posted earlier is taken for the original's. That
+/// assumes no sequel on its chain goes by the bare name: `Pocket Monsters`
+/// posted from 2019 to 2022 is read as the 1997 series', as the releases
+/// known from those years are, though the 2019 one was airing.
 ///
 /// The show may be one the walk reaches only past another telling: AniList
 /// has Berserk (2016) as the sequel of the films that are the 1997 series'
@@ -1825,7 +1828,7 @@ pub fn lists_another_entry(franchise: &Franchise, title: &str) -> bool {
 /// TVDB may file both in one show ([`has_the_year_alone`]).
 ///
 /// `posted` is `None` when the caller doesn't know it, which counts as
-/// now: a feed item or a push is a new release.
+/// now: a push is a new release.
 pub fn later_namesake(
     franchise: &Franchise,
     parsed: &ParsedTitle,
