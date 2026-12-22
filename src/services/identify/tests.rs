@@ -1251,6 +1251,133 @@ fn a_year_the_target_had_ended_by_is_another_show_with_no_rival_in_reach() {
     }
 }
 
+/// AniList's 2023 Pocket Monsters, on the air, and the one entry it
+/// links to: no older series of the name is in reach.
+fn horizons() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(
+                158871,
+                "Pocket Monsters (2023)",
+                "Pokémon Horizons: The Series",
+                0,
+                2023,
+            ),
+            Node {
+                id: 162147,
+                romaji: "Pokémon Concierge",
+                english: "Pokémon Concierge",
+                format: "ONA",
+                episodes: 8,
+                year: 2023,
+            },
+        ],
+        &[],
+    );
+    g.nodes[0].episodes = None;
+    g.nodes[0].synonyms = vec![
+        "Pocket Monsters: Liko to Roy no Tabidachi".to_string(),
+        "Pokémon (2023)".to_string(),
+    ];
+    g.edges = vec![GraphEdge {
+        from: 162147,
+        to: 158871,
+        relation: "PARENT".to_string(),
+    }];
+    g
+}
+
+/// The packs of older series that SOSSubs titles with the name they share.
+const OLDER_SERIES_PACKS: [&str; 5] = [
+    "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB",
+    "[SOSSubs] Pocket Monsters (Pokemon) - Full Advanced Generation Series (Eps 1-192 + Movies 6-9 + Specials and Bonus Content) SOFTSUB",
+    "[SOSSubs] Pocket Monsters (Pokemon) - Full Original Series (Eps 1-279 + Movies 1-5, 20-22 + Specials and Bonus Content) SOFTSUB",
+    "[SOSSubs] Pocket Monsters (Pokemon) - Indigo League (Eps 01-82 + Movie 01, 20 & 21) HARDSUB",
+    "[SOSSubs] Pocket Monsters (Pokemon) - Orange League (Eps 083 - 118 + Ep 61, Movie 02, Mystery Dungeon 1-3, & Specials)  [UPDATED]",
+];
+
+#[test]
+fn a_bare_name_carried_on_is_not_the_show_titled_with_a_year() {
+    let g = horizons();
+    for title in OLDER_SERIES_PACKS {
+        match verdict(&g, 158871, title) {
+            Verdict::Rival(r) => {
+                assert_eq!((r.entry, r.tier), (None, Tier::NamesFully), "{title}");
+                assert!(r.title.starts_with("Pocket Monsters "), "{}", r.title);
+            }
+            other => panic!("{title}: {other:?}"),
+        }
+    }
+    let Verdict::Rival(r) = verdict(&g, 158871, OLDER_SERIES_PACKS[0]) else {
+        unreachable!()
+    };
+    assert_eq!(r.title, "Pocket Monsters Full Diamond & Pearl");
+    assert_eq!(
+        r.reason,
+        "the title goes on with diamond pearl, which no name of Pocket Monsters (2023) has"
+    );
+
+    // The bare name with nothing after it is the series' as before, and so
+    // are words that are its own, a pack's word for itself, and its year.
+    for title in [
+        "[Group] Pocket Monsters - 161 (1080p)",
+        "[Group] Pocket Monsters (Pokemon) - 161 (1080p)",
+        "[Group] Pocket Monsters (Pokemon) - 161 - Long Road (1080p)",
+        "[Group] Pocket Monsters (Pokemon) - Full Horizons Series (Eps 1-136)",
+        "[Group] Pocket Monsters (Pokemon) - Liko to Roy no Tabidachi (Eps 1-45)",
+        "[Group] Pocket Monsters (Pokemon) - Full Series (Eps 1-136)",
+        "[Group] Pocket Monsters 2023 (Pokemon) - Long Road (Eps 1-45)",
+        "[Group] Pocket Monsters (Pokemon) - Long Road (Eps 1-45) [2023]",
+        "[Some-Stuffs] Pocket Monsters (2023) 001-136 (1080p) [Batch]",
+    ] {
+        assert!(!verdict(&g, 158871, title).is_veto(), "{title}");
+    }
+}
+
+#[test]
+fn a_carried_on_name_is_compared_as_usual_when_the_bare_name_is_known() {
+    let pack = OLDER_SERIES_PACKS[3];
+    // A title the user gave the series.
+    let alternate = ["Pocket Monsters".to_string()];
+    let franchise = horizons().build(158871, &alternate).unwrap();
+    assert!(!identify(&franchise, pack).is_veto());
+    // The older series in reach: its name says whose the pack is.
+    let mut g = horizons();
+    g.nodes.extend(pocket_monsters().nodes);
+    g.edges.push(GraphEdge {
+        from: 158871,
+        to: 527,
+        relation: "ALTERNATIVE".to_string(),
+    });
+    g.nodes[0].episodes = Some(162);
+    assert_rival(verdict(&g, 158871, pack), 527, Tier::NamesFully);
+    // Numbers only the target has are its own arc's.
+    let arc = "[Group] Fairy Tail (FT) - Long Road (Eps 234-265)";
+    let mut fairy_tail = graph(
+        &[
+            tv(6702, "FAIRY TAIL", "Fairy Tail", 175, 2009),
+            tv(20626, "FAIRY TAIL (2014)", "Fairy Tail Series 2", 102, 2014),
+        ],
+        &[(20626, 6702)],
+    );
+    assert_eq!(verdict(&fairy_tail, 20626, arc), Verdict::Target);
+    // Numbers no entry has are no reason to take it for the later show.
+    let past = "[Group] Fairy Tail (FT) - Long Road (Eps 1-180)";
+    assert!(verdict(&fairy_tail, 20626, past).is_veto());
+    assert_eq!(verdict(&fairy_tail, 6702, past), Verdict::Spans);
+    fairy_tail.nodes[1].episodes = None;
+    assert!(verdict(&fairy_tail, 20626, past).is_veto());
+    // A target with no year in its titles: the words may be its arc's.
+    let g = pocket_monsters();
+    assert!(!verdict(&g, 527, pack).is_veto());
+    // A number that is part of the name is no year of the show.
+    let mut g = graph(&[tv(163135, "Maou 2099", "DEMON LORD 2099", 12, 2024)], &[]);
+    let title = "[Group] Maou (Demon Lord) - Long Road (Eps 1-12)";
+    assert!(!verdict(&g, 163135, title).is_veto());
+    g.nodes[0].title_romaji = "Maou (2024)".to_string();
+    assert!(verdict(&g, 163135, title).is_veto());
+}
+
 #[test]
 fn a_late_year_rules_nothing_out_when_the_run_may_not_be_over() {
     let title = "[Group] Pocket Monsters (2023) - 162 (1080p)";

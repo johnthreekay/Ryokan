@@ -109,20 +109,27 @@ fn feed_body(titles: &[&str]) -> String {
 }
 
 /// A monitored library series with its AniList detail cached, as the
-/// add's hydration leaves it.
+/// add's hydration leaves it. With no episode count it is on the air,
+/// episode 163 next.
 async fn seed_cached(
     db: &sqlx::SqlitePool,
     id: i64,
     (romaji, english): (&str, &str),
-    episodes: i32,
-    (start, end): (i32, i32),
+    episodes: impl Into<Option<i32>>,
+    (start, end): (i32, impl Into<Option<i32>>),
 ) -> i64 {
+    let (episodes, end) = (episodes.into(), end.into());
+    let (status, status_display) = match episodes {
+        Some(_) => ("FINISHED", "Finished"),
+        None => ("RELEASING", "Releasing"),
+    };
     let series_id = seed_series(db, id, romaji).await;
     sqlx::query(
-        "UPDATE series SET title_english = ?, format = 'TV', status = 'FINISHED', episodes = ?, \
+        "UPDATE series SET title_english = ?, format = 'TV', status = ?, episodes = ?, \
          season_year = ?, end_year = ?, monitor_mode = 'all' WHERE id = ?",
     )
     .bind(english)
+    .bind(status)
     .bind(episodes)
     .bind(start)
     .bind(end)
@@ -139,13 +146,13 @@ async fn seed_cached(
         cover_url: String::new(),
         banner_url: String::new(),
         format: "TV".into(),
-        status: "FINISHED".into(),
-        status_display: "Finished".into(),
-        episodes: Some(episodes),
+        status: status.into(),
+        status_display: status_display.into(),
+        episodes,
         duration: Some(24),
         season: String::new(),
         season_year: Some(start),
-        end_year: Some(end),
+        end_year: end,
         is_adult: false,
         description: String::new(),
         genres: vec![],
@@ -153,7 +160,7 @@ async fn seed_cached(
         average_score_display: None,
         score_is_ten_point: false,
         score_class: String::new(),
-        next_airing_episode: None,
+        next_airing_episode: episodes.is_none().then_some(163),
         next_airing_at: None,
         synonyms: vec![],
         streaming_episodes: vec![],
@@ -381,6 +388,64 @@ async fn a_pack_named_after_a_sequel_in_the_library_is_not_the_originals() {
         pending.iter().all(|grab| grab.series_id == sequel),
         "{summary:?}\n{decisions:#?}"
     );
+}
+
+/// The mirror of the first test: here the year is on the series, and the
+/// release has none. AniList links the 2023 series to no older one.
+#[tokio::test]
+async fn a_series_titled_with_a_year_takes_no_pack_of_the_older_ones() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let horizons = seed_cached(
+        &db,
+        158871,
+        ("Pocket Monsters (2023)", "Pokémon Horizons: The Series"),
+        None,
+        (2023, None),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO provider_relations_cache (provider_id, related_provider_id, relation_type, \
+         title_romaji, title_english, format, status, episodes, season_year, media_type) \
+         VALUES (158871, 162147, 'SPIN_OFF', 'Pokémon Concierge', 'Pokémon Concierge', 'ONA', \
+         'FINISHED', 8, 2023, 'ANIME')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let (summary, hashes, decisions) = sync(
+        &db,
+        &[DIAMOND_PEARL_PACK, ADVANCED_PACK, OWN_PACK, WEEKLY, BATCH],
+    )
+    .await;
+
+    // Its own episode and its own pack are still grabbed, and only those.
+    assert_eq!(hashes, [hash(4), hash(5)], "{summary:?}\n{decisions:#?}");
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    assert!(pending.iter().all(|grab| grab.series_id == horizons));
+    for (title, show) in [
+        (DIAMOND_PEARL_PACK, "Pocket Monsters Full Diamond & Pearl"),
+        (
+            ADVANCED_PACK,
+            "Pocket Monsters Full Advanced Generation Series",
+        ),
+        (OWN_PACK, "Pocket Monsters Indigo League"),
+    ] {
+        let title = title.replace("&amp;", "&");
+        let decision = decisions
+            .iter()
+            .find(|d| d.title == title)
+            .unwrap_or_else(|| panic!("no decision for {title}: {decisions:#?}"));
+        assert_eq!(decision.decision, "rejected");
+        assert!(
+            decision
+                .reason
+                .starts_with(&format!("Looks like {show} (names_fully: ")),
+            "{}",
+            decision.reason
+        );
+    }
 }
 
 #[tokio::test]

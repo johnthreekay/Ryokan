@@ -440,7 +440,13 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
     }
     out.title = primary_title(&ctx);
     let main = series_title(&ctx, out.episodes.as_ref());
-    out.name_notes = name_notes(&ctx, out.group.as_deref(), main.as_ref());
+    out.carried_on = main.as_ref().and_then(|zone| continued_name(&ctx, zone));
+    out.name_notes = name_notes(
+        &ctx,
+        out.group.as_deref(),
+        main.as_ref().map(|zone| zone.text.as_str()),
+        out.carried_on.as_deref(),
+    );
     out.series_title = main.map(|zone| zone.text);
     out.anchor_words = title_words(ctx.toks, &ctx.skip, &ctx.class);
     out
@@ -2373,9 +2379,7 @@ fn bare_resolution(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<u32> {
 /// holding a title word, and the number it ends in stays when the episode
 /// has a bracket of its own (`[Mob Psycho 100][07]`).
 fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<TitleZone> {
-    let top: Vec<usize> = (0..ctx.toks.len())
-        .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
-        .collect();
+    let top = top_level(ctx);
     if top
         .iter()
         .any(|&i| ctx.toks[i].is_word() || ctx.num(i).is_some())
@@ -2431,9 +2435,13 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<TitleZone> {
 /// with past such a bracket (`continued_name`), and a ` | ` tail after
 /// the metadata (`Show - 01 (1080p) | Alt Title`). The leading group, the
 /// group and the main name itself are never notes.
-fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&TitleZone>) -> Vec<String> {
-    let main_text = main.map(|zone| zone.text.as_str());
-    let is_main = |text: &str| main_text.is_some_and(|m| m.eq_ignore_ascii_case(text));
+fn name_notes(
+    ctx: &Ctx,
+    group: Option<&str>,
+    main: Option<&str>,
+    carried_on: Option<&str>,
+) -> Vec<String> {
+    let is_main = |text: &str| main.is_some_and(|m| m.eq_ignore_ascii_case(text));
     let is_group = |text: &str| group.is_some_and(|g| g.eq_ignore_ascii_case(text));
     let mut notes: Vec<String> = Vec::new();
     let push = |text: String, notes: &mut Vec<String>| {
@@ -2448,13 +2456,11 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&TitleZone>) -> Vec<S
     for g in ctx.groups.iter().filter(|g| holds_a_name(ctx, g)) {
         push(ctx.inner_text(g), &mut notes);
     }
-    let top: Vec<usize> = (0..ctx.toks.len())
-        .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
-        .collect();
-    if let Some(text) = main.and_then(|zone| continued_name(ctx, &top, zone)) {
-        push(text, &mut notes);
+    if let Some(text) = carried_on {
+        push(text.to_string(), &mut notes);
     }
     // A ` | ` / ` / ` tail at top level, past the main name.
+    let top = top_level(ctx);
     if let Some(at) = top
         .iter()
         .rposition(|&i| ctx.toks[i].kind == Kind::Alt && ctx.toks[i].sep != Sep::None)
@@ -2472,8 +2478,7 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&TitleZone>) -> Vec<S
             words.push(&tok.text);
         }
         let text = words.join(" ");
-        let inside_main =
-            main_text.is_some_and(|m| m.to_lowercase().contains(&text.to_lowercase()));
+        let inside_main = main.is_some_and(|m| m.to_lowercase().contains(&text.to_lowercase()));
         if words
             .iter()
             .any(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 2)
@@ -2483,6 +2488,13 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&TitleZone>) -> Vec<S
         }
     }
     notes
+}
+
+/// The tokens outside every bracket.
+fn top_level(ctx: &Ctx) -> Vec<usize> {
+    (0..ctx.toks.len())
+        .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
+        .collect()
 }
 
 /// Whether a bracket holds title words and nothing else: an alternate name.
@@ -2518,7 +2530,7 @@ fn holds_a_name(ctx: &Ctx, g: &Group) -> bool {
 /// it may as well be an arc (`- Indigo League`) or the release's own words
 /// (`- Full Original Series`). Only right after the bracket and a dash, and
 /// only from a title word on: a number there is the episode (`- 0127c -`).
-fn continued_name(ctx: &Ctx, top: &[usize], main: &TitleZone) -> Option<String> {
+fn continued_name(ctx: &Ctx, main: &TitleZone) -> Option<String> {
     let open = main.stopped_at?;
     let Kind::Open(_) = ctx.toks[open].kind else {
         return None;
@@ -2526,6 +2538,7 @@ fn continued_name(ctx: &Ctx, top: &[usize], main: &TitleZone) -> Option<String> 
     let g = ctx
         .group(ctx.toks[open].group)
         .filter(|g| holds_a_name(ctx, g))?;
+    let top = top_level(ctx);
     let past = top.iter().position(|&i| i > g.close)?;
     let (&dash, rest) = top[past..].split_first()?;
     let first = *rest.first()?;

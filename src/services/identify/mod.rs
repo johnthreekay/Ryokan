@@ -30,7 +30,11 @@
 //!
 //! A year beside the title's name that the target had ended by is a veto
 //! with no rival in reach: `Pocket Monsters (2023) 161` is not the 1997
-//! series', though AniList links the two by no edge the walk takes.
+//! series', though AniList links the two by no edge the walk takes. The
+//! other way round, a target titled with a year (`Pocket Monsters
+//! (2023)`) is not the show of the bare name: a title that leaves the
+//! year out and carries that name on with words the target has no name
+//! for (`Pocket Monsters (Pokemon) - Full Diamond & Pearl`) is vetoed too.
 //!
 //! With no veto, a rival that names the title at least as well (or fits
 //! claims the target fails) makes the verdict `Ambiguous`, unless notes
@@ -93,8 +97,9 @@ impl Tier {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rival {
-    /// `None` when the title's year says it is another show and no entry
-    /// of the franchise has that year.
+    /// `None` when the title says it is another show by its year, or by
+    /// the words its name goes on with, and no entry of the franchise is
+    /// that show.
     pub entry: Option<i64>,
     pub title: String,
     pub tier: Tier,
@@ -195,7 +200,9 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             .iter()
             .all(|e| structure::year_fit(e, year) == Fit::No)
     });
-    if !dated_past_all && spans(franchise, view, &t, &all) {
+    // Another show the title carries the target's name on to.
+    let namesake = view.carried_past_the_year(franchise, &t);
+    if !dated_past_all && namesake.is_none() && spans(franchise, view, &t, &all) {
         return Verdict::Spans;
     }
     // A number that is another entry's in the numbering the two share fits
@@ -365,6 +372,19 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let foreign = view.latin.iter().any(|t| !vocabulary.contains(t.as_str()));
     if t.said.is_empty() || foreign && all.iter().all(|e| e.unsaid.is_none_or(|u| u > 0)) {
         return Verdict::Neither;
+    }
+
+    if let Some((title, words)) = namesake {
+        return Verdict::Rival(Rival {
+            entry: None,
+            title,
+            tier: Tier::NamesFully,
+            reason: format!(
+                "the title goes on with {}, which no name of {} has",
+                words.join(" "),
+                target.title
+            ),
+        });
     }
 
     let ties: Vec<&Evidence> = rivals
@@ -758,6 +778,9 @@ pub fn names_past_a_tie(franchise: &Franchise, entry: i64, parsed: &ParsedTitle)
         .any(|word| !known.contains(word.as_str()) && names_something(&word))
 }
 
+/// Words a pack says of itself, which name no show.
+const PACK_WORDS: &[&str] = &["full", "whole", "all"];
+
 /// The title's side: its main names' tokens, numbers it writes, notes
 /// and claims.
 #[derive(Clone)]
@@ -778,6 +801,9 @@ struct TitleView {
     /// one that writes a whole name again (`| Higurashi Gou`), which only
     /// breaks ties.
     continued: Vec<HashSet<String>>,
+    /// What the main name goes on with after a bracketed alternate name,
+    /// as written.
+    carried_on: Option<String>,
     claims: Claims,
     /// A number the parser can't tell from a part of the name
     /// (`Hataraku Maou-sama!! 22`).
@@ -830,6 +856,7 @@ impl TitleView {
             notes_text: fold(&zones.notes.join(" ")),
             notes,
             continued,
+            carried_on: zones.carried_on,
             claims: Claims::of(parsed, mains.iter().find_map(|f| f.part)),
             lone_number: parsed
                 .ambiguous_number
@@ -977,6 +1004,56 @@ impl TitleView {
                         .any(|note| rest.iter().all(|t| note.contains(*t)));
                 finished.then(|| rest.into_iter().cloned().collect())
             })
+    }
+
+    /// The show the title names when its name is the target's with the
+    /// year left out, and goes on with words the target has no name for:
+    /// `Pocket Monsters (Pokemon) - Full Diamond & Pearl` is not `Pocket
+    /// Monsters (2023)`'s, whose year says the bare name is another
+    /// show's. That show's name as the title writes it, and the words.
+    ///
+    /// A missing year alone proves nothing: groups leave it out of the
+    /// target's own releases too. Nor do the words alone: they may be an
+    /// arc of the target's or the release's own (`Full Original Series`).
+    /// Not when the target goes by the bare name as well (a title the user
+    /// gave it), nor when an entry in reach does and the numbers fit the
+    /// target: the two are compared as any others then.
+    fn carried_past_the_year(
+        &self,
+        franchise: &Franchise,
+        t: &Evidence,
+    ) -> Option<(String, Vec<String>)> {
+        let target = franchise.target();
+        let carried_on = self.carried_on.as_deref()?;
+        let year = target.season_year?;
+        let without_its_year = |name: &str| {
+            target
+                .exact_names
+                .iter()
+                .any(|own| own.strip_prefix(name) == Some(year.to_string().as_str()))
+        };
+        let writes_its_year = self
+            .claims
+            .year
+            .is_some_and(|y| structure::year_fit(target, y) != Fit::No);
+        let compared = t.fits.confirmed() && franchise.entries().iter().any(|e| self.is_exactly(e));
+        if writes_its_year
+            || self.is_exactly(target)
+            || compared
+            || !self.exact.iter().any(|(name, _)| without_its_year(name))
+        {
+            return None;
+        }
+        let words: Vec<String> = NameForm::of(carried_on)
+            .latin
+            .into_iter()
+            .filter(|w| !PACK_WORDS.contains(&w.as_str()))
+            .collect();
+        let known = NameFields::ALL
+            .iter()
+            .flat_map(|f| target.names.get(*f))
+            .any(|form| words.iter().any(|w| form.latin.contains(w)));
+        (!words.is_empty() && !known).then(|| (format!("{} {carried_on}", self.name), words))
     }
 
     /// The title's name with the year it writes beside it, for a show the

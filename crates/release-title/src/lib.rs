@@ -182,6 +182,9 @@ pub struct ParsedTitle {
     /// Alternate names written beside the main one (see
     /// [`ParsedTitle::name_zones`]).
     name_notes: Vec<String>,
+    /// The note of them that carries the name on
+    /// ([`NameZones::carried_on`]).
+    carried_on: Option<String>,
 }
 
 /// Where a title names its show, for readers that compare names: the
@@ -198,6 +201,10 @@ pub struct NameZones {
     /// metadata. Weaker than a name: they only break ties, or finish a
     /// name the main one starts.
     pub notes: Vec<String>,
+    /// The words of `notes` that go on after a bracketed alternate name.
+    /// They say more of which show it is, where a bracket may only write
+    /// its name another way.
+    pub carried_on: Option<String>,
 }
 
 /// The episodes a release holds for one series.
@@ -522,6 +529,7 @@ impl ParsedTitle {
         NameZones {
             names,
             notes: self.name_notes.clone(),
+            carried_on: self.carried_on.clone(),
         }
     }
 
@@ -1186,6 +1194,8 @@ mod tests {
             let z = zones(title);
             assert_eq!(z.names, [name], "{title}");
             assert_eq!(z.notes, notes, "{title}");
+            // A bracket alone carries nothing on.
+            assert_eq!(z.carried_on.as_deref(), notes.get(1).copied(), "{title}");
         }
         // Groups, metadata and CRCs are no notes; `Ranma 1/2` is one name.
         let z = zones(

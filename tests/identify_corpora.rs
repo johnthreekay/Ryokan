@@ -171,7 +171,8 @@ fn short(verdict: &Verdict) -> String {
         Verdict::Target => "target".to_string(),
         Verdict::Rival(r) => match r.entry {
             Some(entry) => format!("rival {entry} ({})", r.tier.as_str()),
-            None => "rival by year".to_string(),
+            None if r.tier == identify::Tier::Structure => "rival by year".to_string(),
+            None => "rival by name".to_string(),
         },
         Verdict::Spans => "spans".to_string(),
         Verdict::Ambiguous { entry, .. } => format!("tie {entry}"),
@@ -358,8 +359,8 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 fn identify_over_the_corpus_holds_its_numbers() {
     const RECOGNIZED_MIN: usize = 16_075;
     const MISSED_MAX: usize = 1_273;
-    const BLOCKED_MIN: usize = 6_542;
-    const WRONG_TARGET_MAX: usize = 1_206;
+    const BLOCKED_MIN: usize = 6_544;
+    const WRONG_TARGET_MAX: usize = 1_204;
     const WRONG_TIE_MAX: usize = 302;
 
     let judged = judge_corpus();
@@ -509,6 +510,49 @@ fn a_pack_is_the_series_named_after_the_bracketed_name() {
             matches!(verdict, Verdict::Target | Verdict::Spans),
             "{title}: {verdict:?}"
         );
+    }
+}
+
+/// The 2023 series is linked to no older one, so the packs above have no
+/// entry of its franchise to be. Its title carries a year because the bare
+/// name is another show's, and the words they go on with are in none of its
+/// names. (Titles from Nyaa, December 2026.)
+#[test]
+fn an_older_series_pack_is_not_the_show_titled_with_a_year() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    let horizons = index.franchise(158871).expect("the 2023 series");
+    assert!(horizons.entry(527).is_none() && horizons.entry(1565).is_none());
+    for title in [
+        "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB",
+        "[SOSSubs] Pocket Monsters (Pokemon) - Full Advanced Generation Series (Eps 1-192 + Movies 6-9 + Specials and Bonus Content) SOFTSUB",
+        "[SOSSubs] Pocket Monsters (Pokemon) - Full Original Series (Eps 1-279 + Movies 1-5, 20-22 + Specials and Bonus Content) SOFTSUB",
+        "[SOSSubs] Pocket Monsters (Pokemon) - Indigo League (Eps 01-82 + Movie 01, 20 & 21) HARDSUB",
+        "[SOSSubs] Pocket Monsters (Pokemon) - Orange League (Eps 083 - 118 + Ep 61, Movie 02, Mystery Dungeon 1-3, & Specials)  [UPDATED]",
+    ] {
+        match identify::identify(&horizons, title) {
+            Verdict::Rival(r) => assert_eq!(r.entry, None, "{title}"),
+            other => panic!("{title}: {other:?}"),
+        }
+        // The 2019 series, whose franchise holds them all, and the same
+        // just added, with nothing but itself known.
+        let journeys = index.franchise(112153).expect("the 2019 series");
+        assert!(identify::identify(&journeys, title).is_veto(), "{title}");
+        let mut alone = graph.clone();
+        alone.nodes.retain(|n| n.id == 112153);
+        alone.edges.clear();
+        let alone = alone.build(112153, &[]).unwrap();
+        assert!(identify::identify(&alone, title).is_veto(), "{title}");
+    }
+    // Its own releases, with the year groups write and without.
+    for title in [
+        "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]",
+        "[Some-Stuffs] Pocket Monsters (2023) 137-150 (1080p) [Mini-Batch]",
+        "[NanakoRaws] Pocket Monsters (2023) - 056 (1080p).mkv (include JPsub)",
+        "[Group] Pocket Monsters - 161 (1080p)",
+    ] {
+        let verdict = identify::identify(&horizons, title);
+        assert!(!verdict.is_veto(), "{title}: {verdict:?}");
     }
 }
 
