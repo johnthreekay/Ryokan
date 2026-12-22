@@ -668,7 +668,8 @@ async fn proposed(paths: &[&str]) -> Vec<(i64, Option<i32>, bool)> {
     let (mut groups, unmatched) =
         manual_import::group_files(paths.iter().map(|p| scanned(p)).collect());
     assert!(unmatched.is_empty());
-    manual_import::match_groups(&mut groups, &|| false).await;
+    let db = ryokan::test_support::in_memory_pool().await;
+    manual_import::match_groups(&db, &mut groups, &|| false).await;
     paths
         .iter()
         .map(|p| {
@@ -863,7 +864,8 @@ async fn a_tmdb_season_one_is_still_mapped_by_its_numbers() {
 /// Each path's proposed entry, episode and tick.
 async fn ticked(paths: &[&str]) -> Vec<(i64, Option<i32>, bool)> {
     let (mut groups, _) = manual_import::group_files(paths.iter().map(|p| scanned(p)).collect());
-    manual_import::match_groups(&mut groups, &|| false).await;
+    let db = ryokan::test_support::in_memory_pool().await;
+    manual_import::match_groups(&db, &mut groups, &|| false).await;
     paths
         .iter()
         .map(|p| {
@@ -924,6 +926,121 @@ async fn a_folder_numbered_through_two_cours_is_still_split() {
         })
         .collect();
     assert_eq!(ticked(&paths).await, expected);
+    stop_franchises().await;
+}
+
+/// Weeklies of a later season, numbered on from the first one, kept under
+/// the season's name. The mappings have no such season of the show on TMDB.
+#[tokio::test]
+async fn a_season_s_absolute_numbers_are_read_under_its_own_folder() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    for folder in [
+        "Kusuriya no Hitorigoto",
+        "Kusuriya no Hitorigoto S3",
+        "Kusuriya no Hitorigoto/Season 03",
+    ] {
+        let paths = [55, 56, 60].map(|n| {
+            format!("{folder}/[ASW] Kusuriya no Hitorigoto - {n} [1080p HEVC x265 10Bit][AAC].mkv")
+        });
+        assert_proposed(&[
+            (&paths[0], 195516, 7),
+            (&paths[1], 195516, 8),
+            (&paths[2], 195516, 12),
+        ])
+        .await;
+    }
+    // Numbers of the season's own, past its end, and in a tag.
+    assert_proposed(&[
+        (
+            "Kusuriya no Hitorigoto/Season 03/[Group] Kusuriya no Hitorigoto - 05 [1080p].mkv",
+            195516,
+            5,
+        ),
+        (
+            "Kusuriya no Hitorigoto/Season 03/[Other] Kusuriya no Hitorigoto - 61 [1080p].mkv",
+            195516,
+            61,
+        ),
+        (
+            "Kusuriya no Hitorigoto/Season 03/Kusuriya no Hitorigoto - S03E55 [1080p].mkv",
+            195516,
+            55,
+        ),
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// A sequel no rule and no cached relation knows: AniList's own relations
+/// say how many episodes come before it, and a film between two seasons
+/// adds none.
+#[tokio::test]
+async fn an_unknown_sequel_s_offset_is_walked_from_anilist() {
+    use ryokan::services::manual_import::mapping::apply_season_offset;
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    let mock = MockServer::start().await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    let edge = |id: i64, format: &str, episodes: Option<i32>| {
+        json!({
+            "relationType": "PREQUEL",
+            "node": {
+                "id": id, "idMal": null,
+                "title": { "romaji": "Show Title", "english": "", "native": "" },
+                "format": format, "status": "FINISHED", "episodes": episodes,
+                "coverImage": { "large": "" }, "type": "ANIME", "seasonYear": 2020
+            }
+        })
+    };
+    // 9503 follows 9502 (13) and a film, 9502 follows 9501 (12). 9603
+    // follows an entry with no count.
+    for (id, edges) in [
+        (
+            9503,
+            vec![edge(9509, "MOVIE", Some(1)), edge(9502, "TV", Some(13))],
+        ),
+        (9502, vec![edge(9501, "TV", Some(12))]),
+        (9501, vec![]),
+        (9603, vec![edge(9602, "TV", None)]),
+    ] {
+        let mut body = detail_response(id, "Show Title", 12, None);
+        body["data"]["Media"]["relations"]["edges"] = json!(edges);
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains(format!("\"id\":{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&mock)
+            .await;
+    }
+    anibridge::seed_tmdb_episode_spans_for_tests(&[
+        (95, 1, 26, 37, 9503, 1),
+        (96, 1, 26, 37, 9603, 1),
+    ])
+    .await;
+    let db = ryokan::test_support::in_memory_pool().await;
+    for (id, read) in [(9503, (Some(5), Some(30))), (9603, (Some(30), None))] {
+        let mut g = group();
+        g.files = vec![file("Show Title/Season 03/[Group] Show Title - 30.mkv", 30)];
+        g.candidates = serde_json::from_value(json!([{
+            "id": id, "id_mal": null, "title_romaji": "Show Title Season 3",
+            "title_english": "", "title_native": "", "cover_url": "", "format": "TV",
+            "status": "FINISHED", "status_display": "", "episodes": 12,
+            "season_year": 2024, "source": "anilist", "average_score": null
+        }]))
+        .unwrap();
+        g.pick = Some(0);
+        let g = apply_season_offset(&db, g).await;
+        assert_eq!(
+            (g.files[0].episode, g.files[0].source_episode),
+            read,
+            "{id}"
+        );
+    }
     stop_franchises().await;
 }
 

@@ -77,7 +77,7 @@ Each AniList season is its own series in Ryokan, with episodes numbered from 1. 
 - A later season gets its own row.
 - Episode numbers can change. If one AniList entry covers what your library calls seasons 1 and 2, `S02E05` becomes **E17** of that entry, with a **was E05** note.
 - One season folder can split into two rows, where AniList lists the two halves of a season separately.
-- A folder numbered straight through, like `Jujutsu Kaisen - 55.mkv`, is split across the seasons. That file becomes *JUJUTSU KAISEN Season 3* **E08**, with a **was E55** note.
+- A folder numbered straight through, like `Jujutsu Kaisen - 55.mkv`, is split across the seasons. That file becomes *JUJUTSU KAISEN Season 3* **E08**, with a **was E55** note. The same file in a `Season 03` folder becomes **E08** too.
 - A number just past the last episode stays with its season. Blu-ray releases often number a bonus episode that way, like `Durarara!! - 25` after 24 episodes. If the name doesn't say Blu-ray or DVD, the file could also be the next season's first episode, so it starts unticked.
 
 Ryokan only does this renumbering for matches it made itself. If you pick a match by hand, the files keep the numbers in their names.

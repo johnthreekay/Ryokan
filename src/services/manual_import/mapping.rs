@@ -23,16 +23,26 @@
 //! their extra episode on (`Durarara!! - 25` after 24), and that is not
 //! the sequel's episode 1.
 //!
-//! Both run on the automatic pass only. A candidate the user picked, or a
+//! [`apply_season_offset`] handles the same numbers under a folder or a
+//! title that does name the season (`Season 03/Kusuriya no Hitorigoto -
+//! 55.mkv`), which the mapping has no place for: they count on from the
+//! seasons before the matched entry.
+//!
+//! All run on the automatic pass only. A candidate the user picked, or a
 //! title they typed, is taken as given.
 
 use std::collections::{BTreeMap, HashSet};
 
+use sqlx::SqlitePool;
+
 use super::{CandidateFile, SeriesGroup, matching};
-use crate::services::anibridge;
+use crate::models::{local_metadata, series};
 use crate::services::anilist::{self, AnimeDetail, AnimeEntry};
+use crate::services::media::EpisodeFile;
+use crate::services::own_season::{OwnSeason, Owner};
 use crate::services::post_processing::OVERFLOW_ALLOWANCE;
 use crate::services::source::{self, Source};
+use crate::services::{anibridge, anime_relations};
 
 /// A search-style entry from a by-id detail fetch, for a mapped
 /// AniList id the title search didn't return.
@@ -556,6 +566,116 @@ pub(super) fn is_part_of_a_run(group: &SeriesGroup) -> bool {
         count.is_some_and(|n| (1..=n).all(|ep| held.contains(&ep)))
     };
     counted_on && !whole()
+}
+
+/// The episodes before `entry` that its releases may count on from: the
+/// library row's offset under the user's numbering choice, else the one an
+/// add would store, else a walk of AniList's own relations.
+async fn episodes_before(db: &SqlitePool, entry: &AnimeEntry) -> i32 {
+    if let Ok(Some(row)) = series::get_by_anilist_id(db, entry.id).await
+        && row.cumulative_prior_episodes > 0
+    {
+        return row.numbering().absolute_offset();
+    }
+    match anime_relations::cumulative_prior_episodes(db, entry.id, entry.id_mal).await {
+        Some((offset, _)) if offset > 0 => offset,
+        _ => prequel_episodes(entry.id).await.unwrap_or(0),
+    }
+}
+
+/// `local_metadata::compute_cumulative_prior_episodes` for an entry whose
+/// relations are not cached yet. `None` when a lookup fails or an earlier
+/// entry has no count, as a chain cut short is another number.
+async fn prequel_episodes(start_id: i64) -> Option<i32> {
+    let mut seen = vec![start_id];
+    let mut before = 0i32;
+    loop {
+        let detail = anilist::get_anime_detail(*seen.last()?).await.ok()?;
+        let previous = detail
+            .relations
+            .iter()
+            .filter(|r| {
+                r.relation_type == "PREQUEL"
+                    && r.format == "TV"
+                    && !local_metadata::aired_later(r.season_year, detail.season_year)
+            })
+            .max_by_key(|r| r.episodes.unwrap_or(0));
+        let Some(previous) = previous else {
+            return Some(before);
+        };
+        if seen.len() > MAX_SEQUEL_HOPS || seen.contains(&previous.id) {
+            return None;
+        }
+        before = before.saturating_add(previous.episodes.filter(|n| *n > 0)?);
+        seen.push(previous.id);
+    }
+}
+
+/// Renumber the files of a group whose season is known and whose numbers
+/// run past the matched entry's count, when they count on from the seasons
+/// before it. Read as the library reads the same files
+/// ([`OwnSeason::whose`]), so a number that may be another part's stays.
+/// A tag (`S03E55`) counts within its season and is left to the mapping.
+pub async fn apply_season_offset(db: &SqlitePool, mut group: SeriesGroup) -> SeriesGroup {
+    let Some(pick) = group.picked().filter(|p| p.id > 0).cloned() else {
+        return group;
+    };
+    let past = |f: &CandidateFile| {
+        !f.special
+            && f.source_episode.is_none()
+            && f.episode > pick.episodes.filter(|count| *count > 0)
+    };
+    if group.tmdb_season.is_none()
+        || pick.episodes.is_none_or(|count| count <= 0)
+        || !group.files.iter().any(past)
+    {
+        return group;
+    }
+    // The files as the library scan would list them, under the season the
+    // import read off the title or the folder.
+    let (at, files): (Vec<usize>, Vec<EpisodeFile>) = group
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.special && f.source_episode.is_none())
+        .filter_map(|(at, f)| {
+            let mut file = EpisodeFile::at(&f.rel_path)?;
+            if file.tag_season().is_some() {
+                return None;
+            }
+            file.episode_number = f.episode?;
+            file.episode_last = file.episode_number + f.episode_count.max(1) - 1;
+            file.season_number = f.season.or(group.tmdb_season);
+            Some((at, file))
+        })
+        .unzip();
+    if files.is_empty() {
+        return group;
+    }
+    let offset = episodes_before(db, &pick).await;
+    if offset <= 0 {
+        return group;
+    }
+    let whose = OwnSeason::of_entry(&pick, offset).await.whose(&files);
+    let mut renumbered: Vec<i32> = Vec::new();
+    for ((at, file), whose) in at.into_iter().zip(&files).zip(whose) {
+        if whose.first != file.episode_number && matches!(whose.owner, Owner::Series { .. }) {
+            group.files[at].episode = Some(whose.first);
+            group.files[at].source_episode = Some(file.episode_number);
+            renumbered.push(file.episode_number);
+        }
+    }
+    if let (Some(lo), Some(hi)) = (renumbered.iter().min(), renumbered.iter().max()) {
+        group.resolved_by_id = true;
+        // `- 13` and `- 14` after 12 episodes can also be the season's own
+        // extras, so they take no episode another file holds.
+        let count = pick.episodes.unwrap_or(0);
+        group.low_confidence |= *hi <= count + extras_allowed(count);
+        group.mapping_note = Some(format!(
+            "Absolute numbering; episodes {lo} to {hi} count on from the earlier seasons"
+        ));
+    }
+    group
 }
 
 /// Route absolute-numbered files along `chain`. Returns `(chain index,

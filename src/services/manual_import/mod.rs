@@ -422,7 +422,7 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
     // The scanning page's Cancel discards the session. Stop searching
     // then, rather than spend the shared AniList budget on a dead scan.
     let discarded = || !session::exists(&state.import_sessions, id);
-    match_groups(&mut groups, &discarded).await;
+    match_groups(&state.db, &mut groups, &discarded).await;
     if discarded() {
         scan_canceled(state, &session.root).await;
         return Ok(());
@@ -672,7 +672,11 @@ pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
 /// and are put back in order afterwards.
 ///
 /// Once `canceled` says yes, groups not yet started come back unsearched.
-pub async fn match_groups(groups: &mut Vec<SeriesGroup>, canceled: &(dyn Fn() -> bool + Sync)) {
+pub async fn match_groups(
+    db: &SqlitePool,
+    groups: &mut Vec<SeriesGroup>,
+    canceled: &(dyn Fn() -> bool + Sync),
+) {
     let total = groups.len();
     let owned = std::mem::take(groups);
     let mut results = stream::iter(owned.into_iter().enumerate())
@@ -685,6 +689,7 @@ pub async fn match_groups(groups: &mut Vec<SeriesGroup>, canceled: &(dyn Fn() ->
             // The resolvers may split a group into several.
             let mut resolved = Vec::new();
             for g in mapping::apply_season_mapping(g).await {
+                let g = mapping::apply_season_offset(db, g).await;
                 resolved.extend(mapping::apply_absolute_numbering(g).await);
             }
             // After the resolvers, which vouch for what they map: a
@@ -1469,7 +1474,8 @@ mod tests {
             cf("B/B - 01.mkv", Some("B"), None, Some(1), None),
         ];
         let (mut groups, _) = group_files(files);
-        match_groups(&mut groups, &|| true).await;
+        let db = crate::test_support::in_memory_pool().await;
+        match_groups(&db, &mut groups, &|| true).await;
         assert_eq!(groups.len(), 2);
         for g in &groups {
             assert!(g.candidates.is_empty());

@@ -58,6 +58,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use sqlx::SqlitePool;
 
 use crate::models::{local_metadata, series};
+use crate::services::anilist::AnimeEntry;
 use crate::services::anime_relations::{self, EpisodeRange};
 use crate::services::media::EpisodeFile;
 use crate::services::numbering::Reading;
@@ -338,6 +339,37 @@ impl OwnSeason {
                 self.alone.contains(&season) || names_this_part
             }),
             Owner::OtherSeason => false,
+        }
+    }
+
+    /// The reading for an entry that need not be in the library, `offset`
+    /// episodes after the ones before it: for the numbers of its files,
+    /// not for whose a tag is.
+    pub async fn of_entry(entry: &AnimeEntry, offset: i32) -> Self {
+        let placements: Vec<_> = anibridge::tvdb_placements(entry.id)
+            .await
+            .into_iter()
+            .filter(|p| p.season > 0)
+            .collect();
+        let own: BTreeSet<i32> = [
+            &entry.title_romaji,
+            &entry.title_english,
+            &entry.title_native,
+        ]
+        .into_iter()
+        .filter_map(|name| release_title::named_season(name))
+        .chain(placements.iter().map(|p| p.season))
+        .filter(|season| *season > 1)
+        .collect();
+        let count = entry.episodes.unwrap_or(0);
+        Self {
+            count,
+            offset,
+            placed: placed_partway(&placements, offset),
+            others: others_in(entry.id, &placements, own.iter()).await,
+            elsewhere: anime_relations::numbers_elsewhere(entry.id, offset),
+            own,
+            ..Self::default()
         }
     }
 
