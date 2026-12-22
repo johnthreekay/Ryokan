@@ -1412,7 +1412,7 @@ fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     let name_ends_in_a_letter = segments.first().is_some_and(|name| {
         let normalized = normalize_title(name);
         let words: Vec<&str> = normalized.split_whitespace().collect();
-        matches!(words[..], [.., before, last]
+        matches!(*before_tag(&words), [.., before, last]
             if last.len() == 1
                 && last.chars().all(|c| c.is_ascii_alphabetic())
                 && !known.contains(last)
@@ -1463,6 +1463,22 @@ pub(super) fn tail_names_something_else(title: &str, names: &[String]) -> bool {
             .iter()
             .flat_map(|name| name_words(name))
             .any(|word| tail.contains(&word))
+}
+
+/// A name's words without the season tag or volume it ends in (`Railgun T
+/// S01`, `Railgun T Vol 8`), nor the numbers before that (`Railgun T 24
+/// S01`).
+fn before_tag<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
+    let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
+    let mut name = words;
+    loop {
+        name = match name {
+            [rest @ .., tag] if tag.strip_prefix('s').is_some_and(number) => rest,
+            [rest @ .., "season" | "vol", n] if number(n) => rest,
+            [rest @ .., n] if name.len() < words.len() && number(n) => rest,
+            _ => return name,
+        };
+    }
 }
 
 /// Words that mark a season, part or arc after a series title: what tells a
@@ -1725,6 +1741,14 @@ mod tests {
             "[Group] Toaru Kagaku no Railgun S - S01E05 [1080p]",
             "A Certain Scientific Railgun T S01E05 1080p FUNI WEB-DL AAC2.0 H.264-KS",
             "[Group] Toaru Kagaku no Railgun T - S01 [BD 1080p] (Batch)",
+            // Prowlarr's Nyaa and AnimeBytes write the tag after the name.
+            "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]",
+            "[D3] A Certain Scientific Railgun T S01  - MMR V (BD RMX 1080p FLAC)",
+            "[EA]Toaru_Kagaku_no_Railgun_T_01-25_End_ S01 [1920x1080][Hi10p]",
+            "[EA]Toaru_Kagaku_no_Railgun_T_24_ S01 [1920x1080][Hi10p][373BAEBF].mkv",
+            "[Misaka-Fans] Toaru Kagaku no Railgun T Vol.8 BDRip S01 [x265 Ma10p FLAC AAC]",
+            "[Group] Toaru Kagaku no Railgun T Season 1 [BD 1080p]",
+            "[Group] Toaru Kagaku no Railgun T Vol.8 S01 [BD 1080p]",
             "[Nep_Blanc] A Certain Scientific Railgun S - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed]",
         ] {
             assert!(names_more_than_the_series(title, &railgun), "{title}");
@@ -1732,6 +1756,8 @@ mod tests {
         for title in [
             "[Group] Toaru Kagaku no Railgun - S01E05 [1080p]",
             "[Group] Toaru Kagaku no Railgun - 05 [1080p].mkv",
+            "[Nep_Blanc] A Certain Scientific Railgun S01  - Toaru Kagaku no Railgun [1080p] [x265] [10Bit] [Dual Audio] [Subbed] V2",
+            "[WZF]Toaru_Kagaku_no_Railgun_-_01~24 S01 [HD][X264-AAC][848x480][Sub_Esp][MP4]",
             // An episode title, whatever it starts or ends with.
             "[Group] Toaru Kagaku no Railgun - Level 5 A - 05 [1080p]",
         ] {

@@ -1665,15 +1665,20 @@ fn seasons(ctx: &Ctx) -> Seasons {
     let mut hint_only = false;
     let mut part_pack = false;
     let mut part_is_volume = false;
+    let added_tag = lone_first_season_tag(ctx);
+    let mut names_later = false;
     for i in 0..ctx.toks.len() {
         if ctx.skip[i] {
             continue;
         }
+        let known = explicit.len();
         match ctx.class[i] {
             Class::Tag { season, .. } | Class::HalfTag(season) => {
                 tag.get_or_insert(season);
             }
             Class::SeasonRange(a, b) => explicit.extend(a..=b),
+            // Settled below, by what else the title says.
+            Class::SeasonShort(_) if added_tag == Some(i) => marker_seen = true,
             Class::SeasonShort(n) => {
                 explicit.push(n);
                 if let Some(b) = season_range_end(ctx, i, n) {
@@ -1750,6 +1755,20 @@ fn seasons(ctx: &Ctx) -> Seasons {
             _ => {}
         }
         marker_seen |= !explicit.is_empty();
+        // A bracket after the tag can hold another name of the entry that
+        // counts otherwise (`Baki Hanma S01 (..., Baki Saison 3)`), unless
+        // it repeats the name's own number (`Show 2 S01 (第二季)`), and `S01 -
+        // Part II` is a part of the season.
+        let of_the_name = added_tag.is_some_and(|at| {
+            let own = ctx.prev(at).and_then(|p| ctx.num(p));
+            i < at || own.is_some_and(|(n, _, _)| explicit[known..] == [n])
+        }) || ctx.toks[i].depth == 0
+            && ctx.prev(i).is_none_or(|p| ctx.class[p] != Class::PartWord);
+        names_later |= of_the_name && explicit[known..].iter().any(|&n| n > 1);
+    }
+    // Beside a later season's marker in the name it is no second season.
+    if added_tag.is_some() && !names_later {
+        explicit.insert(0, 1);
     }
     let numbers: Vec<i32> = if let Some(t) = tag {
         vec![t as i32]
@@ -1774,7 +1793,87 @@ fn seasons(ctx: &Ctx) -> Seasons {
         part_is_volume,
         hint_only,
         part_pack,
+        loose_first: added_tag.is_some_and(|i| ctx.toks[i].depth == 0),
     }
+}
+
+/// The one `S01` of a title that writes no other `S` tag and does not list
+/// it with another season (`S1 + 2nd Season`; `S01 + OVA` lists no season).
+/// Prowlarr's and Jackett's Nyaa put it after any name they read no season
+/// in, so `Mob Psycho 100 II S01` is the second season's pack and not one
+/// of two seasons.
+fn lone_first_season_tag(ctx: &Ctx) -> Option<usize> {
+    let mut tags = (0..ctx.toks.len()).filter(|&i| {
+        !ctx.skip[i] && matches!(ctx.class[i], Class::SeasonShort(_) | Class::SeasonRange(..))
+    });
+    let at = tags.next()?;
+    let listed = |j: Option<usize>| {
+        j.is_some_and(|j| {
+            matches!(
+                ctx.toks[j].kind,
+                Kind::Plus | Kind::Amp | Kind::Comma | Kind::RangeOp
+            )
+        })
+    };
+    (matches!(ctx.class[at], Class::SeasonShort(1))
+        && tags.next().is_none()
+        && !listed(ctx.prev(at))
+        && ctx.next(at).is_none_or(|j| {
+            !listed(Some(j)) || lists_extras(ctx, j) && !extras_before_season(ctx, j)
+        }))
+    .then_some(at)
+}
+
+/// Whether the `+`, `&` or comma at `i` adds extras (`+ OVA`, `& 2
+/// Specials`, `+Movie`), and no season or film by its name (`+0 Movie`).
+fn lists_extras(ctx: &Ctx, i: usize) -> bool {
+    if !matches!(ctx.toks[i].kind, Kind::Plus | Kind::Amp | Kind::Comma) {
+        return false;
+    }
+    let Some(what) = ctx.next(i) else {
+        return false;
+    };
+    let special = |k: usize| matches!(ctx.class[k], Class::Special | Class::Sp);
+    is_extras_word(ctx, what) || ctx.num(what).is_some() && ctx.next(what).is_some_and(special)
+}
+
+/// Whether token `i` opens a list of extras that a season follows. One a plus
+/// opens between the name and its season tag (`Show 2 + OVA & Specials
+/// S01`) hides nothing: what is before it ends the name as it would right
+/// before the tag.
+fn extras_before_season(ctx: &Ctx, i: usize) -> bool {
+    lists_extras(ctx, i)
+        && std::iter::successors(ctx.next(i), |&j| ctx.next(j))
+            .find(|&j| !in_extras_list(ctx, j))
+            .is_some_and(|j| names_season(ctx, j))
+}
+
+/// Whether a season's name starts at `i` (`S01`, `Season 2`, `2nd Season`).
+fn names_season(ctx: &Ctx, i: usize) -> bool {
+    matches!(
+        ctx.class[i],
+        Class::SeasonShort(_) | Class::SeasonRange(..) | Class::SeasonWord
+    ) || ctx.next(i).is_some_and(|word| {
+        ctx.class[word] == Class::SeasonWord && ctx.ordinal_before_season_word(word).is_some()
+    })
+}
+
+/// Whether token `i` can stand in a list of extras (`+ OVA & 2 Specials`).
+fn in_extras_list(ctx: &Ctx, i: usize) -> bool {
+    matches!(
+        ctx.toks[i].kind,
+        Kind::Plus | Kind::Amp | Kind::Comma | Kind::Num { .. }
+    ) || ctx.toks[i].lower == "and"
+        || is_extras_word(ctx, i)
+}
+
+/// A word for what a pack holds beside its episodes (`OVA`, `Movies`,
+/// `NCED`, `Extras`). `Extra` alone opens names (`Extra Edition`).
+fn is_extras_word(ctx: &Ctx, i: usize) -> bool {
+    matches!(
+        ctx.class[i],
+        Class::Special | Class::Sp | Class::Movie | Class::Movies | Class::Extra
+    ) || ctx.toks[i].lower == "extras"
 }
 
 /// The end of a season range starting at `S01` (token `i`): `S01-04`,
@@ -1838,6 +1937,8 @@ fn season_word_numbers(ctx: &Ctx, i: usize, out: &mut Vec<u32>) {
         let Some((v, _, _)) = ctx.num(m) else { return };
         match ctx.toks[op].kind {
             Kind::RangeOp if v > n && v <= MAX_SEASON => out.extend(n + 1..=v),
+            // `Season 3 + 2 OVAs S01`.
+            Kind::Plus if extras_before_season(ctx, op) => return,
             Kind::Comma | Kind::Alt | Kind::Amp | Kind::Plus => out.push(v),
             _ => return,
         }
@@ -1908,12 +2009,20 @@ fn roman_is_marker(ctx: &Ctx, i: usize) -> bool {
         return false;
     }
     let Some(n) = ctx.next(i) else { return true };
-    // `V` is a letter too often: only `DanMachi V - 13`.
+    // `V` is a letter too often: only `DanMachi V - 13`, or with a
+    // first-season tag between (`DanMachi V S01 - 01~15`).
     if matches!(ctx.class[i], Class::Roman(5)) {
-        return ctx.toks[n].kind == Kind::SegDash
-            && ctx
-                .next(n)
-                .is_some_and(|w| ctx.episode_num(w).is_some() || ctx.toks[w].text == "第");
+        let dash = if matches!(ctx.class[n], Class::SeasonShort(1)) {
+            ctx.next(n)
+        } else {
+            Some(n)
+        };
+        return dash.is_some_and(|d| {
+            ctx.toks[d].kind == Kind::SegDash
+                && ctx
+                    .next(d)
+                    .is_some_and(|w| ctx.episode_num(w).is_some() || ctx.toks[w].text == "第")
+        });
     }
     match ctx.toks[n].kind {
         Kind::Open(_)
@@ -1923,7 +2032,14 @@ fn roman_is_marker(ctx: &Ctx, i: usize) -> bool {
         | Kind::Comma
         | Kind::LeadDash => true,
         Kind::Num { .. } => true,
-        Kind::Word => ctx.class[n].is_meta() || matches!(ctx.class[n], Class::Batch | Class::End),
+        Kind::Plus => extras_before_season(ctx, n),
+        Kind::Word => {
+            ctx.class[n].is_meta()
+                || matches!(
+                    ctx.class[n],
+                    Class::Batch | Class::End | Class::SeasonShort(1)
+                )
+        }
         _ => false,
     }
 }
@@ -2623,6 +2739,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
     let mut punct_from: Option<usize> = None;
     let mut inner_bracket = false;
     let mut stopped_at: Option<usize> = None;
+    let mut in_extras = false;
     for (at, &i) in run.iter().enumerate() {
         let tok = &ctx.toks[i];
         let next = run.get(at + 1).copied();
@@ -2711,6 +2828,32 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
             stopped_at = Some(i);
             break;
         }
+        // `[Group]  S01 [BDMV] Show`: a season tag before the brackets
+        // before the name.
+        if out.is_empty()
+            && matches!(ctx.class[i], Class::SeasonShort(_))
+            && ctx
+                .toks
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.kind, Kind::Open(_)))
+        {
+            continue;
+        }
+        // Extras a pack lists beside its season are no part of the name
+        // (`Show - S01+OVA`, `Show + 2 Specials S01`). It goes on with the
+        // season, or behind a dash or a ` | ` (`Show S01 + OVA | Alternate
+        // Title`).
+        if in_extras {
+            let season = names_season(ctx, i);
+            let more = matches!(tok.kind, Kind::SegDash | Kind::Alt)
+                && tok.sep != Sep::None
+                && next.is_some_and(|n| !is_extras_word(ctx, n));
+            if !season && !more {
+                continue;
+            }
+            in_extras = false;
+            sep = season.then_some(" ");
+        }
         let word = tok.is_word();
         let number = ctx.num(i);
         match tok.kind {
@@ -2720,6 +2863,10 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
             Kind::Alt if !out.is_empty() => sep = Some(" / "),
             // `KIZUMONOGATARI -Koyomi Vamp-`.
             Kind::LeadDash if !out.is_empty() => sep = Some(" "),
+            Kind::Plus if !out.is_empty() && lists_extras(ctx, i) => {
+                in_extras =
+                    run[..at].iter().any(|&j| names_season(ctx, j)) || extras_before_season(ctx, i);
+            }
             // In-title punctuation (`Sound!`, `Let's & Go!!`, `Diamond no
             // Ace: Act II`, `Tensei Kizoku, Kantei Skill`).
             Kind::Other | Kind::Amp | Kind::Comma | Kind::Colon if !out.is_empty() => {
@@ -2774,6 +2921,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
                         title_word(n)
                             || ctx.num(n).is_some()
                             || matches!(ctx.toks[n].kind, Kind::SegDash | Kind::Alt)
+                            || ctx.toks[n].kind == Kind::Plus && extras_before_season(ctx, n)
                             // `Saving 80,000 Gold`.
                             || ctx.toks[n].kind == Kind::Comma
                                 && ctx.toks[n].sep == Sep::None

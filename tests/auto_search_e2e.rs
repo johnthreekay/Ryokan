@@ -7595,6 +7595,109 @@ async fn add_torznab(state: &AppState, name: &str, uri: &str) {
     ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
 }
 
+/// Prowlarr's Nyaa ("Improve Sonarr compatibility") and AnimeBytes write
+/// `S01` after a sequel's name. Search batch for the first season, by the
+/// sequel's packs alone and then with one of its own beside them.
+#[tokio::test]
+async fn a_batch_search_takes_no_sequels_pack_an_indexer_tagged_s01() {
+    const SEQUELS: [&str; 4] = [
+        "[Nep_Blanc] A Certain Scientific Railgun S S01  - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed]",
+        "[MK] A Certain Scientific Railgun S S01 [BD 1080p][Hi10][Dual Audio]",
+        "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]",
+        "[Erai-raws] Toaru Kagaku no Railgun T S01  - 01 ~ 25 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+    ];
+    const OWN: &str = "[Exiled-Destiny] A Certain Scientific Railgun S01 [Dual Audio]";
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+
+    for own in [None, Some(OWN)] {
+        let titles: Vec<(&str, String)> = SEQUELS
+            .into_iter()
+            .chain(own)
+            .zip(0x2240..)
+            .map(|(title, n)| (title, format!("{n:040x}")))
+            .collect();
+        let tracker = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(torznab_items(&titles)))
+            .mount(&tracker)
+            .await;
+
+        let entry = |id: i64, romaji: &str, english: &str, episodes: i32, year: i32| {
+            let mut d = detail_for(id, romaji);
+            d.title_english = english.into();
+            d.episodes = Some(episodes);
+            d.season_year = Some(year);
+            d.end_year = Some(year);
+            d
+        };
+        let first = entry(
+            6213,
+            "Toaru Kagaku no Railgun",
+            "A Certain Scientific Railgun",
+            24,
+            2009,
+        );
+        let railgun_s = entry(
+            16049,
+            "Toaru Kagaku no Railgun S",
+            "A Certain Scientific Railgun S",
+            24,
+            2013,
+        );
+        let railgun_t = entry(
+            104462,
+            "Toaru Kagaku no Railgun T",
+            "A Certain Scientific Railgun T",
+            25,
+            2020,
+        );
+        let state = build_state().await;
+        let series_id =
+            ryokan::test_support::seed_series(&state.db, first.id, &first.title_romaji).await;
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, first.id, None, &first)
+            .await
+            .unwrap();
+        seed_relatives_in_caches(
+            &state.db,
+            &first,
+            &[(&railgun_s, "SEQUEL"), (&railgun_t, "SEQUEL")],
+        )
+        .await;
+        ryokan::models::config::save_config(&state.db, &default_config())
+            .await
+            .unwrap();
+        add_torznab(&state, "Prowlarr", &tracker.uri()).await;
+        let client = install_recording_default_torrent_client(&state).await;
+
+        let searched = ryokan::handlers::library::search::search_batch_releases(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(series_id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        match own {
+            None => {
+                let (status, message) = searched.expect_err("only the sequels' packs");
+                assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{message}");
+                assert!(client.add_calls().is_empty());
+            }
+            Some(own) => {
+                let axum::response::Json(report) = searched.expect("its own pack");
+                let grabbed: Vec<&str> = report
+                    .grabbed
+                    .iter()
+                    .map(|g| g.release_title.as_str())
+                    .collect();
+                assert_eq!(grabbed, [own], "{report:?}");
+                assert_eq!(client.add_calls().len(), 1);
+            }
+        }
+    }
+    unset_nyaa_base();
+}
+
 async fn down_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -9989,4 +10092,253 @@ async fn an_extra_episode_is_found_by_its_own_name() {
         dump_logs(&state.db).await
     );
     unset_nyaa_base();
+}
+
+/// Search batch for `target` in a fresh library, with one torznab indexer
+/// that answers every search with `title`: how many releases it grabbed.
+/// `others` are the relatives, each in the library as well when flagged.
+async fn batch_search_grabs(
+    title: &str,
+    target: &AnimeDetail,
+    others: &[(&AnimeDetail, &str, bool)],
+) -> usize {
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(torznab_items(&[(title, format!("{:040x}", 0x99))])),
+        )
+        .mount(&tracker)
+        .await;
+    let state = build_state().await;
+    let library = std::iter::once(target).chain(others.iter().filter(|o| o.2).map(|o| o.0));
+    let mut target_id = None;
+    for detail in library {
+        let id =
+            ryokan::test_support::seed_series(&state.db, detail.id, &detail.title_romaji).await;
+        ryokan::models::metadata_cache::upsert(&state.db, id, detail.id, None, detail)
+            .await
+            .unwrap();
+        target_id.get_or_insert(id);
+    }
+    let relatives: Vec<_> = others.iter().map(|o| (o.0, o.1)).collect();
+    seed_relatives_in_caches(&state.db, target, &relatives).await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    add_torznab(&state, "Prowlarr", &tracker.uri()).await;
+    let client = install_recording_default_torrent_client(&state).await;
+    let _ = ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(target_id.expect("the target")),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await;
+    client.add_calls().len()
+}
+
+/// A first season's pack that lists the film in it is still that season's.
+#[tokio::test]
+async fn a_first_seasons_pack_that_lists_the_film_is_still_its_own() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+    let entry = |id: i64, romaji: &str, english: &str, format: &str, episodes: i32, year: i32| {
+        let mut d = detail_for(id, romaji);
+        d.title_english = english.into();
+        d.format = format.into();
+        d.episodes = Some(episodes);
+        d.season_year = Some(year);
+        d.end_year = Some(year);
+        d
+    };
+    let series = entry(1, "Cowboy Bebop", "Cowboy Bebop", "TV", 26, 1998);
+    let film = entry(
+        5,
+        "Cowboy Bebop: Tengoku no Tobira",
+        "Cowboy Bebop: The Movie - Knockin' on Heaven's Door",
+        "MOVIE",
+        1,
+        2001,
+    );
+    let title = "[Anime Chap] Cowboy Bebop (Complete Anime Collection) - Season 1, Specials &amp; Movie [BD 1080p] [Dual Audio] - {Batch}";
+    let grabs = batch_search_grabs(title, &series, &[(&film, "SIDE_STORY", false)]).await;
+    unset_nyaa_base();
+    assert_eq!(grabs, 1);
+}
+
+/// A pack that lists its OVA is the series' and not the OVA's, both in the
+/// library or not.
+#[tokio::test]
+async fn a_first_seasons_pack_that_lists_the_ova_is_not_grabbed_for_the_ova() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+    let entry = |id: i64, romaji: &str, english: &str, format: &str, episodes: i32, year: i32| {
+        let mut d = detail_for(id, romaji);
+        d.title_english = english.into();
+        d.format = format.into();
+        d.episodes = Some(episodes);
+        d.season_year = Some(year);
+        d.end_year = Some(2015);
+        d
+    };
+    let series = entry(
+        20966,
+        "Yamada-kun to 7-nin no Majo",
+        "Yamada and the Seven Witches",
+        "TV",
+        12,
+        2015,
+    );
+    let ova = entry(
+        20740,
+        "Yamada-kun to 7-nin no Majo (OVA)",
+        "Yamada and the Seven Witches (OVA)",
+        "OVA",
+        2,
+        2014,
+    );
+    let amagami = entry(8676, "Amagami SS", "Amagami SS", "TV", 25, 2010);
+    let amagami_ova = entry(9117, "Amagami SS OVA", "", "OVA", 6, 2011);
+    let fake = entry(
+        166617,
+        "Fate/strange Fake",
+        "Fate/strange Fake",
+        "TV",
+        13,
+        2015,
+    );
+    let dawn = entry(
+        154966,
+        "Fate/strange Fake: Whispers of Dawn",
+        "Fate/strange Fake -Whispers of Dawn-",
+        "SPECIAL",
+        1,
+        2015,
+    );
+    let mut wrong: Vec<String> = Vec::new();
+    for (title, series, ova) in [
+        (
+            "[Group] Yamada-kun to 7-nin no Majo S01 + OVA [BD 1080p]",
+            &series,
+            &ova,
+        ),
+        (
+            "[Group] Yamada-kun to 7-nin no Majo + OVA S01 [BD 1080p]",
+            &series,
+            &ova,
+        ),
+        (
+            "[Group] Yamada-kun to 7-nin no Majo - S01+OVA [BD 1080p]",
+            &series,
+            &ova,
+        ),
+        (
+            "[FLAV1N] Amagami SS - S01-S02+OVA (BD 1080p AV1 Opus) [Dual-Subs]",
+            &amagami,
+            &amagami_ova,
+        ),
+        (
+            "[Ironclad] Fate strange Fake - S01+Movie [BD.1080p.AV1] | Fate/Strange Fake (Dual-Audio, Multi-Subs)",
+            &fake,
+            &dawn,
+        ),
+    ] {
+        for both in [true, false] {
+            for (target, other, relation, expected) in
+                [(series, ova, "SIDE_STORY", 1), (ova, series, "PARENT", 0)]
+            {
+                let grabs = batch_search_grabs(title, target, &[(other, relation, both)]).await;
+                if grabs != expected {
+                    wrong.push(format!(
+                        "{grabs} grabs for {}, both in the library: {both} | {title}",
+                        target.title_romaji,
+                    ));
+                }
+            }
+        }
+    }
+    unset_nyaa_base();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `S01` pack that fits a series and its remake alike is grabbed for neither
+/// when both are in the library, and never for the older one: posted since
+/// the remake began, it may be the remake's.
+#[tokio::test]
+async fn an_older_series_does_not_take_its_remakes_first_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+    let entry = |id: i64, romaji: &str, english: &str, episodes: i32, years: (i32, i32)| {
+        let mut d = detail_for(id, romaji);
+        d.title_english = english.into();
+        d.episodes = Some(episodes);
+        d.season_year = Some(years.0);
+        d.end_year = Some(years.1);
+        d
+    };
+    let kenshin = [
+        entry(
+            45,
+            "Rurouni Kenshin: Meiji Kenkaku Romantan",
+            "Rurouni Kenshin",
+            94,
+            (1996, 1998),
+        ),
+        entry(
+            142877,
+            "Rurouni Kenshin: Meiji Kenkaku Romantan (2023)",
+            "Rurouni Kenshin (2023)",
+            24,
+            (2023, 2023),
+        ),
+    ];
+    let basket = [
+        entry(120, "Fruits Basket", "Fruits Basket", 26, (2001, 2001)),
+        entry(
+            105334,
+            "Fruits Basket: 1st Season",
+            "Fruits Basket (2019)",
+            25,
+            (2019, 2019),
+        ),
+    ];
+    let hunter = [
+        entry(136, "HUNTER×HUNTER", "Hunter x Hunter", 62, (1999, 2001)),
+        entry(
+            11061,
+            "HUNTER×HUNTER (2011)",
+            "Hunter x Hunter (2011)",
+            148,
+            (2011, 2014),
+        ),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    for (title, [old, new]) in [
+        ("[Group] Rurouni Kenshin S01 [WEB 1080p]", &kenshin),
+        (
+            "Fruits.Basket.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+            &basket,
+        ),
+        ("[Group] Fruits Basket S01 [BD 1080p][Dual Audio]", &basket),
+        (
+            "[Group] Hunter x Hunter S01 [BD 1080p][Dual Audio]",
+            &hunter,
+        ),
+    ] {
+        for (target, other) in [(old, new), (new, old)] {
+            for both in [true, false] {
+                let grabs =
+                    batch_search_grabs(title, target, &[(other, "ALTERNATIVE", both)]).await;
+                if grabs != usize::from(!both && target.id == new.id) {
+                    wrong.push(format!(
+                        "{grabs} grabs for the {} series, both in the library: {both} | {title}",
+                        target.season_year.unwrap(),
+                    ));
+                }
+            }
+        }
+    }
+    unset_nyaa_base();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -165,7 +165,7 @@ fn is_special_format(entry: &EntryCard) -> bool {
 }
 
 /// Whether one of `claimed` is a season the entry answers to.
-fn season_fit(entry: &EntryCard, claimed: &[i32]) -> Fit {
+pub(super) fn season_fit(entry: &EntryCard, claimed: &[i32]) -> Fit {
     if entry.seasons.is_empty() {
         Fit::Unknown
     } else if entry.seasons.iter().any(|s| claimed.contains(s)) {
@@ -220,7 +220,7 @@ pub(super) fn episode_frames(entry: &EntryCard) -> Vec<(i32, Option<i32>)> {
     frames
 }
 
-fn episode_fit(entry: &EntryCard, first: i32, last: i32) -> Fit {
+pub(super) fn episode_fit(entry: &EntryCard, first: i32, last: i32) -> Fit {
     let frames = episode_frames(entry);
     if frames
         .iter()

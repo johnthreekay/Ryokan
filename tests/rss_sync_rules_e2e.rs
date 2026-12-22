@@ -5,7 +5,10 @@
 
 use async_trait::async_trait;
 use ryokan::models::direct_rss_feeds::{self, DirectRssFeedForm};
-use ryokan::models::{config, rss};
+use ryokan::models::local_metadata::replace_relations_for_provider;
+use ryokan::models::{config, metadata_cache, rss};
+use ryokan::services::anibridge;
+use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
 use ryokan::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
 };
@@ -1869,37 +1872,32 @@ async fn a_monitored_film_is_taken_and_its_trailer_is_not() {
 
 // ── A title another entry can claim ──────────────────────────────────
 
-/// Cache a library series' detail as the metadata refresh does, with
-/// one related entry: `(AniList id, title, format, episodes, year,
-/// relation)`.
-async fn cache_detail(
-    rig: &Rig,
-    series_id: i64,
-    anilist_id: i64,
-    title: &str,
+/// An AniList entry that ran in `years`.
+fn entry(
+    id: i64,
+    romaji: &str,
+    english: &str,
     format: &str,
-    year: i32,
-    related: (i64, &str, &str, i32, i32, &str),
-) {
-    use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
-    let (rel_id, rel_title, rel_format, rel_episodes, rel_year, relation) = related;
-    let detail = AnimeDetail {
+    episodes: i32,
+    years: (i32, i32),
+) -> AnimeDetail {
+    AnimeDetail {
         is_adult: false,
-        id: anilist_id,
+        id,
         id_mal: None,
-        title_romaji: title.to_string(),
-        title_english: title.to_string(),
+        title_romaji: romaji.to_string(),
+        title_english: english.to_string(),
         title_native: String::new(),
         cover_url: String::new(),
         banner_url: String::new(),
         format: format.to_string(),
         status: "FINISHED".to_string(),
         status_display: String::new(),
-        episodes: Some(1),
+        episodes: Some(episodes),
         duration: None,
         season: String::new(),
-        season_year: Some(year),
-        end_year: Some(year),
+        season_year: Some(years.0),
+        end_year: Some(years.1),
         description: String::new(),
         genres: Vec::new(),
         average_score: None,
@@ -1910,23 +1908,54 @@ async fn cache_detail(
         next_airing_at: None,
         synonyms: Vec::new(),
         streaming_episodes: Vec::new(),
-        relations: vec![RelatedEntry {
-            id: rel_id,
-            id_mal: None,
-            title_romaji: rel_title.to_string(),
-            title_english: rel_title.to_string(),
-            title_native: String::new(),
-            cover_url: String::new(),
-            format: rel_format.to_string(),
-            status: "FINISHED".to_string(),
-            status_display: String::new(),
-            episodes: Some(rel_episodes),
-            relation_type: relation.to_string(),
-            season_year: Some(rel_year),
-            media_type: "ANIME".to_string(),
-        }],
+        relations: Vec::new(),
+    }
+}
+
+fn related(to: &AnimeDetail, relation: &str) -> RelatedEntry {
+    RelatedEntry {
+        id: to.id,
+        id_mal: None,
+        title_romaji: to.title_romaji.clone(),
+        title_english: to.title_english.clone(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: to.format.clone(),
+        status: to.status.clone(),
+        status_display: String::new(),
+        episodes: to.episodes,
+        relation_type: relation.to_string(),
+        season_year: to.season_year,
+        media_type: "ANIME".to_string(),
+    }
+}
+
+/// Cache a library series' detail as the metadata refresh does, with
+/// one related entry: `(AniList id, title, format, episodes, year,
+/// relation)`.
+async fn cache_detail(
+    rig: &Rig,
+    series_id: i64,
+    anilist_id: i64,
+    title: &str,
+    format: &str,
+    year: i32,
+    related_entry: (i64, &str, &str, i32, i32, &str),
+) {
+    let (rel_id, rel_title, rel_format, rel_episodes, rel_year, relation) = related_entry;
+    let other = entry(
+        rel_id,
+        rel_title,
+        rel_title,
+        rel_format,
+        rel_episodes,
+        (rel_year, rel_year),
+    );
+    let detail = AnimeDetail {
+        relations: vec![related(&other, relation)],
+        ..entry(anilist_id, title, title, format, 1, (year, year))
     };
-    ryokan::models::metadata_cache::upsert(&rig.db, series_id, anilist_id, None, &detail)
+    metadata_cache::upsert(&rig.db, series_id, anilist_id, None, &detail)
         .await
         .expect("cache the detail");
 }
@@ -2649,4 +2678,354 @@ async fn a_counted_on_number_still_in_the_feed_stays_refused() {
             .any(|d| d.contains("Posted long before episode 12 airs")),
         "{decisions:#?}"
     );
+}
+
+/// `library` as series rows, added in that order, and the metadata of
+/// every entry of `franchise` cached as the refresh caches it.
+async fn add_entries(rig: &Rig, library: &[&AnimeDetail], franchise: &[&AnimeDetail]) {
+    for detail in library {
+        let id = rig
+            .series(
+                detail.id,
+                &detail.title_romaji,
+                detail.episodes.unwrap(),
+                "FINISHED",
+            )
+            .await;
+        set_format(rig, id, &detail.format).await;
+        sqlx::query("UPDATE series SET title_english = ? WHERE id = ?")
+            .bind(&detail.title_english)
+            .bind(id)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+        metadata_cache::upsert(&rig.db, id, detail.id, None, detail)
+            .await
+            .unwrap();
+    }
+    for detail in franchise {
+        metadata_cache::upsert_provider(&rig.db, detail.id, None, detail)
+            .await
+            .unwrap();
+        replace_relations_for_provider(&rig.db, detail.id, detail)
+            .await
+            .unwrap();
+    }
+}
+
+/// The AniList ids of the series the sync grabbed for.
+async fn grabbed_for(rig: &Rig) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT s.anilist_id FROM grabbed_torrents g JOIN series s ON s.id = g.series_id",
+    )
+    .fetch_all(&rig.db)
+    .await
+    .unwrap()
+}
+
+/// Set for good: a task the sync starts can outlive the test.
+fn close_the_providers() {
+    for api in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        // SAFETY: every test that sets them sets the same value, and no
+        // other test of this binary reads them.
+        unsafe { std::env::set_var(api, "http://127.0.0.1:9") };
+    }
+}
+
+/// A first season's pack is the series', whatever it lists or notes beside
+/// it, with the entry of that name in the library or not.
+#[tokio::test]
+async fn a_first_season_pack_with_its_extras_goes_to_the_series() {
+    close_the_providers();
+    let synonym = |mut detail: AnimeDetail, name: &str| {
+        detail.synonyms = vec![name.to_string()];
+        detail
+    };
+    let queens_blade = "[Group] Queen's Blade: Rurou no Senshi";
+    let yamada = "[Group] Yamada-kun to 7-nin no Majo";
+    let cases = [
+        (
+            vec![
+                format!("{queens_blade} S01 + Specials [BD 1080p]"),
+                format!("{queens_blade} + Specials S01 [BD 1080p]"),
+            ],
+            entry(
+                4719,
+                "Queen's Blade: Rurou no Senshi",
+                "Queen's Blade: The Exiled Virgin",
+                "TV",
+                12,
+                (2009, 2009),
+            ),
+            entry(
+                6704,
+                "Queen's Blade: Rurou no Senshi Specials",
+                "Queen's Blade: The Exiled Virgin Specials",
+                "SPECIAL",
+                6,
+                (2009, 2009),
+            ),
+            "SIDE_STORY",
+        ),
+        (
+            vec!["[Group] Anohana: The Flower We Saw That Day S01 + Movie [BD 1080p]".into()],
+            entry(
+                9989,
+                "Ano Hi Mita Hana no Namae wo Bokutachi wa Mada Shiranai.",
+                "Anohana: The Flower We Saw That Day",
+                "TV",
+                11,
+                (2011, 2011),
+            ),
+            synonym(
+                entry(
+                    15039,
+                    "Ano Hi Mita Hana no Namae wo Bokutachi wa Mada Shiranai. Movie",
+                    "Anohana the Movie: The Flower We Saw That Day",
+                    "MOVIE",
+                    1,
+                    (2013, 2013),
+                ),
+                "Anohana: The Flower We Saw That Day Movie",
+            ),
+            "ALTERNATIVE",
+        ),
+        (
+            vec![
+                format!("{yamada} S01 + OVA [BD 1080p]"),
+                format!("{yamada} + OVA S01 [BD 1080p]"),
+            ],
+            entry(
+                20966,
+                "Yamada-kun to 7-nin no Majo",
+                "Yamada and the Seven Witches",
+                "TV",
+                12,
+                (2015, 2015),
+            ),
+            entry(
+                20740,
+                "Yamada-kun to 7-nin no Majo (OVA)",
+                "Yamada and the Seven Witches (OVA)",
+                "OVA",
+                2,
+                (2014, 2015),
+            ),
+            "SIDE_STORY",
+        ),
+        // Behind the dash before the season, the seasons as a range or one.
+        (
+            vec![
+                "[FLAV1N] Amagami SS - S01-S02+OVA (BD 1080p AV1 Opus) [Dual-Subs]".into(),
+                "[Group] Amagami SS - S01+OVA [BD 1080p]".into(),
+            ],
+            entry(8676, "Amagami SS", "Amagami SS", "TV", 25, (2010, 2010)),
+            entry(9117, "Amagami SS OVA", "", "OVA", 6, (2011, 2011)),
+            "SIDE_STORY",
+        ),
+        (
+            vec!["[Ironclad] Fate strange Fake - S01+Movie [BD.1080p.AV1] | Fate/Strange Fake (Dual-Audio, Multi-Subs)".into()],
+            entry(
+                166617,
+                "Fate/strange Fake",
+                "Fate/strange Fake",
+                "TV",
+                13,
+                (2025, 2026),
+            ),
+            entry(
+                154966,
+                "Fate/strange Fake: Whispers of Dawn",
+                "Fate/strange Fake -Whispers of Dawn-",
+                "SPECIAL",
+                1,
+                (2023, 2023),
+            ),
+            "PREQUEL",
+        ),
+        (
+            vec!["[Group] Hidamari Sketch S01+SP [BD 1080p]".into()],
+            entry(
+                1852,
+                "Hidamari Sketch",
+                "Hidamari Sketch",
+                "TV",
+                12,
+                (2007, 2007),
+            ),
+            entry(
+                11237,
+                "Hidamari Sketch × SP",
+                "Hidamari Sketch x SP",
+                "SPECIAL",
+                2,
+                (2011, 2011),
+            ),
+            "SIDE_STORY",
+        ),
+        // Another season in the notes.
+        (
+            vec!["Baki Hanma S01 MULTi 1080p WEB AV1 E-AC-3 -Tsundere-Raws (NF) (VF, FRENCH, VOSTFR, Hanma Baki: Son of Ogre, Baki Saison 3)".into()],
+            synonym(
+                entry(124195, "Hanma Baki", "Baki Hanma", "ONA", 12, (2021, 2021)),
+                "Hanma Baki: SON OF OGRE",
+            ),
+            synonym(
+                entry(
+                    146646,
+                    "Hanma Baki Season 2",
+                    "Baki Hanma Season 2",
+                    "ONA",
+                    27,
+                    (2023, 2023),
+                ),
+                "Baki Hanma: Son of Ogre 2",
+            ),
+            "SEQUEL",
+        ),
+        // The release's year, in which the OVA ended.
+        (
+            vec!["[PTBR] Seitokai Yakuindomo Season 1 BD + Ovas 2020 ver.".into()],
+            entry(
+                8675,
+                "Seitokai Yakuindomo",
+                "Seitokai Yakuindomo",
+                "TV",
+                13,
+                (2010, 2010),
+            ),
+            entry(
+                20826,
+                "Seitokai Yakuindomo＊ OVA",
+                "Seitokai Yakuindomo Season 2 OVA",
+                "OVA",
+                10,
+                (2014, 2020),
+            ),
+            "SEQUEL",
+        ),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    for (titles, series, other, relation) in cases {
+        let series = AnimeDetail {
+            relations: vec![related(&other, relation)],
+            ..series
+        };
+        let other = AnimeDetail {
+            relations: vec![related(&series, "PARENT")],
+            ..other
+        };
+        for (title, both) in titles.iter().flat_map(|t| [(t, false), (t, true)]) {
+            let rig = Rig::with_config(config::Config {
+                rss_enabled: false,
+                allow_non_english: true,
+                ..Default::default()
+            })
+            .await;
+            let library = [Some(&series), both.then_some(&other)];
+            add_entries(
+                &rig,
+                &library.into_iter().flatten().collect::<Vec<_>>(),
+                &[&series, &other],
+            )
+            .await;
+            rig.serve(&[item(title, &hash(0x31))]).await;
+            rig.sync().await;
+            let taken_for = grabbed_for(&rig).await;
+            if taken_for != [series.id] {
+                wrong.push(format!(
+                    "taken for {taken_for:?}, not {}, both in the library: {both} | {title}\n{:?}",
+                    series.id,
+                    rig.decisions().await
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Prowlarr's and Jackett's Nyaa write `S01` after a sequel's name too. The
+/// pack is that sequel's or nobody's, whichever season was added to the
+/// library first: the oldest row wins the matcher's tie, and to a later
+/// season the tag says the first.
+#[tokio::test]
+async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_order() {
+    close_the_providers();
+    // Held to the end: the TVDB seasons are read on every sync.
+    let _tables = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_placements_for_tests(&[
+        (6213, 114921, 1, Some(0)),
+        (16049, 114921, 2, Some(0)),
+        (104462, 114921, 3, Some(0)),
+        (21455, 311900, 1, Some(0)),
+        (98292, 311900, 2, Some(0)),
+    ])
+    .await;
+    let railgun = |id, letter: &str, episodes, year| {
+        entry(
+            id,
+            &format!("Toaru Kagaku no Railgun{letter}"),
+            &format!("A Certain Scientific Railgun{letter}"),
+            "TV",
+            episodes,
+            (year, year),
+        )
+    };
+    let new_game = |id, title, year| entry(id, title, title, "TV", 12, (year, year));
+    // Each season with the one before it and the one after.
+    let chain = |mut seasons: Vec<AnimeDetail>| {
+        for i in 1..seasons.len() {
+            let (before, after) = (
+                related(&seasons[i - 1], "PREQUEL"),
+                related(&seasons[i], "SEQUEL"),
+            );
+            seasons[i].relations.push(before);
+            seasons[i - 1].relations.push(after);
+        }
+        seasons
+    };
+    let railguns = chain(vec![
+        railgun(6213, "", 24, 2009),
+        railgun(16049, " S", 24, 2013),
+        railgun(104462, " T", 25, 2020),
+    ]);
+    let new_games = chain(vec![
+        new_game(21455, "NEW GAME!", 2016),
+        new_game(98292, "NEW GAME!!", 2017),
+    ]);
+    let t = "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]";
+    let s = "[MK] A Certain Scientific Railgun S S01 [BD 1080p][Hi10][Dual Audio]";
+    let first = "[Exiled-Destiny] A Certain Scientific Railgun S01 [Dual Audio]";
+    let two = "[HorribleSubs] New Game!! S01 [Unoffical Batch] [480p]";
+    let mut wrong: Vec<String> = Vec::new();
+    // The library oldest row first.
+    for (seasons, title, library, expected) in [
+        (&railguns, t, &[1usize, 0][..], &[][..]),
+        (&railguns, t, &[0, 1], &[]),
+        (&railguns, t, &[1, 0, 2], &[104462i64]),
+        (&railguns, s, &[2, 1, 0], &[16049]),
+        (&railguns, s, &[0, 1, 2], &[16049]),
+        (&railguns, first, &[2, 1, 0], &[6213]),
+        (&new_games, two, &[1, 0], &[98292]),
+        (&new_games, two, &[0, 1], &[98292]),
+    ] {
+        let rig = Rig::new().await;
+        let rows: Vec<&AnimeDetail> = library.iter().map(|&i| &seasons[i]).collect();
+        add_entries(&rig, &rows, &seasons.iter().collect::<Vec<_>>()).await;
+        rig.serve(&[item(title, &hash(0x32))]).await;
+        rig.sync().await;
+        let taken_for = grabbed_for(&rig).await;
+        if taken_for != expected {
+            wrong.push(format!(
+                "taken for {taken_for:?}, not {expected:?}, of {library:?} | {title}\n{:?}",
+                rig.decisions().await
+            ));
+        }
+    }
+    anibridge::clear_cache_for_tests().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -198,6 +198,8 @@ pub(super) struct Frames {
     pub tvdb: Vec<(i32, Option<i32>)>,
     /// The TVDB show those seasons are of, when it is one show.
     pub tvdb_show: Option<i64>,
+    /// The TVDB shows whose season 1 holds the entry.
+    pub tvdb_first_of: Vec<i64>,
     /// The first year of the TVDB show (`JoJo's Bizarre Adventure (2012)`
     /// for every JoJo TV entry).
     pub tvdb_start_year: Option<i32>,
@@ -396,6 +398,9 @@ impl FranchiseGraph {
             {
                 shows.insert(row.tvdb_id);
                 entry.frames.tvdb.push((row.season, row.episode_offset));
+                if row.season == 1 {
+                    entry.frames.tvdb_first_of.push(row.tvdb_id);
+                }
                 if !entry.seasons.contains(&row.season) {
                     entry.seasons.push(row.season);
                 }

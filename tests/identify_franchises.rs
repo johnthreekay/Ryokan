@@ -753,6 +753,63 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[Ohys-Raws] Tales of Zestiria - The Cross - 13 END (MX 1280x720 x264 AAC).mp4",
         Rival(NamesFully, 21221),
     ),
+    // `S01` on a later entry's pack: Prowlarr's answers from Nyaa.
+    (
+        "jojo",
+        14719,
+        "[Moozzi2] JoJo no Kimyou na Bouken Stardust Crusaders S01 (BD 1920x1080 x265-10Bit DTS-HDMA) - TV + SP",
+        Rival(NamesMore, 20474),
+    ),
+    (
+        "jojo",
+        14719,
+        "[HorribleRips] JoJo's Bizarre Adventure S01  - Stardust Crusaders [1080p]",
+        Rival(NamesMore, 20474),
+    ),
+    (
+        "jojo",
+        20474,
+        "[Moozzi2] JoJo no Kimyou na Bouken Stardust Crusaders Egypt Hen S01 (BD 1920x1080 x265-10Bit 2Audio) - TV + SP",
+        Rival(NamesMore, 20799),
+    ),
+    (
+        "jojo",
+        20474,
+        "[HorribleSubs] JoJo's Bizarre Adventure S01 (2015) Stardust Crusaders Egypt Arc - Battle in Egypt - JoJo no Kimyou na Bouken ~ Batch 25-48 (1-24) [480p].mkv (Soft) ~ [WolfPack]",
+        Rival(Structure, 20799),
+    ),
+    (
+        "jojo",
+        20474,
+        "[HorribleSubs] JoJo's Bizarre Adventure S01 (2014) Stardust Crusaders - JoJo no Kimyou na Bouken ~ Batch 1-24 [480p].mkv (Soft) ~ [WolfPack]",
+        Target,
+    ),
+    // A remake is released as `S01` too: the tag chooses neither, however
+    // exactly the rest is the older series' name.
+    (
+        "fruits-basket",
+        120,
+        "Fruits.Basket.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+        Ambiguous(105334),
+    ),
+    (
+        "fruits-basket",
+        105334,
+        "Fruits.Basket.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+        Ambiguous(120),
+    ),
+    (
+        "hunter-x-hunter",
+        136,
+        "Hunter.X.Hunter.S01.1080p.Blu-Ray.10-Bit.Dual-Audio.DTS-HD.x265-iAHD",
+        Ambiguous(11061),
+    ),
+    (
+        "hunter-x-hunter",
+        11061,
+        "Hunter.X.Hunter.S01.1080p.Blu-Ray.10-Bit.Dual-Audio.DTS-HD.x265-iAHD",
+        Ambiguous(136),
+    ),
 ];
 
 #[test]

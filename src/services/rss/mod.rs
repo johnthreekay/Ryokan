@@ -3839,13 +3839,13 @@ impl SeriesMatch {
 
 /// `best_series_match`, then `identify` on the winner. When another entry
 /// of the winner's franchise fits the release better, that entry takes it
-/// if it is a tracked series the release also matches; otherwise only a
-/// tracked series that the year in the title is does. Never a runner-up by
-/// score: the runner-up is the series the release fits worse. When
-/// another tracked series fits it just as well (a tie), neither takes it,
-/// as Sonarr rejects a release two library series match. A tie
-/// with an untracked entry is the winner's, unless the title's name says
-/// more than both.
+/// if it is a tracked series the release also matches and its own
+/// franchise agrees; otherwise only a tracked series that the year in the
+/// title is does. Never a runner-up by score: the runner-up is the series
+/// the release fits worse. When another tracked series fits it just as
+/// well (a tie), neither takes it, as Sonarr rejects a release two library
+/// series match. A tie with an untracked entry is the winner's, unless the
+/// title's name says more than both.
 fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMatch {
     let Some(winner) = best_series_match(item, all_meta) else {
         return SeriesMatch::None;
@@ -3857,23 +3857,26 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
     else {
         return SeriesMatch::Found(winner);
     };
-    // The library row that is franchise entry `entry`, if any.
-    let row_for = |entry: i64| {
-        all_meta.iter().find(|m| {
-            m.series.id != winner.series.id
-                && (m.series.anilist_id == entry
-                    || franchise
-                        .entry(entry)
-                        .and_then(|e| e.mal_id)
-                        .is_some_and(|mal| m.series.anilist_id < 0 && m.series.mal_id == Some(mal)))
-        })
+    // Whether a library row is entry `entry` of `franchise`.
+    let is_entry = |row: &series::Series, franchise: &identify::Franchise, entry: i64| {
+        row.anilist_id == entry
+            || franchise
+                .entry(entry)
+                .and_then(|e| e.mal_id)
+                .is_some_and(|mal| row.anilist_id < 0 && row.mal_id == Some(mal))
     };
-    let rival = match identify::identify_parsed(franchise, &winner.parsed.title) {
+    // The other library row that is that entry, if any.
+    let row_for = |franchise: &identify::Franchise, entry: i64| {
+        all_meta
+            .iter()
+            .find(|m| m.series.id != winner.series.id && is_entry(&m.series, franchise, entry))
+    };
+    let mut rival = match identify::identify_parsed(franchise, &winner.parsed.title) {
         identify::Verdict::Rival(rival) => rival,
         // A tracked sequel with nothing out is no other reading: every
         // weekly of the season before it would be refused for it.
         identify::Verdict::Ambiguous { entry, title }
-            if row_for(entry).is_some_and(|m| m.out_before_start != Some(0)) =>
+            if row_for(franchise, entry).is_some_and(|m| m.out_before_start != Some(0)) =>
         {
             return SeriesMatch::Tied {
                 winner,
@@ -3890,7 +3893,7 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
         }
         _ => return SeriesMatch::Found(winner),
     };
-    if let Some(row) = rival.entry.and_then(row_for) {
+    if let Some(row) = rival.entry.and_then(|entry| row_for(franchise, entry)) {
         let parsed = parse_release(item);
         let item_tokens = auto_search::token_set(&parsed.normalized_title);
         let item_core_tokens = auto_search::token_set(&parsed.core_title);
@@ -3903,8 +3906,41 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
             collapsed: &parsed.collapsed_title,
             collapsed_core: &parsed.collapsed_core_title,
         };
-        if let Some((_, _, result)) = match_against(&parsed, &item_view, row, all_meta) {
-            return SeriesMatch::Found(result);
+        let matched = |row| match_against(&parsed, &item_view, row, all_meta).map(|(_, _, m)| m);
+        if let Some(result) = matched(row) {
+            // The row's franchise is asked as well. To Railgun S, `Railgun T
+            // S01` is the first season's by its tag; to the first season it
+            // is Railgun T's by its name.
+            let Some((theirs, identify::Verdict::Rival(second))) = row
+                .franchise
+                .as_ref()
+                .map(|f| (f, identify::identify_parsed(f, &winner.parsed.title)))
+            else {
+                return SeriesMatch::Found(result);
+            };
+            // A third series it names has to take the release as its own: a
+            // tie is no reason to pass it on twice.
+            if let Some(third) = second.entry.and_then(|entry| row_for(theirs, entry))
+                && third.franchise.as_ref().is_some_and(|f| {
+                    matches!(
+                        identify::identify_parsed(f, &winner.parsed.title),
+                        identify::Verdict::Target | identify::Verdict::Spans
+                    )
+                })
+                && let Some(result) = matched(third)
+            {
+                return SeriesMatch::Found(result);
+            }
+            // The name says more than a season tag: `New Game!! S01` is the
+            // second season's, which TVDB has as season 2.
+            let names_winner = second
+                .entry
+                .is_some_and(|entry| is_entry(&winner.series, theirs, entry));
+            match (rival.tier.is_by_name(), second.tier.is_by_name()) {
+                (true, false) => return SeriesMatch::Found(result),
+                (false, true) if names_winner => return SeriesMatch::Found(winner),
+                _ => rival = second,
+            }
         }
     }
     // The winner's franchise need not hold the show the title is about,

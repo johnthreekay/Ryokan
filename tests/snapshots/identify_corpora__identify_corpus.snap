@@ -186,8 +186,6 @@ missed [14397] [14397: rival 10800 (names_fully)] relatives [10800: target] x1
     [DB] Chihayafuru 2+OVA [Dual Audio 10bit BD1080p][HEVC-x265]
 missed [144] [144: rival 1530 (structure)] relatives [] x1
     [Kametsu] Kanon (2006) [BD 1080p Hi10 FLAC] [Dual-Audio]
-missed [1460] [1460: rival 1459 (marker)] relatives [1459: target] x1
-    Tekkaman.Blade.II.S01.1080p.BluRay.REMUX.AVC.FLAC.2.0-NAN0
 missed [146409] [146409: rival 153499 (structure)] relatives [153499: target] x1
     [YueHuang] 神印王座 | Shen Yin Wangzuo | Throne of Seal - 86 (4K | 2160p)
 missed [147103, 169441] [147103: rival 167486 (structure)] relatives [] x1
@@ -724,8 +722,6 @@ tie [112641] [112641: target] relatives [101921: tie 112641] x2
     [Anime Time] Kaguya Sama - Love Is War Season 02 OVA [1080p][HEVC 10bit x265][AAC][Eng Sub]
 tie [112641] [112641: tie 101921] relatives [101921: tie 112641] x4
     [ToonsHub] Kaguya-sama Love is War S00E15 1080p CR WEB-DL DUAL AAC2.0 H.264 (Dual-Audio, Multi-Subs)
-tie [125351] [125351: tie 136137] relatives [216645: tie 125351] x2
-    [Gecko] Hetalia World Stars - S01 + ExtraS S00E01-S00E03/13-15 (ヘタリア World★Stars; Hetalia World★Stars) [CTHP.WEB-DL 1080P AVC, AAC, D-SUB][BATCH]
 tie [125368, 151384, 165557, 194884] [194884: rival 101921 (names_fully)] relatives [101921: tie 112641, 112641: tie 101921] x2
     [AnoZu] Kaguya-sama: Love Is War S00E15 Chika Fujiwara Wants to Surprise Miyuki Shirogane Wants to Talk Kaguya Shinomiyas Impossible Task 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264 | Kaguya-sama wa Kokurasetai: Otona e no Kaidan
 tie [125368, 151384, 165557, 194884] [] relatives [101921: tie 112641, 112641: tie 101921] x1
@@ -772,8 +768,6 @@ tie [1760, 1761] [1760: tie 4039] relatives [4039: tie 1760] x1
     Golgo 13 - TV Series (1080p) [Dual-Audio]
 tie [177634, 213658] [177634: tie 213658, 213658: target] relatives [18689: target, 105749: tie 213658] x3
     [AnoZu] Ace of Diamond S04E14 1080p CR WEB-DL AAC 2.0 H.264 | Diamond no Ace: Act II Second Season Part 2
-tie [177699] [177699: target] relatives [218740: tie 468] x1
-    [SubsNoJutsu] THE GHOST IN THE SHELL - S01 (1080p WEB x264 EAC3) [Batch]
 tie [178789] [178789: target] relatives [108465: tie 178789] x2
     [Anime Time] Mushoku Tensei Jobless Reincarnation Season 3 Part 1 [1080p][HEVC 10bit x265][AAC][Dual-Audio] [Multi Sub] [Batch]
 tie [178789] [] relatives [108465: tie 178789] x1
@@ -814,8 +808,6 @@ tie [20657] [20657: tie 21180] relatives [21180: tie 20657] x1
     [Beatrice-Raws] Saenai Heroine no Sodatekata [BDRip 1920x1080 HEVC FLAC]
 tie [20958] [] relatives [16498: tie 110277] x2
     [Nep_Blanc] Attack on Titan 2 - Shingeki no Kyojin 2 [1080p] [x265] [10Bit] [Dual Audio] [Subbed] [Small]
-tie [210, 149939] [210: target, 149939: rival 210 (structure)] relatives [1007: tie 210] x1
-    [BBT-RMX] Ranma ½ Season 1 (BD 1080p x264 Hi10P FLAC) | Ranma 1/2
 tie [21209, 21247, 21489, 100451, 102508] [] relatives [20678: rival 21110 (names_more), 21110: tie 102508] x1
     [Nep_Blanc] Shinmai Maou No Testament BURST OVA [1080p] [x265] [10Bit] [Subbed]
 tie [212503] [] relatives [148116: tie 212503] x12
@@ -862,8 +854,6 @@ tie [550] [550: target] relatives [2006: tie 550] x1
     [T-N]Yu-Gi-Oh Toei series
 tie [6213] [6213: tie 16049] relatives [104462: tie 6213] x4
     [Nep_Blanc] A Certain Scientific Railgun - Toaru Kagaku no Railgun [1080p] [x265] [10Bit] [Dual Audio] [Subbed]
-tie [6336] [6336: target] relatives [80: tie 95] x2
-    [Kawatare] Mobile Suit Gundam Unicorn S01 (BD 1080p DD+ x265) | Kidou Senshi Gundam Unicorn
 tie [6956] [6956: rival 20819 (names_fully)] relatives [10521: rival 20819 (names_fully), 20819: tie 6956] x8
     [BlurayDesuYo] Working!!! (BD 1920x1080 10bit FLAC)
 tie [6956] [6956: tie 10521] relatives [10521: tie 6956, 20819: tie 6956] x1
@@ -876,8 +866,6 @@ tie [813] [813: tie 223] relatives [223: tie 813] x3
     Dragon Ball Z - Box 14 Remaster (BDRip 1080p x265 AC3 Multi) - Ryūjin 竜神
 tie [8557] [8557: tie 10378] relatives [10378: tie 8557] x1
     Shinryaku! Ika Musume (Complete Batch) [10bit BD 720p]
-tie [8675] [8675: target] relatives [10119: tie 8675, 20448: rival 8675 (structure)] x1
-    [Dragon-Releases] Seitokai Yakuindomo Season 1 (BD 1080p x264 Hi10P FLAC)
 tie [8675] [8675: tie 20448] relatives [10119: rival 8675 (names_fully), 20448: tie 8675] x1
     [Coalgirls]_Seitokai_Yakuindomo_(1280x720_Blu-Ray_FLAC)
 tie [8687] [8687: tie 501] relatives [501: tie 2471, 2471: tie 501] x1
@@ -1106,8 +1094,6 @@ wrong [14467] [] relatives [20913: target] x7
     [uluh] K - Return of Kings - 04
 wrong [146065, 166873] [] relatives [108465: rival 178789 (structure), 178789: target] x11
     [Doomdos] - Mushoku Tensei: Jobless Reincarnation Season 3 - 第01话 - [1080p BILIBILI COM WEB-DL]
-wrong [1460] [1460: rival 1459 (marker)] relatives [1459: target] x1
-    Tekkaman.Blade.II.S01.1080p.BluRay.REMUX.AVC.FLAC.2.0-NAN0
 wrong [146409] [146409: rival 153499 (structure)] relatives [153499: target] x1
     [YueHuang] 神印王座 | Shen Yin Wangzuo | Throne of Seal - 86 (4K | 2160p)
 wrong [14741, 15687, 15879, 16934, 19021, 20582, 20660, 20777, 20889, 98762] [14741: rival 18671 (names_more)] relatives [18671: target] x2

@@ -229,6 +229,11 @@ struct Group {
 /// Every labeled title judged. Franchises are built once per entry and
 /// kept while the titles of one franchise run.
 fn judge_corpus() -> Vec<Judged> {
+    judge_titles(labeled_titles())
+}
+
+/// [`judge_corpus`] over other titles, each with its AniDB anime.
+fn judge_titles(labeled: Vec<(String, i64)>) -> Vec<Judged> {
     let vendored = vendored();
     // Each entry's titles as the gate compares them.
     let names: HashMap<i64, Vec<String>> = vendored
@@ -248,7 +253,7 @@ fn judge_corpus() -> Vec<Judged> {
         })
         .collect();
     let mut by_aid: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    for (title, aid) in labeled_titles() {
+    for (title, aid) in labeled {
         if vendored.labels.contains_key(&aid) {
             by_aid.entry(aid).or_default().push(title);
         }
@@ -357,11 +362,11 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 /// tied title, so a moved number shows which titles moved.
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
-    const RECOGNIZED_MIN: usize = 16_099;
-    const MISSED_MAX: usize = 1_250;
-    const BLOCKED_MIN: usize = 6_568;
-    const WRONG_TARGET_MAX: usize = 1_181;
-    const WRONG_TIE_MAX: usize = 301;
+    const RECOGNIZED_MIN: usize = 16_117;
+    const MISSED_MAX: usize = 1_249;
+    const BLOCKED_MIN: usize = 6_576;
+    const WRONG_TARGET_MAX: usize = 1_180;
+    const WRONG_TIE_MAX: usize = 294;
 
     let judged = judge_corpus();
     let count = |f: fn(&Judged) -> bool| judged.iter().filter(|j| f(j)).count();
@@ -634,6 +639,216 @@ fn a_films_year_does_not_date_the_seasons_before_it() {
         let franchise = index.franchise(id).unwrap();
         assert_eq!(identify::identify(&franchise, pack), Verdict::Spans, "{id}");
     }
+}
+
+/// Prowlarr's and Jackett's Nyaa ("Improve Sonarr compatibility") write
+/// ` S01 ` after the name of a title they read no season or episode in,
+/// a sequel's too. These are Prowlarr's answers for Railgun, word for
+/// word: a sequel's pack is the sequel's, and the first season keeps its
+/// own.
+#[test]
+fn a_sequels_pack_tagged_as_a_first_season_stays_the_sequels() {
+    const RAILGUN: i64 = 6213;
+    const RAILGUN_S: i64 = 16049;
+    const RAILGUN_T: i64 = 104462;
+    let vendored = vendored();
+    let index = vendored.graph.index();
+    let mut wrong = Vec::new();
+    for (entry, titles) in [
+        (
+            RAILGUN,
+            &[
+                "[Exiled-Destiny] A Certain Scientific Railgun S01 [Dual Audio]",
+                "[Nep_Blanc] A Certain Scientific Railgun S01  - Toaru Kagaku no Railgun [1080p] [x265] [10Bit] [Dual Audio] [Subbed] V2",
+                "[Sav1or] Toaru Kagaku no Railgun S01 (A Certain Scientific Railgun) Complete + OVAs [1080p][AV1][OPUS][Dual Audio]",
+                "[WZF]Toaru_Kagaku_no_Railgun_-_01~24 S01 [HD][X264-AAC][848x480][Sub_Esp][MP4]",
+            ][..],
+        ),
+        (
+            RAILGUN_S,
+            &[
+                "[MK] A Certain Scientific Railgun S S01 [BD 1080p][Hi10][Dual Audio]",
+                "[Exiled-Destiny] A Certain Scientific Railgun S S01 [Dual Audio]",
+                "[Nep_Blanc] A Certain Scientific Railgun S S01  - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed]",
+                "[UQW] Toaru Kagaku no Railgun S S01 [BDRip 1080p AVC-YUV420P10 FLAC]",
+                "[WZF]Toaru_Kagaku_no_Railgun_S_-_01~11 S01 [HD][X264-AAC][1280X720][Sub_Esp][MP4]",
+            ],
+        ),
+        (
+            RAILGUN_T,
+            &[
+                "[GJM] To Aru Kagaku no Railgun T S01 (A Certain Scientific Railgun T) (inofficial batch)",
+                "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]",
+                "[Almighty] Toaru Kagaku no Railgun T v2 S01 [BD 1920x1080 x264 FLAC][Multiple Subs]",
+                "[D3] A Certain Scientific Railgun T S01  - MMR V (BD RMX 1080p FLAC)",
+                "[Erai-raws] Toaru Kagaku no Railgun T S01  - 01 ~ 25 [480p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+                "[EA]Toaru_Kagaku_no_Railgun_T_01-25_End_ S01 [1920x1080][Hi10p]",
+                "[EA]Toaru_Kagaku_no_Railgun_T_24_ S01 [1920x1080][Hi10p][373BAEBF].mkv",
+                "[Misaka-Fans] Toaru Kagaku no Railgun T Vol.8 BDRip S01 [x265 Ma10p FLAC AAC]",
+                "[Airota&VCB-Studio&LoliHouse] Toaru Kagaku no Railgun T / とある科学の超電磁砲 S01 [レールガン]T 10-bit 1080p HEVC BDRip [Fin]",
+            ],
+        ),
+    ] {
+        for title in titles {
+            for target in [RAILGUN, entry] {
+                let franchise = index.franchise(target).expect("vendored");
+                let verdict = identify::identify(&franchise, title);
+                let right = if target == entry {
+                    verdict == Verdict::Target
+                } else {
+                    matches!(&verdict, Verdict::Rival(r) if r.entry == Some(entry))
+                };
+                if !right {
+                    wrong.push(format!("for {target}: {title}\n    {verdict:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A first-season tag says nothing between a series and a namesake with a
+/// first season of its own, and a film the title lists beside the season
+/// does not make the pack the film's.
+#[test]
+fn a_first_season_tag_picks_no_namesake_and_no_listed_film() {
+    let vendored = vendored();
+    let index = vendored.graph.index();
+    let mut wrong = Vec::new();
+    let mut check = |target: i64, title: &str, right: fn(&Verdict) -> bool| {
+        let verdict = identify::identify(&index.franchise(target).expect("vendored"), title);
+        if !right(&verdict) {
+            wrong.push(format!("for {target}: {title}\n    {verdict:?}"));
+        }
+    };
+    let tie = |v: &Verdict| matches!(v, Verdict::Ambiguous { .. });
+    let own = |v: &Verdict| *v == Verdict::Target;
+    // The 1996 series and the 2023 one, whose release this is.
+    let kenshin = "Rurouni Kenshin S01 1080p CR WEB-DL AAC2.0 H 264-VARYG (Rurouni Kenshin: Meiji Kenkaku Romantan, Dual-Audio, Multi-Subs)";
+    // The 1992 OVA and the 2015 series, "Ushio to Tora (TV)" to AniList.
+    let ushio = "[HorribleRips] Ushio to Tora S1 [1080p]";
+    for (title, entries) in [(kenshin, [45, 142877]), (ushio, [842, 21038])] {
+        for entry in entries {
+            check(entry, title, tie);
+        }
+    }
+    // A second cour is in its series' season: the name decides.
+    let cour = "[Group] Vanitas no Carte S01 [BD 1080p]";
+    check(131646, cour, own);
+    check(135136, cour, Verdict::is_veto);
+    // So does a sequel AniList dates, with no season 1 of its own.
+    let stars = "[Gecko] Hetalia World Stars - S01 + ExtraS S00E01-S00E03/13-15 (ヘタリア World★Stars; Hetalia World★Stars) [CTHP.WEB-DL 1080P AVC, AAC, D-SUB][BATCH]";
+    check(125351, stars, own);
+    check(216645, stars, Verdict::is_veto);
+    for title in [
+        "[Anime Chap] Cowboy Bebop (Complete Anime Collection) - Season 1, Specials & Movie [BD 1080p] [Dual Audio] - {Batch}",
+        "Cowboy Bebop S01 1080p Hi10p BluRay FLAC5.1 x264 [CTR] (English Dubbed Dual Audio) (Includes the Movie - Knockin' on Heaven's Door)",
+    ] {
+        check(1, title, own);
+    }
+    // A part or a volume number: not the first cour's for having its name.
+    let part = "[LostYears] The Case Study of Vanitas - Season 01 Part 02 (S01 P2) (WEB 1080p x264 AAC E-AC3) [Dual-Audio] (Vanitas no Karte \\ Carte)";
+    check(131646, part, tie);
+    let volume = "Spy x Family Vol 5 (BDRip 1280x720 H264 AAC)";
+    check(140960, volume, tie);
+    // The later one of the two leaves it.
+    check(142838, volume, Verdict::is_veto);
+    let volume = "[SallySubs] Bungou Stray Dogs - Vol.01 [BD 1080p FLAC]";
+    check(21311, volume, |v| !v.is_veto());
+    check(21679, volume, Verdict::is_veto);
+    // Both parts, named in full by the first of its names.
+    check(
+        108465,
+        "BD Mushoku Tensei: Isekai Ittara Honki Dasu / Mushoku Tensei: Jobless Reincarnation Season 1 + Season 1 part 2 + Special 1080p OPUS / ACC",
+        own,
+    );
+    // The year says which of two, though both ran in it.
+    let dated = "[ZG] Doraemon S01 (2005) 041 (720p)";
+    check(8687, dated, own);
+    check(2471, dated, Verdict::is_veto);
+    let older = "[izzybell] Urusei Yatsura S01 (1981) COMPLETE (001-195 + SP1 + OVAs) [1080p] [BDrip] [x265] [FLAC]";
+    check(143277, older, Verdict::is_veto);
+    // Two entries of one name, "Gintama. (2017)".
+    let shared = "[ReinForce] Gintama. 2017 Vol 3 (BDRip 1920x1080 x264 FLAC)";
+    check(97889, shared, |v| !v.is_veto());
+    // A volume range before the tag: the 2017 season's, not the first's.
+    let volumes = "[ReinForce] Gintama. 2017 Vol 1~2 S01 (BDRip 1920x1080 x264 FLAC)";
+    check(918, volumes, Verdict::is_veto);
+    // Listed by its subtitle, the film is named as well as the series.
+    let listed = "[Breeze] No Game No Life S1+Specials+Zero Movie [1080p BD AV1][Dual Audio]";
+    check(19815, listed, |v| !v.is_veto());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The title as Prowlarr's Nyaa rewrites one it reads no season in, or
+/// `None` for one it leaves alone.
+fn tagged_as_a_first_season(title: &str) -> Option<String> {
+    use regex_lite::Regex;
+    use std::sync::LazyLock;
+    static LEFT_ALONE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)S\d|\b(Seasons?|EP?|Episodes?) ?\d|\d(st|nd|rd|th)[ _]Season|- ?\d+([-v]\d+)? [\[(]|(^|[^a-z0-9])(Movies?|OVA|OAV)([^a-z0-9]|$)",
+        )
+        .expect("regex")
+    });
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(\[.+?\].+?)\s*((?:\[|\(| - ).+)$").expect("regex"));
+    if LEFT_ALONE.is_match(title) {
+        return None;
+    }
+    let parts = NAME.captures(title)?;
+    Some(format!("{} S01 {}", &parts[1], &parts[2]))
+}
+
+/// The corpus with that tag written in: a title the plain name keeps from
+/// another entry is still kept from it. The ceiling is the titles whose
+/// name is the franchise's alone once tagged (`Golgo 13 S01  - The
+/// Professional`, the film) or a namesake's as well (`You're Under Arrest
+/// S01`, the OVA and the series), and two of `Lupin III S01  - Part IV`, whose
+/// part is a season to no parser rule.
+#[test]
+fn a_first_season_tag_hands_the_corpus_to_no_other_entry() {
+    const HANDED_OVER_MAX: usize = 9;
+    // Tagged, `Doraemon S01 (2005) 041` is this one's by its year. Plain, it
+    // is read as the 1979 series', "Doraemon" in English.
+    const DORAEMON_2005: i64 = 8687;
+    // Each title, then the same one tagged.
+    let judged = judge_titles(
+        labeled_titles()
+            .into_iter()
+            .filter_map(|(title, aid)| {
+                let tagged = tagged_as_a_first_season(&title)?;
+                Some([(title, aid), (tagged, aid)])
+            })
+            .flatten()
+            .collect(),
+    );
+    let mut handed_over = Vec::new();
+    for [plain, tagged] in judged.as_chunks::<2>().0 {
+        assert_eq!(
+            tagged_as_a_first_season(&plain.title).as_ref(),
+            Some(&tagged.title)
+        );
+        for (id, _) in plain.relatives.iter().filter(|(_, v)| v.is_veto()) {
+            if let Some((_, v)) = tagged.relatives.iter().find(|(i, _)| i == id)
+                && !v.is_veto()
+                && *id != DORAEMON_2005
+            {
+                handed_over.push(format!("{id}: {}  {}", short(v), tagged.title));
+            }
+        }
+    }
+    eprintln!(
+        "{} titles tagged, {} handed over",
+        judged.len() / 2,
+        handed_over.len()
+    );
+    assert!(
+        handed_over.len() <= HANDED_OVER_MAX,
+        "{} handed over, ceiling {HANDED_OVER_MAX}\n{}",
+        handed_over.len(),
+        handed_over.join("\n")
+    );
 }
 
 /// Vendors `franchises.json.gz`: loads anibridge's mappings (cached under

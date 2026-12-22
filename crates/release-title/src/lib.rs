@@ -115,6 +115,8 @@ pub struct Seasons {
     /// A top-level part marker right before a bracket (`Series Cour 2
     /// (WEB 1080p)`), which names a pack even without a season.
     pub part_pack: bool,
+    /// A lone `S01` outside brackets, where an indexer adds one of its own.
+    pub loose_first: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -818,6 +820,145 @@ mod tests {
                 .season_hint(),
             Some(6)
         );
+    }
+
+    #[test]
+    fn a_first_season_tag_beside_a_later_season_is_no_second_season() {
+        let seasons = |t: &str| super::parse(t).seasons.numbers;
+        assert_eq!(seasons("[Group] Mob Psycho 100 II S01 [BD 1080p]"), [2]);
+        assert_eq!(
+            seasons("[Group]_Show_Title_Season_02_ S01 (1920x1080_Blu-Ray_FLAC)"),
+            [2]
+        );
+        assert_eq!(
+            seasons(
+                "[Group] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka V S01  - 01~15 [1080p]"
+            ),
+            [5]
+        );
+        assert_eq!(seasons("[Group] Show Title S01 [BD 1080p]"), [1]);
+        // Extras listed after it are no season.
+        assert_eq!(seasons("[Group] Show Title II S01 + OVA [BD 1080p]"), [2]);
+        assert_eq!(
+            seasons("[Group] Show Title II S01 & 2 OVAs [BD 1080p]"),
+            [2]
+        );
+        // Nor do those listed before it hide the later season's marker.
+        assert_eq!(
+            seasons("[Group] Show Title II + Specials S01 [BD 1080p]"),
+            [2]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title Season 3 + 2 OVAs S01 [BD 1080p]"),
+            [3]
+        );
+        // Written as a list, or with a tag of its own, it is one.
+        assert_eq!(
+            seasons("[Group] Show Title S1 + 2nd Season [BD 1080p]"),
+            [1, 2]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title S1 + OVA + 2nd Season [BD 1080p]"),
+            [1, 2]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title S1, OVA & Season 2 [BD 1080p]"),
+            [1, 2]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title II S1 + 3rd Season [BD 1080p]"),
+            [1, 2, 3]
+        );
+        // The later season's marker can follow it in the name, but not in a
+        // bracket, which holds other names, nor as a part.
+        assert_eq!(
+            seasons(
+                "[AniArchive] Dubu Wangu 2 S01 [www][1920x1080][HEVC 10bit] (独步万古 第二季) (Glorious Revenge of Ye Feng 2)"
+            ),
+            [2]
+        );
+        assert_eq!(
+            seasons(
+                "[KanadeBestGirl] Hibike! Euphonium 3 S01 (BDRip 1080p AV1 JPN CHS CHT ENG Aliciä) / 吹响吧！上低音号 第三季 / 吹響吧！上低音號 第三季 / 简繁内封 / Sound! Euphonium 3"
+            ),
+            [3]
+        );
+        assert_eq!(
+            seasons("[Group] Show Title S01  - Part II [BD 1080p]"),
+            [1, 2]
+        );
+        assert_eq!(
+            seasons(
+                "Baki Hanma S01 MULTi 1080p WEB AV1 E-AC-3 -Tsundere-Raws (NF) (VF, FRENCH, VOSTFR, Hanma Baki: Son of Ogre, Baki Saison 3)"
+            ),
+            [1, 3]
+        );
+        assert_eq!(seasons("[Group] Show Title S01-S02 [BD 1080p]"), [1, 2]);
+        assert_eq!(seasons("[Group] Show Title S01-03 OAV [BD]"), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_lone_first_season_tag_is_loose_outside_brackets() {
+        let loose = |t: &str| super::parse(t).seasons.loose_first;
+        assert!(loose("[Group] Show Title S01 [BD 1080p]"));
+        assert!(loose("[Group] Show Title Vol 1~2 S01 (BD 1080p)"));
+        assert!(loose("[Group]  S01 (2019) Show Title [BD 1080p]"));
+        assert!(loose("[Group] Show Title S01 + OVA [BD 1080p]"));
+        assert!(!loose("[Group] Show Title [S01] [BD 1080p]"));
+        assert!(!loose("[Group] Show Title (S01+02+Movie) [BD 1080p]"));
+        assert!(!loose("[Group] Show Title S02 [BD 1080p]"));
+        assert!(!loose("[Group] Show Title [BD 1080p]"));
+    }
+
+    #[test]
+    fn extras_a_plus_lists_beside_the_season_are_no_part_of_the_name() {
+        let names = |t: &str| {
+            let title = format!("[Group] {t} [BD 1080p]");
+            super::parse(&title).name_zones().names
+        };
+        for (title, name) in [
+            ("Show Title S01+OVA", "Show Title S01"),
+            ("Show Title - S01+OVA", "Show Title - S01"),
+            ("Show Title - S01 + OVA", "Show Title - S01"),
+            ("Show Title - S01+Movie", "Show Title - S01"),
+            ("Show Title - S01-S02+OVA", "Show Title - S01-S02"),
+            ("Show Title S01+SP", "Show Title S01"),
+            ("Show Title S01 + Extras", "Show Title S01"),
+            ("Show Title Season 1+OVAs+Specials", "Show Title Season 1"),
+            // Before the season, where a number still ends the name.
+            ("Show Title + OVA S01", "Show Title S01"),
+            ("Show Title + 2 OVAs & Specials S01", "Show Title S01"),
+            ("Show Title 2 + Specials S01", "Show Title 2 S01"),
+            // Between two seasons.
+            (
+                "Show Title S1 + OVA + 2nd Season",
+                "Show Title S1 2nd Season",
+            ),
+            // Not listed by a plus, or beside no season.
+            ("Show Title S01 OVA", "Show Title S01 OVA"),
+            ("Show Title 2 + OVA", "Show Title"),
+        ] {
+            assert_eq!(names(title), [name], "{title}");
+        }
+        // The name goes on behind them.
+        for (title, both) in [
+            (
+                "Show Title S01 + OVA | Other Name",
+                ["Show Title S01", "Other Name"],
+            ),
+            (
+                "Show Title - S01+OVA / Other Name",
+                ["Show Title - S01", "Other Name"],
+            ),
+        ] {
+            assert_eq!(names(title), both, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_season_tag_before_the_first_bracket_is_not_the_name() {
+        let names = |t: &str| super::parse(t).name_zones().names;
+        assert_eq!(names("[Group]  S01 [BDMV] Show Title"), ["Show Title"]);
     }
 
     #[test]

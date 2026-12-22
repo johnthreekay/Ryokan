@@ -479,7 +479,8 @@ async fn a_pack_with_a_films_year_links_to_its_first_season() {
     let pack = "[Xspitfire911] Kimetsu No Yaiba S01 > S04 + FILM Mugenjou Hen 2025 BDRIP 1080p X265 10bit VOSTFR";
     let outcome = resolve_or_add_series_for_grab(&state, pack, false).await;
     let linked = match &outcome {
-        LibraryLinkOutcome::LinkedByAnilist { series, .. } => series.id,
+        LibraryLinkOutcome::LinkedExisting { series, .. }
+        | LibraryLinkOutcome::LinkedByAnilist { series, .. } => series.id,
         other => panic!("{other:?}"),
     };
     assert_eq!(linked, first_season);

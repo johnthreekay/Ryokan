@@ -75,7 +75,7 @@ pub use load::{
 };
 
 use crate::services::misgrab::verdict::content_tokens;
-use crate::services::release_title::{self, ParsedTitle, fold};
+use crate::services::release_title::{self, ClaimRule, ParsedTitle, fold};
 use graph::{Field, NameFields};
 use names::NameForm;
 pub(crate) use names::clean_title;
@@ -98,6 +98,12 @@ impl Tier {
             Self::NamesFully => "names_fully",
             Self::Marker => "marker",
         }
+    }
+
+    /// Whether the title's name decided, and not its season tag, year or
+    /// numbers, or a marker it doesn't state.
+    pub fn is_by_name(self) -> bool {
+        matches!(self, Self::NamesMore | Self::NamesFully)
     }
 }
 
@@ -145,24 +151,52 @@ pub fn identify_parsed(franchise: &Franchise, parsed: &ParsedTitle) -> Verdict {
 
 /// A title read once for judging against many franchises (reading its
 /// names runs the release-title parser on each).
-pub struct PreparedTitle(TitleView);
+pub struct PreparedTitle {
+    view: TitleView,
+    /// The same title without its first-season tag, when that tag names no
+    /// episode (`Show S01`, never `S01E05`) and could be an indexer's.
+    untagged: Option<TitleView>,
+}
 
 impl PreparedTitle {
     pub fn of(parsed: &ParsedTitle) -> Self {
-        Self(TitleView::of(parsed))
+        let view = TitleView::of(parsed);
+        let tags_an_episode = parsed
+            .episodes
+            .as_ref()
+            .is_some_and(|c| c.rule == ClaimRule::Tag);
+        // In brackets of its own (`(S01+02+Movie)`, `[Season 01]`) it is
+        // the group's word on what the release holds.
+        let outside_brackets = || {
+            let names = parsed.name_zones().names;
+            parsed.seasons.loose_first
+                || names
+                    .iter()
+                    .any(|name| names::split_at_idle_tag(&names::clean_words(name)).is_some())
+        };
+        let untagged = (view.claims.season == Some(1) && !tags_an_episode && outside_brackets())
+            .then(|| view.without_season(parsed));
+        Self { view, untagged }
     }
 }
 
 /// [`identify`] for a [`PreparedTitle`].
+///
+/// A lone first-season tag is written on every entry by some groups, by
+/// Prowlarr's and Jackett's Nyaa and by their AnimeBytes, so it rules no
+/// entry out: a rival that wins the title without the tag wins it with
+/// the tag, on its words or on another claim the target fails
+/// ([`fails_past_its_tag`]). Not on being named in full alone: `The Rose
+/// of Versailles Season 1` says the series and not the film of that name.
 pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
-    let counted = shared::counted(franchise, &title.0);
-    let view = counted.as_ref().unwrap_or(&title.0);
+    let counted = shared::counted(franchise, &title.view);
+    let view = counted.as_ref().unwrap_or(&title.view);
     // Seasons named by their marks alone (`K-On!` / `K-On!!`) clean to one
     // name, and `K-On` keeps no word `judge` counts. Marks the title adds
     // name the other season. Marks it lacks may be dropped ones, so they
     // only keep a `Neither` from passing: a `Target` there rests on a
     // season tag or other evidence beyond the name.
-    match view.marked_rival(franchise) {
+    let verdict = match view.marked_rival(franchise) {
         Some((r, true)) => {
             let all: Vec<Evidence> = franchise
                 .entries()
@@ -181,12 +215,43 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
             verdict => verdict,
         },
         None => judge(franchise, view),
+    };
+    if verdict.is_veto() {
+        return verdict;
     }
+    let Some(untagged) = &title.untagged else {
+        return verdict;
+    };
+    let counted = shared::counted(franchise, untagged);
+    let untagged = counted.as_ref().unwrap_or(untagged);
+    match judge(franchise, untagged) {
+        Verdict::Rival(r)
+            if r.tier == Tier::NamesMore
+                || r.tier == Tier::Structure
+                    && fails_past_its_tag(franchise.target(), &untagged.claims) =>
+        {
+            Verdict::Rival(r)
+        }
+        _ => verdict,
+    }
+}
+
+/// Whether the target fails a claim that says more than a first-season
+/// tag: a year, a format, a part, or episodes that start past its own. A
+/// run that starts among them and ends later (`S01 [01-26]` of a
+/// 25-episode season) is that season with something counted in.
+fn fails_past_its_tag(target: &EntryCard, claims: &Claims) -> bool {
+    let fits = structure::fit(target, claims);
+    [fits.year, fits.format, fits.part].contains(&Some(Fit::No))
+        || claims
+            .episodes
+            .is_some_and(|(first, _)| structure::episode_fit(target, first, first) == Fit::No)
 }
 
 fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let target = franchise.target();
     let mut t = Evidence::own(target, view);
+    let names = view.exact_in(franchise);
 
     let all: Vec<Evidence> = franchise
         .entries()
@@ -235,7 +300,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     // its own year.
     let dated_later = later.is_some() && !structure::is_the_films_year(franchise, &view.claims);
     // Another show the title carries the target's name on to.
-    let namesake = view.carried_past_the_year(franchise, &t);
+    let namesake = view.carried_past_the_year(franchise, &names, &t);
     if !dated_later && namesake.is_none() && spans(franchise, view, &t, &all) {
         return Verdict::Spans;
     }
@@ -264,7 +329,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .filter_map(|r| {
             // The title's name is exactly the target's and runs on from
             // the rival's: the name has said which of the two it is.
-            let past = view.names_past(target, r.entry);
+            let past = TitleView::names_past(&names, target, r.entry);
             veto(&t, r, past && misnumbered, past).map(|(tier, reason)| (tier, r, reason))
         })
         .filter(|(tier, r, _)| {
@@ -335,7 +400,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .filter(|r| {
             r.said.is_superset(&t.said)
                 && !(later_season && r.fits.season == Some(Fit::No))
-                && view.names_past(r.entry, target)
+                && TitleView::names_past(&names, r.entry, target)
         })
         .min_by_key(|r| closeness(r))
     {
@@ -438,21 +503,28 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     // titles equal, years and season words kept) is that entry's. It
     // decides a tie either way: `Fruits Basket 1st Season - 01 ~ 25` is
     // the 2019 remake's AniList title, not the 2001 series'.
-    let target_exact = view.is_exactly(target);
-    let exact_ties: Vec<&&Evidence> = ties.iter().filter(|r| view.is_exactly(r.entry)).collect();
-    if !target_exact && let Some(r) = exact_ties.iter().min_by_key(|r| closeness(r)) {
-        let reason = format!("the title is {}'s name exactly", r.entry.title);
-        return rival(r.entry, Tier::NamesFully, reason);
-    }
-    if target_exact && exact_ties.is_empty() {
-        return Verdict::Target;
-    }
-    let r = if target_exact {
-        exact_ties.into_iter().copied().min_by_key(|r| closeness(r))
+    // Not where the name was cut to be one and could be cut from the
+    // other's as well.
+    let is_exact = |r: &&&Evidence| TitleView::is_exactly(&names, r.entry);
+    let is_open = |r: &&&Evidence| view.leaves_open(&names, target, r.entry);
+    let nearest = if TitleView::is_exactly(&names, target) {
+        ties.iter()
+            .filter(|r| is_exact(r) || is_open(r))
+            .min_by_key(|r| closeness(r))
     } else {
-        ties.iter().copied().min_by_key(|r| closeness(r))
-    }
-    .expect("a tie");
+        if let Some(r) = ties
+            .iter()
+            .filter(|r| is_exact(r) && !is_open(r))
+            .min_by_key(|r| closeness(r))
+        {
+            let reason = format!("the title is {}'s name exactly", r.entry.title);
+            return rival(r.entry, Tier::NamesFully, reason);
+        }
+        ties.iter().min_by_key(|r| closeness(r))
+    };
+    let Some(r) = nearest else {
+        return Verdict::Target;
+    };
 
     // What the title writes beside or in its name breaks a remaining tie
     // for the target only, too weak to veto with: notes naming the target,
@@ -551,6 +623,29 @@ fn settle_year(t: &mut Evidence, rivals: &mut [Evidence], view: &TitleView) -> O
     targets.then_some(year)
 }
 
+/// Whether a first-season tag says `other` as much as `named`: it can be
+/// `other`'s, and is not `named`'s alone. TVDB files a remake as a show
+/// with a season 1 of its own, a second cour in its series' season, and a
+/// series' season 1 is not its OVA's.
+fn first_season_as_much(other: &EntryCard, named: &EntryCard) -> bool {
+    match (
+        structure::season_fit(other, &[1]),
+        structure::season_fit(named, &[1]),
+    ) {
+        (Fit::No, _) => false,
+        (_, Fit::No | Fit::Unknown) => true,
+        (Fit::Unknown, Fit::Yes) => false,
+        (Fit::Yes, Fit::Yes) => {
+            let shows = &other.frames.tvdb_first_of;
+            other.is_tv() && !named.is_tv()
+                || shows.is_empty()
+                || shows
+                    .iter()
+                    .any(|show| !named.frames.tvdb_first_of.contains(show))
+        }
+    }
+}
+
 /// Whether a rival that fits every claim names the title at least as
 /// well as the target and fits as well.
 fn ties_with(t: &Evidence, r: &Evidence) -> bool {
@@ -634,16 +729,18 @@ fn ties<'a>(
     t: &'a Evidence<'a>,
 ) -> impl Iterator<Item = Evidence<'a>> {
     let target = franchise.target();
+    let names = view.exact_in(franchise);
     // The title's name is exactly the target's, and no title of `other`
     // is that name give or take a word that says no entry.
     let told_apart = move |other: &EntryCard| {
-        view.exact.iter().any(|(name, _)| {
-            target.exact_names.contains(name)
-                && !other
-                    .exact_names
-                    .iter()
-                    .any(|theirs| names::same_but_for_kind_words(name, theirs))
-        })
+        !view.leaves_open(&names, target, other)
+            && names.iter().any(|n| {
+                n.is_a_title_of(target)
+                    && !other
+                        .exact_names
+                        .iter()
+                        .any(|theirs| names::same_but_for_kind_words(&n.name, theirs))
+            })
     };
     franchise
         .entries()
@@ -993,17 +1090,58 @@ struct TitleView {
     /// The part or cour stated anywhere in the title, an episode's own
     /// title included: never a claim, only a reason to hold back.
     part_word: Option<i32>,
-    /// The main names as `names::clean_title` reads them, each with the
-    /// words it was joined from.
-    exact: Vec<(String, Vec<String>)>,
-    /// The same for the main names that write a disc volume, without it
-    /// ([`TitleView::exact_for`]).
-    exact_before_volume: Vec<(String, Vec<String>)>,
+    /// Each main name's readings ([`exact_readings`]), as written first.
+    exact: Vec<Vec<ExactName>>,
     /// The main names that write a mark, without a disc volume, as
     /// `names::clean_title` and `names::marked_title` read them. A name
     /// with none says nothing of marks: groups drop them (`Kaguya-sama -
     /// Love is War` for `Love is War?`).
     marked: Vec<(String, String)>,
+}
+
+/// A name as `names::clean_title` reads it, with the words it was joined
+/// from.
+#[derive(Clone)]
+struct ExactName {
+    name: String,
+    words: Vec<String>,
+    /// Read without the season tag the title writes in it.
+    past_tag: bool,
+    /// What else of the title's name this one leaves out (`vol8`,
+    /// `part02`, a second name).
+    left_out: String,
+    /// Read without the disc volume the title writes after it.
+    past_volume: bool,
+    /// The title may be the extras named beside the tag and not the season
+    /// (`Show S01 OVA`).
+    or_its_extras: bool,
+}
+
+impl ExactName {
+    fn new(words: &[String], left_out: &[String], past_tag: bool) -> Self {
+        Self {
+            name: words.concat(),
+            words: words.to_vec(),
+            past_tag,
+            left_out: left_out.concat(),
+            past_volume: false,
+            or_its_extras: false,
+        }
+    }
+
+    /// Not the name as the title writes it.
+    fn is_cut(&self) -> bool {
+        self.past_tag || !self.left_out.is_empty()
+    }
+
+    /// The name is exactly one of the entry's titles. A show comes out in
+    /// disc volumes, so its name is also the one before the volume:
+    /// `Railgun T Vol.3` is Railgun T's name exactly, and not Railgun's. A
+    /// film has none: `Little Witch Academia - Volume 5` is not the 2013
+    /// film's name.
+    fn is_a_title_of(&self, entry: &EntryCard) -> bool {
+        entry.exact_names.contains(&self.name) && (!self.past_volume || entry.is_series())
+    }
 }
 
 impl TitleView {
@@ -1025,10 +1163,6 @@ impl TitleView {
             .filter(|f| !f.latin.is_empty() && f.latin.iter().all(|t| !latin.contains(t)))
             .map(|f| f.latin.iter().cloned().collect())
             .collect();
-        let clean = |name: &str| {
-            let words = names::clean_words(name);
-            (!words.is_empty()).then(|| (words.concat(), words))
-        };
         Self {
             name: zones.names.first().cloned().unwrap_or_default(),
             latin,
@@ -1044,18 +1178,17 @@ impl TitleView {
                 .ambiguous_number
                 .filter(|_| !parsed.extra && !parsed.half_episode),
             part_word: parsed.seasons.part,
-            exact: zones.names.iter().filter_map(|n| clean(n)).collect(),
-            exact_before_volume: zones
+            exact: zones
                 .names
                 .iter()
-                .map(|n| (n, names::before_volume(n)))
-                .filter(|(name, before)| before.len() < name.len())
-                .filter_map(|(_, before)| clean(before))
+                .map(|n| exact_readings(n, parsed))
                 .collect(),
             marked: zones
                 .names
                 .iter()
-                .map(|n| names::before_volume(n))
+                .map(|n| names::text_before_volume(n))
+                .flat_map(|n| [Some(n), names::text_before_idle_tag(n)])
+                .flatten()
                 .map(|n| (names::clean_title(n), names::marked_title(n)))
                 .filter(|(clean, marked)| !clean.is_empty() && marked.len() > clean.len())
                 .collect(),
@@ -1091,20 +1224,89 @@ impl TitleView {
         })
     }
 
-    /// The names to hold against `entry`'s titles word for word. A show
-    /// comes out in disc volumes, so its name is also the one before the
-    /// volume: `Railgun T Vol.3` is Railgun T's name exactly, and not
-    /// Railgun's. A film has none: `Little Witch Academia - Volume 5` is
-    /// not the 2013 film's name.
-    fn exact_for(&self, entry: &EntryCard) -> impl Iterator<Item = &(String, Vec<String>)> {
-        let before_volume = entry.is_series().then_some(&self.exact_before_volume);
-        self.exact.iter().chain(before_volume.into_iter().flatten())
+    /// Without the season claim, nor what says less than the tag does:
+    /// - a year not beside the name, a disc's or the release's (`Season 1
+    ///   BD + Ovas 2020 ver.`).
+    /// - a film the title holds beside its season (`Season 1, Specials &
+    ///   Movie`, `S1+0 Movie`): the release is a film only when the name
+    ///   says so before the tag.
+    fn without_season(&self, parsed: &ParsedTitle) -> Self {
+        let mut view = self.clone();
+        view.claims.season = None;
+        view.claims.year = view.claims.name_year;
+        let films_name = |name: &String| {
+            let words = names::clean_words(name);
+            let named = names::split_at_idle_tag(&words).map_or(&words[..], |(before, _)| before);
+            release_title::parse(&named.join(" ")).movie
+        };
+        view.claims.movie = view.claims.movie && parsed.name_zones().names.iter().any(films_name);
+        view
     }
 
-    /// The title's name is exactly one of the entry's titles.
-    fn is_exactly(&self, entry: &EntryCard) -> bool {
-        self.exact_for(entry)
-            .any(|(name, _)| entry.exact_names.contains(name))
+    /// Each main name in the first of its readings that is exactly a title
+    /// of some entry, else as written. A cut one says nothing beside a
+    /// whole one that goes on from it or names the same entry.
+    fn exact_in(&self, franchise: &Franchise) -> Vec<&ExactName> {
+        let entries = franchise.entries();
+        let names_an_entry = |n: &&ExactName| entries.iter().any(|e| n.is_a_title_of(e));
+        let mut names: Vec<&ExactName> = self
+            .exact
+            .iter()
+            .filter_map(|readings| readings.iter().find(names_an_entry).or(readings.first()))
+            .collect();
+        let whole: Vec<&ExactName> = names
+            .iter()
+            .copied()
+            .filter(|n| !n.is_cut() && names_an_entry(n))
+            .collect();
+        let said_by = |whole: &ExactName, cut: &ExactName| {
+            whole.name.starts_with(&cut.name)
+                || entries
+                    .iter()
+                    .any(|e| whole.is_a_title_of(e) && cut.is_a_title_of(e))
+        };
+        names.retain(|n| !n.is_cut() || !whole.iter().any(|w| said_by(w, n)));
+        names
+    }
+
+    /// One of the names is exactly one of the entry's titles.
+    fn is_exactly(names: &[&ExactName], entry: &EntryCard) -> bool {
+        names.iter().any(|n| n.is_a_title_of(entry))
+    }
+
+    /// Whether a name that is exactly one of two entries' titles only because
+    /// something was left out of it leaves open which of them it is: the
+    /// other's title goes on from the name with
+    /// - what a release leaves out ([`names::is_name_told_apart`]), and a tag
+    ///   the name had says the other as much ([`first_season_as_much`]).
+    ///   `Fruits Basket S01` is how the 2019 remake is released too.
+    /// - a later part, and the name had more than the tag. `Season 01 Part 02`
+    ///   and `Vol 5` need not be the first part's, whose title has no number.
+    ///
+    /// So does one whose title may be the extras' alone. A volume by itself
+    /// leaves it open only for the entry it names, when that is `a`, the one
+    /// asked: `Bungou Stray Dogs - Vol.01` is not the second season's, though
+    /// AniList also calls that `Bungou Stray Dogs (2016)`.
+    fn leaves_open(&self, names: &[&ExactName], a: &EntryCard, b: &EntryCard) -> bool {
+        names.iter().filter(|n| n.is_cut()).any(|n| {
+            let sides = [(a, b), (b, a)];
+            let asked = if n.past_tag { &sides[..] } else { &sides[..1] };
+            asked.iter().any(|(named, other)| {
+                let a_later_part = other.parts.iter().any(|&part| part > 1)
+                    && !(n.past_tag && structure::season_fit(other, &[1]) == Fit::No)
+                    // What was left out may be the entry's other name.
+                    && !(n.left_out.is_empty() || named.exact_names.contains(&n.left_out));
+                n.is_a_title_of(named)
+                    && (n.or_its_extras
+                        || other.exact_names.iter().any(|title| {
+                            if names::is_name_told_apart(&n.name, title, self.claims.name_year) {
+                                !n.past_tag || first_season_as_much(other, named)
+                            } else {
+                                a_later_part && *title != n.name && title.starts_with(&n.name)
+                            }
+                        }))
+            })
+        })
     }
 
     /// The title's name is exactly one of `entry`'s titles and runs on
@@ -1112,31 +1314,45 @@ impl TitleView {
     /// `Toaru Kagaku no Railgun T` is Railgun T's name and Railgun's
     /// with a `T` after it, `Grand Blue Season 3` Grand Blue's with a
     /// season. It names `entry` and not `other`, whatever `NameForm`
-    /// keeps of the difference (it drops a lone letter). Words that name
-    /// no entry don't count: `Show + OVA` is the series and its OVA, not
-    /// the entry titled `Show OVA`. Nor does a name both have (AniList
-    /// calls two entries `Gintama. (2017)`).
-    fn names_past(&self, entry: &EntryCard, other: &EntryCard) -> bool {
-        self.exact_for(entry).any(|(name, words)| {
-            entry.exact_names.contains(name)
+    /// keeps of the difference (it drops a lone letter, and generic words
+    /// like the `Ni` of `Baka to Test to Shoukanjuu Ni!`).
+    ///
+    /// Format words and `series` alone don't say it: `Show + OVA` is the
+    /// series and its OVA, not the entry titled `Show OVA`. Nor do they
+    /// after the longest of `other`'s titles that fits, whatever stands
+    /// after a shorter one: `Queen's Blade: Rurou no Senshi + Specials`
+    /// runs on from `Queen's Blade` too.
+    fn names_past(names: &[&ExactName], entry: &EntryCard, other: &EntryCard) -> bool {
+        names.iter().any(|exact| {
+            let ExactName { name, words, .. } = exact;
+            exact.is_a_title_of(entry)
                 && !other.exact_names.contains(name)
-                && other.exact_names.iter().any(|shorter| {
-                    let mut taken = 0;
-                    let rest = words
-                        .iter()
-                        .skip_while(|w| {
-                            let before = taken;
-                            taken += w.len();
-                            before < shorter.len()
-                        })
-                        .collect::<Vec<_>>();
-                    // `shorter` ends on a word of the name, with words
-                    // after it.
-                    name.starts_with(shorter.as_str())
-                        && !rest.is_empty()
-                        && rest.iter().map(|w| w.len()).sum::<usize>() == name.len() - shorter.len()
-                        && rest.iter().any(|w| !names::says_no_entry(w))
-                })
+                && other
+                    .exact_names
+                    .iter()
+                    .filter_map(|shorter| {
+                        let mut taken = 0;
+                        let rest = words
+                            .iter()
+                            .skip_while(|w| {
+                                let before = taken;
+                                taken += w.len();
+                                before < shorter.len()
+                            })
+                            .collect::<Vec<_>>();
+                        // `shorter` ends on a word of the name, with words
+                        // after it.
+                        (name.starts_with(shorter.as_str())
+                            && !rest.is_empty()
+                            && rest.iter().map(|w| w.len()).sum::<usize>()
+                                == name.len() - shorter.len())
+                        .then_some(rest)
+                    })
+                    .min_by_key(Vec::len)
+                    .is_some_and(|rest| {
+                        rest.iter()
+                            .any(|w| !names::is_extra(w) && w.as_str() != "series")
+                    })
         })
     }
 
@@ -1169,7 +1385,8 @@ impl TitleView {
     fn writes(&self, word: &str) -> bool {
         self.exact
             .iter()
-            .any(|(_, words)| words.iter().any(|w| w == word))
+            .filter_map(|readings| readings.first())
+            .any(|as_written| as_written.words.iter().any(|w| w == word))
     }
 
     /// The words by which a note carrying the name on finishes one of
@@ -1235,6 +1452,7 @@ impl TitleView {
     fn carried_past_the_year(
         &self,
         franchise: &Franchise,
+        names: &[&ExactName],
         t: &Evidence,
     ) -> Option<(String, Vec<String>)> {
         let target = franchise.target();
@@ -1250,11 +1468,16 @@ impl TitleView {
             .claims
             .year
             .is_some_and(|y| structure::year_fit(target, y) != Fit::No);
-        let compared = t.fits.confirmed() && franchise.entries().iter().any(|e| self.is_exactly(e));
+        let named = |e: &EntryCard| Self::is_exactly(names, e);
+        let compared = t.fits.confirmed() && franchise.entries().iter().any(named);
         if writes_its_year
-            || self.is_exactly(target)
+            || named(target)
             || compared
-            || !self.exact.iter().any(|(name, _)| without_its_year(name))
+            || !self
+                .exact
+                .iter()
+                .flatten()
+                .any(|n| without_its_year(&n.name))
         {
             return None;
         }
@@ -1307,6 +1530,64 @@ impl TitleView {
 fn dropped_from(marks: &str, full: &str) -> bool {
     let mut rest = full.chars();
     marks.chars().all(|m| rest.any(|f| f == m))
+}
+
+/// A main name as written, then without the volume it ends in, then,
+/// where a season tag that says nothing the name needs stands in it
+/// (`names::split_at_idle_tag`): with the title's year for the tag
+/// (`Doraemon S01 (2005)`), without the tag (`Railgun T S01`, `JoJo's
+/// Bizarre Adventure S01 - Stardust Crusaders`), each side of it (`Railgun
+/// S S01 - Toaru Kagaku no Railgun S`), and the side before it without a
+/// volume or episode numbers (`Railgun T 24 S01`), never without a year.
+///
+/// Extras a plus lists beside the season never get here: the parser takes
+/// them out of the name (`Show S01 + OVA`, `Show + OVA S01`). Ones written
+/// there without a plus (`Show S01 OVA`, `Show & OVA S01`) are the pack's or
+/// all it holds, so the title may be the entry's titled `Show OVA` too.
+fn exact_readings(name: &str, parsed: &ParsedTitle) -> Vec<ExactName> {
+    let words = names::clean_words(name);
+    let whole = names::before_volume(&words);
+    let volume = &words[whole.len()..];
+    let mut readings = vec![ExactName::new(&words, &[], false)];
+    if !volume.is_empty() {
+        readings.push(ExactName {
+            past_volume: true,
+            ..ExactName::new(whole, volume, false)
+        });
+    }
+    if let Some((before, after)) = names::split_at_idle_tag(whole) {
+        let extras_after = names::are_extras(after);
+        let or_its_extras = extras_after
+            || before.last().is_some_and(|w| names::is_extra(w))
+                && names::joins_its_last_word(name);
+        let after = if extras_after { &[] } else { after };
+        let past_volume = !volume.is_empty();
+        let mut past_tag = |name: &[String], left_out: &[String], past_volume| {
+            readings.push(ExactName {
+                past_volume,
+                or_its_extras,
+                ..ExactName::new(name, left_out, true)
+            });
+        };
+        if let Some(year) = parsed.name_year {
+            let dated = [before, &[year.to_string()]].concat();
+            past_tag(&dated, after, past_volume);
+        }
+        past_tag(&[before, after].concat(), volume, past_volume);
+        past_tag(before, after, past_volume);
+        past_tag(after, before, past_volume);
+        let mut name = names::before_volume(before);
+        let past_volume = past_volume || name.len() < before.len();
+        past_tag(name, &before[name.len()..], past_volume);
+        while let [shorter @ .., number] = name
+            && names::is_plain_number(number)
+        {
+            name = shorter;
+            past_tag(name, &before[name.len()..], past_volume);
+        }
+    }
+    readings.retain(|n| !n.name.is_empty());
+    readings
 }
 
 /// What one entry's names and data say about the title.

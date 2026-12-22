@@ -180,7 +180,7 @@ pub(super) fn marked_title(text: &str) -> String {
 /// The name before the disc volume a title writes after it: `Working!!!`
 /// of `Working!!! - Vol 2`, and `Railgun S` of `Railgun S Volume`, where
 /// the parser has read the range (`1-3`) as no part of the name.
-pub(super) fn before_volume(name: &str) -> &str {
+pub(super) fn text_before_volume(name: &str) -> &str {
     static VOLUME: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)[\s\-:,]*\bvol(?:umes?)?[\s.]*(?:\d|$)").unwrap());
     VOLUME.find(name).map_or(name, |m| &name[..m.start()])
@@ -203,10 +203,105 @@ pub(super) fn clean_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The same for a clean name's words, where the volume ends them
+/// (`Railgun T Vol 8`, `Railgun T Volume 4 5`).
+pub(super) fn before_volume(words: &[String]) -> &[String] {
+    let numbers = words.iter().rev().take_while(|w| is_number(w)).count();
+    let glued = |w: &str| w.strip_prefix("vol").is_some_and(is_number);
+    match &words[..words.len() - numbers] {
+        [name @ .., vol] if is_volume_word(vol) || glued(vol) => name,
+        _ => words,
+    }
+}
+
+/// A clean name's words on each side of a season tag that says nothing
+/// the name needs: the first season's (`Railgun T S01`, `Railgun T Season
+/// 1`), or one that repeats the ordinal before it (`2nd Season S2 Part
+/// 2`). `1st Season` is no tag: entries are titled that way.
+pub(super) fn split_at_idle_tag(words: &[String]) -> Option<(&[String], &[String])> {
+    let season = |w: &str| w.parse::<u32>().ok();
+    (0..words.len()).find_map(|i| {
+        let (before, rest) = words.split_at(i);
+        if let Some(n) = rest[0].strip_prefix('s').and_then(season) {
+            let repeats = matches!(before, [.., nth, word]
+                if word == "season"
+                    && is_ordinal_number(nth)
+                    && season(&nth[..nth.len() - 2]) == Some(n));
+            return (n == 1 || repeats).then_some((before, &rest[1..]));
+        }
+        (rest[0] == "season" && rest.get(1).and_then(|w| season(w)) == Some(1))
+            .then(|| (before, &rest[2..]))
+    })
+}
+
+/// A name as written, up to the season tag [`split_at_idle_tag`] finds in
+/// it, which hides marks as it hides words (`K-On!! S01`).
+pub(super) fn text_before_idle_tag(text: &str) -> Option<&str> {
+    let words = clean_words(text);
+    let (before, _) = split_at_idle_tag(&words)?;
+    text.match_indices(char::is_whitespace)
+        .map(|(at, _)| &text[..at])
+        .take_while(|cut| clean_words(cut).len() <= before.len())
+        .last()
+        .filter(|cut| clean_words(cut) == before)
+}
+
 /// A word that says what kind of thing a name is and not which one: a
 /// format word (`OVA`, `Specials`, `Movie`) or a generic one (`series`).
 pub(super) fn says_no_entry(word: &str) -> bool {
     FORMAT_WORDS.contains(&word) || IDENTIFY_GENERIC.contains(&word) || is_generic_title_token(word)
+}
+
+/// A word for something released beside a season (`OVA`, `Movies`).
+pub(super) fn is_extra(word: &str) -> bool {
+    let one = word.strip_suffix('s').unwrap_or(word);
+    one == "sp" || FORMAT_WORDS.contains(&one)
+}
+
+/// Whether the last word before the season tag is joined to the name
+/// (`Show & OVA S01`, `Show, OVA S01`).
+pub(super) fn joins_its_last_word(text: &str) -> bool {
+    text_before_idle_tag(text).is_some_and(|name| {
+        name.trim_end()
+            .trim_end_matches(char::is_alphanumeric)
+            .trim_end()
+            .ends_with(['&', ','])
+    })
+}
+
+/// Whether words after a season tag name what a pack holds beside the
+/// season (`OVAs`, `Specials 1-6`), and no part of it (`Part 2 OVA`).
+pub(super) fn are_extras(words: &[String]) -> bool {
+    words.iter().any(|w| is_extra(w))
+        && words
+            .iter()
+            .all(|w| is_extra(w) || is_number(w) || w != "part" && says_no_entry(w))
+}
+
+/// Whether a clean title ([`clean_title`]) is `name` with only words after
+/// it that AniList tells namesakes apart by and a release leaves out: a
+/// year (`(2019)`), a first season (`1st Season`), `(TV)`. A release that
+/// writes a year (`written`) left out no other one.
+pub(super) fn is_name_told_apart(name: &str, title: &str, written: Option<i32>) -> bool {
+    let Some(mut rest) = title.strip_prefix(name).filter(|rest| !rest.is_empty()) else {
+        return false;
+    };
+    while !rest.is_empty() {
+        let after_year = || {
+            let (year, after) = rest.split_at_checked(4)?;
+            let year = as_year(year)?;
+            written.is_none_or(|w| w == year).then_some(after)
+        };
+        let Some(after) = ["1stseason", "firstseason", "season1", "tv"]
+            .iter()
+            .find_map(|word| rest.strip_prefix(word))
+            .or_else(after_year)
+        else {
+            return false;
+        };
+        rest = after;
+    }
+    true
 }
 
 /// Whether two clean titles ([`clean_title`]) are one name, give or take
@@ -281,6 +376,11 @@ fn is_number(t: &str) -> bool {
     !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
 }
 
+/// A number that is no year: an episode's, which says nothing of the name.
+pub(super) fn is_plain_number(t: &str) -> bool {
+    is_number(t) && as_year(t).is_none()
+}
+
 fn is_ordinal_number(t: &str) -> bool {
     let digits = t.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let suffix = &t[digits.len()..];
@@ -295,21 +395,24 @@ fn is_glued_marker(t: &str) -> bool {
     })
 }
 
+fn is_volume_word(t: &str) -> bool {
+    matches!(t, "vol" | "volume" | "volumes")
+}
+
 /// `Vol.2` and `Volume 02` as the one word `vol2`: a volume's number is
 /// not a number of the name, so a first season's `Show Vol.2` does not
 /// say the `2` of a sequel's `Show 2`, and a name that is a volume's own
 /// (`Star Wars: Visions Volume 3`) still tells it from the others. Each
 /// number after the word is another volume (`Vol. 4-5`).
 fn join_volumes(tokens: Vec<String>) -> Vec<String> {
-    let volume_word = |t: &str| matches!(t, "vol" | "volume" | "volumes");
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut in_volumes = false;
     for token in tokens {
         if in_volumes && is_number(&token) {
-            out.pop_if(|word| volume_word(word));
+            out.pop_if(|word| is_volume_word(word));
             out.push(format!("vol{}", token.trim_start_matches('0')));
         } else {
-            in_volumes = volume_word(&token);
+            in_volumes = is_volume_word(&token);
             out.push(token);
         }
     }
@@ -481,6 +584,55 @@ mod tests {
         let f = NameForm::of("呪術廻戦 第2期");
         assert_eq!(f.cjk, ["呪術廻戦"]);
         assert!(f.latin.is_empty(), "{:?}", f.latin);
+    }
+
+    #[test]
+    fn a_namesake_is_told_apart_by_a_year_a_first_season_or_tv() {
+        let told = |name, title| super::is_name_told_apart(name, title, None);
+        for title in [
+            "show2019",
+            "show1stseason",
+            "showseason1",
+            "showtv",
+            "showtv2019",
+        ] {
+            assert!(told("show", title), "{title}");
+        }
+        for title in [
+            "show",
+            "showt",
+            "showseason12",
+            "show2ndseason",
+            "show20199",
+            "showova",
+            "other2019",
+        ] {
+            assert!(!told("show", title), "{title}");
+        }
+        let written = |title| super::is_name_told_apart("show", title, Some(1981));
+        assert!(written("show1981") && written("showtv"));
+        assert!(!written("show2022"));
+    }
+
+    #[test]
+    fn extras_after_a_season_tag_are_not_a_part_of_it() {
+        let extras = |text| super::are_extras(&super::clean_words(text));
+        for text in ["OVA", "+ OVAs", "Specials 1-6", "TV + Movie"] {
+            assert!(extras(text), "{text}");
+        }
+        for text in ["", "02", "Part 2 OVA", "Stardust Crusaders", "OVA Subtitle"] {
+            assert!(!extras(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_before_its_season_tag_keeps_its_marks() {
+        let before = super::text_before_idle_tag;
+        assert_eq!(before("K-On!! S01"), Some("K-On!!"));
+        assert_eq!(before("Show Title! Season 1 + OVA"), Some("Show Title!"));
+        assert_eq!(before("K-On!!"), None);
+        assert_eq!(before("K-On!! S02"), None);
+        assert_eq!(before("S01 K-On!!"), None);
     }
 
     #[test]
