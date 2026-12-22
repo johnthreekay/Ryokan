@@ -685,6 +685,77 @@ fn seerr_request(tvdb_id: i64, monitored_seasons: &[i32]) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn a_request_for_one_season_leaves_the_shows_other_seasons_alone() {
+    // Jujutsu Kaisen's real mappings: one TMDB season names all three
+    // entries beside TVDB's three seasons. Season 1 is in the library, set
+    // to None. A request for season 2 adds that one and changes nothing
+    // else.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    anibridge::seed_mappings_for_tests(include_str!("fixtures/anibridge_records.json")).await;
+    let mock = mock_anilist_detail_by_id().await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let (first_season, _) = series::upsert(
+        &db,
+        series::SeriesCore {
+            anilist_id: 113415,
+            mal_id: Some(40748),
+            title: "Jujutsu Kaisen",
+            title_romaji: "Jujutsu Kaisen",
+            title_english: "Jujutsu Kaisen",
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status: "FINISHED",
+            episodes: Some(24),
+            season_year: Some(2020),
+            end_year: Some(2021),
+        },
+    )
+    .await
+    .unwrap();
+    ryokan::services::monitoring::apply_monitor_mode(
+        &db,
+        first_season,
+        ryokan::models::monitoring::MonitorMode::None,
+    )
+    .await
+    .unwrap();
+
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let (status, body) = post_json(
+        app,
+        "/api/v3/series",
+        SONARR_KEY,
+        seerr_request(377543, &[2]),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(tracked_anilist_ids(&db).await, vec![113415, 145064]);
+    assert_eq!(body["seasons"][0]["seasonNumber"], 2, "{body}");
+    let first = series::get_by_id(&db, first_season).await.unwrap().unwrap();
+    assert_eq!(first.monitor_mode, "none");
+    assert_eq!(series::tvdb_ids(&db, first_season).await.unwrap(), None);
+    let second = series::get_by_anilist_id(&db, 145064)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.monitor_mode, "all");
+    assert_eq!(
+        series::tvdb_ids(&db, second.id).await.unwrap(),
+        Some((377543, 2))
+    );
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
 async fn a_request_for_several_seasons_adds_and_monitors_each() {
     // Seerr sends one POST for a request of several seasons, each
     // monitored. Every one is added, not just the highest, or the rest
