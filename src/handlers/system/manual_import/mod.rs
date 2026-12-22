@@ -1030,12 +1030,12 @@ async fn apply_group_action(
             };
             set_group(&|g| {
                 if let Some(f) = g.files.get_mut(file) {
-                    f.selected = !f.selected;
+                    f.set_selected(!f.selected);
                 }
             })
         }
-        "select_all" => set_group(&|g| g.files.iter_mut().for_each(|f| f.selected = true)),
-        "select_none" => set_group(&|g| g.files.iter_mut().for_each(|f| f.selected = false)),
+        "select_all" => set_group(&|g| g.files.iter_mut().for_each(|f| f.set_selected(true))),
+        "select_none" => set_group(&|g| g.files.iter_mut().for_each(|f| f.set_selected(false))),
         "set_monitor" => {
             let choice = monitor_choice(&form.monitor)?;
             set_group(&|g| g.monitor = choice.to_string())

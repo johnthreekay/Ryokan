@@ -315,6 +315,105 @@ pub fn names_over(title: &str, pick: &AnimeEntry, first_names: &[&str]) -> bool 
     pick_missing < first_missing && pick_apart < first_apart
 }
 
+/// Words a subtitle can hold without naming anything: what a release calls
+/// a part of the show it belongs to.
+const NAMELESS_WORDS: &[&str] = &[
+    "a",
+    "an",
+    "and",
+    "arc",
+    "batch",
+    "bd",
+    "bluray",
+    "box",
+    "chapter",
+    "complete",
+    "cour",
+    "disc",
+    "dvd",
+    "ep",
+    "episode",
+    "episodes",
+    "hen",
+    "no",
+    "oad",
+    "oads",
+    "of",
+    "ona",
+    "ova",
+    "ovas",
+    "part",
+    "saga",
+    "season",
+    "seasons",
+    "series",
+    "sp",
+    "special",
+    "specials",
+    "the",
+    "tv",
+    "uncensored",
+    "uncut",
+    "vol",
+    "volume",
+];
+
+/// `2`, `2nd`, `S01`, `II`.
+fn is_number_word(word: &str) -> bool {
+    let digits = word
+        .strip_prefix('s')
+        .unwrap_or(word)
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        || release_title::roman_value(word).is_some()
+}
+
+/// True when a part of the parsed title between ` - ` or `: ` separators
+/// shares no word with any of the entry's names (`Dandadan - Cast Talk`):
+/// the files may be another entry of the franchise, or no episodes at all.
+/// A part ending in an episode number is the last one read, since the
+/// episode's own title follows it (`Monster - Chapter 74 - The Real
+/// Monster`).
+pub fn names_something_else(title: &str, entry: &AnimeEntry) -> bool {
+    let names: Vec<String> = [
+        &entry.title_romaji,
+        &entry.title_english,
+        &entry.title_native,
+    ]
+    .into_iter()
+    .map(|s| normalize_title(s))
+    .collect();
+    let known: std::collections::HashSet<&str> = names.iter().flat_map(|n| n.split(' ')).collect();
+    let joined: Vec<String> = names.iter().map(|n| n.replace(' ', "")).collect();
+
+    let title = title.replace(": ", " - ");
+    let parts: Vec<String> = title.split(" - ").map(normalize_title).collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let ends_in_episode = |part: &str| {
+        let mut words = part.split(' ').rev();
+        words.next().is_some_and(|w| {
+            !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) && !known.contains(w)
+        }) && !matches!(words.next(), Some("season" | "part" | "cour"))
+    };
+    let last = parts
+        .iter()
+        .position(|p| ends_in_episode(p))
+        .unwrap_or(parts.len() - 1);
+    parts[..=last].iter().any(|part| {
+        let words: Vec<&str> = part
+            .split(' ')
+            .filter(|w| !w.is_empty() && !NAMELESS_WORDS.contains(w) && !is_number_word(w))
+            .collect();
+        // `Dandadan` against `DAN DA DAN`.
+        let whole = words.concat();
+        !words.is_empty()
+            && !words.iter().any(|w| known.contains(w))
+            && !joined.iter().any(|n| n.contains(&whole))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +530,54 @@ mod tests {
         ];
         let ranked = rank_entries(&input, entries);
         assert_eq!(ranked[0].id, 2);
+    }
+
+    #[test]
+    fn a_subtitle_no_name_holds_is_something_else() {
+        let e = |romaji: &str, english: &str| entry(1, romaji, english, "TV", None);
+        let dandadan = e("Dandadan", "DAN DA DAN");
+        for title in [
+            "DAN DA DAN - S01 Interview",
+            "DAN DA DAN - Cast Visit",
+            "DAN DA DAN: Cast Visit",
+            "DAN DA DAN S01 - Cast Visit",
+        ] {
+            assert!(names_something_else(title, &dandadan), "{title}");
+        }
+        assert!(names_something_else(
+            "Fairy Tail - 100 Years Quest",
+            &e("FAIRY TAIL", "Fairy Tail")
+        ));
+        assert!(names_something_else(
+            "Mob Psycho 100 - Cast Visit",
+            &e("Mob Psycho 100", "Mob Psycho 100")
+        ));
+
+        for title in [
+            "DAN DA DAN",
+            "Dan-Da-Dan - Dandadan",
+            "Dandadan - Season 2",
+            "Dandadan - Part 2 - Vol. 3",
+            "Dandadan - 2nd Season",
+            "Dandadan - 05 - Cast Visit",
+        ] {
+            assert!(!names_something_else(title, &dandadan), "{title}");
+        }
+        assert!(!names_something_else(
+            "Monster - Chapter 74 - The Real Monster",
+            &e("MONSTER", "Monster")
+        ));
+        assert!(!names_something_else(
+            "Bleach - Sennen Kessen-hen",
+            &e(
+                "BLEACH: Sennen Kessen-hen",
+                "BLEACH: Thousand-Year Blood War"
+            )
+        ));
+        assert!(!names_something_else(
+            "Frieren - Beyond Journey's End",
+            &e("Sousou no Frieren", "Frieren: Beyond Journey’s End")
+        ));
     }
 
     #[test]

@@ -219,7 +219,7 @@ pub(super) fn same_but_for_kind_words(a: &str, b: &str) -> bool {
 }
 
 /// Lowercase, apostrophes deleted, diacritics folded.
-pub(super) fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

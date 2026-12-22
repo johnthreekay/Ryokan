@@ -1134,6 +1134,7 @@ mod tests {
             group: None,
             quality_label: source::classify_release_sync(&file_name, None).label(),
             selected: true,
+            unticked_for: None,
             episode_count: 1,
             special: false,
             source_episode: None,

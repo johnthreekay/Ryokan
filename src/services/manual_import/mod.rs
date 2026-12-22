@@ -29,7 +29,7 @@ pub mod walk;
 pub use import::{GroupReport, ImportOptions, ImportReport};
 pub use session::ImportSessionStore;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -39,7 +39,7 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::{config, episode_tags, log::LogCategory, series};
 use crate::services::anilist::{self, AnimeEntry};
-use crate::services::release_title::SeriesAnchors;
+use crate::services::release_title::{self, ExtraNumber, SeriesAnchors};
 use crate::services::source::{self, ClassificationResult, WebKind};
 use crate::services::{logger, media, progress};
 
@@ -130,11 +130,20 @@ pub struct CandidateFile {
     pub quality_label: String,
     /// Unticked in the preview means "leave this file alone".
     pub selected: bool,
+    /// The entry id of the unsure match [`untick_unsure`] unticked the
+    /// file for, dropped once the user ticks or unticks it by hand.
+    pub unticked_for: Option<i64>,
     /// The episode number as parsed, when `episode` was renumbered.
     pub source_episode: Option<i32>,
 }
 
 impl CandidateFile {
+    /// Tick or untick the file as the user asked.
+    pub fn set_selected(&mut self, selected: bool) {
+        self.selected = selected;
+        self.unticked_for = None;
+    }
+
     /// Every episode number the file holds.
     pub fn episodes(&self) -> std::ops::Range<i32> {
         match self.episode {
@@ -411,6 +420,10 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
         return Ok(());
     }
     resolve_existing_all(&state.db, &mut groups).await;
+    let sure = sure_episodes(&groups);
+    for g in &mut groups {
+        untick_unsure(g, &sure);
+    }
 
     let cross_fs = if cfg.media_root.trim().is_empty() {
         None
@@ -501,6 +514,7 @@ fn candidate_from_raw(f: walk::RawFile) -> CandidateFile {
         group: parsed.group,
         quality_label,
         selected: true,
+        unticked_for: None,
         source_episode: None,
     }
 }
@@ -665,6 +679,11 @@ pub async fn match_groups(groups: &mut Vec<SeriesGroup>, canceled: &(dyn Fn() ->
             for g in mapping::apply_season_mapping(g).await {
                 resolved.extend(mapping::apply_absolute_numbering(g).await);
             }
+            // After the resolvers, which vouch for what they map: a
+            // resolved season says nothing about a subtitle no name holds.
+            for g in &mut resolved {
+                g.low_confidence |= names_do_not_fit(g);
+            }
             (i, resolved)
         })
         .buffer_unordered(MATCH_CONCURRENCY);
@@ -684,25 +703,93 @@ pub async fn match_groups(groups: &mut Vec<SeriesGroup>, canceled: &(dyn Fn() ->
     *groups = finished.into_iter().flat_map(|(_, gs)| gs).collect();
 }
 
+/// Whether a group's files name something its pick's names do not hold: a
+/// part of the title, or an extras label before the number. The label
+/// alone is a TV entry's extra for certain ([`reread_with_pick`]); another
+/// entry may be the extras themselves, so there it is only a doubt. A
+/// movie is left out, since `Movie 1` is what files call one.
+fn names_do_not_fit(g: &SeriesGroup) -> bool {
+    let Some(entry) = g.picked() else {
+        return false;
+    };
+    let mut numbered = g.files.iter().filter(|f| f.episode.is_some()).peekable();
+    if numbered.peek().is_none() {
+        return false;
+    }
+    let anchors = entry_anchors(entry);
+    matching::names_something_else(&g.parsed_title, entry)
+        || !entry.format.eq_ignore_ascii_case("MOVIE")
+            && numbered.any(|f| {
+                release_title::parse(&f.file_name).extra_number(&anchors) != ExtraNumber::No
+            })
+}
+
+fn entry_anchors(entry: &AnimeEntry) -> SeriesAnchors {
+    SeriesAnchors::new(&[
+        entry.title_romaji.as_str(),
+        entry.title_english.as_str(),
+        entry.title_native.as_str(),
+    ])
+    .with_specials_as_episodes(!media::is_tv_format(&entry.format))
+}
+
+/// Every episode, by entry id, that a group whose match is sure holds.
+fn sure_episodes(groups: &[SeriesGroup]) -> HashSet<(i64, i32)> {
+    groups
+        .iter()
+        .filter(|g| !g.low_confidence)
+        .filter_map(|g| g.picked().map(|e| (g, e)))
+        .flat_map(|(g, e)| {
+            g.files
+                .iter()
+                .filter(|f| !f.is_special_of(e))
+                .flat_map(CandidateFile::episodes)
+                .map(|n| (e.id, n))
+        })
+        .collect()
+}
+
+/// Untick the files of an unsure match that would take an episode from a
+/// file the library holds or from one in a group whose match is sure. A
+/// wrong match may add a stray file, but it never removes a real one
+/// unless the user ticks it.
+fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
+    if !g.low_confidence {
+        return;
+    }
+    let Some(entry) = g.picked().cloned() else {
+        return;
+    };
+    for f in g
+        .files
+        .iter_mut()
+        .filter(|f| f.selected && !f.is_special_of(&entry))
+    {
+        if f.episodes().any(|n| sure.contains(&(entry.id, n)))
+            || preview::would_replace(f, g.existing.as_ref())
+        {
+            f.selected = false;
+            f.unticked_for = Some(entry.id);
+        }
+    }
+}
+
 /// Read each file's episode again for the group's current pick: a number
 /// in the series' own name is no episode (`Mob Psycho 100 (BD).mkv`), and
-/// after the name a bare number is. With no pick the plain reading
-/// returns. A file whose name reads nothing keeps the parse step's number.
+/// after the name a bare number is. A disc extra's number (`Show -
+/// Interview 4.mkv`) is none either, and only the name can tell it from a
+/// show called that. With no pick the plain reading returns. A file whose
+/// name reads nothing keeps the parse step's number.
 fn reread_with_pick(g: &mut SeriesGroup) {
-    let anchors = g.pick.and_then(|i| g.candidates.get(i)).map(|entry| {
-        SeriesAnchors::new(&[
-            entry.title_romaji.as_str(),
-            entry.title_english.as_str(),
-            entry.title_native.as_str(),
-        ])
-        .with_specials_as_episodes(!media::is_tv_format(&entry.format))
-    });
+    let anchors = g.picked().map(entry_anchors);
     for f in &mut g.files {
         let Some(plain) = media::parse_file_path(&f.rel_path) else {
             continue;
         };
         let read = match &anchors {
-            Some(anchors) => media::parse_file_path_for(&f.rel_path, anchors),
+            Some(anchors) => media::parse_file_path_for(&f.rel_path, anchors).filter(|_| {
+                release_title::parse(&f.file_name).extra_number(anchors) != ExtraNumber::Certain
+            }),
             None => Some(plain),
         };
         f.episode = read.map(|s| s.first);
@@ -842,6 +929,9 @@ fn revert_renumbering(group: &mut SeriesGroup) {
 /// current per-file ticks: a checkbox toggled while the action awaited a
 /// provider must survive. Only the ticks carry over; copying the files
 /// whole would undo a renumbering revert.
+///
+/// The ticks [`untick_unsure`] took are off only while its match is the
+/// pick: another one brings them back, less those it is unsure of itself.
 fn store_group(
     state: &AppState,
     session_id: &str,
@@ -849,16 +939,24 @@ fn store_group(
     mut group: SeriesGroup,
 ) -> Result<(), String> {
     session::update(&state.import_sessions, session_id, |s| {
-        match s.groups.get_mut(idx) {
-            Some(slot) => {
-                for (f, current) in group.files.iter_mut().zip(slot.files.iter()) {
-                    f.selected = current.selected;
-                }
-                *slot = group;
-                Ok(())
+        let Some(slot) = s.groups.get_mut(idx) else {
+            return Err("Unknown series in this preview".to_string());
+        };
+        let pick = group.picked().map(|e| e.id);
+        let new_pick = pick != slot.picked().map(|e| e.id);
+        for (f, current) in group.files.iter_mut().zip(slot.files.iter()) {
+            f.selected = current.selected;
+            f.unticked_for = current.unticked_for;
+            if f.unticked_for.is_some() {
+                f.selected = f.unticked_for != pick;
             }
-            None => Err("Unknown series in this preview".to_string()),
         }
+        *slot = group;
+        if new_pick {
+            let sure = sure_episodes(&s.groups);
+            untick_unsure(&mut s.groups[idx], &sure);
+        }
+        Ok(())
     })
     .unwrap_or_else(|| Err("Preview session not found".to_string()))
 }
@@ -995,6 +1093,7 @@ mod tests {
             group: None,
             quality_label: "Unknown".into(),
             selected: true,
+            unticked_for: None,
             episode_count: 1,
             special: false,
             source_episode: None,
@@ -1068,6 +1167,184 @@ mod tests {
         reread_with_pick(&mut g);
         assert_eq!(g.files[0].episode, Some(100));
         assert_eq!(g.files[1].episode, Some(5));
+    }
+
+    fn tv(id: i64, title: &str) -> AnimeEntry {
+        AnimeEntry {
+            id,
+            id_mal: None,
+            title_romaji: title.into(),
+            title_english: title.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(12),
+            season_year: None,
+            source: "anilist".into(),
+            average_score: None,
+        }
+    }
+
+    fn picked_group(title: &str, files: Vec<CandidateFile>, entry: AnimeEntry) -> SeriesGroup {
+        let files = files
+            .into_iter()
+            .map(|mut f| {
+                f.parsed_title = Some(title.to_string());
+                f
+            })
+            .collect();
+        let mut g = group_files(files).0.remove(0);
+        g.candidates = vec![entry];
+        g.pick = Some(0);
+        g
+    }
+
+    #[test]
+    fn a_disc_extra_has_no_episode_until_an_entry_for_it_is_picked() {
+        let mut g = picked_group(
+            "Kakegurui Picture Drama",
+            vec![cf(
+                "Kakegurui Picture Drama 01.mkv",
+                None,
+                None,
+                Some(1),
+                None,
+            )],
+            tv(1, "Kakegurui"),
+        );
+        reread_with_pick(&mut g);
+        assert_eq!(g.files[0].episode, None);
+        g.candidates.push(tv(2, "Kakegurui Picture Drama"));
+        g.pick = Some(1);
+        reread_with_pick(&mut g);
+        assert_eq!(g.files[0].episode, Some(1));
+    }
+
+    #[test]
+    fn extras_of_an_entry_that_is_not_tv_are_in_doubt() {
+        let doubt = |file: &str, title: &str, format: &str, name: &str| {
+            let mut entry = tv(1, name);
+            entry.format = format.into();
+            let mut g = picked_group(title, vec![cf(file, None, None, Some(4), None)], entry);
+            reread_with_pick(&mut g);
+            names_do_not_fit(&g)
+        };
+        let interview = ("Show Interview 04 [BD 1080p].mkv", "Show Interview");
+        assert!(doubt(interview.0, interview.1, "ONA", "Show"));
+        // A TV entry's extra has no episode left to doubt.
+        assert!(!doubt(interview.0, interview.1, "TV", "Show"));
+        assert!(!doubt(
+            interview.0,
+            interview.1,
+            "SPECIAL",
+            "Show Interviews: Interview"
+        ));
+        assert!(!doubt("Show 04 [BD 1080p].mkv", "Show", "ONA", "Show"));
+        assert!(!doubt("Show Movie 04.mkv", "Show Movie", "MOVIE", "Show"));
+    }
+
+    #[test]
+    fn an_unsure_match_takes_no_episode_a_sure_one_holds() {
+        let show = picked_group(
+            "Show",
+            vec![
+                cf("Show/Show - 01.mkv", None, None, Some(1), None),
+                cf("Show/Show - 02.mkv", None, None, Some(2), None),
+            ],
+            tv(1, "Show"),
+        );
+        let unsure = |entry: AnimeEntry| {
+            let mut g = picked_group(
+                "Show - Cast Visit",
+                vec![
+                    cf("Show/Show - Cast Visit 02.mkv", None, None, Some(2), None),
+                    cf("Show/Show - Cast Visit 03.mkv", None, None, Some(3), None),
+                ],
+                entry,
+            );
+            g.low_confidence = true;
+            g
+        };
+        let mut groups = vec![show, unsure(tv(1, "Show")), unsure(tv(2, "Other"))];
+        let sure = sure_episodes(&groups);
+        groups.iter_mut().for_each(|g| untick_unsure(g, &sure));
+        let ticks: Vec<Vec<bool>> = groups
+            .iter()
+            .map(|g| g.files.iter().map(|f| f.selected).collect())
+            .collect();
+        assert_eq!(
+            ticks,
+            [vec![true, true], vec![false, true], vec![true, true]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrected_match_gives_back_the_ticks_the_wrong_one_took() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let numbered = |title: &str, eps: std::ops::RangeInclusive<i32>| -> Vec<CandidateFile> {
+            eps.map(|n| cf(&format!("{title} {n:02}.mkv"), None, None, Some(n), None))
+                .collect()
+        };
+        let show = picked_group("Show", numbered("Show -", 1..=4), tv(1, "Show"));
+        let other = picked_group("Other", numbered("Other -", 3..=3), tv(3, "Other"));
+        let mut unsure = picked_group(
+            "Show - Cast Visit",
+            numbered("Show - Cast Visit", 3..=5),
+            tv(1, "Show"),
+        );
+        unsure.candidates.push(tv(2, "Visitors"));
+        unsure.low_confidence = true;
+        let mut groups = vec![show, other, unsure];
+        let sure = sure_episodes(&groups);
+        untick_unsure(&mut groups[2], &sure);
+
+        let mut s = ImportSession::new(
+            session::mint_id(),
+            PathBuf::from("/src"),
+            ImportMode::Hardlink,
+            false,
+            false,
+        );
+        s.status = SessionStatus::Ready;
+        s.groups = groups;
+        let sid = s.id.clone();
+        session::insert(&state.import_sessions, s);
+        let group = || session::get(&state.import_sessions, &sid).unwrap().groups[2].clone();
+        let ticks = || -> Vec<bool> { group().files.iter().map(|f| f.selected).collect() };
+        assert_eq!(ticks(), [false, false, true]);
+
+        // Picking the same series by hand moves none of its episodes.
+        pick_by_id(&state, &sid, 2, 1).await.unwrap();
+        assert_eq!(ticks(), [false, false, true]);
+        // The right series has nothing in the way.
+        pick_by_id(&state, &sid, 2, 2).await.unwrap();
+        assert_eq!(ticks(), [true, true, true]);
+        // Back again, by way of no match at all.
+        pick_candidate(&state, &sid, 2, None).await.unwrap();
+        pick_by_id(&state, &sid, 2, 1).await.unwrap();
+        assert_eq!(ticks(), [false, false, true]);
+
+        // A typed search can land on another unsure match.
+        let mut found = group();
+        found.candidates = vec![tv(3, "Other")];
+        found.pick = Some(0);
+        found.low_confidence = true;
+        store_group(&state, &sid, 2, found).unwrap();
+        assert_eq!(ticks(), [false, true, true]);
+
+        // What the user unticked stays off.
+        session::update(&state.import_sessions, &sid, |s| {
+            s.groups[2].files[0].set_selected(false);
+            s.groups[2].files[2].set_selected(false);
+        });
+        let mut found = group();
+        found.candidates.push(tv(2, "Visitors"));
+        store_group(&state, &sid, 2, found).unwrap();
+        pick_by_id(&state, &sid, 2, 2).await.unwrap();
+        assert_eq!(ticks(), [false, true, false]);
     }
 
     #[test]

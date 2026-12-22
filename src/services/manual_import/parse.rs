@@ -284,10 +284,13 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
         .to_string();
 
     let parsed = crate::services::release_title::parse(&file_name);
+    // `Interview 04.mkv` names an extra of the folder's show. Only asked of
+    // file names: `Picture Drama/01.mkv` must not become the show's own 1.
+    let names_a_show = !parsed.names_only_an_extra();
     let mut title = parsed
         .series_title
         .map(|s| s.trim().to_string())
-        .filter(|s| looks_like_title(s));
+        .filter(|s| names_a_show && looks_like_title(s));
     let mut year = parsed.year.or_else(|| year_hint(&stem));
     let group = parsed
         .group
@@ -419,6 +422,18 @@ mod tests {
         assert_eq!(f.title_source, TitleSource::ParentFolder);
         assert_eq!(f.season, Some(2));
         assert_eq!(f.episode, Some(3));
+    }
+
+    #[test]
+    fn an_extras_label_is_not_a_title() {
+        for name in ["Interview 04.mkv", "Picture Drama 01.mkv", "Omake.mkv"] {
+            let f = p(&format!("DAN DA DAN/{name}"));
+            assert_eq!(f.title.as_deref(), Some("DAN DA DAN"), "{name}");
+            assert_eq!(f.title_source, TitleSource::ParentFolder);
+        }
+        // A folder's label stays a title: `01` is not the show's own.
+        let f = p("DAN DA DAN/Picture Drama/01.mkv");
+        assert_eq!(f.title.as_deref(), Some("Picture Drama"));
     }
 
     #[test]

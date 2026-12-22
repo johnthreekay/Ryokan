@@ -1071,6 +1071,7 @@ window.addEventListener('DOMContentLoaded', function () {
                 group: None,
                 quality_label: "WEB-1080p".into(),
                 selected: true,
+                unticked_for: None,
                 episode_count: 1,
                 special: false,
                 source_episode: None,

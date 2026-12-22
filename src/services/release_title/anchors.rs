@@ -12,7 +12,8 @@
 
 use super::lexer::{Kind, lex};
 use super::normalize::normalize;
-use super::vocab::{Class, classify, name_says_sequel};
+use super::vocab::{Class, EXTRA_LABELS, classify, name_says_sequel};
+use crate::services::identify::fold;
 
 /// One word of the title text the anchors are matched against.
 #[derive(Debug, Clone)]
@@ -34,6 +35,17 @@ pub struct SeriesAnchors {
     /// One of the names says "sequel" and not which
     /// (`vocab::name_says_sequel`).
     says_sequel: bool,
+}
+
+/// What a name says about its number counting a disc's extras and not the
+/// show's episodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraNumber {
+    No,
+    /// An extras label sits before the number, but the files can be the
+    /// series' episodes all the same.
+    Doubtful,
+    Certain,
 }
 
 impl SeriesAnchors {
@@ -151,6 +163,89 @@ impl SeriesAnchors {
             })
     }
 
+    /// Whether the number `n` in `words` counts a disc's extras: an
+    /// extra's label sits right before it (`Interview 4`, `Omake 01`).
+    /// `last` looks at the last `n` written, not the first.
+    pub(super) fn number_counts_extras(&self, words: &[Word], n: i32, last: bool) -> ExtraNumber {
+        let is_n = |w: &Word| w.num.is_some_and(|(v, _)| i64::from(v) == i64::from(n));
+        let found = if last {
+            words.iter().rposition(is_n)
+        } else {
+            words.iter().position(is_n)
+        };
+        let Some(mut at) = found else {
+            return ExtraNumber::No;
+        };
+        // `Interview Episode 2`, and the `1` of `Interview 1&2`.
+        while at > 0 && (is_counter(&words[at - 1].text) || (last && words[at - 1].num.is_some())) {
+            at -= 1;
+        }
+        let before: Vec<&str> = words[..at].iter().map(|w| w.text.as_str()).collect();
+        self.extra_label_ends(&before)
+    }
+
+    /// [`Self::number_counts_extras`] for a number in its own bracket
+    /// (`Show Omake [03]`), which follows the whole title.
+    pub(super) fn title_counts_extras(&self, title: &str) -> ExtraNumber {
+        let words = alias_words(title);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        self.extra_label_ends(&words)
+    }
+
+    /// What an extra's label at the end of `before`, the words up to a
+    /// number, says about the number. One the series' names hold says
+    /// nothing (`Love Live! 05`).
+    fn extra_label_ends(&self, before: &[&str]) -> ExtraNumber {
+        const MOVIE: &[&[&str]] = &[&["movie"], &["movies"]];
+        let ending = |labels: &'static [&[&str]]| labels.iter().find(|l| before.ends_with(l));
+        let (label, movie) = match (ending(EXTRA_LABELS), ending(MOVIE)) {
+            (Some(label), _) => (label, false),
+            (None, Some(label)) => (label, true),
+            (None, None) => return ExtraNumber::No,
+        };
+        let in_a_name = self
+            .seqs
+            .iter()
+            .map(|seq| times_in(label, seq))
+            .max()
+            .unwrap_or(0);
+        if times_in(label, before) <= in_a_name {
+            return ExtraNumber::No;
+        }
+        let show = &before[..before.len() - label.len()];
+        let certain = if self.specials_are_episodes {
+            // An entry that is not TV can be the extras or the film under
+            // another name. A bare `Interview 04` names no show at all,
+            // while a bare `Movie 1` is what files call a film.
+            !movie && show.is_empty()
+        } else {
+            // A film cut into episodes is a TV entry of its own, whose name
+            // the release shortens (`kaguya movie - 01`). A film of this
+            // show has the show's whole name before the word.
+            !movie || show.is_empty() || self.names_in_full(show)
+        };
+        if certain {
+            ExtraNumber::Certain
+        } else {
+            ExtraNumber::Doubtful
+        }
+    }
+
+    /// Whether some run of `words` spells one of the names, however either
+    /// is spaced or accented (`Dandadan` for `DAN DA DAN`, `Pokemon`).
+    fn names_in_full(&self, words: &[&str]) -> bool {
+        self.seqs.iter().any(|seq| {
+            let name = fold(&seq.concat());
+            (0..words.len()).any(|start| {
+                let mut run = String::new();
+                words[start..].iter().any(|w| {
+                    run.push_str(&fold(w));
+                    run == name
+                })
+            })
+        })
+    }
+
     /// The episode right after the longest alias found in `words`.
     pub(super) fn episode_after_name(&self, words: &[Word]) -> Option<i32> {
         let mut best: Option<(usize, usize)> = None; // (alias length, index after it)
@@ -184,6 +279,32 @@ impl SeriesAnchors {
         }
         Some(value as i32)
     }
+}
+
+/// A word that may stand between a label and its number.
+fn is_counter(word: &str) -> bool {
+    matches!(word, "episode" | "ep" | "vol" | "volume" | "part" | "no")
+}
+
+fn times_in<S: AsRef<str>>(label: &[&str], words: &[S]) -> usize {
+    words
+        .windows(label.len())
+        .filter(|win| win.iter().zip(label).all(|(a, b)| a.as_ref() == *b))
+        .count()
+}
+
+/// Whether the title opens on an extra's label with nothing but its
+/// number behind it, so it names no show (`Interview 04`, `Extra 1 -
+/// Origin`, `Omake`).
+pub(super) fn opens_on_extra_label(words: &[Word]) -> bool {
+    EXTRA_LABELS.iter().any(|label| {
+        words.len() >= label.len()
+            && words.iter().zip(*label).all(|(w, l)| w.text == *l)
+            && words[label.len()..]
+                .iter()
+                .find(|w| !is_counter(&w.text))
+                .is_none_or(|w| w.num.is_some())
+    })
 }
 
 fn classify_text(text: &str) -> Class {
@@ -268,7 +389,7 @@ pub(super) fn title_words(toks: &[super::lexer::Tok], skip: &[bool], class: &[Cl
 
 #[cfg(test)]
 mod tests {
-    use crate::services::release_title::{SeriesAnchors, parse};
+    use crate::services::release_title::{ExtraNumber, SeriesAnchors, parse};
 
     fn read(title: &str, aliases: &[&str]) -> Vec<i32> {
         let mut eps: Vec<i32> = parse(title)
@@ -375,6 +496,150 @@ mod tests {
         assert!(anchors.knows_every_word_of("Code Geass II"));
         assert!(!anchors.knows_every_word_of("Code Geass R2"));
         assert!(!anchors.knows_every_word_of("Code Geass - Recap"));
+    }
+
+    #[test]
+    fn a_number_after_an_extras_label_counts_extras() {
+        let extra = |title: &str, aliases: &[&str]| {
+            parse(title).extra_number(&SeriesAnchors::new(aliases)) == ExtraNumber::Certain
+        };
+        let dandadan = ["Dandadan", "DAN DA DAN"];
+        for title in [
+            "[RUBaDUB][1080p] DAN DA DAN - S01 Interview 4 [BD x265 10bit SUB AC3][0CA85CD2].mkv",
+            "[Group] DAN DA DAN - Interview Episode 2 [BD 1080p].mkv",
+            "[Group] DAN DA DAN - Interview 1&2 [BD 1080p].mkv",
+            "[Group] DAN DA DAN Picture Drama 01 [BD 1080p].mkv",
+            "[Group] DAN DA DAN Movie 1 [BD 1080p].mkv",
+            "[Group][DAN DA DAN Omake][03][1080p].mkv",
+            "[Group] DAN DA DAN Omake [03][1080p].mkv",
+            "Interview 07.mkv",
+            "Bonus 01.mkv",
+        ] {
+            assert!(extra(title, &dandadan), "{title}");
+        }
+        assert!(extra(
+            "[RUBaDUB][1080p] Yandere Dark Elf - Actor Interview 01 [BD x265].mkv",
+            &["Yandere Dark Elf"]
+        ));
+        assert!(extra("Monster - Extra 1 - Origin.mkv", &["Monster"]));
+        assert!(extra(
+            "[miniDEX] Casshern Sins - EXTRA - 02 [CDB49084].mkv",
+            &["Casshern Sins"]
+        ));
+
+        // The show's own episodes, whatever their titles say.
+        for title in [
+            "[Group] DAN DA DAN - 04 [BD 1080p].mkv",
+            "[Group] DAN DA DAN 04 [BD 1080p].mkv",
+            "[Group] DAN DA DAN - 05 - Interview 2 [BD 1080p].mkv",
+            "DAN DA DAN - S01E04 - Live 08.mkv",
+            "DAN DA DAN - S00E01 - Picture Drama 01.mkv",
+        ] {
+            assert!(!extra(title, &dandadan), "{title}");
+        }
+        // The label is the name's.
+        assert!(!extra(
+            "[Group] Love Live! 05 [BD 1080p].mkv",
+            &["Love Live! School Idol Project"]
+        ));
+        assert!(extra(
+            "[Group] Love Live! Live 05 [BD 1080p].mkv",
+            &["Love Live! School Idol Project"]
+        ));
+        assert!(!extra(
+            "Kakegurui Picture Drama 01.mkv",
+            &["Kakegurui", "Kakegurui Picture Drama"]
+        ));
+    }
+
+    #[test]
+    fn a_film_cut_into_tv_episodes_is_a_doubt() {
+        let read =
+            |title: &str, aliases: &[&str]| parse(title).extra_number(&SeriesAnchors::new(aliases));
+        let kaguya = [
+            "Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai",
+            "Kaguya-sama: Love is War -The First Kiss That Never Ends-",
+        ];
+        for title in [
+            "[Erai-raws] kaguya movie - 01 [480p][Multiple Subtitle][FBC43F8B].mkv",
+            "[Erai-raws] kaguya movie - 04 [480p][Multiple Subtitle][1A6DEFB9].mkv",
+        ] {
+            assert_eq!(read(title, &kaguya), ExtraNumber::Doubtful, "{title}");
+        }
+        // The show's own films, whichever way its name is spaced.
+        for title in [
+            "[Group] Dragon Ball Z - Movie 01 [BD 1080p].mkv",
+            "[Group] DragonBall Z Movie 01 [BD 1080p].mkv",
+            "[Group] The Dragon Ball Z Movies 01 [BD 1080p].mkv",
+            "Movie 1 - Ephemeral Bond.mkv",
+        ] {
+            assert_eq!(
+                read(title, &["Dragon Ball Z"]),
+                ExtraNumber::Certain,
+                "{title}"
+            );
+        }
+        assert_eq!(
+            read(
+                "Pokemon Movie 02 - Revelation Lugia.mkv",
+                &["Pocket Monsters", "Pokémon"]
+            ),
+            ExtraNumber::Certain
+        );
+        // Inside a longer word it is no name.
+        assert_eq!(
+            read("[Group] kaguya movie - 01 [1080p].mkv", &["K"]),
+            ExtraNumber::Doubtful
+        );
+        assert_eq!(
+            read(
+                "[Group] Dragon Ball Z - 01 [BD 1080p].mkv",
+                &["Dragon Ball Z"]
+            ),
+            ExtraNumber::No
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_not_tv_can_be_the_extras() {
+        // AniList lists some extras under a name without the label.
+        let ova = SeriesAnchors::new(&["Kakegurui Specials"]).with_specials_as_episodes(true);
+        for name in [
+            "Kakegurui Picture Drama 01.mkv",
+            "Movie 1 - Ephemeral Bond.mkv",
+        ] {
+            assert_eq!(
+                parse(name).extra_number(&ova),
+                ExtraNumber::Doubtful,
+                "{name}"
+            );
+        }
+        // With no show in the name there is nothing to say it is this one.
+        assert_eq!(
+            parse("Interview 04.mkv").extra_number(&ova),
+            ExtraNumber::Certain
+        );
+    }
+
+    #[test]
+    fn a_bare_label_names_no_show() {
+        for name in [
+            "Interview 4.mkv",
+            "Interview 04.mkv",
+            "[Group] Picture Drama 01 [1080p].mkv",
+            "Extra 1 - Origin.mkv",
+            "Omake.mkv",
+        ] {
+            assert!(parse(name).names_only_an_extra(), "{name}");
+        }
+        for name in [
+            "Interview with Monster Girls 04.mkv",
+            "Live On 03.mkv",
+            "DAN DA DAN - Interview 4.mkv",
+            "04.mkv",
+        ] {
+            assert!(!parse(name).names_only_an_extra(), "{name}");
+        }
     }
 
     #[test]

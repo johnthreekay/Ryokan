@@ -67,6 +67,7 @@ pub use load::{
 use crate::services::release_title::{self, ParsedTitle};
 use graph::{Field, NameFields};
 use names::NameForm;
+pub(crate) use names::fold;
 use structure::{Claims, Fits};
 
 /// Which tier a rival's veto rests on.

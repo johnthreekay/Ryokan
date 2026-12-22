@@ -1,7 +1,8 @@
-//! The manual-import matcher: the query ladder (when AniList returns nothing
-//! for `title season N`, the bare title is tried next), the sequel chain, and
-//! a library with one series per AniList entry. AniList is a wiremock behind
-//! `RYOKAN_ANILIST_API_BASE`.
+//! Library Import against a wiremock AniList (`RYOKAN_ANILIST_API_BASE`):
+//! the matcher's query ladder (when AniList returns nothing for `title
+//! season N`, the bare title is tried next), the sequel chain, a library
+//! with one series per AniList entry, and whole scans of a real folder over
+//! a library that already holds the episode.
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -51,6 +52,7 @@ fn file(name: &str, ep: i32) -> CandidateFile {
         group: None,
         quality_label: "WEB-1080p".into(),
         selected: true,
+        unticked_for: None,
         episode_count: 1,
         special: false,
         source_episode: None,
@@ -618,6 +620,7 @@ fn scanned(rel: &str) -> CandidateFile {
         episode_count: parsed.episode_count,
         special: parsed.special,
         source_episode: None,
+        unticked_for: None,
     }
 }
 
@@ -958,4 +961,244 @@ mod imports {
         assert_eq!(tags[&12].quality_tag, "WEB-1080p");
         stop_franchises().await;
     }
+}
+
+/// A library holding episode `ep` of one AniList series as a WEB-1080p
+/// file, and a folder to import beside it.
+struct Library {
+    _tmp: tempfile::TempDir,
+    _mock: MockServer,
+    src: PathBuf,
+    held: PathBuf,
+    state: ryokan::AppState,
+}
+
+impl Library {
+    async fn holding(al_id: i64, romaji: &str, english: &str, held_file: &str, ep: i32) -> Self {
+        use ryokan::models::{config, episode_tags};
+        use ryokan::services::source;
+        use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+        anilist::reset_state_for_tests();
+        let mock = MockServer::start().await;
+        unsafe {
+            std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        }
+        Mock::given(method("POST"))
+            .and(body_string_contains("SEARCH_MATCH"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(search_response(&[(al_id, romaji, english)])),
+            )
+            .mount(&mock)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (media, src) = (tmp.path().join("media"), tmp.path().join("src"));
+        std::fs::create_dir_all(&src).unwrap();
+        let db = in_memory_pool().await;
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: media.to_string_lossy().into_owned(),
+                recycle_bin_path: tmp.path().join("bin").to_string_lossy().into_owned(),
+                ..config::Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sid = seed_series(&db, al_id, english).await;
+        let held = media.join(english).join("Season 01").join(held_file);
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        std::fs::write(&held, b"held").unwrap();
+        let class = source::classify_release_sync("Show - 01 [WEB 1080p].mkv", None);
+        episode_tags::record_grab(&db, sid, ep, &class, held_file, "", 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&db, sid, &[ep]).await.unwrap();
+        Self {
+            _tmp: tmp,
+            _mock: mock,
+            src,
+            held,
+            state: build_test_app_state(db, None),
+        }
+    }
+
+    fn add(&self, rel: &str, bytes: usize) {
+        let path = self.src.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![0u8; bytes]).unwrap();
+    }
+
+    /// Scan `src` as the page does and wait for the preview.
+    async fn scan(&self) -> manual_import::ImportSession {
+        use manual_import::{SessionStatus, session};
+        let s = manual_import::ImportSession::new(
+            session::mint_id(),
+            self.src.clone(),
+            manual_import::ImportMode::Copy,
+            false,
+            false,
+        );
+        let id = s.id.clone();
+        manual_import::start_preview(&self.state, s).await;
+        for _ in 0..600 {
+            let s = session::get(&self.state.import_sessions, &id).unwrap();
+            match s.status {
+                SessionStatus::Ready => return s,
+                SessionStatus::Failed(e) => panic!("{e}"),
+                _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+        panic!("the scan did not finish");
+    }
+
+    async fn import(&self, id: &str) -> manual_import::ImportReport {
+        manual_import::import::run_import(
+            self.state.clone(),
+            id.to_string(),
+            manual_import::ImportOptions {
+                hydrate_metadata: false,
+            },
+        )
+        .await
+        .unwrap()
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        }
+        anilist::reset_state_for_tests();
+    }
+}
+
+const HELD_DANDADAN: &str =
+    "[Anime Time] Dandadan - 04 [Dual Audio][1080p][HEVC 10bit x265][AAC][Multi Sub].mkv";
+
+#[tokio::test]
+async fn a_disc_interview_does_not_replace_the_episode_of_its_number() {
+    let _gate = ENV_LOCK.lock().await;
+    let lib = Library::holding(171018, "Dandadan", "DAN DA DAN", HELD_DANDADAN, 4).await;
+    lib.add(
+        "[RUBaDUB][1080p] DAN DA DAN - S01 Interview 4 [BD x265 10bit SUB AC3][0CA85CD2].mkv",
+        9,
+    );
+    let s = lib.scan().await;
+    assert_eq!(s.groups.len(), 1);
+    assert_eq!(s.groups[0].picked().map(|e| e.id), Some(171018));
+    assert!(s.groups[0].existing.is_some());
+    assert_eq!(s.groups[0].files[0].episode, None);
+
+    let report = lib.import(&s.id).await;
+    assert_eq!((report.files_replaced, report.files_written), (0, 0));
+    assert!(lib.held.exists(), "the real episode stays");
+}
+
+#[tokio::test]
+async fn an_unsure_match_replaces_an_episode_only_when_ticked() {
+    use ryokan::services::manual_import::session;
+
+    let _gate = ENV_LOCK.lock().await;
+    let lib = Library::holding(171018, "Dandadan", "DAN DA DAN", HELD_DANDADAN, 4).await;
+    // A label no list knows.
+    lib.add("[Group] DAN DA DAN - Cast Visit 04 [BD 1080p].mkv", 9);
+    let s = lib.scan().await;
+    assert!(s.groups[0].low_confidence);
+    assert!(!s.groups[0].files[0].selected);
+    let report = lib.import(&s.id).await;
+    assert_eq!((report.files_replaced, report.files_written), (0, 0));
+    assert!(lib.held.exists(), "the real episode stays");
+
+    let s = lib.scan().await;
+    session::update(&lib.state.import_sessions, &s.id, |s| {
+        s.groups[0].files[0].set_selected(true);
+    });
+    let report = lib.import(&s.id).await;
+    assert_eq!(report.files_replaced, 1);
+    assert!(!lib.held.exists());
+}
+
+#[tokio::test]
+async fn a_corrected_match_imports_the_files_the_wrong_one_left_out() {
+    use ryokan::services::manual_import::session;
+
+    let _gate = ENV_LOCK.lock().await;
+    let lib = Library::holding(171018, "Dandadan", "DAN DA DAN", HELD_DANDADAN, 4).await;
+    for ep in 3..=6 {
+        lib.add(
+            &format!("[Group] DAN DA DAN - Cast Visit 0{ep} [BD 1080p].mkv"),
+            9,
+        );
+    }
+    let s = lib.scan().await;
+    let wrong = s.groups[0].picked().unwrap().clone();
+    assert_eq!(wrong.id, 171018);
+    let ticks = |s: &manual_import::ImportSession| -> Vec<bool> {
+        s.groups[0].files.iter().map(|f| f.selected).collect()
+    };
+    assert_eq!(ticks(&s), [true, false, true, true]);
+
+    // The user leaves one file out and picks a hit of the picker's search.
+    session::update(&lib.state.import_sessions, &s.id, |s| {
+        s.groups[0].files[3].set_selected(false);
+        s.groups[0].search_results.push(anilist::AnimeEntry {
+            id: 999,
+            title_romaji: "Cast Visit".into(),
+            title_english: "Cast Visit".into(),
+            ..wrong
+        });
+    });
+    manual_import::pick_by_id(&lib.state, &s.id, 0, 999)
+        .await
+        .unwrap();
+    let s = session::get(&lib.state.import_sessions, &s.id).unwrap();
+    assert_eq!(ticks(&s), [true, true, true, false]);
+    let report = lib.import(&s.id).await;
+    assert_eq!((report.files_written, report.files_replaced), (3, 0));
+    assert!(lib.held.exists());
+}
+
+#[tokio::test]
+async fn a_film_cut_into_tv_episodes_imports_them() {
+    let _gate = ENV_LOCK.lock().await;
+    let lib = Library::holding(
+        151384,
+        "Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai",
+        "Kaguya-sama: Love is War -The First Kiss That Never Ends-",
+        "held - 04 [WEB 480p].mkv",
+        4,
+    )
+    .await;
+    for name in [
+        "[Erai-raws] kaguya movie - 01 [480p][Multiple Subtitle][FBC43F8B].mkv",
+        "[Erai-raws] kaguya movie - 02 [480p][Multiple Subtitle][B5A1A0B1].mkv",
+        "[Erai-raws] kaguya movie - 03 [480p][Multiple Subtitle][B205C83F].mkv",
+        "[Erai-raws] kaguya movie - 04 [480p][Multiple Subtitle][1A6DEFB9].mkv",
+    ] {
+        lib.add(name, 9);
+    }
+    let s = lib.scan().await;
+    assert_eq!(s.groups[0].picked().map(|e| e.id), Some(151384));
+    assert!(s.groups[0].low_confidence);
+    let episodes: Vec<_> = s.groups[0].files.iter().map(|f| f.episode).collect();
+    assert_eq!(episodes, [Some(1), Some(2), Some(3), Some(4)]);
+    let report = lib.import(&s.id).await;
+    assert_eq!((report.files_written, report.files_replaced), (3, 0));
+    assert!(lib.held.exists());
+}
+
+#[tokio::test]
+async fn a_better_episode_still_replaces_the_librarys() {
+    let _gate = ENV_LOCK.lock().await;
+    let lib = Library::holding(171018, "Dandadan", "DAN DA DAN", HELD_DANDADAN, 4).await;
+    lib.add("[Group] DAN DA DAN - 04 [BD 1080p].mkv", 9);
+    let s = lib.scan().await;
+    assert!(!s.groups[0].low_confidence);
+    let report = lib.import(&s.id).await;
+    assert_eq!(report.files_replaced, 1);
+    assert!(!lib.held.exists());
 }

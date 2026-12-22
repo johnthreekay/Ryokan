@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{CandidateFile, ImportSession, SeriesGroup};
+use super::{CandidateFile, ExistingSeries, ImportSession, SeriesGroup};
 use crate::services::library_link::pick_title;
 use crate::services::recycle::human_bytes;
 use crate::services::{media, naming, post_processing, source};
@@ -426,6 +426,50 @@ pub fn episode_losers(groups: &[SeriesGroup]) -> Vec<HashSet<usize>> {
     losers
 }
 
+/// What the library's tags say about importing one numbered file, with the
+/// quality it holds for that episode (empty when it holds none).
+fn episode_status(f: &CandidateFile, existing: Option<&ExistingSeries>) -> (FileStatus, String) {
+    let first = f.episode.unwrap_or_default();
+    let tags = existing.map(|e| &e.tags);
+    // A pin on any episode the file holds pins it.
+    let pinned = tags.is_some_and(|tags| {
+        f.episodes()
+            .any(|n| tags.get(&n).is_some_and(|t| t.manual_override))
+    });
+    let tag = tags.and_then(|tags| tags.get(&first));
+    let status = match tag {
+        _ if pinned => FileStatus::Pinned,
+        None => FileStatus::Import,
+        Some(t) if t.state == "grabbed" => FileStatus::Downloading,
+        // A failed / cleared tag holds no file; import as new.
+        Some(t) if t.state != "completed" => FileStatus::Import,
+        Some(t) => {
+            let incoming = source::classify_release_sync(&f.file_name, None);
+            // Quality, or the same quality in a newer revision. No group
+            // rule: the user reviews the preview.
+            if source::is_valid_upgrade(&t.classification, &incoming)
+                || source::upgrade_policy::is_revision_upgrade(
+                    &t.classification,
+                    &t.release_title,
+                    &incoming,
+                    &f.file_name,
+                )
+            {
+                FileStatus::WouldReplace
+            } else {
+                FileStatus::AlreadyPresent
+            }
+        }
+    };
+    let held = tag.map(|t| t.quality_label.clone()).unwrap_or_default();
+    (status, held)
+}
+
+/// Whether importing `f` as an episode would replace the library's file.
+pub(super) fn would_replace(f: &CandidateFile, existing: Option<&ExistingSeries>) -> bool {
+    f.episode.is_some() && episode_status(f, existing).0 == FileStatus::WouldReplace
+}
+
 /// Every group's projection, for a whole review.
 pub fn project_groups(groups: &[SeriesGroup], ctx: &ProjectionContext<'_>) -> Vec<GroupView> {
     groups
@@ -488,53 +532,14 @@ pub fn project_group_among(
                         FileStatus::Deselected
                     } else if f.episode.is_none() {
                         FileStatus::NoEpisodeNumber
-                    } else if f.special && picked.is_some_and(|e| media::is_tv_format(&e.format)) {
+                    } else if picked.is_some_and(|e| f.is_special_of(e)) {
                         // A TV entry's special: no tag lookup or replace
                         // decision, it goes to the Specials folder.
                         FileStatus::Special
                     } else {
-                        let first = f.episode.unwrap_or_default();
-                        let tags = group.existing.as_ref().map(|e| &e.tags);
-                        // A pin on any episode the file holds pins it.
-                        let pinned = tags.is_some_and(|tags| {
-                            (first..first + f.episode_count.max(1))
-                                .any(|n| tags.get(&n).is_some_and(|t| t.manual_override))
-                        });
-                        let tag = tags.and_then(|tags| tags.get(&first));
-                        match tag {
-                            None if pinned => FileStatus::Pinned,
-                            None => FileStatus::Import,
-                            Some(t) => {
-                                existing_quality = t.quality_label.clone();
-                                if pinned {
-                                    FileStatus::Pinned
-                                } else if t.state == "grabbed" {
-                                    FileStatus::Downloading
-                                } else if t.state != "completed" {
-                                    // A failed / cleared tag holds no
-                                    // file; import as new.
-                                    FileStatus::Import
-                                } else {
-                                    let incoming =
-                                        source::classify_release_sync(&f.file_name, None);
-                                    // Quality, or the same quality in a
-                                    // newer revision. No group rule: the
-                                    // user reviews the preview.
-                                    if source::is_valid_upgrade(&t.classification, &incoming)
-                                        || source::upgrade_policy::is_revision_upgrade(
-                                            &t.classification,
-                                            &t.release_title,
-                                            &incoming,
-                                            &f.file_name,
-                                        )
-                                    {
-                                        FileStatus::WouldReplace
-                                    } else {
-                                        FileStatus::AlreadyPresent
-                                    }
-                                }
-                            }
-                        }
+                        let (status, held) = episode_status(f, group.existing.as_ref());
+                        existing_quality = held;
+                        status
                     }
                 }
             };
@@ -724,6 +729,7 @@ mod tests {
             group: None,
             quality_label: source::classify_release_sync(name, None).label(),
             selected: true,
+            unticked_for: None,
             episode_count: 1,
             special: false,
             source_episode: None,

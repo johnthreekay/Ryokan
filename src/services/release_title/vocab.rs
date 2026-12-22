@@ -316,6 +316,37 @@ const EXTRA_WORDS: &[&str] = &[
     "yokoku",
 ];
 
+/// What releases call a disc's extras, written before the extra's number
+/// (`Interview 04`, `Picture Drama 01`). Unlike [`EXTRA_WORDS`] these are
+/// ordinary words a show's name can hold, so they mean an extra only
+/// against the series' names (`SeriesAnchors::number_counts_extras`).
+pub(super) const EXTRA_LABELS: &[&[&str]] = &[
+    &["interview"],
+    &["interviews"],
+    &["omake"],
+    &["extra"],
+    &["extras"],
+    &["bonus"],
+    &["live"],
+    &["talk"],
+    &["recap"],
+    &["recaps"],
+    &["commentary"],
+    &["eyecatch"],
+    &["eyecatches"],
+    &["promo"],
+    &["promos"],
+    &["promotion", "video"],
+    &["promotional", "video"],
+    &["commercial"],
+    &["commercials"],
+    &["music", "video"],
+    &["music", "videos"],
+    &["mini", "anime"],
+    &["picture", "drama"],
+    &["picture", "dramas"],
+];
+
 fn word_number(w: &str) -> Option<u32> {
     Some(match w {
         "one" => 1,

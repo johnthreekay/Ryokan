@@ -29,7 +29,7 @@ mod vocab;
 
 use std::collections::HashSet;
 
-pub use anchors::SeriesAnchors;
+pub use anchors::{ExtraNumber, SeriesAnchors};
 pub use file_mode::ReleaseRevision;
 pub use vocab::roman_value;
 
@@ -457,6 +457,35 @@ impl ParsedTitle {
                     .then_some(None)
             }
         }
+    }
+
+    /// Whether the number this name reads as its episode counts a disc's
+    /// extras for the series `anchors` names: `Show - Interview 4`, but not
+    /// `Show - 05 - Interview 2` (the first number) nor a tag (`S00E01 -
+    /// Omake 1`).
+    pub fn extra_number(&self, anchors: &SeriesAnchors) -> ExtraNumber {
+        let words = &self.anchor_words;
+        match (&self.episodes, self.ambiguous_number) {
+            (Some(claim), _) => match claim.rule {
+                ClaimRule::Tag => ExtraNumber::No,
+                ClaimRule::Bracket => self
+                    .series_title
+                    .as_deref()
+                    .map_or(ExtraNumber::No, |t| anchors.title_counts_extras(t)),
+                _ => {
+                    let first = claim.list.first().copied().unwrap_or(claim.first);
+                    anchors.number_counts_extras(words, first, false)
+                }
+            },
+            (None, Some(n)) => anchors.number_counts_extras(words, n, true),
+            (None, None) => ExtraNumber::No,
+        }
+    }
+
+    /// Whether the name is only an extra's label and number, with no show
+    /// in it (`Interview 04.mkv`).
+    pub fn names_only_an_extra(&self) -> bool {
+        anchors::opens_on_extra_label(&self.anchor_words)
     }
 
     /// A file name's special flag: a marker that is part of the title

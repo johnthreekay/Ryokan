@@ -226,6 +226,7 @@ mod router_tests {
             group: None,
             quality_label: "WEB-1080p".into(),
             selected: true,
+            unticked_for: None,
             episode_count: 1,
             special: false,
             source_episode: None,
@@ -986,6 +987,35 @@ mod router_tests {
     }
 
     #[tokio::test]
+    async fn another_match_ticks_no_file_the_user_unticked() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        for by_hand in [
+            &["action=toggle_file&file=1", "action=toggle_file&file=1"][..],
+            &["action=select_none"],
+            &[],
+        ] {
+            let id = ready_session(&state);
+            // As the scan leaves a file of an unsure match.
+            session::update(&state.import_sessions, &id, |s| {
+                let f = &mut s.groups[0].files[1];
+                f.selected = false;
+                f.unticked_for = Some(100);
+            });
+            let app = router(state.clone());
+            let uri = format!("/library/import/{id}/group/0");
+            for action in by_hand {
+                post_form(&app, &uri, action, true).await;
+            }
+            post_form(&app, &uri, "action=pick&candidate=1", true).await;
+            let s = session::get(&state.import_sessions, &id).unwrap();
+            assert_eq!(s.groups[0].pick, Some(1));
+            assert_eq!(s.groups[0].files[1].selected, by_hand.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn picker_lists_ranked_candidates_and_pick_id_switches() {
         let db = in_memory_pool().await;
         seed_media_root(&db, "/media").await;
@@ -1246,6 +1276,7 @@ mod import_router_tests {
                 group: None,
                 quality_label: "Unknown".into(),
                 selected,
+                unticked_for: None,
                 episode_count: 1,
                 special: false,
                 source_episode: None,

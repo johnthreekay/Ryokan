@@ -39,7 +39,7 @@ Under the title, **From "..."** is the name Ryokan read from your files.
 
 Two badges are worth checking:
 
-- **Check this match**: the AniList title looks different from the name Ryokan read.
+- **Check this match**: the AniList title looks different from the name Ryokan read, or that name has a part none of the show's titles have. Files that would take the place of an episode you already have start unticked here. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
 - **Also matched by ...**: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.
 
 ### The file table
@@ -53,8 +53,8 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | Already have | You have it at the same or better quality. Nothing happens. |
 | Downloading | A download for this episode is in progress. |
 | Pinned | Your existing file has a manual quality override and is never replaced. |
-| No episode number | Ryokan couldn't read an episode number, so the file isn't imported. |
-| Excluded | You unticked it. |
+| No episode number | Ryokan couldn't read an episode number, so the file isn't imported. Disc extras like `Interview 04` or `Picture Drama 01` end up here too, because their number isn't an episode's. |
+| Excluded | You unticked it, or it started unticked because the match needs a check. |
 | Already on disk | A different file with the same name is already at the destination. It is left alone. |
 | Duplicate episode | Another file in this import is the same episode, maybe under the show's other name. The better copy is imported, or the larger one if they are the same quality. Untick that one to import this one instead. |
 | Duplicate name | Another file in this import has the same destination name. Only the first is written. |
@@ -85,6 +85,7 @@ Ryokan only does this renumbering for matches it made itself. If you pick a matc
 
 - The magnifier beside a title (**Change match**) opens the other candidates. Click one to use it, or type in the search box to look for any other title.
 - **None of these**: removes the match.
+- AniList lists some disc extras, picture dramas for example, as a series of their own. Pick that one and the files get their episode numbers back.
 - A series' checkbox excludes the whole series or brings it back.
 - In the file list, the checkbox on each file includes or excludes that file. **All** and **None** set every file.
 
@@ -125,4 +126,4 @@ You can scan the same folder again. Episodes that were imported show as **Alread
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-21.*
