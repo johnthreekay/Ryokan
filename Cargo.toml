@@ -99,6 +99,11 @@ path = "tests/library_add_by_id_e2e.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "pack_narrowing_e2e"
+path = "tests/pack_narrowing_e2e.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "metadata_sync_e2e"
 path = "tests/metadata_sync_e2e.rs"
 required-features = ["test-support"]

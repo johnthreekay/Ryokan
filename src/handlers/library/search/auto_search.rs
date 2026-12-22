@@ -12,7 +12,7 @@ use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, monitoring, series};
 use crate::services::upgrade::GrabsSeen;
-use crate::services::{anilist, auto_search, logger, media, nyaa, progress};
+use crate::services::{anilist, auto_search, grab_narrowing, logger, media, nyaa, progress};
 
 use super::super::reconcile::{
     maybe_hydrate_cumulative_offset, resolve_error_status, resolve_series_context_by,
@@ -988,53 +988,19 @@ async fn run_auto_search_targets_with_upgrades(
                     continue;
                 }
                 let wants_selective = wants_selective && held_by.is_none();
-                let selective_outcome: Result<(Option<Vec<usize>>, String), String> =
-                    if wants_selective {
-                        let detail_clone = detail.clone();
-                        let info_hash_clone = result.info_hash.clone();
-                        let mut pick = move |files: &[String]| {
-                            auto_search::pick_wanted_file_indices(files, &detail_clone)
-                        };
-                        match qbit
-                            .add_torrent_with_file_filter(&url, &info_hash_clone, &mut pick)
-                            .await
-                        {
-                            // No id comes back from a filtered add; the
-                            // info hash stands (a torrent client's).
-                            Ok(crate::services::download_client::SelectiveOutcome::Filtered(
-                                kept,
-                            )) => Ok((Some(kept), result.info_hash.clone())),
-                            Ok(
-                                crate::services::download_client::SelectiveOutcome::FullDownload,
-                            ) => Ok((None, result.info_hash.clone())),
-                            Err(e) => {
-                                logger::warn(
-                                    &state.db,
-                                    LogCategory::Grab,
-                                    &format!(
-                                        "{}: selective download failed, falling back to full grab",
-                                        label
-                                    ),
-                                    &e,
-                                )
-                                .await;
-                                qbit.add_torrent_returning_id(&url, &result.info_hash)
-                                    .await
-                                    .map(|(_, hash)| (None, hash))
-                            }
-                        }
-                    } else {
-                        qbit.add_torrent_returning_id(&url, &result.info_hash)
-                            .await
-                            .map(|(_, hash)| (None, hash))
-                    };
-                match selective_outcome {
-                    Ok((kept, effective_hash)) => {
-                        let selective_suffix = match (&kept, wants_selective) {
-                            (Some(ids), _) => format!(", selective={}", ids.len()),
-                            (None, true) => ", selective=full(timeout)".to_string(),
-                            (None, false) => String::new(),
-                        };
+                let added = grab_narrowing::add(
+                    &state.db,
+                    &*qbit,
+                    &ahead,
+                    &url,
+                    &result.info_hash,
+                    &result.title,
+                    wants_selective.then_some(&detail),
+                )
+                .await;
+                match added {
+                    Ok(added) => {
+                        let effective_hash = added.hash.clone();
                         logger::info(
                             &state.db,
                             LogCategory::Grab,
@@ -1046,7 +1012,7 @@ async fn run_auto_search_targets_with_upgrades(
                                 result.score,
                                 incoming_classification.label(),
                                 result.is_batch,
-                                selective_suffix,
+                                added.log_suffix(),
                                 crate::services::auto_search::MatchProvenance::log_suffix(
                                     result.match_provenance.as_ref()
                                 )
@@ -1086,6 +1052,9 @@ async fn run_auto_search_targets_with_upgrades(
                             if let Some(seen) = &mut grabs_seen {
                                 seen.add_own(grab_id);
                             }
+                            added
+                                .recorded(&state.db, &qbit, grab_id, &result.title, &detail)
+                                .await;
                             // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                             if let Some(gid) = grab_id {
                                 let _ = crate::models::grabbed_torrents::set_source_url(
@@ -1156,14 +1125,13 @@ async fn run_auto_search_targets_with_upgrades(
                                 .await;
                             }
                             // Auto-expand a batch to sibling series found
-                            // in its file list. Not after a selective add
-                            // narrowed it: the siblings' files are skipped
+                            // in its file list. Not for one narrowed now
+                            // or later: the siblings' files are skipped
                             // and would leave library rows with no files.
-                            // A selective add that fell back to the full
-                            // pack still expands.
-                            let selective_narrowed = wants_selective && kept.is_some();
+                            // One that turns out whole is expanded at the
+                            // import.
                             if result.is_batch
-                                && !selective_narrowed
+                                && added.is_whole()
                                 && let Some(grab_id) = grab_id
                             {
                                 // Spawned: the metadata wait can take
@@ -1195,6 +1163,10 @@ async fn run_auto_search_targets_with_upgrades(
                                     .await;
                                 });
                             }
+                        } else {
+                            added
+                                .recorded(&state.db, &qbit, None, &result.title, &detail)
+                                .await;
                         }
                     }
                     Err(e) => {

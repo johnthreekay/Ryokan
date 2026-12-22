@@ -590,8 +590,7 @@ impl DownloadClient for DelugeClient {
                 break status.files;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Give up the narrowing; the torrent downloads everything.
-                return Ok(SelectiveOutcome::FullDownload);
+                return Ok(SelectiveOutcome::AwaitingFiles);
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(2));
@@ -1294,9 +1293,7 @@ mod tests {
                     "C1 Filtered(kept) should equal the pick indices"
                 );
             }
-            SelectiveOutcome::FullDownload => {
-                panic!("C1 expected Filtered narrow, got FullDownload");
-            }
+            other => panic!("C1 expected Filtered narrow, got {other:?}"),
         }
 
         let files_after_c1 = client

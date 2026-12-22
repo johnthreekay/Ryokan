@@ -412,8 +412,7 @@ impl DownloadClient for TransmissionClient {
                 break torrent.files;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Left running unfiltered, as qBit and Deluge do.
-                return Ok(SelectiveOutcome::FullDownload);
+                return Ok(SelectiveOutcome::AwaitingFiles);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
@@ -1245,7 +1244,7 @@ mod tests {
                 sorted_expected.sort_unstable();
                 assert_eq!(sorted_kept, sorted_expected);
             }
-            SelectiveOutcome::FullDownload => panic!("C1 expected Filtered, got FullDownload"),
+            other => panic!("C1 expected Filtered, got {other:?}"),
         }
 
         let files_after_c1 = client.get_files(&info_hash).await.expect("get_files C1");

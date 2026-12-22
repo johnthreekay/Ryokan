@@ -12,7 +12,7 @@ use crate::models::log::LogCategory;
 use crate::services::anilist::AnimeDetail;
 use crate::services::download_client::DownloadClient;
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
-use crate::services::{auto_expand::AutoExpandGrabContext, auto_search, logger};
+use crate::services::{auto_expand::AutoExpandGrabContext, auto_search, grab_narrowing, logger};
 
 use super::super::reconcile::{resolve_error_status, resolve_series_context};
 use super::auto_search::auto_expand_library_from_pack;
@@ -62,11 +62,10 @@ pub(super) fn narrows_to_series(
 
 /// The URL a grab sends its client: the release's `.torrent` link when
 /// the grab narrows the release to some of its files, since the file
-/// carries its file list (a magnet waits on peers for it, and the
-/// narrowing gives up after 10 s), else the URL the page sent, which is
-/// the magnet first. Auto-search picks the same way. Every other grab
-/// keeps the magnet, which works even when the client cannot reach the
-/// download link.
+/// carries its file list (a magnet waits on peers for it), else the URL
+/// the page sent, which is the magnet first. Auto-search picks the same
+/// way. Every other grab keeps the magnet, which works even when the
+/// client cannot reach the download link.
 fn grab_url(url: String, torrent: &str, narrows: bool) -> String {
     match torrent.trim() {
         t if narrows && !t.is_empty() => t.to_string(),
@@ -185,58 +184,24 @@ pub async fn grab_batch_result(
     }
     let wants_selective =
         wants_selective && !joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
-    type Added = (Option<Vec<usize>>, String);
-    let added: Result<Added, (axum::http::StatusCode, String)> = async {
-        Ok(if wants_selective {
-            let detail_clone = detail.clone();
-            let mut pick =
-                move |files: &[String]| auto_search::pick_wanted_file_indices(files, &detail_clone);
-            match qbit
-                .add_torrent_with_file_filter(&url, &info_hash, &mut pick)
-                .await
-            {
-                // No id comes back from a filtered add; the info hash
-                // stands (`narrows_to_series`: a torrent client's).
-                Ok(crate::services::download_client::SelectiveOutcome::Filtered(kept)) => {
-                    (Some(kept), info_hash.clone())
-                }
-                Ok(crate::services::download_client::SelectiveOutcome::FullDownload) => {
-                    (None, info_hash.clone())
-                }
-                Err(e) => {
-                    logger::warn(
-                        &state.db,
-                        LogCategory::Grab,
-                        &format!(
-                            "Selective batch download failed, falling back to full grab: {}",
-                            title
-                        ),
-                        &e,
-                    )
-                    .await;
-                    let (_, hash) = qbit
-                        .add_torrent_returning_id(&url, &info_hash)
-                        .await
-                        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
-                    (None, hash)
-                }
-            }
-        } else {
-            let (_, hash) = qbit
-                .add_torrent_returning_id(&url, &info_hash)
-                .await
-                .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
-            (None, hash)
-        })
-    }
-    .await;
-    let (selective_outcome, effective_hash) = match added {
+    let added = match grab_narrowing::add(
+        &state.db,
+        &*qbit,
+        &ahead,
+        &url,
+        &info_hash,
+        &title,
+        wants_selective.then_some(&detail),
+    )
+    .await
+    {
         Ok(added) => added,
         Err(e) => {
             ahead.refused().await;
-            return Err(e);
+            return Err((axum::http::StatusCode::BAD_GATEWAY, e));
         }
     };
+    let effective_hash = added.hash.clone();
 
     // Classified as a batch: the finished-series BluRay rule reads it.
     let classification = crate::services::source::classify_release(
@@ -256,11 +221,6 @@ pub async fn grab_batch_result(
     )
     .await;
 
-    let selective_suffix = match (&selective_outcome, wants_selective) {
-        (Some(kept), _) => format!(", selective={}", kept.len()),
-        (None, true) => ", selective=full(timeout)".to_string(),
-        (None, false) => String::new(),
-    };
     logger::info(
         &state.db,
         LogCategory::Grab,
@@ -269,7 +229,7 @@ pub async fn grab_batch_result(
             "group={}, tier={}{}",
             group,
             classification.label(),
-            selective_suffix
+            added.log_suffix()
         ),
     )
     .await;
@@ -290,6 +250,9 @@ pub async fn grab_batch_result(
             .await
             .ok()
             .flatten();
+        added
+            .recorded(&state.db, &qbit, grab_id, &title, &detail)
+            .await;
         // No row of its own: the release is already downloading. For
         // this series its grab takes these episodes on; for another
         // series nothing stands behind an OK, and none is given.
@@ -356,12 +319,13 @@ pub async fn grab_batch_result(
             )
             .await;
         }
-        // Auto-expand to sibling series, but not after a selective add
-        // narrowed the pack: the siblings' files are skipped and would
-        // leave library rows with no files. A selective add that fell
-        // back to the full pack still expands.
-        let selective_narrowed = wants_selective && selective_outcome.is_some();
-        if !selective_narrowed && let Some(grab_id) = grab_id {
+        // Auto-expand to sibling series, but not for a pack narrowed now or
+        // later: the siblings' files are skipped and would leave library
+        // rows with no files. One that turns out whole is expanded at the
+        // import.
+        if added.is_whole()
+            && let Some(grab_id) = grab_id
+        {
             // Spawned: the metadata wait can take minutes.
             let db_task = state.db.clone();
             let qbit_task = qbit.clone();
@@ -390,13 +354,17 @@ pub async fn grab_batch_result(
                 .await;
             });
         }
+    } else {
+        added
+            .recorded(&state.db, &qbit, None, &title, &detail)
+            .await;
     }
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "title": title,
         "tier": classification.label(),
-        "selective_files": selective_outcome,
+        "selective_files": added.kept(),
     })))
 }
 
@@ -506,56 +474,24 @@ pub async fn grab_interactive_result(
     }
     let wants_selective =
         wants_selective && !joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
-    type Added = (Option<Vec<usize>>, String);
-    let added: Result<Added, (axum::http::StatusCode, String)> = async {
-        Ok(if wants_selective {
-            let detail_clone = detail.clone();
-            let mut pick =
-                move |files: &[String]| auto_search::pick_wanted_file_indices(files, &detail_clone);
-            match qbit
-                .add_torrent_with_file_filter(&url, &info_hash, &mut pick)
-                .await
-            {
-                Ok(crate::services::download_client::SelectiveOutcome::Filtered(kept)) => {
-                    (Some(kept), info_hash.clone())
-                }
-                Ok(crate::services::download_client::SelectiveOutcome::FullDownload) => {
-                    (None, info_hash.clone())
-                }
-                Err(e) => {
-                    logger::warn(
-                        &state.db,
-                        LogCategory::Grab,
-                        &format!(
-                            "Selective download failed, falling back to full grab: {}",
-                            title
-                        ),
-                        &e,
-                    )
-                    .await;
-                    let (_, hash) = qbit
-                        .add_torrent_returning_id(&url, &info_hash)
-                        .await
-                        .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
-                    (None, hash)
-                }
-            }
-        } else {
-            let (_, hash) = qbit
-                .add_torrent_returning_id(&url, &info_hash)
-                .await
-                .map_err(|e| (axum::http::StatusCode::BAD_GATEWAY, e))?;
-            (None, hash)
-        })
-    }
-    .await;
-    let (selective_outcome, effective_hash) = match added {
+    let added = match grab_narrowing::add(
+        &state.db,
+        &*qbit,
+        &ahead,
+        &url,
+        &info_hash,
+        &title,
+        wants_selective.then_some(&detail),
+    )
+    .await
+    {
         Ok(added) => added,
         Err(e) => {
             ahead.refused().await;
-            return Err(e);
+            return Err((axum::http::StatusCode::BAD_GATEWAY, e));
         }
     };
+    let effective_hash = added.hash.clone();
 
     // No Nyaa view URL comes with the request, so the description layer
     // is skipped; the series layer runs for a library series.
@@ -574,11 +510,6 @@ pub async fn grab_interactive_result(
         series_ctx,
     )
     .await;
-    let selective_suffix = match (&selective_outcome, wants_selective) {
-        (Some(kept), _) => format!(", selective={}", kept.len()),
-        (None, true) => ", selective=full(timeout)".to_string(),
-        (None, false) => String::new(),
-    };
     logger::info(
         &state.db,
         LogCategory::Grab,
@@ -588,7 +519,7 @@ pub async fn grab_interactive_result(
             episode_number,
             group,
             classification.label(),
-            selective_suffix,
+            added.log_suffix(),
             auto_search::MatchProvenance::log_suffix(match_provenance.as_ref())
         ),
     )
@@ -609,6 +540,9 @@ pub async fn grab_interactive_result(
             .await
             .ok()
             .flatten();
+        added
+            .recorded(&state.db, &qbit, grab_id, &title, &detail)
+            .await;
         // As in `grab_batch_result`: an OK has a grab behind it.
         if grab_id.is_none()
             && crate::models::grabbed_torrents::join_pending_grab(
@@ -674,10 +608,14 @@ pub async fn grab_interactive_result(
             )
             .await;
         }
+    } else {
+        added
+            .recorded(&state.db, &qbit, None, &title, &detail)
+            .await;
     }
 
     Ok(Json(serde_json::json!({
         "ok": true,
-        "selective_files": selective_outcome,
+        "selective_files": added.kept(),
     })))
 }

@@ -1,0 +1,436 @@
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+
+use super::*;
+use crate::models::grabbed_torrents::GrabAhead;
+use crate::services::download_client::{AddOutcome, DownloadItem};
+use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+const HASH: &str = "807a6cfa00112233445566778899aabbccddeeff";
+const PACK: &str = "[smol] Monogatari (Season 9) (BD 1080p 1920x816 HEVC Opus)";
+
+fn films() -> Vec<DownloadFile> {
+    (1..=3)
+        .map(|n| DownloadFile {
+            name: format!(
+                "[smol] Monogatari - S09E0{n} - Kizumonogatari (BD 1080p 1920x816 HEVC Opus).mkv"
+            ),
+            size: 13,
+            progress: 0.0,
+            wanted: true,
+        })
+        .collect()
+}
+
+/// What the narrowing add answers.
+#[derive(Clone, Copy)]
+enum Add {
+    NoListYet,
+    Fails,
+    NeverAnswers,
+}
+
+struct PackClient {
+    add: Add,
+    /// What a plain add answers when it is no success.
+    refuses: Option<&'static str>,
+    files: Mutex<Vec<DownloadFile>>,
+    fails_to_narrow: Mutex<bool>,
+    /// Every call that changes the client, in order.
+    calls: Mutex<Vec<String>>,
+}
+
+impl PackClient {
+    fn new(add: Add, files: Vec<DownloadFile>) -> Arc<Self> {
+        Arc::new(Self {
+            add,
+            refuses: None,
+            files: Mutex::new(files),
+            fails_to_narrow: Mutex::new(false),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn called(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl DownloadClient for PackClient {
+    async fn test(&self) -> Result<String, String> {
+        Ok("mock".into())
+    }
+    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+        self.called("add".into());
+        match self.refuses {
+            Some(e) => Err(e.into()),
+            None => Ok(AddOutcome::Added),
+        }
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        _url: &str,
+        _hash: &str,
+        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        self.called("narrowing add".into());
+        match self.add {
+            Add::NoListYet => Ok(SelectiveOutcome::AwaitingFiles),
+            Add::Fails => Err("connection reset".into()),
+            Add::NeverAnswers => std::future::pending().await,
+        }
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(Vec::new())
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(self.files.lock().unwrap().clone())
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        self.called("start".into());
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        ids: &[usize],
+        wanted: bool,
+    ) -> Result<(), String> {
+        if *self.fails_to_narrow.lock().unwrap() {
+            return Err("HTTP 500".into());
+        }
+        self.called(format!("{} {ids:?}", if wanted { "take" } else { "skip" }));
+        let mut files = self.files.lock().unwrap();
+        for &i in ids {
+            files[i].wanted = wanted;
+        }
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+}
+
+fn part_two() -> AnimeDetail {
+    AnimeDetail {
+        is_adult: false,
+        id: 21399,
+        id_mal: None,
+        title_romaji: "Kizumonogatari II: Nekketsu-hen".to_string(),
+        title_english: "Kizumonogatari Part 2: Nekketsu".to_string(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        banner_url: String::new(),
+        format: "MOVIE".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: Some(1),
+        duration: Some(68),
+        season: String::new(),
+        season_year: Some(2016),
+        end_year: Some(2016),
+        description: String::new(),
+        genres: Vec::new(),
+        average_score: None,
+        average_score_display: None,
+        score_is_ten_point: false,
+        score_class: String::new(),
+        next_airing_episode: None,
+        next_airing_at: None,
+        synonyms: Vec::new(),
+        streaming_episodes: Vec::new(),
+        relations: Vec::new(),
+    }
+}
+
+/// Part 2 in the library, with or without its details cached.
+async fn library(client: &Arc<PackClient>, cached: bool) -> (AppState, i64) {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 21399, "Kizumonogatari Part 2: Nekketsu").await;
+    if cached {
+        metadata_cache::upsert(&db, series_id, 21399, None, &part_two())
+            .await
+            .unwrap();
+    }
+    let state = build_test_app_state(db, Some(client.clone() as Arc<dyn DownloadClient>));
+    (state, series_id)
+}
+
+async fn row_ahead(db: &SqlitePool, series_id: i64) -> AheadGrab {
+    AheadGrab::write(
+        db,
+        GrabAhead {
+            hash: HASH,
+            torrent_name: PACK,
+            series_id,
+            is_batch: true,
+            download_client_id: Some(1),
+            source_url: "https://nyaa.example/download/1.torrent",
+            automatic: false,
+            indexer_id: None,
+        },
+    )
+    .await
+}
+
+/// A grab that still owes its narrowing, as a restart leaves it.
+async fn owed_grab(db: &SqlitePool, series_id: i64) -> i64 {
+    let id = grabbed_torrents::record_grab(db, HASH, PACK, series_id, &[1], true)
+        .await
+        .unwrap()
+        .unwrap();
+    grabbed_torrents::set_narrowing_owed(db, id, true)
+        .await
+        .unwrap();
+    id
+}
+
+async fn add_pack(
+    db: &SqlitePool,
+    client: &PackClient,
+    ahead: &AheadGrab,
+) -> Result<Added, String> {
+    let detail = part_two();
+    add(
+        db,
+        client,
+        ahead,
+        "https://nyaa.example/download/1.torrent",
+        HASH,
+        PACK,
+        Some(&detail),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_owed_pack_is_narrowed_before_it_is_started() {
+    let client = PackClient::new(Add::NoListYet, films());
+    let (state, series_id) = library(&client, true).await;
+    let id = owed_grab(&state.db, series_id).await;
+
+    settle_owed(&state).await;
+    settle_owed(&state).await;
+
+    assert_eq!(client.calls(), ["skip [0, 2]", "start"]);
+    assert!(!grabbed_torrents::is_narrowing_owed(&state.db, id).await);
+}
+
+#[tokio::test]
+async fn a_pack_without_its_file_list_goes_on_owing() {
+    let client = PackClient::new(Add::NoListYet, Vec::new());
+    let (state, series_id) = library(&client, true).await;
+    let id = owed_grab(&state.db, series_id).await;
+
+    settle_owed(&state).await;
+
+    assert_eq!(client.calls(), Vec::<String>::new());
+    assert!(grabbed_torrents::is_narrowing_owed(&state.db, id).await);
+}
+
+/// A pack that could not be narrowed is not started whole either.
+#[tokio::test]
+async fn a_failed_narrowing_is_tried_again_and_starts_nothing() {
+    let client = PackClient::new(Add::NoListYet, films());
+    let (state, series_id) = library(&client, true).await;
+    let id = owed_grab(&state.db, series_id).await;
+
+    *client.fails_to_narrow.lock().unwrap() = true;
+    settle_owed(&state).await;
+    assert_eq!(client.calls(), Vec::<String>::new());
+    assert!(grabbed_torrents::is_narrowing_owed(&state.db, id).await);
+
+    *client.fails_to_narrow.lock().unwrap() = false;
+    settle_owed(&state).await;
+    assert_eq!(client.calls(), ["skip [0, 2]", "start"]);
+    assert!(!grabbed_torrents::is_narrowing_owed(&state.db, id).await);
+}
+
+/// The grab's request ends (the browser left, the process stopped) while
+/// the client is still answering.
+#[tokio::test]
+async fn a_grab_cut_off_during_the_add_is_narrowed_later() {
+    let client = PackClient::new(Add::NeverAnswers, films());
+    let (state, series_id) = library(&client, true).await;
+    let ahead = row_ahead(&state.db, series_id).await;
+    let id = ahead.id().unwrap();
+
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        add_pack(&state.db, &client, &ahead),
+    )
+    .await
+    .expect_err("cut off");
+    drop(ahead);
+    assert!(grabbed_torrents::is_narrowing_owed(&state.db, id).await);
+
+    settle_owed(&state).await;
+
+    assert_eq!(client.calls(), ["narrowing add", "skip [0, 2]", "start"]);
+}
+
+/// The task the grab starts, without a post-processing pass.
+#[tokio::test]
+async fn a_grab_waiting_for_the_list_is_narrowed_by_its_own_task() {
+    let client = PackClient::new(Add::NoListYet, Vec::new());
+    let (state, series_id) = library(&client, true).await;
+    let ahead = row_ahead(&state.db, series_id).await;
+    let added = add_pack(&state.db, &client, &ahead).await.unwrap();
+    assert_eq!(added.narrowing, Narrowing::Owed);
+    assert!(!added.is_whole());
+    let id = ahead
+        .sent(&added.hash, PACK, series_id, &[1], true)
+        .await
+        .unwrap();
+    let shared: Arc<dyn DownloadClient> = client.clone();
+
+    added
+        .recorded(&state.db, &shared, id, PACK, &part_two())
+        .await;
+    assert!(grabbed_torrents::is_narrowing_owed(&state.db, id.unwrap()).await);
+    *client.files.lock().unwrap() = films();
+
+    for _ in 0..100 {
+        if !grabbed_torrents::is_narrowing_owed(&state.db, id.unwrap()).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(client.calls(), ["narrowing add", "skip [0, 2]", "start"]);
+}
+
+/// The narrowing failed on the way: the release is added all the same,
+/// and still owes it.
+#[tokio::test]
+async fn an_add_that_failed_to_narrow_is_not_taken_as_the_whole_pack() {
+    let client = PackClient::new(Add::Fails, films());
+    let (state, series_id) = library(&client, true).await;
+    let ahead = row_ahead(&state.db, series_id).await;
+
+    let added = add_pack(&state.db, &client, &ahead).await.unwrap();
+
+    assert_eq!(added.narrowing, Narrowing::Owed);
+    assert_eq!(client.calls(), ["narrowing add", "add"]);
+}
+
+#[tokio::test]
+async fn a_release_the_client_refuses_is_a_failed_grab() {
+    let mut client = PackClient::new(Add::Fails, films());
+    Arc::get_mut(&mut client).unwrap().refuses = Some("rejected");
+    let (state, series_id) = library(&client, true).await;
+    let ahead = row_ahead(&state.db, series_id).await;
+
+    let refused = add_pack(&state.db, &client, &ahead).await;
+
+    assert_eq!(refused.unwrap_err(), "rejected");
+}
+
+/// With no details cached there is nothing to narrow by. One video is
+/// the series' own; which of several is, nobody can tell.
+#[tokio::test]
+async fn without_cached_details_only_a_single_video_is_started() {
+    let mut single = films();
+    single.truncate(1);
+    single.push(DownloadFile {
+        name: "Fonts/font.ttf".to_string(),
+        ..films().remove(0)
+    });
+    for (files, calls, owed) in [(single, vec!["start"], false), (films(), vec![], true)] {
+        let client = PackClient::new(Add::NoListYet, files);
+        let (state, series_id) = library(&client, false).await;
+        let id = owed_grab(&state.db, series_id).await;
+
+        settle_owed(&state).await;
+
+        assert_eq!(client.calls(), calls);
+        assert_eq!(
+            grabbed_torrents::is_narrowing_owed(&state.db, id).await,
+            owed
+        );
+    }
+}
+
+/// Files an earlier grab or the person chose stay chosen.
+#[tokio::test]
+async fn a_download_narrowed_before_only_gains_files() {
+    let mut files = films();
+    files[1].wanted = false;
+    files[2].wanted = false;
+    let client = PackClient::new(Add::NoListYet, files);
+    let (state, series_id) = library(&client, true).await;
+    owed_grab(&state.db, series_id).await;
+
+    settle_owed(&state).await;
+
+    assert_eq!(client.calls(), ["take [1]", "start"]);
+}
+
+/// A download the person ended is not started again, and grabbing the
+/// release afresh starts with nothing owed.
+#[tokio::test]
+async fn an_ended_grab_owes_nothing() {
+    let client = PackClient::new(Add::NoListYet, films());
+    let (state, series_id) = library(&client, true).await;
+    let id = owed_grab(&state.db, series_id).await;
+    sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    settle_owed(&state).await;
+    assert_eq!(client.calls(), Vec::<String>::new());
+
+    let again = grabbed_torrents::record_grab(&state.db, HASH, PACK, series_id, &[1], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!grabbed_torrents::is_narrowing_owed(&state.db, again).await);
+}
+
+/// Narrowing ends with a start, which a download stopped as a misgrab
+/// must not get. Once the person keeps it, it is narrowed.
+#[tokio::test]
+async fn a_download_held_as_a_misgrab_is_not_started() {
+    let client = PackClient::new(Add::NoListYet, films());
+    let (state, series_id) = library(&client, true).await;
+    let id = owed_grab(&state.db, series_id).await;
+    let verify = async |verdict: &str| {
+        sqlx::query("UPDATE grabbed_torrents SET verification = ? WHERE id = ?")
+            .bind(verdict)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    };
+
+    verify("misgrab").await;
+    settle_owed(&state).await;
+    finish(
+        &state.db,
+        &*client,
+        Some(id),
+        HASH,
+        PACK,
+        &films(),
+        Some(&part_two()),
+    )
+    .await;
+    assert_eq!(client.calls(), Vec::<String>::new());
+
+    verify("whitelisted").await;
+    settle_owed(&state).await;
+    assert_eq!(client.calls(), ["skip [0, 2]", "start"]);
+}

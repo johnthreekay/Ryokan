@@ -120,6 +120,11 @@ pub trait DownloadClient: Send + Sync {
     /// re-narrow of a torrent an earlier grab narrowed only adds files,
     /// reading each file's `wanted` back first.
     ///
+    /// Grab paths call it through [`grab_narrowing::add`], which finishes
+    /// what [`SelectiveOutcome::AwaitingFiles`] leaves open.
+    ///
+    /// [`grab_narrowing::add`]: crate::services::grab_narrowing::add
+    ///
     /// `pick` is `&mut dyn FnMut`, not generic, to keep the trait
     /// object-safe.
     async fn add_torrent_with_file_filter(
@@ -331,9 +336,11 @@ pub enum AddOutcome {
 pub enum SelectiveOutcome {
     /// Narrowed to these file indices (a strict subset).
     Filtered(Vec<usize>),
-    /// Downloading every file: `pick` returned `None` or every file, or
-    /// metadata never arrived.
+    /// Downloading every file: `pick` returned `None` or every file.
     FullDownload,
+    /// The client has the release but not its file list yet, so nothing
+    /// is narrowed and every file still counts as wanted.
+    AwaitingFiles,
 }
 
 /// A torrent (or usenet job) as seen through the `DownloadClient` trait.

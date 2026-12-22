@@ -7,4 +7,5 @@ mod control;
 mod files;
 mod fixture;
 mod list;
+mod narrowing;
 mod seed_rules;

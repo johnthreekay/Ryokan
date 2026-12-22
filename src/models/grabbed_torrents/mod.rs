@@ -104,6 +104,7 @@ pub async fn record_grab(
              client_removed_at = NULL,
              automatic = 0,
              routed_files_only = 0,
+             narrowing_owed = 0,
              grabbed_at = CURRENT_TIMESTAMP,
              verified_at = CASE WHEN verification = 'whitelisted' AND series_id = ?1
                                 THEN verified_at END,
@@ -1121,6 +1122,51 @@ pub async fn is_automatic(db: &SqlitePool, grab_id: i64) -> bool {
         .ok()
         .flatten()
         .is_some_and(|v| v != 0)
+}
+
+/// Record whether the grab's download is still to be narrowed to its
+/// series' files (`services::grab_narrowing`).
+pub async fn set_narrowing_owed(
+    db: &SqlitePool,
+    grab_id: i64,
+    owed: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET narrowing_owed = ? WHERE id = ?")
+        .bind(i64::from(owed))
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// A pending grab still to be narrowed. A misgrab held for the person to
+/// look at is not: narrowing ends with starting the download.
+const OWES_NARROWING: &str = "narrowing_owed = 1 AND state = 'pending' \
+     AND COALESCE(verification, '') != 'misgrab'";
+
+/// Whether the grab's download is still to be narrowed. False on a
+/// failed read.
+pub async fn is_narrowing_owed(db: &SqlitePool, grab_id: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM grabbed_torrents WHERE id = ? AND {OWES_NARROWING}"
+    )))
+    .bind(grab_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// The grabs still to be narrowed whose client can be asked for them.
+pub async fn list_narrowing_owed(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {GRAB_COLS} FROM grabbed_torrents \
+         WHERE {OWES_NARROWING} AND hash != '' ORDER BY grabbed_at ASC"
+    )))
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(row_to_grab).collect())
 }
 
 /// Whether the grab imports only the files its routes name

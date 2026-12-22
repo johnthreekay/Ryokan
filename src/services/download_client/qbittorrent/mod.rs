@@ -78,6 +78,22 @@ pub struct QbitClient {
 /// slower than this wait is left to `post_processing::seed_rules`.
 const SESSION_WAIT: Duration = Duration::from_secs(10);
 
+/// Metadata wait for the narrowing and paused adds: a person may be
+/// waiting on the grab.
+const METADATA_WAIT: Duration = Duration::from_secs(10);
+
+/// `torrents/add` parameters that stop the torrent once its file list is
+/// in, whether from a `.torrent` link or from peers, before any of its
+/// files download. An older qBittorrent ignores it (4.5 stops a magnet
+/// only, 4.4 nothing) and downloads until the files are picked.
+/// `stopped` (`paused` before 5.0) is sent for a user whose torrents are
+/// added stopped by default: a stopped magnet never fetches its list.
+const STOP_AT_FILE_LIST: [(&str, &str); 3] = [
+    ("stopCondition", "MetadataReceived"),
+    ("stopped", "false"),
+    ("paused", "false"),
+];
+
 /// Clears the in-flight flag and wakes waiters on drop, panics
 /// included. Built right after the compare-and-swap that elects the
 /// fetcher.
@@ -457,6 +473,52 @@ impl QbitClient {
         Ok(files)
     }
 
+    /// `torrents/add` with `options` beside the URL and the category.
+    async fn add_with(
+        &self,
+        url: &str,
+        info_hash: &str,
+        options: &[(&str, &str)],
+    ) -> Result<AddOutcome, String> {
+        super::check_release_url(url)?;
+        if !info_hash.is_empty() {
+            super::check_info_hash(info_hash)?;
+            // qBittorrent 4.x answers `Ok.` to a duplicate add too, so the
+            // answer can't say whether this call created the torrent, and
+            // the file picker's cancel would delete another grab's download
+            // with its data. Ask first.
+            if self.already_present(info_hash).await? {
+                return Ok(AddOutcome::AlreadyPresent);
+            }
+        }
+        let mut form = vec![("urls", url), ("category", self.category.as_str())];
+        form.extend_from_slice(options);
+        let resp = self.do_post_form("/api/v2/torrents/add", &form).await?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+
+        if !status.is_success() {
+            return Err(format!("qbit add failed (HTTP {status}): {body}"));
+        }
+        // qBit 5.x (checked on 5.1.4) answers `200 "Fails."` both for a
+        // malformed magnet and for a duplicate already in the session
+        // (one that arrived between the check above and the add). Look
+        // the hash up: present is `AlreadyPresent`, missing is a real
+        // rejection.
+        if body.trim() == "Fails." {
+            if !info_hash.is_empty() && self.already_present(info_hash).await? {
+                return Ok(AddOutcome::AlreadyPresent);
+            }
+            return Err(format!(
+                "qbit add rejected url={}: qBit returned 'Fails.'",
+                crate::services::sanitize::redact_url(url)
+            ));
+        }
+        self.invalidate_torrents_cache().await;
+        Ok(AddOutcome::Added)
+    }
+
     async fn list_scoped_uncached(&self) -> Result<Vec<DownloadItem>, String> {
         let endpoint = if self.category.is_empty() {
             "/api/v2/torrents/info".to_string()
@@ -503,42 +565,7 @@ impl DownloadClient for QbitClient {
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
-        super::check_release_url(url)?;
-        if !info_hash.is_empty() {
-            super::check_info_hash(info_hash)?;
-            // qBittorrent 4.x answers `Ok.` to a duplicate add too, so the
-            // answer can't say whether this call created the torrent, and
-            // the file picker's cancel would delete another grab's download
-            // with its data. Ask first.
-            if self.already_present(info_hash).await? {
-                return Ok(AddOutcome::AlreadyPresent);
-            }
-        }
-        let form = [("urls", url), ("category", &self.category)];
-        let resp = self.do_post_form("/api/v2/torrents/add", &form).await?;
-
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            return Err(format!("qbit add failed (HTTP {status}): {body}"));
-        }
-        // qBit 5.x (checked on 5.1.4) answers `200 "Fails."` both for a
-        // malformed magnet and for a duplicate already in the session
-        // (one that arrived between the check above and the add). Look
-        // the hash up: present is `AlreadyPresent`, missing is a real
-        // rejection.
-        if body.trim() == "Fails." {
-            if !info_hash.is_empty() && self.already_present(info_hash).await? {
-                return Ok(AddOutcome::AlreadyPresent);
-            }
-            return Err(format!(
-                "qbit add rejected url={}: qBit returned 'Fails.'",
-                crate::services::sanitize::redact_url(url)
-            ));
-        }
-        self.invalidate_torrents_cache().await;
-        Ok(AddOutcome::Added)
+        self.add_with(url, info_hash, &[]).await
     }
 
     /// The file picker's add. A stopped torrent on qBit 5.x never
@@ -569,10 +596,7 @@ impl DownloadClient for QbitClient {
         // A fresh add can land stopped, which fetches no metadata.
         let _ = self.resume(&hash_lc).await;
 
-        match self
-            .wait_for_metadata(&hash_lc, Duration::from_secs(10))
-            .await
-        {
+        match self.wait_for_metadata(&hash_lc, METADATA_WAIT).await {
             Ok(files) => {
                 let all_ids: Vec<usize> = (0..files.len()).collect();
                 if !all_ids.is_empty() {
@@ -589,8 +613,14 @@ impl DownloadClient for QbitClient {
     }
 
     /// Add running (a torrent added stopped on qBit 5.x never publishes
-    /// its file list), wait for metadata, run `pick`, skip the rest. The
-    /// file list usually arrives within seconds, before much data moves.
+    /// its file list) but to be stopped once the list is in
+    /// ([`STOP_AT_FILE_LIST`]), run `pick`, skip the rest, start it.
+    ///
+    /// The add answers before a `.torrent` link is even fetched, which
+    /// qBittorrent allows 30 s, and a magnet's list waits on peers. Past
+    /// [`METADATA_WAIT`] the answer is `AwaitingFiles`: the torrent stops
+    /// at its file list with nothing downloaded, for the caller to narrow
+    /// and start.
     ///
     /// A file already at priority 0 means an earlier grab narrowed this
     /// torrent: then only the new picks go from skip to normal, and
@@ -607,17 +637,17 @@ impl DownloadClient for QbitClient {
         }
         let hash_lc = info_hash.to_ascii_lowercase();
 
-        self.add_torrent(url, &hash_lc).await?;
-
-        // A duplicate add leaves an already-stopped torrent stopped.
-        self.resume(&hash_lc).await?;
-
-        let files = match self
-            .wait_for_metadata(&hash_lc, Duration::from_secs(10))
-            .await
+        let outcome = self.add_with(url, &hash_lc, &STOP_AT_FILE_LIST).await?;
+        // One that was there and sits stopped without its file list
+        // fetches it only once started.
+        if outcome == AddOutcome::AlreadyPresent
+            && self.get_torrent_files_raw(&hash_lc).await?.is_empty()
         {
-            Ok(files) => files,
-            Err(_) => return Ok(SelectiveOutcome::FullDownload),
+            self.resume(&hash_lc).await?;
+        }
+
+        let Ok(files) = self.wait_for_metadata(&hash_lc, METADATA_WAIT).await else {
+            return Ok(SelectiveOutcome::AwaitingFiles);
         };
 
         let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
@@ -625,7 +655,10 @@ impl DownloadClient for QbitClient {
 
         let new_keep_ids = match keep {
             Some(ids) if !ids.is_empty() && ids.len() < files.len() => ids,
-            _ => return Ok(SelectiveOutcome::FullDownload),
+            _ => {
+                self.resume(&hash_lc).await?;
+                return Ok(SelectiveOutcome::FullDownload);
+            }
         };
 
         let already_narrowed = files.iter().any(|f| f.priority == 0);
@@ -646,6 +679,7 @@ impl DownloadClient for QbitClient {
             self.set_file_priority(&hash_lc, &skip_ids, 0).await?;
             self.set_file_priority(&hash_lc, &new_keep_ids, 1).await?;
         }
+        self.resume(&hash_lc).await?;
         Ok(SelectiveOutcome::Filtered(new_keep_ids))
     }
 
@@ -1222,9 +1256,7 @@ mod tests {
                     "C1 Filtered(kept) should equal the pick indices"
                 );
             }
-            SelectiveOutcome::FullDownload => {
-                panic!("C1 expected Filtered narrow, got FullDownload");
-            }
+            other => panic!("C1 expected Filtered narrow, got {other:?}"),
         }
 
         let files_after_c1 = client
@@ -1265,9 +1297,7 @@ mod tests {
 
         match outcome2 {
             SelectiveOutcome::Filtered(_) => {}
-            SelectiveOutcome::FullDownload => {
-                panic!("C2 expected Filtered re-narrow, got FullDownload");
-            }
+            other => panic!("C2 expected Filtered re-narrow, got {other:?}"),
         }
 
         let files_after_c2 = client

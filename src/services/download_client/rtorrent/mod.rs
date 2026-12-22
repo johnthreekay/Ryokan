@@ -406,9 +406,7 @@ impl DownloadClient for RtorrentClient {
                 break self.file_list(info_hash).await?;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // As in the other clients: keep the torrent, download it
-                // all. The label is already set.
-                return Ok(SelectiveOutcome::FullDownload);
+                return Ok(SelectiveOutcome::AwaitingFiles);
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(2));
@@ -1380,7 +1378,7 @@ mod tests {
                 sorted_expected.sort_unstable();
                 assert_eq!(sorted_kept, sorted_expected);
             }
-            SelectiveOutcome::FullDownload => panic!("C1 expected Filtered, got FullDownload"),
+            other => panic!("C1 expected Filtered, got {other:?}"),
         }
 
         let files_after_c1 = client.get_files(&info_hash).await.expect("get_files C1");

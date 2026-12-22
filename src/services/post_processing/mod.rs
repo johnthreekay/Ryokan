@@ -13,7 +13,7 @@ use crate::services::notifications::script;
 use crate::services::numbering::Numbering;
 use crate::services::recycle;
 use crate::services::source::{self, SeriesContext};
-use crate::services::{logger, media, naming, nfo, plexmatch};
+use crate::services::{grab_narrowing, logger, media, naming, nfo, plexmatch};
 
 mod artwork_copy;
 pub mod client_cleanup;
@@ -4319,6 +4319,10 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
         _ => return,
     };
 
+    // Before the clients are listed: a pack narrowed here downloads and
+    // imports only the series' files.
+    grab_narrowing::settle_owed(state).await;
+
     // Post-processing off (or no media root): still mark finished
     // downloads complete, moving no files.
     if !cfg.post_processing_enabled || cfg.media_root.is_empty() {
@@ -4764,16 +4768,21 @@ async fn import_pending(
         // is on the row, so a cancel cannot fall between
         // (`grabbed_torrents::begin_filing`).
         let mut filing = None;
-        let outcome = import_torrent(
-            state,
-            &cfg,
-            grab,
-            &torrent.hash,
-            &local_save_path,
-            &client,
-            &mut filing,
-        )
-        .await;
+        let outcome = if grabbed_torrents::is_narrowing_owed(&state.db, grab.id).await {
+            // Which of the pack's files are the series' is not settled.
+            Ok(ImportOutcome::NotReady)
+        } else {
+            import_torrent(
+                state,
+                &cfg,
+                grab,
+                &torrent.hash,
+                &local_save_path,
+                &client,
+                &mut filing,
+            )
+            .await
+        };
         // The library going away before anything landed is a wait too.
         let outcome = match outcome {
             Ok(ImportOutcome::AllFailed { .. }) | Err(_)

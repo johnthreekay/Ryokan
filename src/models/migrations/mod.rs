@@ -2683,6 +2683,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await
     .ok();
+    // The client did not have the pack's file list when it was grabbed,
+    // so it is still to be narrowed to the series' files
+    // (`services::grab_narrowing`).
+    sqlx::query(
+        "ALTER TABLE grabbed_torrents ADD COLUMN narrowing_owed INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(db)
+    .await
+    .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.
