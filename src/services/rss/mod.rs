@@ -1978,6 +1978,11 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
             continue;
         }
+        // Nyaa and a direct feed have no indexer row.
+        let source_indexer = match &cand.item.source {
+            RssSource::Indexer { id, .. } => Some(*id),
+            RssSource::Nyaa | RssSource::UserFeed { .. } => None,
+        };
         // The row first, then the client (`AheadGrab`): a process that
         // dies between the two leaves a grab that is found again, not a
         // download nobody knows about.
@@ -1993,6 +1998,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 // Ryokan's own pick: the import replaces a file with it
                 // only as an upgrade.
                 automatic: true,
+                indexer_id: source_indexer,
             },
         )
         .await;
@@ -2081,11 +2087,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     )
                     .await;
                     // The source indexer's seed rules, as on every grab
-                    // path. Nyaa and a direct feed have no indexer row.
-                    let source_indexer = match &cand.item.source {
-                        RssSource::Indexer { id, .. } => Some(*id),
-                        RssSource::Nyaa | RssSource::UserFeed { .. } => None,
-                    };
+                    // path.
                     crate::services::download_client::stamp_seed_rules(
                         &state.db,
                         &*client,

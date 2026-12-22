@@ -36,6 +36,8 @@ struct TorrentState {
     rules: Option<(Option<f64>, Option<u64>)>,
     /// `set_seed_rules` fails while set.
     refuses: bool,
+    /// `set_seed_rules` never answers while set.
+    hangs: bool,
     calls: Vec<String>,
 }
 
@@ -144,6 +146,10 @@ impl DownloadClient for OneTorrent {
         "torrent"
     }
     async fn set_seed_rules(&self, hash: &str, rules: SeedRules) -> Result<(), String> {
+        let hangs = self.state.lock().unwrap().hangs;
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.state.lock().unwrap();
         state.calls.push(format!("rules {hash}"));
         if state.refuses || self.no_limits {
@@ -290,6 +296,142 @@ async fn a_torrent_stopped_at_the_clients_own_limit_goes_on_seeding() {
     assert!(!owed(&fx).await);
 }
 
+/// qBittorrent answers an add before it has the `.torrent`, and a link
+/// behind a slow proxy outlasts the wait at the grab. The rules follow
+/// when the torrent is there, already stopped at a global ratio of 0.
+#[tokio::test]
+async fn rules_that_failed_at_the_grab_are_set_when_the_torrent_is_there() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = grabbed(HASH).await;
+    download_clients::set_remove_completed(&fx.db, 1, true)
+        .await
+        .unwrap();
+    let client = Arc::new(OneTorrent::new(&fx, true));
+    client.set(|s| {
+        s.refuses = true;
+        s.listed = false;
+    });
+    stamp(&fx, &client, HASH).await;
+    assert!(owed(&fx).await, "the row says the client has no rules yet");
+    install(&fx, &client).await;
+
+    // Still being fetched.
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(client.calls(), vec![format!("rules {HASH}")]);
+    assert!(owed(&fx).await);
+
+    client.set(|s| {
+        s.refuses = false;
+        s.listed = true;
+    });
+    post_processing::run_once(&fx.state).await;
+    let report = sweep(&fx).await;
+
+    assert_eq!(landed(&fx).len(), 1);
+    assert_eq!((report.removed, report.waiting), (0, 1), "{report:?}");
+    assert_eq!(
+        client.calls(),
+        vec![
+            format!("rules {HASH}"),
+            format!("resume {HASH}"),
+            format!("rules {HASH}")
+        ]
+    );
+    assert_eq!(client.rules(), RULES);
+    assert!(!owed(&fx).await);
+}
+
+/// The page is reloaded, or Ryokan restarted, while the client is still
+/// asked: the grab ends there, and its row owes the rules already.
+#[tokio::test]
+async fn a_grab_cut_off_while_the_client_is_asked_still_owes_the_rules() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = grabbed(HASH).await;
+    download_clients::set_remove_completed(&fx.db, 1, true)
+        .await
+        .unwrap();
+    let client = Arc::new(OneTorrent::new(&fx, true));
+    let indexer = tracker(&fx).await;
+    client.set(|s| s.hangs = true);
+    let cut_off = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        stamp_seed_rules(&fx.db, &*client, fx.grab_id, HASH, Some(indexer)),
+    );
+    assert!(cut_off.await.is_err());
+    client.set(|s| s.hangs = false);
+    install(&fx, &client).await;
+
+    still_seeds_under_the_trackers_rules(&fx, &client, fx.grab_id).await;
+}
+
+/// The same while the client is still taking the release: only the row
+/// written ahead is there.
+#[tokio::test]
+async fn a_grab_cut_off_while_it_is_sent_still_owes_the_rules() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = grabbed("").await;
+    download_clients::set_remove_completed(&fx.db, 1, true)
+        .await
+        .unwrap();
+    let client = Arc::new(OneTorrent::new(&fx, true));
+    let grab = written_ahead(&fx).await;
+    install(&fx, &client).await;
+
+    still_seeds_under_the_trackers_rules(&fx, &client, grab).await;
+}
+
+/// The row of a grab from [`tracker`] whose client has not answered yet,
+/// and which nothing follows.
+async fn written_ahead(fx: &ImportFixture) -> i64 {
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let indexer = tracker(fx).await;
+    let ahead = grabbed_torrents::AheadGrab::write(
+        &fx.db,
+        grabbed_torrents::GrabAhead {
+            hash: HASH,
+            torrent_name: TITLE,
+            series_id: fx.series_id,
+            is_batch: false,
+            download_client_id: Some(1),
+            source_url: "http://indexer.test/dl/1.torrent",
+            automatic: false,
+            indexer_id: Some(indexer),
+        },
+    )
+    .await;
+    ahead.id().expect("a row was written ahead")
+}
+
+/// The torrent stopped at the client's own limit. A pass and a sweep
+/// leave it seeding under the tracker's.
+async fn still_seeds_under_the_trackers_rules(fx: &ImportFixture, client: &OneTorrent, grab: i64) {
+    let row = grabbed_torrents::get_by_id(&fx.db, grab)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.indexer_id.is_some() && row.respect_seed_rules);
+
+    post_processing::run_once(&fx.state).await;
+    let report = sweep(fx).await;
+
+    assert_eq!((report.removed, report.waiting), (0, 1), "{report:?}");
+    assert_eq!(
+        client.calls(),
+        vec![
+            format!("rules {HASH}"),
+            format!("resume {HASH}"),
+            format!("rules {HASH}")
+        ]
+    );
+    assert_eq!(client.rules(), RULES);
+    let still_owed = grabbed_torrents::list_seed_rules_owed(&fx.db)
+        .await
+        .unwrap();
+    assert!(still_owed.is_empty());
+}
 
 /// A move-mode import took the files, and the client keeps its downloads:
 /// the torrent gets the rules but has nothing left to seed.
@@ -409,4 +551,19 @@ async fn a_client_without_seed_limits_is_owed_nothing() {
         assert_eq!(report.removed, 1, "{report:?}");
         assert_eq!(client.calls(), vec![format!("delete {HASH}")]);
     }
+
+    // Nor when the grab was cut off before the client could be asked.
+    let fx = grabbed("").await;
+    download_clients::set_remove_completed(&fx.db, 1, true)
+        .await
+        .unwrap();
+    let client = Arc::new(OneTorrent {
+        no_limits: true,
+        ..OneTorrent::new(&fx, true)
+    });
+    written_ahead(&fx).await;
+    install(&fx, &client).await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(sweep(&fx).await.removed, 1);
+    assert_eq!(client.calls(), vec![format!("delete {HASH}")]);
 }

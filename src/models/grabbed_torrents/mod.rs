@@ -294,6 +294,11 @@ pub struct GrabAhead<'a> {
     /// row whose process died before the client answered doesn't come
     /// back as a person's pick and replace a pinned or better file.
     pub automatic: bool,
+    /// The indexer the release came from (`None`: Nyaa or a plain feed).
+    /// With the row from the start: a client can take its time over a
+    /// slow link, and a row whose request ended meanwhile still has to
+    /// owe the torrent that indexer's seed rules.
+    pub indexer_id: Option<i64>,
 }
 
 /// A grab's row, written before its release is sent to the client.
@@ -396,11 +401,16 @@ impl AheadGrab {
         let id = if grab.hash.is_empty() {
             None
         } else {
+            let has_seed_rules =
+                crate::services::download_client::indexer_seed_rules(db, grab.indexer_id)
+                    .await
+                    .is_ok_and(|rules| rules.is_some());
             sqlx::query_scalar(
                 "INSERT OR IGNORE INTO grabbed_torrents
                      (hash, torrent_name, series_id, episode_numbers, state, is_batch,
-                      download_client_id, source_url, automatic)
-                 VALUES (?, ?, ?, '[]', 'pending', ?, ?, ?, ?)
+                      download_client_id, source_url, automatic, indexer_id,
+                      respect_seed_rules, seed_rules_owed)
+                 VALUES (?1, ?2, ?3, '[]', 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?9)
                  RETURNING id",
             )
             .bind(grab.hash)
@@ -410,6 +420,8 @@ impl AheadGrab {
             .bind(grab.download_client_id)
             .bind(grab.source_url)
             .bind(i64::from(grab.automatic))
+            .bind(grab.indexer_id)
+            .bind(i64::from(has_seed_rules))
             .fetch_optional(db)
             .await
             // A failed write is not a failed grab: `sent` then records
@@ -1014,8 +1026,8 @@ pub async fn completed_seen_at(db: &SqlitePool, id: i64) -> Option<String> {
     .flatten()
 }
 
-/// Stamp the source indexer and what became of its seed rules once the
-/// client has the grab. `None` means Nyaa. `respect_seed_rules` is true
+/// Stamp the source indexer and its seed rules once the client has taken
+/// the grab. `None` means Nyaa. `respect_seed_rules` is true
 /// when the indexer has rules: deletes then leave the download to them.
 /// `seed_rules_owed` says the client doesn't have them yet
 /// ([`list_seed_rules_owed`]).

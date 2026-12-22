@@ -2,9 +2,11 @@
 //!
 //! An indexer's seed ratio and time are per-torrent limits, set by hash
 //! on a download the client has. A release listed without an info-hash
-//! has none until post-processing finds its download ([`super::hashless`]).
-//! `grabbed_torrents.seed_rules_owed` marks such a grab, and every pass
-//! gives the client the rules of those it lists.
+//! has none until post-processing finds its download ([`super::hashless`]),
+//! and a client still fetching a slow link has no torrent to set them on.
+//! `grabbed_torrents.seed_rules_owed` marks such a grab (every grab, until
+//! its client has the rules), and every pass gives the client the rules
+//! of those it lists.
 //!
 //! Until then the torrent runs on the client's own limits, so one it
 //! already stopped is started again (unless its files are gone), and the
@@ -47,6 +49,11 @@ pub(super) async fn deliver_owed(state: &AppState) {
         else {
             continue;
         };
+        // Written ahead of a send that never got to ask the client.
+        if !client.takes_seed_rules() {
+            settle(state, grab.id).await;
+            continue;
+        }
         if let std::collections::hash_map::Entry::Vacant(slot) = listings.entry(client_id) {
             slot.insert(client.list_scoped().await.ok().map(|items| {
                 items

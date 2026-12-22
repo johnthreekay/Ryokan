@@ -681,6 +681,7 @@ mod tests {
                 download_client_id: None,
                 source_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
                 automatic: false,
+                indexer_id: None,
             },
         )
         .await;

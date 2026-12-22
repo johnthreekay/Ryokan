@@ -1810,6 +1810,7 @@ async fn a_grab_that_died_before_the_client_answered_is_imported_when_the_downlo
             download_client_id: Some(1),
             source_url: "magnet:?xt=urn:btih:diedmidgrab",
             automatic: false,
+            indexer_id: None,
         },
     )
     .await;

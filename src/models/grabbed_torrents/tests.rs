@@ -1192,6 +1192,7 @@ fn ahead_spec<'a>(hash: &'a str, series_id: i64) -> GrabAhead<'a> {
         download_client_id: Some(7),
         source_url: "magnet:?xt=urn:btih:abc",
         automatic: false,
+        indexer_id: None,
     }
 }
 

@@ -177,6 +177,7 @@ pub async fn restore_misgrab(
             download_client_id: row.download_client_id,
             source_url: &url,
             automatic: false,
+            indexer_id: row.indexer_id,
         },
     )
     .await;

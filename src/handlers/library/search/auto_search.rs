@@ -930,6 +930,7 @@ async fn run_auto_search_targets_with_upgrades(
                                 // Ryokan's own pick: the import replaces
                                 // a file with it only as an upgrade.
                                 automatic,
+                                indexer_id: result.indexer_id,
                             },
                         )
                         .await

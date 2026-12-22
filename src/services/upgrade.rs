@@ -1012,6 +1012,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     // Ryokan's own pick: the import replaces a file
                     // with it only as an upgrade.
                     automatic: true,
+                    indexer_id: result.indexer_id,
                 },
             )
             .await;

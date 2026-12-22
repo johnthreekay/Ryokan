@@ -72,9 +72,10 @@ pub struct QbitClient {
 }
 
 /// `torrents/add` answers before the torrent is in the session: the
-/// add is queued, and a `.torrent` URL is fetched first. Ten seconds
-/// covers a slow fetch; a straight magnet is there within a few
-/// hundred milliseconds.
+/// add is queued, and a `.torrent` URL is fetched first. A straight
+/// magnet is there within a few hundred milliseconds, and most links
+/// within ten seconds. qBittorrent itself gives a link thirty, and one
+/// slower than this wait is left to `post_processing::seed_rules`.
 const SESSION_WAIT: Duration = Duration::from_secs(10);
 
 /// Clears the in-flight flag and wakes waiters on drop, panics
@@ -840,6 +841,8 @@ impl DownloadClient for QbitClient {
                 body.trim()
             ));
         }
+        // The cached list says whether the old limits were met.
+        self.invalidate_torrents_cache().await;
         Ok(())
     }
 }

@@ -490,6 +490,7 @@ pub async fn webhook_autobrr(
             // Ryokan's own pick: the import replaces a file with it
             // only as an upgrade.
             automatic: true,
+            indexer_id,
         },
     )
     .await;

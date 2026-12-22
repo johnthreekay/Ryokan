@@ -825,6 +825,7 @@ pub async fn search_batch_releases(
                             download_client_id: Some(dispatch_client_id),
                             source_url: &url,
                             automatic: false,
+                            indexer_id: result.indexer_id,
                         },
                     )
                     .await

@@ -1246,6 +1246,7 @@ async fn an_automatic_grab_cut_off_before_the_clients_answer_keeps_a_pin() {
             download_client_id: Some(1),
             source_url: "magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff1111222233334444",
             automatic: true,
+            indexer_id: None,
         },
     )
     .await;

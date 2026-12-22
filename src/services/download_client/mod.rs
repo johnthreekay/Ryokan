@@ -174,8 +174,8 @@ pub trait DownloadClient: Send + Sync {
     /// A `None` field leaves that limit alone on Deluge and Transmission.
     /// qBit sets both limits in one call, so `None` there resets the
     /// torrent to the global limit. That is only safe because the rules
-    /// go once to a torrent Ryokan added: at the grab, or later when it
-    /// had no hash then (`post_processing::seed_rules`).
+    /// go once to a torrent Ryokan added: at the grab, or later when that
+    /// failed or there was no hash (`post_processing::seed_rules`).
     ///
     /// The default does nothing.
     async fn set_seed_rules(&self, _info_hash: &str, _rules: SeedRules) -> Result<(), String> {
@@ -233,51 +233,57 @@ pub(crate) async fn indexer_seed_rules(
     Ok((!rules.is_empty()).then_some((row.name, rules)))
 }
 
-/// What became of the indexer's seed rules at the grab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeedRulesSent {
-    /// There are none.
-    NoRules,
-    /// The client was told, whether or not it has such limits.
-    Told,
-    /// The client does not have them yet. Post-processing sets them
-    /// (`post_processing::seed_rules`).
-    Owed,
-}
-
-/// Hand the client the indexer's seed rules after an add. A client error
-/// is logged, never returned: it must not fail a grab that succeeded.
-pub async fn apply_indexer_seed_rules(
+/// Hand the client the indexer's seed rules after an add. `false` when a
+/// client that has such limits does not have them yet. A client error is
+/// logged, never returned: it must not fail a grab that succeeded.
+async fn apply_indexer_seed_rules(
     db: &sqlx::SqlitePool,
     client: &dyn DownloadClient,
     info_hash: &str,
-    indexer_id: Option<i64>,
-) -> SeedRulesSent {
-    let Ok(Some((name, rules))) = indexer_seed_rules(db, indexer_id).await else {
-        return SeedRulesSent::NoRules;
-    };
+    name: &str,
+    rules: SeedRules,
+) -> bool {
+    let takes_rules = client.takes_seed_rules();
     // Listed without an info-hash: no download to set them on yet.
-    if info_hash.is_empty() && client.takes_seed_rules() {
-        return SeedRulesSent::Owed;
+    if info_hash.is_empty() && takes_rules {
+        return false;
     }
-    if let Err(e) = client.set_seed_rules(info_hash, rules).await {
-        crate::services::logger::warn(
-            db,
-            crate::models::log::LogCategory::Grab,
-            &format!("indexer {name}: set_seed_rules failed"),
-            &format!("{info_hash}: {e}"),
+    let Err(e) = client.set_seed_rules(info_hash, rules).await else {
+        return true;
+    };
+    // Often only too early: qBittorrent answers an add before it has
+    // fetched the .torrent.
+    let (message, next) = if takes_rules {
+        (
+            format!("{name}'s seed rules are not set yet"),
+            ". Tried again once the client lists the download.",
         )
-        .await;
-    }
-    SeedRulesSent::Told
+    } else {
+        (format!("{name}'s seed rules were not set"), "")
+    };
+    crate::services::logger::warn(
+        db,
+        crate::models::log::LogCategory::Grab,
+        &message,
+        &format!("{info_hash}: {e}{next}"),
+    )
+    .await;
+    !takes_rules
 }
 
 /// What every grab path does once the client has taken a release and
-/// its row is written: hand the client the indexer's seed rules
-/// ([`apply_indexer_seed_rules`]) and stamp the indexer and what became
-/// of them on the row. Returns `respect_seed_rules`, which holds for
-/// rules the client doesn't have too: the user's intent stands, so
-/// Ryokan's own deletes skip the torrent.
+/// its row is written: stamp the indexer and its seed rules on the row
+/// and hand the client the rules ([`apply_indexer_seed_rules`]). Returns
+/// `respect_seed_rules`, which holds for rules the client doesn't have
+/// too: the user's intent stands, so Ryokan's own deletes skip the
+/// torrent.
+///
+/// The row says the rules are owed before the client is asked, and stops
+/// saying so once it has them. Asking can take ten seconds (qBittorrent
+/// still fetching the link), and a page closed or a process stopped
+/// meanwhile would leave a row that knows of no rules: the finished-seed
+/// sweep then deletes the torrent at the client's own limit. Rules still
+/// owed are set by `post_processing::seed_rules`.
 ///
 /// A new grab path calls this, never the two steps apart, so a
 /// tracker's ratio holds whichever path grabbed
@@ -289,17 +295,20 @@ pub async fn stamp_seed_rules(
     info_hash: &str,
     indexer_id: Option<i64>,
 ) -> bool {
-    let sent = apply_indexer_seed_rules(db, client, info_hash, indexer_id).await;
-    let respected = sent != SeedRulesSent::NoRules;
-    let _ = crate::models::grabbed_torrents::set_indexer_attribution(
-        db,
-        grab_id,
-        indexer_id,
-        respected,
-        sent == SeedRulesSent::Owed,
-    )
-    .await;
-    respected
+    use crate::models::grabbed_torrents;
+    let rules = indexer_seed_rules(db, indexer_id).await.ok().flatten();
+    let owed = rules.is_some() && client.takes_seed_rules();
+    let _ =
+        grabbed_torrents::set_indexer_attribution(db, grab_id, indexer_id, rules.is_some(), owed)
+            .await;
+    let Some((name, rules)) = rules else {
+        return false;
+    };
+    let told = apply_indexer_seed_rules(db, client, info_hash, &name, rules).await;
+    if told && owed {
+        let _ = grabbed_torrents::clear_seed_rules_owed(db, grab_id).await;
+    }
+    true
 }
 
 /// Outcome of an [`DownloadClient::add_torrent`] call.
