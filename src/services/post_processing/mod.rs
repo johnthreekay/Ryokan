@@ -5297,6 +5297,15 @@ async fn import_pending(
                     .unwrap_or(false)
                 {
                     fail_grab_tags(state, grab).await;
+                    // The whole download, so no file of it was named yet.
+                    crate::services::notifications::emit_import_failed(
+                        state,
+                        grab.series_id,
+                        grab.episode_numbers.first().copied(),
+                        &grab.torrent_name,
+                        &e,
+                    )
+                    .await;
                 }
             }
             Err(ImportError::NoAnswer(e)) => {

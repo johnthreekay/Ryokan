@@ -6,9 +6,11 @@ use crate::models::grabbed_torrents;
 use crate::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
+use crate::services::notifications::NotificationEvent;
 use crate::services::post_processing;
 use crate::test_support::{
-    build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series, seeding_item,
+    build_test_app_state, in_memory_pool, record_notifications, seed_grabbed_torrent, seed_series,
+    seeding_item,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -335,6 +337,7 @@ async fn live_batch_import_fails_closed_on_slot_collision() {
         names.iter().map(|n| complete_file(n)).collect(),
     ));
     let state = build_test_app_state(db.clone(), Some(client));
+    let events = record_notifications(&state).await;
 
     post_processing::run_once(&state).await;
 
@@ -349,6 +352,23 @@ async fn live_batch_import_fails_closed_on_slot_collision() {
         "sources untouched"
     );
     assert_eq!(grab_state(&db, grab_id).await, "failed");
+    // Failed is blocklisted: whoever asked for Import failed hears of it,
+    // once, however often the pass comes back.
+    post_processing::run_once(&state).await;
+    match &events.wait_for(1).await[..] {
+        [
+            NotificationEvent::ImportFailed {
+                source_path,
+                reason,
+                episode_number: Some(5),
+                ..
+            },
+        ] => {
+            assert_eq!(source_path, "Show 05-06 pack");
+            assert!(reason.contains("no files were changed"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
