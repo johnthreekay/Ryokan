@@ -1408,3 +1408,12 @@ fn a_backup_folder_reaching_the_media_root_through_a_link_is_inside_it() {
     assert!(sibling.is_dir());
     assert!(!mount.join("anime").exists());
 }
+
+/// Some network and FUSE mounts answer with a size of zero, like `/proc`.
+/// That is no full disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_that_gives_no_size_has_no_known_free_space() {
+    assert_eq!(free_bytes(Path::new("/proc/self")), None);
+    assert!(free_bytes(&std::env::temp_dir()).is_some());
+}

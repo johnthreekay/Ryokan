@@ -1420,37 +1420,17 @@ async fn the_rest_of_a_season_folder_goes_back_before_or_after_its_episodes() {
     }
 }
 
-/// Two volume lines of one disk in Docker are two bind mounts. The test
-/// runs itself again in a mount namespace that has them, and passes without
-/// checking where the machine gives it none.
+/// Run the test `name` again in a mount namespace of its own, with `dirs`
+/// made below a folder and `mounts` run on it (`$1`). The inner run finds
+/// that folder in [`NAMESPACE_ROOT`]. Passes without checking where the
+/// machine gives no namespace.
 #[cfg(target_os = "linux")]
-#[test]
-fn two_mounts_of_one_disk_are_not_an_instant_move() {
-    use std::os::unix::fs::MetadataExt;
-    const NAME: &str = "services::recycle::tests::two_mounts_of_one_disk_are_not_an_instant_move";
-    const INSIDE: &str = "RYOKAN_TEST_TWO_MOUNTS";
-    if let Some(root) = std::env::var_os(INSIDE) {
-        let root = Path::new(&root);
-        let media = root.join("data/media/anime");
-        let own_volume = root.join("recycle");
-        let device = |dir: &Path| fs::metadata(dir).unwrap().dev();
-        assert_eq!(device(&own_volume), device(&media));
-        assert_eq!(same_filesystem(&own_volume, &media), Some(false));
-        assert_eq!(
-            same_filesystem(&root.join("data/recycle"), &media),
-            Some(true)
-        );
-        for dir in [&own_volume, &media] {
-            assert!(fs::read_dir(dir).unwrap().next().is_none(), "{dir:?}");
-        }
-        return;
-    }
+fn rerun_with_mounts(name: &str, dirs: &[&str], mounts: &str) {
     let tmp = tempfile::tempdir().unwrap();
-    for dir in ["data/media/anime", "data/recycle", "recycle"] {
+    for dir in dirs {
         fs::create_dir_all(tmp.path().join(dir)).unwrap();
     }
-    let script = "for d in data recycle; do mount --bind \"$1/$d\" \"$1/$d\" || exit 77; done; \
-                  exec \"$2\" --exact \"$3\"";
+    let script = format!("{{ {mounts}; }} || exit 77; exec \"$2\" --exact \"$3\"");
     let Ok(out) = std::process::Command::new("unshare")
         .args([
             "--user",
@@ -1458,13 +1438,13 @@ fn two_mounts_of_one_disk_are_not_an_instant_move() {
             "--mount",
             "sh",
             "-c",
-            script,
+            script.as_str(),
             "sh",
         ])
         .arg(tmp.path())
         .arg(std::env::current_exe().unwrap())
-        .arg(NAME)
-        .env(INSIDE, tmp.path())
+        .arg(format!("services::recycle::tests::{name}"))
+        .env(NAMESPACE_ROOT, tmp.path())
         .output()
     else {
         return;
@@ -1516,4 +1496,170 @@ async fn a_probe_makes_no_bin_while_the_media_root_is_missing() {
     fs::remove_dir_all(&media_root).unwrap();
     assert_eq!(probe_writable(beside.to_str().unwrap(), root).await, Ok(()));
     assert!(!media_root.exists());
+}
+
+#[cfg(target_os = "linux")]
+const NAMESPACE_ROOT: &str = "RYOKAN_TEST_MOUNTS";
+
+/// Two volume lines of one disk in Docker are two bind mounts.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_mounts_of_one_disk_are_not_an_instant_move() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(root) = std::env::var_os(NAMESPACE_ROOT) else {
+        return rerun_with_mounts(
+            "two_mounts_of_one_disk_are_not_an_instant_move",
+            &["data/media/anime", "data/recycle", "recycle"],
+            "mount --bind \"$1/data\" \"$1/data\" && mount --bind \"$1/recycle\" \"$1/recycle\"",
+        );
+    };
+    let root = Path::new(&root);
+    let media = root.join("data/media/anime");
+    let own_volume = root.join("recycle");
+    let device = |dir: &Path| fs::metadata(dir).unwrap().dev();
+    assert_eq!(device(&own_volume), device(&media));
+    assert_eq!(same_filesystem(&own_volume, &media), Some(false));
+    assert_eq!(
+        same_filesystem(&root.join("data/recycle"), &media),
+        Some(true)
+    );
+    for dir in [&own_volume, &media] {
+        assert!(fs::read_dir(dir).unwrap().next().is_none(), "{dir:?}");
+    }
+}
+
+/// Three old episodes, each more than half of what the disk has free. Their
+/// length is all there is to them.
+#[cfg(target_os = "linux")]
+fn three_large_episodes(media: &Path, bin: &Path) -> Vec<PathBuf> {
+    let free = crate::services::backup::free_bytes(bin).unwrap();
+    let episode = |n: u8| {
+        let path = media.join(format!("Show - S01E0{n}.mkv"));
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(free / 5 * 3).unwrap();
+        path
+    };
+    (1..=3).map(episode).collect()
+}
+
+/// A bin on a volume line of its own, on the library's disk: each copy's
+/// room comes back when its original goes, so a season needs one episode's.
+/// An original that still seeds holds on to its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bin_on_the_librarys_disk_needs_room_for_one_file_at_a_time() {
+    let Some(root) = std::env::var_os(NAMESPACE_ROOT) else {
+        return rerun_with_mounts(
+            "a_bin_on_the_librarys_disk_needs_room_for_one_file_at_a_time",
+            &["disk", "bin"],
+            "mount -t tmpfs -o size=8m tmpfs \"$1/disk\" && mkdir \"$1/disk/media\" \"$1/disk/bin\" \
+             && mount --bind \"$1/disk/bin\" \"$1/bin\"",
+        );
+    };
+    let (media, bin) = (
+        Path::new(&root).join("disk/media"),
+        Path::new(&root).join("bin"),
+    );
+    assert_eq!(same_filesystem(&bin, &media), Some(false));
+    let episodes = three_large_episodes(&media, &bin);
+    assert_eq!(refusal_blocking(&bin, &episodes), None);
+
+    fs::hard_link(&episodes[0], media.join("seeding")).unwrap();
+    let reason = refusal_blocking(&bin, &episodes).unwrap();
+    assert!(reason.contains("what is replaced needs"), "{reason}");
+}
+
+/// Two datasets of one ZFS pool, or two btrfs subvolumes: a device number
+/// each, and one free size.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bin_in_the_librarys_pool_needs_room_for_one_file_at_a_time() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(root) = std::env::var_os(NAMESPACE_ROOT) else {
+        return rerun_with_mounts(
+            "a_bin_in_the_librarys_pool_needs_room_for_one_file_at_a_time",
+            &["media", "bin", "smaller"],
+            "mount -t tmpfs -o size=200m tmpfs \"$1/media\" && mount -t tmpfs -o size=200m tmpfs \"$1/bin\" \
+             && mount -t tmpfs -o size=130m tmpfs \"$1/smaller\"",
+        );
+    };
+    let root = Path::new(&root);
+    let (media, bin) = (root.join("media"), root.join("bin"));
+    let device = |dir: &Path| fs::metadata(dir).unwrap().dev();
+    assert_ne!(device(&media), device(&bin));
+    let episodes = three_large_episodes(&media, &bin);
+    assert_eq!(refusal_blocking(&bin, &episodes), None);
+
+    // A disk of its own keeps every copy.
+    assert!(refusal_blocking(&root.join("smaller"), &episodes).is_some());
+}
+
+// ── Asking before an upgrade is placed ───────────────────────────────
+
+#[tokio::test]
+async fn a_bin_that_can_take_the_files_refuses_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, video) = seed_series(tmp.path());
+    let root = tmp.path().join("media");
+    let root = root.to_str().unwrap();
+    let bin = tmp.path().join("bin");
+    let bin = bin.to_str().unwrap();
+    let videos = [video.clone()];
+    assert_eq!(refusal(bin, root, &videos).await, None);
+    assert!(video.exists(), "asking moves nothing");
+    assert_eq!(list_entries(bin).await.unwrap(), vec![]);
+
+    // With the bin off, or nothing to retire, there is nothing to ask.
+    assert_eq!(refusal("", root, &videos).await, None);
+    let blocked = video.join("bin");
+    assert_eq!(refusal(blocked.to_str().unwrap(), root, &[]).await, None);
+}
+
+#[tokio::test]
+async fn a_bin_that_cannot_be_written_or_holds_the_library_says_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, video) = seed_series(tmp.path());
+    let root = tmp.path().join("media");
+    let root = root.to_str().unwrap();
+    let blocker = tmp.path().join("not-a-folder");
+    write(&blocker, b"x");
+    let bin = blocker.join("bin");
+    let reason = refusal(bin.to_str().unwrap(), root, std::slice::from_ref(&video)).await;
+    assert!(reason.unwrap().contains("not writable"));
+
+    let bin = tmp.path().join("media");
+    let reason = refusal(bin.to_str().unwrap(), root, std::slice::from_ref(&video)).await;
+    assert!(reason.unwrap().contains("contains the library file"));
+}
+
+/// A bin on another disk needs room for a copy. One on the library's disk
+/// needs none, however large the file.
+#[tokio::test]
+async fn a_bin_on_another_disk_needs_room_for_the_old_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, video) = seed_series(tmp.path());
+    let root = tmp.path().join("media");
+    let root = root.to_str().unwrap();
+    let Ok(other_disk) = tempfile::TempDir::new_in("/dev/shm") else {
+        return;
+    };
+    if same_filesystem(other_disk.path(), tmp.path()) != Some(false) {
+        return;
+    }
+    let other_bin = other_disk.path().to_str().unwrap();
+    assert_eq!(
+        refusal(other_bin, root, std::slice::from_ref(&video)).await,
+        None
+    );
+
+    // Sparse: a terabyte by its length, nothing on the disk.
+    let large = fs::OpenOptions::new().write(true).open(&video).unwrap();
+    large.set_len(1 << 40).unwrap();
+    let reason = refusal(other_bin, root, std::slice::from_ref(&video)).await;
+    assert!(reason.unwrap().contains("1.0 TiB"));
+    let near = tmp.path().join("bin");
+    assert_eq!(
+        refusal(near.to_str().unwrap(), root, std::slice::from_ref(&video)).await,
+        None
+    );
 }

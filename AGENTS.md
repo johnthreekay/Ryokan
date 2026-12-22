@@ -213,7 +213,8 @@ Static `LazyLock`s crossing request boundaries — inventory:
 - `services::anibridge::CACHE` (`RwLock<Option<CacheState>>`) + `DOWNLOAD_LOCK` (`Mutex<()>`) + `EXPECTED` (set by `main.rs`: tables not in yet are unknown, not empty, to `own_season`) — In-process TMDB↔AniList mapping cache + single-flight download serializer. A body that is valid JSON but not the mappings (`[]`, `{}`, an error object: no mapping comes out of it) is a parse error (`parse_bytes`), so a bad download never replaces the cache in memory or on disk and `reload` reports failure. `ensure_loaded`'s `false` (no cache, no disk copy, download failed) means ids are unknown, not unmapped: the shims' id lookups and adds go through `anibridge::require_loaded` and answer 503 instead of a stub or the title-search fallback, which added AniList's first hit for the request's title. The `anibridge_refresh` 24h task warms `CACHE` by conditional GET (a 304 parses nothing when tables are loaded); a failed download falls back to a disk copy of any age, else waits a minute to retry (`LAST_FAILED_DOWNLOAD`).
 - `services::auto_search::seadex_lookup::SEADEX_CACHE` + `SEADEX_INFLIGHT` + `SEADEX_HASH_CACHE` — per-AL-id releases.moe memoization, its single-flight guard, and the hashes-only results RSS fetches. **`src/services/auto_search/AGENTS.md`** ("SeaDex lookups").
 - `services::anilist::SEARCH_CACHE` — per-query AL search memoization (parallel to the listed `DETAIL_CACHE`).
-- `services::post_processing::POST_PROC_LOCK` — serializes the post-processing task. Held across the full import sweep including the 60s ffprobe timeout.
+- `services::post_processing::POST_PROC_LOCK` — one import pass at a time, held for all of it.
+- `services::post_processing::retire::WAITS` — upgrades whose old file would not go, each with its next try.
 - `services::source_ffprobe::FFPROBE_PERMITS` (`Semaphore`) — at most min(cores, 4) ffprobe runs alive at once across Library Import, post-processing and the classify sweep, held around the spawn and the wait (the re-probe included). Fixed size, never closed. **`src/services/source/AGENTS.md`**.
 - `services::post_processing::client_cleanup::SEED_SWEEP_LOCK` + `LAST_SWEEP` — the finished-seed sweep's `try_lock` serializer and its 5-minute throttle stamp (#228); a tick that finds a sweep running skips.
 - `services::rss::RSS_SYNC_LOCK` — `try_lock` + readable error so manual run during a tick doesn't queue.
@@ -243,7 +244,7 @@ Static `LazyLock`s crossing request boundaries — inventory:
 - `handlers::webhook::autobrr::PUSH_GRAB_LOCK` — one push at a time between its last look and its grab's row.
 - `handlers::auth::TRUST_PROXY_HEADERS` / `COOKIE_SECURE` — env snapshots. `cookie_secure_for` combines them with the request's `X-Forwarded-Proto` per response, so the two `Set-Cookie` paths (set on login / setup, clear on logout) read it from the same request rather than a global.
 - `handlers::system::CLIENT_LOG_HITS` — sliding-window rate limit on the client-side log-ingest endpoint.
-- `services::logger::first_in_window`'s map — one log row per key per window for lines an unauthenticated client can repeat; bounded at 4096 keys.
+- `services::logger::first_in_window`'s map — one log row per key per window; at most 4096 keys.
 - `handlers::library::search::SHIM_SEARCHES_QUEUED` + `SHIM_SEARCH_PERMITS` — the shims' background search queue (dedup set, two permits).
 - `handlers::library::reconcile::HYDRATED_CUMULATIVE` — first-grab `cumulative_prior_episodes` lazy-hydration dedup.
 - `handlers::library::reconcile::STALE_REFRESHES` — the background refresh a stale-cache view starts: one per series at a time, one start per 10 min, none during the metadata sweep or an AniList cooldown; cleared at 4,096 (`STALE_REFRESH_CAP`).

@@ -263,7 +263,8 @@ pub fn prune_backups(dir: &Path, keep: usize) -> Result<Vec<String>, String> {
 }
 
 /// Free bytes on the filesystem holding `path` (the nearest existing
-/// ancestor). `None` when the platform or the path can't answer.
+/// ancestor). `None` when the platform or the path can't answer, which
+/// some network and FUSE mounts do with a size of zero.
 #[cfg(unix)]
 pub fn free_bytes(path: &Path) -> Option<u64> {
     let mut probe = path;
@@ -271,6 +272,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
         probe = probe.parent()?;
     }
     let st = nix::sys::statvfs::statvfs(probe).ok()?;
+    if st.blocks() == 0 {
+        return None;
+    }
     Some(st.blocks_available() as u64 * st.fragment_size() as u64)
 }
 

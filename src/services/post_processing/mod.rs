@@ -25,6 +25,7 @@ mod film;
 mod hashless;
 mod library_use;
 mod playable;
+mod retire;
 pub(crate) mod retried;
 mod seed_rules;
 pub(crate) mod single_entry;
@@ -2086,6 +2087,12 @@ pub(crate) enum ImportOutcome {
     ScriptAtWork {
         file: PathBuf,
     },
+    /// A file this download replaces can't leave the library now (a
+    /// recycle bin that is down or full). Nothing was placed; the grab
+    /// waits.
+    CannotRetire {
+        reason: String,
+    },
 }
 
 /// Import one completed download. Files with a route in
@@ -2771,16 +2778,35 @@ async fn import_torrent(
     };
     // A script still at work on one of the pack's episodes holds the whole
     // pack: a file left out of an import is never come back for.
-    for (file_idx, slot) in &batch_episode_plan.slots {
-        let route = routes_by_file.get(file_idx);
-        let folder = series_folders.get(&route.map_or(grab.series_id, |(id, _)| *id));
-        if let Some(file) = folder.and_then(|dir| script::at_work_on(dir, slot.episodes()))
-            && slot.raw_episodes().chain(slot.episodes()).any(|n| {
-                grab_claims_episode(grab.is_batch, route.is_some(), &grab.episode_numbers, n)
-            })
+    let claimed_slots: Vec<retire::Claimed> = batch_episode_plan
+        .slots
+        .iter()
+        .filter_map(|(file_idx, slot)| {
+            let route = routes_by_file.get(file_idx);
+            let series_id = route.map_or(grab.series_id, |(id, _)| *id);
+            slot.raw_episodes()
+                .chain(slot.episodes())
+                .any(|n| {
+                    grab_claims_episode(grab.is_batch, route.is_some(), &grab.episode_numbers, n)
+                })
+                .then(|| retire::Claimed {
+                    series_id,
+                    slot,
+                    source: Path::new(&source_base).join(&files[*file_idx].name),
+                    came_along: series_id != grab.series_id,
+                })
+        })
+        .collect();
+    for claimed in &claimed_slots {
+        let folder = series_folders.get(&claimed.series_id);
+        if let Some(file) = folder.and_then(|dir| script::at_work_on(dir, claimed.slot.episodes()))
         {
             return Ok(ImportOutcome::ScriptAtWork { file });
         }
+    }
+    // So does a file it replaces that can't go now.
+    if let Some(reason) = retire::pack_refusal(&state.db, cfg, grab, &claimed_slots).await {
+        return Ok(ImportOutcome::CannotRetire { reason });
     }
     // The ffprobe of every video this pass may land, run in parallel once,
     // just before the first file is placed, so a grab that waits or is
@@ -3709,6 +3735,14 @@ async fn import_torrent(
             failed_episodes.extend(refused);
             continue;
         }
+        // The preflight asked this for a whole pack. Once a file of the
+        // download has landed, the rest can't wait any more.
+        if imported_count + specials_imported == 0 {
+            let old_files: Vec<PathBuf> = existing_for_ep.iter().map(|(p, _)| p.clone()).collect();
+            if let Some(reason) = retire::refusal(cfg, grab, &old_files).await {
+                return Ok(ImportOutcome::CannotRetire { reason });
+            }
+        }
         let landing = if is_upgrade {
             staging_path(&dest_video)
         } else {
@@ -3799,6 +3833,12 @@ async fn import_torrent(
                 )
                 .await;
                 unstage_upgrade(&state.db, &cfg.post_processing_mode, &landing, &src).await;
+                // With nothing landed the grab waits for it, like for a bin
+                // that is down, and a try costs this one file.
+                if imported_count + specials_imported == 0 {
+                    retire::refused(grab, &e);
+                    return Ok(ImportOutcome::CannotRetire { reason: e });
+                }
                 crate::services::notifications::emit_import_failed(
                     state,
                     target_series_id,
@@ -5468,6 +5508,40 @@ async fn import_pending(
                             "file={}; it is imported once the script has ended. hash={}",
                             file.display(),
                             grab.hash
+                        ),
+                    )
+                    .await;
+                }
+            }
+            Ok(ImportOutcome::CannotRetire { reason }) => {
+                // The library's side again, so no stall: the wait ends when
+                // the old file can go. A person has to see to that, so it is
+                // told, once a day.
+                let _ = grabbed_torrents::restart_stall_clock(&state.db, grab.id).await;
+                if logger::first_in_window(
+                    &format!("{}:told", retire::key(grab)),
+                    std::time::Duration::from_secs(24 * 3600),
+                ) {
+                    logger::warn(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Import waiting for '{}': the file it replaces can't be moved out of the library",
+                            grab.torrent_name
+                        ),
+                        &format!(
+                            "{reason}; it is imported once that works. hash={}",
+                            grab.hash
+                        ),
+                    )
+                    .await;
+                    crate::services::notifications::emit_import_failed(
+                        state,
+                        grab.series_id,
+                        grab.episode_numbers.first().copied(),
+                        &grab.torrent_name,
+                        &format!(
+                            "the file it replaces can't be moved out of the library ({reason}). The import waits and is tried again until it can"
                         ),
                     )
                     .await;

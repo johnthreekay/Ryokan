@@ -111,7 +111,7 @@ A SABnzbd client has a **Remove failed downloads** box (on by default) that also
 How the recycle bin behaves:
 
 - Put the bin on the same filesystem as the media root, so the move is instant and keeps hardlinks to seeding torrents. In Docker, that means a folder under the same volume line as the media root, for example `/srv/media/recycle` next to `/srv/media/anime`. With a volume line of its own, the bin gets a full copy of every file, even on the same disk.
-- If Ryokan can't write to the path, it refuses deletes until you fix or clear it.
+- If Ryokan can't write to the path, it refuses deletes until you fix or clear it. A finished upgrade waits too, with the old file still in your library, and is imported once the bin works again. The same goes for a bin on another disk with no room for the old file. If it's the old file itself that can't be moved, such as one in a folder Ryokan can't write to, Ryokan tries again after 15 minutes, and then less often, up to every 2 hours.
 - If an episode in your library is a symlink, only the link is moved or deleted. The file it points to stays where it is, and so does its download.
 - If part of a series folder can't be deleted, such as a folder your media server made as another user, everything else still goes to the bin and Ryokan tells you what stayed. Delete the files that stayed before you restore the series folder.
 - An item that can't be deleted from the bin doesn't stop the others from being purged. The **Cleanup** task on the System page names it.

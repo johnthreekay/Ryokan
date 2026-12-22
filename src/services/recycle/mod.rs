@@ -264,6 +264,115 @@ pub async fn recycle(
     }
 }
 
+/// Why the bin could not take `paths` now, or `None`. An upgrade asks before
+/// it places its new file, which can be a copy of gigabytes, so one that
+/// waits for the bin copies nothing. `None` is no promise: [`recycle`] can
+/// still refuse. With the bin off there is nothing to ask.
+pub async fn refusal(bin_path: &str, media_root: &str, paths: &[PathBuf]) -> Option<String> {
+    let bin = PathBuf::from(bin_path.trim());
+    if bin.as_os_str().is_empty() || paths.is_empty() {
+        return None;
+    }
+    let probed = probe_writable(bin_path, media_root).await;
+    RECYCLE_UNWRITABLE.store(probed.is_err(), Ordering::Relaxed);
+    if let Err(e) = probed {
+        return Some(format!(
+            "the recycle bin {} is not writable: {e}",
+            bin.display()
+        ));
+    }
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || refusal_blocking(&bin, &paths))
+        .await
+        .unwrap_or_else(|e| Some(format!("recycle check panicked: {e}")))
+}
+
+fn refusal_blocking(bin: &Path, paths: &[PathBuf]) -> Option<String> {
+    let inside_bin = |path: &PathBuf| {
+        matches!(
+            (fs::canonicalize(bin), helpers::resolve_folder(path)),
+            (Ok(bin), Ok(path)) if path.starts_with(&bin)
+        )
+    };
+    if let Some(path) = paths.iter().find(|path| inside_bin(path)) {
+        return Some(format!(
+            "the recycle bin {} contains the library file {}",
+            bin.display(),
+            path.display()
+        ));
+    }
+    let needed = room_needed(bin, paths);
+    let free = crate::services::backup::free_bytes(bin)?;
+    (needed > free).then(|| {
+        format!(
+            "the recycle bin {} has {} free and what is replaced needs {}",
+            bin.display(),
+            human_bytes(free),
+            human_bytes(needed)
+        )
+    })
+}
+
+/// The most room the bin's disk needs while `paths` go into it one after
+/// the other. A rename needs none, and a copy to another mount the file's
+/// size. On the library's own disk that comes back when the original goes,
+/// before the next copy, so only the largest of those counts.
+fn room_needed(bin: &Path, paths: &[PathBuf]) -> u64 {
+    let (mut kept, mut largest) = (0, 0);
+    for path in paths {
+        let Some(dir) = path.parent() else { continue };
+        if same_filesystem(bin, dir) != Some(false) {
+            continue;
+        }
+        let one_disk = shares_room(bin, dir);
+        let mut comes_back = 0;
+        for file in helpers::companions(path).iter().chain([path]) {
+            let size = helpers::path_size(file);
+            if one_disk && is_only_link(file) {
+                comes_back += size;
+            } else {
+                kept += size;
+            }
+        }
+        largest = comes_back.max(largest);
+    }
+    kept + largest
+}
+
+/// Whether what is deleted in `dir` makes room in `bin`. Subvolumes of one
+/// btrfs disk, datasets of one ZFS pool and shares of one NAS disk have a
+/// device number each and report the same free size, give or take what a
+/// download writes between the two questions.
+#[cfg(unix)]
+fn shares_room(bin: &Path, dir: &Path) -> bool {
+    use crate::services::backup::free_bytes;
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| fs::metadata(path).ok().map(|m| m.dev());
+    let one_pool = || {
+        let (a, b) = free_bytes(bin).zip(free_bytes(dir))?;
+        Some(a.abs_diff(b) < 64 << 20)
+    };
+    device(bin) == device(dir) || one_pool() == Some(true)
+}
+
+#[cfg(not(unix))]
+fn shares_room(_bin: &Path, _dir: &Path) -> bool {
+    false
+}
+
+/// Whether deleting `file` frees its bytes: a download still seeding can
+/// hold them too.
+#[cfg(unix)]
+fn is_only_link(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(file).is_ok_and(|m| m.nlink() == 1)
+}
+
+#[cfg(not(unix))]
+fn is_only_link(_file: &Path) -> bool {
+    false
+}
+
 async fn log_direct_delete(db: &SqlitePool, path: &Path) {
     logger::info(
         db,

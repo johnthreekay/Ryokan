@@ -30,6 +30,7 @@ mod owed_narrowing;
 mod own_season;
 mod pack_corpus;
 mod pack_names;
+mod retire_waits;
 mod run_once;
 mod sabnzbd_failures;
 mod script_at_work;
