@@ -454,6 +454,21 @@ async fn delete_one_series_files(
         .await
         .map_err(|e| DeleteFailure::kept(format!("lookup: {e}")))?
         .ok_or_else(|| DeleteFailure::kept("Series not found".to_string()))?;
+    let scan = || {
+        crate::services::media::scan_series_folder(
+            media_root.unwrap_or_default(),
+            &tracked.folder_name,
+        )
+    };
+    // Read while all of it is there: which episode an absolute number is
+    // depends on the files beside it.
+    let before = crate::services::own_season::read_files(
+        &state.db,
+        series_id,
+        i64::from(tracked.episodes.unwrap_or(0)),
+        scan().await,
+    )
+    .await;
     let report = super::cleanup::cleanup_series_files_keeping_series(
         state,
         series_id,
@@ -473,18 +488,7 @@ async fn delete_one_series_files(
         // Tags are keyed by the series' own numbers, which a split part's
         // file names don't use, and a merged season's file is not its own.
         let still_there = if partly {
-            crate::services::own_season::read_files(
-                &state.db,
-                series_id,
-                i64::from(tracked.episodes.unwrap_or(0)),
-                crate::services::media::scan_series_folder(
-                    media_root.unwrap_or_default(),
-                    &tracked.folder_name,
-                )
-                .await,
-            )
-            .await
-            .present_episodes()
+            before.episodes_left(&scan().await)
         } else {
             Default::default()
         };

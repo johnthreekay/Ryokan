@@ -366,13 +366,13 @@ async fn scan_for_unclassified(
             // Where several files read as one episode, its row is about one
             // whose name says it is the episode, not about the `Picture
             // Drama 02` beside it.
-            let mut held: HashMap<i32, usize> = HashMap::new();
-            for ep in present.iter().flat_map(|f| f.episodes()) {
-                *held.entry(ep).or_default() += 1;
+            let mut copies: HashMap<i32, usize> = HashMap::new();
+            for ep in files.held().flat_map(|f| f.episodes()) {
+                *copies.entry(ep).or_default() += 1;
             }
-            let shared: Vec<media::EpisodeFile> = present
-                .iter()
-                .filter(|f| f.episodes().any(|ep| held[&ep] > 1))
+            let shared: Vec<media::EpisodeFile> = files
+                .held()
+                .filter(|f| f.episodes().any(|ep| copies[&ep] > 1))
                 .cloned()
                 .collect();
             let (named, doubtful) = if shared.is_empty() {
@@ -381,11 +381,11 @@ async fn scan_for_unclassified(
                 super::split_by_own_name(&state.db, row, shared).await
             };
 
-            // Another season's file is not in `present`. One that may yet
+            // Another season's file is not in `held`. One that may yet
             // turn out to be keeps a row that is there and writes none: a
             // tag row says the episode is here.
             let own_files = files.own.len();
-            for (at, file) in present.iter().enumerate() {
+            for (at, file) in files.held().enumerate() {
                 if files.is_undecided(file) {
                     report.files_undecided += 1;
                     continue;

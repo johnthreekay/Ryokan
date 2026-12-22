@@ -247,7 +247,12 @@ async fn bin_path(state: &AppState) -> Result<(String, String), Box<Response>> {
 /// re-tags the file (every episode it holds) and records a `completed`
 /// history row; a pinned row just gets its state back. Best-effort: the
 /// restore already succeeded, so failures only log.
-async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &std::path::Path) {
+async fn retag_restored_episode(
+    state: &AppState,
+    media_root: &str,
+    series_id: i64,
+    final_path: &std::path::Path,
+) {
     let name = final_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -255,7 +260,23 @@ async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &s
     let Some(span) = media::parse_episode_span(&name.to_lowercase()) else {
         return;
     };
-    let episode_number = span.first;
+    // The number is the series' own as its folder is read (`- 55` can be
+    // episode 7), the name's where the folder does not list the file.
+    let held = match crate::models::series::get_by_id(&state.db, series_id).await {
+        Ok(Some(row)) => {
+            let folder = std::path::Path::new(media_root).join(&row.folder_name);
+            let total = i64::from(row.episodes.unwrap_or(0));
+            let files = media::scan_series_folder(media_root, &row.folder_name).await;
+            crate::services::own_season::read_files(&state.db, series_id, total, files)
+                .await
+                .held()
+                .find(|f| folder.join(&f.filename) == final_path)
+                .cloned()
+        }
+        _ => None,
+    };
+    let held = held.map_or(span.episodes(), |f| f.episodes());
+    let episode_number = *held.start();
     match crate::handlers::library::crud::reclassify_on_disk_episode(
         state,
         series_id,
@@ -267,7 +288,7 @@ async fn retag_restored_episode(state: &AppState, series_id: i64, final_path: &s
         Err((axum::http::StatusCode::CONFLICT, _)) => {
             // Pinned: the tag row survived the delete with a blank state.
             // Restore the state, keep the pin.
-            let held: Vec<i32> = span.episodes().collect();
+            let held: Vec<i32> = held.collect();
             let _ = crate::models::episode_tags::mark_completed(&state.db, series_id, &held).await;
         }
         Err((_, e)) => {
@@ -300,26 +321,29 @@ async fn file_holding_its_episode(
         .ok()
         .flatten()?;
     let original = std::path::Path::new(&entry.manifest.original_path);
-    let name = original.file_name()?.to_str()?;
-    let span = media::parse_episode_span(&name.to_lowercase())?;
-    // Both read by the series' season: `S02E05` and `S01E05` are one
-    // episode of a sequel kept under season 2, but two in a first season's
-    // folder with the second merged in.
+    let folder = std::path::Path::new(media_root).join(&row.folder_name);
+    let restored = media::EpisodeFile::at(match original.strip_prefix(&folder) {
+        Ok(rel) => rel.to_str()?,
+        Err(_) => original.file_name()?.to_str()?,
+    })?;
+    // Read by the series' season, as one folder: `S02E05` and `S01E05` are
+    // one episode of a sequel kept under season 2, but two in a first
+    // season's folder with the second merged in, and which episode a `- 55`
+    // is depends on the files named like it.
     use crate::services::own_season::{OwnSeason, Owner};
-    let season = OwnSeason::load(&state.db, row.id).await;
-    let episode = |span: &media::EpisodeSpan| match season.owner_of(span) {
-        Owner::Series { first, last } => (None, first, last),
-        Owner::OtherSeason | Owner::Unclear => (span.season, span.first, span.last),
+    let mut files = media::scan_series_folder(media_root, &row.folder_name).await;
+    files.push(restored);
+    let whose = OwnSeason::load(&state.db, row.id).await.whose(&files);
+    let of = |w: &crate::services::own_season::Whose| match w.owner {
+        Owner::Series { .. } => None,
+        Owner::OtherSeason | Owner::Unclear => w.season,
     };
-    let (of, first, last) = episode(&span);
-    media::scan_series_folder(media_root, &row.folder_name)
-        .await
-        .into_iter()
-        .find(|f| {
-            let (held_of, held_first, held_last) = episode(&f.span());
-            held_of == of && held_first <= last && first <= held_last
-        })
-        .map(|f| f.filename)
+    let (this, held) = whose.split_last()?;
+    files
+        .iter()
+        .zip(held)
+        .find(|(_, w)| of(w) == of(this) && w.first <= this.last && this.first <= w.last)
+        .map(|(f, _)| f.filename.clone())
 }
 
 /// Best-effort media server rescan so a restore shows up right away.
@@ -385,7 +409,7 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
     match recycle::restore(&bin, &entry_id, &media_root).await {
         Ok(RestoreOutcome::Restored { final_path }) => {
             if let Some(series_id) = series_id {
-                retag_restored_episode(&state, series_id, &final_path).await;
+                retag_restored_episode(&state, &media_root, series_id, &final_path).await;
             }
             // A whole folder back under a series still in the library: its
             // tags went with the files, so scan it rather than wait for the

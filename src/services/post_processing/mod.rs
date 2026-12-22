@@ -688,7 +688,9 @@ fn name_is_an_extra(path: &str, anchors: &crate::services::release_title::Series
 /// 01`, `Recap 01` and `Show S2 - 01` all read as episode 1, and all of it
 /// is deleted. `None` when the name does not say it is the episode;
 /// `Some(Some(season))` when it does under a season marker other than 1
-/// outside a tag, for the caller to judge by the series' own season.
+/// outside a tag, for the caller to judge by the series' own season. The
+/// number itself is not compared with the slot: `own_season` may have read
+/// it as counted on from the earlier entries.
 fn library_name_reading(
     rel_path: &str,
     anchors: &crate::services::release_title::SeriesAnchors,
@@ -766,6 +768,14 @@ async fn split_by_own_name(
         };
         match reading {
             Some(None) => true,
+            // Counted on from the earlier entries: `own_season` has judged
+            // the marker with the number.
+            Some(Some(_))
+                if media::parse_file_path(&f.filename)
+                    .is_some_and(|name| name.first != f.episode_number) =>
+            {
+                true
+            }
             Some(Some(marked)) => {
                 season.owner(Some(*marked), f.episode_number, f.episode_last) == as_read
             }
@@ -5232,9 +5242,12 @@ async fn fail_grab_tags_not_on_disk(
         if files.is_empty() {
             continue;
         }
+        let total = i64::from(series_row.episodes.unwrap_or(0));
+        let files =
+            crate::services::own_season::read_files(&state.db, series_id, total, files).await;
         let missing: Vec<i32> = claimed
             .into_iter()
-            .filter(|ep| !files.iter().any(|f| f.holds(*ep)))
+            .filter(|ep| !files.held().any(|f| f.holds(*ep)))
             .collect();
         if missing.is_empty() {
             continue;

@@ -1120,6 +1120,31 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
+    /// `- 13` after 12 episodes can be the season's first episode counted
+    /// on or a disc release's OVA, so a replace of episode 1 leaves it.
+    #[tokio::test]
+    async fn replace_leaves_a_file_that_may_not_be_the_episode() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("Show")).unwrap();
+        std::fs::write(tmp.path().join("Show/[Disc] Show - 13.mkv"), b"x").unwrap();
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_200_002, "Show Season 2").await;
+        sqlx::query(
+            "UPDATE series SET folder_name = 'Show', episodes = 12, \
+             cumulative_prior_episodes = 12, cumulative_offset_known = 1 WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        for (episode, found) in [(1, 0), (13, 1)] {
+            let files = existing_files_for_episode(&db, root, &row, episode, 1).await;
+            assert_eq!(files.len(), found, "episode {episode}: {files:?}");
+        }
+    }
+
     fn entry(id: i64, english: &str) -> AnimeEntry {
         AnimeEntry {
             id,

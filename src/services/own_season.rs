@@ -26,6 +26,19 @@
 //! download the episode again. And it is never replaced: an import only
 //! takes the place of an own file.
 //!
+//! A sequel's files can also count on from the entries before it, as its
+//! releases do: `Kusuriya no Hitorigoto - 55` is season 3's episode 7. One
+//! name does not say which numbering it is in, so files named alike are
+//! read together ([`OwnSeason::whose`]): they
+//! count on when one of their numbers is past the series' own count and
+//! is one of its episodes counted on, and none is a number only the
+//! series' own numbering or an earlier entry has. Otherwise every file
+//! keeps its number, and so it does where a number is the next part's or
+//! an OVA's (`Hataraku Maou-sama!! 15` after 12 episodes). Where that
+//! cannot be ruled out, the file is read as its name says (shown,
+//! replaced and deleted under that number only), and the episode it may
+//! hold is not downloaded by itself ([`SeriesFiles::maybe`]).
+//!
 //! An unclear season can also be one that is not known yet. A new series'
 //! relations arrive minutes after its row, and until then nothing says it
 //! is a first season ([`SeriesFiles::undecided_episodes`]). What is
@@ -44,10 +57,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use sqlx::SqlitePool;
 
 use crate::models::{local_metadata, series};
-use crate::services::media::{EpisodeFile, EpisodeSpan};
+use crate::services::anime_relations::{self, EpisodeRange};
+use crate::services::media::EpisodeFile;
 use crate::services::numbering::Reading;
 use crate::services::post_processing::ReleaseNames;
-use crate::services::{anibridge, release_title};
+use crate::services::{anibridge, monitoring, release_title};
 
 /// A series' season as the tags of its files are read by it. The default
 /// knows nothing: a later season's tag is unclear.
@@ -78,6 +92,40 @@ pub struct OwnSeason {
     /// More will be known: the mappings or the series' relations are not
     /// in yet, and may make an unclear tag another season's.
     undecided: bool,
+    /// How many episodes the series has, 0 when nothing says: no file is
+    /// then read as counting on.
+    count: i32,
+    /// The episodes before the entry that a number outside a tag may
+    /// count on from (`Numbering::absolute_offset`).
+    offset: i32,
+    /// The numbers of later seasons that are another entry's, as
+    /// `(season, first, last)`. `None` when the mappings cannot say.
+    others: Option<Vec<(i32, i32, i32)>>,
+    /// The numbers the relation rules give to another entry, whatever the
+    /// season (`anime_relations::numbers_elsewhere`).
+    elsewhere: &'static [EpisodeRange],
+}
+
+/// Whose a file is and the episodes it holds, numbered as the series'
+/// are as far as its name can be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Whose {
+    pub owner: Owner,
+    pub season: Option<i32>,
+    pub first: i32,
+    pub last: i32,
+    /// The episodes it holds if its number counts on from the earlier
+    /// entries, where that is not certain.
+    pub maybe: Option<(i32, i32)>,
+}
+
+/// How many episodes a run of files counts on from. Not `sure`: the
+/// numbers may be something else.
+#[derive(Debug, Clone, Copy)]
+struct CountsOn {
+    offset: i32,
+    season: Option<i32>,
+    sure: bool,
 }
 
 /// Whose a file is, by its season tag.
@@ -162,6 +210,8 @@ impl OwnSeason {
             shared = true;
         }
         let numbering = row.numbering();
+        let count = monitoring::known_episode_count(db, row, None).await;
+        let offset = numbering.absolute_offset();
         let split = numbering
             .tag_season
             .filter(|tag| tag.season > 1 && numbering.reading == Reading::Absolute)
@@ -181,21 +231,22 @@ impl OwnSeason {
                 later,
                 later_part,
                 undecided: true,
+                count,
+                offset,
+                others: None,
+                elsewhere: anime_relations::numbers_elsewhere(row.anilist_id, offset),
             };
         };
         let placements: Vec<_> = placements.into_iter().filter(|p| p.season > 0).collect();
+        let alone_in = |season: i32| placements.iter().filter(|p| p.season == season).count() == 1;
         for placed in placements.iter().filter(|p| p.season > 1) {
-            let from_its_start = placed.episode_offset.unwrap_or(0) == 0
-                && placements
-                    .iter()
-                    .filter(|p| p.season == placed.season)
-                    .count()
-                    == 1;
+            let from_its_start = placed.episode_offset.unwrap_or(0) == 0 && alone_in(placed.season);
             if !(from_its_start && own.contains(&placed.season)) {
                 own.remove(&placed.season);
                 unclear.insert(placed.season);
             }
         }
+        let others = others_in(row.anilist_id, &placements, own.iter().chain(&unclear)).await;
         let mut alone = BTreeSet::new();
         if !later_part && !shared {
             for &season in &unclear {
@@ -220,10 +271,15 @@ impl OwnSeason {
             later,
             later_part,
             undecided: first.is_none(),
+            count,
+            offset,
+            others,
+            elsewhere: anime_relations::numbers_elsewhere(row.anilist_id, offset),
         }
     }
 
-    /// Whose the file is that holds `first` to `last` of `season`.
+    /// Whose a file is that holds `first` to `last` of `season`, by itself:
+    /// a folder's files are read by [`OwnSeason::whose`].
     pub fn owner(&self, season: Option<i32>, first: i32, last: i32) -> Owner {
         let as_numbered = Owner::Series { first, last };
         match season {
@@ -249,7 +305,13 @@ impl OwnSeason {
     /// [`OwnSeason::owner`]. For a folder with later seasons' tags in it:
     /// there `S01E05` is the first season's episode, unless Ryokan is
     /// known to have imported it for this series.
-    fn deletes(&self, file: &EpisodeFile, names: &ReleaseNames) -> bool {
+    ///
+    /// A number that surely counts on from the earlier entries
+    /// ([`OwnSeason::whose`]) is no first season's.
+    fn deletes(&self, file: &EpisodeFile, whose: &Whose, names: &ReleaseNames) -> bool {
+        if matches!(whose.owner, Owner::Series { .. }) && whose.first != file.episode_number {
+            return true;
+        }
         let season = season_of_name(file);
         match self.owner(season, file.episode_number, file.episode_last) {
             Owner::Series { .. } => {
@@ -267,8 +329,134 @@ impl OwnSeason {
         }
     }
 
-    pub fn owner_of(&self, span: &EpisodeSpan) -> Owner {
-        self.owner(span.season, span.first, span.last)
+    /// Whose each of a folder's files is, in their order. Files named
+    /// alike are read together, so a file that is ambiguous on its own is
+    /// read as the ones beside it are.
+    pub fn whose(&self, files: &[EpisodeFile]) -> Vec<Whose> {
+        let mut runs: HashMap<&str, Vec<&EpisodeFile>> = HashMap::new();
+        for file in files {
+            runs.entry(run_of(file)).or_default().push(file);
+        }
+        let counts_on: HashMap<&str, CountsOn> = runs
+            .into_iter()
+            .filter_map(|(run, files)| Some((run, self.counts_on(&files)?)))
+            .collect();
+        files
+            .iter()
+            .map(|file| {
+                let (first, last) = (file.episode_number, file.episode_last);
+                let mut maybe = None;
+                if let Some(run) = counts_on.get(run_of(file))
+                    && self.is_own_counted_on(run.offset, first, last)
+                {
+                    let (first, last) = (first - run.offset, last - run.offset);
+                    if run.sure {
+                        return Whose {
+                            owner: Owner::Series { first, last },
+                            season: run.season,
+                            first,
+                            last,
+                            maybe,
+                        };
+                    }
+                    maybe = Some((first, last));
+                }
+                let owner = self.owner(file.season_number, first, last);
+                let (first, last) = match owner {
+                    Owner::Series { first, last } => (first, last),
+                    Owner::OtherSeason | Owner::Unclear => (first, last),
+                };
+                Whose {
+                    owner,
+                    season: file.season_number,
+                    first,
+                    last,
+                    maybe,
+                }
+            })
+            .collect()
+    }
+
+    /// The episodes before the series that a run of files named alike
+    /// counts on from. `None` when it does not.
+    fn counts_on(&self, run: &[&EpisodeFile]) -> Option<CountsOn> {
+        if self.count <= 0 {
+            return None;
+        }
+        let past = run.iter().find(|f| f.episode_last > self.count)?;
+        // A tag counts within its season, never from the first one.
+        if past.tag_season().is_some() {
+            return None;
+        }
+        let season = marked_season(&past.filename)?.or(past.season_number);
+        self.bare_counts_on(season, run)
+            .filter(|c| c.offset > 0 && self.run_counts_on(c.offset, run))
+    }
+
+    /// Bare numbers read as counted from the first season on. Under a
+    /// later season's marker or folder that season has to be the series'
+    /// (`S2 - 13` in a first season's second part is season 2's).
+    ///
+    /// None may be another entry's: in season 2's first part `- 13` is the
+    /// second part's episode 1, whose releases need not name the season.
+    ///
+    /// Not sure of a run when nothing can tell that, or when its one
+    /// number past the count is the next one: a disc release numbers an
+    /// OVA so (`- 13` after 12 episodes), and taken for episode 1 an
+    /// upgrade of that would delete it.
+    fn bare_counts_on(&self, season: Option<i32>, run: &[&EpisodeFile]) -> Option<CountsOn> {
+        let further = run
+            .iter()
+            .any(|f| f.episode_last > self.count.saturating_add(1));
+        let later = season.filter(|s| *s != 1);
+        let is_own = |season: i32| {
+            [&self.own, &self.unclear, &self.unconfirmed]
+                .iter()
+                .any(|seasons| seasons.contains(&season))
+        };
+        if later.is_some_and(|season| !is_own(season)) {
+            return None;
+        }
+        let holds = |first: i32, last: i32| {
+            run.iter().any(|f| {
+                f.episode_last > self.count && f.episode_number <= last && f.episode_last >= first
+            })
+        };
+        // A name with no season can be in any of the series' seasons.
+        let another_part = self.others.iter().flatten().any(|(season, first, last)| {
+            later.is_none_or(|later| later == *season) && holds(*first, *last)
+        });
+        let by_a_rule = self
+            .elsewhere
+            .iter()
+            .any(|range| holds(range.start, range.end.unwrap_or(i32::MAX)));
+        if another_part || by_a_rule {
+            return None;
+        }
+        Some(CountsOn {
+            offset: self.offset,
+            season,
+            sure: self.others.is_some() && further,
+        })
+    }
+
+    /// Whether `first` to `last` are the series' episodes, counted on from
+    /// `offset`.
+    fn is_own_counted_on(&self, offset: i32, first: i32, last: i32) -> bool {
+        first > offset && last <= offset.saturating_add(self.count)
+    }
+
+    /// Whether a run's numbers count on from `offset`: one is past the
+    /// series' own count, and none is one of its first episodes, which
+    /// would be an earlier entry's.
+    fn run_counts_on(&self, offset: i32, run: &[&EpisodeFile]) -> bool {
+        let below = self.count.min(offset);
+        run.iter().any(|f| {
+            f.episode_last > self.count
+                && self.is_own_counted_on(offset, f.episode_number, f.episode_last)
+        }) && !run
+            .iter()
+            .any(|f| f.episode_number <= below && f.episode_last > 0)
     }
 
     /// A folder scan read by the series' season. With no episode count
@@ -279,16 +467,25 @@ impl OwnSeason {
             shows_all: known_total <= 0,
             ..Default::default()
         };
-        for mut file in files {
-            match self.owner(file.season_number, file.episode_number, file.episode_last) {
-                Owner::Series { first, last } => {
-                    file.episode_number = first;
-                    file.episode_last = last;
-                    read.own.push(file);
+        let whose = self.whose(&files);
+        for (mut file, whose) in files.into_iter().zip(whose) {
+            if let Some((first, last)) = whose.maybe {
+                let held = EpisodeFile {
+                    episode_number: first,
+                    episode_last: last,
+                    ..file.clone()
+                };
+                if self.undecided {
+                    read.undecided.push(held.clone());
                 }
+                read.maybe.push(held);
+            }
+            (file.episode_number, file.episode_last) = (whose.first, whose.last);
+            match whose.owner {
+                Owner::Series { .. } => read.own.push(file),
                 Owner::Unclear => {
-                    if file
-                        .season_number
+                    if whose
+                        .season
                         .is_some_and(|season| self.unconfirmed.contains(&season))
                     {
                         read.unconfirmed.push(file.clone());
@@ -321,6 +518,82 @@ async fn alone_in_season(
         alone = true;
     }
     alone
+}
+
+/// A file's path up to its episode number: the files named alike share
+/// it. The whole path when the number is not found as the name writes it.
+fn run_of(file: &EpisodeFile) -> &str {
+    let path = file.filename.as_str();
+    let bytes = path.as_bytes();
+    let start = path.rfind('/').map_or(0, |slash| slash + 1);
+    let mut at = start;
+    while at < bytes.len() {
+        let digits = bytes[at..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        // `E12`, `Ep12` and `1x12`, but not the `1` of `S1`.
+        let opens = at == start
+            || !bytes[at - 1].is_ascii_alphanumeric()
+            || matches!(bytes[at - 1].to_ascii_lowercase(), b'e' | b'p' | b'x');
+        if digits > 0 && opens && path[at..at + digits].parse() == Ok(file.episode_number) {
+            return &path[..at];
+        }
+        at += digits.max(1);
+    }
+    path
+}
+
+/// The season a file's own name gives outside a tag (`S2 - 13`):
+/// `Some(None)` when it gives none, `None` when it gives several.
+fn marked_season(path: &str) -> Option<Option<i32>> {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let seasons = release_title::parse(base).seasons;
+    match seasons.numbers.as_slice() {
+        _ if seasons.hint_only => Some(None),
+        [] => Some(None),
+        [season] => Some(Some(*season)),
+        _ => None,
+    }
+}
+
+/// The numbers of `seasons` the mappings give to an entry other than
+/// `anilist_id`. `None` when they do not know the show, or name another
+/// entry in one of the seasons and not where it is there.
+async fn others_in(
+    anilist_id: i64,
+    placements: &[anibridge::TvdbPlacement],
+    seasons: impl Iterator<Item = &i32>,
+) -> Option<Vec<(i32, i32, i32)>> {
+    let tmdb = anibridge::lookup_tmdb_by_anilist(anilist_id).await;
+    let tvdb = placements.first().map(|p| p.tvdb_id);
+    if tmdb.is_none() && tvdb.is_none() {
+        return None;
+    }
+    let mut others = Vec::new();
+    for &season in seasons {
+        if let Some(tmdb) = tmdb {
+            for span in anibridge::tmdb_episode_spans(tmdb, season).await {
+                if span.anilist_id != anilist_id {
+                    others.push((season, span.tmdb_start, span.tmdb_end));
+                }
+            }
+        }
+        // TMDB can keep in one season what TVDB splits.
+        let Some(tvdb) = tvdb else { continue };
+        for other in anibridge::lookup_by_tvdb(tvdb, Some(season)).await {
+            let Some(id) = other.anilist_id.filter(|id| *id != anilist_id) else {
+                continue;
+            };
+            for placed in anibridge::tvdb_placements(id).await {
+                if (placed.tvdb_id, placed.season) == (tvdb, season) {
+                    let first = placed.episode_offset?.saturating_add(1);
+                    others.push((season, first, placed.last.unwrap_or(i32::MAX)));
+                }
+            }
+        }
+    }
+    Some(others)
 }
 
 /// Whether another library series is stored under the same TVDB season:
@@ -376,9 +649,14 @@ pub struct SeriesFiles {
     /// The unclear files that are the series' own by its names or stored
     /// ids, read while the mappings were not loaded: shown as before.
     unconfirmed: Vec<EpisodeFile>,
-    /// The other unclear files, while more is still to come that could say
-    /// whose they are.
+    /// The other unclear files, and copies as in `maybe`, while more is
+    /// still to come that could say whose they are or what they hold.
     undecided: Vec<EpisodeFile>,
+    /// Copies of the files whose number may count on from the earlier
+    /// entries, under the episode they would then hold. The file itself is
+    /// above under the number in its name, and only the readers that keep
+    /// an episode from being downloaded take these for it.
+    maybe: Vec<EpisodeFile>,
     shows_all: bool,
 }
 
@@ -397,25 +675,41 @@ impl SeriesFiles {
         episodes(self.shown())
     }
 
+    /// The series' files as they are named, the own ones first: what a
+    /// person's delete, the tags and the bookkeeping of an import go by.
+    pub fn held(&self) -> impl Iterator<Item = &EpisodeFile> {
+        self.own.iter().chain(&self.unclear)
+    }
+
     /// Every file that keeps an episode from being downloaded by itself,
     /// the own ones first.
     pub fn present(&self) -> Vec<EpisodeFile> {
-        self.own.iter().chain(&self.unclear).cloned().collect()
+        self.held().chain(&self.maybe).cloned().collect()
     }
 
     /// The episodes nothing automatic takes for missing: monitoring,
     /// Wanted, the searches, RSS.
     pub fn present_episodes(&self) -> HashSet<i32> {
-        episodes(self.own.iter().chain(&self.unclear))
+        episodes(self.held().chain(&self.maybe))
     }
 
-    /// The episodes only an unclear file holds. Nothing automatic takes a
+    /// The episodes of the files that are still in `left`, a later scan.
+    /// Each is the one its file was read as here, beside all the others:
+    /// what is left of a run may no longer say.
+    pub fn episodes_left(&self, left: &[EpisodeFile]) -> HashSet<i32> {
+        episodes(
+            self.held()
+                .filter(|file| left.iter().any(|f| f.filename == file.filename)),
+        )
+    }
+
+    /// The episodes only an unclear file holds, or may hold. Nothing automatic takes a
     /// release for one: the import would leave the file where it is, and
     /// the release would be an extra copy of it, again for each better
     /// one.
     pub fn unclear_episodes(&self) -> HashSet<i32> {
         let own = episodes(self.own.iter());
-        episodes(self.unclear.iter())
+        episodes(self.unclear.iter().chain(&self.maybe))
             .difference(&own)
             .copied()
             .collect()
@@ -451,15 +745,18 @@ fn episodes<'a>(files: impl Iterator<Item = &'a EpisodeFile>) -> HashSet<i32> {
 }
 
 /// A series' folder scan, read by its season. What the season is only
-/// matters, and is only looked up, when a file is tagged with a later one.
+/// matters, and is only looked up, when a file is tagged with a later one
+/// or numbered past the series' last episode.
 pub async fn read_files(
     db: &SqlitePool,
     series_id: i64,
     known_total: i64,
     files: Vec<EpisodeFile>,
 ) -> SeriesFiles {
-    let tagged_later = files.iter().any(|f| f.season_number.is_some_and(|s| s > 1));
-    let season = if tagged_later {
+    let needs_season = files
+        .iter()
+        .any(|f| f.season_number.is_some_and(|s| s > 1) || i64::from(f.episode_last) > known_total);
+    let season = if needs_season {
         OwnSeason::load(db, series_id).await
     } else {
         OwnSeason::default()
@@ -502,10 +799,17 @@ pub async fn files_to_delete(
     }
     let season = OwnSeason::load(db, series_id).await;
     let names = ReleaseNames::load(db, series_id).await;
-    let (go, stay): (Vec<_>, Vec<_>) = files
-        .into_iter()
-        .partition(|file| season.deletes(file, &names));
-    (go, stay.len())
+    let whose = season.whose(&files);
+    let mut go = Vec::new();
+    let mut stay = 0;
+    for (file, whose) in files.into_iter().zip(&whose) {
+        if season.deletes(&file, whose, &names) {
+            go.push(file);
+        } else {
+            stay += 1;
+        }
+    }
+    (go, stay)
 }
 
 /// [`read_files`] for a batch scan (`media::scan_series_folders_batch`),
@@ -666,6 +970,7 @@ mod tests {
                 tvdb_id: 910,
                 season,
                 episode_offset: Some(offset),
+                last: Some(offset + 12),
             }])
         };
         let read = |id: i64, placements| {
@@ -871,5 +1176,371 @@ mod tests {
 
         anibridge::clear_cache_for_tests().await;
         assert_eq!(deleted(&db, id, &folder).await, ["1x1"]);
+    }
+
+    /// The scan of a folder holding `names`.
+    fn named(names: &[&str]) -> Vec<EpisodeFile> {
+        names
+            .iter()
+            .map(|name| EpisodeFile::at(name).unwrap_or_else(|| panic!("{name}")))
+            .collect()
+    }
+
+    /// The episode each own file of `names` is read as, then the ones the
+    /// other files only keep from being downloaded.
+    async fn read_names(db: &SqlitePool, id: i64, names: &[&str]) -> (Vec<i32>, Vec<i32>) {
+        let read = read_files(db, id, 12, named(names)).await;
+        let numbers = |files: &[EpisodeFile]| files.iter().map(|f| f.episode_number).collect();
+        let present = read.present();
+        (numbers(&read.own), numbers(&present[read.own.len()..]))
+    }
+
+    /// `name` with each number of `episodes` for its `{}`.
+    fn numbered(name: &str, episodes: std::ops::RangeInclusive<i32>) -> Vec<String> {
+        episodes
+            .map(|n| name.replace("{}", &format!("{n:02}")))
+            .collect()
+    }
+
+    /// The Apothecary Diaries season 3 (12 episodes after 48), with the
+    /// published mappings' TMDB rows for the show.
+    async fn apothecary(db: &SqlitePool) -> i64 {
+        anibridge::seed_tmdb_episode_spans_for_tests(&[
+            (220542, 1, 1, 24, 161645, 1),
+            (220542, 1, 25, 48, 176301, 1),
+            (220542, 1, 49, i32::MAX, 195516, 1),
+        ])
+        .await;
+        let id = seed_series(db, 195_516, "Kusuriya no Hitorigoto 3rd Season").await;
+        set(
+            db,
+            id,
+            "episodes = 12, cumulative_prior_episodes = 48, cumulative_offset_known = 1, \
+             cumulative_offset_source = 'rule'",
+        )
+        .await;
+        id
+    }
+
+    const ASW: [&str; 5] = [
+        "[ASW] Kusuriya no Hitorigoto - 55 [1080p HEVC x265 10Bit][AAC].mkv",
+        "[ASW] Kusuriya no Hitorigoto - 56 [1080p HEVC x265 10Bit][AAC].mkv",
+        "[ASW] Kusuriya no Hitorigoto - 58 [1080p HEVC x265 10Bit][AAC].mkv",
+        "[ASW] Kusuriya no Hitorigoto - 59 [1080p HEVC x265 10Bit][AAC].mkv",
+        "[ASW] Kusuriya no Hitorigoto - 60 [1080p HEVC x265 10Bit][AAC].mkv",
+    ];
+
+    #[tokio::test]
+    async fn a_later_season_s_absolute_numbers_are_its_episodes() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = apothecary(&db).await;
+        let weekly = (vec![7, 8, 10, 11, 12], vec![]);
+        assert_eq!(read_names(&db, id, &ASW).await, weekly);
+        // The same files under the season's folder, or with its marker.
+        for (from, to) in [
+            ("[ASW]", "Season 03/[ASW]"),
+            ("[ASW]", "Season 01/[ASW]"),
+            ("Hitorigoto -", "Hitorigoto S3 -"),
+        ] {
+            let names: Vec<String> = ASW.iter().map(|n| n.replace(from, to)).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            assert_eq!(read_names(&db, id, &names).await, weekly, "{to}");
+        }
+        // Beside what Ryokan imported under its own name, and beside a
+        // group that numbers the season from 1.
+        let mixed = [
+            ASW[0],
+            "Season 01/Kusuriya no Hitorigoto 3rd Season - S01E03 - Title.mkv",
+            "[Group] Kusuriya no Hitorigoto S3 - 05 [1080p].mkv",
+        ];
+        assert_eq!(read_names(&db, id, &mixed).await, (vec![7, 3, 5], vec![]));
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    #[tokio::test]
+    async fn numbers_that_may_not_count_on_are_left_alone() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = apothecary(&db).await;
+        // The whole show in one folder: the first seasons' numbers read as
+        // this one's too, and one naming is one numbering.
+        let whole_show = [
+            "[Group] Kusuriya no Hitorigoto - 07 [1080p].mkv",
+            "[Group] Kusuriya no Hitorigoto - 55 [1080p].mkv",
+        ];
+        assert_eq!(
+            read_names(&db, id, &whole_show).await,
+            (vec![7, 55], vec![])
+        );
+        // Earlier and later than the season's own.
+        let around = [
+            "[Group] Kusuriya no Hitorigoto - 48 [1080p].mkv",
+            "[Group] Kusuriya no Hitorigoto - 61 [1080p].mkv",
+        ];
+        assert_eq!(read_names(&db, id, &around).await, (vec![48, 61], vec![]));
+        // Another season's marker, and a tag, which counts in its season.
+        let marked = ["[Group] Kusuriya no Hitorigoto S2 - 55 [1080p].mkv"];
+        assert_eq!(read_names(&db, id, &marked).await, (vec![55], vec![]));
+        let tagged = ["Kusuriya no Hitorigoto - S01E55 [1080p].mkv"];
+        assert_eq!(read_names(&db, id, &tagged).await, (vec![55], vec![]));
+        // The user says releases number it from 1.
+        set(&db, id, "episode_numbering = 'anilist'").await;
+        assert_eq!(
+            read_names(&db, id, &ASW).await,
+            (vec![55, 56, 58, 59, 60], vec![])
+        );
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// In a folder with the second season's tags beside them, the third
+    /// season's absolute numbers go with it when it is deleted, and an
+    /// earlier season's do not.
+    #[tokio::test]
+    async fn a_delete_takes_the_season_s_absolute_numbers() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = apothecary(&db).await;
+        let folder = |own: &str| {
+            named(&[
+                own,
+                "[Group] Kusuriya no Hitorigoto - 07 [720p].mkv",
+                "Season 02/Kusuriya no Hitorigoto - S02E07.mkv",
+            ])
+        };
+        let (go, stay) = files_to_delete(&db, id, folder(ASW[0])).await;
+        assert_eq!(go.len(), 1);
+        assert_eq!(go[0].filename, ASW[0]);
+        assert_eq!(stay, 2);
+        // The one number after the last episode may be an OVA's.
+        let ova = "[Disc] Kusuriya no Hitorigoto - 13.mkv";
+        assert!(files_to_delete(&db, id, folder(ova)).await.0.is_empty());
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// `- 13` to `- 24` are season 2's episodes. When a delete leaves only
+    /// `- 13`, which alone could be an extra after 12 episodes, it is still
+    /// the file of episode 1. One that never was sure is of no episode the
+    /// series has.
+    #[tokio::test]
+    async fn a_file_a_delete_left_is_still_the_episode_it_was() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_100_095, "Show Season 2").await;
+        set(
+            &db,
+            id,
+            "episodes = 12, cumulative_prior_episodes = 12, cumulative_offset_known = 1",
+        )
+        .await;
+        anibridge::seed_tmdb_episode_spans_for_tests(&[(9, 2, 1, 12, 7_100_095, 1)]).await;
+        let run = numbered("Season 2/[Group] Show - {}.mkv", 13..=24);
+        let run: Vec<&str> = run.iter().map(String::as_str).collect();
+        let left = named(&run[..1]);
+
+        let before = read_files(&db, id, 12, named(&run)).await;
+        assert_eq!(before.episodes_left(&named(&run)), (1..=12).collect());
+        assert_eq!(before.episodes_left(&left), HashSet::from([1]));
+
+        let alone = read_files(&db, id, 12, left.clone()).await;
+        assert_eq!(alone.episodes_left(&left), HashSet::from([13]));
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// Season 2's first part, 12 episodes after a 12-episode season 1:
+    /// `S2 - 14` is the second part's episode 2, not this one's.
+    #[tokio::test]
+    async fn a_later_part_s_numbers_are_not_the_first_part_s() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_100_091, "Show Season 2").await;
+        set(
+            &db,
+            id,
+            "episodes = 12, cumulative_prior_episodes = 12, cumulative_offset_known = 1",
+        )
+        .await;
+        let names = ["[Group] Show S2 - 14.mkv", "Season 2/[Group] Show - 15.mkv"];
+        // The second part's releases need not name the season.
+        let bare = ["[Group] Show - 14.mkv", "[Group] Show - 15.mkv"];
+        let spans = [(9, 2, 1, 12, 7_100_091, 1), (9, 2, 13, 24, 7_100_092, 1)];
+        anibridge::seed_tmdb_episode_spans_for_tests(&spans).await;
+        assert_eq!(read_names(&db, id, &names).await, (vec![14, 15], vec![]));
+        assert_eq!(read_names(&db, id, &bare).await, (vec![14, 15], vec![]));
+        // Split on TVDB only.
+        let placed = [(7_100_091, 8, 2, Some(0)), (7_100_092, 8, 2, Some(12))];
+        anibridge::seed_tvdb_placements_for_tests(&placed).await;
+        assert_eq!(read_names(&db, id, &names).await, (vec![14, 15], vec![]));
+        assert_eq!(read_names(&db, id, &bare).await, (vec![14, 15], vec![]));
+        // A second part the mappings do not say the place of: nothing is
+        // certain.
+        let unplaced = [placed[0], (7_100_092, 8, 2, None)];
+        anibridge::seed_tvdb_placements_for_tests(&unplaced).await;
+        assert_eq!(read_names(&db, id, &bare).await, (vec![14, 15], vec![2, 3]));
+        // A season of 12: the numbers can only count on.
+        anibridge::seed_tvdb_placements_for_tests(&placed[..1]).await;
+        assert_eq!(read_names(&db, id, &names).await, (vec![2, 3], vec![]));
+        assert_eq!(read_names(&db, id, &bare).await, (vec![2, 3], vec![]));
+        anibridge::seed_tmdb_episode_spans_for_tests(&spans[..1]).await;
+        assert_eq!(read_names(&db, id, &names).await, (vec![2, 3], vec![]));
+        // A disc release's OVA has the number after the last episode's:
+        // read as named, and episode 1 is not downloaded beside it. The
+        // one after that settles it.
+        let ova = "[Disc] Show - 13.mkv";
+        assert_eq!(read_names(&db, id, &[ova]).await, (vec![13], vec![1]));
+        assert_eq!(
+            read_names(&db, id, &[ova, "[Disc] Show - 14.mkv"]).await,
+            (vec![1, 2], vec![])
+        );
+        // The same for numbers there is nothing to check with. The page
+        // keeps the files under the numbers they have.
+        anibridge::clear_cache_for_tests().await;
+        for names in [names, bare] {
+            assert_eq!(
+                read_names(&db, id, &names).await,
+                (vec![14, 15], vec![2, 3])
+            );
+            let read = read_files(&db, id, 12, named(&names)).await;
+            assert_eq!(read.shown_episodes(), HashSet::from([14, 15]));
+            assert_eq!(read.unclear_episodes(), HashSet::from([2, 3]));
+            assert_eq!(read.held().count(), 2);
+        }
+    }
+
+    /// Shows whose next part is another entry in the same TVDB season, as
+    /// the published mappings and relation rules have them.
+    #[tokio::test]
+    async fn the_next_part_s_unmarked_numbers_are_not_the_season_s() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let read = async |anilist_id: i64, title: &str, (count, offset), names: Vec<String>| {
+            let id = seed_series(&db, anilist_id, title).await;
+            set(
+                &db,
+                id,
+                &format!(
+                    "episodes = {count}, cumulative_prior_episodes = {offset}, \
+                     cumulative_offset_known = 1, cumulative_offset_source = 'walk'"
+                ),
+            )
+            .await;
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let read = read_names(&db, id, &names).await;
+            series::remove(&db, id).await.unwrap();
+            read
+        };
+        let as_named = |episodes| (Vec::from_iter(episodes), vec![]);
+
+        let maou = (130_592, "Hataraku Maou-sama!!", (12, 13));
+        let chihiro = numbered(
+            "[Chihiro] Hataraku Maou-sama!! {} [1080p Hi10P AAC].mkv",
+            13..=24,
+        );
+        let jojo = (
+            20_474,
+            "JoJo no Kimyou na Bouken: Stardust Crusaders",
+            (24, 26),
+        );
+        let egypt = numbered(
+            "[Group] Stardust Crusaders Egypt Arc - {} [720p].mkv",
+            25..=48,
+        );
+        // By the mappings, and by the rules alone while those are not in.
+        for loaded in [true, false] {
+            if loaded {
+                anibridge::seed_tvdb_ranges_for_tests(&[
+                    (130_592, 267_441, 2, 1, 12),
+                    (155_168, 267_441, 2, 13, 24),
+                    (20_474, 262_954, 2, 1, 24),
+                    (20_799, 262_954, 2, 25, 48),
+                ])
+                .await;
+            } else {
+                anibridge::clear_cache_for_tests().await;
+            }
+            assert_eq!(
+                read(maou.0, maou.1, maou.2, chihiro.clone()).await,
+                as_named(13..=24)
+            );
+            assert_eq!(
+                read(jojo.0, jojo.1, jojo.2, egypt.clone()).await,
+                as_named(25..=48)
+            );
+        }
+
+        // Re:Zero's second season: its second part ends at 25 there, and
+        // the first part's own absolute numbers start after that.
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (108_632, 305_089, 2, 1, 13),
+            (119_661, 305_089, 2, 14, 25),
+        ])
+        .await;
+        let title = "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season";
+        let names = numbered(
+            "[Group] Re Zero kara Hajimeru Isekai Seikatsu - {} [1080p].mkv",
+            26..=38,
+        );
+        assert_eq!(
+            read(108_632, title, (13, 25), names).await,
+            (Vec::from_iter(1..=13), vec![])
+        );
+
+        // Extras numbered on from the last episode.
+        anibridge::seed_tvdb_ranges_for_tests(&[(20_448, 173_271, 2, 1, 13)]).await;
+        let extras = numbered(
+            "[Group] Seitokai Yakuindomo Bleep - {} (BD 1080p).mkv",
+            14..=22,
+        );
+        assert_eq!(
+            read(20_448, "Seitokai Yakuindomo Season 2", (13, 13), extras).await,
+            as_named(14..=22)
+        );
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// A season's folder over absolute numbers in the first seconds after a
+    /// start: on the page and on disk, not replaced until the mappings bear
+    /// the season out.
+    #[tokio::test]
+    async fn until_the_mappings_load_a_season_folder_s_numbers_are_unconfirmed() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = apothecary(&db).await;
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let read = OwnSeason::of_placed(&db, &row, None).await.read(
+            named(&[
+                "Season 03/[ASW] Kusuriya no Hitorigoto - 55 [1080p HEVC x265 10Bit][AAC].mkv",
+            ]),
+            12,
+        );
+        assert!(read.own.is_empty());
+        assert_eq!(read.shown_episodes(), HashSet::from([55]));
+        assert_eq!(read.present_episodes(), HashSet::from([7, 55]));
+        // With no folder either: what is written down for episode 7 is
+        // decided again once the mappings are in.
+        let read = OwnSeason::of_placed(&db, &row, None)
+            .await
+            .read(named(&ASW), 12);
+        assert_eq!(read.undecided_episodes(), HashSet::from([7, 8, 10, 11, 12]));
+        assert!(read.held().all(|file| read.is_undecided(file)));
+        let read = read_files(&db, id, 12, named(&ASW)).await;
+        assert!(read.undecided_episodes().is_empty());
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    #[test]
+    fn files_named_alike_share_a_run() {
+        for (name, run) in [
+            ("[G] Show - 55 [1080p].mkv", "[G] Show - "),
+            ("Season 01/Show S01E12.mkv", "Season 01/Show S01E"),
+            ("[G] Show S1 - 01 [1080p].mkv", "[G] Show S1 - "),
+            ("S01E13-Its too Late [C4F8F006].mkv", "S01E"),
+            (
+                "[Trix] 86 (Eighty-Six) S01E12.mkv",
+                "[Trix] 86 (Eighty-Six) S01E",
+            ),
+        ] {
+            assert_eq!(run_of(&EpisodeFile::at(name).unwrap()), run, "{name}");
+        }
     }
 }

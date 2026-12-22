@@ -10,9 +10,11 @@
 //! (`episode_numbering`). [`Numbering`] resolves the three into the one
 //! rule every reader of a release title or download file name applies.
 //!
-//! Library files are never read through it: Ryokan names them in the
+//! Library files are not read through it. Ryokan names them in the
 //! series' own numbering (`naming::validate` parses every template back),
-//! so the scanner and the import's on-disk lookups stay relative.
+//! and a folder it did not name can hold either, which only the files
+//! together can say: `services::own_season` reads those, from the same
+//! offset.
 
 use std::collections::HashSet;
 

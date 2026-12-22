@@ -215,13 +215,15 @@ struct MappingCache {
 
 /// Where an AniList entry sits on TVDB: show, season, and the offset
 /// from the entry's episode numbers to the season's (`episode_offset`
-/// 1: AniList episode 1 is `s06e02`). The offset is `None` when the
-/// mappings name the season without a usable episode range.
+/// 1: AniList episode 1 is `s06e02`). `last` is the last of the season's
+/// episodes it holds, `None` when the mappings don't know its end. Both are
+/// `None` when they name the season without a usable episode range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TvdbPlacement {
     pub tvdb_id: i64,
     pub season: i32,
     pub episode_offset: Option<i32>,
+    pub last: Option<i32>,
 }
 
 /// Record `tvdb` for `id`, keeping the first one seen unless that one
@@ -946,27 +948,55 @@ pub static TEST_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 
 /// Test-only: replace the cache with TVDB placements, each `(anilist_id,
 /// tvdb_id, season, episode_offset)`, the TVDB id table that agrees with
-/// them, and nothing else.
+/// them, and nothing else. Where they end is not known.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_tvdb_placements_for_tests(placements: &[(i64, i64, i32, Option<i32>)]) {
+    seed_placements(placements.iter().map(|&(id, tvdb_id, season, offset)| {
+        let placement = TvdbPlacement {
+            tvdb_id,
+            season,
+            episode_offset: offset,
+            last: None,
+        };
+        (id, placement)
+    }))
+    .await;
+}
+
+/// The same for entries that hold all of `first..=last` of the season,
+/// each `(anilist_id, tvdb_id, season, first, last)`.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn seed_tvdb_ranges_for_tests(ranges: &[(i64, i64, i32, i32, i32)]) {
+    seed_placements(ranges.iter().map(|&(id, tvdb_id, season, first, last)| {
+        let placement = TvdbPlacement {
+            tvdb_id,
+            season,
+            episode_offset: Some(first - 1),
+            last: Some(last),
+        };
+        (id, placement)
+    }))
+    .await;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn seed_placements(placements: impl Iterator<Item = (i64, TvdbPlacement)>) {
     let mut anilist_tvdb_placements: HashMap<i64, Vec<TvdbPlacement>> = HashMap::new();
     let mut tvdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>> = HashMap::new();
-    for &(anilist_id, tvdb_id, season, episode_offset) in placements {
-        anilist_tvdb_placements
-            .entry(anilist_id)
-            .or_default()
-            .push(TvdbPlacement {
-                tvdb_id,
-                season,
-                episode_offset,
-            });
-        let entries = tvdb_to_anime.entry((tvdb_id, season)).or_default();
+    for (anilist_id, placement) in placements {
+        let entries = tvdb_to_anime
+            .entry((placement.tvdb_id, placement.season))
+            .or_default();
         if !entries.iter().any(|e| e.anilist_id == Some(anilist_id)) {
             entries.push(AnimeIds {
                 anilist_id: Some(anilist_id),
                 mal_id: None,
             });
         }
+        anilist_tvdb_placements
+            .entry(anilist_id)
+            .or_default()
+            .push(placement);
     }
     let data = MappingCache {
         tmdb_to_anime: HashMap::new(),
@@ -1524,10 +1554,17 @@ impl CacheBuilder {
                 tvdb_id,
                 season,
                 episode_offset: Some(span.tmdb_start - span.anilist_start),
+                last: (!span.is_open()).then_some(span.tmdb_end),
             };
             let list = anilist_tvdb_placements.entry(span.anilist_id).or_default();
-            if !list.contains(&placement) {
-                list.push(placement);
+            // One placement an offset: the sources can differ in how far
+            // they say it goes.
+            match list.iter_mut().find(|p| {
+                (p.tvdb_id, p.season, p.episode_offset)
+                    == (tvdb_id, season, placement.episode_offset)
+            }) {
+                Some(known) => known.last = known.last.zip(placement.last).map(|(a, b)| a.max(b)),
+                None => list.push(placement),
             }
         }
 
@@ -1717,6 +1754,7 @@ impl CacheBuilder {
                         tvdb_id,
                         season,
                         episode_offset: None,
+                        last: None,
                     });
                 }
             }
@@ -1925,6 +1963,7 @@ mod tests {
                 tvdb_id: 70,
                 season: 2,
                 episode_offset: Some(0),
+                last: Some(12),
             }],
         );
         for expected in [false, true] {
@@ -3127,6 +3166,25 @@ mod episode_span_tests {
         assert_eq!(cache.anidb_to_anilist.get(&102), None);
     }
 
+    /// Two sources that place an entry at the same episode are one
+    /// placement, to the last episode either gives it.
+    #[test]
+    fn a_placement_two_sources_give_is_one() {
+        let cache = build_cache(&json!({
+            "anilist:7": {"tvdb_show:70:s2": {"1-10": "13-22"}},
+            "mal:8": {"anilist:7": {"1-12": "1-12"}, "tvdb_show:70:s2": {"1-12": "13-24"}}
+        }));
+        assert_eq!(
+            cache.anilist_tvdb_placements[&7],
+            [TvdbPlacement {
+                tvdb_id: 70,
+                season: 2,
+                episode_offset: Some(12),
+                last: Some(24),
+            }]
+        );
+    }
+
     #[test]
     fn tvdb_placements_carry_each_entrys_episode_offset() {
         // The real shapes: Steel Ball Run's second entry is s06e02-e12, an
@@ -3165,7 +3223,8 @@ mod episode_span_tests {
             [TvdbPlacement {
                 tvdb_id: 262954,
                 season: 6,
-                episode_offset: Some(1)
+                episode_offset: Some(1),
+                last: Some(12)
             }]
         );
         assert_eq!(
@@ -3173,7 +3232,8 @@ mod episode_span_tests {
             [TvdbPlacement {
                 tvdb_id: 81797,
                 season: 2,
-                episode_offset: Some(-61)
+                episode_offset: Some(-61),
+                last: Some(16)
             }]
         );
         assert_eq!(
@@ -3181,16 +3241,18 @@ mod episode_span_tests {
             [TvdbPlacement {
                 tvdb_id: 267440,
                 season: 0,
-                episode_offset: None
+                episode_offset: None,
+                last: None
             }]
         );
-        let placed = |season| TvdbPlacement {
+        let placed = |season, last| TvdbPlacement {
             tvdb_id: 377543,
             season,
             episode_offset: Some(0),
+            last: Some(last),
         };
-        assert_eq!(placements(113415), [placed(1)]);
-        assert_eq!(placements(145064), [placed(2)]);
+        assert_eq!(placements(113415), [placed(1, 24)]);
+        assert_eq!(placements(145064), [placed(2, 23)]);
     }
 
     /// An entry whose last episode the mappings don't know yet has open
@@ -3212,6 +3274,7 @@ mod episode_span_tests {
             tvdb_id,
             season,
             episode_offset: Some(offset),
+            last: None,
         };
         assert_eq!(
             cache.anilist_tvdb_placements.get(&185874),

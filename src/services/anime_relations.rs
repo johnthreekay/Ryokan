@@ -225,12 +225,20 @@ impl Offset {
 pub struct Index {
     by_anilist: HashMap<i64, Vec<Offset>>,
     by_mal: HashMap<i64, Vec<Offset>>,
+    /// AniList id to the numbers its releases go on with that are another
+    /// entry's: the next part's, or an OVA's.
+    elsewhere: HashMap<i64, Vec<EpisodeRange>>,
 }
 
 impl Index {
     pub fn build(rules: &[Rule]) -> Index {
         let mut index = Index::default();
         for rule in rules {
+            if let Some(al) = rule.src.anilist
+                && rule.dst.anilist != Some(al)
+            {
+                index.elsewhere.entry(al).or_default().push(rule.src_range);
+            }
             if rule.dst_range.start != 1 {
                 continue;
             }
@@ -280,6 +288,19 @@ impl Index {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// The numbers under an entry's name that the rules give to another
+    /// entry (`Hataraku Maou-sama!! 13` is the next part's episode 1).
+    /// None when a rule gives the entry itself `offset`: its own absolute
+    /// numbers may lie in another rule's range (Attack on Titan's Final
+    /// Season is `60-75`, and a rule sends its `17-75` to Part 2).
+    pub fn elsewhere(&self, anilist_id: i64, offset: i32) -> &[EpisodeRange] {
+        let own = self.by_anilist.get(&anilist_id);
+        if own.is_some_and(|own| own.iter().any(|rule| rule.episodes == offset)) {
+            return &[];
+        }
+        self.elsewhere.get(&anilist_id).map_or(&[], Vec::as_slice)
+    }
+
     pub fn len(&self) -> usize {
         self.by_anilist.len().max(self.by_mal.len())
     }
@@ -302,6 +323,11 @@ pub fn offset_for(anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
 /// Ketsu` counts on from Shou by 24 episodes).
 pub fn offsets_for(anilist_id: i64, mal_id: Option<i64>) -> &'static [Offset] {
     INDEX.lookup_all(anilist_id, mal_id)
+}
+
+/// [`Index::elsewhere`] of the compiled-in rules.
+pub fn numbers_elsewhere(anilist_id: i64, offset: i32) -> &'static [EpisodeRange] {
+    INDEX.elsewhere(anilist_id, offset)
 }
 
 /// [`offset_for`], less a rule that describes another entry than AniList's
@@ -511,6 +537,20 @@ mod tests {
 
     fn rule(line: &str) -> Rule {
         parse_rule(line).unwrap_or_else(|| panic!("rule should parse: {line}"))
+    }
+
+    #[test]
+    fn numbers_a_rule_gives_another_entry() {
+        let range = |start, end| EpisodeRange {
+            start,
+            end: Some(end),
+        };
+        // A second part, and OVAs a disc release numbers on.
+        assert_eq!(numbers_elsewhere(130_592, 13), [range(13, 24)]);
+        assert_eq!(numbers_elsewhere(20_448, 13), [range(14, 19)]);
+        // `60-75` is a rule's own answer for the Final Season.
+        assert!(numbers_elsewhere(110_277, 59).is_empty());
+        assert!(numbers_elsewhere(195_516, 48).is_empty());
     }
 
     #[test]

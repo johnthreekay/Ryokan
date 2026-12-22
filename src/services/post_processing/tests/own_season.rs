@@ -181,3 +181,88 @@ async fn an_automatic_upgrade_leaves_a_file_in_another_seasons_folder() {
         "an automatic upgrade of the first season's episode 5 deleted Season 2's"
     );
 }
+
+/// A new episode 2 of a 12-episode season after 13, in a folder that also
+/// holds the next part's files under a name with no season. `15` is the
+/// next part's episode 3: only `S2 - 02` gives way, whether a person or
+/// Ryokan picked the release. The same where nothing says whose `15` is.
+#[tokio::test]
+async fn an_import_leaves_the_next_part_s_unmarked_files() {
+    use crate::services::anibridge;
+    // No metadata provider is reachable from here.
+    for var in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(var, "http://127.0.0.1:9") };
+    }
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    // The last id is in no mapping and no rule.
+    for (hash, anilist_id, mapped, automatic) in [
+        ("nextpartpicked", 130_592, true, false),
+        ("nextpartauto", 130_592, true, true),
+        ("nextpartunmapped", 7_100_095, false, true),
+    ] {
+        if mapped {
+            anibridge::seed_tvdb_ranges_for_tests(&[
+                (130_592, 267_441, 2, 1, 12),
+                (155_168, 267_441, 2, 13, 24),
+            ])
+            .await;
+        } else {
+            anibridge::clear_cache_for_tests().await;
+        }
+        let title = "[New] Hataraku Maou-sama!! - 02 (BD 1080p)";
+        let files = ["[New] Hataraku Maou-sama!! - 02 (BD 1080p).mkv"];
+        let fx = seed_import_fixture(hash, title, &[2], false, &files).await;
+        sqlx::query(
+            "UPDATE series SET anilist_id = ?, title = 'Hataraku Maou-sama!!', \
+             title_romaji = 'Hataraku Maou-sama!!', \
+             title_english = 'The Devil is a Part-Timer! Season 2', folder_name = 'Show Title', \
+             format = 'TV', episodes = 12, cumulative_prior_episodes = 13, \
+             cumulative_offset_known = 1, cumulative_offset_source = 'walk' WHERE id = ?",
+        )
+        .bind(anilist_id)
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        if automatic {
+            sqlx::query(
+                "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' \
+                 WHERE id = 1",
+            )
+            .execute(&fx.db)
+            .await
+            .unwrap();
+            crate::models::grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+                .await
+                .unwrap();
+        }
+        write_sources(&fx, &files);
+        let dir = fx.media_root.path().join("Show Title");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut names: Vec<String> = (1..=12)
+            .map(|n| format!("[SubsPlease] Hataraku Maou-sama S2 - {n:02} (1080p).mkv"))
+            .collect();
+        names.extend(
+            (13..=24).map(|n| format!("[Chihiro] Hataraku Maou-sama!! {n} [1080p Hi10P AAC].mkv")),
+        );
+        for name in &names {
+            std::fs::write(dir.join(name), OLD_BODY).unwrap();
+        }
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        let gone: Vec<&String> = names.iter().filter(|n| !dir.join(n).exists()).collect();
+        assert_eq!(
+            gone,
+            ["[SubsPlease] Hataraku Maou-sama S2 - 02 (1080p).mkv"],
+            "{hash}"
+        );
+    }
+    anibridge::clear_cache_for_tests().await;
+}

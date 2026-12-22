@@ -322,9 +322,8 @@ pub async fn delete_episode_file(
         i64::from(tracked.episodes.unwrap_or(0)),
         media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await,
     )
-    .await
-    .present();
-    let target = files.iter().find(|f| f.holds(episode_number));
+    .await;
+    let target = files.held().find(|f| f.holds(episode_number));
 
     match target {
         None => json_err(

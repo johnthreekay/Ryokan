@@ -1382,3 +1382,147 @@ async fn a_delete_and_its_undo_keep_the_plex_file_in_step() {
     assert!(read().ends_with(&format!("{five}{six}")), "{}", read());
     anibridge::clear_cache_for_tests().await;
 }
+
+/// Hataraku Maou-sama!! (12 episodes after 13) with only its second
+/// part's files in the folder, which that group numbers on with no season:
+/// `15` is the second part's episode 3, not episode 2.
+#[tokio::test]
+async fn a_delete_leaves_the_next_part_s_unmarked_files() {
+    use crate::services::anibridge;
+    use crate::test_support::{Sequel, seed_sequel};
+    // No metadata provider is reachable from here.
+    for var in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(var, "http://127.0.0.1:9") };
+    }
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let db = in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    config::save_config(
+        &db,
+        &config::Config {
+            media_root: tmp.path().join("media").display().to_string(),
+            ..config::Config::default()
+        },
+    )
+    .await
+    .unwrap();
+    let series_id = seed_sequel(
+        &db,
+        &Sequel {
+            anilist_id: 130_592,
+            romaji: "Hataraku Maou-sama!!",
+            english: "The Devil is a Part-Timer! Season 2",
+            episodes: 12,
+            prequel_id: 15_809,
+            prequel_romaji: "Hataraku Maou-sama!",
+            prequel_english: "The Devil is a Part-Timer!",
+            prequel_episodes: 13,
+        },
+    )
+    .await;
+    sqlx::query("UPDATE series SET folder_name = 'Maou' WHERE id = ?")
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let folder = tmp.path().join("media/Maou");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = |n: i32| {
+        folder.join(format!(
+            "[Chihiro] Hataraku Maou-sama!! {n} [1080p Hi10P AAC].mkv"
+        ))
+    };
+    for n in 13..=24 {
+        std::fs::write(file(n), b"part 2").unwrap();
+    }
+    let state = build_test_app_state(db, None);
+    let delete = |episode: i32| {
+        let state = state.clone();
+        async move {
+            delete_episode_file(State(state), HxRequest(false), Path((series_id, episode)))
+                .await
+                .status()
+        }
+    };
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (130_592, 267_441, 2, 1, 12),
+        (155_168, 267_441, 2, 13, 24),
+    ])
+    .await;
+    assert_eq!(delete(2).await, StatusCode::NOT_FOUND);
+    // The same before the mappings are in.
+    anibridge::clear_cache_for_tests().await;
+    assert_eq!(delete(2).await, StatusCode::NOT_FOUND);
+    assert!((13..=24).all(|n| file(n).exists()));
+    // Under the number the page gives it, a file can be deleted.
+    assert_eq!(delete(15).await, StatusCode::OK);
+    assert!(!file(15).exists());
+}
+
+/// A disc release's OVA, `- 13` after 12 episodes in a second season after
+/// 12, may be that season's first episode counted on. It is deleted and
+/// restored as 13, whatever holds episode 1.
+#[tokio::test]
+async fn a_number_that_may_count_on_is_deleted_and_restored_as_named() {
+    use crate::services::anibridge;
+    use crate::test_support::{Sequel, seed_sequel};
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[(7_300_002, 73, 2, 1, 12)]).await;
+    let db = in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    config::save_config(
+        &db,
+        &config::Config {
+            media_root: tmp.path().join("media").display().to_string(),
+            recycle_bin_path: tmp.path().join("bin").display().to_string(),
+            recycle_bin_age_days: 30,
+            ..config::Config::default()
+        },
+    )
+    .await
+    .unwrap();
+    let series_id = seed_sequel(
+        &db,
+        &Sequel {
+            anilist_id: 7_300_002,
+            romaji: "Show Season 2",
+            english: "Show Season 2",
+            episodes: 12,
+            prequel_id: 7_300_001,
+            prequel_romaji: "Show",
+            prequel_english: "Show",
+            prequel_episodes: 12,
+        },
+    )
+    .await;
+    let folder = tmp.path().join("media/Show Season 2");
+    std::fs::create_dir_all(&folder).unwrap();
+    let ova = folder.join("[Disc] Show - 13.mkv");
+    std::fs::write(&ova, b"ova").unwrap();
+    let state = build_test_app_state(db, None);
+    let delete = |episode: i32| {
+        let state = state.clone();
+        async move {
+            delete_episode_file(State(state), HxRequest(false), Path((series_id, episode))).await
+        }
+    };
+    assert_eq!(delete(1).await.status(), StatusCode::NOT_FOUND);
+    assert!(ova.exists());
+    let resp = delete(13).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!ova.exists());
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let entry = body["recycle_entry_id"].as_str().unwrap().to_string();
+    std::fs::write(folder.join("Show Season 2 - S01E01.mkv"), b"one").unwrap();
+    let restored = crate::handlers::library::recycle::restore(State(state), Path(entry)).await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    assert!(ova.exists());
+    anibridge::clear_cache_for_tests().await;
+}

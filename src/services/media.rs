@@ -83,6 +83,30 @@ impl EpisodeFile {
         self.episodes().contains(&episode)
     }
 
+    /// The season the file's own name gives in an `SxxEyy` tag.
+    pub fn tag_season(&self) -> Option<i32> {
+        let base = self
+            .filename
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.filename)
+            .to_lowercase();
+        cached_reading(&base, read_file_name).and_then(|(span, _)| span.season)
+    }
+
+    /// The file the scan of a series folder reads at `rel`, a path below
+    /// it, from the names alone.
+    pub fn at(rel: &str) -> Option<Self> {
+        let (folders, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let dir = folders
+            .split('/')
+            .filter(|folder| !folder.is_empty())
+            .fold(ScanDir::ROOT, |dir, folder| {
+                dir.child(std::ffi::OsStr::new(folder))
+            });
+        parse_episode_file(std::ffi::OsStr::new(name), &dir, || None)
+    }
+
     /// The file's span as parsed from its name.
     pub fn span(&self) -> EpisodeSpan {
         EpisodeSpan {
