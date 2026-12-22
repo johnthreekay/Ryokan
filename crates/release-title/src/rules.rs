@@ -2071,7 +2071,12 @@ fn seasons(ctx: &Ctx) -> Seasons {
                 }
             }
             Class::PartShort(n) => {
-                if ctx.season_marker_before(i).is_some() {
+                // `S3 P2`, `S3 - P2`.
+                let at = ctx
+                    .prev(i)
+                    .filter(|&p| ctx.toks[p].kind == Kind::SegDash)
+                    .unwrap_or(i);
+                if ctx.season_marker_before(at).is_some() {
                     part = part.or(Some(n));
                 }
             }

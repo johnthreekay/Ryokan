@@ -814,6 +814,50 @@ fn a_number_is_the_cours_whose_place_in_the_season_it_is() {
     );
 }
 
+/// TVDB counts a split season in one run, so its `S02 - 10` is the first
+/// part's. A title that says `Part2` counts the second part's own.
+/// https://nyaa.si/view/1355135
+#[test]
+fn a_part_written_as_one_word_keeps_the_second_part_its_numbers() {
+    let mut graph = graph(
+        &[
+            tv(
+                21355,
+                "Re:Zero kara Hajimeru Isekai Seikatsu",
+                "Re:ZERO -Starting Life in Another World-",
+                25,
+                2016,
+            ),
+            tv(
+                108632,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season",
+                "Re:ZERO -Starting Life in Another World- Season 2",
+                13,
+                2020,
+            ),
+            tv(
+                119661,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2",
+                "Re:ZERO -Starting Life in Another World- Season 2 Part 2",
+                12,
+                2021,
+            ),
+        ],
+        &[(108632, 21355), (119661, 108632)],
+    );
+    graph.tvdb = one_season(&[(108632, 0), (119661, 13)], 2);
+    let verdict = |title: &str| verdict(&graph, 119661, title);
+    let named = verdict(
+        "[NC-Raws] Re：从零开始的异世界生活 第二季 Part2 / Re Zero kara Hajimeru Isekai Seikatsu S02 - 10",
+    );
+    assert!(!named.is_veto(), "{named:?}");
+    assert_rival(
+        verdict("[NC-Raws] Re Zero kara Hajimeru Isekai Seikatsu S02 - 10"),
+        108632,
+        Tier::Structure,
+    );
+}
+
 #[test]
 fn a_cour_whose_count_is_unknown_takes_no_number() {
     let mut graph = sugar_apple();

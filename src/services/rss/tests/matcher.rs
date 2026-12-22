@@ -2863,3 +2863,25 @@ fn an_ova_range_across_a_spaced_dash_is_not_the_seasons() {
         );
     }
 }
+
+// ── A part written beside the season ───────────────────────────────────────
+
+/// `P2` beside the season is the part, whatever stands between them. TVDB
+/// files the number under the first part, which it is not.
+/// https://nyaa.si/view/1146765, Part 2's fifth episode.
+#[test]
+fn a_part_marker_beside_the_season_is_not_the_first_part() {
+    let graph = franchise_graph("shingeki-no-kyojin");
+    let title = "[OtakuSubs] Shingeki no Kyojin S3 - P2 E05";
+    let taken = |rows: &[(i64, i64)]| {
+        identified_series_match(&item(title), &fixture_metas(&graph, rows))
+            .found()
+            .map(|m| (m.series.anilist_id, resolved(&m)))
+    };
+    let part_two = Some((104578, vec![5]));
+    assert_eq!(taken(&[(1, 104578)]), part_two);
+    for rows in [[(1, 99147), (2, 104578)], [(1, 104578), (2, 99147)]] {
+        let got = taken(&rows);
+        assert!(got.is_none() || got == part_two, "{rows:?}: {got:?}");
+    }
+}

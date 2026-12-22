@@ -17,7 +17,8 @@
 //!   number a name (`R-15`).
 //! - `~` between numbers is a range operator, spaced or not (`01 ~ 12`).
 //! - Digits glued to CJK text split off (`ユーフォニアム3`, `第01`), and a
-//!   number glued to `END`, `FIN` or `TV` splits too (`12END`, `001-293TV`).
+//!   number glued to `END`, `FIN` or `TV` splits too (`12END`, `001-293TV`),
+//!   as does `Part2`, which is `Part 2`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sep {
@@ -447,12 +448,33 @@ fn next_significant(chars: &[char], from: usize) -> Option<char> {
 }
 
 /// Splits one word run into tokens: a digit run becomes a number (with a
-/// glued `v2`), a decimal becomes a decimal, and a number glued to `END`,
-/// `FIN` or `TV` splits off. Anything else stays one word.
+/// glued `v2`), a decimal becomes a decimal, a number glued to `END`,
+/// `FIN` or `TV` splits off, and `Part2` / `Cour2` is the word and its
+/// number. Anything else stays one word.
 fn split_word(word: &str) -> Vec<(Kind, String)> {
     let bytes = word.as_bytes();
     let digit_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    if digit_end == 0 || digit_end > 9 {
+    if digit_end == 0 {
+        if let Some((head, number)) = word.split_at_checked(4)
+            && (head.eq_ignore_ascii_case("part") || head.eq_ignore_ascii_case("cour"))
+            && (1..=2).contains(&number.len())
+            && let Ok(value) = number.parse()
+        {
+            return vec![
+                (Kind::Word, head.to_string()),
+                (
+                    Kind::Num {
+                        value,
+                        digits: number.len() as u8,
+                        version: None,
+                    },
+                    number.to_string(),
+                ),
+            ];
+        }
+        return vec![(Kind::Word, word.to_string())];
+    }
+    if digit_end > 9 {
         return vec![(Kind::Word, word.to_string())];
     }
     let value: u32 = word[..digit_end].parse().unwrap_or(0);
@@ -576,6 +598,19 @@ mod tests {
         assert_eq!(kinds("R-15 - 07"), ["W:R-15", "SD", "N:7"]);
         assert_eq!(kinds("Show S-01"), ["W:Show", "W:S-01"]);
         assert_eq!(kinds("Show_D-05"), ["W:Show", "W:D", "SD", "N:5"]);
+    }
+
+    #[test]
+    fn a_part_glued_to_its_number_is_two_words() {
+        assert_eq!(
+            kinds("Show Part2 - 05"),
+            ["W:Show", "W:Part", "N:2", "SD", "N:5"]
+        );
+        assert_eq!(kinds("cour2"), ["W:cour", "N:2"]);
+        assert_eq!(
+            kinds("Party2 Part2nd part+2"),
+            ["W:Party2", "W:Part2nd", "W:part", "Plus", "N:2"]
+        );
     }
 
     #[test]

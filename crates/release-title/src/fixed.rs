@@ -936,3 +936,28 @@ fn a_height_after_the_year_is_the_resolution() {
         );
     }
 }
+
+/// `Part2` in one word and `P2` after a dash are the season's part, as
+/// `Part 2` and `S3 P2` are.
+#[test]
+fn a_part_is_read_glued_and_across_a_dash() {
+    for (title, season, episode) in [
+        ("[OtakuSubs] Shingeki no Kyojin S3 - P2 E05", 3, 5),
+        (
+            "[NC-Raws] Re：从零开始的异世界生活 第二季 Part2 / Re Zero kara Hajimeru Isekai Seikatsu S02 - 10",
+            2,
+            10,
+        ),
+        ("[Group] Series Title S2 Part2 - 05 [1080p].mkv", 2, 5),
+        ("[Group] Series Title S2 P2 - 05 [1080p].mkv", 2, 5),
+    ] {
+        let parsed = parse(title);
+        assert_eq!(parsed.seasons.part, Some(2), "{title}");
+        assert_eq!(parsed.season_hint(), Some(season), "{title}");
+        assert_eq!(episodes(title), [episode], "{title}");
+    }
+    // No season before it: not a part.
+    let title = "[Group] Series Title - 05 - P2 [1080p].mkv";
+    assert_eq!(parse(title).seasons.part, None);
+    assert_eq!(episodes(title), [5]);
+}
