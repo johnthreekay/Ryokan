@@ -410,6 +410,8 @@ mod tests {
                 "The Eminence in Shadow Season 2",
                 12,
             ),
+            hit(101348, "Vinland Saga", "Vinland Saga", 24),
+            hit(136430, "Vinland Saga Season 2", "Vinland Saga Season 2", 24),
             hit(184034, "Hotel Inhumans", "Hotel Inhumans", 13),
             hit(199426, "Hotel Inhumans 2nd Season", "", 13),
             hit(
@@ -477,6 +479,8 @@ mod tests {
             (200927, 431162, 4, 1, 12),
             (130298, 407520, 1, 1, 20),
             (161964, 407520, 2, 1, 12),
+            (101348, 359274, 1, 1, 24),
+            (136430, 359274, 2, 1, 24),
             (184034, 456463, 1, 1, 13),
             (108465, 371310, 1, 1, 11),
             (146065, 371310, 2, 1, 12),
@@ -504,6 +508,7 @@ mod tests {
             &[150672, 166531, 182587],
             &[161645, 195516, 200927],
             &[130298, 161964],
+            &[101348, 136430],
             &[184034, 199426],
             &[108465, 146065, 166873],
             &[21311, 21679, 103223],
@@ -555,6 +560,11 @@ mod tests {
         "[SubsPlease] Hotel Inhumans S2 - 12 (480p) [D1AEBDF5].mkv",
         184034,
         Some(199426)
+    )]
+    #[case::a_pack_with_its_range(
+        "[SubsPlease] Vinland Saga S2 (01-24) (480p) [Batch]",
+        101348,
+        Some(136430)
     )]
     #[case::a_season_named_otherwise(
         "[SubsPlease] Mushoku Tensei S2 - 12 (1080p)",

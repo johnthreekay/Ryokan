@@ -1318,3 +1318,40 @@ async fn a_season_pack_claims_no_more_than_its_season() {
         }
     }
 }
+
+/// AniList finds nothing for a name with `S2` in it, and lists the season
+/// for the name without.
+#[tokio::test]
+async fn a_name_with_its_season_is_searched_without_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::clear_cache_for_tests().await;
+    mount_show(&mock, "Hotel Inhumans S2", &[]).await;
+    mount_show(
+        &mock,
+        "Hotel Inhumans",
+        &[
+            (184034, "Hotel Inhumans", 13),
+            (199426, "Hotel Inhumans 2nd Season", 13),
+        ],
+    )
+    .await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let title = "[SubsPlease] Hotel Inhumans S2 - 12 (480p) [D1AEBDF5].mkv";
+    match resolve_or_add_series_for_grab(&state, title, false).await {
+        LibraryLinkOutcome::AutoAdded {
+            series,
+            episode_numbers,
+            ..
+        } => {
+            assert_eq!(series.anilist_id, 199426);
+            assert_eq!(episode_numbers, vec![12]);
+        }
+        other => panic!("expected the second season to be added, got {other:?}"),
+    }
+    assert_eq!(series_ids(&db).await, vec![199426]);
+    teardown();
+}
