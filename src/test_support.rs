@@ -220,6 +220,25 @@ pub async fn seed_sequel(db: &SqlitePool, sequel: &Sequel) -> i64 {
     id
 }
 
+/// A finished torrent as a client lists it, for a mock's `list_scoped`:
+/// Ryokan deletes a torrent only while its client lists it.
+pub fn seeding_item(hash: &str) -> crate::services::download_client::DownloadItem {
+    crate::services::download_client::DownloadItem {
+        hash: hash.to_string(),
+        name: format!("torrent-{hash}"),
+        size: 1_000,
+        progress: 1.0,
+        dlspeed: 0,
+        state: "seeding".to_string(),
+        category: "anime".to_string(),
+        eta: 0,
+        save_path: String::new(),
+        content_path: String::new(),
+        state_kind: crate::services::download_client::DownloadItemState::Seeding,
+        seeding_done: false,
+    }
+}
+
 /// Seed one `pending` `grabbed_torrents` row and return its id. An empty
 /// `episode_numbers` means `[1]`. Other states are an `UPDATE` after.
 pub async fn seed_grabbed_torrent(

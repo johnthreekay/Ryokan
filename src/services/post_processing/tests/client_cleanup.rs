@@ -11,7 +11,7 @@ use crate::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
 use crate::services::post_processing;
-use crate::services::post_processing::client_cleanup::SweepReport;
+use crate::services::post_processing::client_cleanup::{DownloadDeleter, SweepReport};
 use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -743,6 +743,98 @@ async fn sweep_does_nothing_when_the_client_switch_is_off() {
     assert_eq!(report.removed, 0);
     assert!(client.deletes().is_empty());
     assert!(client_removed_at(&db, id).await.is_none());
+}
+
+/// The switch gates what Ryokan removes, not what it knows: a torrent
+/// moved out of its category, or removed by hand, is recorded as gone, so
+/// nothing asks for its hash later.
+#[tokio::test]
+async fn sweep_stamps_a_departed_torrent_with_the_client_switch_off() {
+    let db = in_memory_pool().await;
+    seed_config(&db, Path::new("/tmp/x"), "hardlink", false).await;
+    let id = seed_imported(&db, "movedhash").await;
+    let client = Arc::new(CleanupClient::torrent(vec![], vec![]));
+
+    let report = sweep(&db, client.clone()).await;
+
+    assert_eq!(report.gone, 1, "{report:?}");
+    assert!(client.deletes().is_empty());
+    assert!(client_removed_at(&db, id).await.is_some());
+}
+
+/// SABnzbd drops old jobs from its history by itself, and a stamped job's
+/// files are not cleaned up with its episode.
+#[tokio::test]
+async fn sweep_does_not_write_off_a_usenet_job_with_the_client_switch_off() {
+    let db = in_memory_pool().await;
+    seed_config(&db, Path::new("/tmp/x"), "hardlink", false).await;
+    let id = seed_imported(&db, "SABnzbd_nzo_old").await;
+    let client = Arc::new(CleanupClient::usenet(vec![], vec![]));
+
+    let report = sweep(&db, client.clone()).await;
+
+    assert_eq!(report.disabled, 1, "{report:?}");
+    assert!(client_removed_at(&db, id).await.is_none());
+}
+
+/// What an upgrade, an episode delete and a series removal ask before
+/// they delete by hash.
+#[tokio::test]
+async fn a_download_is_deleted_only_while_its_client_lists_it() {
+    let db = in_memory_pool().await;
+    seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
+    let id = seed_imported(&db, "somehash").await;
+    let delete = async |client: Arc<CleanupClient>, stamped: i64| {
+        let as_dyn: Arc<dyn DownloadClient> = client.clone();
+        DownloadDeleter::default()
+            .delete(&db, id, Some(stamped), "somehash", (1, &as_dyn))
+            .await
+    };
+    let listing = || {
+        let state = DownloadItemState::Seeding;
+        vec![item("SOMEHASH", Path::new("/dl"), state, false)]
+    };
+
+    // A client that can't be listed says nothing either way.
+    let down = Arc::new(CleanupClient::failing_list());
+    assert!(delete(down.clone(), 1).await.is_err());
+    assert!(down.deletes().is_empty());
+    assert!(client_removed_at(&db, id).await.is_none());
+
+    let ours = Arc::new(CleanupClient::torrent(listing(), vec![]));
+    assert_eq!(delete(ours.clone(), 1).await, Ok(true));
+    assert_eq!(ours.deletes(), vec![("somehash".to_string(), true)]);
+
+    // The default stands in for the grab's own client, which is only
+    // switched off: not deleted, and not written off as gone.
+    let disabled = insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "second",
+            kind: "qbittorrent",
+            url: "http://q2",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled: false,
+            is_default: false,
+        },
+    )
+    .await
+    .unwrap();
+    let moved = Arc::new(CleanupClient::torrent(vec![], vec![]));
+    assert_eq!(delete(moved.clone(), disabled).await, Ok(false));
+    assert!(client_removed_at(&db, id).await.is_none());
+
+    assert_eq!(delete(moved.clone(), 1).await, Ok(false));
+    assert!(moved.deletes().is_empty());
+    assert!(client_removed_at(&db, id).await.is_some());
+
+    // A usenet job's id is only ever Ryokan's own.
+    let usenet = Arc::new(CleanupClient::usenet(vec![], vec![]));
+    assert_eq!(delete(usenet.clone(), 1).await, Ok(true));
+    assert_eq!(usenet.deletes().len(), 1);
 }
 
 #[tokio::test]

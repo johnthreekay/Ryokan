@@ -1068,6 +1068,7 @@ mod tests {
 
         #[derive(Default)]
         struct RecordingClient {
+            held: Vec<&'static str>,
             deletes: Mutex<Vec<String>>,
         }
 
@@ -1088,7 +1089,8 @@ mod tests {
                 Ok(SelectiveOutcome::FullDownload)
             }
             async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-                Ok(vec![])
+                let item = |hash: &&str| crate::test_support::seeding_item(hash);
+                Ok(self.held.iter().map(item).collect())
             }
             async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
                 Ok(vec![])
@@ -1145,7 +1147,10 @@ mod tests {
             .await
             .unwrap();
 
-        let recorder = Arc::new(RecordingClient::default());
+        let recorder = Arc::new(RecordingClient {
+            held: vec![kept_hash, removed_hash],
+            ..Default::default()
+        });
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = crate::test_support::build_test_app_state(pool.clone(), Some(client));
 

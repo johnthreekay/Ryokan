@@ -1,5 +1,7 @@
 //! Removing finished downloads from their client, gated by the client
-//! row's `remove_completed` switch (Sonarr's "Remove Completed").
+//! row's `remove_completed` switch (Sonarr's "Remove Completed"), and
+//! [`DownloadDeleter`], the delete behind an upgrade, an episode delete
+//! and a series removal, which no switch gates.
 //!
 //! - [`remove_after_import`] runs on a fully imported grab: a usenet job,
 //!   or a torrent imported in move mode, has nothing left to seed.
@@ -9,7 +11,9 @@
 //!   user's only copy; partial imports are excluded) whose item may still
 //!   be in a client. Done seeding (`DownloadItem::seeding_done`) is
 //!   removed, already gone is stamped, errored is never "done", anything
-//!   else waits. Usenet rows present and complete are removed.
+//!   else waits. Usenet rows present and complete are removed. With the
+//!   switch off a torrent that is gone is still stamped, and nothing is
+//!   removed.
 //!
 //! Removal deletes the client's copy of the files: the library has its own
 //! (a hardlink, a copy) or the file was moved out. SAB's `del_files=1`
@@ -81,7 +85,8 @@ pub struct SweepReport {
     pub failed: usize,
     /// Rows whose client could not be resolved from the pool.
     pub unresolved: usize,
-    /// Rows on a client whose "Remove completed downloads" switch is off.
+    /// Rows left alone because their client's "Remove completed
+    /// downloads" switch is off.
     pub disabled: usize,
 }
 
@@ -177,7 +182,11 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
         if let std::collections::hash_map::Entry::Vacant(slot) = switches.entry(client_id) {
             slot.insert(client_allows_removal(&state.db, client_id).await);
         }
-        if !switches[&client_id] {
+        let removes = switches[&client_id];
+        // With the switch off a usenet job is not even looked for.
+        // SABnzbd drops old jobs from its history by itself, and a stamp
+        // would make the episode delete leave their files behind.
+        if !removes && client.protocol() == "usenet" {
             report.disabled += 1;
             continue;
         }
@@ -207,6 +216,10 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
             report.gone += 1;
             continue;
         };
+        if !removes {
+            report.disabled += 1;
+            continue;
+        }
         let reason = if client.protocol() == "usenet" {
             item.state_kind
                 .is_complete()
@@ -250,12 +263,8 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
 }
 
 /// The client a grab's download is in, or `None` when that can't be told
-/// now.
-///
-/// A client that is not in the pool has the default standing in. Right
-/// for a deleted one. A disabled one still holds the item, and the
-/// default's "not here" would be taken for gone, so the grab waits (as
-/// does one whose client row can't be read).
+/// now: its own client is switched off ([`only_stands_in`]), or none is
+/// configured.
 pub(super) async fn client_holding(
     state: &AppState,
     grab: &grabbed_torrents::GrabbedTorrent,
@@ -263,16 +272,81 @@ pub(super) async fn client_holding(
     let (client_id, client) = state
         .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
         .await?;
-    if let Some(stamped) = grab.download_client_id
-        && stamped != client_id
-        && !matches!(
-            crate::models::download_clients::get_by_id(&state.db, stamped).await,
-            Ok(None)
-        )
-    {
+    if only_stands_in(&state.db, grab.download_client_id, client_id).await {
         return None;
     }
     Some((client_id, client))
+}
+
+/// Whether the pool's default (`client_id`) only stands in for the grab's
+/// own client, which is switched off. That client still holds the item, so
+/// the default's "not here" says nothing about it. A deleted client's
+/// grabs are the default's; a client row that can't be read counts as
+/// switched off.
+async fn only_stands_in(db: &sqlx::SqlitePool, stamped: Option<i64>, client_id: i64) -> bool {
+    match stamped {
+        Some(stamped) if stamped != client_id => !matches!(
+            crate::models::download_clients::get_by_id(db, stamped).await,
+            Ok(None)
+        ),
+        _ => false,
+    }
+}
+
+/// Deletes the download of a grab that is replaced or deleted, files
+/// included, unless it is no longer Ryokan's: a delete by hash takes a
+/// torrent whatever category or label it has by now, and one the user
+/// moved out of Ryokan's is theirs to seed.
+///
+/// Lists each client once, so use one value for a run of deletes.
+#[derive(Default)]
+pub struct DownloadDeleter {
+    /// The hashes each client lists as Ryokan's, by pool id.
+    listed: HashMap<i64, Result<HashSet<String>, String>>,
+}
+
+impl DownloadDeleter {
+    /// `Ok(false)` when the client does not list the torrent as Ryokan's:
+    /// it is left alone and the grab stamped `client_removed_at`. A client
+    /// that can't be listed is an `Err` and deletes nothing.
+    ///
+    /// `client` is the grab's as `AppState::resolve_grab_client_with_id`
+    /// gives it, `stamped` the grab's own `download_client_id`.
+    ///
+    /// A usenet job is deleted without looking: its id is the client's own
+    /// and never another app's, and SABnzbd's history forgets jobs whose
+    /// files are still there.
+    pub async fn delete(
+        &mut self,
+        db: &sqlx::SqlitePool,
+        grab_id: i64,
+        stamped: Option<i64>,
+        hash: &str,
+        (client_id, client): (i64, &Arc<dyn DownloadClient>),
+    ) -> Result<bool, String> {
+        if client.protocol() != "usenet" {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.listed.entry(client_id) {
+                slot.insert(client.list_scoped().await.map(|items| {
+                    items
+                        .into_iter()
+                        .map(|item| item.hash.to_lowercase())
+                        .collect()
+                }));
+            }
+            let ours = self.listed[&client_id]
+                .as_ref()
+                .map_err(|e| format!("could not list the client's downloads: {e}"))?;
+            if !ours.contains(&hash.to_lowercase()) {
+                if !only_stands_in(db, stamped, client_id).await
+                    && let Err(e) = grabbed_torrents::stamp_client_removed(db, grab_id).await
+                {
+                    tracing::debug!(grab_id, error = %e, "could not stamp client_removed_at");
+                }
+                return Ok(false);
+            }
+        }
+        client.delete(hash, true).await.map(|()| true)
+    }
 }
 
 /// The client row's "Remove completed downloads" switch. A client the

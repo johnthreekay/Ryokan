@@ -2173,6 +2173,7 @@ mod remove_series_safety {
     /// Records every `delete()` call.
     #[derive(Default)]
     struct RecordingClient {
+        held: Vec<&'static str>,
         deletes: Mutex<Vec<String>>,
     }
 
@@ -2193,7 +2194,8 @@ mod remove_series_safety {
             Ok(SelectiveOutcome::FullDownload)
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
+            let item = |hash: &&str| crate::test_support::seeding_item(hash);
+            Ok(self.held.iter().map(item).collect())
         }
         async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
             Ok(vec![])
@@ -2238,7 +2240,10 @@ mod remove_series_safety {
             crate::test_support::seed_grabbed_torrent(&db, series_id, hash, name, &[ep]).await;
         }
 
-        let recorder = Arc::new(RecordingClient::default());
+        let recorder = Arc::new(RecordingClient {
+            held: vec!["hash-aaa", "hash-bbb", "hash-ccc"],
+            ..Default::default()
+        });
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = build_test_app_state(db.clone(), Some(client));
 
@@ -2274,7 +2279,10 @@ mod remove_series_safety {
         crate::test_support::seed_grabbed_torrent(&db, a, "hash-own", "a-only", &[2]).await;
         crate::test_support::seed_grabbed_torrent(&db, b, "HASH-SHARED", "batch", &[1]).await;
 
-        let recorder = Arc::new(RecordingClient::default());
+        let recorder = Arc::new(RecordingClient {
+            held: vec!["hash-shared", "hash-own"],
+            ..Default::default()
+        });
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = build_test_app_state(db.clone(), Some(client));
         let form = super::super::RemoveSeriesForm {

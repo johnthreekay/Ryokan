@@ -3778,6 +3778,7 @@ async fn import_torrent(
         .iter()
         .flat_map(|(series_id, episodes)| episodes.iter().map(move |n| (*series_id, *n)))
         .collect();
+    let mut deleter = client_cleanup::DownloadDeleter::default();
     for old_grab in old_grabs_touched.values() {
         if !replaced_whole(&state.db, old_grab, &landed).await {
             logger::info(
@@ -3842,10 +3843,45 @@ async fn import_torrent(
                 // The old grab's own client, not this grab's: an upgrade
                 // can cross protocols.
                 let target = state
-                    .resolve_grab_client(old_grab.download_client_id, &old_grab.hash)
+                    .resolve_grab_client_with_id(old_grab.download_client_id, &old_grab.hash)
                     .await;
-                if let Some(target) = target {
-                    let _ = target.delete(&old_grab.hash, true).await;
+                if let Some((client_id, client)) = target {
+                    let deleted = deleter
+                        .delete(
+                            &state.db,
+                            old_grab.id,
+                            old_grab.download_client_id,
+                            &old_grab.hash,
+                            (client_id, &client),
+                        )
+                        .await;
+                    match deleted {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            logger::info(
+                                &state.db,
+                                LogCategory::DownloadClient,
+                                &format!(
+                                    "Leaving upgraded torrent {} alone: the client does not list it under Ryokan's category",
+                                    old_grab.torrent_name
+                                ),
+                                &old_grab.hash,
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            logger::warn(
+                                &state.db,
+                                LogCategory::DownloadClient,
+                                &format!(
+                                    "Could not remove upgraded torrent {} from the download client",
+                                    old_grab.torrent_name
+                                ),
+                                &e,
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
         }

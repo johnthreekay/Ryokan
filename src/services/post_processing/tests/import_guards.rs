@@ -351,15 +351,33 @@ pub(super) async fn grab_state(fx: &ImportFixture, id: i64) -> String {
     state_and_reason(&fx.db, id).await.0
 }
 
-/// Runs one pass with a client that lists the fixture's own download
-/// and records what is deleted from it.
+/// Runs one pass with a client that lists the fixture's own download and
+/// every earlier grab's, and records what is deleted from it.
 pub(super) async fn run_recording_deletes(
     fx: &ImportFixture,
     hash: &str,
     files: &[&str],
 ) -> Vec<String> {
-    let client =
-        Arc::new(ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]).with_files(hash, files));
+    let earlier: Vec<String> =
+        sqlx::query_scalar("SELECT hash FROM grabbed_torrents WHERE hash NOT IN ('', ?)")
+            .bind(hash)
+            .fetch_all(&fx.db)
+            .await
+            .unwrap();
+    let held: Vec<&str> = earlier.iter().map(String::as_str).collect();
+    run_with_client_holding(fx, hash, files, &held).await
+}
+
+/// [`run_recording_deletes`] with the other downloads the client lists.
+async fn run_with_client_holding(
+    fx: &ImportFixture,
+    hash: &str,
+    files: &[&str],
+    held: &[&str],
+) -> Vec<String> {
+    let mut items = vec![seeding(hash, &fx.source_dir)];
+    items.extend(held.iter().map(|hash| seeding(hash, &fx.source_dir)));
+    let client = Arc::new(ScriptedClient::new(items).with_files(hash, files));
     install_pool(
         &fx.state,
         vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
@@ -591,6 +609,34 @@ async fn an_upgrade_removes_the_download_it_replaced_whole() {
     assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
     assert_eq!(deleted, vec!["oldsingle".to_string()]);
     assert_eq!(grab_state(&fx, old).await, "replaced");
+}
+
+/// The user moved the old torrent to a category of their own to seed it.
+/// Ryokan's list no longer has it, but the client would still delete it by
+/// hash, files included.
+#[tokio::test]
+async fn an_upgrade_leaves_a_download_the_user_moved_out_of_the_category() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[New] Show Title - 01 (1080p).mkv"];
+    let fx = seed_import_fixture(
+        "newovermoved",
+        "[New] Show Title - 01 (1080p)",
+        &[1],
+        false,
+        &files,
+    )
+    .await;
+    write_sources(&fx, &files);
+    let old = seed_imported_grab(&fx, "oldmoved", "[Old] Show Title - 01", &[1], "hardlink").await;
+    write_library_episode(&fx, 1);
+
+    let deleted = run_with_client_holding(&fx, "newovermoved", &files, &[]).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(library_bodies(&fx), vec!["video content"]);
+    assert_eq!(deleted, Vec::<String>::new(), "the user's torrent is gone");
+    assert_eq!(grab_state(&fx, old).await, "replaced");
+    assert_eq!(count_logs(&fx, "Leaving upgraded torrent%").await, 1);
 }
 
 /// An old download recorded as gone from its client is never deleted by
@@ -1446,8 +1492,8 @@ async fn a_grab_being_filed_cannot_be_ended() {
     seed_imported_grab(&fx, "filedover", "[Old] Show Title - 01", &[1], "hardlink").await;
     write_library_episode(&fx, 1);
     let held = Held::default();
-    let client = ScriptedClient::new(vec![seeding("beingfiled", &fx.source_dir)])
-        .with_files("beingfiled", &files);
+    let listed = ["beingfiled", "filedover"].map(|hash| seeding(hash, &fx.source_dir));
+    let client = ScriptedClient::new(listed.to_vec()).with_files("beingfiled", &files);
     *client.hold_first_delete.lock().unwrap() = Some(held.clone());
     install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
 
@@ -1668,8 +1714,8 @@ async fn a_series_files_are_not_deleted_from_under_its_import() {
     write_library_episode(&fx, 1);
     let cover = cached_cover(&fx, "deletedmid").await;
     let held = Held::default();
-    let client = ScriptedClient::new(vec![seeding("deletedmid", &fx.source_dir)])
-        .with_files("deletedmid", &files);
+    let listed = ["deletedmid", "oldheld"].map(|hash| seeding(hash, &fx.source_dir));
+    let client = ScriptedClient::new(listed.to_vec()).with_files("deletedmid", &files);
     *client.hold_first_delete.lock().unwrap() = Some(held.clone());
     install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
 

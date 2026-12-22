@@ -485,6 +485,8 @@ pub async fn delete_episode_file(
 
             let mut qbit_removed: Vec<String> = Vec::new();
             if !imported_grabs.is_empty() {
+                let mut deleter =
+                    crate::services::post_processing::client_cleanup::DownloadDeleter::default();
                 // `resolve_grab_client` routes by the stamped client, then
                 // the SAB nzo_id shape, then the torrent default. Without
                 // the shape check an unstamped SAB grab went to qBit, which
@@ -529,8 +531,8 @@ pub async fn delete_episode_file(
                         let _ = grabbed_torrents::mark_removed(&state.db, grab.id).await;
                         continue;
                     }
-                    let Some(client) = state
-                        .resolve_grab_client(grab.download_client_id, &grab.hash)
+                    let Some((client_id, client)) = state
+                        .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
                         .await
                     else {
                         continue;
@@ -542,9 +544,17 @@ pub async fn delete_episode_file(
                         .await
                         .is_some();
                     let delete_result = if left_client {
-                        Ok(())
+                        Ok(false)
                     } else {
-                        client.delete(&grab.hash, true).await
+                        deleter
+                            .delete(
+                                &state.db,
+                                grab.id,
+                                grab.download_client_id,
+                                &grab.hash,
+                                (client_id, &client),
+                            )
+                            .await
                     };
 
                     // Source-side cleanup for a usenet job, since SAB's
@@ -663,9 +673,21 @@ pub async fn delete_episode_file(
                     // already purged), and gating on it left the row
                     // `imported` for a deleted file.
                     match delete_result {
-                        Ok(()) if left_client => {}
-                        Ok(()) => {
+                        Ok(true) => {
                             qbit_removed.push(grab.torrent_name.clone());
+                        }
+                        Ok(false) if left_client => {}
+                        Ok(false) => {
+                            logger::info(
+                                &state.db,
+                                LogCategory::DownloadClient,
+                                &format!(
+                                    "Leaving torrent {} alone: the client does not list it under Ryokan's category",
+                                    grab.torrent_name
+                                ),
+                                &grab.hash,
+                            )
+                            .await;
                         }
                         Err(e) => {
                             logger::warn(

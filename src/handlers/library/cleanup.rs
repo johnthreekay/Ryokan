@@ -7,6 +7,7 @@
 
 use crate::AppState;
 use crate::models::{grabbed_torrents, series};
+use crate::services::post_processing::client_cleanup::DownloadDeleter;
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 
 /// Outcome of one series' cleanup, a field per step.
@@ -74,7 +75,8 @@ pub const IMPORT_RUNNING: &str =
 /// `delete_files`. In order:
 ///
 /// 1. Delete each grab's download from its client, except one under seed
-///    rules or another series' download. Then unlink a SAB job's stamped
+///    rules, another series' download, or a torrent no longer in Ryokan's
+///    category ([`DownloadDeleter`]). Then unlink a SAB job's stamped
 ///    source paths (the client's own delete is unreliable for those),
 ///    each only when `episodes::sources_to_unlink` shows it still holds a
 ///    file of the series folder.
@@ -146,6 +148,7 @@ pub async fn remove_series_row(
 ) -> Result<(), sqlx::Error> {
     let departed = series::remove_listing_live_grabs(&state.db, series_id).await?;
     if downloads_too {
+        let mut deleter = DownloadDeleter::default();
         for grab in &departed {
             if grab.hash.is_empty()
                 || grab.respect_seed_rules
@@ -156,13 +159,22 @@ pub async fn remove_series_row(
             {
                 continue;
             }
-            let Some(client) = state
-                .resolve_grab_client(grab.download_client_id, &grab.hash)
+            let Some((client_id, client)) = state
+                .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
                 .await
             else {
                 continue;
             };
-            if let Err(err) = client.delete(&grab.hash, true).await {
+            if let Err(err) = deleter
+                .delete(
+                    &state.db,
+                    grab.id,
+                    grab.download_client_id,
+                    &grab.hash,
+                    (client_id, &client),
+                )
+                .await
+            {
                 tracing::warn!(
                     grab_id = grab.id,
                     hash = %grab.hash,
@@ -260,6 +272,7 @@ async fn cleanup_files(
         _ => Vec::new(),
     };
 
+    let mut deleter = DownloadDeleter::default();
     for &(grab_id, ref hash, dc_id) in &hashes {
         if hash.is_empty() {
             continue;
@@ -278,14 +291,21 @@ async fn cleanup_files(
             );
             continue;
         }
-        let Some(client) = state.resolve_grab_client(dc_id, hash).await else {
+        let Some((client_id, client)) = state.resolve_grab_client_with_id(dc_id, hash).await else {
             report
                 .torrent_failures
                 .push("Download client not configured".to_string());
             continue;
         };
-        match client.delete(hash, true).await {
-            Ok(()) => report.torrents_removed += 1,
+        match deleter
+            .delete(&state.db, grab_id, dc_id, hash, (client_id, &client))
+            .await
+        {
+            Ok(true) => report.torrents_removed += 1,
+            Ok(false) => tracing::info!(
+                grab_id,
+                "series delete: leaving torrent {hash} alone, the client does not list it under Ryokan's category"
+            ),
             Err(err) => report.torrent_failures.push(format!("{}: {}", hash, err)),
         }
 
@@ -441,7 +461,7 @@ mod tests {
         AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
     };
     use crate::test_support::{
-        build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+        build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series, seeding_item,
     };
     use async_trait::async_trait;
     use axum::extract::State;
@@ -460,6 +480,9 @@ mod tests {
     impl HoldingClient {
         fn holds(&self, hash: &str) -> bool {
             self.held.lock().unwrap().contains(hash)
+        }
+        fn hold(&self, hash: &str) {
+            self.held.lock().unwrap().insert(hash.to_string());
         }
         fn deletes(&self) -> Vec<String> {
             self.deletes.lock().unwrap().clone()
@@ -484,7 +507,8 @@ mod tests {
             Ok(SelectiveOutcome::FullDownload)
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
+            let held = self.held.lock().unwrap();
+            Ok(held.iter().map(|hash| seeding_item(hash)).collect())
         }
         async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
             Ok(vec![])
@@ -572,6 +596,7 @@ mod tests {
             .await
             .unwrap();
             let (state, client) = state_with(&db);
+            client.hold("hash-pack");
 
             let _ = remove_series(State(state), AxumJson(form(a, delete_files)))
                 .await
@@ -631,12 +656,36 @@ mod tests {
             seed_grabbed_torrent(&db, series, "hash-cancelled-since", "[G] Again", &[2]).await;
         grabbed_torrents::mark_removed(&db, again).await.unwrap();
         let (state, client) = state_with(&db);
+        client.hold("hash-given-up");
+        client.hold("hash-cancelled-since");
 
         let _ = remove_series(State(state), AxumJson(form(series, true)))
             .await
             .expect("handler ok");
 
         assert_eq!(client.deletes(), vec!["hash-given-up".to_string()]);
+    }
+
+    /// A torrent moved to a category of the user's own is no longer listed
+    /// as Ryokan's. The client would still delete it by hash, files
+    /// included, so removing the series must not ask.
+    #[tokio::test]
+    async fn a_torrent_moved_out_of_the_category_outlives_its_series() {
+        let db = in_memory_pool().await;
+        let series = seed_series(&db, 2104, "Moved Out").await;
+        for (hash, episode) in [("hash-moved", 1), ("hash-ours", 2)] {
+            let id = seed_grabbed_torrent(&db, series, hash, "[G] Moved Out", &[episode]).await;
+            grabbed_torrents::mark_imported(&db, id).await.unwrap();
+        }
+        let (state, client) = state_with(&db);
+        client.hold("hash-ours");
+
+        let answer = remove_series(State(state), AxumJson(form(series, true)))
+            .await
+            .expect("handler ok");
+
+        assert_eq!(client.deletes(), vec!["hash-ours".to_string()]);
+        assert_eq!(answer["torrents_removed"].as_u64(), Some(1), "{answer:?}");
     }
 
     /// After the hand-over, the removed series' files are nobody's: the

@@ -922,7 +922,7 @@ async fn deleting_an_episode_leaves_a_torrents_source_path_alone() {
     let reused = lib.downloads.join("Lifecycle Show - 05 (again).mkv");
     std::fs::write(&reused, b"another torrent's file under the old name").unwrap();
     lib.stamp(grab, &[&source, &reused]).await;
-    let client = Recorder::listing(vec![]);
+    let client = Recorder::listing(vec![item(HASH_A, ON_DISK)]);
 
     let status = lib.delete_episode(client.clone()).await;
 
@@ -1061,29 +1061,36 @@ async fn deleting_an_episode_leaves_the_path_of_a_job_already_removed() {
 #[tokio::test]
 async fn deleting_an_episode_asks_no_client_for_a_download_that_had_left_it() {
     // A download Ryokan saw leave its client is not deleted: whatever
-    // has that hash now was added by someone else. One still in the
-    // client goes with the file.
-    for (anilist_id, left_client) in [(9036, true), (9037, false)] {
+    // has that hash now was added by someone else. Nor is one the client
+    // no longer lists as Ryokan's (moved to another category), seen or
+    // not: a delete by hash would still take it. One still listed goes
+    // with the file.
+    for (anilist_id, seen_leaving, listed, goes) in [
+        (9036, true, true, false),
+        (9037, false, false, false),
+        (9038, false, true, true),
+    ] {
         let lib = library(anilist_id).await;
         let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
-        if left_client {
+        if seen_leaving {
             grabbed_torrents::stamp_client_removed(&lib.db, grab)
                 .await
                 .unwrap();
         }
-        let client = Recorder::listing(vec![]);
+        let items = listed.then(|| item(HASH_A, ON_DISK));
+        let client = Recorder::listing(items.into_iter().collect());
 
         let status = lib.delete_episode(client.clone()).await;
 
         assert_eq!(status, StatusCode::OK);
         assert!(!lib.file.exists());
         assert_eq!(grab_state(&lib.db, grab).await, "removed");
-        let asked: Vec<String> = if left_client {
-            Vec::new()
-        } else {
-            vec![HASH_A.to_string()]
-        };
-        assert_eq!(client.deleted(), asked, "left_client={left_client}");
+        assert_eq!(
+            client.deleted() == [HASH_A],
+            goes,
+            "seen_leaving={seen_leaving} listed={listed}: {:?}",
+            client.deleted()
+        );
     }
 }
 

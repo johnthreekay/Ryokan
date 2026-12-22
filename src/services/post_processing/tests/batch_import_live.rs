@@ -8,7 +8,7 @@ use crate::services::download_client::{
 };
 use crate::services::post_processing;
 use crate::test_support::{
-    build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+    build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series, seeding_item,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ use super::POST_PROC_TEST_SERIALIZER;
 /// One canned complete torrent and file list, saved in a real temp dir.
 struct BatchClient {
     torrent: DownloadItem,
+    /// An earlier download that is still in the client.
+    earlier: Option<DownloadItem>,
     files: Vec<DownloadFile>,
     /// `delete` calls seen.
     deleted: AtomicUsize,
@@ -29,9 +31,15 @@ impl BatchClient {
     fn new(torrent: DownloadItem, files: Vec<DownloadFile>) -> Self {
         Self {
             torrent,
+            earlier: None,
             files,
             deleted: AtomicUsize::new(0),
         }
+    }
+
+    fn also_holding(mut self, hash: &str) -> Self {
+        self.earlier = Some(seeding_item(hash));
+        self
     }
 }
 
@@ -52,7 +60,10 @@ impl DownloadClient for BatchClient {
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(vec![self.torrent.clone()])
+        let earlier = self.earlier.iter().cloned();
+        Ok(std::iter::once(self.torrent.clone())
+            .chain(earlier)
+            .collect())
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(self.files.clone())
@@ -445,10 +456,13 @@ async fn live_upgrade_keeps_old_file_when_placement_fails() {
     .unwrap()
     .unwrap();
 
-    let client = Arc::new(BatchClient::new(
-        complete_torrent("livehash-upgrade-fail", &downloads),
-        vec![complete_file("Show - 05v2 (1080p).mkv")],
-    ));
+    let client = Arc::new(
+        BatchClient::new(
+            complete_torrent("livehash-upgrade-fail", &downloads),
+            vec![complete_file("Show - 05v2 (1080p).mkv")],
+        )
+        .also_holding("oldhash-e05"),
+    );
     let state = build_test_app_state(db.clone(), Some(client.clone()));
 
     post_processing::run_once(&state).await;
@@ -500,10 +514,13 @@ async fn live_upgrade_swaps_new_file_in_after_placement() {
     .unwrap()
     .unwrap();
 
-    let client = Arc::new(BatchClient::new(
-        complete_torrent("livehash-upgrade-ok", &downloads),
-        vec![complete_file("Show - 05v2 (1080p).mkv")],
-    ));
+    let client = Arc::new(
+        BatchClient::new(
+            complete_torrent("livehash-upgrade-ok", &downloads),
+            vec![complete_file("Show - 05v2 (1080p).mkv")],
+        )
+        .also_holding("oldhash-e05"),
+    );
     let state = build_test_app_state(db.clone(), Some(client.clone()));
 
     post_processing::run_once(&state).await;
@@ -720,10 +737,13 @@ async fn live_upgrade_finds_the_old_file_named_under_another_template() {
     .await
     .unwrap()
     .unwrap();
-    let client = Arc::new(BatchClient::new(
-        complete_torrent("livehash-naming-upgrade", &downloads),
-        vec![complete_file("Show - 05v2 (1080p).mkv")],
-    ));
+    let client = Arc::new(
+        BatchClient::new(
+            complete_torrent("livehash-naming-upgrade", &downloads),
+            vec![complete_file("Show - 05v2 (1080p).mkv")],
+        )
+        .also_holding("oldhash-naming"),
+    );
     let state = build_test_app_state(db.clone(), Some(client.clone()));
 
     post_processing::run_once(&state).await;
