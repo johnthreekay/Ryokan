@@ -43,6 +43,7 @@ Each logical item's candidates are tried best first (`compare_candidates`), item
 - **What is downloading is read again right before each grab** (`upgrade::GrabsSeen`, the sweep's, the searches' and a push's): the judging used what stood when the sync started. A route written since counts like a grab made since (`GrabsSeen.routes`). A release that is another library series' download (`upgrade::downloading_for_another_series`) is not sent and writes no tags.
 - **Routing** (`resolve_dispatch_for_item`): a direct feed's pin (`client_for_source`: turned off, the item is `rejected` with the reason and asked again next sync), else the default for what the item is (`item_protocol`, which the feed's Test button stores too: a magnet or `.torrent` is a torrent, a `.nzb` Usenet, anything else a torrent as before). "No client at all" is an empty pool, not a missing torrent default, so a setup with SABnzbd alone grabs.
 - **`<enclosure>`** is the download when the feed has no `nyaa:downloadurl` or magnet of its own (`feed::enclosure_download`): type torrent or NZB, no type, or a URL ending `.torrent` / `.nzb`. A picture is not.
+- **A subtitle file or an archive is passed over before anything is matched** (`auto_search::names_a_non_video_file`, logged as `skipped`), for a push too.
 - **A pack, and one film's grab from a pack of several, brings only that series' files** (`grab_narrowing::detail_to_narrow_by`; `src/services/download_client/AGENTS.md`, "Selective downloads").
 
 ## The matcher (`match_against`)

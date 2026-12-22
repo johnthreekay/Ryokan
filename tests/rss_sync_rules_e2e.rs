@@ -2544,6 +2544,54 @@ async fn a_trilogys_pack_brings_only_the_film_it_is_taken_for() {
     }
 }
 
+/// Subtitle files and archives posted under a show's name in the
+/// English-translated category: real titles.
+#[tokio::test]
+async fn a_subtitle_file_or_an_archive_is_not_taken() {
+    let rig = Rig::new().await;
+    let film = rig
+        .series(21399, "Kizumonogatari II: Nekketsu-hen", 1, "FINISHED")
+        .await;
+    set_format(&rig, film, "MOVIE").await;
+    rig.series(17074, "Monogatari Series: Second Season", 26, "FINISHED")
+        .await;
+    let subtitles = [
+        "[KizuSubs] Kizumonogatari II: Nekketsu-hen Subtitles.ass",
+        "[DameDame!] Monogatari Series Second Season - 21.zip",
+    ];
+    rig.serve(&[
+        item(subtitles[0], &hash(0x01)),
+        item(subtitles[1], &hash(0x02)),
+    ])
+    .await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new());
+    let decisions = rig.decisions().await;
+    for title in subtitles {
+        assert!(
+            decisions.iter().any(|d| d.starts_with(title)
+                && d.ends_with(
+                    "skipped: The title names a subtitle file or an archive, not a video"
+                )),
+            "{title}: {decisions:#?}"
+        );
+    }
+
+    // The film itself, in the next sync.
+    rig.serve(&[item(
+        "[RH] Kizumonogatari II Nekketsu-hen [B65692B0].mkv",
+        &hash(0x03),
+    )])
+    .await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x03)],
+        "{:#?}",
+        rig.decisions().await
+    );
+}
+
 // ── A title another entry can claim ──────────────────────────────────
 
 /// An AniList entry that ran in `years`.

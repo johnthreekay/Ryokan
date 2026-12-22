@@ -1859,3 +1859,40 @@ async fn a_pushed_trilogy_pack_brings_only_the_film_it_is_for() {
         Some((link.to_string(), Some(vec![1])))
     );
 }
+
+/// Real posts of Nyaa's English-translated category. A download with no
+/// video in it would hold the film's place until its import gives up.
+#[tokio::test]
+async fn a_pushed_subtitle_file_or_archive_is_skipped() {
+    let (state, id, count) = pushed_app(
+        "Kizumonogatari II: Nekketsu-hen",
+        "Kizumonogatari Part 2: Nekketsu",
+        1,
+        "FINISHED",
+    )
+    .await;
+    sqlx::query("UPDATE series SET format = 'MOVIE' WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "[KizuSubs] Kizumonogatari II: Nekketsu-hen Subtitles.ass",
+            'a',
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("not a video"), "body: {body}");
+    assert_eq!(adds(&count), 0);
+
+    let (_, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push("[RH] Kizumonogatari II Nekketsu-hen [B65692B0].mkv", 'b'),
+    )
+    .await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+}

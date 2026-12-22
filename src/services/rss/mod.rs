@@ -27,6 +27,10 @@ mod pack_files;
 use feed::{build_item_key, fetch_feeds, hashless_item_key};
 pub use pack_files::PackRefusal;
 
+/// Why a release whose title ends in `.ass` or `.zip` is not taken, as the
+/// automatic search does not (`auto_search::names_a_non_video_file`).
+const NOT_A_VIDEO: &str = "The title names a subtitle file or an archive, not a video";
+
 /// The `(rss_seen.source, rss_seen.source_id)` pair for a source.
 fn source_dedup_key(s: &RssSource) -> (&'static str, Option<i64>) {
     match s {
@@ -1841,6 +1845,28 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             continue;
         }
 
+        if auto_search::names_a_non_video_file(&item.title) {
+            skipped += 1;
+            let _ = rss::record_decision(
+                &state.db,
+                rss::DecisionRecord {
+                    item_key: &item_key,
+                    title: &item.title,
+                    link: &item.link,
+                    series_id: None,
+                    series_title: "",
+                    group_name: &item.group,
+                    is_batch: item.is_batch,
+                    decision: "skipped",
+                    reason: NOT_A_VIDEO,
+                    source: src_str,
+                    source_id: src_id,
+                },
+            )
+            .await;
+            continue;
+        }
+
         let found = match identified_series_match(&item, &gates.all_meta) {
             SeriesMatch::Found(found) => Some(found),
             SeriesMatch::LooksLike { winner, rival } => {
@@ -3203,6 +3229,9 @@ pub async fn judge_push(
     indexer_id: Option<i64>,
 ) -> Result<PushedGrab, String> {
     const NO_SERIES: &str = "no tracked series matched the release title";
+    if auto_search::names_a_non_video_file(title) {
+        return Err(NOT_A_VIDEO.to_string());
+    }
     let tracked = series::get_all(&state.db)
         .await
         .map_err(|e| e.to_string())?;
