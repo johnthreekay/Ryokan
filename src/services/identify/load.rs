@@ -5,8 +5,9 @@
 //! kinds) and `provider_metadata_cache` (full details with synonyms).
 //! [`load_franchise`] walks those level by level from the target, one
 //! query per level: chain edges (`PREQUEL` / `SEQUEL` / `PARENT`) up to
-//! [`MAX_CHAIN`] entries, and one hop through side stories, spin-offs,
-//! alternatives and summaries. TVDB placements come from anibridge's
+//! [`MAX_CHAIN`] entries, one hop through side stories, spin-offs,
+//! alternatives and summaries, and each side entry's own prequels and
+//! sequels. TVDB placements come from anibridge's
 //! loaded mappings, curated offsets from anime-relations. No network: an
 //! entry the caches don't hold is simply not in the franchise, which can
 //! only cost a veto.
@@ -27,6 +28,9 @@ use super::graph::{
 
 /// Entries on the main chain the walk takes at most.
 pub const MAX_CHAIN: usize = 40;
+/// Entries whose prequels and sequels the walk reads at most once the main
+/// chain is done: the side entries and what follows from them.
+const MAX_SIDE_WALK: usize = 60;
 
 /// Loaded franchises by root and inputs, with the cache fingerprint they
 /// were built from. Holds only the newest fingerprint's entries (no other
@@ -218,14 +222,22 @@ pub async fn tracked_entries(db: &SqlitePool, franchise: &Franchise) -> HashSet<
 }
 
 /// The walk [`load_graph`] makes, fed one level of relation edges at a
-/// time: chain edges (prequels and sequels either way, parents upward)
-/// up to [`MAX_CHAIN`] entries, and one hop from the chain through side
-/// edges. [`FranchiseGraph::around`] runs the same walk over a graph in
-/// memory.
+/// time. First the main chain (prequels and sequels either way, parents
+/// upward) up to [`MAX_CHAIN`] entries, with one hop from it through side
+/// edges. Then each side entry's own prequels and sequels: a remake's
+/// second season (`Rurouni Kenshin: Meiji Kenkaku Romantan - Kyoto
+/// Douran`) says the original's name as the remake does, and missing here
+/// its releases would tie between the two. A side entry's side edges are
+/// never walked. [`FranchiseGraph::around`] runs the same walk over a
+/// graph in memory.
 pub(super) struct Walk {
     nodes: BTreeMap<i64, GraphNode>,
     edges: Vec<GraphEdge>,
     chain: HashSet<i64>,
+    /// Entries off the chain, in the order found.
+    side: Vec<i64>,
+    /// How many of `side` have been handed out by [`Walk::level`].
+    side_walked: usize,
     walked: HashSet<i64>,
     level: Vec<i64>,
 }
@@ -237,6 +249,8 @@ impl Walk {
             nodes: BTreeMap::from([(id, root)]),
             edges: Vec::new(),
             chain: HashSet::from([id]),
+            side: Vec::new(),
+            side_walked: 0,
             walked: HashSet::new(),
             level: vec![id],
         }
@@ -247,6 +261,16 @@ impl Walk {
     pub(super) fn level(&mut self) -> &[i64] {
         let walked = &mut self.walked;
         self.level.retain(|id| walked.insert(*id));
+        if self.level.is_empty() {
+            // The chain is known: what is left of `side` is off it.
+            let end = self.side.len().min(MAX_SIDE_WALK);
+            self.level = self.side[self.side_walked.min(end)..end]
+                .iter()
+                .copied()
+                .filter(|id| !self.chain.contains(id) && walked.insert(*id))
+                .collect();
+            self.side_walked = end;
+        }
         &self.level
     }
 
@@ -269,8 +293,8 @@ impl Walk {
             } else {
                 (edge.to, edge.from)
             };
-            // A side entry's own edges are never walked.
-            if !self.chain.contains(&near) {
+            let on_chain = self.chain.contains(&near);
+            if !on_chain && !matches!(relation, Relation::Prequel | Relation::Sequel) {
                 continue;
             }
             self.edges.push(edge.clone());
@@ -284,12 +308,12 @@ impl Walk {
             self.nodes.entry(far).or_insert(node);
             // `far`'s parent is `near`: a child, a side entry.
             let child = relation == Relation::Parent && far == edge.from;
-            if relation.is_chain()
-                && !child
-                && self.chain.len() < MAX_CHAIN
-                && self.chain.insert(far)
-            {
-                next.push(far);
+            if on_chain && relation.is_chain() && !child {
+                if self.chain.len() < MAX_CHAIN && self.chain.insert(far) {
+                    next.push(far);
+                }
+            } else if !self.chain.contains(&far) && !self.side.contains(&far) {
+                self.side.push(far);
             }
         }
         self.level = next;
@@ -722,7 +746,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_walk_follows_the_chain_both_ways_and_one_side_hop() {
+    async fn the_walk_follows_the_chain_both_ways_and_the_side_entries_own_seasons() {
         let db = test_pool().await;
         let s1 = detail(1, "Show", "TV", 12, &[], &[(2, "SEQUEL", "TV", 12)]);
         let s2 = detail(
@@ -734,9 +758,17 @@ mod tests {
             &[(3, "SEQUEL", "TV", 12), (10, "SIDE_STORY", "OVA", 2)],
         );
         let s3 = detail(3, "Show 3rd Season", "TV", 12, &[], &[]);
-        // A side story's own relations are never walked.
-        let ova = detail(10, "Show OVA", "OVA", 2, &[], &[(11, "SPIN_OFF", "TV", 12)]);
-        for d in [&s1, &s2, &s3, &ova] {
+        // Off a side story, its sequels are read and its side entries not.
+        let ova = detail(
+            10,
+            "Show OVA",
+            "OVA",
+            2,
+            &[],
+            &[(11, "SPIN_OFF", "TV", 12), (12, "SEQUEL", "OVA", 2)],
+        );
+        let ova_2 = detail(12, "Show OVA 2", "OVA", 2, &[], &[(13, "SEQUEL", "OVA", 2)]);
+        for d in [&s1, &s2, &s3, &ova, &ova_2] {
             cache(&db, d).await;
         }
         // From the third season, the prequels come through the reverse
@@ -744,13 +776,40 @@ mod tests {
         let graph = load_graph(&db, &s3, 0).await;
         let mut ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
         ids.sort_unstable();
-        assert_eq!(ids, [1, 2, 3, 10]);
+        assert_eq!(ids, [1, 2, 3, 10, 12, 13]);
         let s2_node = graph.nodes.iter().find(|n| n.id == 2).unwrap();
         assert_eq!(s2_node.synonyms, ["Show S2"], "full details from the cache");
         let franchise = graph.build(3, &[]).unwrap();
         assert_eq!(franchise.entry(3).unwrap().frames.absolute, 24);
         assert!(franchise.entry(1).unwrap().on_chain);
-        assert!(!franchise.entry(10).unwrap().on_chain);
+        for side in [10, 12, 13] {
+            assert!(!franchise.entry(side).unwrap().on_chain, "{side}");
+        }
+    }
+
+    /// An entry the chain reaches after a side edge did is walked as the
+    /// chain's, its side entries included.
+    #[tokio::test]
+    async fn an_entry_reached_both_ways_is_the_chains() {
+        let db = test_pool().await;
+        let s1 = detail(
+            1,
+            "Show",
+            "TV",
+            12,
+            &[],
+            &[(3, "ALTERNATIVE", "TV", 12), (2, "SEQUEL", "TV", 12)],
+        );
+        let s2 = detail(2, "Show 2", "TV", 12, &[], &[(3, "SEQUEL", "TV", 12)]);
+        let s3 = detail(3, "Show 3", "TV", 12, &[], &[(4, "SIDE_STORY", "OVA", 1)]);
+        for d in [&s1, &s2, &s3] {
+            cache(&db, d).await;
+        }
+        let graph = load_graph(&db, &s1, 0).await;
+        let mut ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3, 4]);
+        assert!(graph.build(1, &[]).unwrap().entry(3).unwrap().on_chain);
     }
 
     #[test]
@@ -774,6 +833,7 @@ mod tests {
                 node(3, "Show 3rd Season", "TV"),
                 node(10, "Show OVA", "OVA"),
                 node(11, "Show Spin-off", "TV"),
+                node(12, "Show OVA 2", "OVA"),
                 node(20, "Other", "TV"),
                 node(21, "Other 2nd Season", "TV"),
             ],
@@ -781,8 +841,9 @@ mod tests {
                 edge(1, 2, "SEQUEL"),
                 edge(2, 3, "SEQUEL"),
                 edge(2, 10, "SIDE_STORY"),
-                // A side story's own relations are never walked.
+                // Of a side story's own relations, only the chain's.
                 edge(10, 11, "SPIN_OFF"),
+                edge(12, 10, "PREQUEL"),
                 edge(20, 21, "SEQUEL"),
             ],
             tvdb: vec![
@@ -803,8 +864,8 @@ mod tests {
         };
         let cut = graph.around(3).unwrap();
         let ids: Vec<i64> = cut.nodes.iter().map(|n| n.id).collect();
-        assert_eq!(ids, [1, 2, 3, 10]);
-        assert_eq!(cut.edges.len(), 3);
+        assert_eq!(ids, [1, 2, 3, 10, 12]);
+        assert_eq!(cut.edges.len(), 4);
         assert_eq!(cut.tvdb.len(), 1);
         assert_eq!(cut.nodes[3].title_romaji, "Show OVA", "full node kept");
         let franchise = cut.build(3, &[]).unwrap();

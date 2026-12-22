@@ -1433,12 +1433,9 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 .await;
                 continue;
             }
-            SeriesMatch::Shared { winner, other } => {
+            SeriesMatch::Tied { winner, reason } => {
                 skipped += 1;
-                let reason = format!(
-                    "Fits {other} as well, also in the library | {}",
-                    build_match_diag(&item, Some(&winner), 0)
-                );
+                let reason = format!("{reason} | {}", build_match_diag(&item, Some(&winner), 0));
                 let _ = rss::record_decision(
                     &state.db,
                     rss::DecisionRecord {
@@ -2566,9 +2563,7 @@ pub async fn judge_push(
                 rival.reason
             ));
         }
-        SeriesMatch::Shared { other, .. } => {
-            return Err(format!("Fits {other} as well, also in the library"));
-        }
+        SeriesMatch::Tied { reason, .. } => return Err(reason),
         SeriesMatch::None => return Err(NO_SERIES.to_string()),
     };
     // As for a feed item: an automatic grab takes a release only when
@@ -3650,11 +3645,13 @@ enum SeriesMatch {
         winner: MatchResult,
         rival: identify::Rival,
     },
-    /// Another tracked series fits the release just as well: Sonarr's
-    /// ambiguous release, which neither takes.
-    Shared {
+    /// Another entry fits the release just as well, and the winner may not
+    /// take it: the entry is tracked too (Sonarr's ambiguous release, which
+    /// neither takes), or the title's name says more than either's
+    /// (`identify::names_past_a_tie`).
+    Tied {
         winner: MatchResult,
-        other: String,
+        reason: String,
     },
     None,
 }
@@ -3663,7 +3660,7 @@ impl SeriesMatch {
     fn found(self) -> Option<MatchResult> {
         match self {
             SeriesMatch::Found(m) => Some(m),
-            SeriesMatch::LooksLike { .. } | SeriesMatch::Shared { .. } | SeriesMatch::None => None,
+            SeriesMatch::LooksLike { .. } | SeriesMatch::Tied { .. } | SeriesMatch::None => None,
         }
     }
 }
@@ -3674,7 +3671,9 @@ impl SeriesMatch {
 /// tracked series that the year in the title is does. Never a runner-up by
 /// score: the runner-up is the series the release fits worse. When
 /// another tracked series fits it just as well (a tie), neither takes it,
-/// as Sonarr rejects a release two library series match.
+/// as Sonarr rejects a release two library series match. A tie
+/// with an untracked entry is the winner's, unless the title's name says
+/// more than both.
 fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMatch {
     let Some(winner) = best_series_match(item, all_meta) else {
         return SeriesMatch::None;
@@ -3700,9 +3699,17 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
     let rival = match identify::identify_parsed(franchise, &winner.parsed.title) {
         identify::Verdict::Rival(rival) => rival,
         identify::Verdict::Ambiguous { entry, title } if row_for(entry).is_some() => {
-            return SeriesMatch::Shared {
+            return SeriesMatch::Tied {
                 winner,
-                other: title,
+                reason: format!("Fits {title} as well, also in the library"),
+            };
+        }
+        identify::Verdict::Ambiguous { entry, title }
+            if identify::names_past_a_tie(franchise, entry, &winner.parsed.title) =>
+        {
+            return SeriesMatch::Tied {
+                winner,
+                reason: format!("Fits {title} as well, and its name says more than either"),
             };
         }
         _ => return SeriesMatch::Found(winner),

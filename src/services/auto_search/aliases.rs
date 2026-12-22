@@ -563,6 +563,13 @@ impl GatePrecompute {
         identify::later_namesake(self.franchise.as_ref()?, &release_title::parse(title), year)
     }
 
+    /// `identify::names_past_a_tie` for a title that ties with `entry`.
+    pub fn names_past_a_tie(&self, title: &str, entry: i64) -> bool {
+        self.franchise.as_ref().is_some_and(|franchise| {
+            identify::names_past_a_tie(franchise, entry, &release_title::parse(title))
+        })
+    }
+
     /// For a film or one-episode entry searched as one release: judge a
     /// title that names no episode by RSS's rule (`rss::WholeEntry`). `None`
     /// for every other search, including a batch list's `Single` target over

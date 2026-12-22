@@ -739,7 +739,7 @@ fn an_entry_name_beside_franchise_words_names_the_entry() {
     assert!(
         matches!(
             identified_series_match(&item(title), &metas),
-            SeriesMatch::Shared { .. }
+            SeriesMatch::Tied { .. }
         ),
         "{title}"
     );

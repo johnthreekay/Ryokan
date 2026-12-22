@@ -1533,3 +1533,173 @@ fn only_a_later_series_off_the_main_chain_is_a_namesake() {
     // Both on the air at once.
     assert_eq!(with(|g| g.nodes[2].season_year = Some(2011)), None);
 }
+
+/// The 1996 Rurouni Kenshin, its 2023 remake (`ALTERNATIVE`) and the
+/// remake's two sequels, with AniList's titles, relations and counts.
+fn kenshin() -> FranchiseGraph {
+    let edge = |from, to, relation: &str| GraphEdge {
+        from,
+        to,
+        relation: relation.to_string(),
+    };
+    let mut g = graph(
+        &[
+            tv(
+                45,
+                "Rurouni Kenshin: Meiji Kenkaku Romantan",
+                "Rurouni Kenshin",
+                94,
+                1996,
+            ),
+            tv(
+                142877,
+                "Rurouni Kenshin: Meiji Kenkaku Romantan (2023)",
+                "Rurouni Kenshin (2023)",
+                24,
+                2023,
+            ),
+            tv(
+                171637,
+                "Rurouni Kenshin: Meiji Kenkaku Romantan - Kyoto Douran",
+                "Rurouni Kenshin -Kyoto Disturbance-",
+                23,
+                2024,
+            ),
+        ],
+        &[(171637, 142877)],
+    );
+    g.nodes[0].synonyms = vec!["Rurouni Kenshin: Meiji Swordsman Romantic Story".to_string()];
+    for (node, end) in g.nodes.iter_mut().zip([1998, 2023, 2025]) {
+        node.end_year = Some(end);
+    }
+    g.edges.extend([
+        edge(45, 142877, "ALTERNATIVE"),
+        edge(142877, 45, "ALTERNATIVE"),
+        edge(142877, 171637, "SEQUEL"),
+        edge(171637, 188665, "SEQUEL"),
+    ]);
+    // Announced: no count, no year.
+    g.nodes.push(GraphNode {
+        id: 188665,
+        title_romaji: "Rurouni Kenshin: Meiji Kenkaku Romantan 3rd Season".to_string(),
+        format: "TV".to_string(),
+        ..GraphNode::default()
+    });
+    g
+}
+
+/// The remake's second season as its groups title it, and the name of the
+/// file in the first torrent.
+const KYOTO_DOURAN: [&str; 3] = [
+    "[Erai-raws] Rurouni Kenshin: Meiji Kenkaku Romantan - Kyoto Douran - 21 [1080p CR WEBRip HEVC EAC3][MultiSub][00FB19D1]",
+    "[Erai-raws] Rurouni Kenshin - Kyoto Douran - 21 [1080p CR WEBRip HEVC EAC3][MultiSub][00FB19D1].mkv",
+    "[New-raws] Rurouni Kenshin Meiji Kenkaku Romantan - Kyoto Douran - 05 [1080p] [CR].mkv",
+];
+
+#[test]
+fn a_remakes_second_season_is_not_the_originals() {
+    // The original's franchise as the loader walks it.
+    let walked = kenshin().around(45).expect("45 is a node");
+    for title in KYOTO_DOURAN {
+        assert_rival(verdict(&walked, 45, title), 171637, Tier::NamesMore);
+        let own = kenshin().around(171637).unwrap();
+        assert_eq!(verdict(&own, 171637, title), Verdict::Target, "{title}");
+    }
+    // The original's own releases stay its own.
+    for title in [
+        "(Hi10)_Rurouni_Kenshin_-_03_(480p)_(DragonFox).mkv",
+        "[Group] Rurouni Kenshin - 62 [DVD 480p].mkv",
+    ] {
+        assert!(!verdict(&walked, 45, title).is_veto(), "{title}");
+    }
+}
+
+/// The remake's first season as two groups post it: no year, the original's
+/// name, and a season 1 the original has as well.
+#[test]
+fn a_remakes_first_season_may_be_the_remakes() {
+    let whole = kenshin();
+    // Before the remake's own relations are cached.
+    let mut fresh = kenshin();
+    fresh.nodes.retain(|n| matches!(n.id, 45 | 142877));
+    let remake = "Rurouni Kenshin: Meiji Kenkaku Romantan (2023)";
+    for title in [
+        "Rurouni Kenshin S01E20 Meiji Swordsman Romantic Story Act Zero Part One 1080p CR WEB-DL AAC2.0 H 264-VARYG (Rurouni Kenshin: Meiji Kenkaku Romantan, Dual-Audio, Multi-Subs)",
+        "Rurouni Kenshin S01E21 Meiji Swordsman Romantic Story Act Zero Part Two 1080p CR WEB-DL AAC2.0 H 264-VARYG (Rurouni Kenshin: Meiji Kenkaku Romantan, Dual-Audio, Multi-Subs)",
+        "Rurouni Kenshin - Meiji Kenkaku Romantan - S01E23 - MULTi 1080p WEB x264 -NanDesuKa (CR).mkv (Japanese, Spanish, English, Portuguese, Hindi Dubs)",
+        "Rurouni Kenshin - Meiji Kenkaku Romantan - S01E24 - MULTi 1080p WEB x264 -NanDesuKa (CR).mkv (Japanese, Spanish, Portuguese, English, Hindi Dubs)",
+    ] {
+        for g in [&whole, &fresh] {
+            assert!(!verdict(g, 45, title).is_veto(), "{title}");
+            for posted in [Some(2024), None] {
+                assert_eq!(
+                    later(g, 45, title, posted).as_deref(),
+                    Some(remake),
+                    "{title}"
+                );
+            }
+        }
+        assert_eq!(later(&whole, 142877, title, 2024), None, "{title}");
+    }
+    for (title, posted) in [
+        (
+            "[S-A] Rurouni Kenshin - 01 [R2][x264-ogg][EDC05826].mkv",
+            2008,
+        ),
+        ("[AHSH] Rurouni Kenshin - 03 [480p].mkv", 2014),
+        // More episodes than the remake has.
+        (
+            "[Erai-raws] Rurouni Kenshin - Meiji Kenkaku Romantan - 01 ~ 94 [480p][BATCH][Multiple Subtitle]",
+            2024,
+        ),
+    ] {
+        for g in [&whole, &fresh] {
+            assert!(!verdict(g, 45, title).is_veto(), "{title}");
+            assert_eq!(later(g, 45, title, posted), None, "{title}");
+        }
+    }
+}
+
+#[test]
+fn a_tie_between_two_names_that_both_stop_short_of_the_titles_is_seen() {
+    // Before the remake's own relations are cached: only the entries the
+    // original's detail names.
+    let mut known = kenshin();
+    known.nodes.retain(|n| matches!(n.id, 45 | 142877));
+    known
+        .edges
+        .retain(|e| matches!((e.from, e.to), (45, 142877) | (142877, 45)));
+    let franchise = known.build(45, &[]).unwrap();
+    let past = |title: &str| {
+        let parsed = release_title::parse(title);
+        match identify_parsed(&franchise, &parsed) {
+            Verdict::Ambiguous { entry, .. } => {
+                assert_eq!(entry, 142877, "{title}");
+                names_past_a_tie(&franchise, entry, &parsed)
+            }
+            other => panic!("{title}: {other:?}"),
+        }
+    };
+    for title in KYOTO_DOURAN {
+        assert!(past(title), "{title}");
+    }
+    // Every word is one of the tied entries'.
+    assert!(!past(
+        "[Group] Meiji Kenkaku Romantan: Rurouni Kenshin - 05 [1080p].mkv"
+    ));
+    for title in [
+        // The original's name exactly: no tie to begin with.
+        "[Group] Rurouni Kenshin - 05 [1080p].mkv",
+        // An episode title after the number is no part of the name.
+        "[Group] Rurouni Kenshin - 05 - The Reverse-Blade Sword [1080p].mkv",
+    ] {
+        assert_eq!(identify(&franchise, title), Verdict::Target, "{title}");
+    }
+    let parsed = release_title::parse(KYOTO_DOURAN[0]);
+    assert!(!names_past_a_tie(&franchise, 171637, &parsed), "unknown");
+    // An alternate title on the series claims the words.
+    let named = known
+        .build(45, &["Rurouni Kenshin Kyoto Douran".to_string()])
+        .unwrap();
+    assert!(!names_past_a_tie(&named, 142877, &parsed));
+}

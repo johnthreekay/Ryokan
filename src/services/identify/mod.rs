@@ -65,6 +65,7 @@ pub use load::{
     load_franchises_for_series, load_graph, tracked_entries,
 };
 
+use crate::services::misgrab::verdict::content_tokens;
 use crate::services::release_title::{self, ParsedTitle};
 use graph::{Field, NameFields};
 use names::NameForm;
@@ -701,6 +702,35 @@ pub fn is_target_by_year(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
             identify_parsed(franchise, parsed),
             Verdict::Target | Verdict::Spans
         )
+}
+
+/// Whether the title's name says a word that neither side of a tie has:
+/// not the target, nor `entry`, which [`identify`] answered `Ambiguous`
+/// with. `Rurouni Kenshin: Meiji Kenkaku Romantan - Kyoto Douran` names
+/// the 1996 series and its 2023 remake equally well, and is the remake's
+/// second season. While the franchise doesn't hold that entry (its
+/// relations are not cached yet, or AniList has none), the word is the
+/// only sign of it, and the tie is no reason to take the release. False
+/// for an `entry` the franchise doesn't know.
+pub fn names_past_a_tie(franchise: &Franchise, entry: i64, parsed: &ParsedTitle) -> bool {
+    let Some(other) = franchise.entry(entry) else {
+        return false;
+    };
+    let known: HashSet<&str> = [franchise.target(), other]
+        .into_iter()
+        .flat_map(|e| NameFields::ALL.into_iter().flat_map(|f| e.names.get(f)))
+        .flat_map(|form| form.latin.iter().map(String::as_str))
+        .collect();
+    // Release noise (`Vol. 1`, `BDMV`) names nothing. `final` is on that
+    // list for `Final Season`, which `NameForm` has already taken out:
+    // here it is an entry's (`Fruits Basket the Final`).
+    let names_something = |word: &str| word == "final" || !content_tokens(word).is_empty();
+    parsed
+        .name_zones()
+        .names
+        .iter()
+        .flat_map(|name| NameForm::of(name).latin)
+        .any(|word| !known.contains(word.as_str()) && names_something(&word))
 }
 
 /// The title's side: its main names' tokens, numbers it writes, notes

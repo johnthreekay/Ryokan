@@ -1680,23 +1680,39 @@ impl AutoQueryCtx<'_> {
                 (alias_match, Some(note))
             }
             MatchOutcome::Matched(alias_match, identity) => {
-                // A tie with another library series: neither series takes
-                // it automatically (Sonarr's rule).
                 if self.require_verbatim
                     && let Some(note) = &identity
                     && note.verdict == IdentityVerdict::Ambiguous
-                    && note.entry.is_some_and(|e| self.gate.is_tracked(e))
+                    && let Some(entry) = note.entry
                 {
-                    tracing::debug!(
-                        "identify: {:?} fits {} as well, also in the library",
-                        result.title,
-                        note.entry_title
-                    );
-                    self.fuzzy_rejected
-                        .lock()
-                        .unwrap()
-                        .note_shared(&result.title, &note.entry_title);
-                    return None;
+                    // A tie with another library series: neither series
+                    // takes it automatically (Sonarr's rule).
+                    if self.gate.is_tracked(entry) {
+                        tracing::debug!(
+                            "identify: {:?} fits {} as well, also in the library",
+                            result.title,
+                            note.entry_title
+                        );
+                        self.fuzzy_rejected
+                            .lock()
+                            .unwrap()
+                            .note_shared(&result.title, &note.entry_title);
+                        return None;
+                    }
+                    // A tie between two names that are both only the start
+                    // of the title's: it is a third entry's.
+                    if self.gate.names_past_a_tie(&result.title, entry) {
+                        tracing::debug!(
+                            "identify: {:?} fits {} as well, and says more than either name",
+                            result.title,
+                            note.entry_title
+                        );
+                        self.fuzzy_rejected
+                            .lock()
+                            .unwrap()
+                            .note_inexact(&result.title);
+                        return None;
+                    }
                 }
                 (alias_match, identity)
             }

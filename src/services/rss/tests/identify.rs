@@ -282,7 +282,10 @@ fn a_release_two_tracked_series_fit_alike_goes_to_neither() {
     let both = vec![meta(&first, &graph), meta(&second, &graph)];
     assert!(best_series_match(&release, &both).is_some());
     match identified_series_match(&release, &both) {
-        SeriesMatch::Shared { other, .. } => assert!(other.starts_with("Kaguya-sama"), "{other}"),
+        SeriesMatch::Tied { reason, .. } => {
+            assert!(reason.starts_with("Fits Kaguya-sama"), "{reason}");
+            assert!(reason.ends_with("also in the library"), "{reason}");
+        }
         _ => panic!("expected the release to fit both tracked seasons"),
     }
 }
@@ -645,5 +648,73 @@ fn a_cour_with_an_episode_0_leaves_13_to_the_next_one() {
         assert_eq!(taken(next, &[&first, &second]), found, "{next}");
         assert_eq!(taken(own, &[&first]), Some((1, vec![5])), "{own}");
         assert_eq!(taken(own, &[&second]), None, "{own}");
+    }
+}
+
+/// The 1996 Rurouni Kenshin tracked, its 2023 remake and the remake's
+/// second season not. `hydrated`: whether the caches hold the remake's own
+/// relations yet, which name the second season.
+fn kenshin(hydrated: bool) -> Vec<SeriesMeta> {
+    let edge = |from, to, relation: &str| GraphEdge {
+        from,
+        to,
+        relation: relation.to_string(),
+    };
+    let name = "Rurouni Kenshin: Meiji Kenkaku Romantan";
+    let mut graph = FranchiseGraph {
+        nodes: vec![
+            node(45, name, "TV", 94, 1996),
+            node(142877, &format!("{name} (2023)"), "TV", 24, 2023),
+        ],
+        edges: vec![edge(45, 142877, "ALTERNATIVE")],
+        ..FranchiseGraph::default()
+    };
+    if hydrated {
+        graph.nodes.push(node(
+            171637,
+            &format!("{name} - Kyoto Douran"),
+            "TV",
+            23,
+            2024,
+        ));
+        graph.edges.push(edge(142877, 171637, "SEQUEL"));
+    }
+    let graph = graph.around(45).expect("45 is a node");
+    vec![meta(&series(1, 45, name, 94, 1996), &graph)]
+}
+
+#[test]
+fn a_remakes_second_season_does_not_go_to_the_original() {
+    for title in [
+        "[Erai-raws] Rurouni Kenshin: Meiji Kenkaku Romantan - Kyoto Douran - 07 [1080p CR WEB-DL AVC AAC][MultiSub][FD084604]",
+        "[New-raws] Rurouni Kenshin Meiji Kenkaku Romantan - Kyoto Douran - 08 [1080p] [CR].mkv",
+    ] {
+        // The matcher alone gives it to the original...
+        let all = kenshin(true);
+        assert!(best_series_match(&item(title), &all).is_some(), "{title}");
+        // ...the franchise knows whose it is...
+        match identified_series_match(&item(title), &all) {
+            SeriesMatch::LooksLike { rival, .. } => {
+                assert_eq!(rival.entry, Some(171637), "{title}")
+            }
+            _ => panic!("{title}: expected the second season to be named"),
+        }
+        // ...and before it does, the title still says more than the
+        // original's name and the remake's.
+        match identified_series_match(&item(title), &kenshin(false)) {
+            SeriesMatch::Tied { reason, .. } => {
+                assert!(reason.ends_with("says more than either"), "{reason}");
+            }
+            _ => panic!("{title}: expected a tie nobody takes"),
+        }
+    }
+    // A release of the shared name alone is still the tracked series'.
+    for hydrated in [false, true] {
+        let release = item("[Group] Rurouni Kenshin: Meiji Kenkaku Romantan - 07 [DVD 480p].mkv");
+        assert!(
+            identified_series_match(&release, &kenshin(hydrated))
+                .found()
+                .is_some_and(|m| m.series.id == 1)
+        );
     }
 }

@@ -43,6 +43,18 @@ fn nyaa_results_page(items_xml: &str) -> String {
 /// 40-char hex Nyaa prints: the parser builds the magnet from it, and it is
 /// the candidate's dedup key.
 fn nyaa_row(info_hash: &str, view_id: u64, title: &str, size: &str, seeders: i32) -> String {
+    nyaa_row_posted(info_hash, view_id, title, size, seeders, "01 Apr 2024")
+}
+
+/// [`nyaa_row`] for a release posted on `day` (`01 Apr 2024`).
+fn nyaa_row_posted(
+    info_hash: &str,
+    view_id: u64,
+    title: &str,
+    size: &str,
+    seeders: i32,
+    day: &str,
+) -> String {
     let title = title
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -52,7 +64,7 @@ fn nyaa_row(info_hash: &str, view_id: u64, title: &str, size: &str, seeders: i32
   <title>{title}</title>
   <link>https://nyaa.si/download/{view_id}.torrent</link>
   <guid isPermaLink="true">https://nyaa.si/view/{view_id}</guid>
-  <pubDate>Mon, 01 Apr 2024 12:00:00 -0000</pubDate>
+  <pubDate>{day} 12:00:00 -0000</pubDate>
   <nyaa:seeders>{seeders}</nyaa:seeders>
   <nyaa:leechers>0</nyaa:leechers>
   <nyaa:downloads>100</nyaa:downloads>
@@ -4439,6 +4451,194 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
     unset_nyaa_base();
 }
 
+/// The 1996 Rurouni Kenshin with episodes 3 and 24 on disk, and what the caches
+/// know of its franchise: the 2023 remake from the series' own relations,
+/// and once `hydrated` the remake's second season from the remake's.
+async fn kenshin_1996(
+    hydrated: bool,
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let name = "Rurouni Kenshin: Meiji Kenkaku Romantan";
+    let entry = |id: i64, romaji: &str, english: &str, episodes: i32, years: (i32, i32)| {
+        let mut detail = detail_for(id, romaji);
+        detail.title_english = english.into();
+        detail.title_native = String::new();
+        detail.episodes = Some(episodes);
+        detail.season_year = Some(years.0);
+        detail.end_year = Some(years.1);
+        detail
+    };
+    let mut original = entry(45, name, "Rurouni Kenshin", 94, (1996, 1998));
+    original.synonyms = vec!["Rurouni Kenshin: Meiji Swordsman Romantic Story".into()];
+    let remake = entry(
+        142877,
+        &format!("{name} (2023)"),
+        "Rurouni Kenshin (2023)",
+        24,
+        (2023, 2023),
+    );
+    let kyoto = entry(
+        171637,
+        &format!("{name} - Kyoto Douran"),
+        "Rurouni Kenshin -Kyoto Disturbance-",
+        23,
+        (2024, 2025),
+    );
+    let (state, series_id, client, root) = series_on_disk(
+        45,
+        name,
+        &[(3, "[DVD 480p]"), (24, "[DVD 480p]")],
+        default_config(),
+    )
+    .await;
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, 45, None, &original)
+        .await
+        .unwrap();
+    seed_relatives_in_caches(&state.db, &original, &[(&remake, "ALTERNATIVE")]).await;
+    if hydrated {
+        seed_relatives_in_caches(&state.db, &remake, &[(&kyoto, "SEQUEL")]).await;
+        // Writing the remake's relations dropped the row the original's
+        // wrote into them, as the metadata walk's order does.
+        seed_relatives_in_caches(&state.db, &original, &[(&remake, "ALTERNATIVE")]).await;
+    }
+    (state, series_id, client, root)
+}
+
+/// The remake's second season is titled with the 1996 series' whole name
+/// and a plain episode number. Episode 21 is missing, and episode 3 a file
+/// a better copy may replace.
+#[tokio::test]
+async fn a_remakes_second_season_is_not_grabbed_for_the_original() {
+    let _gate = ENV_LOCK.lock().await;
+    let kyoto_douran = |tail: &str| {
+        format!("[Erai-raws] Rurouni Kenshin: Meiji Kenkaku Romantan - Kyoto Douran - {tail}")
+    };
+    let _nyaa = nyaa_listing(&[
+        (
+            &kyoto_douran("21 [1080p CR WEBRip HEVC EAC3][MultiSub][00FB19D1]"),
+            0x8301,
+        ),
+        (
+            "[Erai-raws] Rurouni Kenshin - Kyoto Douran - 03 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            0x8302,
+        ),
+    ])
+    .await;
+    for hydrated in [false, true] {
+        for episode in [21, 3] {
+            let (state, series_id, client, _root) = kenshin_1996(hydrated).await;
+            let axum::Json(report) = auto_search_episode(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((series_id, episode)),
+                axum::extract::Query(AutoSearchQuery::default()),
+            )
+            .await
+            .expect("episode search");
+            assert!(
+                report.grabbed.is_empty() && client.add_calls().is_empty(),
+                "hydrated {hydrated}, episode {episode}: {:?}",
+                report.grabbed
+            );
+            let why = if hydrated {
+                "fit another entry of it better"
+            } else {
+                "none named the series exactly"
+            };
+            assert!(
+                report
+                    .skipped
+                    .iter()
+                    .any(|line| line.contains(why) && line.contains("Kyoto Douran")),
+                "hydrated {hydrated}, episode {episode}: {report:?}"
+            );
+        }
+    }
+    unset_nyaa_base();
+
+    // The original's own release is still taken, with the remake outside
+    // the library.
+    let own = "[AHSH] Rurouni Kenshin - 02 [480p].mkv";
+    let _nyaa = nyaa_listing_posted(&[(own, 0x8303, "02 Jan 2014")]).await;
+    for hydrated in [false, true] {
+        let (state, series_id, _client, _root) = kenshin_1996(hydrated).await;
+        let axum::Json(report) = auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((series_id, 2)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .expect("episode search");
+        assert_eq!(report.grabbed.len(), 1, "hydrated {hydrated}: {report:?}");
+    }
+    unset_nyaa_base();
+}
+
+/// Two groups post the remake's first season with no year, one under the
+/// original's name and one under a synonym only the original has. Episodes
+/// 20, 21 and 23 are missing, and episode 24 a file a better copy may
+/// replace.
+#[tokio::test]
+async fn a_remakes_first_season_is_not_grabbed_for_the_original() {
+    let _gate = ENV_LOCK.lock().await;
+    let varyg = |tail: &str| {
+        format!(
+            "Rurouni Kenshin {tail} 1080p CR WEB-DL AAC2.0 H 264-VARYG (Rurouni Kenshin: Meiji Kenkaku Romantan, Dual-Audio, Multi-Subs)"
+        )
+    };
+    let _nyaa = nyaa_listing_posted(&[
+        (
+            &varyg("S01E20 Meiji Swordsman Romantic Story Act Zero Part One"),
+            0x8311,
+            "25 Feb 2024",
+        ),
+        (
+            &varyg("S01E21 Meiji Swordsman Romantic Story Act Zero Part Two"),
+            0x8312,
+            "03 Mar 2024",
+        ),
+        (
+            "Rurouni Kenshin - Meiji Kenkaku Romantan - S01E23 - MULTi 1080p WEB x264 -NanDesuKa (CR).mkv (Japanese, Spanish, English, Portuguese, Hindi Dubs)",
+            0x8313,
+            "17 Mar 2024",
+        ),
+        (
+            "Rurouni Kenshin - Meiji Kenkaku Romantan - S01E24 - MULTi 1080p WEB x264 -NanDesuKa (CR).mkv (Japanese, Spanish, Portuguese, English, Hindi Dubs)",
+            0x8314,
+            "24 Mar 2024",
+        ),
+    ])
+    .await;
+    for hydrated in [false, true] {
+        for episode in [20, 21, 23, 24] {
+            let (state, series_id, client, _root) = kenshin_1996(hydrated).await;
+            let axum::Json(report) = auto_search_episode(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((series_id, episode)),
+                axum::extract::Query(AutoSearchQuery::default()),
+            )
+            .await
+            .expect("episode search");
+            assert!(
+                report.grabbed.is_empty() && client.add_calls().is_empty(),
+                "hydrated {hydrated}, episode {episode}: {:?}",
+                report.grabbed
+            );
+            assert!(
+                report.skipped.iter().any(|line| {
+                    line.contains("could be a later show of the same name")
+                        && line.contains("Meiji Kenkaku Romantan (2023)")
+                }),
+                "hydrated {hydrated}, episode {episode}: {report:?}"
+            );
+        }
+    }
+    unset_nyaa_base();
+}
+
 /// A split part (Steel Ball Run 2nd - 3rd STAGE, offset 1 from 1st STAGE,
 /// absolute only) queries the number its releases carry, and the list keeps
 /// only the release that is really the episode. Every pass that names an
@@ -5615,10 +5815,19 @@ async fn pin_as_remux(db: &sqlx::SqlitePool, series_id: i64, episode: i32) {
 
 /// Nyaa answering every search with `rows` (`(title, hash seed)`).
 async fn nyaa_listing(rows: &[(&str, u64)]) -> MockServer {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|&(title, n)| (title, n, "01 Apr 2024"))
+        .collect();
+    nyaa_listing_posted(&rows).await
+}
+
+/// [`nyaa_listing`] with the day each release was posted.
+async fn nyaa_listing_posted(rows: &[(&str, u64, &str)]) -> MockServer {
     let server = MockServer::start().await;
     let items: String = rows
         .iter()
-        .map(|(title, n)| nyaa_row(&format!("{n:040x}"), *n, title, "2.0 GiB", 40))
+        .map(|(title, n, day)| nyaa_row_posted(&format!("{n:040x}"), *n, title, "2.0 GiB", 40, day))
         .collect();
     Mock::given(method("GET"))
         .and(path("/"))

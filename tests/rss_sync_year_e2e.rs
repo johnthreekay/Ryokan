@@ -258,15 +258,22 @@ async fn the_later_show_in_the_library_takes_its_own_releases() {
 }
 
 /// The cached relation of a series to its remake.
-async fn relate_remake(db: &sqlx::SqlitePool, original: i64, remake: i64, title: &str, year: i32) {
+async fn relate_remake(
+    db: &sqlx::SqlitePool,
+    original: i64,
+    remake: i64,
+    (romaji, english): (&str, &str),
+    year: i32,
+) {
     sqlx::query(
         "INSERT INTO provider_relations_cache (provider_id, related_provider_id, relation_type, \
-         title_romaji, format, status, season_year, media_type) \
-         VALUES (?, ?, 'ALTERNATIVE', ?, 'TV', 'RELEASING', ?, 'ANIME')",
+         title_romaji, title_english, format, status, season_year, media_type) \
+         VALUES (?, ?, 'ALTERNATIVE', ?, ?, 'TV', 'RELEASING', ?, 'ANIME')",
     )
     .bind(original)
     .bind(remake)
-    .bind(title)
+    .bind(romaji)
+    .bind(english)
     .bind(year)
     .execute(db)
     .await
@@ -278,7 +285,7 @@ async fn an_ended_series_takes_nothing_of_a_remake_on_the_air() {
     let _serial = SYNC_SERIAL.lock().await;
     let db = in_memory_pool().await;
     seed_cached(&db, 516, ("Keroro Gunsou", "Sgt. Frog"), 358, (2004, 2011)).await;
-    relate_remake(&db, 516, 216557, "Keroro Gunsou☆", 2026).await;
+    relate_remake(&db, 516, 216557, ("Keroro Gunsou☆", "KERORO☆"), 2026).await;
 
     let own = "[Group] Keroro Gunsou (2004) - 12 [480p]";
     let (summary, hashes, decisions) = sync(&db, &[REMAKE_DATED, REMAKE_BARE, own]).await;
@@ -296,6 +303,34 @@ async fn an_ended_series_takes_nothing_of_a_remake_on_the_air() {
             .find(|d| d.title == title)
             .unwrap_or_else(|| panic!("no decision for {title}"));
         assert_eq!(decision.decision, "rejected");
+        assert!(decision.reason.starts_with(reason), "{}", decision.reason);
+    }
+}
+
+#[tokio::test]
+async fn an_ended_series_takes_nothing_of_a_remakes_first_season() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let name = "Rurouni Kenshin: Meiji Kenkaku Romantan";
+    seed_cached(&db, 45, (name, "Rurouni Kenshin"), 94, (1996, 1998)).await;
+    let remake = format!("{name} (2023)");
+    relate_remake(&db, 45, 142877, (&remake, "Rurouni Kenshin (2023)"), 2023).await;
+
+    let remakes = [
+        "Rurouni Kenshin S01E21 Meiji Swordsman Romantic Story Act Zero Part Two 1080p CR WEB-DL AAC2.0 H 264-VARYG (Rurouni Kenshin: Meiji Kenkaku Romantan, Dual-Audio, Multi-Subs)",
+        "Rurouni Kenshin - Meiji Kenkaku Romantan - S01E24 - MULTi 1080p WEB x264 -NanDesuKa (CR).mkv (Japanese, Spanish, Portuguese, English, Hindi Dubs)",
+    ];
+    let own = "[Group] Rurouni Kenshin (1996) - 25 [480p]";
+    let (summary, hashes, decisions) = sync(&db, &[remakes[0], remakes[1], own]).await;
+
+    assert_eq!(hashes, [hash(3)], "{summary:?}\n{decisions:#?}");
+    for title in remakes {
+        let decision = decisions
+            .iter()
+            .find(|d| d.title == title)
+            .unwrap_or_else(|| panic!("no decision for {title}"));
+        assert_eq!(decision.decision, "rejected");
+        let reason = "Could be Rurouni Kenshin: Meiji Kenkaku Romantan (2023), a later show";
         assert!(decision.reason.starts_with(reason), "{}", decision.reason);
     }
 }

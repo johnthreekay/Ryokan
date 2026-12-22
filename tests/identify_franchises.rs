@@ -169,6 +169,20 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[Leopard-Raws] Fruits Basket (2019) - 25 END (TX 1280x720 x264 AAC).mp4",
         Rival(Structure, 105334),
     ),
+    // The remake's third season, two sequels away from the entry the 2001
+    // series is related to. (https://nyaa.si/view/1401133)
+    (
+        "fruits-basket",
+        120,
+        "[Erai-raws] Fruits Basket the Final - 12 [1080p].mkv",
+        Rival(NamesMore, 124194),
+    ),
+    (
+        "fruits-basket",
+        124194,
+        "[Erai-raws] Fruits Basket the Final - 12 [1080p].mkv",
+        Target,
+    ),
     // Same words, both long enough, but the name is the 1999 series'
     // exactly (the 2011 one is `HUNTER×HUNTER (2011)`): Sonarr's reading.
     // An alternate title on the 2011 series restores the tie.
@@ -635,8 +649,10 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
 fn real_titles_identify_against_real_franchises() {
     let mut failures = Vec::new();
     for &(name, target, title, expect) in CASES {
+        // Each franchise as the loader walks it from the target.
         let franchise = load(name)
-            .build(target, &[])
+            .around(target)
+            .and_then(|graph| graph.build(target, &[]))
             .unwrap_or_else(|| panic!("{name}: {target} is no entry"));
         let verdict = identify::identify(&franchise, title);
         if !matches(&verdict, expect) {
