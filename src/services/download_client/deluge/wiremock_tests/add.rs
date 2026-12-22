@@ -221,3 +221,62 @@ async fn refuses_a_non_url_release_before_any_request() {
     )
     .await;
 }
+
+/// The file picker's preview calls `add_torrent_paused` for a release
+/// that may already be in Deluge: the series' own download in flight, a
+/// seeding copy of an imported grab, or a torrent the user added by hand.
+/// Its files and state are left alone, as qBittorrent's impl does.
+#[tokio::test]
+async fn a_paused_add_of_a_torrent_already_in_deluge_leaves_its_files_and_state_alone() {
+    let (server, client) = new_fixture().await;
+    install_rpc_error(
+        &server,
+        "core.add_torrent_url",
+        "Torrent already in session (aabbccddeeff00112233445566778899aabbccdd).",
+    )
+    .await;
+    install_rpc(&server, "label.set_torrent", json!(null)).await;
+    // The existing download: four files, all wanted, half done.
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({
+            "files": [
+                {"path": "Pack/Show - 01.mkv", "size": 100},
+                {"path": "Pack/Show - 02.mkv", "size": 100},
+                {"path": "Pack/Show - 03.mkv", "size": 100},
+                {"path": "Pack/Show - 04.mkv", "size": 100},
+            ],
+            "file_priorities": [4, 4, 4, 4],
+            "file_progress": [1.0, 1.0, 0.0, 0.0],
+        }),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(
+            json!({"method": "core.set_torrent_options"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": null, "error": null, "id": 1,
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({"method": "core.pause_torrent"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": null, "error": null, "id": 1,
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let outcome = client
+        .add_torrent_paused(HTTP_URL, HASH)
+        .await
+        .expect("paused add of an existing torrent");
+    assert_eq!(outcome, AddOutcome::AlreadyPresent);
+    // The two `.expect(0)` mocks are verified when `server` drops.
+}

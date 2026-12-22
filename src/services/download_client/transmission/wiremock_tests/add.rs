@@ -299,3 +299,73 @@ async fn refuses_a_non_url_release_before_any_request() {
     )
     .await;
 }
+
+/// The file picker's preview on a release already in Transmission (the
+/// series' own download in flight, a seeding copy): its wanted files and
+/// state are left alone, so Cancel restores nothing because nothing
+/// changed, and Confirm adds to the earlier selection.
+#[tokio::test]
+async fn a_paused_add_of_a_torrent_already_in_transmission_leaves_its_files_and_state_alone() {
+    let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "torrent-add",
+        json!({
+            "torrent-duplicate": {
+                "id": 42,
+                "name": "Test Release",
+                "hashString": HASH,
+            }
+        }),
+    )
+    .await;
+    // The adopting label write, which a duplicate add always sends.
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(body_partial_json(json!({
+            "method": "torrent-set",
+            "arguments": {"labels": ["ryokan-test"]}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success", "arguments": {}, "tag": 0,
+        })))
+        .mount(&server)
+        .await;
+    for (method_name, arguments) in [
+        ("torrent-set", json!({"files-unwanted": [0, 1, 2, 3]})),
+        ("torrent-stop", json!({})),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/transmission/rpc"))
+            .and(body_partial_json(
+                json!({"method": method_name, "arguments": arguments}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "success", "arguments": {}, "tag": 0,
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    install_rpc(
+        &server,
+        "torrent-get",
+        json!({"torrents": [{
+            "hashString": HASH,
+            "files": [
+                {"name": "Pack/Show - 01.mkv", "length": 100, "bytesCompleted": 100},
+                {"name": "Pack/Show - 02.mkv", "length": 100, "bytesCompleted": 100},
+                {"name": "Pack/Show - 03.mkv", "length": 100, "bytesCompleted": 0},
+                {"name": "Pack/Show - 04.mkv", "length": 100, "bytesCompleted": 0},
+            ],
+        }]}),
+    )
+    .await;
+
+    let outcome = client
+        .add_torrent_paused(MAGNET, HASH)
+        .await
+        .expect("paused add of an existing torrent");
+    assert_eq!(outcome, AddOutcome::AlreadyPresent);
+    // The `.expect(0)` mocks are verified when `server` drops.
+}

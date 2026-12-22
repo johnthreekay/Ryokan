@@ -375,6 +375,12 @@ impl DownloadClient for DelugeClient {
         }
 
         let outcome = self.add_torrent_inner(url, info_hash, false).await?;
+        // Leave an existing torrent's priorities and state alone: skipping
+        // every file and pausing would wipe an earlier grab's selection
+        // and stop its download for good.
+        if outcome == AddOutcome::AlreadyPresent {
+            return Ok(outcome);
+        }
         let hash_lc = info_hash.to_ascii_lowercase();
 
         // `files` is empty until metadata arrives.
