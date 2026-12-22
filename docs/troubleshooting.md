@@ -91,6 +91,8 @@ If one is right, open the series page, click **Edit** in the toolbar, add that n
 
 When the toast says releases "came from a group the group filter leaves out", their groups aren't on your list. Check **Only grab from groups** on the series page (click **Edit** in the toolbar), or **Preferred groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 
+When it says releases "are dubs without the original audio", **Audio preference** is set to **Prefer Subs**, so Ryokan leaves dubs to you. Grab one from interactive search, or switch to **Prefer Dubs** under Settings → Quality & Releases. See [Dubs](scoring.md#dubs).
+
 ### Nyaa is limiting Ryokan
 
 When Nyaa says Ryokan is sending too many requests, or that it's too busy, Ryokan's automatic searches, and the larger searches you start yourself, leave Nyaa alone for a while. That's as long as Nyaa asks for, or a minute when it doesn't say, and longer each time it happens again, up to 15 minutes. While they wait, **Search monitored episodes** says Nyaa is cooling down and when searches resume. The others find nothing until then.
@@ -178,4 +180,4 @@ If it prints anything other than `ok`, the database is corrupt. Restore a backup
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-22.*

@@ -209,7 +209,9 @@ These settings decide which release Ryokan picks when several match an episode. 
 - **Minimum Custom Format score**: automatic searches ignore releases that score below this. They still appear in interactive search. Blank means no minimum.
 - **Upgrade until Custom Format score**: even at the quality cutoff, Ryokan replaces a file with a same-quality release that has a higher Custom Format score, until the file's score reaches this number. The default, 0, turns this off for any file scoring 0 or more.
 - **Minimum Custom Format score increment**: how much higher the new release has to score for that kind of upgrade. Default 1.
-- **Audio preference**: prefer subtitled or dubbed releases. It changes scores but doesn't filter anything out.
+- **Audio preference**: whether you want subs or dubs.
+    - *Prefer Subs* (default): Ryokan never grabs a dub on its own, even when it's the only release of an episode. Dual-audio releases are fine, with a slightly lower score. See [Dubs](scoring.md#dubs).
+    - *Prefer Dubs*: dubs and dual-audio releases score higher. Nothing is left out.
 - **Automatic upgrade search**: once a day, Ryokan looks for better releases of the episodes you have.
 - **Enable SeaDex release boost**: gives a large score bonus to the releases [SeaDex](https://releases.moe) recommends. A Custom Format that uses `SeaDexBest` overrides this switch.
 - **Default custom query tokens**: words added to every search, such as `bd 1080p`. A series can set its own under **Custom query tokens** in its **Edit** dialog.
@@ -252,4 +254,4 @@ For the requests the search and library scopes allow, see [Can I use the API dir
 
 ---
 
-*Page last edited: 2026-12-21.*
+*Page last edited: 2026-12-22.*

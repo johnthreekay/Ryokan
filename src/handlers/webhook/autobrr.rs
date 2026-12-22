@@ -186,7 +186,7 @@ async fn check_api_key(
     path = "/api/webhook/autobrr",
     tag = "Webhook",
     summary = "autobrr push webhook",
-    description = "Receives a release push from autobrr's Webhook action and dispatches it to the active download client. API key required via X-Api-Key header or ?apikey= query param. The release has to name a tracked series, and is then judged as an RSS item is: the series' group filter, monitoring, the file already on disk and what is already downloading. A release that is not taken is skipped (200 with status=skipped) so autobrr doesn't retry. Per-indexer seed rules from the matching `indexers` row apply automatically. A push whose indexer matches no configured indexer goes to the default torrent client when it is a torrent and is skipped otherwise.",
+    description = "Receives a release push from autobrr's Webhook action and dispatches it to the active download client. API key required via X-Api-Key header or ?apikey= query param. The release has to name a tracked series, and is then judged as an RSS item is: the series' group filter, the audio preference, monitoring, the file already on disk and what is already downloading. A release that is not taken is skipped (200 with status=skipped) so autobrr doesn't retry. Per-indexer seed rules from the matching `indexers` row apply automatically. A push whose indexer matches no configured indexer goes to the default torrent client when it is a torrent and is skipped otherwise.",
     request_body = AutobrrPayload,
     responses(
         (status = 200, description = "Push handled (grabbed, deduped, or skipped)", body = AutobrrResponse),
@@ -306,8 +306,8 @@ pub async fn webhook_autobrr(
     let magnet = download_url.starts_with("magnet:");
 
     // A settings read that fails is answered with a 503 (autobrr retries)
-    // rather than read as "no group filter", which would grab a group
-    // the user filtered out.
+    // rather than read as the defaults, which would grab a release the
+    // user's own settings refuse.
     let cfg = match config::get_config(&state.db).await {
         Ok(cfg) => cfg.unwrap_or_default(),
         Err(e) => {
@@ -322,11 +322,11 @@ pub async fn webhook_autobrr(
         }
     };
     // Judge it as the RSS sync judges a feed item (`rss::judge_push`):
-    // the title must name a tracked series, then the group filter,
-    // monitoring, the file on disk (only an upgrade replaces it) and what
-    // is already downloading. All before any client is asked or .torrent
-    // fetched: autobrr's filters can't know what the library holds. A
-    // refusal is logged and skipped.
+    // the title must name a tracked series, then the release filter
+    // (group and audio), monitoring, the file on disk (only an upgrade
+    // replaces it) and what is already downloading. All before any client
+    // is asked or .torrent fetched: autobrr's filters can't know what the
+    // library holds. A refusal is logged and skipped.
     let judged = match rss::judge_push(
         &state,
         &cfg,

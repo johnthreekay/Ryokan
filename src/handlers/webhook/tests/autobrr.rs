@@ -866,6 +866,34 @@ async fn the_series_list_lifts_the_global_block_for_its_groups() {
     assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
 }
 
+#[tokio::test]
+async fn a_pushed_dub_is_skipped_only_when_subs_are_preferred() {
+    let dub = push("[GroupA] Test Show - 04 [English Dub] [1080p]", 'a');
+    let (app, db, seen) = watched_app(Answer::Accept).await;
+    let (status, body) = post_payload(app.clone(), &dub).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(
+        body.contains("Dub without the original audio"),
+        "body: {body}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(grab_rows(&db).await.is_empty());
+
+    // Dual audio has the original too.
+    let dual = push("[GroupA] Test Show - 04 [Dual Audio] [1080p]", 'b');
+    let (_, body) = post_payload(app, &dual).await;
+    assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
+
+    let (app, db, _) = watched_app(Answer::Accept).await;
+    sqlx::query("UPDATE config SET prefer_subs = 0 WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (_, body) = post_payload(app, &dub).await;
+    assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
+}
+
 // ── A push is judged as RSS judges a feed item ──
 //
 // Monitoring, the file on disk and what is downloading all count, and a

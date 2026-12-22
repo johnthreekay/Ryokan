@@ -48,13 +48,13 @@ struct InteractiveSearchRow {
     /// (`services::identify`); the list already sorted it below the
     /// series' own releases.
     looks_like: Option<String>,
-    /// Set when the series' group filter refuses this release's group;
-    /// the collector already sank it below the rest.
+    /// Set when automatic grabs would refuse this release (its group, or a
+    /// dub); the collector already sank it below the rest.
     group_note: Option<GroupNote>,
 }
 
-/// The row tag for a release the group filter refuses, and the reason
-/// its tooltip gives.
+/// The row tag for a release `GroupFilter` refuses, and the reason its
+/// tooltip gives.
 struct GroupNote {
     tag: &'static str,
     reason: String,
@@ -124,10 +124,13 @@ fn build_interactive_search_partial(
                 .filter(|i| i.verdict == crate::services::auto_search::IdentityVerdict::Rival)
                 .and_then(|i| i.looks_like())
                 .map(str::to_string);
-            let group_note = filter.check(&result.group).err().map(|refusal| GroupNote {
-                tag: refusal.tag(),
-                reason: refusal.reason(&result.group),
-            });
+            let group_note = filter
+                .check(&result.title, &result.group)
+                .err()
+                .map(|refusal| GroupNote {
+                    tag: refusal.tag(),
+                    reason: refusal.reason(&result.group),
+                });
             InteractiveSearchRow {
                 result,
                 score_class,
@@ -414,7 +417,7 @@ fn render_interactive_partial(
     Ok(Html(html).into_response())
 }
 
-/// The group filter for the series an interactive request names: row
+/// The release filter for the series an interactive request names: row
 /// reads only, never a metadata fetch, so cache hits can afford it. A
 /// failed read falls back to the global filter, or none; it only decides
 /// the row marks and order.
@@ -431,7 +434,7 @@ async fn group_filter_for_request(state: &AppState, request_id: i64) -> GroupFil
     GroupFilter::for_series(&cfg, row.as_ref())
 }
 
-/// The per-episode and batch lists' answer: the releases the group filter
+/// The per-episode and batch lists' answer: the releases the filter
 /// refuses sunk below the rest (again, since a cached list may predate a
 /// filter change), then the partial or the JSON list.
 fn respond_with_results(

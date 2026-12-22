@@ -83,7 +83,7 @@
         {% call ui::card("Scoring &amp; boosts") %}
             {% call ui::field("Audio preference", for_id = "prefer_subs") %}
                 <select name="prefer_subs" id="prefer_subs">
-                    <option value="1" {% if config.prefer_subs %}selected{% endif %}>Prefer Subs (penalize dual audio/dub)</option>
+                    <option value="1" {% if config.prefer_subs %}selected{% endif %}>Prefer Subs (skip dubs, penalize dual audio)</option>
                     <option value="0" {% if !config.prefer_subs %}selected{% endif %}>Prefer Dubs (boost dual audio/dub)</option>
                 </select>
             {% endcall %}

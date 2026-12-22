@@ -913,15 +913,14 @@ async fn a_groups_second_release_does_not_replace_the_one_the_scores_picked() {
 }
 
 #[tokio::test]
-async fn a_missing_episode_is_not_filled_with_the_dub_when_subs_are_preferred() {
+async fn a_dub_alone_is_not_taken_when_subs_are_preferred() {
     let media_root = tempfile::tempdir().unwrap();
     let subs = item(EXPLORER_SUBSPLEASE, &hash(0xa0));
     let dual = item(EXPLORER_OTHERS[2].0, &hash(0xa3));
     let dub = item(EXPLORER_DUB, &hash(0xa4));
 
-    // Whatever else is on offer is taken before the dub, with no Custom
-    // Formats to tell them apart: a subbed release, or on a tie the one
-    // that has the original audio too.
+    // Beside a subbed release, or one that has the original audio too,
+    // that one is taken.
     for (other, want) in [(&subs, 0xa0), (&dual, 0xa3)] {
         let rig = explorer_rig(media_root.path()).await;
         rig.serve(&[other.clone(), dub.clone()]).await;
@@ -934,13 +933,24 @@ async fn a_missing_episode_is_not_filled_with_the_dub_when_subs_are_preferred() 
         );
     }
 
-    // Alone it is still taken: the setting scores and filters nothing.
+    // Alone, the episode stays missing and the decision says why.
     let rig = explorer_rig(media_root.path()).await;
     rig.serve(std::slice::from_ref(&dub)).await;
     rig.sync().await;
-    assert_eq!(rig.client.added(), vec![hash(0xa4)]);
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("Dub without the original audio")),
+        "{decisions:#?}"
+    );
+    // The subbed release that comes later fills it.
+    rig.serve(&[dub.clone(), subs.clone()]).await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0xa0)]);
 
-    // And for someone who prefers dubs it wins.
+    // For someone who prefers dubs the dub wins.
     let rig = explorer_rig(media_root.path()).await;
     let mut cfg = config::get_config(&rig.db).await.unwrap().unwrap();
     cfg.prefer_subs = false;
@@ -948,6 +958,44 @@ async fn a_missing_episode_is_not_filled_with_the_dub_when_subs_are_preferred() 
     rig.serve(&[subs, dub]).await;
     rig.sync().await;
     assert_eq!(rig.client.added(), vec![hash(0xa4)]);
+}
+
+#[tokio::test]
+async fn a_dub_does_not_replace_a_subbed_file_as_an_upgrade() {
+    // The file is a subbed 720p. The 1080p dub is the better quality and
+    // is refused; the 1080p dual audio replaces the file.
+    let media_root = tempfile::tempdir().unwrap();
+    let rig = explorer_rig(media_root.path()).await;
+    rig.serve(&[item(
+        "[SubsPlease] Magical Explorer - 13 (720p) [1D6FD6A3].mkv",
+        &hash(0xa6),
+    )])
+    .await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0xa6)]);
+    land_explorer(&rig, media_root.path()).await;
+
+    rig.serve(&[item(EXPLORER_DUB, &hash(0xa4))]).await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xa6)],
+        "{:#?}",
+        rig.decisions().await
+    );
+
+    rig.serve(&[
+        item(EXPLORER_DUB, &hash(0xa4)),
+        item(EXPLORER_OTHERS[2].0, &hash(0xa3)),
+    ])
+    .await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xa6), hash(0xa3)],
+        "{:#?}",
+        rig.decisions().await
+    );
 }
 
 // ── Hashes and Usenet ────────────────────────────────────────────────

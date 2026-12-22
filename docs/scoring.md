@@ -21,7 +21,7 @@ These apply to every search.
 | Compact batch | +10 more for a batch under 25 GiB |
 | Trusted uploader | +10 for a Nyaa release from a trusted uploader |
 | Encoding / source quality | +5 for 10-bit, x265, HEVC, or BluRay in the title |
-| Dub / dual audio | -15 for a dub or dual-audio release when you prefer subs, +15 when you prefer dubs |
+| Dub / dual audio | -15 for a dub or dual-audio release when you prefer subs, +15 when you prefer dubs. When you prefer subs, a dub also isn't grabbed automatically. See [Dubs](#dubs) |
 | Downloads | +15 over 10,000, +10 over 5,000, +5 over 1,000 |
 
 ## Fit for the episode
@@ -118,10 +118,18 @@ This applies to everything Ryokan grabs automatically, SeaDex picks included. Wh
 
 Interactive search still lists every group. The ones automatic grabs would skip are at the bottom, marked "outside group filter" or "blocked group".
 
+### Dubs
+
+With **Audio preference** set to **Prefer Subs**, which is the default, nothing Ryokan grabs automatically is a dub. If a dub is all there is, the episode stays missing until a subbed release turns up.
+
+Only a release whose name says it's a dub and doesn't mention the original audio counts, such as one marked "English Dub". Dual-audio and multi-audio releases are still grabbed, and so is a release that doesn't say what audio it has.
+
+Interactive search lists dubs at the bottom, marked "dub only", and you can still grab one from there. If you'd rather have dubs, pick **Prefer Dubs** under **Settings → Quality & Releases**.
+
 ### Sequels numbered as one long series
 
 Fansub groups often keep counting across seasons, so "Jujutsu Kaisen - 56" is season 3, episode 9. Ryokan works this out from AniList's sequels, and searches under the earlier seasons' names as well. Where AniList is missing a link, it uses [anime-relations](https://github.com/erengy/anime-relations), a community-maintained list.
 
 ---
 
-*Page last edited: 2026-12-21.*
+*Page last edited: 2026-12-22.*

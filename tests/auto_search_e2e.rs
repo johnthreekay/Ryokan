@@ -5113,6 +5113,77 @@ async fn interactive_search_lists_refused_groups_below_the_rest() {
     unset_nyaa_base();
 }
 
+#[tokio::test]
+async fn auto_search_leaves_a_dub_alone_when_subs_are_preferred() {
+    // The dub is the only release of the episode: nothing is taken and the
+    // report names it, a person's list still shows it, and with dubs
+    // preferred it is grabbed.
+    let _gate = ENV_LOCK.lock().await;
+    const DUB: &str =
+        "[Yameii] Magical Explorer - S01E13 [English Dub] [CR WEB-DL 1080p H264 AAC] [FAFD333F]";
+    let (_server, state) = mock_every_query(
+        &nyaa_row(
+            "a340a340a340a340a340a340a340a340a340a340",
+            342,
+            DUB,
+            "1.0 GiB",
+            500,
+        ),
+        3320,
+        "Magical Explorer",
+        "",
+    )
+    .await;
+    let detail = detail_for(3320, "Magical Explorer");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let find = async |cfg: &Config| {
+        ryokan::services::auto_search::find_best_for_target_with_diag(
+            &state.db,
+            &detail,
+            cfg,
+            &SearchTarget::Episode(13),
+            false,
+            false,
+            &cfs,
+            &state.indexers,
+            None,
+            Asked::Automatically,
+        )
+        .await
+    };
+
+    let subs = default_config();
+    assert!(subs.prefer_subs, "the default");
+    let (best, diag) = find(&subs).await;
+    assert!(best.is_none(), "got {best:?}");
+    assert_eq!(diag.dub_only, [DUB], "{diag:?}");
+    let message = diag.describe("release").expect("a report line");
+    assert!(
+        message.contains("dubs without the original audio") && message.contains(DUB),
+        "{message}"
+    );
+
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &subs,
+        &SearchTarget::Episode(13),
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(release_summary(&listed).len(), 1, "{listed:?}");
+
+    let dubs = Config {
+        prefer_subs: false,
+        ..default_config()
+    };
+    let (best, diag) = find(&dubs).await;
+    assert_eq!(best.expect("the dub is taken").title, DUB, "{diag:?}");
+    unset_nyaa_base();
+}
+
 /// A Nyaa page whose every query answers `rows`, plus the series row with
 /// `only_groups`.
 async fn mock_every_query(

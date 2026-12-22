@@ -12,7 +12,7 @@ use crate::{
     models::{config, episode_tags, local_metadata, mal_entry_titles, monitoring, rss, series},
     services::grab_commit::GrabSeries,
     services::group_filter::GroupFilter,
-    services::scoring::{self, DubMarker},
+    services::scoring,
     services::source::{self, ClassificationResult, Resolution, Source},
     services::upgrade::GrabsSeen,
     services::{
@@ -367,9 +367,6 @@ struct PendingCandidate {
     /// The item's source classification, computed once in the upgrade
     /// gate and reused by the grab.
     classification: ClassificationResult,
-    /// The title is a dub without the original audio, and the user prefers
-    /// subs: it loses a tie to any other release of its episode.
-    unwanted_dub: bool,
 }
 
 impl SeriesMeta {
@@ -1594,7 +1591,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
 
         matched += 1;
 
-        // The group filter, monitoring, the file on disk and what is
+        // The release filter, monitoring, the file on disk and what is
         // downloading: one refusal, in the gate's own words.
         let accepted = match gates.judge(&item, &found).await {
             Ok(accepted) => accepted,
@@ -1622,10 +1619,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             }
         };
 
-        let unwanted_dub =
-            cfg.prefer_subs && scoring::dub_marker(&item.title) == Some(DubMarker::DubOnly);
         pending.push(PendingCandidate {
-            unwanted_dub,
             item,
             item_key,
             found,
@@ -2473,7 +2467,7 @@ impl<'a> Gates<'a> {
             ));
         }
         if let Err(refusal) =
-            GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.group)
+            GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.title, &item.group)
         {
             return Err(refusal.reason(&item.group));
         }
@@ -3111,7 +3105,6 @@ fn compare_candidates(a: &PendingCandidate, b: &PendingCandidate) -> Ordering {
     let revision = |c: &PendingCandidate| media::parse_release_revision(&c.item.title).version;
     a.score
         .cmp(&b.score)
-        .then_with(|| b.unwanted_dub.cmp(&a.unwanted_dub))
         .then_with(|| revision(a).cmp(&revision(b)))
         .then_with(|| (!a.item.is_batch).cmp(&(!b.item.is_batch)))
         .then_with(|| resolution_rank(&a.item.resolution).cmp(&resolution_rank(&b.item.resolution)))

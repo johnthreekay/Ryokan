@@ -91,7 +91,7 @@ pub struct AutoSearchReport {
     pub notes: Vec<String>,
 }
 
-/// What the automatic title gate and the group filter turned away during
+/// What the automatic title gate and the release filter turned away during
 /// one search, for the report. `inexact`: titles that named the series
 /// only loosely (an alternate title would admit them).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -117,6 +117,9 @@ pub struct GateDiagnostics {
     /// `(release title, why the group filter refused it)`
     /// (`group_filter::Refusal::reason`).
     pub outside_group_filter: Vec<(String, String)>,
+    /// Dubs without the original audio, turned away because subs are
+    /// preferred (`group_filter::Refusal::DubOnly`).
+    pub dub_only: Vec<String>,
     /// Releases from allowed groups that a later stage (BD only, the
     /// Custom Format minimum score, the blocklist) turned away. Reported
     /// only beside `outside_group_filter`, so the group filter never
@@ -134,6 +137,7 @@ impl GateDiagnostics {
             && self.unnumbered.is_empty()
             && self.past_the_entry.is_empty()
             && self.outside_group_filter.is_empty()
+            && self.dub_only.is_empty()
     }
 
     fn note_unnumbered(&mut self, title: &str, reason: String) {
@@ -163,6 +167,12 @@ impl GateDiagnostics {
             .any(|(t, _)| t.eq_ignore_ascii_case(title))
         {
             self.outside_group_filter.push((title.to_string(), reason));
+        }
+    }
+
+    fn note_dub_only(&mut self, title: &str) {
+        if !self.dub_only.iter().any(|t| t.eq_ignore_ascii_case(title)) {
+            self.dub_only.push(title.to_string());
         }
     }
 
@@ -336,6 +346,20 @@ impl GateDiagnostics {
                 ));
             }
         }
+        if !self.dub_only.is_empty() {
+            let sample = self
+                .dub_only
+                .iter()
+                .take(2)
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) are dubs without the original audio, and Audio preference is Prefer Subs, for example {}. Interactive search still lists them.",
+                self.dub_only.len(),
+                sample
+            ));
+        }
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 
@@ -379,6 +403,11 @@ impl GateDiagnostics {
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
             )
+            .chain(
+                self.dub_only
+                    .iter()
+                    .map(|t| format!("{t} ({})", group_filter::Refusal::DubOnly.reason(""))),
+            )
             .collect::<Vec<_>>()
             .join(" | ")
     }
@@ -392,18 +421,23 @@ impl GateDiagnostics {
             + self.unnumbered.len()
             + self.past_the_entry.len()
             + self.outside_group_filter.len()
+            + self.dub_only.len()
     }
 }
 
 /// Drop every candidate `filter` refuses (a SeaDex pick included) and
 /// note it for the report, so "nothing found" can say a release was there.
-fn drop_refused_groups(
+fn drop_refused(
     candidates: &mut Vec<SearchResult>,
     filter: &GroupFilter,
     diag: &std::sync::Mutex<GateDiagnostics>,
 ) {
-    candidates.retain(|c| match filter.check(&c.group) {
+    candidates.retain(|c| match filter.check(&c.title, &c.group) {
         Ok(()) => true,
+        Err(group_filter::Refusal::DubOnly) => {
+            diag.lock().unwrap().note_dub_only(&c.title);
+            false
+        }
         Err(refusal) => {
             diag.lock()
                 .unwrap()
@@ -711,7 +745,7 @@ async fn find_all_for_target_with_probes(
     }
 
     scored.sort_by(|a, b| b.score.cmp(&a.score).then(b.seeders.cmp(&a.seeders)));
-    // Releases the group filter refuses stay listed, below the rest.
+    // Releases the filter refuses stay listed, below the rest.
     group_filter::sink_refused(&mut scored, &series_ctx.group_filter);
     scored
 }
@@ -898,14 +932,9 @@ pub async fn select_episode_set(
         add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
     let anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
     let mut hits = select_episode_set_hits(results, &wanted, series_ctx.numbering, &anchors);
-    // Within each episode, releases the group filter refuses come last
-    // (the sort is stable, so score order holds on each side).
-    hits.sort_by_key(|h| {
-        (
-            h.episodes[0],
-            !series_ctx.group_filter.admits(&h.result.group),
-        )
-    });
+    // Within each episode, releases the filter refuses come last (the sort
+    // is stable, so score order holds on each side).
+    hits.sort_by_key(|h| (h.episodes[0], !series_ctx.group_filter.admits(&h.result)));
     hits
 }
 
@@ -1175,7 +1204,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
     )
     .await;
 
-    // Preferred-group queries, only when no such group has a hit yet. A
+    // Preferred-group queries, only when no such group has a usable hit yet. A
     // series' own group list replaces the preferred list on the automatic
     // grab and joins it on the interactive list.
     let query_groups: Vec<String> = match list {
@@ -1189,9 +1218,10 @@ pub async fn collect_scored_batches_for_target_with_diag(
     };
     let has_preferred_hit = !query_groups.is_empty()
         && candidates.iter().any(|c| {
-            query_groups
-                .iter()
-                .any(|g| g.eq_ignore_ascii_case(&c.group))
+            (list == BatchList::Interactive || series_ctx.group_filter.admits(c))
+                && query_groups
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&c.group))
         });
     // Redundant under a `/user/<name>` scope (see `find_all_for_target`).
     if !has_preferred_hit && !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
@@ -1246,10 +1276,10 @@ pub async fn collect_scored_batches_for_target_with_diag(
         }
     }
     candidates.retain(|c| c.is_batch || is_seadex_match(&c.info_hash, &seadex_hashes));
-    // The batch auto-grab takes a pack only from an allowed group; the
+    // The batch auto-grab takes only a pack the filter admits; the
     // interactive list keeps the rest, sunk below.
     if list == BatchList::AutoGrab {
-        drop_refused_groups(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+        drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
     }
     let past_group_filter = candidates.len();
 
@@ -1341,7 +1371,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
 
 /// The full auto-search sweep (primary, extended aliases, preferred
 /// groups, BD probe, franchise), each candidate classified once, filtered
-/// by BD only and the group filter, rescored and sorted best first.
+/// by BD only and the release filter, rescored and sorted best first.
 #[allow(clippy::too_many_arguments)]
 async fn collect_scored_for_target(
     db: &SqlitePool,
@@ -1486,9 +1516,9 @@ async fn collect_scored_for_target(
     run_queries(&queries, ctx, &mut seen, &mut candidates).await;
 
     // The fallback phases below run when nothing usable was found, and a
-    // release the group filter will drop is not usable.
+    // release the filter will drop is not usable.
     let filter = &series_ctx.group_filter;
-    let admitted = |c: &SearchResult| filter.admits(&c.group);
+    let admitted = |c: &SearchResult| filter.admits(c);
 
     // Phase 1.5: extended aliases (synonyms, sub-phrases), with the gate
     // rebuilt so the episode check reads them as the series' names.
@@ -1520,14 +1550,15 @@ async fn collect_scored_for_target(
         }
     }
 
-    // Phase 2: group-prefixed queries when no preferred group has a hit.
+    // Phase 2: group-prefixed queries when no preferred group has a usable hit.
     // A series' own group list replaces the preferred list here.
     let query_groups = series_ctx.group_filter.query_groups(&preferred_groups);
     let has_preferred_hit = !query_groups.is_empty()
         && candidates.iter().any(|c| {
-            query_groups
-                .iter()
-                .any(|g| g.eq_ignore_ascii_case(&c.group))
+            admitted(c)
+                && query_groups
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&c.group))
         });
 
     // Redundant under a `/user/<name>` scope (see `find_all_for_target`).
@@ -1609,9 +1640,9 @@ async fn collect_scored_for_target(
         .await;
     }
 
-    // Automatic paths take only allowed groups. A SeaDex pick gets no
-    // pass: the filter is the user's explicit choice.
-    drop_refused_groups(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+    // Automatic paths take only what the filter admits. A SeaDex pick gets
+    // no pass: the filter is the user's explicit choice.
+    drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
     let past_group_filter = candidates.len();
 
     let mut scored: Vec<SearchResult> = Vec::with_capacity(candidates.len());
@@ -5136,6 +5167,22 @@ mod group_filter_tests {
             "{message}"
         );
         assert_eq!(d.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_dub_is_reported_and_logged_with_its_reason() {
+        let mut d = GateDiagnostics::default();
+        d.note_dub_only("[G] Show - 03 [English Dub]");
+        d.note_dub_only("[g] show - 03 [english dub]");
+        assert_eq!((d.is_empty(), d.len()), (false, 1));
+        assert_eq!(
+            d.describe("release").unwrap(),
+            "1 release(s) are dubs without the original audio, and Audio preference is Prefer Subs, for example \"[G] Show - 03 [English Dub]\". Interactive search still lists them."
+        );
+        assert_eq!(
+            d.log_detail(),
+            "[G] Show - 03 [English Dub] (Dub without the original audio, and Audio preference is Prefer Subs)"
+        );
     }
 
     fn fallback_detail(mal_id: i64) -> AnimeDetail {

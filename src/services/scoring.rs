@@ -8,9 +8,30 @@ use crate::services::custom_formats::{self, CompiledCustomFormat, EvalContext};
 use crate::services::nyaa::{SearchOptions, SearchResult};
 use crate::services::source::{ClassificationResult, Resolution, Source, WebKind};
 
-// Whole words only: a substring match fires on "redub" or "dubbing".
-static DUB_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:dub|dubbed)\b").expect("dub regex compiles"));
+// Whole words only: a substring match fires on "redub" or "dubbing". The plural
+// only after a language ("English Dubs"), since groups are named "DB DUBS".
+static DUB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:dub|dubbed|english dubs|(?:funi|eng|english)dub(?:bed)?)\b")
+        .expect("dub regex compiles")
+});
+
+/// Words that put the original audio beside the dub a title names, or leave it
+/// open: Japanese named ("Japanese Dub", "aud[JP,EN,ES]"), a second track
+/// ("[Dual]", "MULTi" but not "Multi-Subs", the scene's "German.Dubbed.DL"), or
+/// a sub and a dub in one ("Sub & Dub"). Not a bare "ja", which is a word of
+/// romaji titles ("... ja Nai").
+static ORIGINAL_AUDIO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\b(?:japanese|jpn|jap|jp|dual|dualaudio)\b",
+        r"|\bja ?[+/&,] ?eng?\b|\beng? ?[+/&,] ?ja\b",
+        r"|\b(?:tri|triple|quad|multiple|multi)[ .-]?(?:audio|lang(?:uage)?s?|dubs?)\b",
+        r"|\bmulti\b[ .-]*(?:[^s .-]|s[^u]|$)",
+        r"|\b(?:dubbed|german)[ .-]+dl\b",
+        r"|\bsub(?:s|bed)? *(?:[&+/]|and) *(?:\w+ +)?dub(?:s|bed)?\b",
+        r"|\bdub(?:s|bed)? *(?:[&+/]|and) *(?:\w+ +)?sub(?:s|bed)?\b",
+    ))
+    .expect("original audio regex compiles")
+});
 
 /// One line of a score breakdown: what fired, what it contributed, and an
 /// optional detail. Shown in search results and stored with grab history.
@@ -110,9 +131,11 @@ pub fn revision_bonus(revision: crate::services::media::ReleaseRevision) -> Opti
 /// What audio a title says it carries beyond the original's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DubMarker {
-    /// The original audio and a dub ("Dual-Audio", "Multi Audio").
+    /// The original audio and a dub ("Dual-Audio", "Multi Audio"), or a dub
+    /// whose title leaves open whether the original is in it too.
     WithOriginal,
-    /// A dub and no word of the original audio ("[English Dub]").
+    /// A dub and no word of the original audio ("[English Dub]"). With subs
+    /// preferred, no automatic path takes one (`group_filter::GroupFilter`).
     DubOnly,
 }
 
@@ -129,12 +152,16 @@ pub fn dub_marker(title: &str) -> Option<DubMarker> {
         "multi-audio",
         "multiaudio",
     ];
-    let lower = title.to_lowercase();
+    // `_` is a word character to a regex, and a space in a title.
+    let lower = title.to_lowercase().replace('_', " ");
     if MULTI_AUDIO.iter().any(|m| lower.contains(m)) {
         Some(DubMarker::WithOriginal)
-    } else if DUB_RE.is_match(&lower) || lower.contains("english dub") {
-        // `english dub` is a literal: "English Dubs" is no whole-word match.
-        Some(DubMarker::DubOnly)
+    } else if DUB_RE.is_match(&lower) {
+        Some(if ORIGINAL_AUDIO_RE.is_match(&lower) {
+            DubMarker::WithOriginal
+        } else {
+            DubMarker::DubOnly
+        })
     } else {
         None
     }
@@ -728,6 +755,74 @@ mod tests {
             marker("[G] Show - 01 [Dual Audio] [English Dub]"),
             Some(DubMarker::WithOriginal)
         );
+    }
+
+    #[rstest]
+    // Real titles, from the vendored corpora.
+    #[case(
+        "[Yameii] Magical Explorer - S01E13 [English Dub] [CR WEB-DL 1080p H264 AAC] [FAFD333F]"
+    )]
+    #[case(
+        "[Yameii] Tensei Kenja no Isekai Life: Daini no Shokugyou o Ete, Sekai Saikyou ni Narimashita - 10 | My Isekai Life [English Dub] [HIDIVE WEB-DL 1080p] [71B86487]"
+    )]
+    #[case("[KaiDubs] Hunter x Hunter (2011) - 107-125 [1080p] [English Dub] [CC] [AS-DL]")]
+    #[case("[PHF] Aria the Scarlet Ammo AA S01E01-E02 [Funi-DL] [Dub] [720p]")]
+    #[case("[Doomdos] - Mononoke - S01E04 [Dub] [720p OV WEB-DL]")]
+    #[case(
+        "[Doomdos] - Yomi no Tsugai - S01E22 [Dub Indo] [1080p BILIBILI INTERNATIONAL WEB-DL] [Daemons of the Shadow Realm]"
+    )]
+    #[case(
+        "[RedBird] FX Senshi Kurumi-chan (FX Воин Куруми) - S01E01 [RUS+ENG DUB] [1080p CR WEB-DL DDP 2.0 H.264]"
+    )]
+    #[case(
+        "Series.Title.E195.Zurueck.auf.die.Grand.Line.UNCUT.German.Dubbed.1999.ANiME.DVDRiP.XviD-Group"
+    )]
+    // Synthetic: subtitles in several languages say nothing of the audio, and
+    // `ja` is a word of a romaji title.
+    #[case("[G] Show - 01 [English Dub] [Multi-Subs]")]
+    #[case("[G] Show - 01 [English Dub] [Multiple Subtitle]")]
+    #[case("[G] Show - 01 [English Dub] (Token wa Token ja Nai)")]
+    #[case("[G]_Show_-_01_[English_Dub]")]
+    #[case("[G] Show - 01 [FuniDub 720p x264 AAC]")]
+    fn a_title_that_names_only_a_dub_is_dub_only(#[case] title: &str) {
+        assert_eq!(dub_marker(title), Some(DubMarker::DubOnly), "{title}");
+    }
+
+    #[rstest]
+    // Real titles, from the vendored corpora.
+    #[case(
+        "[ToonsHub] Agate S01E04-E06 1080p AMZN WEB-DL DDP2.0 H.264 (Wu Nao Monü, Japanese Dub)"
+    )]
+    #[case(
+        "[GhostYears] Steins;Gate 0 - 24 (OVA) (WEB 720p Hi444PP AAC) [English Dubbed Dual Audio]"
+    )]
+    #[case(
+        "[Fansubber] [2006] [Dub-ES] ӨӨ9-1 v2 (Teta teta Nain-Wan 009-1) --- aud[JP,EN,ES] - sub[EN,ES,RU]"
+    )]
+    #[case(
+        "[LostYears] The Dangers in My Heart - S02E05 (17) (BD 1080p x265 AAC Opus) (Japanese, English Dubs) [Dual-Audio] | Boku no Kokoro no Yabai Yatsu S2 - 05 (Vol. 5)"
+    )]
+    // Synthetic spellings of a second track, or of a sub and a dub in one.
+    #[case("Show.S01E01.German.Dubbed.DL.1080p.WEB.H264-G")]
+    #[case("Show.S01E01.MULTi.Dubbed.1080p.WEB.H264-G")]
+    #[case("[G] Show - 01 [Dual] [English Dub]")]
+    #[case("[G] Show - 01 [English Dub] [JA+EN]")]
+    #[case("[G] Show - 01 [Sub & Dub]")]
+    #[case("[G] Show - 01 [Dub+Sub]")]
+    #[case("[G]_Show_-_01_[Dual_Audio]_[English_Dub]")]
+    fn a_dub_whose_title_has_or_may_have_the_original_is_not_dub_only(#[case] title: &str) {
+        assert_eq!(dub_marker(title), Some(DubMarker::WithOriginal), "{title}");
+    }
+
+    #[rstest]
+    // Real titles. A title that says nothing about its audio says nothing.
+    #[case("[SubsPlease] Magical Explorer - 13 (1080p) [B8B01FD5].mkv")]
+    #[case("[Almighty] 86 Eighty-Six S2 [BD 1920x1080 x264 10bit FLAC AACx5][Multiple Subs&Dubs]")]
+    #[case(
+        "[DB DUBS] Dragon Ball Z: Movie 01 - 'Return my Gohan!!' [Multi-Language] [JPBD] [WB] [1080p]"
+    )]
+    fn a_title_that_does_not_say_is_no_dub(#[case] title: &str) {
+        assert_eq!(dub_marker(title), None, "{title}");
     }
 
     #[test]
