@@ -4,6 +4,7 @@
 
 use crate::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use crate::models::grabbed_torrents;
+use crate::services::download_client::test_helpers::RtorrentItem;
 use crate::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
@@ -1642,6 +1643,54 @@ async fn a_download_path_keeps_the_torrents_own_subfolder() {
         local_root.join("anime").join(file),
         "the row says where Ryokan found the download"
     );
+}
+
+/// An rTorrent pack, open or closed (rTorrent then reports no base path),
+/// is imported from its own folder below the mapped path.
+#[tokio::test]
+async fn an_rtorrent_pack_is_imported_from_its_own_folder() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
+    let folder = "[G] Show Title (Season 01) [BD 1080p]";
+    let files = ["[G] ShoTai - S01E01.mkv", "[G] ShoTai - S01E02.mkv"];
+    for (closed, mapped) in [(false, false), (false, true), (true, false), (true, true)] {
+        let fx = seed_import_fixture(HASH, folder, &[1, 2], true, &[]).await;
+        cache_detail(&fx, 2).await;
+        let pack = fx.source_dir.join("complete").join("ryokan").join(folder);
+        std::fs::create_dir_all(&pack).unwrap();
+        for file in files {
+            std::fs::write(pack.join(file), b"video content").unwrap();
+        }
+        let local = fx.source_dir.to_string_lossy().to_string();
+        let remote = if mapped { "/downloads" } else { &local };
+        if mapped {
+            sqlx::query("UPDATE download_clients SET download_path = ? WHERE id = 1")
+                .bind(&local)
+                .execute(&fx.db)
+                .await
+                .unwrap();
+        }
+        let mut item =
+            RtorrentItem::pack(HASH, &format!("{remote}/complete/ryokan"), folder, &files);
+        if closed {
+            item.base_path = String::new();
+        }
+        let (_server, client) = item.serve().await;
+        install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+        post_processing::run_once(&fx.state).await;
+
+        let case = format!("closed={closed} mapped={mapped}");
+        assert_eq!(
+            verification(&fx).await.as_deref(),
+            Some("verified"),
+            "{case}"
+        );
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{case}");
+        assert_eq!(landed(&fx).len(), 2, "{case}");
+        let stamped = grabbed_torrents::get_client_content_path(&fx.db, fx.grab_id).await;
+        assert_eq!(Path::new(&stamped), pack, "{case}");
+    }
 }
 
 /// A blank Download path means no mapping, never the legacy

@@ -376,7 +376,10 @@ pub struct DownloadItem {
 /// One file inside a torrent.
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct DownloadFile {
-    /// Path within the torrent, relative to the save path.
+    /// Path within the torrent, relative to the save path. A pack's own
+    /// folder comes first (`Pack/01.mkv`): readers of the name count it as
+    /// part of the title. Missing only when the client keeps the files
+    /// without one.
     pub name: String,
     pub size: i64,
     pub progress: f64,

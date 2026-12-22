@@ -14,6 +14,8 @@
 //! - `d.erase` leaves the data on disk; the delete removes it itself.
 //! - `d.base_path` is empty on closed or stopped torrents and after a
 //!   restart: fall back to `d.directory + "/" + d.name`.
+//! - A pack's `d.directory` is its own folder, and `f.path` starts below
+//!   it. Both are turned into the other clients' shape (`pack_save_path`).
 //! - Before metadata arrives, `base_path` is `.../{HASH}.meta` with one
 //!   1-byte file. Metadata is ready once it no longer ends in `.meta`.
 //! - Sizes, rates and most counters come as `<i8>`; the decoder takes `<i4>`
@@ -189,9 +191,28 @@ impl RtorrentClient {
                     .unwrap_or(false)
             }))
     }
+
+    /// The folder a pack's file names get in front ([`pack_save_path`]);
+    /// `None` for an item without its own. Ask once metadata is in.
+    async fn pack_folder(&self, info_hash: &str) -> Result<Option<String>, String> {
+        let multi_file = self
+            .call_on_torrent("d.is_multi_file", info_hash, &[])
+            .await?;
+        if multi_file.as_int().unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        let directory = self.call_on_torrent("d.directory", info_hash, &[]).await?;
+        let name = self.call_on_torrent("d.name", info_hash, &[]).await?;
+        let (directory, name) = (
+            directory.as_string().unwrap_or_default(),
+            name.as_string().unwrap_or_default(),
+        );
+        Ok(pack_save_path(directory, name, true).map(|_| name.to_string()))
+    }
 }
 
 struct FileRow {
+    /// Below the pack's own folder, which is not in it.
     path: String,
     size: i64,
     priority: i32,
@@ -412,7 +433,11 @@ impl DownloadClient for RtorrentClient {
             delay = (delay * 2).min(Duration::from_secs(2));
         };
 
-        let names: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        let folder = self.pack_folder(info_hash).await?;
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| file_name(folder.as_deref(), &f.path))
+            .collect();
         let keep_indices = match pick(&names) {
             Some(ids) if !ids.is_empty() && ids.len() < files.len() => ids,
             _ => return Ok(SelectiveOutcome::FullDownload),
@@ -482,6 +507,7 @@ impl DownloadClient for RtorrentClient {
             "d.is_partially_done=",
             "d.wanted_chunks=",
             "d.completed_chunks=",
+            "d.is_multi_file=",
         ];
         let rows = self.main_view(getters).await?;
 
@@ -525,8 +551,17 @@ impl DownloadClient for RtorrentClient {
             } else {
                 0.0
             };
-            let save_path = directory.clone();
-            let content_path = content_path(&base_path, &directory, &name);
+            let multi_file = int_at(17).is_some_and(|v| v != 0);
+            let (save_path, content_path) = match pack_save_path(&directory, &name, multi_file) {
+                Some(save) => (
+                    save.to_string(),
+                    directory.trim_end_matches('/').to_string(),
+                ),
+                None => (
+                    directory.clone(),
+                    content_path(&base_path, &directory, &name),
+                ),
+            };
             // Only the ratio-group close (closed + ignore flag) is done
             // seeding. A manual stop leaves the item open, a restart reloads
             // it closed without the flag, an error carries a message. A
@@ -553,13 +588,17 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
-        let files = self.file_list(info_hash).await?;
+        let mut files = self.file_list(info_hash).await?;
+        // Drop the `<HASH>.meta` placeholder listed before metadata
+        // arrives: an empty list is the trait's "not ready", and the
+        // picker would otherwise offer the stub as a file.
+        files.retain(|f| !f.path.ends_with(".meta"));
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let folder = self.pack_folder(info_hash).await?;
         Ok(files
             .into_iter()
-            // Drop the `<HASH>.meta` placeholder listed before metadata
-            // arrives: an empty list is the trait's "not ready", and the
-            // picker would otherwise offer the stub as a file.
-            .filter(|f| !f.path.ends_with(".meta"))
             .map(|f| {
                 let progress = if f.size_chunks > 0 {
                     (f.completed_chunks as f64 / f.size_chunks as f64).clamp(0.0, 1.0)
@@ -567,7 +606,7 @@ impl DownloadClient for RtorrentClient {
                     0.0
                 };
                 DownloadFile {
-                    name: f.path,
+                    name: file_name(folder.as_deref(), &f.path),
                     size: f.size,
                     progress,
                     wanted: f.priority != 0,
@@ -752,6 +791,33 @@ fn safe_delete_target(
     Some(effective)
 }
 
+/// The save folder of a pack that lies in its own folder: the other
+/// clients' save path, below which they name the files
+/// `<pack folder>/<file>`. The folder is often all that names the series,
+/// so without it the misgrab verdict condemns a right pack.
+///
+/// `None` for a single file, and for a pack whose files were put straight
+/// into a save folder (`d.directory_base.set`): that folder is no part of
+/// the release.
+fn pack_save_path<'a>(directory: &'a str, name: &str, multi_file: bool) -> Option<&'a str> {
+    if !multi_file || name.is_empty() {
+        return None;
+    }
+    directory
+        .trim_end_matches('/')
+        .strip_suffix(name)?
+        .strip_suffix('/')
+        .filter(|save| !save.is_empty())
+}
+
+/// `f.path` with the pack's own folder, when it has one, in front.
+fn file_name(folder: Option<&str>, path: &str) -> String {
+    match folder {
+        Some(folder) => format!("{folder}/{path}"),
+        None => path.to_string(),
+    }
+}
+
 fn content_path(base_path: &str, directory: &str, name: &str) -> String {
     // base_path is empty when closed, stopped or after a restart, and a
     // `.meta` placeholder before metadata: then use directory/name.
@@ -900,6 +966,20 @@ mod tests {
             content_path("/downloads/incoming/ABC.meta", "/downloads", "Show"),
             "/downloads/Show"
         );
+    }
+
+    #[test]
+    fn only_a_pack_in_its_own_folder_has_a_save_folder_above_it() {
+        let save = |directory, name| pack_save_path(directory, name, true);
+        assert_eq!(save("/dl/ryokan/Pack", "Pack"), Some("/dl/ryokan"));
+        assert_eq!(save("/dl/ryokan/Pack/", "Pack"), Some("/dl/ryokan"));
+        assert_eq!(pack_save_path("/dl/x.mkv", "x.mkv", false), None);
+        // The files lie in a save folder, or in one renamed since.
+        assert_eq!(save("/dl/ryokan", "Pack"), None);
+        assert_eq!(save("/dl/Other Pack", "Pack"), None);
+        // Nothing above it to map a Download path from.
+        assert_eq!(save("/Pack", "Pack"), None);
+        assert_eq!(save("", ""), None);
     }
 
     #[test]

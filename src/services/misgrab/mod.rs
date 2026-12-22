@@ -804,6 +804,7 @@ mod tests {
         );
     }
 
+    use crate::services::download_client::test_helpers::RtorrentItem;
     use crate::services::download_client::{
         AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
     };
@@ -1033,6 +1034,81 @@ mod tests {
         assert!(client.deletes().is_empty());
         let grab = grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap();
         assert_eq!(grab.state, "pending");
+    }
+
+    /// What the sweep makes of a pack grabbed for `title` in rTorrent, and
+    /// whether it asked rTorrent to drop it.
+    async fn swept_in_rtorrent(
+        title: &str,
+        release: &str,
+        folder: &str,
+        files: &[&str],
+    ) -> (Option<String>, bool) {
+        let db = pool().await;
+        let sid = seed(&db, 1, title, title).await;
+        let id = seed_grab(&db, sid, release, 60).await;
+        let (server, client) = RtorrentItem::pack(HASH, "/downloads/temp", folder, files)
+            .serve()
+            .await;
+        let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+        sweep_once_with(&state, false).await.unwrap();
+        let erased = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("<methodName>d.erase<"));
+        (grabbed_torrents::get_verification(&db, id).await, erased)
+    }
+
+    /// Batches whose files carry only the group's short name for the show.
+    /// Their folder is what names it.
+    #[tokio::test]
+    async fn sweep_leaves_an_rtorrent_pack_only_its_folder_names() {
+        for (title, folder, tag, files) in [
+            (
+                "Daitoshokan no Hitsujikai",
+                "[Judas] Daitoshokan no Hitsujikai (A Good Librarian Like a Good Shepherd) [BD 1080p][HEVC x265 10bit][Eng-Subs]",
+                "(Batch)",
+                [
+                    "[Judas] Daitokai - S01E01.mkv",
+                    "Extras/[Judas] Daitokai - NCED01.mkv",
+                ],
+            ),
+            (
+                "Seirei Tsukai no Blade Dance",
+                "[Judas] Seirei Tsukai no Blade Dance (Blade Dance of Elementalers) (Season 01) [BD 1080p][HEVC x265 10bit][Eng-Subs]",
+                "(Weekly)",
+                ["[Judas] Seitsu - S01E01.mkv", "[Judas] Seitsu - S01E02.mkv"],
+            ),
+        ] {
+            let release = format!("{folder} {tag}");
+            assert_eq!(
+                swept_in_rtorrent(title, &release, folder, &files).await,
+                (Some("verified".to_string()), false),
+                "{folder}"
+            );
+        }
+    }
+
+    /// A folder that names another show changes nothing for a wrong pack.
+    #[tokio::test]
+    async fn sweep_still_removes_another_shows_pack_from_rtorrent() {
+        let folder = "[Group] Grisaia Phantom Trigger The Animation";
+        let files: Vec<&str> = GRISAIA_FILES
+            .iter()
+            .map(|f| f.split_once('/').unwrap().1)
+            .collect();
+        assert_eq!(
+            swept_in_rtorrent(
+                "Kowaremono: Risa THE ANIMATION",
+                "[Group] Kowaremono Risa The Animation",
+                folder,
+                &files
+            )
+            .await,
+            (Some("misgrab".to_string()), true)
+        );
     }
 
     #[tokio::test]

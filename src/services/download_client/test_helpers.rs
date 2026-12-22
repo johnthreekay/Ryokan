@@ -189,3 +189,104 @@ pub(crate) async fn assert_refuses_non_url_releases(
         "a refused URL must not reach the client"
     );
 }
+
+/// One finished item in an rTorrent daemon that knows no other, answering
+/// each getter with what rTorrent 0.16.29 reports for it.
+pub(crate) struct RtorrentItem {
+    pub hash: &'static str,
+    pub name: String,
+    /// `d.directory`: a pack's own folder, a single file's save folder.
+    pub directory: String,
+    /// `d.base_path`: empty for a closed item after an rTorrent restart.
+    pub base_path: String,
+    pub multi_file: bool,
+    /// `f.path`: below the pack's own folder.
+    pub files: Vec<String>,
+}
+
+/// The label of [`RtorrentItem::serve`]'s client.
+const RTORRENT_LABEL: &str = "ryokan-test";
+
+impl RtorrentItem {
+    /// An open pack whose folder is in `save_folder`.
+    pub(crate) fn pack(hash: &'static str, save_folder: &str, name: &str, files: &[&str]) -> Self {
+        let directory = format!("{save_folder}/{name}");
+        Self {
+            hash,
+            name: name.to_string(),
+            base_path: directory.clone(),
+            directory,
+            multi_file: true,
+            files: files.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+
+    /// The daemon and a client on it.
+    pub(crate) async fn serve(self) -> (wiremock::MockServer, super::rtorrent::RtorrentClient) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/RPC2"))
+            .respond_with(self)
+            .mount(&server)
+            .await;
+        let client = super::rtorrent::RtorrentClient::new(&server.uri(), "", "", RTORRENT_LABEL);
+        (server, client)
+    }
+
+    fn value(&self, getter: &str) -> String {
+        let text = |s: &str| {
+            let escaped = s
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!("<value><string>{escaped}</string></value>")
+        };
+        match getter {
+            "d.hash" => text(&self.hash.to_ascii_uppercase()),
+            "d.name" => text(&self.name),
+            "d.directory" => text(&self.directory),
+            "d.base_path" => text(&self.base_path),
+            "d.custom1" => text(RTORRENT_LABEL),
+            "d.message" => text(""),
+            "d.is_multi_file" => format!("<value><i8>{}</i8></value>", self.multi_file as i32),
+            "d.complete" | "d.size_bytes" | "d.bytes_done" => "<value><i8>1</i8></value>".into(),
+            _ => "<value><i8>0</i8></value>".into(),
+        }
+    }
+}
+
+impl wiremock::Respond for RtorrentItem {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let body = String::from_utf8_lossy(&request.body);
+        let method = body
+            .split_once("<methodName>")
+            .and_then(|(_, rest)| rest.split_once("</methodName>"))
+            .map_or("", |(method, _)| method);
+        let array = |values: String| format!("<value><array><data>{values}</data></array></value>");
+        let answer = match method {
+            "d.multicall2" => {
+                let columns = body
+                    .split("<string>")
+                    .filter_map(|part| part.split_once("=</string>"))
+                    .map(|(getter, _)| self.value(getter))
+                    .collect();
+                array(array(columns))
+            }
+            "f.multicall" => array(
+                self.files
+                    .iter()
+                    .map(|path| {
+                        array(format!(
+                            "<value><string>{path}</string></value>\
+                             <value><i8>13</i8></value><value><i8>1</i8></value>\
+                             <value><i8>1</i8></value><value><i8>1</i8></value>"
+                        ))
+                    })
+                    .collect(),
+            ),
+            getter => self.value(getter),
+        };
+        wiremock::ResponseTemplate::new(200).set_body_string(format!(
+            "<?xml version=\"1.0\"?><methodResponse><params><param>{answer}</param></params></methodResponse>"
+        ))
+    }
+}
