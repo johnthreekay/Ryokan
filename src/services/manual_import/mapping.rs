@@ -231,7 +231,7 @@ fn season_episode(f: &CandidateFile, season: i32) -> Option<i32> {
 /// Which site's season the files are numbered in. The one that has more of
 /// their episodes, since a library never holds an episode its own site does
 /// not list. Else the one whose reading equals the absolute numbers in the
-/// names.
+/// names, and TVDB for names that Sonarr gave.
 fn read_season(group: &SeriesGroup, spans: &SeasonSpans) -> Reading {
     let Some(season) = group.tmdb_season else {
         return Reading::Unknown;
@@ -239,10 +239,12 @@ fn read_season(group: &SeriesGroup, spans: &SeasonSpans) -> Reading {
     let (mut on_tmdb, mut on_tvdb) = (0, 0);
     let (mut absolute_tmdb, mut absolute_tvdb) = (0, 0);
     let mut same = true;
+    let mut by_sonarr = true;
     for f in &group.files {
         let Some(ep) = season_episode(f, season) else {
             continue;
         };
+        by_sonarr &= parse::is_named_by_sonarr(&f.file_name);
         let tmdb = map_tmdb_episode(&spans.tmdb, ep);
         let tvdb = map_tmdb_episode(&spans.tvdb, ep);
         on_tmdb += usize::from(tmdb.is_some());
@@ -260,6 +262,7 @@ fn read_season(group: &SeriesGroup, spans: &SeasonSpans) -> Reading {
         _ if same => Reading::Same,
         _ if absolute_tmdb > 0 && absolute_tvdb == 0 => Reading::Only(Site::Tmdb),
         _ if absolute_tvdb > 0 && absolute_tmdb == 0 => Reading::Only(Site::Tvdb),
+        _ if by_sonarr => Reading::Only(Site::Tvdb),
         _ => site_of_pick(group, season, spans).map_or(Reading::Unclear, Reading::Only),
     }
 }
@@ -773,6 +776,13 @@ async fn map_group(db: &SqlitePool, read: Read) -> Vec<SeriesGroup> {
         site = Site::Tmdb;
     }
     let spans = spans.of(site);
+    // The mappings have K-ON!!'s season under two counts. The pick is called
+    // that season, so a number that stays as it is needs no such row.
+    let named = group
+        .picked()
+        .filter(|pick| matching::states_season(pick, season));
+    let is_its_own =
+        |ep: i32| named.is_some_and(|pick| map_tmdb_episode(spans, ep) == Some((pick.id, ep)));
     let unclear = season > 1
         && (guessed
             || reading == Reading::Unclear
@@ -781,7 +791,7 @@ async fn map_group(db: &SqlitePool, read: Read) -> Vec<SeriesGroup> {
                     .files
                     .iter()
                     .filter_map(|f| season_episode(f, season))
-                    .any(|ep| has_two_places(spans, ep)));
+                    .any(|ep| has_two_places(spans, ep) && !is_its_own(ep)));
 
     // Two entries can hold the same episodes: Saint Seiya's 114 and its Hades
     // OVA's 12 both start at TMDB's `S01E01`. The pick's own row wins if it
@@ -1500,6 +1510,20 @@ mod tests {
         add_tvdb_episode_spans_for_tests(&[(7, 7, 1, 8, 55, 160), (7, 7, 1, 26, 56, 1)]).await;
         let seventh = of_season(7, vec![at("Show/Show - S07E01.mkv", 7, 1)]);
         assert_eq!(read(vec![seventh]).await, [(55, 160, true)]);
+
+        // K-ON!!'s rows. AniList calls it `K-ON! Season 2`, and the first
+        // place is the number it has. An entry with another name is not
+        // known to be that season.
+        add_tvdb_episode_spans_for_tests(&[(6, 2, 1, 26, 59, 1), (6, 2, 1, 24, 59, 3)]).await;
+        for (pick, unsure) in [
+            (season_entry(59, "Show!!", 2), false),
+            (entry(59, "Show"), true),
+        ] {
+            let files = [1, 26].map(|n| at(&format!("Show!!_Ep{n:02}.mkv"), 2, n));
+            let mut g = of_season(2, files.to_vec());
+            g.candidates = vec![pick];
+            assert_eq!(read(vec![g]).await, [(59, 1, unsure), (59, 26, unsure)]);
+        }
 
         // An entry TVDB files under another show's specials: `S01` is its own.
         add_tvdb_episode_spans_for_tests(&[(8, 1, 1, 12, 57, 1)]).await;

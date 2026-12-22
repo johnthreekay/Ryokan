@@ -603,6 +603,21 @@ static RE_EPISODE_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])S\d{1,2}[\s._-]?E\d").expect("RE_EPISODE_TAG compiles")
 });
 
+/// Whether Sonarr named the file: a tag, and after it the quality in the
+/// spelling only Sonarr has (`WEBDL-1080p`, or `SDTV` and `DVD` as the last
+/// word). Its season numbers are TVDB's then, as Sonarr knows no others.
+pub fn is_named_by_sonarr(file_name: &str) -> bool {
+    let stem = Path::new(file_name).file_stem().and_then(|s| s.to_str());
+    stem.is_some_and(|stem| RE_SONARR_NAME.is_match(stem))
+}
+
+static RE_SONARR_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b[Ss]\d{1,2}[Ee]\d.*(?:\b(?:WEBDL|WEBRip|Bluray|HDTV)-(?:480|576|720|1080|2160)p\b| (?:SDTV|DVD)(?: Proper)?$)",
+    )
+    .expect("RE_SONARR_NAME compiles")
+});
+
 /// `title`, or the series folder's spelling of it when the folder has
 /// punctuation the file leaves out (`New Game!!/New Game - 01.mkv`).
 ///
@@ -995,6 +1010,23 @@ mod tests {
             ("Show - 034.mkv", None),
         ] {
             assert_eq!(absolute_after_tag(name), want, "{name}");
+        }
+        for (name, by_sonarr) in [
+            (
+                "Bleach - S02E01 - Enter! The World of the Shinigami SDTV.mkv",
+                true,
+            ),
+            ("Weiß Kreuz - S01E12 - Parting - Why DVD.mkv", true),
+            (
+                "Frieren - Beyond Journey's End (2023) - S02E08 - A Magnificent End [WEBDL-1080p][Opus 2.0][AV1]-BlackRabbit.mkv",
+                true,
+            ),
+            ("Bleach.S17E02.MULTi.1080p.BluRay.x265-KAF.mkv", false),
+            ("Bleach (2004) - S02E14 - 034 - Title [BD].mkv", false),
+            ("[DeadFish] Show - 05 - Title DVD.mkv", false),
+            ("Show - S02E01.mkv", false),
+        ] {
+            assert_eq!(is_named_by_sonarr(name), by_sonarr, "{name}");
         }
         assert!(has_episode_tag("Bleach.S17E02.MULTi.1080p.mkv"));
         assert!(!has_episode_tag("[G] Fairy Tail S2 - 05 [1080p].mkv"));

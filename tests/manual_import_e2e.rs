@@ -1555,6 +1555,14 @@ fn scanned(rel: &str) -> CandidateFile {
     }
 }
 
+/// How many of the paths' cards the scan leaves unticked.
+async fn unticked(paths: &[&str]) -> usize {
+    let (mut groups, _) = manual_import::group_files(paths.iter().map(|p| scanned(p)).collect());
+    let db = ryokan::test_support::in_memory_pool().await;
+    manual_import::match_groups(&db, &mut groups, &|| false).await;
+    groups.iter().filter(|g| g.skipped).count()
+}
+
 /// The entry and episode the scan proposes for each path, in order.
 async fn proposed(paths: &[&str]) -> Vec<(i64, Option<i32>, bool)> {
     let (mut groups, unmatched) =
@@ -2841,6 +2849,15 @@ async fn a_sonarr_library_is_read_by_tvdbs_seasons() {
         ),
     ])
     .await;
+    // The start of the show and nothing else. Sonarr's own names say that
+    // the seasons are TVDB's.
+    let first = "Bleach/Season 1/Bleach - S01E20 - Gin Ichimaru's Shadow SDTV.mkv";
+    let second = "Bleach/Season 2/Bleach - S02E21 - Reunion, Ichigo and Rukia SDTV.mkv";
+    for paths in [&[first, second][..], &[second]] {
+        let rows = [(first, 269, 20), (second, 269, 41)];
+        assert_proposed(&rows[2 - paths.len()..]).await;
+        assert_eq!(unticked(paths).await, 0, "{paths:?}");
+    }
     // Release names as they are, each alone.
     for (path, id, ep) in [
         (
