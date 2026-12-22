@@ -284,3 +284,42 @@ fn a_release_two_tracked_series_fit_alike_goes_to_neither() {
         _ => panic!("expected the release to fit both tracked seasons"),
     }
 }
+
+/// Another film of the same name, from a general indexer's Movies: a
+/// year the film cannot have keeps the release from it, as RSS and
+/// autobrr read it. A year either side of the film's is its own.
+#[test]
+fn a_film_dated_another_year_is_not_the_librarys_film() {
+    let mut film = series(1, 16662, "Kaze Tachinu", 1, 2013);
+    film.title_english = "The Wind Rises".to_string();
+    film.format = "MOVIE".to_string();
+    let graph = FranchiseGraph {
+        nodes: vec![GraphNode {
+            title_english: "The Wind Rises".to_string(),
+            ..node(16662, "Kaze Tachinu", "MOVIE", 1, 2013)
+        }],
+        ..FranchiseGraph::default()
+    };
+    let all = vec![meta(&film, &graph)];
+    let episodes = |title: &str| {
+        let mut eps: Vec<i32> = identified_series_match(&item(title), &all)
+            .found()
+            .map(|m| m.resolved_eps.iter().copied().collect())
+            .unwrap_or_default();
+        eps.sort_unstable();
+        eps
+    };
+    for title in [
+        "The Wind Rises 1976 1080p WEB-DL AAC2.0 H.264-NOGRP",
+        "The.Wind.Rises.2019.1080p.BluRay.x264-GRP",
+    ] {
+        assert_eq!(episodes(title), Vec::<i32>::new(), "{title}");
+    }
+    for title in [
+        "The.Wind.Rises.2013.1080p.BluRay.x264-GRP",
+        "The.Wind.Rises.2014.1080p.BluRay.x264-GRP",
+        "[Group] Kaze Tachinu [BD 1080p]",
+    ] {
+        assert_eq!(episodes(title), vec![1], "{title}");
+    }
+}

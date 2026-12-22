@@ -227,7 +227,7 @@ impl GateDiagnostics {
                 .collect::<Vec<_>>()
                 .join(", ");
             parts.push(format!(
-                "{} {noun}(s) named no episode and could be a series of the same name, for example {}. Interactive search still lists them.",
+                "{} {noun}(s) named no episode and could be another show or film of the same name, for example {}. Interactive search still lists them.",
                 self.unnumbered.len(),
                 sample
             ));
@@ -5137,7 +5137,7 @@ mod one_episode_entry_tests {
         let report = diag.describe("release").expect("a report line");
         assert_eq!(
             report,
-            "1 release(s) named no episode and could be a series of the same name, for example \"BD Watashi ni Tenshi ga Maiorita! + OVA\" (a series with its specials). Interactive search still lists them."
+            "1 release(s) named no episode and could be another show or film of the same name, for example \"BD Watashi ni Tenshi ga Maiorita! + OVA\" (a series with its specials). Interactive search still lists them."
         );
     }
 
@@ -5228,6 +5228,36 @@ mod one_episode_entry_tests {
         );
         let title = "[Group] Blue Summer (2012) [BD 1080p]";
         assert!(beside.takes(title), "{title}");
+    }
+
+    /// Another film of the same name, from a general indexer's Movies:
+    /// its year is not the entry's. A year either side of it is.
+    #[test]
+    fn a_title_dated_another_year_is_not_the_film() {
+        let film = detail((9003, "Kaze Tachinu", "MOVIE", 1, 2013), vec![]);
+        let mut film = film;
+        film.title_english = "The Wind Rises".to_string();
+        let search = Search::of(&film, &SearchTarget::Single, &[]);
+        for title in [
+            "The Wind Rises 1976 1080p WEB-DL AAC2.0 H.264-NOGRP",
+            "The.Wind.Rises.2019.1080p.BluRay.x264-GRP",
+        ] {
+            let (kept, diag) = search.gate(&SearchTarget::Single, true, &hit(title, ""));
+            assert!(kept.is_none(), "{title}");
+            assert_eq!(diag.unnumbered.len(), 1, "{title}");
+            assert!(diag.unnumbered[0].1.starts_with("dated "), "{title}");
+        }
+        for title in [
+            "The.Wind.Rises.2013.1080p.BluRay.x264-GRP",
+            "The.Wind.Rises.2014.1080p.BluRay.x264-GRP",
+            "[Group] Kaze Tachinu [BD 1080p]",
+        ] {
+            assert!(search.takes(title), "{title}");
+        }
+        // A year the film's own name holds is no date.
+        let pokemon = detail((9004, "Pokemon: The Movie 2000", "MOVIE", 1, 1999), vec![]);
+        let search = Search::of(&pokemon, &SearchTarget::Single, &[]);
+        assert!(search.takes("[Group] Pokemon The Movie 2000 [BD 1080p]"));
     }
 
     /// The gate's `Single` target is also what a batch list and the

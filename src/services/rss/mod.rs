@@ -737,6 +737,9 @@ impl SeriesMeta {
         item_view: &ItemView<'_>,
         all_meta: &[SeriesMeta],
     ) -> Option<WholeEntryRefusal> {
+        if let Some(year) = self.other_year(parsed) {
+            return Some(WholeEntryRefusal::OtherYear(year));
+        }
         if parsed.title.includes_specials {
             return Some(WholeEntryRefusal::WithSpecials);
         }
@@ -781,6 +784,27 @@ impl SeriesMeta {
                     title: other.series.title.clone(),
                 })
             })
+    }
+
+    /// A year the title states that the entry cannot have: another film
+    /// of the same name (`The Wind Rises 1976 1080p WEB-DL` for the 2013
+    /// film, from a general indexer's Movies), which a film's release has
+    /// no episode number to tell apart. A year either side of the entry's
+    /// is its own (a festival premiere, a disc dated the next year), and
+    /// so is one the entry's names hold (`Pokemon: The Movie 2000`).
+    fn other_year(&self, parsed: &ParsedRelease) -> Option<i32> {
+        let year = parsed.title.year?;
+        let start = self.series.season_year?;
+        let end = self.series.end_year.unwrap_or(start).max(start);
+        if (start - 1..=end + 1).contains(&year) {
+            return None;
+        }
+        let word = year.to_string();
+        let named = self
+            .alias_forms
+            .iter()
+            .any(|form| form.words.contains(&word));
+        (!named).then_some(year)
     }
 
     /// Whether the release's own show name (`release_title`'s series
@@ -922,6 +946,9 @@ async fn named_metas(
 /// entry's one release (`SeriesMeta::whole_entry_refusal`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WholeEntryRefusal {
+    /// The title states a year the entry cannot have: another film or
+    /// show of the same name.
+    OtherYear(i32),
     /// A series with its specials (`Show + OVA`): a pack.
     WithSpecials,
     /// Another entry of the franchise, or a library series outside it,
@@ -933,6 +960,7 @@ impl WholeEntryRefusal {
     /// For a report line and the log.
     pub fn reason(&self) -> String {
         match self {
+            Self::OtherYear(year) => format!("dated {year}"),
             Self::WithSpecials => "a series with its specials".to_string(),
             Self::Claimed(tie) => format!("also {}", tie.title),
         }
@@ -2268,7 +2296,9 @@ impl<'a> Gates<'a> {
         // here, before the finished-entry pack path below could take it
         // (`[MiniMTBB] Little Witch Academia S1 (BD 1080p)` for the film).
         if found.resolution_mode == CLAIMED_BY_ANOTHER {
-            return Err("Names no episode and could be a series of the same name".to_string());
+            return Err(
+                "Names no episode and could be another show or film of the same name".to_string(),
+            );
         }
         if let Err(refusal) =
             GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.group)

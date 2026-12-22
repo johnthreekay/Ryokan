@@ -6639,9 +6639,9 @@ async fn a_series_search_leaves_the_series_disc_release_for_the_film_of_its_name
     );
     assert!(client.add_calls().is_empty());
     assert!(
-        report.skipped.iter().any(|line| line
-            .contains("2 release(s) named no episode and could be a series of the same name")
-            && line.contains("(also Little Witch Academia (TV))")),
+        report.skipped.iter().any(|line| line.contains(
+            "2 release(s) named no episode and could be another show or film of the same name"
+        ) && line.contains("(also Little Witch Academia (TV))")),
         "{report:?}"
     );
     unset_nyaa_base();
