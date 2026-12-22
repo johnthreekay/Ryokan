@@ -29,8 +29,12 @@ struct RecycleTemplate {
     unwritable: bool,
     bin_path: String,
     groups: Vec<DateGroup>,
+    /// Of the entries the filter shows.
     total_entries: usize,
     total_size: String,
+    /// Of the whole bin, which is what Empty deletes.
+    bin_entries: usize,
+    bin_bytes: u64,
     /// `(series_id, title)` pairs present in the bin, for the filter.
     series_options: Vec<(i64, String)>,
     filter_series: String,
@@ -198,6 +202,8 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
         groups,
         total_entries,
         total_size: recycle::human_bytes(total_bytes),
+        bin_entries: all_entries.len(),
+        bin_bytes: all_entries.iter().map(|e| e.manifest.size_bytes).sum(),
         series_options,
         filter_series: q.series.trim().to_string(),
         filter_from: from,
@@ -893,6 +899,76 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let body = body_string(resp).await;
         assert!(body.contains("\"ok\":true"));
+    }
+
+    #[tokio::test]
+    async fn empty_is_told_the_whole_bin_whatever_the_filter_shows() {
+        // Empty deletes everything, so a filtered page must not hand its
+        // confirm the filtered count.
+        let db = in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("recycle");
+        let media = tmp.path().join("media");
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: media.display().to_string(),
+                recycle_bin_path: bin.display().to_string(),
+                recycle_bin_age_days: 30,
+                ..config::Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        for (series_id, show, episode, bytes) in [
+            (27, "First Show", 2, 10),
+            (27, "First Show", 3, 20),
+            (50, "Second Show", 1, 3000),
+        ] {
+            let season = media.join(show).join("Season 01");
+            std::fs::create_dir_all(&season).unwrap();
+            let video = season.join(format!("{show} - S01E{episode:02}.mkv"));
+            std::fs::write(&video, vec![0u8; bytes]).unwrap();
+            recycle::recycle(
+                &db,
+                bin.to_str().unwrap(),
+                RecycleKind::Episode,
+                Some(series_id),
+                show,
+                &video,
+            )
+            .await
+            .unwrap();
+        }
+        let state = build_test_app_state(db, None);
+        let html = async |series: &str| {
+            let query = RecycleQuery {
+                series: series.into(),
+                ..Default::default()
+            };
+            page(State(state.clone()), Query(query)).await.0
+        };
+        let whole_bin = "data-bin-entries=\"3\" data-bin-bytes=\"3030\" >";
+
+        for (series, shown, size) in [("", 3, "3.0 KiB"), ("27", 2, "30 B"), ("999", 0, "0 B")] {
+            let html = html(series).await;
+            assert!(
+                html.contains(&format!("id=\"recycle-total-entries\">{shown}<"))
+                    && html.contains(&format!("id=\"recycle-total-size\">{size}<")),
+                "filter {series:?}: the summary counts what is shown: {html}"
+            );
+            assert!(
+                html.contains(whole_bin),
+                "filter {series:?}: Empty is enabled and knows the whole bin: {html}"
+            );
+        }
+
+        empty(State(state.clone())).await;
+        let html = html("27").await;
+        assert!(
+            html.contains("data-bin-entries=\"0\" data-bin-bytes=\"0\" disabled>"),
+            "{html}"
+        );
     }
 
     #[tokio::test]

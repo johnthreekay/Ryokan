@@ -43,10 +43,29 @@ function recycleSetRowBusy(id, busy) {
     row.querySelectorAll('button').forEach(function (b) { b.disabled = busy; });
 }
 
+// What the whole bin holds, kept on the Empty button: a filter hides rows,
+// and Empty deletes those too.
+function recycleBinTotals() {
+    var btn = document.getElementById('recycle-empty-btn');
+    return {
+        entries: (btn && Number(btn.dataset.binEntries)) || 0,
+        bytes: (btn && Number(btn.dataset.binBytes)) || 0
+    };
+}
+
+function recycleSetBinTotals(entries, bytes) {
+    var btn = document.getElementById('recycle-empty-btn');
+    if (!btn) return;
+    btn.dataset.binEntries = String(Math.max(0, entries));
+    btn.dataset.binBytes = String(Math.max(0, bytes));
+}
+
 // Drop a row (and its date section once empty), then recount.
 function recycleRemoveRow(id) {
     var row = document.getElementById('recycle-' + id);
     if (row) {
+        var bin = recycleBinTotals();
+        recycleSetBinTotals(bin.entries - 1, bin.bytes - (Number(row.getAttribute('data-bytes')) || 0));
         var section = row.closest('.recycle-group');
         row.remove();
         if (section && !section.querySelector('tbody tr')) section.remove();
@@ -64,14 +83,17 @@ function recycleRefreshSummary() {
     if (countEl) countEl.textContent = String(count);
     if (sizeEl) sizeEl.textContent = recycleHumanBytes(bytes);
     var emptyBtn = document.getElementById('recycle-empty-btn');
-    if (emptyBtn) emptyBtn.disabled = count === 0;
+    var binIsEmpty = recycleBinTotals().entries === 0;
+    if (emptyBtn) emptyBtn.disabled = binIsEmpty;
     if (count === 0) {
         var groups = document.getElementById('recycle-groups');
         if (!document.getElementById('recycle-empty-state') && groups) {
             var empty = document.createElement('div');
             empty.className = 'empty-state';
             empty.id = 'recycle-empty-state';
-            empty.innerHTML = '<p>The recycle bin is empty.</p>';
+            empty.innerHTML = binIsEmpty
+                ? '<p>The recycle bin is empty.</p>'
+                : '<p>Nothing matches these filters.</p>';
             groups.parentNode.insertBefore(empty, groups);
         }
     }
@@ -139,13 +161,13 @@ function recycleSetEmptyLabel(btn, text) {
 
 function recycleEmpty(btn) {
     if (recycleInFlight || !window.ryokanConfirm) return;
-    var countEl = document.getElementById('recycle-total-entries');
-    var sizeEl = document.getElementById('recycle-total-size');
-    var count = countEl ? countEl.textContent : '';
-    var size = sizeEl ? sizeEl.textContent : '';
+    var bin = recycleBinTotals();
+    var hidden = bin.entries - document.querySelectorAll('#recycle-groups tbody tr').length;
     window.ryokanConfirm({
         title: 'Empty recycle bin?',
-        body: 'Permanently delete every recycled item (' + count + ' item' + (count === '1' ? '' : 's') + ', ' + size + '). This cannot be undone.',
+        body: 'Permanently delete every recycled item (' + bin.entries + ' item' + (bin.entries === 1 ? '' : 's') + ', ' + recycleHumanBytes(bin.bytes) + ')'
+            + (hidden > 0 ? ', including ' + hidden + ' the filter hides' : '')
+            + '. This cannot be undone.',
         yesLabel: 'Empty recycle bin',
         noLabel: 'Cancel',
         danger: true
@@ -158,6 +180,7 @@ function recycleEmpty(btn) {
                 if (res.body && res.body.ok) {
                     recycleToast('success', 'Recycle bin emptied', res.body.message || '');
                     document.querySelectorAll('#recycle-groups .recycle-group').forEach(function (s) { s.remove(); });
+                    recycleSetBinTotals(0, 0);
                     recycleRefreshSummary();
                 } else {
                     recycleToast('error', 'Empty failed', (res.body && res.body.message) || ('HTTP ' + res.status));
