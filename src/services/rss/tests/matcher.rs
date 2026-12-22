@@ -2006,9 +2006,11 @@ fn an_announced_cour_takes_no_weekly_from_the_season_before_it() {
     }
     // Often TVDB doesn't list an announced cour yet.
     graph.tvdb.retain(|row| row.id != 200927);
-    let rows = [(1, 195516), (2, 200927)];
-    assert_eq!(taken(&graph, rows, Some(0)), first_cour);
-    assert_eq!(taken(&graph, rows, None), [None, None, None]);
+    // Whichever of the two was added first.
+    for rows in [[(1, 195516), (2, 200927)], [(1, 200927), (2, 195516)]] {
+        assert_eq!(taken(&graph, rows, Some(0)), first_cour, "{rows:?}");
+        assert_eq!(taken(&graph, rows, None), [None, None, None], "{rows:?}");
+    }
 }
 
 // ── A recap numbered after the finale ──────────────────────────────────────

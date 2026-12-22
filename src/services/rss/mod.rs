@@ -3527,8 +3527,8 @@ fn is_finished_status(status: &str) -> bool {
 
 /// Tie-break between equal match scores: exact alias, the item's own
 /// season (for a pack of several, [`InPack`]), episodes within the series'
-/// known count, then the oldest row.
-type MatchTie = (bool, u8, bool, std::cmp::Reverse<i64>);
+/// known count, a series with something out, then the oldest row.
+type MatchTie = (bool, u8, bool, bool, std::cmp::Reverse<i64>);
 
 /// What a series is to a pack of several seasons, the best match last.
 /// The import places the files of the first season it holds and leaves
@@ -3714,7 +3714,9 @@ fn match_against(
     // series can place, then the oldest row. A season tag is taken as
     // written, so a number past the series' known count (`S01E06` for
     // one-episode Steel Ball Run 1st STAGE) places nothing: the row that
-    // shares the alias and holds that episode wins the tie.
+    // shares the alias and holds that episode wins the tie. Before the
+    // oldest row, one with something out: an announced cour that was
+    // added first would hold back every weekly of the cour on the air.
     let placed = !resolved_eps.is_empty()
         && meta
             .series
@@ -3727,6 +3729,7 @@ fn match_against(
             |place| place as u8,
         ),
         placed,
+        meta.out_before_start != Some(0),
         std::cmp::Reverse(meta.series.id),
     );
     let result = MatchResult {
