@@ -1207,9 +1207,47 @@ fn tag_run_is_tight(lower: &str, ctx: &Ctx, i: usize) -> bool {
     inner && glued
 }
 
+/// `S01 (hchcsen fixed E21)`, `(Season 1,2,3 & Fixed S03E05,S03E06)`,
+/// `01-08 END (Corrected ep 7)`: an episode a pack's note says was mended.
+/// It names no episode of its own: the season or range before it is what
+/// the release holds.
+fn mended_episode(ctx: &Ctx, i: usize) -> bool {
+    if ctx.toks[i].depth == 0 {
+        return false;
+    }
+    let mut at = i;
+    while let Some(p) = ctx.prev(at) {
+        let listed = matches!(
+            ctx.class[p],
+            Class::Tag { .. } | Class::EpPrefix(..) | Class::EpisodeWord
+        ) || matches!(ctx.toks[p].kind, Kind::Comma | Kind::Plus | Kind::Amp);
+        if !listed {
+            let mended = matches!(
+                ctx.toks[p].lower.as_str(),
+                "fixed" | "fix" | "corrected" | "patched"
+            );
+            let a_pack = |k: usize| match ctx.class[k] {
+                Class::Batch => true,
+                Class::SeasonShort(_)
+                | Class::SeasonRange(..)
+                | Class::SeasonWord
+                | Class::CjkSeason(_) => k < p,
+                _ => false,
+            };
+            return mended
+                && ((0..ctx.toks.len()).any(|k| !ctx.skip[k] && a_pack(k))
+                    || bracket_claim(ctx)
+                        .or_else(|| bare_range_claim(ctx))
+                        .is_some_and(|c| c.spans_several()));
+        }
+        at = p;
+    }
+    false
+}
+
 fn tag_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
     for i in 0..ctx.toks.len() {
-        if ctx.skip[i] {
+        if ctx.skip[i] || mended_episode(ctx, i) {
             continue;
         }
         match ctx.class[i] {
@@ -1250,6 +1288,23 @@ fn tag_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
         }
     }
     None
+}
+
+/// Whether the title text before a padded number can end at token `w`, so
+/// that the number opens a range (`Show 01 - 12`): a word, a bracket or
+/// mark that closes the name (`Show (TV) 01 - 26`, `K-On!! 01 - 26`), or
+/// the number of a name or a marker (`Season 2 01 - 12`). Not a word that
+/// takes the number itself (`Season 02 - 05`).
+fn ends_before_a_range(ctx: &Ctx, w: usize) -> bool {
+    match ctx.toks[w].kind {
+        Kind::Word => match ctx.class[w] {
+            Class::SeasonWord => !ctx.season_word_takes_number(w),
+            Class::PartWord | Class::VolWord | Class::EpisodeWord => false,
+            _ => true,
+        },
+        Kind::Num { .. } | Kind::Close(_) | Kind::Other => true,
+        _ => false,
+    }
 }
 
 /// The number after a ` - `, or (`glued`) after the hyphen of
@@ -1349,14 +1404,7 @@ fn dash_claim(ctx: &Ctx, glued: bool) -> Option<(EpisodeClaim, usize)> {
                 // `Cyborg 009 - 12`: a padded title number is wider than
                 // the episode after it.
                 && ctx.num(k).is_some_and(|(_, a_digits, _)| digits <= a_digits)
-                // `Season 02 - 05`: the padded number is the season's.
-                && ctx.prev(p).is_some_and(|w| {
-                    ctx.toks[w].is_word()
-                        && !matches!(
-                            ctx.class[w],
-                            Class::SeasonWord | Class::PartWord | Class::VolWord | Class::EpisodeWord
-                        )
-                })
+                && ctx.prev(p).is_some_and(|w| ends_before_a_range(ctx, w))
             {
                 let mut claim = ctx.claim(left, a, season, ClaimRule::Dash);
                 claim.tight = false;
@@ -1383,7 +1431,7 @@ fn special_range(ctx: &Ctx, w: usize, left: usize, right: usize) -> bool {
 
 fn prefix_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
     for i in 0..ctx.toks.len() {
-        if ctx.skip[i] || bonus_episode(ctx, i) {
+        if ctx.skip[i] || bonus_episode(ctx, i) || mended_episode(ctx, i) {
             continue;
         }
         if let Class::EpPrefix(first, last) = ctx.class[i] {
@@ -1431,6 +1479,9 @@ fn episode_word_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
         let tok = &ctx.toks[i];
         if ctx.class[i] == Class::EpisodeWord && !matches!(tok.lower.as_str(), "ep" | "epi" | "eps")
         {
+            if bonus_episode(ctx, i) || mended_episode(ctx, i) {
+                continue;
+            }
             // `OVA 03 - Strong World Episode 0`: an earlier special's number
             // is the release's.
             if (0..i).any(|j| {
@@ -2019,18 +2070,28 @@ fn release_note_word(ctx: &Ctx, i: usize) -> bool {
             .is_some_and(|&p| ctx.toks[p].lower == "custom")
 }
 
-/// Whether token `i` is joined to the previous one by `+` (directly, or
-/// through `&` / `and` in a run like `+ NCOP & NCED`).
-/// `S1 + Ep. 0`: an episode added to a season pack, not the release's
-/// own episode.
+/// `S1 + Ep. 0`, `(Series + Episode 0)`: an episode added to a season
+/// pack, not the release's own episode.
 fn bonus_episode(ctx: &Ctx, i: usize) -> bool {
     matches!(ctx.class[i], Class::EpPrefix(..) | Class::EpisodeWord)
         && after_plus(ctx, i)
         && (0..i).any(|k| {
-            !ctx.skip[k] && matches!(ctx.class[k], Class::SeasonShort(_) | Class::SeasonWord)
+            !ctx.skip[k]
+                && (matches!(ctx.class[k], Class::SeasonShort(_) | Class::SeasonWord)
+                    || series_and_more(ctx, k))
         })
 }
 
+/// `(Series + OVAs)`, `(Series + Episode 0)`: the whole series and what
+/// comes with it.
+fn series_and_more(ctx: &Ctx, k: usize) -> bool {
+    ctx.toks[k].lower == "series"
+        && ctx.toks[k].depth > 0
+        && ctx.next(k).is_some_and(|p| ctx.toks[p].kind == Kind::Plus)
+}
+
+/// Whether token `i` is joined to the previous one by `+` (directly, or
+/// through `&` / `and` in a run like `+ NCOP & NCED`).
 fn after_plus(ctx: &Ctx, i: usize) -> bool {
     let mut at = i;
     while let Some(p) = ctx.prev(at) {
@@ -2069,6 +2130,7 @@ fn seasons(ctx: &Ctx) -> Seasons {
         }
         let known = explicit.len();
         match ctx.class[i] {
+            Class::Tag { .. } if mended_episode(ctx, i) => {}
             Class::Tag { season, .. } | Class::HalfTag(season) => {
                 tag.get_or_insert(season);
             }
@@ -2821,6 +2883,9 @@ fn keywords(ctx: &Ctx, out: &mut ParsedTitle) {
                 }
             }
             _ => {}
+        }
+        if series_and_more(ctx, i) {
+            out.batch_keyword = true;
         }
         // `Season Pack`, `Full Season`, `Mini Batch`.
         if let Some(n) = ctx.next(i) {

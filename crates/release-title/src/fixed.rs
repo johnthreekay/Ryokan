@@ -1036,3 +1036,90 @@ fn a_lone_bracketed_number_stays_the_episode() {
         assert!(!parse(title).is_batch(), "{title}");
     }
 }
+
+/// An episode named in a pack's note is not the release's: the season or
+/// the range the title gives is what it holds.
+#[test]
+fn an_episode_in_a_packs_note_is_not_the_release() {
+    for (title, seasons, held) in [
+        (
+            "Michiko and Hatchin S01 (hchcsen fixed E21) (BDRip 1080p x264 Hi10P FLAC) (Dual Audio) [Angelic]",
+            vec![1],
+            vec![],
+        ),
+        (
+            "Dead Dead Demons Dededede Destruction (Series + Episode 0) [BD 1080p HEVC 10-bit AAC] (Dual Audio) [Multi Subs]",
+            vec![],
+            vec![],
+        ),
+        (
+            "[Buddy Waters] Zaregoto 01 - The Beheading Cycle 01-08 END (Corrected ep 7)",
+            vec![],
+            (1..=8).collect(),
+        ),
+        (
+            "[Group] Show Title [01-12] (fixed E07) [1080p]",
+            vec![],
+            (1..=12).collect(),
+        ),
+        (
+            "[Anime Time] Jujutsu Kaisen (Season 1,2,3 & Fixed S03E05,S03E06 + Movie) [BD] [Dual Audio][1080p][HEVC 10bit x265][OPUS][Eng Sub] [Batch]",
+            vec![1, 2, 3],
+            vec![],
+        ),
+    ] {
+        let parsed = parse(title);
+        assert!(parsed.is_batch(), "{title}");
+        assert_eq!(episodes(title), held, "{title}");
+        assert_eq!(parsed.seasons.numbers, seasons, "{title}");
+    }
+    // One episode, mended or not, stays that episode.
+    for (title, episode) in [
+        ("HighScoreGirl II Ep1 fixed", 1),
+        ("[Group] Show Title (fixed E07) [1080p]", 7),
+        ("[Group] Show Title S01E21 (fixed E21) [1080p]", 21),
+        ("[Group] Show Title S2 - 05 (fixed E05) [1080p]", 5),
+        ("[Group] Show Title [07] (fixed E07) [1080p]", 7),
+        // The other name's own number, in a bracket with no such word.
+        ("[Group] Show Title S3 (Other Title Episode 43) [1080p]", 43),
+    ] {
+        assert_eq!(episodes(title), [episode], "{title}");
+        assert!(!parse(title).is_batch(), "{title}");
+    }
+}
+
+/// `01 - 12` is a range after whatever can end a name or a marker, and one
+/// episode where the padded number is the marker's or the name's own.
+#[test]
+fn a_padded_number_opens_a_range_after_any_end_of_the_name() {
+    for (title, first, last) in [
+        (
+            "[OTR] Kubikiri Cycle ~Aoiro Savant to Zaregoto Tsukai~ 01 - 08 (BDRip 1080p x265 10bit AAC)",
+            1,
+            8,
+        ),
+        ("[Group] Show Title (2019) 01 - 12 [1080p]", 1, 12),
+        ("[Group] Show Title [BD] 01 - 12 [1080p]", 1, 12),
+        ("[Group] Show Title!! 01 - 26 [1080p]", 1, 26),
+        ("[Group] Show Title 2nd Season 01 - 12 [1080p]", 1, 12),
+        ("[Group] Show Title Season 2 01 - 12 [1080p]", 1, 12),
+        ("[Group] Show Title Part 2 01 - 12 [1080p]", 1, 12),
+        ("[Group] Show Title 100 01 - 12 [1080p]", 1, 12),
+    ] {
+        assert!(parse(title).is_batch(), "{title}");
+        assert_eq!(
+            episodes(title),
+            (first..=last).collect::<Vec<_>>(),
+            "{title}"
+        );
+    }
+    for (title, episode) in [
+        ("[Group] Show Title Season 02 - 05 [1080p]", 5),
+        ("[Group] Show Title Part 02 - 05 [1080p]", 5),
+        ("[Group] Show Title 100 - 05 [1080p]", 5),
+        ("[Group] Chihayafuru 2 - 05 [1080p]", 5),
+    ] {
+        assert!(!parse(title).is_batch(), "{title}");
+        assert_eq!(episodes(title), [episode], "{title}");
+    }
+}

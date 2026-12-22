@@ -443,6 +443,61 @@
       },
       "verified": "hand",
       "note": "a two-season pack; 1080 is the picture height (40 files)"
+    },
+    {
+      "title": "Michiko and Hatchin S01 (hchcsen fixed E21) (BDRip 1080p x264 Hi10P FLAC) (Dual Audio) [Angelic]",
+      "url": null,
+      "expect": {
+        "group": "Angelic",
+        "batch": true,
+        "seasons": [
+          1
+        ],
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "the note says which episode of the season was mended (22 files)"
+    },
+    {
+      "title": "[OTR] Kubikiri Cycle ~Aoiro Savant to Zaregoto Tsukai~ 01 - 08 (BDRip 1080p x265 10bit AAC)",
+      "url": "https://nyaa.si/view/973546",
+      "expect": {
+        "group": "OTR",
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 8
+        },
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a zero-padded number after a closing ~ opens a range (8 files)"
+    },
+    {
+      "title": "Dead Dead Demons Dededede Destruction (Series + Episode 0) [BD 1080p HEVC 10-bit AAC] (Dual Audio) [Multi Subs]",
+      "url": "https://nyaa.si/view/1914374",
+      "expect": {
+        "group": null,
+        "batch": true,
+        "includes_specials": true,
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "the whole series and an extra episode 0 (21 files)"
+    },
+    {
+      "title": "[Buddy Waters] Zaregoto 01 - The Beheading Cycle 01-08 END (Corrected ep 7)",
+      "url": "https://nyaa.si/view/964280",
+      "expect": {
+        "group": "Buddy Waters",
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 8
+        }
+      },
+      "verified": "hand",
+      "note": "the corrected episode is one of the range's (8 files)"
     }
   ]
 }

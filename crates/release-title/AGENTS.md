@@ -40,7 +40,7 @@ The episode claim is the first of these that matches (doc comment at the top of 
 
 1. `SxxEyy` tags at any depth.
 2. The number after ` - ` / `_-_`, only when a boundary follows it (bracket, metadata, another dash, the end). `Series - 100 Years Quest - 05` is 5; `- 39 Fanart Corner` claims nothing, and so do a figure's digits (`- 10% Survival Rate`, `- 100,000,000 Yen`). Past an episode mark of rules 3 and 4 it counts only when written like an episode against every such mark, so zero-padded or wider: `Episode 23 - The Origin of Blind Obedience - 2` is 23, `Marginal#4 - Kiss kara Tsukuru Big Bang - 05` and `- 12` are the dash's. Where the mark wins, the dash's claim is kept (`dash_past_mark`) and a series whose own name holds every mark takes it back (`SeriesAnchors::hold_the_marks`: `Monster #8 - 5` is 5). A number between two glued dashes (`Hunter X hunter 1999 -02- Encounter`) is one too.
-3. `E05` / `EP05` / `Ep 05` / `Ep-04`, with `to` as a range (`S1 ep. 1 to 11`). Skipped when it follows a `+` after a season marker (`S1 + Ep. 0` is a pack with a bonus episode). A tag range may write the season again (`S01E138-S01E198`).
+3. `E05` / `EP05` / `Ep 05` / `Ep-04`, with `to` as a range (`S1 ep. 1 to 11`). Skipped, as `Episode 0` is, when it follows a `+` after a season marker or `Series` (`S1 + Ep. 0`, `(Series + Episode 0)`: a pack with a bonus episode). A tag range may write the season again (`S01E138-S01E198`).
 4. `Episode 05` (`Episode 1 to 12` a range), `#05`, `第05话`, `04 of 12` / `04 из 12`.
 5. `OVA 01` / `SP01` / `[SP][01]` (sets `special`), a range across a spaced dash included (`OVA 01 - 04`, `special_range`: equal widths or a padded left number, since `Special 7 - 05` is a show and its episode).
 6. A bracketed number or range (`[03]`, `[08v2]`, `(01-12)`). A lone number is passed over where it is a picture height (`lone_height`) or stands among the metadata after a range the title wrote (`a_range_came_first`: `1-64 [Multi-Audio][7]`); right after the range it is the episode, and the range the name's (`Tatsuki Fujimoto 17-26 [01]`).
@@ -48,11 +48,13 @@ The episode claim is the first of these that matches (doc comment at the top of 
 8. A season marker then a bare number (`S2 05`, `2nd Season 05`, `II 05`).
 9. A number glued to a word by its hyphen (`Series_Title-05`), when that word is no metadata. Last, since any other mark is surer: `ep08 PG-13` is 8.
 
+An episode a pack's note says was mended (`S01 (hchcsen fixed E21)`, `(Season 1,2,3 & Fixed S03E05,S03E06)`, `mended_episode`) is no claim and no season for any rule. Only after a word that says so, in a bracket, and beside a season, a range or a batch word: `(Other Title Episode 43)` is the episode.
+
 Moving a rule earlier changes what wins on every title both rules match; run the corpora before and after.
 
 ## Deliberate rules (each pinned by a corpus case)
 
-- A spaced range pairs equal widths, so a title's own number before ` - NN` is never a range start (`Chihayafuru 2 - 05`, `Season 2 - 05`); a zero-padded left number is accepted (`01 - 119`).
+- A spaced range pairs equal widths, so a title's own number before ` - NN` is never a range start (`Chihayafuru 2 - 05`, `Season 2 - 05`); a zero-padded left number is accepted (`01 - 119`) after anything the name or a marker can end in (`~`, `!!`, a bracket, `Season 2`), not after a word that takes it (`Season 02 - 05`).
 - Ranges ascend; `MAX_EXPANDED_RANGE` (200) caps expansion, not batch-ness.
 - Years are never episodes; `[1983-1984]` with no claim is a whole-run pack (`year_range`). `year` is the first one anywhere; `name_year` is only the one written beside the name (`Show (2023) - 05`, `Show S01 [2024]`), never one in the metadata (`[BD 2019]`) or a date, since `identify` turns a release away on it alone. A lone year behind a film listed after the seasons (`S01-S04 + Film 2025`) stays `name_year`, marked by `name_year_after_film`: it may be the film's or the show's, and only the franchise can say. A span's end is `name_year_end`: `(1998-2013)` holds the 2011 series.
 - A lone letter keeps its hyphen and number: `R-15`, `AIKa R-16` and `M-66` are names, `S-01` / `S-1` the season. A padded number after any other letter is an episode (`Initial_D-05`); an unpadded one is missed (`Initial_D-15`) rather than read out of a name. `CRF-16` is metadata.
