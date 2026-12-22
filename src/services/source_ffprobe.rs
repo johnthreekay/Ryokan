@@ -104,11 +104,11 @@ pub async fn classify_ffprobe_with(
         (true, j)
     } else {
         match run_ffprobe(path).await {
-            Some(j) => {
+            Run::Json(j) => {
                 media_probe_cache::upsert(db, path_str, mtime, size, &j).await;
                 (false, j)
             }
-            None => return FfprobeClassification::default(),
+            Run::NotMedia | Run::Failed => return FfprobeClassification::default(),
         }
     };
     tracing::debug!(
@@ -133,15 +133,71 @@ fn is_stub(path: &Path) -> bool {
 #[derive(Clone)]
 pub struct ProbeJson(String);
 
+impl ProbeJson {
+    /// How long the file plays, as its container says. `None` where it
+    /// doesn't say.
+    pub fn seconds(&self) -> Option<f64> {
+        let root: Value = serde_json::from_str(&self.0).ok()?;
+        let seconds: f64 = root
+            .get("format")?
+            .get("duration")?
+            .as_str()?
+            .parse()
+            .ok()?;
+        (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(json: &str) -> Self {
+        Self(json.to_string())
+    }
+}
+
+/// What ffprobe says of a file.
+#[derive(Clone)]
+pub enum Probe {
+    /// A video.
+    Video(ProbeJson),
+    /// ffprobe read the file and there is no video in it: junk, or a
+    /// download that was never whole.
+    NoVideo,
+    /// No answer: ffprobe is not installed, ran out of time or could not
+    /// open the file. It says nothing about the file.
+    Unknown,
+}
+
+impl Probe {
+    /// The probe to classify the file by.
+    pub fn json(self) -> Option<ProbeJson> {
+        match self {
+            Probe::Video(json) => Some(json),
+            Probe::NoVideo | Probe::Unknown => None,
+        }
+    }
+}
+
 /// Run ffprobe on `path` with no cache read or write: for a download's
 /// source, whose path is gone or useless once the file has landed.
-/// `None` for a `.strm` stub and wherever [`classify_ffprobe`] would get
-/// no probe.
-pub async fn probe_uncached(path: &Path) -> Option<ProbeJson> {
+/// `Unknown` for a `.strm` stub.
+pub async fn probe_uncached(path: &Path) -> Probe {
     if is_stub(path) {
-        return None;
+        return Probe::Unknown;
     }
-    run_ffprobe(path).await.map(ProbeJson)
+    let probe = match run_ffprobe(path).await {
+        Run::Json(json) if holds_video(&json) => Probe::Video(ProbeJson(json)),
+        Run::Json(json) if lists_streams(&json) => Probe::NoVideo,
+        Run::NotMedia => Probe::NoVideo,
+        // Not ffprobe's output at all, so not its answer either.
+        Run::Json(_) | Run::Failed => Probe::Unknown,
+    };
+    // The import tests' videos are text files, and whether an ffprobe is
+    // installed must not decide them. A test of this answer runs its own
+    // (`with_test_program`).
+    #[cfg(any(test, feature = "test-support"))]
+    if matches!(probe, Probe::NoVideo) && !has_test_program() {
+        return Probe::Unknown;
+    }
+    probe
 }
 
 /// How many ffprobe runs may be alive at once, process-wide: the
@@ -159,10 +215,10 @@ pub fn parallelism() -> usize {
 /// Fixed size, never closed.
 static FFPROBE_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(parallelism()));
 
-/// The stream fields [`scan_ffprobe_json_with_facts`] reads, and no others.
-/// The keys match full `-show_streams` output, so older cached rows still
-/// scan the same.
-const SHOW_ENTRIES: &str = "stream=codec_type,codec_name,width,height,pix_fmt,bits_per_raw_sample:stream_disposition=attached_pic:stream_tags=title";
+/// The stream fields [`scan_ffprobe_json_with_facts`] reads and the length
+/// [`ProbeJson::seconds`] does, and no others. The keys match full
+/// `-show_streams` output, so older cached rows still scan the same.
+const SHOW_ENTRIES: &str = "stream=codec_type,codec_name,width,height,pix_fmt,bits_per_raw_sample:stream_disposition=attached_pic:stream_tags=title:format=duration";
 
 /// Analyze window, in microseconds, for containers whose header carries
 /// each stream's codec setup. ffprobe's default is 5 s of packets.
@@ -186,24 +242,39 @@ fn header_describes_streams(path: &Path) -> bool {
 /// reads like this until a keyframe arrives; such a probe is run again
 /// with the default window.
 fn has_incomplete_video(json: &str) -> bool {
-    let Ok(root) = serde_json::from_str::<Value>(json) else {
-        return false;
+    videos_in(json).iter().any(|s| {
+        let width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+        let pix_fmt = s.get("pix_fmt").and_then(|v| v.as_str()).unwrap_or("");
+        width == 0 || pix_fmt.is_empty() || pix_fmt == "unknown"
+    })
+}
+
+fn holds_video(json: &str) -> bool {
+    !videos_in(json).is_empty()
+}
+
+/// ffprobe writes the list for a file with no stream in it too.
+fn lists_streams(json: &str) -> bool {
+    serde_json::from_str::<Value>(json).is_ok_and(|root| root["streams"].is_array())
+}
+
+/// The video streams of a probe, cover art left out.
+fn videos_in(json: &str) -> Vec<Value> {
+    let mut root = serde_json::from_str::<Value>(json).unwrap_or_default();
+    let streams = match root.get_mut("streams").map(Value::take) {
+        Some(Value::Array(streams)) => streams,
+        _ => Vec::new(),
     };
-    let Some(streams) = root.get("streams").and_then(|s| s.as_array()) else {
-        return false;
-    };
-    streams.iter().any(|s| {
-        let is_video = s.get("codec_type").and_then(|v| v.as_str()) == Some("video");
+    let is_video = |s: &Value| {
         let attached_pic = s
             .get("disposition")
             .and_then(|d| d.get("attached_pic"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0)
             != 0;
-        let width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
-        let pix_fmt = s.get("pix_fmt").and_then(|v| v.as_str()).unwrap_or("");
-        is_video && !attached_pic && (width == 0 || pix_fmt.is_empty() || pix_fmt == "unknown")
-    })
+        s.get("codec_type").and_then(|v| v.as_str()) == Some("video") && !attached_pic
+    };
+    streams.into_iter().filter(is_video).collect()
 }
 
 /// Largest ffprobe stdout kept; a probe over it is dropped. A real episode
@@ -212,9 +283,24 @@ const FFPROBE_STDOUT_CAP: usize = 4 << 20;
 /// stderr only feeds the non-zero-exit warn line.
 const FFPROBE_STDERR_CAP: usize = 64 << 10;
 
+/// How one ffprobe run ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Run {
+    Json(String),
+    /// It opened the file and found no container it knows.
+    NotMedia,
+    /// Everything else, logged where it happened.
+    Failed,
+}
+
+/// ffprobe's last words on a file it could read and not make sense of
+/// (`AVERROR_INVALIDDATA`). A file it may not or can't read ends in the
+/// system's own error.
+const NOT_MEDIA: &str = "Invalid data found when processing input";
+
 /// Probe `path` with the `ffprobe` on PATH, holding one of the
 /// [`FFPROBE_PERMITS`] for the whole run.
-async fn run_ffprobe(path: &Path) -> Option<String> {
+async fn run_ffprobe(path: &Path) -> Run {
     #[cfg(test)]
     if let Ok(program) = TEST_PROGRAM.try_with(Clone::clone) {
         return run_ffprobe_program(&program, path).await;
@@ -238,32 +324,44 @@ pub(crate) async fn with_test_program<F: std::future::Future>(program: &Path, fu
         .await
 }
 
+/// Whether the caller runs inside [`with_test_program`].
+#[cfg(any(test, feature = "test-support"))]
+fn has_test_program() -> bool {
+    #[cfg(test)]
+    return TEST_PROGRAM.try_with(|_| ()).is_ok();
+    #[cfg(not(test))]
+    false
+}
+
 /// [`run_ffprobe`] with the program named: the seam tests use to run a
 /// fake ffprobe without touching PATH.
-async fn run_ffprobe_program(program: &OsStr, path: &Path) -> Option<String> {
+async fn run_ffprobe_program(program: &OsStr, path: &Path) -> Run {
     // Never closed, so the acquire cannot fail.
-    let _permit = FFPROBE_PERMITS.acquire().await.ok()?;
+    let Ok(_permit) = FFPROBE_PERMITS.acquire().await else {
+        return Run::Failed;
+    };
     if header_describes_streams(path) {
-        let json = run_ffprobe_once(program, path, Some(SHORT_ANALYZE_US)).await?;
-        if !has_incomplete_video(&json) {
-            return Some(json);
+        match run_ffprobe_once(program, path, Some(SHORT_ANALYZE_US)).await {
+            Run::Json(json) if holds_video(&json) && !has_incomplete_video(&json) => {
+                return Run::Json(json);
+            }
+            Run::Failed => return Run::Failed,
+            // Nor is a file without a video taken at the short window's
+            // word: the extension can be another container's.
+            Run::Json(_) | Run::NotMedia => {}
         }
         tracing::debug!(
             target: "ryokan::source::ffprobe",
             path = %path.display(),
-            "ffprobe: video stream incomplete in the short analyze window; probing again"
+            "ffprobe: no whole video stream in the short analyze window; probing again"
         );
     }
     run_ffprobe_once(program, path, None).await
 }
 
-/// Spawn `ffprobe` once and capture its JSON output. `None` on any failure,
-/// each logged with its own warn.
-async fn run_ffprobe_once(
-    program: &OsStr,
-    path: &Path,
-    analyze_us: Option<&str>,
-) -> Option<String> {
+/// Spawn `ffprobe` once and capture its JSON output. Every other end is
+/// logged with its own warn.
+async fn run_ffprobe_once(program: &OsStr, path: &Path, analyze_us: Option<&str>) -> Run {
     // kill_on_drop: a timeout must not leave ffprobe spinning on a corrupt
     // container.
     let mut command = Command::new(program);
@@ -291,7 +389,7 @@ async fn run_ffprobe_once(
                 %err,
                 "ffprobe spawn failed — is the `ffprobe` binary installed and on PATH?"
             );
-            return None;
+            return Run::Failed;
         }
     };
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -322,7 +420,7 @@ async fn run_ffprobe_once(
                 %err,
                 "ffprobe output read failed"
             );
-            return None;
+            return Run::Failed;
         }
         Err(_) => {
             tracing::warn!(
@@ -331,7 +429,7 @@ async fn run_ffprobe_once(
                 timeout_secs = FFPROBE_TIMEOUT.as_secs(),
                 "ffprobe timed out — file likely has a corrupt container or partial download"
             );
-            return None;
+            return Run::Failed;
         }
     };
     if !status.success() {
@@ -343,7 +441,11 @@ async fn run_ffprobe_once(
             stderr = stderr.trim(),
             "ffprobe exited non-zero"
         );
-        return None;
+        return if stderr.trim_end().ends_with(NOT_MEDIA) {
+            Run::NotMedia
+        } else {
+            Run::Failed
+        };
     }
     if stdout.truncated {
         tracing::warn!(
@@ -352,10 +454,10 @@ async fn run_ffprobe_once(
             cap_mb = FFPROBE_STDOUT_CAP >> 20,
             "ffprobe output exceeded the size cap; skipping probe"
         );
-        return None;
+        return Run::Failed;
     }
     match String::from_utf8(stdout.kept) {
-        Ok(s) => Some(s),
+        Ok(s) => Run::Json(s),
         Err(err) => {
             tracing::warn!(
                 target: "ryokan::source::ffprobe",
@@ -363,7 +465,7 @@ async fn run_ffprobe_once(
                 %err,
                 "ffprobe stdout was not valid UTF-8"
             );
-            None
+            Run::Failed
         }
     }
 }
@@ -1169,7 +1271,7 @@ echo "end $(date +%s%N)" >> '{log}'
                 .map(|f| run_ffprobe_program(fake.as_os_str(), f)),
         )
         .await;
-        assert!(outs.iter().all(|o| o.as_deref() == Some(whole.as_str())));
+        assert!(outs.iter().all(|o| *o == Run::Json(whole.clone())));
 
         // Replay the start / end stamps to find the most runs alive at once.
         let mut events: Vec<(u128, i32)> = fake_runs(tmp.path())
@@ -1214,7 +1316,7 @@ echo "end $(date +%s%N)" >> '{log}'
 
         for path in [&cut, &fine, &ts] {
             let out = run_ffprobe_program(fake.as_os_str(), path).await;
-            assert_eq!(out.as_deref(), Some(whole.as_str()), "{}", path.display());
+            assert_eq!(out, Run::Json(whole.clone()), "{}", path.display());
         }
         let starts: Vec<String> = fake_runs(tmp.path())
             .into_iter()
@@ -1233,6 +1335,50 @@ echo "end $(date +%s%N)" >> '{log}'
         assert!(!short(&starts[1]) && named(&starts[1], "cut.mkv"));
         assert!(short(&starts[2]) && named(&starts[2], "fine.mkv"));
         assert!(!short(&starts[3]) && named(&starts[3], "stream.ts"));
+    }
+
+    /// A stand-in ffprobe that says `stdout` and `stderr` and exits so.
+    fn answering(dir: &Path, stdout: &str, stderr: &str, code: i32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("answering-ffprobe");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho '{stdout}'\necho '{stderr}' >&2\nexit {code}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// What ffprobe 7.1 prints for a file of random bytes, one it may not
+    /// read, one that is gone, and one with only a sound track.
+    #[tokio::test]
+    async fn only_a_file_it_could_read_has_no_video() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Show - 01.mkv");
+        std::fs::write(&file, "x").unwrap();
+        let audio = r#"{"streams": [{"codec_type": "audio"}], "format": {}}"#;
+        for (stdout, stderr, code, no_video) in [
+            (
+                "{\n\n}",
+                "Show - 01.mkv: Invalid data found when processing input",
+                1,
+                true,
+            ),
+            (audio, "", 0, true),
+            (r#"{"streams": []}"#, "", 0, true),
+            ("{\n\n}", "Show - 01.mkv: Permission denied", 1, false),
+            ("{\n\n}", "Show - 01.mkv: Input/output error", 1, false),
+            ("", "", 0, false),
+        ] {
+            let program = answering(tmp.path(), stdout, stderr, code);
+            let probe = with_test_program(&program, probe_uncached(&file)).await;
+            let answer = matches!(probe, Probe::NoVideo);
+            assert_eq!(answer, no_video, "{stdout} {stderr}");
+            assert!(probe.json().is_none());
+        }
+        let gone = with_test_program(&tmp.path().join("no-ffprobe"), probe_uncached(&file)).await;
+        assert!(matches!(gone, Probe::Unknown), "not installed");
     }
 
     #[tokio::test]

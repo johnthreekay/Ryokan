@@ -2425,8 +2425,8 @@ pub struct GrabbedTorrentWithSeries {
     /// How many grabs this one superseded.
     pub replaces_count: i64,
     /// Why a `failed` row is on the blocklist: `misgrab`,
-    /// `import_stalled`, `client_error`, `not_an_upgrade`, or empty for
-    /// an import failure.
+    /// `import_stalled`, `client_error`, `not_an_upgrade`,
+    /// `unusable_file`, or empty for an import failure.
     pub failure_reason: String,
 }
 
@@ -2452,6 +2452,7 @@ impl GrabbedTorrentWithSeries {
             crate::services::post_processing::IMPORT_STALLED_REASON => "Import stalled",
             crate::services::redownload::CLIENT_ERROR_REASON => "Download failed",
             crate::services::post_processing::NOT_AN_UPGRADE_REASON => "Not an upgrade",
+            crate::services::post_processing::UNUSABLE_FILE_REASON => "Unusable file",
             NOT_FETCHED => "Not fetched",
             other => other,
         }

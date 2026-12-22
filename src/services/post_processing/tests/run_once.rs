@@ -2060,14 +2060,16 @@ async fn run_once_fails_the_tag_of_an_episode_the_pack_did_not_hold() {
 }
 
 /// A stand-in ffprobe that logs each file it is run on to `runs.log`
-/// beside it and describes the file as holding no streams.
+/// beside it and describes the file as holding one video.
 fn counting_ffprobe(dir: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = dir.join("fake-ffprobe");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nfor last; do :; done\necho \"$last\" >> '{}'\necho '{{\"streams\": []}}'\n",
+            "#!/bin/sh\nfor last; do :; done\necho \"$last\" >> '{}'\n\
+             echo '{{\"streams\": [{{\"codec_type\": \"video\", \"codec_name\": \"h264\", \
+             \"width\": 1920, \"height\": 1080, \"pix_fmt\": \"yuv420p\"}}]}}'\n",
             dir.join("runs.log").display()
         ),
     )

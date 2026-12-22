@@ -22,6 +22,7 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
   - **Batch preflight** (`validate_batch_episode_map` → `BatchPlan`): every wanted video is resolved to its `(series, episode)` slot before any mutation. Files that parse to `None` (extras) have no slot and are warn-skipped; two files on one slot with **different release versions** keep the highest and list the rest in `superseded`; a tie on version fails the whole grab with "no files were changed". A one-episode entry's file is told by its name (`single_entry`, then `film`; `src/services/identify/AGENTS.md`).
 
   - **A download's own file can be the library's** (the client saves into the series folder, or the episode is a link into the download). Every client delete here goes through `library_use::delete_download`, which leaves the files then; a second hardlink or a copy is a file of its own. A library it can't read deletes nothing.
+  - **A file is looked at before it is placed** (`playable`, by its probe): one with no video is refused for anyone, one far shorter than the series' runtime (Sonarr's sample lengths) for a grab nobody picked. No answer from ffprobe refuses nothing. With nothing landed the grab fails as `unusable_file` and ends like `not_an_upgrade`.
 
 ## Media server matching
 

@@ -23,6 +23,7 @@ pub mod extras;
 mod film;
 mod hashless;
 mod library_use;
+mod playable;
 pub(crate) mod retried;
 mod seed_rules;
 pub(crate) mod single_entry;
@@ -45,6 +46,10 @@ pub const IMPORT_STALLED_REASON: &str = "import_stalled";
 /// whose files were all refused at import because none was an upgrade
 /// over the file already on disk (see `automatic_replacement_refusal`).
 pub const NOT_AN_UPGRADE_REASON: &str = "not_an_upgrade";
+
+/// `grabbed_torrents.failure_reason` for a grab none of whose files could
+/// be the episode, by what is in them (`playable`).
+pub const UNUSABLE_FILE_REASON: &str = "unusable_file";
 
 /// How long after boot (`AppState.start_time`) the stall timer stays
 /// quiet, in seconds. `completed_seen_at` is wall-clock, so a grab stamped
@@ -1201,7 +1206,7 @@ pub(crate) fn planned_sources(
 async fn probe_sources(
     source_base: &str,
     candidates: Vec<(usize, PathBuf)>,
-) -> HashMap<usize, crate::services::source_ffprobe::ProbeJson> {
+) -> HashMap<usize, crate::services::source_ffprobe::Probe> {
     use futures_util::{StreamExt, stream};
 
     let base = PathBuf::from(source_base);
@@ -1221,7 +1226,6 @@ async fn probe_sources(
             )
         })
         .buffer_unordered(crate::services::source_ffprobe::parallelism())
-        .filter_map(|(idx, probe)| async move { probe.map(|p| (idx, p)) })
         .collect()
         .await
 }
@@ -1422,6 +1426,34 @@ async fn import_special_file(
     )
     .await;
     Ok(SpecialOutcome::Imported)
+}
+
+/// Undoes what a grab wrote for episodes whose file on disk it was refused
+/// to replace: its history rows fail, and a tag row it took over describes
+/// that file again. A `completed` row still does and a pinned one was never
+/// taken over; both stay.
+async fn give_back_episodes(
+    state: &AppState,
+    ctx: &SeriesImportCtx,
+    torrent_name: &str,
+    refused: &[i32],
+) {
+    let series_id = ctx.series.id;
+    let _ =
+        episode_tags::mark_grab_failed_for_episodes(&state.db, series_id, torrent_name, refused)
+            .await;
+    for ep in refused {
+        let taken_over = ctx.existing_tags.get(ep).is_some_and(|t| {
+            !t.manual_override && t.state != "completed" && t.release_title == torrent_name
+        });
+        // Only a row with nothing given back is rebuilt.
+        if taken_over && !episode_tags::is_completed(&state.db, series_id, *ep).await {
+            let _ = episode_tags::clear_episode_tag(&state.db, series_id, *ep).await;
+            let _ =
+                crate::handlers::library::crud::reclassify_on_disk_episode(state, series_id, *ep)
+                    .await;
+        }
+    }
 }
 
 /// The release the file on disk for an episode came from: the newest
@@ -1917,6 +1949,11 @@ pub(crate) enum ImportOutcome {
     /// Nothing landed: every file was an automatic grab's and no upgrade
     /// over the one on disk.
     NotAnUpgrade {
+        refused_episodes: Vec<i32>,
+    },
+    /// Nothing landed, and a file was refused for what is in it
+    /// (`playable`).
+    Unusable {
         refused_episodes: Vec<i32>,
     },
     /// The grab was ended (Cancel download, Mark failed) before filing
@@ -2630,6 +2667,8 @@ async fn import_torrent(
             .flatten()
             .is_some_and(|row| single_entry::has_one_slot(&row));
     let mut not_upgrades: Vec<i32> = Vec::new();
+    // The ones whose file `playable` refused, in `failed_episodes` too.
+    let mut unusable: Vec<i32> = Vec::new();
 
     // Imported grabs a file of this pass replaced an episode of, by id.
     // Whether each leaves the client is decided once after the loop
@@ -3317,12 +3356,53 @@ async fn import_torrent(
         if let Some(candidates) = unprobed_sources.take() {
             source_probes = probe_sources(&source_base, candidates).await;
         }
+        if already_there.is_none() && !source_probes.contains_key(file_idx) {
+            let this_one = vec![(*file_idx, src.clone())];
+            source_probes.extend(probe_sources(&source_base, this_one).await);
+        }
+        // The film packed with a series, and the series packed with a film.
+        let nobody_picked = target_series_id != grab.series_id
+            && (picked_for_one_entry || batch_episode_plan.named_entries.contains(file_idx));
+        // What is in the file, before what its release is worth.
+        if already_there.is_none()
+            && let Some(probe) = source_probes.get(file_idx)
+            && let Some(why) = playable::refusal(
+                probe,
+                file.size,
+                ctx.runtime_minutes,
+                !automatic && !nobody_picked,
+            )
+        {
+            let refused: Vec<i32> = resolved.episodes().collect();
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Import of '{}' for '{}' skipped: it is not {}. {}",
+                    filename_only, ctx.series.title, slot, why
+                ),
+                &format!("file={} grab_id={}", src.display(), grab.id),
+            )
+            .await;
+            crate::services::notifications::emit_import_failed(
+                state,
+                target_series_id,
+                Some(ep_num),
+                &src.display().to_string(),
+                &why,
+            )
+            .await;
+            if is_upgrade {
+                give_back_episodes(state, ctx, &grab.torrent_name, &refused).await;
+            }
+            unusable.extend(refused.iter().copied());
+            failed_episodes.extend(refused);
+            continue;
+        }
         // An automatic grab replaces a file only as an upgrade (never a
         // pinned one); a person's pick lands whatever it is, except the
         // film packed with the series they picked it for, and the other way
         // round. Judged before anything is placed.
-        let nobody_picked = target_series_id != grab.series_id
-            && (picked_for_one_entry || batch_episode_plan.named_entries.contains(file_idx));
         if (automatic || nobody_picked)
             && is_upgrade
             && let Some(rejection) = automatic_replacement_refusal(
@@ -3335,7 +3415,7 @@ async fn import_torrent(
                 &src,
                 filename_only,
                 file.size,
-                source_probes.get(file_idx).cloned(),
+                source_probes.get(file_idx).cloned().and_then(|p| p.json()),
             )
             .await
         {
@@ -3401,34 +3481,7 @@ async fn import_torrent(
                 &reason,
             )
             .await;
-            // As in the same-episodes refusal above. A `completed` row
-            // still describes the file on disk and a pinned one was never
-            // taken over; both stay.
-            let _ = episode_tags::mark_grab_failed_for_episodes(
-                &state.db,
-                target_series_id,
-                &grab.torrent_name,
-                &refused,
-            )
-            .await;
-            for ep in &refused {
-                let taken_over = ctx.existing_tags.get(ep).is_some_and(|t| {
-                    !t.manual_override
-                        && t.state != "completed"
-                        && t.release_title == grab.torrent_name
-                });
-                // Only a row with nothing given back is rebuilt.
-                if taken_over && !episode_tags::is_completed(&state.db, target_series_id, *ep).await
-                {
-                    let _ = episode_tags::clear_episode_tag(&state.db, target_series_id, *ep).await;
-                    let _ = crate::handlers::library::crud::reclassify_on_disk_episode(
-                        state,
-                        target_series_id,
-                        *ep,
-                    )
-                    .await;
-                }
-            }
+            give_back_episodes(state, ctx, &grab.torrent_name, &refused).await;
             not_upgrades.extend(refused.iter().copied());
             failed_episodes.extend(refused);
             continue;
@@ -3736,7 +3789,7 @@ async fn import_torrent(
                         end_year: ctx.series.end_year,
                     }),
                     grab.is_batch,
-                    source_probes.remove(file_idx),
+                    source_probes.remove(file_idx).and_then(|p| p.json()),
                 )
                 .await;
                 let post = source::with_cached_page(&state.db, post, &grab.hash).await;
@@ -3950,13 +4003,17 @@ async fn import_torrent(
     }
     if imported_count == 0 {
         if !failed_episodes.is_empty() {
-            if specials_imported == 0
-                && specials_refused.is_empty()
-                && failed_episodes.len() == not_upgrades.len()
-            {
-                return Ok(ImportOutcome::NotAnUpgrade {
-                    refused_episodes: not_upgrades,
-                });
+            if specials_imported == 0 && specials_refused.is_empty() {
+                if failed_episodes.len() == not_upgrades.len() {
+                    return Ok(ImportOutcome::NotAnUpgrade {
+                        refused_episodes: not_upgrades,
+                    });
+                }
+                if failed_episodes.len() == not_upgrades.len() + unusable.len() {
+                    return Ok(ImportOutcome::Unusable {
+                        refused_episodes: failed_episodes,
+                    });
+                }
             }
             return Ok(ImportOutcome::AllFailed {
                 failed_episodes,
@@ -5109,6 +5166,33 @@ async fn import_pending(
                     &state.db,
                     grab.id,
                     NOT_AN_UPGRADE_REASON,
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    fail_grab_tags(state, grab).await;
+                }
+            }
+            Ok(ImportOutcome::Unusable { refused_episodes }) => {
+                // Ends like the refusal above: on the blocklist, with the
+                // download kept for a look at it.
+                logger::warn(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Import refused for '{}': its files are not the episodes",
+                        grab.torrent_name
+                    ),
+                    &format!(
+                        "series_id={} episodes={:?}; the download stays in the client, and the release is on the blocklist",
+                        grab.series_id, refused_episodes
+                    ),
+                )
+                .await;
+                if grabbed_torrents::mark_failed_if_pending(
+                    &state.db,
+                    grab.id,
+                    UNUSABLE_FILE_REASON,
                 )
                 .await
                 .unwrap_or(false)

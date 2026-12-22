@@ -67,6 +67,12 @@ If one series keeps getting misgrabs, release groups probably call it something 
 
 To decide each case yourself, turn off **Remove and blocklist detected misgrabs** under Settings → General.
 
+### A download is on the blocklist as "Unusable file"
+
+Ryokan checks each file before it goes into the library. It refuses a file that has no video ffprobe can read, which is usually a broken or fake upload. It also refuses a release it chose by itself when the video is far shorter than an episode of the series.
+
+The download stays in the client, so you can play the file and see. If it's fine, bring it in with [Library Import](manual-import.md).
+
 ### Files ending in .ryokan-tmp or .ryokan-new in the library
 
 An interrupted import leaves these behind, for example after a power cut. Ryokan cleans them up once they're more than two hours old. A newer one may be a copy in progress, so leave it.
