@@ -137,6 +137,26 @@ pub(crate) fn later_season(
         .then_some(TagSeason { season, prior })
 }
 
+/// The last episode of an entry that a pack of TVDB's `season` can hold, for
+/// an entry TVDB has in several seasons (`i32::MAX` for any other).
+///
+/// `None` where the season opens part-way into the entry (TVDB's second of
+/// Naruto Shippuden is its 33 to 53). Its files are `S02E01` on, and the
+/// import reads those as the entry's first episodes.
+pub(crate) fn last_in_season(placements: &[TvdbPlacement], season: i32) -> Option<i32> {
+    let (here, elsewhere): (Vec<&TvdbPlacement>, Vec<_>) = placements
+        .iter()
+        .filter(|p| p.season > 0)
+        .partition(|p| p.season == season);
+    if here.is_empty() || elsewhere.is_empty() {
+        return Some(i32::MAX);
+    }
+    here.iter()
+        .filter_map(|p| Some((p.episode_offset.filter(|start| *start >= 0)?, p.last)))
+        .map(|(start, last)| last.map_or(i32::MAX, |last| last - start))
+        .max()
+}
+
 /// How many of the show's specials come before an entry's own in the season 0
 /// tags of its files, when those are its whole run: as many as it has
 /// `episodes`, one after another. A film's `S00E31` is its one episode. With

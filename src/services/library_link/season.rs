@@ -18,6 +18,7 @@
 use crate::services::anibridge::{self, TvdbPlacement};
 use crate::services::anilist::{self, AnimeEntry};
 use crate::services::anime_relations;
+use crate::services::cour_tags::last_in_season;
 use crate::services::manual_import::mapping::entry_from_detail;
 use crate::services::manual_import::matching::{build_query, is_called, title_slots};
 use crate::services::manual_import::parse::split_season_marker;
@@ -175,25 +176,13 @@ impl LaterSeason {
             .map(Found::whole))
     }
 
-    /// The last episode of `entry` the release can hold, an entry TVDB has
-    /// in several seasons being more than a pack of this one.
-    ///
-    /// `None` for a pack of a season that opens part-way into the entry
-    /// (TVDB's second of Naruto Shippuden is its 33 to 53). Its files are
-    /// `S02E01` on, and the import reads those as the entry's first episodes.
+    /// The last episode of `entry` the release can hold
+    /// (`cour_tags::last_in_season`).
     async fn last_held_of(&self, entry: i64) -> Option<i32> {
-        let (here, elsewhere): (Vec<_>, Vec<_>) = anibridge::tvdb_placements(entry)
-            .await
-            .into_iter()
-            .filter(|p| p.season > 0)
-            .partition(|p| p.season == self.number);
-        if self.first.is_some() || here.is_empty() || elsewhere.is_empty() {
-            return Some(i32::MAX);
+        match self.first {
+            Some(_) => Some(i32::MAX),
+            None => last_in_season(&anibridge::tvdb_placements(entry).await, self.number),
         }
-        here.iter()
-            .filter_map(|p| Some((p.episode_offset.filter(|start| *start >= 0)?, p.last)))
-            .map(|(start, last)| last.map_or(i32::MAX, |last| last - start))
-            .max()
     }
 
     /// Whether the import reads the release's number as an episode of

@@ -1793,18 +1793,24 @@ async fn grab_directly(db: &sqlx::SqlitePool, title: &str, files: &[&str]) -> St
 }
 
 async fn grab_directly_in(state: &ryokan::AppState, title: &str) -> String {
-    let Json(answer) = grab_release(State(state.clone()), Json(grab_form(title)))
+    send_directly(state, title, false).await
+}
+
+/// `is_batch`: the Search page's flag. It sends a pack this way with the
+/// picker turned off.
+async fn send_directly(state: &ryokan::AppState, title: &str, is_batch: bool) -> String {
+    let Json(answer) = grab_release(State(state.clone()), Json(grab_form(title, is_batch)))
         .await
         .expect("grab");
     answer["link_status"].as_str().unwrap().to_string()
 }
 
-fn grab_form(title: &str) -> GrabForm {
+fn grab_form(title: &str, is_batch: bool) -> GrabForm {
     serde_json::from_value(json!({
         "url": format!("magnet:?xt=urn:btih:{HASH}"),
         "title": title,
         "info_hash": HASH,
-        "is_batch": false,
+        "is_batch": is_batch,
     }))
     .unwrap()
 }
@@ -2217,7 +2223,7 @@ async fn closing_the_page_during_the_wait_still_records_the_grab() {
     let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
     let request = tokio::spawn(grab_release(
         State(state),
-        Json(grab_form("[Group] Paper Harbor [BD 1080p]")),
+        Json(grab_form("[Group] Paper Harbor [BD 1080p]", false)),
     ));
     let wait = Duration::from_millis(20);
     while asked.load(Ordering::SeqCst) == 0 {
@@ -2386,6 +2392,140 @@ async fn a_grab_made_before_the_metadata_is_in_gets_its_episodes_with_it() {
         let list = format!("[{expected}]");
         assert_eq!(claimed(&db, id).await, (list, vec![expected]), "{title}");
     }
+    teardown();
+}
+
+/// A library with one TV series in it.
+async fn holding_series(al_id: i64, name: &str, episodes: i32) -> (sqlx::SqlitePool, i64) {
+    let db = in_memory_pool().await;
+    let id = seed_series(&db, al_id, name).await;
+    sqlx::query("UPDATE series SET format = 'TV', status = 'FINISHED', episodes = ? WHERE id = ?")
+        .bind(episodes)
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    (db, id)
+}
+
+/// A pack that names no range, grabbed on the Search page with the picker
+/// off. Its episodes have to count as downloading at once, or a search takes
+/// them again before the client has listed the files.
+#[tokio::test]
+async fn a_pack_with_no_range_is_grabbed_for_every_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = al_mock_server().await;
+    let title = "[BlackRabbit] Frieren - Beyond Journey's End (2023) - S01 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]";
+    let every: Vec<i32> = (1..=28).collect();
+    let list = json!(every).to_string();
+    for being_added in [false, true] {
+        let (db, id) = holding_series(154587, "Frieren: Beyond Journey's End", 28).await;
+        let fetching = being_added.then(|| library_add::begin_fetch_for_tests(&db, id));
+        let client = FilesClient::listing(&[]);
+        let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+        assert_eq!(send_directly(&state, title, true).await, "linked");
+        if let Some(fetching) = fetching {
+            assert_eq!(claimed(&db, id).await, ("[]".into(), vec![]));
+            fetching.done().await;
+        }
+        assert_eq!(
+            claimed(&db, id).await,
+            (list.clone(), every.clone()),
+            "being added: {being_added}"
+        );
+    }
+    teardown();
+}
+
+/// The episodes a pack linked to a series of the library is grabbed for.
+async fn pack_episodes(db: &sqlx::SqlitePool, title: &str) -> Vec<i32> {
+    let state = build_test_app_state(db.clone(), None);
+    let files = ReleaseFiles::Listed(vec![]);
+    match resolve_or_add_series_for_grab(&state, title, true, files).await {
+        LibraryLinkOutcome::LinkedExisting {
+            episode_numbers, ..
+        } => episode_numbers,
+        other => panic!("{title}: {other:?}"),
+    }
+}
+
+/// A pack that may hold less than its series claims no more than its title
+/// says, or nothing: an episode no download brings would read as downloading
+/// and no search would take it.
+#[tokio::test]
+async fn a_pack_that_may_be_less_than_its_series_does_not_claim_it_whole() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (1735, 79824, 1, 1, 32),
+        (1735, 79824, 2, -31, 21),
+        (1735, 79824, 3, -52, 18),
+    ])
+    .await;
+
+    // One season of a show that AniList has as one entry.
+    let (db, _) = holding_series(1735, "Naruto Shippuden", 500).await;
+    let title = "[BlackRabbit] Naruto Shippuden (2007) - S01 [DVD-480p][Opus 2.0][Dual Audio][AV1]";
+    assert_eq!(
+        pack_episodes(&db, title).await,
+        (1..=32).collect::<Vec<i32>>()
+    );
+
+    // Discs of it, one or a few.
+    let (db, _) = holding_series(20920, "DanMachi", 13).await;
+    let title = "[BlurayDesuYo] DanMachi - Vol. 2 (BD 1920x1080 10bit FLAC)";
+    assert!(pack_episodes(&db, title).await.is_empty());
+    let (db, _) = holding_series(180516, "Umamusume: Cinderella Gray", 13).await;
+    let title = "Uma Musume Cinderella Gray S01 1080p BDRip DDP5.1 x264 (Vol 1-3) (Multi-Subs) (Umamusume: Cinderella Gray)";
+    assert!(pack_episodes(&db, title).await.is_empty());
+
+    // A part of a season that AniList has not split.
+    let (db, _) = holding_series(1, "Show Title", 24).await;
+    let title = "[Group] Show Title S01 Part 1 [BD 1080p]";
+    assert!(pack_episodes(&db, title).await.is_empty());
+
+    // A season its first part may be all there is of, for the second part.
+    let (db, id) = holding_series(119661, REZERO_PART_2, 12).await;
+    sqlx::query(
+        "UPDATE series SET cumulative_prior_episodes = 38, cumulative_offset_source = 'rule', \
+         cumulative_offset_season = 2, cumulative_offset_season_prior = 13, \
+         cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let title = "[Group] Re:Zero kara Hajimeru Isekai Seikatsu S02 [BD 1080p]";
+    assert!(pack_episodes(&db, title).await.is_empty());
+
+    // A range the series has no place for.
+    let (db, _) = holding_series(2, "Show Title 2nd Season", 13).await;
+    let title = "[Group] Show Title S2 - 12~24 [1080p]";
+    assert!(pack_episodes(&db, title).await.is_empty());
+
+    // The show's specials.
+    let (db, id) = holding_series(3, "Show Title", 12).await;
+    let title = "[Group] Show Title S00 [BD 1080p]";
+    assert!(pack_episodes(&db, title).await.is_empty());
+
+    // Not the episodes that have not aired.
+    let mut airing = season_detail(&[(3, "Show Title")], 0);
+    airing.status = "RELEASING".into();
+    airing.next_airing_episode = Some(9);
+    metadata_cache::upsert(&db, id, 3, None, &airing)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE series SET status = 'RELEASING' WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let title = "[Group] Show Title S01 [1080p]";
+    assert_eq!(
+        pack_episodes(&db, title).await,
+        (1..=8).collect::<Vec<i32>>()
+    );
     teardown();
 }
 

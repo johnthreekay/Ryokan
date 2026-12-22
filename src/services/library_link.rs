@@ -31,7 +31,8 @@
 //! Every linked outcome carries the grab's episode list from
 //! [`grab_episode_list`], so callers can write the grabbed tags before
 //! post-processing runs. For a series whose add is still fetching its
-//! metadata the list says nothing yet ([`wait_for_named_adds`]).
+//! metadata the list says nothing yet ([`wait_for_named_adds`]), and step 1
+//! gives none for a pack that may be less than its series.
 
 mod cour;
 mod season;

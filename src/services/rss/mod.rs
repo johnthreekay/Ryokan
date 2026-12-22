@@ -16,9 +16,9 @@ use crate::{
     services::source::{self, ClassificationResult, Resolution, Source},
     services::upgrade::GrabsSeen,
     services::{
-        anilist::AnimeDetail, auto_search, grab_narrowing, identify, indexers, library_add,
-        library_root, logger, media, monitoring as monitoring_service, numbering, own_season,
-        quality, release_title,
+        anilist::AnimeDetail, auto_search, cour_tags, grab_narrowing, identify, indexers,
+        library_add, library_root, logger, media, monitoring as monitoring_service, numbering,
+        own_season, quality, release_title,
     },
 };
 
@@ -3459,6 +3459,51 @@ pub(crate) async fn recorded_episodes(
     )
 }
 
+/// [`recorded_episodes`] for a release a person picks on the Search page. The
+/// sweep refuses a pack that may be less than its series, or reads its files
+/// first. Here the title is all there is, so a pack that names no range is
+/// for the whole series only where nothing says otherwise. One left with
+/// none gets its episodes from the client's file list (`auto_expand`).
+async fn picked_episodes(
+    db: &sqlx::SqlitePool,
+    found: &MatchResult,
+    meta: &SeriesMeta,
+    title: &str,
+    is_batch: bool,
+) -> Vec<i32> {
+    let mut named: Vec<i32> = found.resolved_eps.iter().copied().collect();
+    named.sort_unstable();
+    if !named.is_empty() || !is_batch {
+        return named;
+    }
+    let series = &found.series;
+    let release = &found.parsed.title;
+    let seasons = &release.seasons;
+    // A range the series has no place for is not a range left out.
+    let has_a_range = !release.for_series(&meta.anchors).episodes.is_empty();
+    let is_a_part = release.volume_range
+        || seasons
+            .part
+            .is_some_and(|part| seasons.part_is_volume || !meta.named_parts.contains(&part));
+    if has_a_range || is_a_part || meta.named_by_a_shared_season(&found.parsed) {
+        return Vec::new();
+    }
+    // `S01` of a show that AniList has as one entry over every season.
+    let in_season = match seasons.numbers.iter().max() {
+        Some(season) => cour_tags::last_in_season(&cour_tags::placements_of(series).await, *season),
+        None => Some(i32::MAX),
+    };
+    let counted = local_metadata::aired_episode_counts(db)
+        .await
+        .ok()
+        .and_then(|counts| counts.get(&series.id).copied());
+    let total = i64::from(series.episodes.unwrap_or(0));
+    let aired = local_metadata::aired_bound(&series.status, total, counted);
+    let mut all = recorded_episodes(db, series, title, &named, is_batch).await;
+    all.retain(|ep| in_season.is_some_and(|last| *ep <= last) && i64::from(*ep) <= aired);
+    all
+}
+
 /// A pushed release (autobrr) that Ryokan takes.
 pub struct PushedGrab {
     pub series: series::Series,
@@ -3625,10 +3670,11 @@ async fn load_canonical_history(
     history
 }
 
-/// The library series a release title names and its resolved episodes,
-/// by the sweep's matcher (`identified_series_match`). `None` when no
-/// series clears it or the winner's franchise gives the release to an
-/// entry the library doesn't track. For the Search page's grab.
+/// The library series a release title names, by the sweep's matcher
+/// (`identified_series_match`), and the episodes a grab of it records
+/// (`picked_episodes`). `None` when no series clears it or the winner's
+/// franchise gives the release to an entry the library doesn't track. For
+/// the Search page's grab.
 pub async fn match_library_title(
     db: &sqlx::SqlitePool,
     title: &str,
@@ -3657,7 +3703,8 @@ pub async fn match_library_title(
         source: RssSource::Nyaa,
     };
     let found = identified_series_match(&pseudo, &all_meta).found()?;
-    let eps: Vec<i32> = found.resolved_eps.iter().copied().collect();
+    let meta = all_meta.iter().find(|m| m.series.id == found.series.id)?;
+    let eps = picked_episodes(db, &found, meta, title, is_batch).await;
     Some((found.series, eps))
 }
 
