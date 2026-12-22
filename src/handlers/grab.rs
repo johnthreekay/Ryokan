@@ -1453,6 +1453,8 @@ pub(crate) async fn take_back_preview(
     {
         return hand_to_its_grab(db, client, &row.info_hash).await;
     }
+    // The preview's row can outlive this when the database is busy.
+    pending_grabs::forget_started(&row.preview_id);
     client.delete(&row.info_hash, false).await
 }
 
@@ -3922,6 +3924,66 @@ mod tests {
         )
         .await
         .expect("cancel");
+    }
+
+    /// Confirm started the torrent and could not record the grab, and the
+    /// picker is closed with the database still busy: the torrent goes and the
+    /// preview's row stays. The walkaway sweep records no grab for it.
+    #[tokio::test]
+    async fn a_pick_canceled_while_the_database_is_busy_is_no_grab() {
+        let client = std::sync::Arc::new(HoldingClient::default());
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let preview_id = open_pack(&state, series_id).await;
+        for (name, write) in [
+            ("no_grab", "INSERT ON grabbed_torrents"),
+            ("no_delete", "DELETE ON pending_grabs"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER {name} BEFORE {write} \
+                 BEGIN SELECT RAISE(ABORT, 'database is locked'); END"
+            )))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
+        let confirmed = grab_confirm(
+            State(state.clone()),
+            Json(GrabConfirmForm {
+                preview_id: preview_id.clone(),
+                wanted_indices: vec![0, 1],
+                unblock: false,
+            }),
+        )
+        .await;
+        assert!(confirmed.is_err(), "{confirmed:?}");
+        assert_eq!(client.held(), Some((vec![true, true, false], true)));
+        let canceled = grab_cancel(
+            State(state.clone()),
+            Json(GrabCancelForm {
+                preview_id: preview_id.clone(),
+                info_hash: None,
+            }),
+        )
+        .await;
+        assert!(canceled.is_err(), "{canceled:?}");
+        assert_eq!(client.held(), None);
+        assert_eq!(commit_footprint(&db, &preview_id).await, (0, 0, true));
+
+        for name in ["no_grab", "no_delete"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {name}")))
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE pending_grabs SET heartbeat_at = 0")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(crate::services::grab_sweep::sweep_once(&state).await, Ok(1));
+        assert_eq!(commit_footprint(&db, &preview_id).await, (0, 0, false));
     }
 
     /// The pack grabbed whole through the picker eight seconds ago, then

@@ -304,6 +304,12 @@ pub fn was_started(preview_id: &str, wanted: &[usize]) -> bool {
         .is_some_and(|files| files == wanted)
 }
 
+/// The torrent is taken out of the client: a sweep that still finds the row
+/// has no running torrent to record a grab for.
+pub fn forget_started(preview_id: &str) {
+    STARTED.lock().unwrap().remove(preview_id);
+}
+
 /// Drop the row, once the confirm, cancel or sweep outcome has landed.
 pub async fn delete(db: &SqlitePool, preview_id: &str) -> Result<(), String> {
     sqlx::query("DELETE FROM pending_grabs WHERE preview_id = ?")
@@ -311,7 +317,7 @@ pub async fn delete(db: &SqlitePool, preview_id: &str) -> Result<(), String> {
         .execute(db)
         .await
         .map_err(|e| format!("failed to delete pending grab: {}", e))?;
-    STARTED.lock().unwrap().remove(preview_id);
+    forget_started(preview_id);
     Ok(())
 }
 
