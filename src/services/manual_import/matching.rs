@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
-use super::parse::{split_season_marker, strip_special_marker};
+use super::parse::{says_later_season, split_note, split_season_marker, strip_special_marker};
 use crate::models::local_metadata::not_started;
 use crate::services::anilist::AnimeEntry;
 use crate::services::library_link::share_substantive_token;
@@ -343,6 +343,13 @@ fn entry_season_marker(entry: &AnimeEntry) -> Option<i32> {
         .find_map(|s| season_marker(s))
 }
 
+/// The bare number of two digits a title ends in. It is the show's own
+/// (`Golgo 13`, `Area 88`) or a late season's (`Yami Shibai 17`).
+fn closing_number(title: &str) -> Option<i32> {
+    let number = RE_SEASON_MARK.captures(title)?.get(4)?.as_str();
+    number.parse().ok().filter(|n| *n > 9)
+}
+
 /// Combined score for one candidate. Title similarity dominates, the file
 /// signals nudge, and `position` (AniList's order) only breaks ties.
 pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -> f32 {
@@ -361,26 +368,36 @@ pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -
     }
 
     let later = |n: &i32| *n > 1;
-    let want = input
-        .season
-        .filter(later)
-        .or_else(|| season_marker(input.title).filter(later));
+    let number = closing_number(input.title);
+    let want = input.season.filter(later).or_else(|| {
+        // Not the show's own number, nor the `2` of `Ranma 1/2`, which no
+        // file name can write.
+        season_marker(input.title)
+            .filter(|n| later(n) && number.is_none() && !input.title.ends_with("1 2"))
+    });
 
     // `Hunter x Hunter (2011)` is the files' own name for the show.
     if let Some(y) = input.year.filter(|_| want.is_none()) {
         let dated = normalize_title(&format!("{} {y}", input.title));
         if title_slots(entry).any(|slot| normalize_title(slot) == dated) {
             score += 1.0 - best_slot_similarity(input.title, entry);
+        } else if entry.season_year == Some(y) && is_noted(input.title, "(TV)", entry) {
+            // The files say the year where AniList says `Golgo 13 (TV)`. A
+            // show of that year called just `Golgo 13` is still nearer.
+            score += (0.95 - best_slot_similarity(input.title, entry)).max(0.0);
         }
     }
+    let titled_later = input.season.is_none_or(|n| n <= 1) && says_later_season(input.title);
     if let (Some(y), Some(sy)) = (input.year, entry.season_year) {
         match (y - sy).abs() {
+            // The year is the first season's, and the title says another.
+            0 if titled_later && !title_slots(entry).any(says_later_season) => {}
             0 => score += 0.15,
             1 => score += 0.05,
             2 => {}
             // A show goes by its first season's year, and a later season
             // came out later.
-            _ if want.is_some() && sy > y => {}
+            _ if (want.is_some() || titled_later) && sy > y => {}
             _ => score -= 0.10,
         }
     }
@@ -389,6 +406,14 @@ pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -
         (Some(want), Some(have)) if want == have => score += 0.15,
         (Some(_), Some(_)) => score -= 0.10,
         (Some(_), None) => score -= 0.05,
+        // Both end in the number. An entry older than the year the files give
+        // is another show of the name: `Golgo 13 (2008)` is not the 1983 film.
+        (None, Some(have)) if number == Some(have) => {
+            let years = input.year.zip(entry.season_year);
+            if years.is_none_or(|(y, sy)| sy + 1 >= y) {
+                score += 0.15;
+            }
+        }
         // Files say season 1 (or nothing); an entry advertising a
         // later season is probably the wrong one.
         (None, Some(have)) if have > 1 => score -= 0.10,
@@ -396,6 +421,44 @@ pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -
     }
 
     score - 0.02 * position as f32
+}
+
+/// True when one of the entry's names is `title` and the note `note`
+/// (`(TV)`), wherever AniList put it.
+pub fn is_noted(title: &str, note: &str, entry: &AnimeEntry) -> bool {
+    title_slots(entry)
+        .filter_map(split_note)
+        .any(|(bare, its)| {
+            normalize_title(its) == normalize_title(note)
+                && normalize_title(&bare) == normalize_title(title)
+        })
+}
+
+/// True for an entry whose episodes are a series', not a film's or an OVA's.
+pub fn is_series(entry: &AnimeEntry) -> bool {
+    matches!(entry.format.as_str(), "TV" | "TV_SHORT" | "ONA")
+}
+
+/// True when the files' `(TV)` or `(1985 Movie)` says the entry is not theirs.
+pub fn is_unlike_note(note: &str, entry: &AnimeEntry) -> bool {
+    let says_film = normalize_title(note).ends_with("movie");
+    !entry.format.is_empty() && says_film == is_series(entry)
+}
+
+/// [`rank_entries`] for files that name the show with a `note` (`Area 88
+/// (TV)`): the entry AniList calls that comes first. Where there is none the
+/// note changes nothing, since which other entry it means is a guess. Nor does
+/// it for a later season's files, since that entry is the first one.
+pub fn rank_noted(
+    input: &RankInput<'_>,
+    note: Option<&str>,
+    entries: Vec<AnimeEntry>,
+) -> Vec<AnimeEntry> {
+    let mut ranked = rank_entries(input, entries);
+    if let Some(note) = note.filter(|_| input.season.is_none_or(|n| n <= 1)) {
+        ranked.sort_by_key(|e| !is_noted(input.title, note, e));
+    }
+    ranked
 }
 
 /// Reorder results by [`score_entry`], best first (stable).
@@ -930,6 +993,178 @@ mod tests {
         assert!(has_namesake("Fruits Basket", first, &entries));
         assert!(has_namesake("Fruits Basket", remake, &entries));
         assert!(!has_namesake("Fruits Basket", first, &entries[2..]));
+    }
+
+    #[test]
+    fn a_number_in_the_shows_name_is_no_season() {
+        let golgo = [
+            entry(1760, "Golgo 13", "", "MOVIE", Some(1983)),
+            entry(4039, "Golgo 13 (TV)", "", "TV", Some(2008)),
+        ];
+        let area = [
+            entry(1488, "Area 88", "Area 88", "OVA", Some(1985)),
+            entry(284, "Area 88 (TV)", "", "TV", Some(2004)),
+        ];
+        let ranma = [
+            entry(210, "Ranma 1/2", "", "TV", Some(1989)),
+            entry(185731, "Ranma 1/2 (2024) 2nd Season", "", "TV", Some(2025)),
+            entry(178533, "Ranma 1/2 (2024)", "", "TV", Some(2024)),
+        ];
+        // An OVA and a series of one year: the one called just that.
+        let hazard = [
+            entry(116, "El Hazard (TV)", "", "TV", Some(1995)),
+            entry(117, "El Hazard", "", "OVA", Some(1995)),
+        ];
+        let best = |title: &str, year: i32, entries: &[AnimeEntry]| {
+            let input = RankInput {
+                title,
+                season: None,
+                year: Some(year),
+                file_count: 1,
+            };
+            rank_entries(&input, entries.to_vec())[0].id
+        };
+        assert_eq!(best("Golgo 13", 2008, &golgo), 4039);
+        assert_eq!(best("Golgo 13", 1983, &golgo), 1760);
+        assert_eq!(best("Area 88", 2004, &area), 284);
+        assert_eq!(best("Area 88", 1985, &area), 1488);
+        assert_eq!(best("Ranma 1 2", 2024, &ranma), 178533);
+        assert_eq!(best("Ranma 1 2", 1989, &ranma), 210);
+        assert_eq!(best("El Hazard", 1995, &hazard), 117);
+    }
+
+    #[test]
+    fn a_late_season_is_still_one_by_its_bare_number() {
+        let shibai = |n: i64| {
+            let number = if n > 1 {
+                format!(" {n}")
+            } else {
+                String::new()
+            };
+            entry(
+                n,
+                &format!("Yami Shibai{number}"),
+                &format!("Theatre of Darkness: Yamishibai{number}"),
+                "TV_SHORT",
+                None,
+            )
+        };
+        let best = |title: &str, season: Option<i32>, order: &[i64]| {
+            let input = RankInput {
+                title,
+                season,
+                year: None,
+                file_count: 1,
+            };
+            let entries = order.iter().map(|n| shibai(*n)).collect();
+            rank_entries(&input, entries)[0].id
+        };
+        assert_eq!(best("Yami Shibai", Some(10), &[10, 16, 1]), 10);
+        assert_eq!(best("Yami Shibai", Some(17), &[17, 16, 1]), 17);
+        assert_eq!(best("Yami Shibai", Some(9), &[9, 10, 1]), 9);
+        assert_eq!(best("Yami Shibai 17", Some(1), &[16, 17, 1]), 17);
+        assert_eq!(best("Yami Shibai 17", Some(17), &[16, 17, 1]), 17);
+        // AniList need not list the one of that very name first.
+        assert_eq!(
+            best("Yami Shibai 14", None, &[1, 16, 15, 13, 12, 11, 10, 14]),
+            14
+        );
+        assert!(states_season(&shibai(10), 10));
+        // A long name is close to every later season's, which come first.
+        let last_first = [17, 16, 15, 14, 13, 12, 1];
+        assert_eq!(best("Theatre of Darkness Yamishibai", None, &last_first), 1);
+
+        // The number is a season where AniList says it is one.
+        let input = RankInput {
+            title: "Synthetic Show 12",
+            season: None,
+            year: None,
+            file_count: 1,
+        };
+        let entries = vec![
+            entry(12, "Synthetic Show Season 12", "", "TV", None),
+            entry(1, "Synthetic Show", "", "TV", None),
+        ];
+        assert_eq!(rank_entries(&input, entries)[0].id, 12);
+    }
+
+    /// A series folder keeps its first season's year.
+    #[test]
+    fn a_season_in_the_title_outweighs_the_first_seasons_year() {
+        let titan = [
+            entry(
+                16498,
+                "Shingeki no Kyojin",
+                "Attack on Titan",
+                "TV",
+                Some(2013),
+            ),
+            entry(
+                110277,
+                "Shingeki no Kyojin: The Final Season",
+                "Attack on Titan Final Season",
+                "TV",
+                Some(2021),
+            ),
+        ];
+        let urusei = [
+            entry(
+                143277,
+                "Urusei Yatsura (2022)",
+                "Urusei Yatsura (2022) Seasons 1 & 2",
+                "TV",
+                Some(2022),
+            ),
+            entry(
+                155645,
+                "Urusei Yatsura (2022) 2nd Season",
+                "Urusei Yatsura (2022) Seasons 3 & 4",
+                "TV",
+                Some(2024),
+            ),
+        ];
+        let best = |title: &str, year: i32, entries: &[AnimeEntry]| {
+            let input = RankInput {
+                title,
+                season: None,
+                year: Some(year),
+                file_count: 1,
+            };
+            rank_entries(&input, entries.to_vec())[0].id
+        };
+        assert_eq!(
+            best("Shingeki no Kyojin Final Season", 2013, &titan),
+            110277
+        );
+        assert_eq!(best("Attack on Titan", 2013, &titan), 16498);
+        assert_eq!(best("Urusei Yatsura 2nd Season", 2022, &urusei), 155645);
+        assert_eq!(best("Urusei Yatsura", 2022, &urusei), 143277);
+    }
+
+    #[test]
+    fn a_note_picks_the_entry_anilist_gives_it() {
+        let area = vec![
+            entry(1488, "Area 88", "Area 88", "OVA", Some(1985)),
+            entry(284, "Area 88 (TV)", "", "TV", Some(2004)),
+        ];
+        let best = |note: Option<&str>, season: Option<i32>| {
+            let input = RankInput {
+                title: "Area 88",
+                season,
+                year: None,
+                file_count: 1,
+            };
+            rank_noted(&input, note, area.clone())[0].id
+        };
+        assert_eq!(best(Some("(TV)"), None), 284);
+        assert_eq!(best(Some("(tv)"), Some(1)), 284);
+        // Nothing is called that, and season 2 is not the first entry.
+        assert_eq!(best(Some("(Movie)"), None), 1488);
+        assert_eq!(best(Some("(TV)"), Some(2)), best(None, Some(2)));
+
+        assert!(is_unlike_note("(TV)", &area[0]));
+        assert!(!is_unlike_note("(TV)", &area[1]));
+        assert!(is_unlike_note("(1985 Movie)", &area[1]));
     }
 
     #[test]

@@ -253,6 +253,15 @@ impl SeriesGroup {
         self.pick.and_then(|i| self.candidates.get(i))
     }
 
+    /// The title as the files have it, with the `(TV)` that tells the show
+    /// from another of the name. `parsed_title` is what is searched.
+    pub fn name(&self) -> String {
+        match show_note(self) {
+            Some(note) => format!("{} {note}", self.parsed_title),
+            None => self.parsed_title.clone(),
+        }
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size_bytes).sum()
     }
@@ -572,9 +581,9 @@ fn candidate_from_raw(root: &Path, f: walk::RawFile) -> CandidateFile {
 }
 
 /// Bucket files by series name and season, groups sorted by title. Names
-/// that differ only by punctuation, or by the show's year, are groups of
-/// their own, which [`join_spellings`] puts together again when one series
-/// is behind them. Files with no title hint come back separately.
+/// that differ only by punctuation, by the show's year or by a `(TV)` are
+/// groups of their own, which [`join_spellings`] puts together again when one
+/// series is behind them. Files with no title hint come back separately.
 pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<CandidateFile>) {
     let mut order: Vec<String> = Vec::new();
     let mut by_key: HashMap<String, SeriesGroup> = HashMap::new();
@@ -600,6 +609,11 @@ pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<Candidat
         if let Some(y) = year {
             key.push_str(&format!("|{y}"));
             f.year = year;
+        }
+        // The file's own or its folder's, not one beside it: a series often has
+        // its `(Movie)` in the same folder.
+        if let Some(note) = parse::show_note(rel_path, &title) {
+            key.push_str(&format!("|{}", matching::normalize_title(&note)));
         }
         let g = by_key.entry(key.clone()).or_insert_with(|| {
             order.push(key.clone());
@@ -661,6 +675,19 @@ fn show_year(g: &SeriesGroup) -> Option<i32> {
         .find_map(|f| parse::show_year(Path::new(&f.rel_path), &g.parsed_title))
 }
 
+/// The `(TV)` or `(1985 Movie)` the group's files have behind the title.
+fn show_note(g: &SeriesGroup) -> Option<String> {
+    g.files
+        .iter()
+        .find_map(|f| parse::show_note(Path::new(&f.rel_path), &g.parsed_title))
+}
+
+/// Whether the group's own `(TV)` or `(1985 Movie)` says it is not `entry`. A
+/// later season is left out: TMDB files an OVA as one.
+fn is_unlike_its_note(g: &SeriesGroup, entry: &AnimeEntry) -> bool {
+    g.season.is_none() && show_note(g).is_some_and(|note| matching::is_unlike_note(&note, entry))
+}
+
 /// What a group reads off all its files together, and their order.
 fn settle_files(g: &mut SeriesGroup) {
     // Majority year across the files, if any carried one.
@@ -714,9 +741,9 @@ fn same_match(a: &SeriesGroup, b: &SeriesGroup) -> bool {
 
 /// Whether `g`'s own name says it is not the entry it shares with `other`.
 /// By its punctuation: the entry has none like it, and `other` has the
-/// entry's spelling or a third one. By its year: neither `other`'s nor
-/// the entry's. Or `other` gives a year, `g` none, and the search knows a
-/// second show of the name.
+/// entry's spelling or a third one. By its `(TV)`, which neither `other` nor
+/// the entry has. By its year: neither `other`'s nor the entry's. Or `other`
+/// gives a year, `g` none, and the search knows a second show of the name.
 fn is_another_series(g: &SeriesGroup, other: &SeriesGroup) -> bool {
     let Some(entry) = g.picked() else {
         return false;
@@ -727,6 +754,9 @@ fn is_another_series(g: &SeriesGroup, other: &SeriesGroup) -> bool {
         && (matching::named_exactly(&other.parsed_title, entry)
             || !others.is_empty() && others != marks)
     {
+        return true;
+    }
+    if is_unlike_its_note(g, entry) && show_note(g) != show_note(other) {
         return true;
     }
     match (show_year(g), show_year(other)) {
@@ -799,6 +829,17 @@ async fn first_answer(
     Ok((query.to_string(), Vec::new()))
 }
 
+/// `hits` in the order they fit the group's files, of `season`.
+fn ranked(group: &SeriesGroup, season: Option<i32>, hits: Vec<AnimeEntry>) -> Vec<AnimeEntry> {
+    let input = matching::RankInput {
+        title: &group.parsed_title,
+        season,
+        year: group.year,
+        file_count: group.files.len(),
+    };
+    matching::rank_noted(&input, show_note(group).as_deref(), hits)
+}
+
 /// Search and rank one group. A failed search leaves `candidates` empty
 /// and sets `search_error`, so the preview can say why.
 ///
@@ -808,17 +849,21 @@ async fn first_answer(
 /// typed. The query that produced the hits becomes `group.query`.
 pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
     group.search_error = None;
-    let input = matching::RankInput {
-        title: &group.parsed_title,
-        season: group.season,
-        year: group.year,
-        file_count: group.files.len(),
-    };
     match first_answer(&group.parsed_title, &group.query, with_fallbacks).await {
         Ok((query, hits)) => {
             group.query = query;
-            group.candidates = matching::rank_entries(&input, hits);
-            if with_fallbacks {
+            group.candidates = ranked(group, group.season, hits);
+            // A `(TV)` that found its entry says which of them it is.
+            let told = show_note(group)
+                .zip(group.candidates.first())
+                .is_some_and(|(note, e)| matching::is_noted(&group.parsed_title, &note, e));
+            if with_fallbacks && !told {
+                let input = matching::RankInput {
+                    title: &group.parsed_title,
+                    season: group.season,
+                    year: group.year,
+                    file_count: group.files.len(),
+                };
                 let numbered = group.files.iter().any(|f| f.episode.is_some());
                 matching::put_the_show_first(&input, numbered, &mut group.candidates);
             }
@@ -894,7 +939,8 @@ pub async fn match_groups(
             for g in &mut resolved {
                 g.low_confidence |= names_do_not_fit(g)
                     || is_named_over_a_bracket(g)
-                    || mapping::runs_past_the_end(g);
+                    || mapping::runs_past_the_end(g)
+                    || g.picked().is_some_and(|e| is_unlike_its_note(g, e));
             }
             (i, size, resolved)
         })
@@ -1401,13 +1447,7 @@ pub async fn live_search(
     }
     let group = group_or_err(state, session_id, idx)?;
     let hits = anilist::search_anime(query).await?;
-    let input = matching::RankInput {
-        title: &group.parsed_title,
-        season: group.season,
-        year: group.year,
-        file_count: group.files.len(),
-    };
-    let ranked = matching::rank_entries(&input, hits);
+    let ranked = ranked(&group, group.season, hits);
     session::update(&state.import_sessions, session_id, |s| {
         if let Some(slot) = s.groups.get_mut(idx) {
             slot.search_results = ranked.clone();
@@ -2284,6 +2324,67 @@ mod tests {
                 ("Other", Some(1984), 2),
                 ("Show", Some(1999), 2),
                 ("Show", Some(2011), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_note_in_the_name_is_a_group_of_its_own() {
+        let files = || {
+            vec![
+                cf(
+                    "Area 88/Area 88 - 01.mkv",
+                    Some("Area 88"),
+                    None,
+                    Some(1),
+                    None,
+                ),
+                cf(
+                    "Area 88 (TV)/Area 88 (TV) - 05.mkv",
+                    Some("Area 88"),
+                    None,
+                    Some(5),
+                    None,
+                ),
+                // The folder says it for the file that does not.
+                cf(
+                    "Area 88 (TV)/Area 88 - 06.mkv",
+                    Some("Area 88"),
+                    None,
+                    Some(6),
+                    None,
+                ),
+            ]
+        };
+        let (groups, _) = group_files(files());
+        let mut names: Vec<_> = groups.iter().map(|g| (g.name(), g.files.len())).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [("Area 88".to_string(), 1), ("Area 88 (TV)".to_string(), 2)]
+        );
+        assert!(groups.iter().all(|g| g.query == "Area 88"));
+
+        // Both were given one entry. A series is what both mean by it; an OVA
+        // is not what the `(TV)` files are.
+        let joined = |format: &str| -> Vec<(String, bool)> {
+            let mut groups = matched(files(), &[(1, "Area 88")]);
+            for g in &mut groups {
+                g.candidates[0].format = format.to_string();
+            }
+            let mut left: Vec<_> = join_spellings(groups)
+                .iter()
+                .map(|g| (g.name(), g.skipped))
+                .collect();
+            left.sort();
+            left
+        };
+        assert_eq!(joined("TV").len(), 1);
+        assert_eq!(
+            joined("OVA"),
+            [
+                ("Area 88".to_string(), false),
+                ("Area 88 (TV)".to_string(), true)
             ]
         );
     }

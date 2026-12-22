@@ -100,6 +100,14 @@ static RE_YEAR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^0-9A-Za-z])((?:19|20)\d{2})(?:[^0-9A-Za-z×]|$)").expect("RE_YEAR compiles")
 });
 
+/// What AniList puts behind a name several entries have: the year alone
+/// (`Ranma1/2 (2024)`), or in group 1 what the entry is (`Area 88 (TV)`,
+/// `Gegege no Kitarou (1985 Movie)`). `[TV]` is a release's source.
+static RE_NOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[(\[](?:19|20)\d{2}[)\]]|(\((?:(?:19|20)\d{2}[\s_]+)?(?:tv|movie)\))")
+        .expect("RE_NOTE compiles")
+});
+
 /// Words that name a folder of many shows (`Anime`, `TV Shows`, `Completed
 /// Downloads`). A folder named by these alone says nothing about which show
 /// a file is.
@@ -354,6 +362,12 @@ fn show_name(title: &str) -> String {
     normalize_title(&split_season_marker(name).0)
 }
 
+/// Whether a title says it is a later season (`Show Final Season`).
+pub fn says_later_season(title: &str) -> bool {
+    closing_season_words(title).is_some()
+        && release_title::season_marker(title).is_none_or(|n| n > 1)
+}
+
 /// First plausible year in `s`.
 pub fn year_hint(s: &str) -> Option<i32> {
     RE_YEAR
@@ -449,9 +463,7 @@ fn is_collection(title: &str) -> bool {
 /// whose episodes count as `season` 1. That is a library with one series per
 /// AniList entry, Ryokan's own naming included, and never a group's release.
 fn is_an_entrys_name(title: &str, season: Option<i32>) -> bool {
-    season == Some(1)
-        && closing_season_words(title).is_some()
-        && release_title::season_marker(title).is_none_or(|n| n > 1)
+    season == Some(1) && says_later_season(title)
 }
 
 /// Whether a folder above `path` names a show in plain text, and another
@@ -653,15 +665,65 @@ fn with_closing_marks(name: &str, title: &str) -> String {
     format!("{bare}{}", after[..end].replace(['_', '.'], " "))
 }
 
+/// Whether `words` say one season the way a name does (`2nd season`, `s2`),
+/// not a pack's seasons (`s01 s04`) or the same one twice (`season 1 s01`).
+fn is_one_season(words: &str) -> bool {
+    let is_tag = |w: &str| w.strip_prefix('s').is_some_and(|n| n.parse::<u8>().is_ok());
+    let in_words = ["season", "part", "cour"].iter().any(|w| words.contains(w));
+    release_title::is_season_words(words)
+        && (is_tag(words) || in_words && !words.split(' ').any(is_tag))
+}
+
+/// What a year or a `(TV)` in `name` cut off `title`, which is read up to the
+/// first bracket: the number before it, which looks like an episode there
+/// (`Golgo 13 (TV)`), and the season behind it (`Ranma1_2 (2024) Season 2`).
+/// Any other text behind it stays out (`Doraemon (1999) - Nobita's Night
+/// Before Wedding`).
+fn cut_by_note(name: &str, title: &str) -> Option<(String, String)> {
+    if !RE_NOTE.is_match(name) || closing_season_words(title).is_some() {
+        return None;
+    }
+    let whole = release_title::parse(&RE_NOTE.replace_all(name, " ")).series_title?;
+    let words = normalize_title(&whole);
+    let cut = words.strip_prefix(&normalize_title(title))?.trim_start();
+    let is_before_note = |number: &str| {
+        RE_NOTE.find_iter(name).any(|note| {
+            let head = normalize_title(&name[..note.start()]);
+            head.ends_with(&format!(" {number}"))
+        })
+    };
+    let (number, season) = match cut.split_once(' ').unwrap_or((cut, "")) {
+        (n, rest) if n.bytes().all(|b| b.is_ascii_digit()) && is_before_note(n) => (n, rest),
+        _ => ("", cut),
+    };
+    if season.is_empty() {
+        return Some((number.to_string(), String::new()));
+    }
+    let said = closing_season_words(&whole).filter(|w| normalize_title(w) == season)?;
+    is_one_season(season).then(|| (number.to_string(), said.to_string()))
+}
+
+/// The show's name in a file's own name, of which the parser read `title`.
+fn whole_title(name: &str, stem: &str, title: &str) -> String {
+    let (number, season) = cut_by_note(name, title).unwrap_or_default();
+    let named = with_closing_marks(stem, format!("{title} {number}").trim_end());
+    format!("{named} {season}").trim_end().to_string()
+}
+
+/// Whether `head`, the start of a file or folder name, is the show `title`
+/// and no more.
+fn is_title(head: &str, title: &str) -> bool {
+    let (head, _) = split_season_marker(&clean_folder_name(head));
+    show_name(&head) == show_name(title)
+}
+
 /// The year `name` puts right after `title` (`Hunter x Hunter (2011) - 01`,
 /// `Hunter.x.Hunter.2011.S01E01`), which says which of the shows called that
 /// it is. A year further on belongs to the episode or the release.
 fn year_after_title(name: &str, title: &str) -> Option<i32> {
-    let title = normalize_title(title);
     let mut from = 0;
     while let Some(year) = RE_YEAR.captures(&name[from..]).and_then(|c| c.get(1)) {
-        let (head, _) = split_season_marker(&clean_folder_name(&name[..from + year.start()]));
-        if normalize_title(&head) == title {
+        if is_title(&name[..from + year.start()], title) {
             return year.as_str().parse().ok();
         }
         from += year.end();
@@ -669,16 +731,47 @@ fn year_after_title(name: &str, title: &str) -> Option<i32> {
     None
 }
 
-/// The year that tells the file's show from another of the same title: its
-/// series folder's, else the one after the title in its own name.
-pub fn show_year(rel_path: &Path, title: &str) -> Option<i32> {
-    let named = |p: &Path| {
-        let name = p.file_name().and_then(|n| n.to_str())?;
-        year_after_title(name, title)
-    };
+/// The `(TV)` or `(1985 Movie)` that `name` puts right after `title`. In
+/// `Arslan Senki (TV) OVA` it names the series the OVA belongs to.
+fn note_after_title(name: &str, title: &str) -> Option<String> {
+    let note = RE_NOTE.captures_iter(name).find_map(|c| c.get(1))?;
+    let behind = normalize_title(&name[note.end()..]);
+    let is_special = ["ova", "oad", "special"]
+        .iter()
+        .any(|kind| behind.starts_with(kind));
+    (is_title(&name[..note.start()], title) && !is_special).then(|| note.as_str().replace('_', " "))
+}
+
+/// What `read` finds about the show `title` on its series folder, else in the
+/// file's own name.
+fn on_folder_or_file<T>(
+    rel_path: &Path,
+    title: &str,
+    read: impl Fn(&str, &str) -> Option<T>,
+) -> Option<T> {
+    let named = |p: &Path| read(p.file_name()?.to_str()?, title);
     series_folder(rel_path, title)
         .and_then(|(dir, _)| named(dir))
         .or_else(|| named(rel_path))
+}
+
+/// The year that tells the file's show from another of the same title: its
+/// series folder's, else the one after the title in its own name.
+pub fn show_year(rel_path: &Path, title: &str) -> Option<i32> {
+    on_folder_or_file(rel_path, title, year_after_title)
+}
+
+/// The `(TV)` or `(1985 Movie)` that tells the file's show from another of the
+/// same title, read where [`show_year`] is.
+pub fn show_note(rel_path: &Path, title: &str) -> Option<String> {
+    on_folder_or_file(rel_path, title, note_after_title)
+}
+
+/// A name's `(TV)` or `(1985 Movie)`, and the name without it.
+pub fn split_note(name: &str) -> Option<(String, &str)> {
+    let note = RE_NOTE.captures_iter(name).find_map(|c| c.get(1))?;
+    let bare = format!("{} {}", &name[..note.start()], &name[note.end()..]);
+    Some((bare, note.as_str()))
 }
 
 /// Parse one candidate file. `rel_path` is relative to the walk root
@@ -707,7 +800,7 @@ pub fn parse_file_under(root: &Path, rel_path: &Path) -> ParsedFile {
     let names_a_show = !parsed.names_only_an_extra();
     let own_title = parsed
         .series_title
-        .map(|s| with_closing_marks(&stem, s.trim()));
+        .map(|s| whole_title(&file_name, &stem, s.trim()));
     let mut season_words = own_title
         .clone()
         .filter(|s| release_title::is_season_words(s));
@@ -1327,6 +1420,90 @@ mod tests {
         assert_eq!(f.title.as_deref(), Some("Cowboy Bebop"));
         assert_eq!(f.title_source, TitleSource::ParentFolder);
         assert_eq!(f.episode, Some(7));
+    }
+
+    #[test]
+    fn a_note_behind_the_name_hides_neither_number_nor_season() {
+        for (path, title, season) in [
+            ("Golgo 13 (TV) - 05.mkv", "Golgo 13", None),
+            ("Golgo 13 (2008) - S01E05.mkv", "Golgo 13", Some(1)),
+            ("Ranma1_2 (2024) - S01E05.mkv", "Ranma1 2", Some(1)),
+            (
+                "Ranma1_2 (2024) Season 2 - S01E05.mkv",
+                "Ranma1 2 Season 2",
+                Some(1),
+            ),
+            ("Ranma 1_2 (2024) 2nd Season - 05.mkv", "Ranma 1 2", Some(2)),
+            (
+                "JUJUTSU KAISEN (2020) S2 - 05.mkv",
+                "JUJUTSU KAISEN",
+                Some(2),
+            ),
+            ("JUJUTSU KAISEN (2020) - S02.mkv", "JUJUTSU KAISEN", Some(2)),
+            (
+                "Attack on Titan (2013) Final Season - S01E05.mkv",
+                "Attack on Titan Final Season",
+                Some(1),
+            ),
+            (
+                "SPY x FAMILY (2022) Cour 2 - S01E05.mkv",
+                "SPY x FAMILY Cour 2",
+                Some(1),
+            ),
+            ("[G] Blood+ (2005) - S02E05.mkv", "Blood+", Some(2)),
+            // A pack's seasons, its own season twice, and a number that is
+            // not the show's.
+            ("Yu Yu Hakusho (1992) S01-S04.mkv", "Yu Yu Hakusho", None),
+            (
+                "Death Parade (2015) - Season 1 S01 (BD 1080p).mkv",
+                "Death Parade",
+                None,
+            ),
+            ("Kakegurui (2019) ×× 01 - 12.mkv", "Kakegurui", None),
+            // Any other text there is the episode's.
+            (
+                "Doraemon (1999) - Nobita's Night Before Wedding.mkv",
+                "Doraemon",
+                None,
+            ),
+        ] {
+            let read = p(path);
+            assert_eq!(read.title.as_deref(), Some(title), "{path}");
+            assert_eq!(read.season, season, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_shows_year_and_note_are_the_ones_behind_its_name() {
+        let year = |path: &str, title: &str| show_year(Path::new(path), title);
+        assert_eq!(year("Golgo 13 (2008) - 05.mkv", "Golgo 13"), Some(2008));
+        // The title keeps its season beside an S01.
+        assert_eq!(
+            year("Ranma1_2 (2024) Season 2 - S01E05.mkv", "Ranma1 2 Season 2"),
+            Some(2024)
+        );
+        assert_eq!(year("Golgo 13 - 05 (2008).mkv", "Golgo 13"), None);
+
+        let note = |path: &str, title: &str| show_note(Path::new(path), title);
+        assert_eq!(
+            note("Area 88 (TV)/Season 01/S01E05.mkv", "Area 88").as_deref(),
+            Some("(TV)")
+        );
+        assert_eq!(
+            note("Gegege_no_Kitarou_(1985_Movie).mkv", "Gegege no Kitarou").as_deref(),
+            Some("(1985 Movie)")
+        );
+        for path in [
+            "Area 88 [TV] - 05.mkv",
+            "Area 88 - 05 (TV).mkv",
+            "Area 88 (2004) - 05.mkv",
+            "Area 88 (TV) OVA - 01.mkv",
+            "Area_88_(TV)_ova_01.mkv",
+            "Area 88 (TV) OAD - 01.mkv",
+            "Area 88 (TV) Specials - 01.mkv",
+        ] {
+            assert_eq!(note(path, "Area 88"), None, "{path}");
+        }
     }
 
     #[test]

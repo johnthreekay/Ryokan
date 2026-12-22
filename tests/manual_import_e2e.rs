@@ -1128,6 +1128,222 @@ const MEDIA: &[Media] = &[
         2016,
         None,
     ),
+    (210, "Ranma 1/2", "Ranma ½", "TV", 18, 1989, None),
+    (
+        178533,
+        "Ranma 1/2 (2024)",
+        "Ranma1/2 (2024)",
+        "TV",
+        12,
+        2024,
+        Some(185731),
+    ),
+    (
+        185731,
+        "Ranma 1/2 (2024) 2nd Season",
+        "Ranma1/2 (2024) Season 2",
+        "TV",
+        12,
+        2025,
+        None,
+    ),
+    (
+        1293,
+        "Urusei Yatsura",
+        "Urusei Yatsura",
+        "TV",
+        195,
+        1981,
+        None,
+    ),
+    (
+        143277,
+        "Urusei Yatsura (2022)",
+        "Urusei Yatsura (2022) Seasons 1 & 2",
+        "TV",
+        23,
+        2022,
+        Some(155645),
+    ),
+    (
+        155645,
+        "Urusei Yatsura (2022) 2nd Season",
+        "Urusei Yatsura (2022) Seasons 3 & 4",
+        "TV",
+        23,
+        2024,
+        None,
+    ),
+    (1488, "Area 88", "Area 88", "OVA", 3, 1985, None),
+    (
+        98129,
+        "Area 88 Movie",
+        "Area 88 Movie",
+        "MOVIE",
+        1,
+        1985,
+        None,
+    ),
+    (284, "Area 88 (TV)", "", "TV", 12, 2004, None),
+    (
+        1760,
+        "Golgo 13",
+        "Golgo 13: The Professional",
+        "MOVIE",
+        1,
+        1983,
+        None,
+    ),
+    (4039, "Golgo 13 (TV)", "", "TV", 50, 2008, None),
+    (
+        1761,
+        "Golgo 13: QUEEN BEE",
+        "Golgo 13: Queen Bee",
+        "OVA",
+        1,
+        1998,
+        None,
+    ),
+    (
+        8149,
+        "Gegege no Kitarou (1968 Movie)",
+        "Spooky Kitaro",
+        "MOVIE",
+        1,
+        1968,
+        None,
+    ),
+    (7307, "Gegege no Kitarou (1985)", "", "TV", 108, 1985, None),
+    (
+        8152,
+        "Gegege no Kitarou (1985 Movie)",
+        "Spooky Kitaro",
+        "MOVIE",
+        1,
+        1985,
+        None,
+    ),
+    (
+        110277,
+        "Shingeki no Kyojin: The Final Season",
+        "Attack on Titan Final Season",
+        "TV",
+        16,
+        2021,
+        Some(131681),
+    ),
+    (
+        131681,
+        "Shingeki no Kyojin: The Final Season Part 2",
+        "Attack on Titan Final Season Part 2",
+        "TV",
+        12,
+        2022,
+        None,
+    ),
+    (
+        21507,
+        "Mob Psycho 100",
+        "Mob Psycho 100",
+        "TV",
+        12,
+        2016,
+        Some(101338),
+    ),
+    (
+        101338,
+        "Mob Psycho 100 II",
+        "Mob Psycho 100 II",
+        "TV",
+        13,
+        2019,
+        None,
+    ),
+    (
+        1577,
+        "Taiho Shichauzo",
+        "You're Under Arrest!",
+        "OVA",
+        4,
+        1994,
+        None,
+    ),
+    (
+        1372,
+        "Taiho Shichauzo (TV)",
+        "You're Under Arrest! (TV)",
+        "TV",
+        47,
+        1996,
+        None,
+    ),
+    (424, "Dirty Pair", "Dirty Pair", "TV", 24, 1985, None),
+    (
+        1796,
+        "Dirty Pair (Movie)",
+        "Dirty Pair: Project Eden",
+        "MOVIE",
+        1,
+        1987,
+        None,
+    ),
+    (170, "SLAM DUNK", "Slam Dunk", "TV", 101, 1993, None),
+    (1764, "SLAM DUNK (Movie)", "", "MOVIE", 1, 1994, None),
+    (
+        121,
+        "Hagane no Renkinjutsushi",
+        "Fullmetal Alchemist",
+        "TV",
+        51,
+        2003,
+        None,
+    ),
+    (
+        430,
+        "Hagane no Renkinjutsushi: Shamballa wo Yuku Mono",
+        "Fullmetal Alchemist: The Conqueror of Shamballa",
+        "MOVIE",
+        1,
+        2005,
+        None,
+    ),
+    (
+        19383,
+        "Yami Shibai",
+        "Theatre of Darkness: Yamishibai",
+        "TV_SHORT",
+        13,
+        2013,
+        None,
+    ),
+    (
+        135108,
+        "Yami Shibai 9",
+        "Theatre of Darkness: Yamishibai 9",
+        "TV_SHORT",
+        13,
+        2021,
+        None,
+    ),
+    (
+        142826,
+        "Yami Shibai 10",
+        "Theatre of Darkness: Yamishibai 10",
+        "TV_SHORT",
+        13,
+        2022,
+        None,
+    ),
+    (
+        203939,
+        "Yami Shibai 16",
+        "Theatre of Darkness: Yamishibai 16",
+        "TV_SHORT",
+        13,
+        2026,
+        None,
+    ),
+    (213359, "Yami Shibai 17", "", "TV_SHORT", 13, 2026, None),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -1237,6 +1453,27 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("School Rumble OVA", &[517]),
     ("High School Fleet", &[21316, 97667]),
     ("High School Fleet OVA", &[97667, 21316]),
+    ("Ranma1 2", &[178533, 185731, 210]),
+    ("Ranma1 2 Season 2", &[185731, 178533, 210]),
+    ("Ranma 1 2", &[210, 185731, 178533]),
+    ("Urusei Yatsura", &[1293, 143277, 155645]),
+    ("Urusei Yatsura 2nd Season", &[155645, 143277]),
+    ("Area 88", &[1488, 98129, 284]),
+    ("Golgo 13", &[1760, 4039, 1761]),
+    ("Gegege no Kitarou", &[8149, 7307, 8152]),
+    // The order is made up: the first entry may be anywhere in it.
+    ("Attack on Titan Final Season", &[16498, 110277, 131681]),
+    ("Mob Psycho 100", &[21507, 101338]),
+    ("Taiho Shichauzo", &[1577, 1372]),
+    ("Dirty Pair", &[424, 1796]),
+    ("SLAM DUNK", &[170, 1764]),
+    ("Fullmetal Alchemist", &[121, 430]),
+    ("Yami Shibai season 9", &[135108, 142826, 19383]),
+    ("Yami Shibai season 10", &[142826, 203939, 19383]),
+    ("Yami Shibai season 16", &[203939, 213359, 19383]),
+    ("Yami Shibai season 17", &[213359, 203939, 19383]),
+    ("Yami Shibai", &[19383, 135108, 142826, 203939, 213359]),
+    ("Yami Shibai 16", &[19383, 213359, 203939]),
 ];
 
 fn media_json(m: &Media) -> serde_json::Value {
@@ -1412,6 +1649,21 @@ async fn start_franchises() -> MockServer {
         (203737, 1, 1, 11, 150672, 1),
         (203737, 1, 12, 24, 166531, 1),
         (203737, 1, 25, 35, 182587, 1),
+        (259140, 1, 1, 12, 178533, 1),
+        (259140, 1, 13, 24, 185731, 1),
+        (154524, 1, 1, 23, 143277, 1),
+        (154524, 1, 24, 46, 155645, 1),
+        (34823, 1, 1, 12, 284, 1),
+        (42395, 1, 1, 50, 4039, 1),
+        (37144, 3, 1, 108, 7307, 1),
+        (43032, 1, 1, 4, 1577, 1),
+        (67075, 1, 1, 12, 21507, 1),
+        (67075, 2, 1, 13, 101338, 1),
+        (45930, 1, 1, 101, 170, 1),
+        // The show's newest seasons are not in yet, and TVDB lists none.
+        (56559, 1, 1, 13, 19383, 1),
+        (56559, 9, 1, 13, 135108, 1),
+        (56559, 10, 1, 13, 142826, 1),
     ])
     .await;
     // The same shows by TVDB's seasons.
@@ -1453,6 +1705,11 @@ async fn start_franchises() -> MockServer {
         (275039, 2, 1, 12, 14751, 15),
         (1429, 0, 1, 3, 18397, 1),
         (1429, 4, 1, 16, 110277, 1),
+        // The season opens with the OVA the series followed.
+        (80054, 1, 1, 4, 1577, 1),
+        (80054, 1, 5, 51, 1372, 1),
+        (307375, 1, 1, 12, 21507, 1),
+        (307375, 2, 1, 13, 101338, 1),
     ])
     .await;
     mock
@@ -2329,6 +2586,212 @@ async fn same_title_shows_are_matched_by_their_year() {
             "FAIRY TAIL (2014)/Season 01/FAIRY TAIL (2014) - S01E04 - Episode 4.mkv",
             20626,
             4,
+        ),
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// AniList's own `(TV)` or `(1985 Movie)` behind the name, and a number the
+/// name itself ends in.
+#[tokio::test]
+async fn a_note_or_a_number_in_the_name_tells_its_show() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        ("Area 88/Area 88 - 02.mkv", 1488, 2),
+        ("Area 88 (TV)/Season 01/Area 88 (TV) - S01E05.mkv", 284, 5),
+        ("Area 88 (TV)/Season 01/S01E06.mkv", 284, 6),
+        (
+            "Golgo 13 (TV)/Season 01/Golgo 13 (TV) - S01E05.mkv",
+            4039,
+            5,
+        ),
+        ("Golgo 13 (TV)/Season 01/Golgo 13 - S01E06.mkv", 4039, 6),
+        (
+            "Gegege no Kitarou (1985)/Season 01/Gegege no Kitarou (1985) - S01E05.mkv",
+            7307,
+            5,
+        ),
+    ])
+    .await;
+    // The series' own numbers, though TVDB's season 1 opens with the OVA.
+    assert_proposed(&[
+        ("Taiho Shichauzo/Taiho Shichauzo - 02.mkv", 1577, 2),
+        (
+            "Taiho Shichauzo (TV)/Season 01/Taiho Shichauzo (TV) - S01E02.mkv",
+            1372,
+            2,
+        ),
+        (
+            "Taiho Shichauzo (TV)/Season 01/Taiho Shichauzo (TV) - S01E07.mkv",
+            1372,
+            7,
+        ),
+    ])
+    .await;
+    // The year says the same.
+    assert_proposed(&[
+        ("Area 88 (2004)/Area 88 (2004) - 05.mkv", 284, 5),
+        ("Golgo 13 (2008)/Golgo 13 (2008) - 05.mkv", 4039, 5),
+        (
+            "Mob Psycho 100 (2016)/Season 02/Mob Psycho 100 (2016) - S02E05.mkv",
+            101338,
+            5,
+        ),
+    ])
+    .await;
+    let film = "Gegege no Kitarou (1985 Movie)/Gegege no Kitarou (1985 Movie).mkv";
+    assert_eq!(proposed(&[film]).await, [(8152, None, false)]);
+    // The search knows no film of the name, so what it has is to be checked.
+    let film = "Urusei Yatsura (Movie)/Urusei Yatsura (Movie).mkv";
+    assert_eq!(proposed(&[film]).await, [(1293, None, true)]);
+    stop_franchises().await;
+}
+
+/// A film kept with its series under AniList's name for it is a card of its
+/// own, and says nothing about the episodes beside it.
+#[tokio::test]
+async fn a_film_beside_a_series_does_not_take_its_episodes() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_eq!(
+        proposed(&[
+            "Dirty Pair/Dirty Pair - 05.mkv",
+            "Dirty Pair/Dirty Pair - 06.mkv",
+            "Dirty Pair/Dirty Pair - 07.mkv",
+            "Dirty Pair/Dirty Pair (Movie).mkv",
+        ])
+        .await,
+        [
+            (424, Some(5), false),
+            (424, Some(6), false),
+            (424, Some(7), false),
+            (1796, None, false),
+        ]
+    );
+    assert_eq!(
+        proposed(&[
+            "Dirty Pair (1985)/Season 01/Dirty Pair (1985) - S01E05.mkv",
+            "Dirty Pair (1985)/Season 01/Dirty Pair (1985) - S01E06.mkv",
+            "Dirty Pair (1985)/Dirty Pair (Movie).mkv",
+        ])
+        .await,
+        [
+            (424, Some(5), false),
+            (424, Some(6), false),
+            (1796, None, false),
+        ]
+    );
+    assert_eq!(
+        proposed(&[
+            "SLAM DUNK/Season 01/SLAM DUNK - S01E05.mkv",
+            "SLAM DUNK/Season 01/SLAM DUNK - S01E06.mkv",
+            "SLAM DUNK/Season 01/SLAM DUNK - S01E07.mkv",
+            "SLAM DUNK/Movies/SLAM DUNK (Movie).mkv",
+        ])
+        .await,
+        [
+            (170, Some(5), false),
+            (170, Some(6), false),
+            (170, Some(7), false),
+            (1764, None, false),
+        ]
+    );
+    // The OVA's file is the OVA's though a `(TV)` file lies beside it.
+    assert_proposed(&[
+        ("Area 88/Area 88 - 02.mkv", 1488, 2),
+        ("Area 88/Area 88 (TV) - 05.mkv", 284, 5),
+    ])
+    .await;
+    // AniList has no film of that name: the film is to be checked, the
+    // series is not.
+    assert_eq!(
+        proposed(&[
+            "Fullmetal Alchemist/Fullmetal Alchemist - 05.mkv",
+            "Fullmetal Alchemist/Fullmetal Alchemist - 06.mkv",
+            "Fullmetal Alchemist/[Exiled-Destiny] Fullmetal Alchemist (Movie) [Dual Audio].mkv",
+        ])
+        .await,
+        [
+            (121, Some(5), false),
+            (121, Some(6), false),
+            (121, None, true),
+        ]
+    );
+    stop_franchises().await;
+}
+
+/// AniList names this show's seasons by a bare number, and the mappings do
+/// not have the newest.
+#[tokio::test]
+async fn a_late_season_named_by_a_bare_number_is_matched() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "[MariMax] Yami Shibai Season 17 (Theatre of Darkness) - Episode 05 [ENG SUB].mkv",
+            213359,
+            5,
+        ),
+        ("Yami Shibai/Season 16/Yami Shibai - S16E05.mkv", 203939, 5),
+        ("Yami Shibai/Season 10/Yami Shibai - S10E05.mkv", 142826, 5),
+        ("Yami Shibai/Season 09/Yami Shibai - S09E05.mkv", 135108, 5),
+        ("Yami Shibai/Season 01/Yami Shibai - S01E05.mkv", 19383, 5),
+    ])
+    .await;
+    // Ryokan's own library names the folder by the entry, which AniList may
+    // list last.
+    assert_proposed(&[(
+        "Yami Shibai 16/Season 01/Yami Shibai 16 - S01E05.mkv",
+        203939,
+        5,
+    )])
+    .await;
+    stop_franchises().await;
+}
+
+/// Season words behind the year that tells the show from its namesake.
+#[tokio::test]
+async fn a_season_behind_the_year_is_the_seasons_entry() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    // One scan of all of them: no two shows may share a row.
+    assert_proposed(&[
+        (
+            "Ranma 1_2 (1989)/Season 01/Ranma 1_2 (1989) - S01E05.mkv",
+            210,
+            5,
+        ),
+        (
+            "Ranma1_2 (2024)/Season 01/Ranma1_2 (2024) - S01E05.mkv",
+            178533,
+            5,
+        ),
+        (
+            "Ranma1_2 (2024) Season 2/Season 01/Ranma1_2 (2024) Season 2 - S01E05.mkv",
+            185731,
+            5,
+        ),
+        (
+            "Urusei Yatsura (2022)/Season 01/Urusei Yatsura (2022) - S01E05.mkv",
+            143277,
+            5,
+        ),
+        (
+            "Urusei Yatsura (2022) 2nd Season/Season 01/Urusei Yatsura (2022) 2nd Season - S01E05.mkv",
+            155645,
+            5,
+        ),
+        ("Attack on Titan (2013)/Final Season/05.mkv", 110277, 5),
+        (
+            "Attack on Titan (2013) Final Season/Season 01/Attack on Titan (2013) Final Season - S01E06.mkv",
+            110277,
+            6,
         ),
     ])
     .await;

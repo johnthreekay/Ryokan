@@ -305,14 +305,8 @@ struct Read {
 /// which finds entries AniList calls that and not always the show.
 async fn under_bare_title(group: &SeriesGroup) -> Option<SeriesGroup> {
     let hits = anilist::search_anime(&group.parsed_title).await.ok()?;
-    let input = matching::RankInput {
-        title: &group.parsed_title,
-        season: None,
-        year: group.year,
-        file_count: group.files.len(),
-    };
     let mut found = group.clone();
-    found.candidates = matching::rank_entries(&input, hits);
+    found.candidates = super::ranked(group, None, hits);
     found.pick = (!found.candidates.is_empty()).then_some(0);
     found.pick.is_some().then_some(found)
 }
@@ -322,10 +316,6 @@ fn is_of(entry: &AnimeEntry, year: i32) -> bool {
     entry
         .season_year
         .is_some_and(|y| matching::same_year(y, year))
-}
-
-fn is_series(entry: &AnimeEntry) -> bool {
-    matches!(entry.format.as_str(), "TV" | "TV_SHORT" | "ONA")
 }
 
 /// The shows a group's bare title may mean, and whether that is known.
@@ -346,8 +336,8 @@ async fn shows_named(
         .iter()
         .filter(|e| matching::goes_by(&group.parsed_title, e))
         .collect();
-    if named.iter().any(|e| is_series(e)) {
-        named.retain(|e| is_series(e));
+    if named.iter().any(|e| matching::is_series(e)) {
+        named.retain(|e| matching::is_series(e));
     }
     let year = super::show_year(group);
     match year {
@@ -850,7 +840,7 @@ async fn map_group(db: &SqlitePool, read: Read) -> Vec<SeriesGroup> {
     {
         match anilist::get_anime_detail(first).await {
             Ok(d)
-                if matching::names_over(&group.parsed_title, pick, &every_name(&d))
+                if matching::names_over(&group.name(), pick, &every_name(&d))
                     || has_year_over(&group, pick, d.season_year) =>
             {
                 let mut g = group;

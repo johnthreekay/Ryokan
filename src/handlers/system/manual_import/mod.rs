@@ -526,7 +526,7 @@ fn build_card(
 ) -> GroupCard {
     GroupCard {
         idx,
-        parsed_title: group.parsed_title.clone(),
+        parsed_title: group.name(),
         season_label: group
             .season
             .filter(|s| *s > 1)
