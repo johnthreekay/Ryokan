@@ -30,9 +30,13 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
     - **Type**: Deluge
     - **URL**: `http://deluge:8112`
     - **Password**: the web UI password
-    - **Label**: `ryokan-anime`
+    - **Label**: `ryokan-anime`. Deluge stores labels in lower case, and they can only use letters, digits, dots, `-` and `_`.
 
-    Ryokan turns on Deluge's Label plugin the first time it connects. If Test fails with "Unknown method", click it again. If Test says the daemon isn't connected, Deluge's web UI is up but `deluged` isn't. Ryokan reconnects by itself once it's back. When Deluge has just started, the Downloads page can say for up to 30 seconds that Ryokan can't reach it, because Deluge is still loading its torrents.
+    Ryokan turns on Deluge's Label plugin the first time it connects. If Test says the daemon isn't connected, Deluge's web UI is up but `deluged` isn't. Ryokan reconnects by itself once it's back. When Deluge has just started, the Downloads page can say for up to 30 seconds that Ryokan can't reach it, because Deluge is still loading its torrents.
+
+    If Deluge's Connection Manager lists more than one daemon, Ryokan uses the one the web UI is connected to. Remove the ones you don't use. If Ryokan can't tell which one it was using, open Deluge's web UI and connect it to the right one.
+
+    A release that is already in Deluge under another label, such as Sonarr's, is left alone, and the grab fails with a message that names the label.
 
 === "Transmission"
 
