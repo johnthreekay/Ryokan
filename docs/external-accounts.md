@@ -25,7 +25,7 @@ A MAL link renews itself until you remove Ryokan from your MAL apps or change yo
 
 Ryokan checks the linked account every 30 minutes. You can change that with **Sync interval (minutes)**, down to a minimum of 15.
 
-Tick the lists you want synced (Watching, Plan to Watch, Paused, Dropped, Completed) and press **Save**. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. It notices anime you removed about once a week.
+Tick the lists you want synced (Watching, Plan to Watch, Paused, Dropped, Completed) and press **Save**. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. It notices anime you removed about once a week. If a series couldn't be added, for example because MyAnimeList was too busy to answer, later checks try it again.
 
 **Sync now** runs a check immediately.
 

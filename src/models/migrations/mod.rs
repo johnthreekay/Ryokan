@@ -919,6 +919,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .await
     .ok();
 
+    // List entries whose merge failed, for the next delta sync to retry
+    // (`external_sync::cursor::FailedEntries` as JSON).
+    sqlx::query(
+        "ALTER TABLE external_accounts ADD COLUMN sync_failed_entries TEXT NOT NULL DEFAULT ''",
+    )
+    .execute(db)
+    .await
+    .ok();
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS series_metadata_cache (

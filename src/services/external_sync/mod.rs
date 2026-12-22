@@ -5,6 +5,8 @@
 //! - Each pass is a delta (entries updated since `list_last_synced_at`),
 //!   except the first, a manual "Sync now", and a weekly full resync that
 //!   catches provider-side drift. Removal detection runs on full passes only.
+//! - An entry that failed is tried again by the next deltas
+//!   ([`FailedEntries`]), though the cursor has moved past it.
 //! - Monitor mode follows the list's status for series already in the
 //!   library, whatever the import preferences say. Series added by hand
 //!   (`synced_from_external_account_id IS NULL`) are never touched by
@@ -33,7 +35,9 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
-pub use cursor::{FULL_RESYNC_INTERVAL_SECS, drop_entries_before_cursor, should_full_resync};
+pub use cursor::{
+    FULL_RESYNC_INTERVAL_SECS, FailedEntries, drop_entries_before_cursor, should_full_resync,
+};
 pub use merge::{merge_into_library, merge_jikan_fallback_entries};
 pub use normalize::{
     entries_from_anilist, entries_from_mal, import_status, monitor_mode_for,
@@ -125,6 +129,13 @@ pub(crate) fn is_auth_rejection(err: &str) -> bool {
     AUTH_PREFIXES.iter().any(|p| err.contains(p))
 }
 
+/// A pass that ran to its end: its summary line, and the entries later
+/// deltas try again.
+struct PassReport {
+    summary: String,
+    failed_entries: FailedEntries,
+}
+
 async fn tick_once_inner(state: &AppState, force_full_sync: bool) -> Result<String, String> {
     let account = external_accounts::get_current(&state.db)
         .await
@@ -151,18 +162,28 @@ async fn tick_once_inner(state: &AppState, force_full_sync: bool) -> Result<Stri
 
     let raw = match account.provider.as_str() {
         external_accounts::PROVIDER_ANILIST => {
-            sync_anilist(state, &account, delta_cursor, is_full_sync).await
+            sync_anilist(state, &account, delta_cursor, is_full_sync, tick_started_at).await
         }
         external_accounts::PROVIDER_MAL => {
-            sync_mal(state, account.clone(), delta_cursor, is_full_sync).await
+            sync_mal(
+                state,
+                account.clone(),
+                delta_cursor,
+                is_full_sync,
+                tick_started_at,
+            )
+            .await
         }
         other => {
             return Err(format!("unknown external_accounts.provider: {other}"));
         }
     };
 
-    let summary = match raw {
-        Ok(s) => s,
+    let PassReport {
+        summary,
+        failed_entries,
+    } = match raw {
+        Ok(report) => report,
         Err(e) => {
             // A dead token sets the sticky flag behind Settings' "Re-link
             // required" banner. Transient failures leave it alone.
@@ -198,6 +219,13 @@ async fn tick_once_inner(state: &AppState, force_full_sync: bool) -> Result<Stri
         }
     };
 
+    // Before the cursor: once that has moved, nothing else would bring a
+    // failed entry back before the weekly full pass.
+    let failed_entries = failed_entries.to_json();
+    if failed_entries != account.sync_failed_entries {
+        external_accounts::update_sync_failed_entries(&state.db, account.id, &failed_entries)
+            .await?;
+    }
     // Only on success: a failed pass must not advance the cursor.
     external_accounts::stamp_list_synced(&state.db, account.id, tick_started_at, is_full_sync)
         .await?;
@@ -224,7 +252,8 @@ async fn sync_anilist(
     account: &external_accounts::ExternalAccount,
     delta_cursor: Option<i64>,
     is_full_sync: bool,
-) -> Result<String, String> {
+    now: i64,
+) -> Result<PassReport, String> {
     let user_id: i64 = account.provider_user_id.parse().map_err(|e| {
         format!(
             "AL provider_user_id is not a valid integer: {} ({e})",
@@ -259,7 +288,9 @@ async fn sync_anilist(
     let entries = entries_from_anilist(raw);
     let after_convert = entries.len();
 
-    let entries = drop_entries_before_cursor(entries, delta_cursor);
+    let mut failed_entries = FailedEntries::from_json(&account.sync_failed_entries);
+    let listed = entries.iter().map(|e| e.provider_media_id).collect();
+    let entries = drop_entries_before_cursor(entries, delta_cursor, &failed_entries, now);
     let kept = entries.len();
     let stale_dropped = after_convert - kept;
 
@@ -274,6 +305,7 @@ async fn sync_anilist(
 
     let outcome =
         merge_into_library(&state.db, &entries, &detail_map, &prefs, Some(account.id)).await;
+    failed_entries.record_pass(&listed, &entries, &outcome, now);
 
     // Full passes only: a delta lacks every unchanged entry, which would all
     // read as removed.
@@ -321,7 +353,7 @@ async fn sync_anilist(
     }
     spawn_post_merge_bulk_pass(state, outcome.new_artwork.clone()).await;
 
-    Ok(format!(
+    let summary = format!(
         "AniList: fetched {raw_total}, kept {kept}, created {}, updated {}, unchanged {}, skipped {}, excluded {}, pinned-manually {}, removed-from-list {}, failed {}",
         outcome.created,
         outcome.monitor_mode_updated,
@@ -331,7 +363,11 @@ async fn sync_anilist(
         outcome.pinned_manually,
         removed_count,
         outcome.failed.len(),
-    ))
+    );
+    Ok(PassReport {
+        summary,
+        failed_entries,
+    })
 }
 
 /// The AniList ids the merge would create, which need a detail fetch first:
@@ -383,7 +419,8 @@ async fn sync_mal(
     account: external_accounts::ExternalAccount,
     delta_cursor: Option<i64>,
     is_full_sync: bool,
-) -> Result<String, String> {
+    now: i64,
+) -> Result<PassReport, String> {
     let mut access_token = account.access_token.clone();
 
     let entries = match mal::fetch_animelist(&access_token).await {
@@ -447,7 +484,9 @@ async fn sync_mal(
 
     // Before resolution and detail fetches, so an unchanged list costs no
     // further requests.
-    let normalized = drop_entries_before_cursor(normalized, delta_cursor);
+    let mut failed_entries = FailedEntries::from_json(&account.sync_failed_entries);
+    let listed = normalized.iter().map(|e| e.provider_media_id).collect();
+    let normalized = drop_entries_before_cursor(normalized, delta_cursor, &failed_entries, now);
     let kept = normalized.len();
     let stale_dropped = after_convert - kept;
 
@@ -471,6 +510,7 @@ async fn sync_mal(
     let jikan_outcome =
         merge_jikan_fallback_entries(&state.db, &resolved, &prefs, Some(account.id)).await;
     let outcome = al_outcome.merge_pass(jikan_outcome);
+    failed_entries.record_pass(&listed, &resolved, &outcome, now);
 
     // Full passes only, as for AniList. `fetch_ids` holds resolved and
     // sentinel ids alike, since both land in `series.anilist_id`.
@@ -519,7 +559,7 @@ async fn sync_mal(
     }
     spawn_post_merge_bulk_pass(state, outcome.new_artwork.clone()).await;
 
-    Ok(format!(
+    let summary = format!(
         "MyAnimeList: fetched {raw_total}, kept {kept}, created {}, updated {}, unchanged {}, skipped {}, excluded {}, pinned-manually {}, deferred {}, removed-from-list {}, failed {}",
         outcome.created,
         outcome.monitor_mode_updated,
@@ -530,7 +570,11 @@ async fn sync_mal(
         outcome.deferred_jikan,
         removed_count,
         outcome.failed.len(),
-    ))
+    );
+    Ok(PassReport {
+        summary,
+        failed_entries,
+    })
 }
 
 /// One background task per pass for the new series (not one per series, as
