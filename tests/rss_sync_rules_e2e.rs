@@ -757,6 +757,199 @@ async fn a_release_under_the_custom_format_minimum_is_not_taken() {
     );
 }
 
+// ── One stream from several groups ───────────────────────────────────
+
+/// Magical Explorer 13 as Nyaa listed it the day it aired: one Crunchyroll
+/// stream from every group, Yameii's being the English dub.
+const EXPLORER_SUBSPLEASE: &str = "[SubsPlease] Magical Explorer - 13 (1080p) [B8B01FD5].mkv";
+const EXPLORER_OTHERS: &[(&str, u8)] = &[
+    (
+        "[Erai-raws] Magical Explorer - 13 [1080p CR WEBRip HEVC AAC][MultiSub][E8798A00]",
+        0xa1,
+    ),
+    (
+        "[Erai-raws] Magical Explorer - 13 [1080p CR WEB-DL AVC AAC][MultiSub][A391856B]",
+        0xa2,
+    ),
+    (
+        "[ToonsHub] Magical Explorer S01E13 1080p CR WEB-DL DUAL AAC2.0 H.264 (Magical★Explorer: Eroge no Yuujin Chara ni Tensei Shitakedo, Game Chishiki Tsukatte Jiyuu ni Ikiru, Dual-Audio, Multi-Subs)",
+        0xa3,
+    ),
+    (EXPLORER_DUB, 0xa4),
+    (
+        "[ASW] Magical Explorer - 13 [1080p HEVC x265 10Bit][AAC]",
+        0xa5,
+    ),
+];
+const EXPLORER_DUB: &str = "[Yameii] Magical Explorer - S01E13 [English Dub] [CR WEB-DL 1080p H264 AAC] [FAFD333F] (Magical★Explorer: Eroge no Yuujin Chara ni Tensei Shitakedo, Game Chishiki Tsukatte Jiyuu ni Ikiru)";
+
+fn explorer_others() -> Vec<String> {
+    EXPLORER_OTHERS
+        .iter()
+        .map(|(title, n)| item(title, &hash(*n)))
+        .collect()
+}
+
+/// The bundled Custom Formats, less the SeaDex one, which would ask
+/// releases.moe.
+async fn install_default_formats(rig: &Rig) {
+    let defaults: serde_json::Value =
+        serde_json::from_str(include_str!("../static/default_custom_formats.json")).unwrap();
+    let compiled = defaults
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["name"] != "SeaDex best")
+        .zip(1..)
+        .map(|(entry, id)| {
+            let score = entry["score"].as_i64().unwrap() as i32;
+            ryokan::services::custom_formats::compile_from_json(&entry.to_string(), score, id)
+                .unwrap()
+        })
+        .collect();
+    *rig.state.custom_formats.write().await = Arc::new(compiled);
+}
+
+/// A library holding Magical Explorer, nothing of it on disk yet.
+async fn explorer_rig(media_root: &std::path::Path) -> Rig {
+    let rig = Rig::with_config(config::Config {
+        rss_enabled: false,
+        media_root: media_root.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .await;
+    rig.series(9241, "Magical Explorer", 13, "RELEASING").await;
+    rig
+}
+
+/// The last grab landed: its file is on disk and its row imported.
+async fn land_explorer(rig: &Rig, media_root: &std::path::Path) {
+    let folder = media_root.join("Magical Explorer");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Magical Explorer - S01E13.mkv"), b"x").unwrap();
+    for sql in [
+        "UPDATE grabbed_torrents SET state = 'imported'",
+        "UPDATE episode_quality_tags SET state = 'completed'",
+    ] {
+        sqlx::query(sql).execute(&rig.db).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn another_groups_copy_of_the_same_stream_does_not_replace_the_episode() {
+    // The cutoff is BD-1080p, so the file is below it. With the bundled
+    // Custom Formats and with none, no web 1080p copy is an upgrade, over a
+    // file RSS grabbed or one Library Import tagged by its own name.
+    for (with_formats, library_import) in
+        [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let case = format!("formats: {with_formats}, library import: {library_import}");
+        let media_root = tempfile::tempdir().unwrap();
+        let rig = explorer_rig(media_root.path()).await;
+        if with_formats {
+            install_default_formats(&rig).await;
+        }
+        rig.serve(&[item(EXPLORER_SUBSPLEASE, &hash(0xa0))]).await;
+        rig.sync().await;
+        assert_eq!(rig.client.added(), vec![hash(0xa0)]);
+        land_explorer(&rig, media_root.path()).await;
+        if library_import {
+            sqlx::query(
+                "UPDATE episode_quality_tags \
+                 SET release_title = 'Magical Explorer - S01E13.mkv', release_group = ''",
+            )
+            .execute(&rig.db)
+            .await
+            .unwrap();
+        }
+
+        rig.serve(&explorer_others()).await;
+        let summary = rig.sync().await;
+        assert_eq!(
+            rig.client.added(),
+            vec![hash(0xa0)],
+            "{case}, {summary:?}\n{:#?}",
+            rig.decisions().await
+        );
+
+        // The BD the cutoff asks for still replaces it.
+        rig.serve(&[item(
+            "[GroupB] Magical Explorer - 13 (BD 1080p)",
+            &hash(0xb0),
+        )])
+        .await;
+        rig.sync().await;
+        assert_eq!(
+            rig.client.added(),
+            vec![hash(0xa0), hash(0xb0)],
+            "{case}\n{:#?}",
+            rig.decisions().await
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_groups_second_release_does_not_replace_the_one_the_scores_picked() {
+    // Erai-raws posts each episode as an HEVC WEBRip and an AVC WEB-DL.
+    // The formats prefer the first, so the second is not an upgrade of it.
+    let media_root = tempfile::tempdir().unwrap();
+    let rig = explorer_rig(media_root.path()).await;
+    install_default_formats(&rig).await;
+    let erai = [
+        item(EXPLORER_OTHERS[0].0, &hash(EXPLORER_OTHERS[0].1)),
+        item(EXPLORER_OTHERS[1].0, &hash(EXPLORER_OTHERS[1].1)),
+    ];
+    rig.serve(&erai).await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0xa1)]);
+    land_explorer(&rig, media_root.path()).await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xa1)],
+        "{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_missing_episode_is_not_filled_with_the_dub_when_subs_are_preferred() {
+    let media_root = tempfile::tempdir().unwrap();
+    let subs = item(EXPLORER_SUBSPLEASE, &hash(0xa0));
+    let dual = item(EXPLORER_OTHERS[2].0, &hash(0xa3));
+    let dub = item(EXPLORER_DUB, &hash(0xa4));
+
+    // Whatever else is on offer is taken before the dub, with no Custom
+    // Formats to tell them apart: a subbed release, or on a tie the one
+    // that has the original audio too.
+    for (other, want) in [(&subs, 0xa0), (&dual, 0xa3)] {
+        let rig = explorer_rig(media_root.path()).await;
+        rig.serve(&[other.clone(), dub.clone()]).await;
+        rig.sync().await;
+        assert_eq!(
+            rig.client.added(),
+            vec![hash(want)],
+            "{:#?}",
+            rig.decisions().await
+        );
+    }
+
+    // Alone it is still taken: the setting scores and filters nothing.
+    let rig = explorer_rig(media_root.path()).await;
+    rig.serve(std::slice::from_ref(&dub)).await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0xa4)]);
+
+    // And for someone who prefers dubs it wins.
+    let rig = explorer_rig(media_root.path()).await;
+    let mut cfg = config::get_config(&rig.db).await.unwrap().unwrap();
+    cfg.prefer_subs = false;
+    config::save_config(&rig.db, &cfg).await.unwrap();
+    rig.serve(&[subs, dub]).await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0xa4)]);
+}
+
 // ── Hashes and Usenet ────────────────────────────────────────────────
 
 /// A feed item whose only download is `url` (no hash, no magnet).

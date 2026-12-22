@@ -71,7 +71,7 @@ Releases on the blocklist (**Activity → Blocklist**) are never scored.
 
 Ryokan replaces an episode you already have when a release is better in one of three ways. It checks them in this order.
 
-**Quality.** A higher source or resolution, while the file is below your cutoff. Once the file meets the cutoff, quality alone won't replace it.
+**Quality.** A higher source or resolution, while the file is below your cutoff. Once the file meets the cutoff, quality alone won't replace it. WEB-DL and WEBRip releases of the same resolution count as the same quality.
 
 **Revision.** A v2, PROPER or REPACK of the same release from the same group. This replaces the file even if it already meets the cutoff. Through RSS, this only happens while the file is less than a week old. A v2 from a different group is ignored.
 

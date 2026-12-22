@@ -62,7 +62,10 @@ impl Source {
 
 /// The two kinds of `Source::Web` Sonarr's quality definitions separate:
 /// WebDl (the platform's own file, no re-encode) and WebRip (captured and
-/// re-encoded). `Unknown` is a bare "WEB" tag and ranks below both.
+/// re-encoded). `Unknown` is a title that says neither, which is not a third
+/// quality: SubsPlease's Crunchyroll rips carry no token at all. The kind is
+/// for Custom Formats, labels and scoring, never for
+/// [`ClassificationResult::rank`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub enum WebKind {
     #[default]
@@ -72,15 +75,6 @@ pub enum WebKind {
 }
 
 impl WebKind {
-    /// WebDl > WebRip > Unknown, for `ClassificationResult::rank`.
-    pub fn rank(self) -> u8 {
-        match self {
-            WebKind::Unknown => 0,
-            WebKind::WebRip => 1,
-            WebKind::WebDl => 2,
-        }
-    }
-
     /// Stored and label string. Empty for `Unknown`, so a bare-WEB label gets
     /// no suffix.
     pub fn as_str(self) -> &'static str {
@@ -339,13 +333,17 @@ impl ClassificationResult {
     }
 
     /// Ranking tuple, higher is better. Resolution leads, so Web-1080p beats
-    /// BluRay-720p. Then source, BluRay tier (plain < Remux < BDMV) and web kind.
-    pub fn rank(&self) -> (u8, u8, u8, u8) {
+    /// BluRay-720p. Then source and BluRay tier (plain < Remux < BDMV).
+    ///
+    /// Every web release of one resolution is the same quality, as in Sonarr's
+    /// "WEB 1080p" group. The web kind only says which token the title happened
+    /// to carry, so ranking on it would replace each episode with another
+    /// group's copy of the same stream. Custom Formats decide between them.
+    pub fn rank(&self) -> (u8, u8, u8) {
         (
             self.resolution.rank(),
             self.source.rank(),
             self.bluray_tier(),
-            self.web_kind.rank(),
         )
     }
 
@@ -367,8 +365,8 @@ impl ClassificationResult {
     ///
     /// WebDl renders as bare `WEB`: showing `WEBDL-1080p` only when the title
     /// happened to carry the token confused more than it told. WEBRip stays
-    /// visible as the lower tier. `web_kind` is still kept for Custom Format
-    /// matching and ranking.
+    /// visible because it names a re-encode. `web_kind` is still kept for
+    /// Custom Format matching and scoring.
     pub fn label(&self) -> String {
         let source_label: String = match self.source {
             Source::Unknown => String::new(),
@@ -451,12 +449,6 @@ mod tests {
     }
 
     // ── WebKind ───────────────────────────────────────────────────────
-
-    #[test]
-    fn web_kind_rank_webdl_beats_webrip_beats_unknown() {
-        assert!(WebKind::WebDl.rank() > WebKind::WebRip.rank());
-        assert!(WebKind::WebRip.rank() > WebKind::Unknown.rank());
-    }
 
     #[test]
     fn web_kind_from_str_accepts_canonical_and_punctuated() {
@@ -659,16 +651,15 @@ mod tests {
     }
 
     #[test]
-    fn rank_web_kind_breaks_ties() {
-        // WebDl (2) > WebRip (1) > Unknown (0). So a `WEBRip` file on disk is
-        // never upgraded by a same-resolution bare-WEB release.
+    fn rank_ignores_the_web_kind() {
+        // One quality, so none of the three is an upgrade of another.
         let mut webdl = cr(Source::Web, Resolution::R1080p, false, false);
         webdl.web_kind = WebKind::WebDl;
         let mut webrip = cr(Source::Web, Resolution::R1080p, false, false);
         webrip.web_kind = WebKind::WebRip;
-        let webunknown = cr(Source::Web, Resolution::R1080p, false, false);
-        assert!(webdl.rank() > webrip.rank());
-        assert!(webrip.rank() > webunknown.rank());
+        let untagged = cr(Source::Web, Resolution::R1080p, false, false);
+        assert_eq!(webdl.rank(), webrip.rank());
+        assert_eq!(webrip.rank(), untagged.rank());
     }
 
     // ── SourceEvidence::new clamps confidence to 0..=1 ───────────────

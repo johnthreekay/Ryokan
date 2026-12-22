@@ -642,7 +642,7 @@ pub fn parse_cutoff_source(s: &str) -> (Source, bool, bool) {
 
 /// True when `incoming` is a quality upgrade over `existing`:
 /// 1. `incoming.rank()` is strictly greater (resolution, source, BluRay
-///    tier, web kind). Sidegrades are never upgrades.
+///    tier). Sidegrades are never upgrades, a WEB-DL over a WEBRip included.
 /// 2. Never from a non-BDMV file to a BDMV release, though BDMV ranks above
 ///    Remux: about ten times the size and worse playback through the disc
 ///    structure on every frontend, and most users treat Remux as the
@@ -830,8 +830,8 @@ pub fn score_classification(
         }
     }
 
-    // WEB-DL nudged ahead of WEBRip, mirroring `rank()`, for result sets
-    // sorted by score.
+    // WEB-DL nudged ahead of WEBRip when an episode is still missing. Not a
+    // quality step (`rank()`): it never replaces a file on disk.
     if c.source == Source::Web {
         match c.web_kind {
             WebKind::WebDl => score += 3,
@@ -980,29 +980,6 @@ mod tests {
         };
         assert_eq!(both.bluray_tier(), 2);
         assert_eq!(both.label(), "BD-1080p RAW");
-    }
-
-    #[test]
-    fn web_dl_outranks_webrip_at_same_resolution() {
-        let webrip = ClassificationResult {
-            source: Source::Web,
-            resolution: Resolution::R1080p,
-            is_remux: false,
-            is_bdmv: false,
-            web_kind: WebKind::WebRip,
-            confidence: 1.0,
-            needs_review: false,
-            evidence: vec![],
-            decision_rule: DecisionRule::Empty,
-        };
-        let webdl = ClassificationResult {
-            web_kind: WebKind::WebDl,
-            ..webrip.clone()
-        };
-        assert!(webdl.rank() > webrip.rank());
-        assert_eq!(webrip.label(), "WEBRip-1080p");
-        // WebDl labels as bare "WEB"; the rank still separates it from Unknown.
-        assert_eq!(webdl.label(), "WEB-1080p");
     }
 
     #[test]

@@ -427,6 +427,51 @@ mod tests {
     }
 
     #[test]
+    fn another_groups_web_kind_is_no_quality_upgrade() {
+        // SubsPlease's title carries no web token, Erai-raws' says WEBRip and
+        // Yameii's (the English dub) WEB-DL: one stream, one quality. The
+        // Custom Format score decides, and these gain nothing by it.
+        let mut p = policy(bd1080());
+        p.format_cutoff_score = 1000;
+        let kinds = [WebKind::Unknown, WebKind::WebRip, WebKind::WebDl];
+        for on_disk in kinds {
+            for offered in kinds {
+                let (mut e, mut c) = (web1080(), web1080());
+                e.web_kind = on_disk;
+                c.web_kind = offered;
+                let mut file = existing(&e, 1, "SubsPlease");
+                file.cf_score = Some(500);
+                let mut release = candidate(&c, 1, "Erai-raws");
+                release.cf_score = 300;
+                assert_eq!(
+                    judge_upgrade(&p, &file, &release, true),
+                    Err(UpgradeRejection::FormatScoreNotHigher),
+                    "{offered:?} over {on_disk:?}"
+                );
+                // A better score still takes it, whichever way round.
+                release.cf_score = 600;
+                assert_eq!(
+                    judge_upgrade(&p, &file, &release, true),
+                    Ok(UpgradeKind::FormatScore),
+                    "{offered:?} over {on_disk:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_v2_with_another_web_token_is_still_a_revision() {
+        let p = policy(bd1080());
+        let (mut e, mut c) = (web1080(), web1080());
+        e.web_kind = WebKind::WebDl;
+        c.web_kind = WebKind::WebRip;
+        assert_eq!(
+            judge_upgrade(&p, &existing(&e, 1, "G"), &candidate(&c, 2, "G"), true),
+            Ok(UpgradeKind::Revision)
+        );
+    }
+
+    #[test]
     fn lower_quality_is_rejected_even_as_a_revision() {
         let p = policy(bd1080());
         let (e, c) = (bd1080(), web1080());

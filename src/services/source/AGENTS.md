@@ -10,6 +10,8 @@ Layer 5 asks ffprobe only for the fields its scanner reads (`SHOW_ENTRIES`; a ne
 
 `Unknown < Tv < Hdtv < Dvd < Web < BluRay`
 
+**The web kind is not a step** (`ClassificationResult::rank` leaves `web_kind` out): WEB-DL, WEBRip and a title with no web token are one quality at one resolution, Sonarr's "WEB 1080p" group, and the Custom Format score decides between them. SubsPlease's titles carry no token, so with the kind ranked, RSS replaced each of its episodes with another group's WEBRip of the same stream and that with a WEB-DL, often the English dub. `score_classification`'s +3 / -1 still picks between them for an episode that is missing.
+
 BD is the canonical reference and WEB sits a notch below, matching community preferences. **Don't reorder without understanding the upgrade-sweep consequences** — the upgrade task uses the strict `<` to decide whether to grab a replacement.
 
 ## Classifier confidence loop

@@ -107,6 +107,46 @@ pub fn revision_bonus(revision: crate::services::media::ReleaseRevision) -> Opti
     Some((delta, detail))
 }
 
+/// What audio a title says it carries beyond the original's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DubMarker {
+    /// The original audio and a dub ("Dual-Audio", "Multi Audio").
+    WithOriginal,
+    /// A dub and no word of the original audio ("[English Dub]").
+    DubOnly,
+}
+
+/// The dub marker of a release title, or `None` for a plain one. Only the
+/// real multi-audio spellings: a bare "multi" matches words like
+/// "multimedia".
+pub fn dub_marker(title: &str) -> Option<DubMarker> {
+    const MULTI_AUDIO: &[&str] = &[
+        "dual audio",
+        "dual.audio",
+        "dual-audio",
+        "multi audio",
+        "multi.audio",
+        "multi-audio",
+        "multiaudio",
+    ];
+    let lower = title.to_lowercase();
+    if MULTI_AUDIO.iter().any(|m| lower.contains(m)) {
+        Some(DubMarker::WithOriginal)
+    } else if DUB_RE.is_match(&lower) || lower.contains("english dub") {
+        // `english dub` is a literal: "English Dubs" is no whole-word match.
+        Some(DubMarker::DubOnly)
+    } else {
+        None
+    }
+}
+
+/// What the "Audio preference" setting adds for a release: -15 for a dub or
+/// dual audio when subs are preferred, +15 when dubs are. `None` for a title
+/// with no dub marker. Shared by the Nyaa and RSS scorers.
+pub fn audio_preference_delta(title: &str, prefer_subs: bool) -> Option<i32> {
+    dub_marker(title).map(|_| if prefer_subs { -15 } else { 15 })
+}
+
 /// The score plus the components behind it, in evaluation order. A check
 /// that changes nothing pushes no component, so the deltas always sum to
 /// the total.
@@ -211,31 +251,14 @@ pub fn score_result_with_breakdown(
         );
     }
 
-    // Dub vs sub. Only the real multi-audio spellings: a bare "multi"
-    // matches words like "multimedia".
-    let is_dual = lower.contains("dual audio")
-        || lower.contains("dual.audio")
-        || lower.contains("dual-audio")
-        || lower.contains("multi audio")
-        || lower.contains("multi.audio")
-        || lower.contains("multi-audio")
-        || lower.contains("multiaudio");
-    // `english dub` is a literal: the space anchors it.
-    let is_dub = is_dual || DUB_RE.is_match(&lower) || lower.contains("english dub");
-    if prefer_subs {
-        if is_dub {
-            add(
-                "Dub / dual audio penalty",
-                -15,
-                Some("you prefer subs".to_string()),
-            );
-        }
-    } else if is_dub {
-        add(
-            "Dub / dual audio bonus",
-            15,
-            Some("you prefer dubs".to_string()),
-        );
+    // Dub vs sub.
+    if let Some(delta) = audio_preference_delta(&r.title, prefer_subs) {
+        let (label, detail) = if prefer_subs {
+            ("Dub / dual audio penalty", "you prefer subs")
+        } else {
+            ("Dub / dual audio bonus", "you prefer dubs")
+        };
+        add(label, delta, Some(detail.to_string()));
     }
 
     // Downloads popularity.
@@ -677,6 +700,33 @@ mod tests {
         assert!(
             parts.iter().any(|c| c.label == "Dub / dual audio penalty"),
             "title {title:?} must be detected as dub/dual"
+        );
+    }
+
+    #[test]
+    fn a_dub_alone_is_told_from_dual_audio() {
+        // Real titles of one Crunchyroll episode.
+        let marker = |title| dub_marker(title);
+        assert_eq!(
+            marker(
+                "[Yameii] Magical Explorer - S01E13 [English Dub] [CR WEB-DL 1080p H264 AAC] [FAFD333F]"
+            ),
+            Some(DubMarker::DubOnly)
+        );
+        assert_eq!(
+            marker(
+                "[AnoZu] Magical Explorer S01E13 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264 | Magical★Explorer"
+            ),
+            Some(DubMarker::WithOriginal)
+        );
+        assert_eq!(
+            marker("[SubsPlease] Magical Explorer - 13 (1080p) [B8B01FD5].mkv"),
+            None
+        );
+        // Both words: the original audio is still in it.
+        assert_eq!(
+            marker("[G] Show - 01 [Dual Audio] [English Dub]"),
+            Some(DubMarker::WithOriginal)
         );
     }
 
