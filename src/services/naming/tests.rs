@@ -704,3 +704,145 @@ fn a_dots_only_title_falls_back_instead_of_naming_the_media_root() {
         assert!(!season.chars().all(|c| c == '.'), "{title:?} -> {season:?}");
     }
 }
+
+/// The library scan reads a file name with no knowledge of the series, so
+/// a number in the title can be taken for the episode. Each template is
+/// one `validate` accepts.
+#[test]
+fn an_episode_file_name_reads_back_for_a_title_with_a_number() {
+    let cases: &[(&str, &str, i32)] = &[
+        ("{series.title} - {episode.number:00}{ext}", "R-15", 2011),
+        (
+            "{series.title} - {episode.number:00} - {episode.title}{ext}",
+            "R-15",
+            2011,
+        ),
+        (
+            "{series.title} ({series.year}) {episode.number:00}{ext}",
+            "Kaiju No. 8",
+            2024,
+        ),
+        (
+            "{series.title} ({series.year}) {episode.number:00}{ext}",
+            "Mob Psycho 100",
+            2016,
+        ),
+        (
+            "{series.title} ({series.year}) {episode.number:00}{ext}",
+            "Boku no Hero Academia 7",
+            2024,
+        ),
+        (
+            "{series.title} ({series.year}) {episode.number:00}{ext}",
+            "Jujutsu Kaisen 0",
+            2021,
+        ),
+        (
+            "{series.title}_{episode.number:00}{ext}",
+            "Kidou Senshi Gundam: Dai 08 MS Shoutai",
+            1996,
+        ),
+        (
+            "{series.title} {episode.number:000}{ext}",
+            "Monogatari Series: Off & Monster Season",
+            2024,
+        ),
+        (
+            "{series.title} E{episode.number}{ext}",
+            "Ah! My Goddess S2",
+            2006,
+        ),
+    ];
+    let mut misread = Vec::new();
+    for (template, title, year) in cases {
+        validate(TemplateKind::EpisodeFile, template)
+            .unwrap_or_else(|e| panic!("{template} is not accepted: {e}"));
+        for (first, last) in (1..=12).map(|n| (n, n)).chain([(3, 4), (7, 8)]) {
+            let ctx = NameContext {
+                series_title: (*title).to_string(),
+                series_year: Some(*year),
+                season_number: 1,
+                episode_number: first,
+                episode_last: last,
+                episode_title: "Like a Fairy Tale".to_string(),
+                ext: "mkv".to_string(),
+                ..Default::default()
+            };
+            let name = episode_file(template, &ctx);
+            assert_eq!(name.file_name, format!("{}.mkv", name.stem));
+            let read = parse_episode_span(&name.file_name.to_lowercase())
+                .map(|s| (s.first, s.last.max(s.first)));
+            if read != Some((first, last)) {
+                misread.push(format!("{} -> {read:?}", name.file_name));
+            }
+        }
+    }
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+/// Only a name that would be misread is given up: a number in the title is
+/// no reason by itself, and a season in it is the series' own.
+#[test]
+fn a_template_that_reads_right_is_kept_for_a_title_with_a_number() {
+    let name = |template: &str, title: &str, season_number: i32, year: i32| {
+        let ctx = NameContext {
+            series_title: title.to_string(),
+            series_year: Some(year),
+            season_number,
+            episode_number: 5,
+            episode_last: 5,
+            quality_resolution: "1080p".to_string(),
+            ext: "mkv".to_string(),
+            ..Default::default()
+        };
+        episode_file(template, &ctx).file_name
+    };
+    let dash = "{series.title} - {episode.number:00} [{quality.resolution}]{ext}";
+    assert_eq!(
+        name(dash, "Kaiju No. 8", 1, 2024),
+        "Kaiju No. 8 - 05 [1080p].mkv"
+    );
+    assert_eq!(
+        name(dash, "Mob Psycho 100", 1, 2016),
+        "Mob Psycho 100 - 05 [1080p].mkv"
+    );
+    assert_eq!(
+        name(dash, "One Punch Man Season 2", 1, 2019),
+        "One Punch Man Season 2 - 05 [1080p].mkv"
+    );
+    // A special's, in the Specials folder.
+    assert_eq!(
+        name(dash, "Kaiju No. 8", 0, 2024),
+        "Kaiju No. 8 - 05 [1080p].mkv"
+    );
+    assert_eq!(
+        name(
+            "{series.title} ({series.year}) {episode.number:00}{ext}",
+            "Sousou no Frieren",
+            1,
+            2023
+        ),
+        "Sousou no Frieren (2023) 05.mkv"
+    );
+}
+
+#[test]
+fn a_template_is_warned_about_only_when_it_misreads_a_numbered_title() {
+    for template in [
+        "",
+        DEFAULT_EPISODE_FILE_FORMAT,
+        "{series.title} - {episode.number:00}{ext}",
+        "[{group}] {series.title} - {episode.number:00} [{quality.full}]{ext}",
+        "S{season.number:00}E{episode.number:00}{ext}",
+    ] {
+        assert_eq!(misread_title(template), None, "{template}");
+    }
+    for template in [
+        "{series.title} ({series.year}) {episode.number:00}{ext}",
+        "{series.title}_{episode.number:00}{ext}",
+        "{series.title} {episode.number:000}{ext}",
+    ] {
+        validate(TemplateKind::EpisodeFile, template).expect(template);
+        assert!(misread_title(template).is_some(), "{template}");
+    }
+}

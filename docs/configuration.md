@@ -43,7 +43,7 @@ Three templates set where an import goes:
 
 **Reset** restores the default. Changing a template never renames what's already in the library.
 
-The episode template must include `{episode.number}` and end with `{ext}`. Ryokan won't accept a template it can't read the episode number back from.
+The episode template must include `{episode.number}` and end with `{ext}`. Ryokan won't accept a template it can't read the episode number back from. Some templates work for most series but not for every one with a number in its name. Ryokan accepts those with a warning, and gives the files it would misread the default name.
 
 | Token | Renders |
 |---|---|

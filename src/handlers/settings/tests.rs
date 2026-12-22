@@ -2466,6 +2466,41 @@ mod naming_templates {
     }
 
     #[tokio::test]
+    async fn a_template_some_titles_break_is_saved_with_a_warning() {
+        const TEMPLATE: &str = "{series.title} ({series.year}) {episode.number:00}{ext}";
+        const WARNING: &str =
+            "Files of Kidou Senshi Gundam: Dai 08 MS Shoutai, for example, get the default name";
+        let db = in_memory_pool().await;
+        seed_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let out = naming::naming_preview(
+            State(state.clone()),
+            axum::Json(naming::NamingPreviewRequest {
+                series_folder_format: String::new(),
+                season_folder_format: String::new(),
+                episode_file_format: TEMPLATE.to_string(),
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(out["fields"]["episode_file_format"]["ok"], true);
+        assert!(out["warning"].as_str().unwrap().contains(WARNING), "{out}");
+
+        let resp = settings_general_submit(
+            State(state),
+            HxRequest(true),
+            axum::Form(form("", "", TEMPLATE)),
+        )
+        .await
+        .into_response();
+        let body = body_string(resp).await;
+        assert!(body.contains("Settings saved."), "{body}");
+        assert!(body.contains(WARNING), "{body}");
+        let saved = config::get_config(&db).await.unwrap().unwrap();
+        assert_eq!(saved.episode_file_format, TEMPLATE);
+    }
+
+    #[tokio::test]
     async fn preview_warns_past_the_windows_path_limit() {
         let db = in_memory_pool().await;
         seed_config(&db).await;

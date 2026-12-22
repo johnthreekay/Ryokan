@@ -19,7 +19,8 @@
 //!
 //! [`render`] can't fail for a template that passed [`validate`]; imports
 //! still fall back to the default template, so a bad row never stops an
-//! import.
+//! import. An episode file gets the default's name as well when the
+//! template's would not read back as its episode ([`episode_file`]).
 
 use std::sync::LazyLock;
 
@@ -28,6 +29,7 @@ use regex_lite::Regex;
 use crate::models::series::Series;
 use crate::services::anilist::AnimeEntry;
 use crate::services::media::{parse_episode_number, parse_episode_span, sanitize_folder_name};
+use crate::services::release_title::named_season;
 
 #[cfg(test)]
 mod tests;
@@ -696,9 +698,57 @@ pub fn season_folder(
     render_or_default(TemplateKind::SeasonFolder, template, &ctx).name
 }
 
+/// Whether the library scan reads `name` as the episodes it was rendered
+/// for. The scan knows no series, so it can take a number in the title for
+/// the episode: `R-15 - 03.mkv` reads as episode 15. A season the title
+/// itself names is the series' own.
+fn reads_back(name: &str, ctx: &NameContext) -> bool {
+    parse_episode_span(&name.to_lowercase()).is_some_and(|s| {
+        s.first == ctx.episode_number
+            && s.last.max(s.first) == ctx.episode_last.max(ctx.episode_number)
+            && s.season.is_none_or(|season| {
+                season == ctx.season_number || named_season(&ctx.series_title) == Some(season)
+            })
+    })
+}
+
+/// Titles with a number of their own, for [`misread_title`].
+const NUMBERED_TITLES: &[&str] = &[
+    "Kaiju No. 8",
+    "Mob Psycho 100",
+    "Kidou Senshi Gundam: Dai 08 MS Shoutai",
+];
+
+/// The first of a few titles with a number whose files `template` would
+/// give a name that does not read back, for the settings page to warn
+/// with. [`episode_file`] gives such a file the default name.
+pub fn misread_title(template: &str) -> Option<&'static str> {
+    NUMBERED_TITLES.iter().copied().find(|title| {
+        let ctx = NameContext {
+            series_title: title.to_string(),
+            ..sample_context()
+        };
+        !reads_back(
+            &render_or_default(TemplateKind::EpisodeFile, template, &ctx).name,
+            &ctx,
+        )
+    })
+}
+
 /// The episode file name plus the stem its `.nfo` shares.
+///
+/// [`validate`] can only try a template on sample titles. Where it gives
+/// this series' file a name the library scan reads as another episode, the
+/// default template's name is used, if that one reads right: a misread
+/// file leaves its own episode missing and stands in for another.
 pub fn episode_file(template: &str, ctx: &NameContext) -> EpisodeName {
-    let rendered = render_or_default(TemplateKind::EpisodeFile, template, ctx);
+    let mut rendered = render_or_default(TemplateKind::EpisodeFile, template, ctx);
+    if !reads_back(&rendered.name, ctx) {
+        let default = render_or_default(TemplateKind::EpisodeFile, "", ctx);
+        if reads_back(&default.name, ctx) {
+            rendered = default;
+        }
+    }
     let stem = if ctx.ext.is_empty() {
         rendered.name.clone()
     } else {

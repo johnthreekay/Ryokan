@@ -2042,7 +2042,8 @@ pub fn naming_panel(cfg: &config::Config) -> NamingPanel {
             hint,
         });
     }
-    let (path_preview, path_warning) = naming_path_preview(&cfg.media_root, &parts);
+    let (path_preview, path_warning) =
+        naming_path_preview(&cfg.media_root, &parts, &cfg.episode_file_format);
     NamingPanel {
         fields,
         tokens: naming_service::TOKEN_REFERENCE
@@ -2054,10 +2055,15 @@ pub fn naming_panel(cfg: &config::Config) -> NamingPanel {
     }
 }
 
-/// The sample's full relative path, plus a warning when it and the media
-/// root pass Windows' 260 characters. Linux allows 4096, so this only
-/// advises.
-pub(crate) fn naming_path_preview(media_root: &str, parts: &[String]) -> (String, Option<String>) {
+/// The sample's full relative path, plus what to know about the templates:
+/// a path past Windows' 260 characters with the media root (Linux allows
+/// 4096), and an episode template that can't name every series' files.
+/// Neither stops a save.
+pub(crate) fn naming_path_preview(
+    media_root: &str,
+    parts: &[String],
+    episode_template: &str,
+) -> (String, Option<String>) {
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
         return (String::new(), None);
     }
@@ -2069,13 +2075,19 @@ pub(crate) fn naming_path_preview(media_root: &str, parts: &[String]) -> (String
     } else {
         root.chars().count() + 1 + rel.chars().count()
     };
-    let warning = (full_len > naming_service::WINDOWS_MAX_PATH).then(|| {
+    let too_long = (full_len > naming_service::WINDOWS_MAX_PATH).then(|| {
         format!(
             "This sample path is {full_len} characters. Windows limits paths to {} characters unless long paths are enabled. Linux is not affected.",
             naming_service::WINDOWS_MAX_PATH
         )
     });
-    (rel, warning)
+    let misread = naming_service::misread_title(episode_template).map(|title| {
+        format!(
+            "This episode file template doesn't work for every series with a number in its name. Files of {title}, for example, get the default name instead, because Ryokan couldn't tell which episode they are."
+        )
+    });
+    let warnings: Vec<String> = [too_long, misread].into_iter().flatten().collect();
+    (rel, (!warnings.is_empty()).then(|| warnings.join(" ")))
 }
 
 /// The General save's response: the form partial for HTMX, the full page

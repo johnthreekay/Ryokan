@@ -1860,3 +1860,87 @@ async fn a_volume_packs_mini_anime_folder_never_replaces_earlier_episodes() {
         landed(&fx)
     );
 }
+
+/// A template the settings page accepts, whose names the scan reads as
+/// episode 8 for this show, and the show set up with it.
+const YEAR_TEMPLATE: &str = "{series.title} ({series.year}) {episode.number:00}{ext}";
+const TEAM_08: &str = "Kidou Senshi Gundam: Dai 08 MS Shoutai";
+
+async fn seed_team_08(hash: &str, episode: i32) -> ImportFixture {
+    use crate::services::naming::{TemplateKind, validate};
+
+    validate(TemplateKind::EpisodeFile, YEAR_TEMPLATE).expect("the template is accepted");
+    let title = format!("[New] {TEAM_08} - {episode:02} (1080p)");
+    let file = format!("{title}.mkv");
+    let fx = seed_import_fixture(hash, &title, &[episode], false, &[&file]).await;
+    sqlx::query(
+        "UPDATE series SET title = ?1, title_romaji = ?1, season_year = 1996, episodes = 12 \
+         WHERE id = ?2",
+    )
+    .bind(TEAM_08)
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE config SET episode_file_format = ? WHERE id = 1")
+        .bind(YEAR_TEMPLATE)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &[&file]);
+    fx
+}
+
+/// The series folder's files by the episode the scan reads each as.
+async fn episodes_on_disk(fx: &ImportFixture) -> Vec<(i32, String)> {
+    let root = fx.media_root.path().to_string_lossy().into_owned();
+    let mut found: Vec<(i32, String)> =
+        crate::services::media::scan_series_folder(&root, "Show Title")
+            .await
+            .into_iter()
+            .map(|f| (f.episode_number, f.filename))
+            .collect();
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn an_import_is_read_back_as_its_episode_whatever_number_the_title_has() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_team_08("team08e3", 3).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let on_disk = episodes_on_disk(&fx).await;
+    assert_eq!(on_disk.len(), 1, "{on_disk:?}");
+    assert_eq!(on_disk[0].0, 3, "{on_disk:?}");
+}
+
+/// The names the template gave this show's files before, each read as
+/// episode 8. Importing episode 8 takes none of them for an old copy.
+#[tokio::test]
+async fn an_import_keeps_other_episodes_whose_names_read_as_its_own() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_team_08("team08e8", 8).await;
+    let earlier: Vec<std::path::PathBuf> = (1..=7)
+        .map(|n| {
+            let name = format!("Kidou Senshi Gundam_ Dai 08 MS Shoutai (1996) {n:02}.mkv");
+            write_in_series(&fx, &format!("Season 01/{name}"))
+        })
+        .collect();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    for path in &earlier {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap_or_default(),
+            OLD_BODY,
+            "{}",
+            path.display()
+        );
+    }
+    let on_disk = episodes_on_disk(&fx).await;
+    assert_eq!(on_disk.len(), 8, "{on_disk:?}");
+}
