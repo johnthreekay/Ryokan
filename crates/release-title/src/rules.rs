@@ -439,8 +439,9 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         out.resolution = bare_resolution(&ctx, out.episodes.as_ref());
     }
     out.title = primary_title(&ctx);
-    out.series_title = series_title(&ctx, out.episodes.as_ref());
-    out.name_notes = name_notes(&ctx, out.group.as_deref(), out.series_title.as_deref());
+    let main = series_title(&ctx, out.episodes.as_ref());
+    out.name_notes = name_notes(&ctx, out.group.as_deref(), main.as_ref());
+    out.series_title = main.map(|zone| zone.text);
     out.anchor_words = title_words(ctx.toks, &ctx.skip, &ctx.class);
     out
 }
@@ -2371,7 +2372,7 @@ fn bare_resolution(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<u32> {
 /// (`[Airota][Yuru Camp Season 3][01]`) is read from the first bracket
 /// holding a title word, and the number it ends in stays when the episode
 /// has a bracket of its own (`[Mob Psycho 100][07]`).
-fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
+fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<TitleZone> {
     let top: Vec<usize> = (0..ctx.toks.len())
         .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
         .collect();
@@ -2387,7 +2388,7 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
     // not one (`[2019]`, `[01]`, `[1080P]`); the first with Latin letters
     // when several (`[GM-Team][国漫][Anime Title]`, `[SweetSub][冰之城墙][Koori
     // no Jouheki]`).
-    let mut titles: Vec<String> = Vec::new();
+    let mut titles: Vec<TitleZone> = Vec::new();
     for g in ctx.groups {
         let content: Vec<usize> = ctx
             .content(g)
@@ -2417,7 +2418,7 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
     }
     let latin = titles
         .iter()
-        .position(|t| t.chars().any(|c| c.is_ascii_alphabetic()));
+        .position(|t| t.text.chars().any(|c| c.is_ascii_alphabetic()));
     latin
         .or((!titles.is_empty()).then_some(0))
         .map(|at| titles.swap_remove(at))
@@ -2426,11 +2427,13 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<String> {
 /// Alternate names the title writes beside its main name, for
 /// `ParsedTitle::name_zones`: a bracket holding only title words
 /// (`Kimetsu no Yaiba (Demon Slayer) - 05`, the other title brackets of
-/// `[SweetSub][冰之城墙][Koori no Jouheki][18]`), and a ` | ` tail after
+/// `[SweetSub][冰之城墙][Koori no Jouheki][18]`), the words a name goes on
+/// with past such a bracket (`continued_name`), and a ` | ` tail after
 /// the metadata (`Show - 01 (1080p) | Alt Title`). The leading group, the
 /// group and the main name itself are never notes.
-fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&str>) -> Vec<String> {
-    let is_main = |text: &str| main.is_some_and(|m| m.eq_ignore_ascii_case(text));
+fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&TitleZone>) -> Vec<String> {
+    let main_text = main.map(|zone| zone.text.as_str());
+    let is_main = |text: &str| main_text.is_some_and(|m| m.eq_ignore_ascii_case(text));
     let is_group = |text: &str| group.is_some_and(|g| g.eq_ignore_ascii_case(text));
     let mut notes: Vec<String> = Vec::new();
     let push = |text: String, notes: &mut Vec<String>| {
@@ -2442,37 +2445,16 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&str>) -> Vec<String>
             notes.push(text);
         }
     };
-    for g in ctx.groups {
-        if g.kind == '{' {
-            continue;
-        }
-        let content = ctx.content(g);
-        let titled = content.iter().any(|&i| {
-            ctx.toks[i].is_word()
-                && ctx.class[i] == Class::Plain
-                && ctx.toks[i]
-                    .text
-                    .chars()
-                    .filter(|c| c.is_alphabetic())
-                    .count()
-                    >= 2
-                && !is_crc(&ctx.toks[i].text)
-        });
-        let plain = content.iter().all(|&i| match ctx.toks[i].kind {
-            Kind::Word => matches!(ctx.class[i], Class::Plain | Class::Of),
-            Kind::Num { .. } => true,
-            Kind::Other | Kind::Amp | Kind::Comma | Kind::Colon | Kind::LeadDash => true,
-            Kind::SegDash | Kind::Alt => true,
-            _ => false,
-        });
-        if titled && plain {
-            push(ctx.inner_text(g), &mut notes);
-        }
+    for g in ctx.groups.iter().filter(|g| holds_a_name(ctx, g)) {
+        push(ctx.inner_text(g), &mut notes);
     }
-    // A ` | ` / ` / ` tail at top level, past the main name.
     let top: Vec<usize> = (0..ctx.toks.len())
         .filter(|&i| !ctx.skip[i] && ctx.toks[i].depth == 0)
         .collect();
+    if let Some(text) = main.and_then(|zone| continued_name(ctx, &top, zone)) {
+        push(text, &mut notes);
+    }
+    // A ` | ` / ` / ` tail at top level, past the main name.
     if let Some(at) = top
         .iter()
         .rposition(|&i| ctx.toks[i].kind == Kind::Alt && ctx.toks[i].sep != Sep::None)
@@ -2490,7 +2472,8 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&str>) -> Vec<String>
             words.push(&tok.text);
         }
         let text = words.join(" ");
-        let inside_main = main.is_some_and(|m| m.to_lowercase().contains(&text.to_lowercase()));
+        let inside_main =
+            main_text.is_some_and(|m| m.to_lowercase().contains(&text.to_lowercase()));
         if words
             .iter()
             .any(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 2)
@@ -2502,11 +2485,71 @@ fn name_notes(ctx: &Ctx, group: Option<&str>, main: Option<&str>) -> Vec<String>
     notes
 }
 
+/// Whether a bracket holds title words and nothing else: an alternate name.
+fn holds_a_name(ctx: &Ctx, g: &Group) -> bool {
+    if g.kind == '{' {
+        return false;
+    }
+    let content = ctx.content(g);
+    let titled = content.iter().any(|&i| {
+        ctx.toks[i].is_word()
+            && ctx.class[i] == Class::Plain
+            && ctx.toks[i]
+                .text
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .count()
+                >= 2
+            && !is_crc(&ctx.toks[i].text)
+    });
+    titled
+        && content.iter().all(|&i| match ctx.toks[i].kind {
+            Kind::Word => matches!(ctx.class[i], Class::Plain | Class::Of),
+            Kind::Num { .. } => true,
+            Kind::Other | Kind::Amp | Kind::Comma | Kind::Colon | Kind::LeadDash => true,
+            Kind::SegDash | Kind::Alt => true,
+            _ => false,
+        })
+}
+
+/// What a name goes on with after the bracketed alternate name it stopped
+/// at: `Full Diamond & Pearl` of `Pocket Monsters (Pokemon) - Full Diamond
+/// & Pearl (Eps 1-193 + ...)`. A note and no part of the main name, since
+/// it may as well be an arc (`- Indigo League`) or the release's own words
+/// (`- Full Original Series`). Only right after the bracket and a dash, and
+/// only from a title word on: a number there is the episode (`- 0127c -`).
+fn continued_name(ctx: &Ctx, top: &[usize], main: &TitleZone) -> Option<String> {
+    let open = main.stopped_at?;
+    let Kind::Open(_) = ctx.toks[open].kind else {
+        return None;
+    };
+    let g = ctx
+        .group(ctx.toks[open].group)
+        .filter(|g| holds_a_name(ctx, g))?;
+    let past = top.iter().position(|&i| i > g.close)?;
+    let (&dash, rest) = top[past..].split_first()?;
+    let first = *rest.first()?;
+    let goes_on = ctx.toks[dash].kind == Kind::SegDash
+        && ctx.toks[first].text.starts_with(char::is_alphabetic)
+        && matches!(ctx.class[first], Class::Plain | Class::Of);
+    if !goes_on {
+        return None;
+    }
+    title_zone(ctx, rest, false).map(|zone| zone.text)
+}
+
+/// The words [`title_zone`] read, and the token it stopped at (`None` at
+/// the end of the run).
+struct TitleZone {
+    text: String,
+    stopped_at: Option<usize>,
+}
+
 /// The title words of one run of tokens (top level, or one bracket's
 /// content), up to the first token that opens the episode or the
 /// metadata. `last_number_is_name`: the episode is somewhere else, so a
 /// number ending the run is not its place.
-fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<String> {
+fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<TitleZone> {
     // A word that can follow a title number and keep the title going
     // (`Mob Psycho 100 III`, `100 Season 1`, `Kaiju No. 8 Specials`), unlike
     // metadata, a version, `Final` / `END`, or an episode mark.
@@ -2545,6 +2588,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
     // the end; a word or number clears it.
     let mut punct_from: Option<usize> = None;
     let mut inner_bracket = false;
+    let mut stopped_at: Option<usize> = None;
     for (at, &i) in run.iter().enumerate() {
         let tok = &ctx.toks[i];
         let next = run.get(at + 1).copied();
@@ -2592,6 +2636,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
             if out.is_empty() {
                 continue;
             }
+            stopped_at = Some(i);
             break;
         }
         // `U-17`, `Ranma 1/2`: a dash glued to a word and a number, or a
@@ -2629,6 +2674,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
             if out.is_empty() && metadata {
                 continue;
             }
+            stopped_at = Some(i);
             break;
         }
         let word = tok.is_word();
@@ -2732,6 +2778,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
                         && !out.is_empty()
                         && !matches!(sep, Some("-" | "/"))
                     {
+                        stopped_at = Some(i);
                         break;
                     }
                 }
@@ -2750,7 +2797,10 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Str
         .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '&' | '-' | '~'))
         .trim()
         .to_string();
-    (!out.is_empty()).then_some(out)
+    (!out.is_empty()).then_some(TitleZone {
+        text: out,
+        stopped_at,
+    })
 }
 
 fn primary_title(ctx: &Ctx) -> Option<String> {

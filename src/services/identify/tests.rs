@@ -1106,12 +1106,19 @@ fn a_note_that_finishes_an_entrys_name_names_that_entry() {
         "[Group] JoJo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) (01-24) [BD 1080p]";
     assert_rival(verdict(&g, 20474, pack), 20799, Tier::NamesFully);
 
+    // So are the words the name goes on with past a bracketed note.
+    let carried_on = "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - Battle in Egypt (Eps 1-24 + Specials)";
+    assert_rival(verdict(&g, 20474, carried_on), 20799, Tier::NamesFully);
+    assert_eq!(verdict(&g, 20799, carried_on), Verdict::Target);
+
     // A note that finishes only half the name finishes nothing, and
     // neither does one whose words are the target's own.
     for title in [
         "[Group] JoJo's Bizarre Adventure Stardust Crusaders (Egypt) - 05 [1080p]",
         "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - 05 [1080p]",
         "[Group] JoJo's Bizarre Adventure Stardust Crusaders - 05 [1080p]",
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - Full Series (Eps 1-24)",
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - 05 - Battle in Egypt [1080p]",
     ] {
         assert_eq!(verdict(&g, 20474, title), Verdict::Target, "{title}");
     }

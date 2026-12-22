@@ -193,8 +193,10 @@ pub struct NameZones {
     /// too): `86 Part 2 | 86 Eighty-Six Part 2` is two names.
     pub names: Vec<String>,
     /// Bracketed alternate names (`(Demon Slayer)`, the other title
-    /// brackets of a bracket-only title) and a ` | ` tail after the
-    /// metadata. Weaker than a name: they only break ties.
+    /// brackets of a bracket-only title), the words that go on after one
+    /// (`Show (Other Name) - Long Road`) and a ` | ` tail after the
+    /// metadata. Weaker than a name: they only break ties, or finish a
+    /// name the main one starts.
     pub notes: Vec<String>,
 }
 
@@ -1145,6 +1147,46 @@ mod tests {
         let z = zones("Show - 01 (1080p) [A1B2C3D4] | Alt Title");
         assert_eq!(z.names, ["Show"]);
         assert_eq!(z.notes, ["Alt Title"]);
+        // What the name goes on with past a bracketed alternate name.
+        for (title, name, notes) in [
+            (
+                "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB",
+                "Pocket Monsters",
+                ["Pokemon", "Full Diamond & Pearl"].as_slice(),
+            ),
+            (
+                "[Raze] Shingeki no Kyojin (Attack on Titan) - The Final Season Part 3 - Part 1 x265 10bit 1080p 143.8561fps.mkv",
+                "Shingeki no Kyojin",
+                &["Attack on Titan", "The Final Season Part 3 - Part 1"],
+            ),
+            // The episode, with its own title or not, and metadata.
+            (
+                "[Group] Show (Other Name) - 05 - Long Road [1080p]",
+                "Show",
+                &["Other Name"],
+            ),
+            (
+                "[Group] Show (Other Name) - S01E05 - Long Road [1080p]",
+                "Show",
+                &["Other Name"],
+            ),
+            (
+                "Crayon Shin-chan (クレヨンしんちゃん) - 0127c - Japanese with English subtitles [DVD][ATTKC]",
+                "Crayon Shin-chan",
+                &["クレヨンしんちゃん"],
+            ),
+            // Past an episode or a bracket of metadata it is no name.
+            (
+                "[Group] Show - 05 (Other Name) - Long Road [1080p]",
+                "Show",
+                &["Other Name"],
+            ),
+            ("[Group] Show (BD 1080p) - Long Road", "Show", &[]),
+        ] {
+            let z = zones(title);
+            assert_eq!(z.names, [name], "{title}");
+            assert_eq!(z.notes, notes, "{title}");
+        }
         // Groups, metadata and CRCs are no notes; `Ranma 1/2` is one name.
         let z = zones(
             "[Erai-raws] Ranma 1/2 (2024) 3rd Season - 04 [1080p NF WEB-DL AVC AAC][MultiSub][29B988F4]",

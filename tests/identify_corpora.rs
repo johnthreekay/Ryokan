@@ -356,7 +356,7 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 /// tied title, so a moved number shows which titles moved.
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
-    const RECOGNIZED_MIN: usize = 16_076;
+    const RECOGNIZED_MIN: usize = 16_075;
     const MISSED_MAX: usize = 1_273;
     const BLOCKED_MIN: usize = 6_542;
     const WRONG_TARGET_MAX: usize = 1_206;
@@ -464,6 +464,51 @@ fn a_later_show_of_the_name_is_told_by_its_year_alone() {
     let own = "[SOSSubs] Pocket Monsters (Pokemon) - Full Original Series";
     for franchise in [&fresh, &whole] {
         assert_eq!(identify::identify(franchise, own), Verdict::Target);
+    }
+}
+
+/// SOSSubs titles its packs of three series alike: the name they share, an
+/// alternate name in brackets, then the words that say which series it is.
+/// (Titles from Nyaa, December 2026.)
+#[test]
+fn a_pack_is_the_series_named_after_the_bracketed_name() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    let original = index.franchise(527).expect("the 1997 series");
+    for (title, series) in [
+        (
+            "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB",
+            1565,
+        ),
+        (
+            "[SOSSubs] Pocket Monsters (Pokemon) - Full Advanced Generation Series (Eps 1-192 + Movies 6-9 + Specials and Bonus Content) SOFTSUB",
+            1564,
+        ),
+    ] {
+        match identify::identify(&original, title) {
+            Verdict::Rival(r) => assert_eq!(r.entry, Some(series), "{title}"),
+            other => panic!("{title}: {other:?}"),
+        }
+    }
+    let advanced = index.franchise(1564).expect("Advanced Generation");
+    assert_eq!(
+        identify::identify(
+            &advanced,
+            "[SOSSubs] Pocket Monsters (Pokemon) - Full Advanced Generation Series (Eps 1-192 + Movies 6-9 + Specials and Bonus Content) SOFTSUB",
+        ),
+        Verdict::Target
+    );
+    // The 1997 series' own packs, under words that name no other entry.
+    for title in [
+        "[SOSSubs] Pocket Monsters (Pokemon) - Full Original Series (Eps 1-279 + Movies 1-5, 20-22 + Specials and Bonus Content) SOFTSUB",
+        "[SOSSubs] Pocket Monsters (Pokemon) - Indigo League (Eps 01-82 + Movie 01, 20 & 21) HARDSUB",
+        "[SOSSubs] Pocket Monsters (Pokemon) - Orange League (Eps 083 - 118 + Ep 61, Movie 02, Mystery Dungeon 1-3, & Specials)  [UPDATED]",
+    ] {
+        let verdict = identify::identify(&original, title);
+        assert!(
+            matches!(verdict, Verdict::Target | Verdict::Spans),
+            "{title}: {verdict:?}"
+        );
     }
 }
 

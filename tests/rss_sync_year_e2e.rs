@@ -1,6 +1,7 @@
-//! A release dated after the library series of its name had ended, through
-//! the whole RSS sync loop (`services::rss::sync_once`), with the series
-//! read out of the metadata caches as in production. The titles are real
+//! A release of another show of the library series' name (a later one, by
+//! its year, or a sequel, by the words after the name) through the whole
+//! RSS sync loop (`services::rss::sync_once`), with the series read out of
+//! the metadata caches as in production. The titles are real
 //! (Nyaa, December 2026): the 2023 Pocket Monsters series numbers its
 //! episodes into the 1997 series' 276.
 
@@ -24,6 +25,11 @@ static SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const WEEKLY: &str = "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]";
 const BATCH: &str = "[Some-Stuffs] Pocket Monsters (2023) 137-150 (1080p) [Mini-Batch]";
 const OWN: &str = "[Group] Pocket Monsters - 160 [480p]";
+/// Packs of three Pocket Monsters series, none with a year: the words after
+/// the bracketed name say which one it is.
+const DIAMOND_PEARL_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond &amp; Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB";
+const ADVANCED_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Full Advanced Generation Series (Eps 1-192 + Movies 6-9 + Specials and Bonus Content) SOFTSUB";
+const OWN_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Indigo League (Eps 01-82 + Movie 01, 20 &amp; 21) HARDSUB";
 /// The 2026 Keroro remake's episode 11 as groups title it, with its year
 /// and without.
 const REMAKE_DATED: &str = "[SubsPlease] Keroro Gunsou (2026) - 11 (1080p) [C54BEC78].mkv";
@@ -278,6 +284,103 @@ async fn relate_remake(
     .execute(db)
     .await
     .unwrap();
+}
+
+/// The 1997 series' sequels in the relation cache, as the walk an add
+/// starts leaves them.
+async fn relate_sequels(db: &sqlx::SqlitePool) {
+    for (from, to, romaji, english, episodes, year) in [
+        (
+            527,
+            1564,
+            "Pocket Monsters Advanced Generation",
+            "Pokémon: Advanced",
+            192,
+            2002,
+        ),
+        (
+            1564,
+            1565,
+            "Pocket Monsters Diamond & Pearl",
+            "Pokémon the Series: Diamond and Pearl",
+            191,
+            2006,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO provider_relations_cache (provider_id, related_provider_id,              relation_type, title_romaji, title_english, format, status, episodes, season_year,              media_type) VALUES (?, ?, 'SEQUEL', ?, ?, 'TV', 'FINISHED', ?, ?, 'ANIME')",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(romaji)
+        .bind(english)
+        .bind(episodes)
+        .bind(year)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_series_with_no_files_takes_no_pack_named_after_its_sequel() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let original = seed_cached(&db, 527, ("Pocket Monsters", "Pokémon"), 276, (1997, 2002)).await;
+    relate_sequels(&db).await;
+
+    let (summary, hashes, decisions) =
+        sync(&db, &[DIAMOND_PEARL_PACK, ADVANCED_PACK, OWN_PACK]).await;
+
+    assert_eq!(hashes, [hash(3)], "{summary:?}\n{decisions:#?}");
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].series_id, original);
+    let mut episodes = pending[0].episode_numbers.clone();
+    episodes.sort_unstable();
+    assert_eq!(episodes, (1..=82).collect::<Vec<i32>>());
+    for (title, sequel) in [
+        (DIAMOND_PEARL_PACK, "Pocket Monsters Diamond & Pearl"),
+        (ADVANCED_PACK, "Pocket Monsters Advanced Generation"),
+    ] {
+        let title = title.replace("&amp;", "&");
+        let decision = decisions
+            .iter()
+            .find(|d| d.title == title)
+            .unwrap_or_else(|| panic!("no decision for {title}: {decisions:#?}"));
+        assert_eq!(decision.decision, "rejected");
+        assert!(
+            decision
+                .reason
+                .starts_with(&format!("Looks like {sequel} (names_fully: ")),
+            "{}",
+            decision.reason
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pack_named_after_a_sequel_in_the_library_is_not_the_originals() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    seed_cached(&db, 527, ("Pocket Monsters", "Pokémon"), 276, (1997, 2002)).await;
+    let sequel = seed_cached(
+        &db,
+        1564,
+        ("Pocket Monsters Advanced Generation", "Pokémon: Advanced"),
+        192,
+        (2002, 2006),
+    )
+    .await;
+    relate_sequels(&db).await;
+
+    let (summary, _, decisions) = sync(&db, &[ADVANCED_PACK]).await;
+
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    assert!(
+        pending.iter().all(|grab| grab.series_id == sequel),
+        "{summary:?}\n{decisions:#?}"
+    );
 }
 
 #[tokio::test]
