@@ -927,7 +927,10 @@ pub async fn match_groups(
                     return (i, size, searched);
                 }
                 search_and_rank(&mut g, true).await;
-                for mut g in split_off_numbered_names(g) {
+                for mut g in split_off_marked_names(g)
+                    .into_iter()
+                    .flat_map(split_off_numbered_names)
+                {
                     reread_with_pick(&mut g).await;
                     searched.push(g);
                 }
@@ -964,6 +967,106 @@ pub async fn match_groups(
     }
     finished.sort_by_key(|(i, _)| *i);
     *groups = finished.into_iter().flat_map(|(_, gs)| gs).collect();
+}
+
+/// Give the files that name another candidate by a number behind a `#` a
+/// group of their own, matched to it. `release_title` ends a title there,
+/// since the number mostly is the episode's, so `Marginal #4 - 05` is searched
+/// as "Marginal", and another show can come first.
+///
+/// The number is the name's where a candidate is called so and the path has
+/// that name in full (`MARGINAL #4 the Animation - S01E04`). A name that ends
+/// in the number, or that the path has less of, needs a file with another
+/// number for its episode, and no file with another one behind the `#`:
+/// `Show #12 - S01E12` is an episode, whatever a film is called. A special
+/// goes along, and its own number says nothing.
+fn split_off_marked_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
+    let (Some(pick), None) = (g.pick, g.season) else {
+        return vec![g];
+    };
+    let title = g.parsed_title.clone();
+    let number_in = |f: &CandidateFile| {
+        parse::number_after_title(&f.file_name, &title).map(|own| own.number.to_string())
+    };
+    let other_number = |f: &CandidateFile| {
+        if f.special || f.special_by_place {
+            return None;
+        }
+        let own = parse::number_after_title(&f.file_name, &title)?;
+        let span = media::parse_episode_span(&own.cut_out().to_lowercase())?;
+        (own.number.parse() != Ok(span.first)).then_some(span.first)
+    };
+    let mut numbers: Vec<String> = g.files.iter().filter_map(number_in).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if numbers.is_empty() {
+        return vec![g];
+    }
+
+    let only_one = numbers.len() == 1;
+    let mut named = Vec::new();
+    for number in numbers {
+        let bare = format!("{title} #{number}");
+        let (files, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut g.files)
+            .into_iter()
+            .partition(|f| number_in(f).as_ref() == Some(&number));
+        let is_in_a_path = |name: &str| {
+            let name = format!(" {} ", matching::normalize_title(name));
+            files
+                .iter()
+                .any(|f| format!(" {} ", matching::normalize_title(&f.rel_path)).contains(&name))
+        };
+        let is_no_episode = |entry: &AnimeEntry| {
+            only_one
+                && files
+                    .iter()
+                    .filter_map(other_number)
+                    .any(|n| entry.episodes.is_none_or(|count| n <= count))
+        };
+        let called: Vec<(usize, &str)> = g
+            .candidates
+            .iter()
+            .enumerate()
+            .flat_map(|(at, entry)| matching::title_slots(entry).map(move |name| (at, name)))
+            .filter(|(_, name)| {
+                parse::number_after_title(name, &title).is_some_and(|own| own.number == number)
+            })
+            .collect();
+        let found = called
+            .iter()
+            .find(|(_, name)| !matching::same_name(name, &bare) && is_in_a_path(name))
+            .map(|(at, name)| (*at, name.to_string()))
+            .or_else(|| {
+                let (at, _) = called
+                    .iter()
+                    .find(|(at, _)| is_no_episode(&g.candidates[*at]))?;
+                Some((*at, bare))
+            })
+            .filter(|(at, _)| *at != pick);
+        g.files = rest;
+        match found {
+            Some((at, name)) => named.push((at, name, files)),
+            None => g.files.extend(files),
+        }
+    }
+
+    let mut out: Vec<SeriesGroup> = named
+        .into_iter()
+        .map(|(at, name, files)| SeriesGroup {
+            key: matching::group_key(&name, None),
+            query: name.clone(),
+            parsed_title: name,
+            files,
+            pick: Some(at),
+            low_confidence: false,
+            ..g.clone()
+        })
+        .collect();
+    if !g.files.is_empty() {
+        out.insert(0, g);
+    }
+    out.iter_mut().for_each(settle_files);
+    out
 }
 
 /// Give each file whose bare number ends another candidate's name a group of
@@ -1156,13 +1259,23 @@ fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
 /// parse step's number. Whether a file in a specials folder is a special
 /// depends on the pick too.
 async fn reread_with_pick(g: &mut SeriesGroup) {
-    let anchors = g.picked().map(entry_anchors);
+    let entry = g.picked().cloned();
+    let anchors = entry.as_ref().map(entry_anchors);
     for f in &mut g.files {
         let Some(plain) = media::parse_file_path(&f.rel_path) else {
             continue;
         };
+        // `Marginal#4 - 07 Title` reads as episode 4.
+        let without_its_number = entry
+            .iter()
+            .flat_map(matching::title_slots)
+            .find_map(|name| parse::without_number_of(&f.file_name, name))
+            .map(|name| Path::new(&f.rel_path).with_file_name(name));
+        let rel_path = without_its_number
+            .as_deref()
+            .map_or(f.rel_path.as_str().into(), Path::to_string_lossy);
         let read = match &anchors {
-            Some(anchors) => media::parse_file_path_for(&f.rel_path, anchors).filter(|_| {
+            Some(anchors) => media::parse_file_path_for(&rel_path, anchors).filter(|_| {
                 release_title::parse(&f.file_name).extra_number(anchors) != ExtraNumber::Certain
             }),
             None => Some(plain),
@@ -2016,6 +2129,175 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert!(groups[0].low_confidence);
         assert!(!groups[0].files[0].selected);
+    }
+
+    /// The entry id, title and episodes of each card, from the candidates as
+    /// AniList orders them.
+    async fn cards(
+        paths: &[&str],
+        candidates: &[AnimeEntry],
+    ) -> Vec<(i64, String, Vec<Option<i32>>)> {
+        let mut groups = split_off_marked_names(scanned_group(paths, candidates.to_vec()));
+        let mut out = Vec::new();
+        for g in &mut groups {
+            reread_with_pick(g).await;
+            assert!(!g.low_confidence, "{paths:?}");
+            let numbers = g.files.iter().map(|f| f.episode).collect();
+            out.push((g.picked().unwrap().id, g.parsed_title.clone(), numbers));
+        }
+        out
+    }
+
+    fn entry(id: i64, romaji: &str, english: &str, episodes: i32) -> AnimeEntry {
+        let mut entry = tv(id, romaji);
+        entry.title_english = english.into();
+        entry.episodes = Some(episodes);
+        if episodes == 1 {
+            entry.format = "MOVIE".into();
+        }
+        entry
+    }
+
+    #[tokio::test]
+    async fn a_number_behind_a_mark_is_the_name_of_the_candidate_that_has_it() {
+        let marginal = [
+            entry(
+                1912,
+                "Marginal Prince: Gekkeiju no Ouji-tachi",
+                "Marginal Prince",
+                13,
+            ),
+            entry(156854, "THE MARGINAL SERVICE", "THE MARGINAL SERVICE", 12),
+            entry(
+                21645,
+                "MARGINAL#4: KISS kara Tsukuru Big Bang",
+                "MARGINAL #4 the Animation",
+                12,
+            ),
+        ];
+        for (paths, title, episodes) in [
+            (
+                &["MARGINAL #4 the Animation/Season 01/MARGINAL #4 the Animation - S01E04.mkv"][..],
+                "MARGINAL #4 the Animation",
+                &[4][..],
+            ),
+            (
+                &["MARGINAL#4: KISS kara Tsukuru Big Bang - S01E05 - Title.mkv"],
+                "MARGINAL#4: KISS kara Tsukuru Big Bang",
+                &[5],
+            ),
+            (
+                &["Marginal #4 - Kiss kara Tsukuru Big Bang - 05.mkv"],
+                "MARGINAL#4: KISS kara Tsukuru Big Bang",
+                &[5],
+            ),
+            (&["Marginal#4 - 07 Title.mkv"], "Marginal #4", &[7]),
+            // Its specials are the show's too.
+            (
+                &[
+                    "MARGINAL #4 the Animation/Season 01/MARGINAL #4 the Animation - S01E01.mkv",
+                    "MARGINAL #4 the Animation/Season 00/MARGINAL #4 the Animation - S00E01.mkv",
+                    "MARGINAL #4 the Animation/Specials/MARGINAL #4 the Animation - OVA 01.mkv",
+                ],
+                "MARGINAL #4 the Animation",
+                &[1, 1, 1],
+            ),
+            // The episode 4 goes with the others.
+            (
+                &[
+                    "Marginal #4/Marginal #4 - 03 Title.mkv",
+                    "Marginal #4/Marginal #4 - 04 Title.mkv",
+                    "Marginal #4/Marginal #4 - 12 Title.mkv",
+                ],
+                "Marginal #4",
+                &[3, 4, 12],
+            ),
+        ] {
+            let episodes = episodes.iter().map(|n| Some(*n)).collect();
+            assert_eq!(
+                cards(paths, &marginal).await,
+                [(21645, title.to_string(), episodes)],
+                "{paths:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn films_told_apart_by_a_number_behind_a_mark_get_their_own_cards() {
+        // As AniList answers "Persona 3 the Movie".
+        let films = [
+            entry(20737, "PERSONA 3 THE MOVIE: #3 Falling Down", "", 1),
+            entry(14407, "PERSONA 3 THE MOVIE: #1 Spring of Birth", "", 1),
+            entry(21248, "PERSONA 3 THE MOVIE: #4 Winter of Rebirth", "", 1),
+        ];
+        let paths = [
+            "[Commie] Persona 3 the Movie #4 - Winter of Rebirth [BD 720p AAC] [CE7F9D9E].mkv",
+            "[jhuebert95] Persona 3 The Movie #1 - Spring of Birth [BD 1080p][Hi10][7ABBE720].mkv",
+        ];
+        assert_eq!(
+            cards(&paths, &films).await,
+            [
+                (
+                    14407,
+                    "PERSONA 3 THE MOVIE: #1 Spring of Birth".to_string(),
+                    vec![None]
+                ),
+                (
+                    21248,
+                    "PERSONA 3 THE MOVIE: #4 Winter of Rebirth".to_string(),
+                    vec![None]
+                ),
+            ]
+        );
+
+        // Ryokan's own library names the film's file `S01E01`.
+        let space = [
+            entry(12431, "Uchuu Kyoudai", "Space Brothers", 99),
+            entry(20559, "Uchuu Kyoudai #0", "Space Brothers #0", 1),
+        ];
+        let paths = [
+            "Uchuu Kyoudai/Season 01/Uchuu Kyoudai - S01E01.mkv",
+            "Uchuu Kyoudai #0/Season 01/Uchuu Kyoudai #0 - S01E01.mkv",
+        ];
+        assert_eq!(
+            cards(&paths, &space).await,
+            [
+                (12431, "Uchuu Kyoudai".to_string(), vec![Some(1)]),
+                (20559, "Uchuu Kyoudai #0".to_string(), vec![Some(1)]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_number_behind_a_mark_that_counts_episodes_names_no_other_entry() {
+        let show = [
+            entry(1, "Show", "", 24),
+            entry(2, "Show #12", "", 1),
+            entry(3, "Show #5: The Road", "", 1),
+        ];
+        for (path, episode) in [
+            ("Show #12 [1080p].mkv", 12),
+            ("Show/Show #12 - S01E12 - The Road.mkv", 12),
+            // Past what the entry has.
+            ("Show #12 - S01E11.mkv", 11),
+            ("Show #12 - 7 Title.mkv", 12),
+            ("Show #12 - S02E12.mkv", 12),
+            ("Show #012 - S01E01.mkv", 1),
+            ("Show #5 - S01E05 - Title.mkv", 5),
+            ("Show #7 - S01E03.mkv", 3),
+        ] {
+            assert_eq!(
+                cards(&[path], &show).await,
+                [(1, "Show".to_string(), vec![Some(episode)])],
+                "{path}"
+            );
+        }
+        // The files count on behind the mark.
+        let paths = ["Show #12 - S01E01.mkv", "Show #13 - S01E02.mkv"];
+        assert_eq!(
+            cards(&paths, &show).await,
+            [(1, "Show".to_string(), vec![Some(1), Some(2)])]
+        );
     }
 
     #[test]

@@ -4193,3 +4193,28 @@ async fn a_show_with_a_number_sign_in_its_name_is_matched_by_all_of_it() {
     assert_eq!(unticked(&[from_a_disc, from_tv]).await, 0);
     stop_franchises().await;
 }
+
+/// The same show where the search only gets "Marginal", because a space or a
+/// colon stands beside the number. Each file on its own.
+#[tokio::test]
+async fn a_number_sign_apart_from_the_name_is_still_the_shows() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    for (path, episode) in [
+        (
+            "MARGINAL #4 the Animation/Season 01/MARGINAL #4 the Animation - S01E04.mkv",
+            4,
+        ),
+        (
+            "MARGINAL#4: KISS kara Tsukuru Big Bang/MARGINAL#4: KISS kara Tsukuru Big Bang - S01E05.mkv",
+            5,
+        ),
+        ("Marginal #4 - Kiss kara Tsukuru Big Bang - 05.mkv", 5),
+        ("Marginal#4 - 07 Title.mkv", 7),
+    ] {
+        assert_proposed(&[(path, 21645, episode)]).await;
+        assert_eq!(unticked(&[path]).await, 0, "{path}");
+    }
+    stop_franchises().await;
+}

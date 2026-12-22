@@ -734,6 +734,56 @@ fn is_title(head: &str, title: &str) -> bool {
     show_name(&head) == show_name(title)
 }
 
+/// A number behind a `#` right after a show's name. It is the episode's
+/// (`Show #5`) or the name's own (`Marginal #4 - 05`).
+pub struct MarkedNumber<'a> {
+    before: &'a str,
+    /// `4`, or the `0.8` of `BURN THE WITCH #0.8`.
+    pub number: &'a str,
+    pub after: &'a str,
+}
+
+impl MarkedNumber<'_> {
+    /// The text it stands in, without it.
+    pub fn cut_out(&self) -> String {
+        format!("{}{}", self.before.trim_end_matches([' ', '_']), self.after)
+    }
+}
+
+static RE_UNPADDED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:0|[1-9]\d*)(?:\.\d+)?").expect("RE_UNPADDED compiles"));
+
+/// The one `name` has right after `title`. Not a padded `#05` or a range
+/// (`#1-12`): those count episodes.
+pub fn number_after_title<'a>(name: &'a str, title: &str) -> Option<MarkedNumber<'a>> {
+    let wanted = normalize_title(title);
+    let (before, behind) = name
+        .match_indices('#')
+        .map(|(at, mark)| (&name[..at], &name[at + mark.len()..]))
+        .find(|(before, _)| normalize_title(&clean_folder_name(before)) == wanted)?;
+    let number = RE_UNPADDED.find(behind)?.as_str();
+    let after = &behind[number.len()..];
+    let mut next = after.chars();
+    let ends = match next.next() {
+        None | Some(' ' | '_') => true,
+        Some(c) => !c.is_alphanumeric() && !next.next().is_some_and(|c| c.is_ascii_digit()),
+    };
+    (ends && !wanted.is_empty()).then_some(MarkedNumber {
+        before,
+        number,
+        after,
+    })
+}
+
+/// `file_name` without the number that the show's name `name` has behind a `#`
+/// (`MARGINAL#4: KISS`), when the file has the same one there.
+pub fn without_number_of(file_name: &str, name: &str) -> Option<String> {
+    let (title, _) = name.split_once('#')?;
+    let own = number_after_title(name, title)?;
+    let there = number_after_title(file_name, title)?;
+    (there.number == own.number).then(|| there.cut_out())
+}
+
 /// `title` with the number `name` glues to it (`Marginal#4 - Kiss - 05`), at
 /// which the release-title reading ends a title. Only where `claim` found the
 /// episode elsewhere, since `Show#5` is episode 5. So is a padded `#05`.
@@ -741,19 +791,14 @@ fn with_own_number(name: &str, title: String, claim: Option<&EpisodeClaim>) -> S
     if claim.is_none_or(|c| c.rule == ClaimRule::EpisodeWord) {
         return title;
     }
-    let name = name.replace('_', " ");
-    let numbered = format!("{}#", title.trim_end_matches('#'));
-    let own = name.match_indices(&numbered).find_map(|(at, _)| {
-        let after = &name[at + numbered.len()..];
-        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let (number, rest) = after.split_at(digits);
-        let whole = !name[..at].ends_with(char::is_alphanumeric)
-            && rest.chars().next().is_none_or(char::is_whitespace);
-        (whole && !number.is_empty() && !number.starts_with('0')).then_some(number)
-    });
-    match own {
-        Some(number) => format!("{numbered}{number}"),
-        None => title,
+    match number_after_title(name, &title) {
+        Some(own)
+            if own.before.replace('_', " ").ends_with(&title)
+                && (own.after.is_empty() || own.after.starts_with([' ', '_'])) =>
+        {
+            format!("{title}#{}", own.number)
+        }
+        _ => title,
     }
 }
 
@@ -1012,6 +1057,45 @@ mod tests {
             assert_eq!(parsed.title.as_deref(), Some(title), "{name}");
             assert_eq!(parsed.season.unwrap_or(1), 1, "{name}");
             assert_eq!(parsed.episode, Some(episode), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_number_after_the_title_is_found_however_it_stands_there() {
+        for (name, title, number, without) in [
+            ("Marginal#4 - 07", "Marginal", "4", "Marginal - 07"),
+            (
+                "[G]_Marginal_#4_-_05.mkv",
+                "Marginal",
+                "4",
+                "[G]_Marginal_-_05.mkv",
+            ),
+            (
+                "PERSONA 3 THE MOVIE: #3 Falling Down",
+                "Persona 3 the Movie",
+                "3",
+                "PERSONA 3 THE MOVIE: Falling Down",
+            ),
+            ("MARGINAL#4: KISS", "Marginal", "4", "MARGINAL: KISS"),
+            (
+                "BURN THE WITCH #0.8 - S01E01.mkv",
+                "Burn the Witch",
+                "0.8",
+                "BURN THE WITCH - S01E01.mkv",
+            ),
+        ] {
+            let found = number_after_title(name, title).unwrap();
+            assert_eq!((found.number, found.cut_out().as_str()), (number, without));
+        }
+        for (name, title) in [
+            ("Show #05 - S01E05.mkv", "Show"),
+            ("Show #1-12.mkv", "Show"),
+            ("Show #4th - 05.mkv", "Show"),
+            ("Show - S02E01 - Soul Series #1.mkv", "Show"),
+            ("#4 - 05.mkv", ""),
+            ("SHOW BY ROCK!!# S01E01.mkv", "SHOW BY ROCK!!"),
+        ] {
+            assert!(number_after_title(name, title).is_none(), "{name}");
         }
     }
 
