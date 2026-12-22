@@ -15,13 +15,14 @@
             {% if summary.needs_attention > 0 %}<span class="import-count import-count-attention"><strong>{{ summary.needs_attention }}</strong> to check</span>{% endif %}
             {% if summary.replace > 0 %}<span class="import-count import-count-merge"><strong>{{ summary.replace }}</strong> upgrade{% if summary.replace != 1 %}s{% endif %}</span>{% endif %}
         </span>
-        {% if stats.skipped_symlinks > 0 || stats.skipped_hidden > 0 || stats.skipped_excluded > 0 || stats.skipped_samples > 0 || stats.errors > 0 || stats.truncated %}
+        {% if stats.skipped_symlinks > 0 || stats.skipped_hidden > 0 || stats.skipped_excluded > 0 || stats.skipped_samples > 0 || stats.skipped_not_utf8 > 0 || stats.errors > 0 || stats.truncated %}
         <span class="import-summary-line form-hint">
             Not scanned:
             {% if stats.skipped_symlinks > 0 %}{{ stats.skipped_symlinks }} symlink{% if stats.skipped_symlinks != 1 %}s{% endif %}.{% endif %}
             {% if stats.skipped_hidden > 0 %}{{ stats.skipped_hidden }} hidden.{% endif %}
             {% if stats.skipped_excluded > 0 %}{{ stats.skipped_excluded }} inside Ryokan's own folders.{% endif %}
             {% if stats.skipped_samples > 0 %}{{ stats.skipped_samples }} sample{% if stats.skipped_samples != 1 %}s{% endif %}.{% endif %}
+            {% if stats.skipped_not_utf8 > 0 %}{{ stats.skipped_not_utf8 }} with a name that is not valid UTF-8. System → Logs has the names. Rename those files and scan again.{% endif %}
             {% if stats.errors > 0 %}{{ stats.errors }} unreadable.{% endif %}
             {% if stats.truncated %}The scan stopped at the file limit; import in smaller batches.{% endif %}
         </span>

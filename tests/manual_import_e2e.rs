@@ -2409,6 +2409,46 @@ mod imports {
         stop_franchises().await;
     }
 
+    const SKYANIME: &str = "kaguya-sama.love.is.war.s02e03.1080p.web.h264-skyanime.mkv";
+
+    /// A name in Shift-JIS, as an old archive leaves it, can't be kept in
+    /// the library. The video stays where it is, and the log names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_that_is_not_utf8_is_left_out_and_logged() {
+        use std::os::unix::ffi::OsStrExt;
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let old = b"kaguya-sama.love.is.war.s02e04.\x82\xa9\x82\xae\x82\xe2.1080p.web.mkv";
+        let old = l.src.join(std::ffi::OsStr::from_bytes(old));
+        std::fs::write(&old, "an old name").unwrap();
+        put(&l.src.join(SKYANIME));
+
+        let id = scan(&l, ImportMode::Move).await;
+        let report = confirm(&l, id).await;
+
+        assert_eq!(report.files_written, 1, "{:?}", report.groups);
+        assert_eq!(videos(&l.media), [SKYANIME]);
+        let without_a_type: Vec<_> = walkdir::WalkDir::new(&l.media)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file() && e.path().extension().is_none())
+            .map(|e| e.into_path())
+            .collect();
+        assert_eq!(without_a_type, Vec::<PathBuf>::new());
+        assert!(old.exists(), "left where it is");
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM logs WHERE level = 'warn' AND message LIKE '%not valid UTF-8'",
+        )
+        .fetch_one(&l.state.db)
+        .await
+        .unwrap();
+        assert!(detail.contains("s02e04"), "{detail}");
+        stop_franchises().await;
+    }
+
     /// One episode twice, under the show's English and Japanese names, moved
     /// in: the better copy is imported and the other stays where it was.
     #[tokio::test]

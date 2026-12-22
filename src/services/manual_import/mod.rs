@@ -397,6 +397,28 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
     let walked = walk::walk(opts).await?;
     let stats = walked.stats.clone();
     let walked_root = walked.root.clone();
+    if !walked.not_utf8.is_empty() {
+        let names: Vec<String> = walked
+            .not_utf8
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        logger::warn(
+            &state.db,
+            LogCategory::Library,
+            &format!(
+                "Library Import left out {} file{} whose name is not valid UTF-8",
+                stats.skipped_not_utf8,
+                if stats.skipped_not_utf8 == 1 { "" } else { "s" },
+            ),
+            &format!(
+                "root={}; rename them and scan again: {}",
+                walked_root.display(),
+                names.join(", ")
+            ),
+        )
+        .await;
+    }
     progress::emit(
         "walk",
         "info",
