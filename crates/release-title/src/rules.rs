@@ -591,7 +591,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
     // `Episode 23 - The Origin of Blind Obedience - 2`: past an episode mark
     // a dash's number is the episode title's, unless it is written like an
     // episode.
-    let mut by_dash = dash_claim(&ctx);
+    let mut by_dash = dash_claim(&ctx, false);
     let dash_number = by_dash.as_ref().map(|(_, k)| *k);
     let mut past_mark = None;
     let mut marks = Vec::new();
@@ -618,10 +618,10 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         .as_ref()
         .is_some_and(|c| matches!(c.rule, ClaimRule::EpisodePrefix | ClaimRule::EpisodeWord));
     out.dash_past_mark = past_mark.filter(|_| marked).map(|(claim, _)| claim);
-    let claimed = out
-        .episodes
-        .as_ref()
-        .and_then(|claim| claimed_number(&ctx, claim, dash_number));
+    let claimed = out.episodes.as_ref().and_then(|claim| {
+        let by_dash = dash_number.or_else(|| dash_claim(&ctx, true).map(|(_, k)| k));
+        claimed_number(&ctx, claim, by_dash)
+    });
     if let (Some(claim), Some(k)) = (&out.episodes, claimed) {
         out.earlier_numbers = numbers_before(&ctx, k, claim);
     }
@@ -1166,6 +1166,7 @@ fn episode_claim(ctx: &Ctx, by_dash: Option<EpisodeClaim>) -> Option<EpisodeClai
         .or_else(|| bracket_claim(ctx))
         .or_else(|| bare_range_claim(ctx))
         .or_else(|| marker_number_claim(ctx))
+        .or_else(|| dash_claim(ctx, true).map(|(claim, _)| claim))
 }
 
 /// Whether a tag's episode run (`S01E05-06`, `S01E01E02E03`, a glued
@@ -1237,12 +1238,16 @@ fn tag_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
     None
 }
 
-/// The dash's episode and the token its number is.
-fn dash_claim(ctx: &Ctx) -> Option<(EpisodeClaim, usize)> {
+/// The number after a ` - `, or (`glued`) after the hyphen of
+/// `Series_Title-01`, and its token. A glued one is the episode only when
+/// nothing else in the title is: `ep08 PG-13` is 8, `1080p CRF-16` names
+/// none.
+fn dash_claim(ctx: &Ctx, glued: bool) -> Option<(EpisodeClaim, usize)> {
     for d in 0..ctx.toks.len() {
         // `Hunter X hunter 1999 -02- Encounter`: a number between two glued
         // dashes is the dash's episode.
-        if !ctx.skip[d]
+        if !glued
+            && !ctx.skip[d]
             && ctx.toks[d].kind == Kind::LeadDash
             && ctx.toks[d].depth == 0
             && let Some(k) = ctx.next(d)
@@ -1262,6 +1267,12 @@ fn dash_claim(ctx: &Ctx) -> Option<(EpisodeClaim, usize)> {
             continue;
         }
         let Some(k) = ctx.next(d) else { continue };
+        let word_before = ctx.toks[d].sep == Sep::None
+            && ctx.toks[k].sep == Sep::None
+            && ctx.prev(d).is_some_and(|p| ctx.toks[p].is_word());
+        if word_before != glued || glued && ctx.prev(d).is_some_and(|p| ctx.class[p].is_meta()) {
+            continue;
+        }
         // `Epi 1 - 4`, `OVA 01 - 04`: the right end of a marked range, not a
         // dash episode.
         if let Some(p) = ctx.prev(d)

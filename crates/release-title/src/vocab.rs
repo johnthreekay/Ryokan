@@ -46,7 +46,7 @@ pub(super) enum Class {
     EpisodeWord,
     /// `2nd`, `3rd`, `4th`, `2a`, `1ª`.
     Ordinal(u32),
-    /// `S2`, `S01`.
+    /// `S2`, `S01`, `S-01`.
     SeasonShort(u32),
     /// `S01-S04`, `S01-04`.
     SeasonRange(u32, u32),
@@ -126,6 +126,7 @@ const META: &[&str] = &[
     "12-bit",
     "10-bits",
     "veryslow",
+    "crf",
     "crf16",
     "custom",
     "vfr",
@@ -694,6 +695,14 @@ pub(super) fn classify(tok: &Tok) -> Class {
     }
     if let Some(rest) = lower.strip_prefix('s') {
         if let Some(n) = digits(rest).filter(|n| rest.len() <= 2 || (1900..=2100).contains(n)) {
+            return Class::SeasonShort(n);
+        }
+        // `S-01`: the season, not a title ending in `S` and its episode.
+        if let Some(n) = rest
+            .strip_prefix('-')
+            .filter(|n| n.len() <= 2)
+            .and_then(digits)
+        {
             return Class::SeasonShort(n);
         }
         // `S01-S04`, `S01-04`, `S1-S2-S3-S4`.

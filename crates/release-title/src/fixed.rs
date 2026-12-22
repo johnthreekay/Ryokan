@@ -779,3 +779,50 @@ fn a_special_range_across_a_spaced_dash_is_no_episode() {
         );
     }
 }
+
+/// A letter, a hyphen and a number is the show's name (`R-15`), `S-01` its
+/// season and `CRF-16` metadata, never an episode. A longer word glued to
+/// its number still is one, when nothing else in the title is.
+#[test]
+fn a_hyphen_number_in_a_word_is_no_episode() {
+    let file =
+        |name: &str| super::file_mode::parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+    for (title, episode) in [
+        ("[Doki] R-15 - 07 (1280x720 Hi10P BD AAC) [B1ABCC5D].mkv", 7),
+        ("[INDEX] Aika R-16 - 01 [81B93FC2].mkv", 1),
+        (
+            "[JIGGYSUBS] Lupin III - Part 6 - ep08  PG-13 subs the way they were meant to be",
+            8,
+        ),
+        ("Series_Title-05_[720p].mkv", 5),
+        ("Series_D-05.mkv", 5),
+        ("Series Title Episode-05.mkv", 5),
+    ] {
+        assert_eq!(episodes(title), [episode], "{title}");
+        assert_eq!(file(title), Some(episode), "{title}");
+    }
+    for (title, season, batch) in [
+        (
+            "[Yousei-raws] R-15 [BDrip 1920x1080 x264 FLAC]",
+            None,
+            false,
+        ),
+        (
+            "[sandoe41] Easygoing Territory Defense S-01 (BDRip 1080p x265 10bit-HEVC FLAC)",
+            Some(1),
+            true,
+        ),
+        (
+            "My.Hero.Academia.S04.P2.CRF-16.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+            Some(4),
+            true,
+        ),
+    ] {
+        let parsed = parse(title);
+        assert!(episodes(title).is_empty(), "{title}");
+        assert_eq!(parsed.ambiguous_number, None, "{title}");
+        assert_eq!(parsed.season_hint(), season, "{title}");
+        assert_eq!(parsed.is_batch(), batch, "{title}");
+        assert_eq!(file(title), None, "{title}");
+    }
+}

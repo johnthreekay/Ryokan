@@ -46,6 +46,7 @@ The episode claim is the first of these that matches (doc comment at the top of 
 6. A bracketed number or range (`[03]`, `[08v2]`, `(01-12)`).
 7. A bare range in the title text (`01-25`, `1100-1104`).
 8. A season marker then a bare number (`S2 05`, `2nd Season 05`, `II 05`).
+9. A number glued to a word by its hyphen (`Series_Title-05`), when that word is no metadata. Last, since any other mark is surer: `ep08 PG-13` is 8.
 
 Moving a rule earlier changes what wins on every title both rules match; run the corpora before and after.
 
@@ -54,6 +55,7 @@ Moving a rule earlier changes what wins on every title both rules match; run the
 - A spaced range pairs equal widths, so a title's own number before ` - NN` is never a range start (`Chihayafuru 2 - 05`, `Season 2 - 05`); a zero-padded left number is accepted (`01 - 119`).
 - Ranges ascend; `MAX_EXPANDED_RANGE` (200) caps expansion, not batch-ness.
 - Years are never episodes; `[1983-1984]` with no claim is a whole-run pack (`year_range`). `year` is the first one anywhere; `name_year` is only the one written beside the name (`Show (2023) - 05`, `Show S01 [2024]`), never one in the metadata (`[BD 2019]`) or a date, since `identify` turns a release away on it alone. A lone year behind a film listed after the seasons (`S01-S04 + Film 2025`) stays `name_year`, marked by `name_year_after_film`: it may be the film's or the show's, and only the franchise can say. A span's end is `name_year_end`: `(1998-2013)` holds the 2011 series.
+- A lone letter keeps its hyphen and number: `R-15`, `AIKa R-16` and `M-66` are names, `S-01` / `S-1` the season. A padded number after any other letter is an episode (`Initial_D-05`); an unpadded one is missed (`Initial_D-15`) rather than read out of a name. `CRF-16` is metadata.
 - `1080` / `720` after a dash are episodes (One Piece); a resolution needs `p`, `i`, `WxH` (a trailing `p` is fine), `4K` / `UHD` / `FHD`, or sits beside metadata (`bare_resolution`).
 - A bit depth in two words (`BDRip.10.bits.DD`, `[HEVC 10 bit]`) is joined into one (`normalize::join_bit_depth`, which `file_mode`'s residual shapes read through too), so its number is no episode. Words that go on as a title keep the number (`- 10 Bit by Bit`), unless metadata comes right before it.
 - `07.5` is a half episode, never episode 7, except after an episode already claimed: then a decimal is the episode title's or the metadata's (`- S01E24 - 2.5 Dimensional Ririsa`, `- S00E17 - ... Episode 10.5`, `- 23 [1080p VMAF-93.5]`; a dash number that is the name's, `Fairy Tail - 100 Years Quest - 13.5`, claims nothing). A tag, a lone digit and `Recap` (`S01E13 5 Recap`) is `S01E13.5` with its dot written as a space; any other word after the digit is the episode's title (`S01E06 3 Beers For Batali`). A decimal before a title word is the name's (`2.5 Dimensional Seduction`, `Evangelion 1.0 You Are (Not) Alone`). NC / PV / CM / preview / trailer are extras: no claim, never a batch. A number glued to the label is part of it (`PV3`, `CM02`, like `NCOP1`).

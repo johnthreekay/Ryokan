@@ -12,7 +12,9 @@
 //! - `-` between two digit runs is a range operator (`01-12`). Between
 //!   other word characters it joins a compound word (`8-gou`, `WEB-DL`,
 //!   `x265-KAF`, `S01-S04`). With a separator on both sides it is a
-//!   segment dash (` - `, `_-_`).
+//!   segment dash (` - `, `_-_`). A word glued to its number is a title
+//!   and its episode (`Series_Title-01`), a lone letter with an unpadded
+//!   number a name (`R-15`).
 //! - `~` between numbers is a range operator, spaced or not (`01 ~ 12`).
 //! - Digits glued to CJK text split off (`ユーフォニアム3`, `第01`), and a
 //!   number glued to `END`, `FIN` or `TV` splits too (`12END`, `001-293TV`).
@@ -203,7 +205,11 @@ pub(super) fn lex(text: &str) -> Lexed {
                     && !(prev.is_ascii_digit() && next.is_some_and(|n| n.is_ascii_digit()))
                     && !is_cjk(prev)
                     && !next.is_some_and(is_cjk)
-                    && !(prev.is_alphabetic() && short_number_ends_word(&chars, j + 1))
+                    && (!(prev.is_alphabetic() && short_number_ends_word(&chars, j + 1))
+                        // `R-15`, `M-66`, `S-01`: the name's own number or
+                        // its season. `Initial_D-05` is an episode.
+                        || j == start + 1
+                            && (next != Some('0') || matches!(prev, 'S' | 's')))
                 {
                     j += 1;
                     continue;
@@ -566,6 +572,10 @@ mod tests {
             ["W:Kaiju", "W:No", "N:8", "SD", "W:Kaijuu", "W:8-gou"]
         );
         assert_eq!(kinds("Show_-_05"), ["W:Show", "SD", "N:5"]);
+        assert_eq!(kinds("Show_Title-05"), ["W:Show", "W:Title", "SD", "N:5"]);
+        assert_eq!(kinds("R-15 - 07"), ["W:R-15", "SD", "N:7"]);
+        assert_eq!(kinds("Show S-01"), ["W:Show", "W:S-01"]);
+        assert_eq!(kinds("Show_D-05"), ["W:Show", "W:D", "SD", "N:5"]);
     }
 
     #[test]
