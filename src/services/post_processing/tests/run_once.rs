@@ -2243,7 +2243,8 @@ async fn run_once_keeps_both_episodes_of_a_landed_multi_episode_file_completed()
 async fn run_once_never_fails_the_tag_of_an_episode_a_file_on_disk_holds() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     // Episodes 3 and 4 are on disk in one file numbered 3. The pack held only 1
-    // and 2. Episode 4's row stays although no file is numbered 4.
+    // and 2. The grab's rows for the other two are undone, episode 4's too
+    // although no file is numbered 4, and the library scan reads the file.
     let title = "[Group] Show Title - 01-04 (1080p)";
     let files = ["Show Title - 01.mkv", "Show Title - 02.mkv"];
     let fx = seed_import_fixture("ondisktags", title, &[1, 2, 3, 4], true, &files).await;
@@ -2258,12 +2259,11 @@ async fn run_once_never_fails_the_tag_of_an_episode_a_file_on_disk_holds() {
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     assert_eq!(
         fx.tag_states().await,
-        vec![
-            (1, "completed".to_string()),
-            (2, "completed".to_string()),
-            (3, "grabbed".to_string()),
-            (4, "grabbed".to_string())
-        ]
+        vec![(1, "completed".to_string()), (2, "completed".to_string()),]
+    );
+    assert_eq!(
+        fx.history_states().await,
+        ["completed", "completed", "removed", "removed"]
     );
 }
 

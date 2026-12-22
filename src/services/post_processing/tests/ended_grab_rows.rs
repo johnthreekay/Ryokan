@@ -1,10 +1,17 @@
-//! The `grabbed` rows auto-expand wrote for a sibling series end with the
-//! pack. Every search skips an episode that reads as downloading, so a row
-//! left behind would keep the sibling's episode from being searched again.
+//! The `grabbed` rows a pack's grab wrote end with the pack: a sibling
+//! series' too, and those of files the client was told not to download.
+//! Every search skips an episode that reads as downloading, so a row left
+//! behind would keep the episode from being searched again.
 
 use super::POST_PROC_TEST_SERIALIZER;
-use super::import_guards::landed;
-use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, write_sources};
+use std::sync::Arc;
+
+use super::import_guards::{
+    OLD_BODY, ScriptedClient, landed, library_bodies, seeding, write_library_episode,
+};
+use super::run_once::{
+    ImportFixture, install_pool, seed_import_fixture, state_and_reason, write_sources,
+};
 use crate::models::{episode_tags, grabbed_torrents};
 use crate::services::post_processing;
 
@@ -153,4 +160,145 @@ async fn a_full_import_fails_the_sibling_episode_the_pack_did_not_hold() {
     );
     assert_eq!(tag_state(&fx, other, 2).await.as_deref(), Some("completed"));
     assert_eq!(tag_state(&fx, other, 3).await.as_deref(), Some("failed"));
+}
+
+/// One pass over the fixture's download with only `wanted` of its files
+/// ticked in the client.
+async fn import_with_only(fx: &ImportFixture, hash: &str, files: &[&str], wanted: &[usize]) {
+    let client = ScriptedClient::new(vec![seeding(hash, &fx.source_dir)])
+        .with_files(hash, files)
+        .with_only_wanted(hash, wanted);
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+    post_processing::run_once(&fx.state).await;
+}
+
+const SEASON: &str = "[G] Show Title - 01-03 (BD 1080p)";
+const SEASON_FILES: [&str; 3] = [
+    "[G] Show Title - 01.mkv",
+    "[G] Show Title - 02.mkv",
+    "[G] Show Title - 03.mkv",
+];
+
+/// Lines naming episodes the download is said not to have held.
+async fn missing_lines(fx: &ImportFixture) -> Vec<String> {
+    sqlx::query_scalar("SELECT detail FROM logs WHERE detail LIKE '%missing_episodes=%'")
+        .fetch_all(&fx.db)
+        .await
+        .unwrap()
+}
+
+/// Episode 1 was on disk, so its file was unticked in the client. The row
+/// describes the file on disk again, and an upgrade search may look for it.
+#[tokio::test]
+async fn an_episode_unticked_in_the_client_gets_its_files_row_back() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let earlier = "[Old] Show Title - 01 (480p WEB-DL)";
+    let fx = seed_import_fixture("unticked", SEASON, &[1, 2, 3], true, &SEASON_FILES).await;
+    write_sources(&fx, &SEASON_FILES[1..]);
+    write_library_episode(&fx, 1);
+    fx.seed_grab_tags(earlier, &[1]).await;
+    sqlx::query("UPDATE episode_grab_history SET state = 'completed'")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE episode_quality_tags SET state = 'completed'")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    fx.seed_grab_tags(SEASON, &[1, 2, 3]).await;
+
+    import_with_only(&fx, "unticked", &SEASON_FILES, &[1, 2]).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx)[0], OLD_BODY);
+    let completed = |episode| (episode, "completed".to_string());
+    assert_eq!(fx.tag_states().await, [1, 2, 3].map(completed).to_vec());
+    let release: String = sqlx::query_scalar(
+        "SELECT release_title FROM episode_quality_tags WHERE episode_number = 1",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(release, earlier);
+    let of_the_pack: String = sqlx::query_scalar(
+        "SELECT state FROM episode_grab_history WHERE episode_number = 1 AND release_title = ?",
+    )
+    .bind(SEASON)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(of_the_pack, "removed");
+}
+
+/// The same when the pack never had the episode, as one shorter than its
+/// name says.
+#[tokio::test]
+async fn an_episode_a_short_pack_lacks_gets_its_files_row_back() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_import_fixture("shortpack", SEASON, &[1, 2, 3], true, &SEASON_FILES[1..]).await;
+    write_sources(&fx, &SEASON_FILES[1..]);
+    write_library_episode(&fx, 1);
+    fx.seed_grab_tags("[Old] Show Title - 01 (480p WEB-DL)", &[1])
+        .await;
+    sqlx::query("UPDATE episode_quality_tags SET state = 'completed'")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    fx.seed_grab_tags(SEASON, &[1, 2, 3]).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    let completed = |episode| (episode, "completed".to_string());
+    assert_eq!(fx.tag_states().await, [1, 2, 3].map(completed).to_vec());
+}
+
+/// With no file on disk either, an unticked episode did not fail: the grab
+/// leaves nothing of it. One the download was to hold and did not still
+/// fails, and so does one that would not land.
+#[tokio::test]
+async fn an_unticked_episode_with_no_file_leaves_no_failure() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, third_lands) in [("untickednew", true), ("untickedpart", false)] {
+        let title = "[G] Show Title - 01-04 (BD 1080p)";
+        let fx = seed_import_fixture(hash, title, &[1, 2, 3, 4], true, &SEASON_FILES).await;
+        write_sources(&fx, &SEASON_FILES);
+        fx.seed_grab_tags(title, &[1, 2, 3, 4]).await;
+        if !third_lands {
+            // A folder at its destination makes its file op fail.
+            let taken = "Show Title/Season 01/Show Title - S01E03.mkv";
+            std::fs::create_dir_all(fx.media_root.path().join(taken)).unwrap();
+        }
+
+        import_with_only(&fx, hash, &SEASON_FILES, &[0, 2]).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        let third = if third_lands { "completed" } else { "failed" };
+        assert_eq!(
+            fx.tag_states().await,
+            [(1, "completed"), (3, third), (4, "failed")].map(|(n, state)| (n, state.to_string())),
+            "{hash}"
+        );
+        if third_lands {
+            let lines = missing_lines(&fx).await;
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("missing_episodes=[4]"), "{lines:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_siblings_unticked_file_leaves_no_row_there() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_import_fixture("untickedsib", PACK, &[1], true, &FILES).await;
+    write_sources(&fx, &FILES);
+    let other = routed_to_a_sibling(&fx).await;
+
+    import_with_only(&fx, "untickedsib", &FILES, &[0]).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(
+        tag_state(&fx, fx.series_id, 1).await.as_deref(),
+        Some("completed")
+    );
+    assert_eq!(tag_state(&fx, other, 2).await, None);
 }

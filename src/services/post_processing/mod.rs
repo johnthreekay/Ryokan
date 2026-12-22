@@ -34,6 +34,7 @@ pub(crate) mod single_entry;
 mod state;
 pub mod temp_sweep;
 pub(crate) mod unlabeled;
+mod unticked;
 
 use artwork_copy::{copy_series_and_season_poster, copy_series_banner_and_backdrop};
 pub use client_cleanup::{
@@ -4856,6 +4857,30 @@ async fn import_torrent(
         return Ok(ImportOutcome::NotReady);
     }
 
+    let ticked: HashSet<(i64, i32)> = batch_episode_plan
+        .slots
+        .iter()
+        .flat_map(|(file_idx, slot)| {
+            let route = routes_by_file.get(file_idx);
+            let series_id = route.map_or(grab.series_id, |(id, _)| *id);
+            slot.episodes().map(move |episode| (series_id, episode))
+        })
+        .collect();
+    unticked::undo_rows(
+        &state.db,
+        grab,
+        &files,
+        &routes_by_file,
+        |file_idx| !routed_only && named_elsewhere[file_idx].is_none(),
+        // As the preflight reads the pack's own files.
+        own_numbering.map_or(pack_numbering, |tags| Numbering {
+            reading: pack_numbering.reading,
+            ..tags
+        }),
+        &ticked,
+    )
+    .await;
+
     let _ =
         grabbed_torrents::stamp_imported_source_paths(&state.db, grab.id, &imported_source_paths)
             .await;
@@ -6188,10 +6213,11 @@ async fn fail_grab_tags(state: &AppState, grab: &grabbed_torrents::GrabbedTorren
 }
 
 /// A full import can still leave episodes its grab named but its download
-/// did not hold (a short pack, a stranger skipped). Fail this release's
-/// `grabbed` rows for episodes no file in the series folder holds, for the
-/// grab's series and each routed sibling, or they read as downloading for
-/// good.
+/// did not hold (a short pack, a stranger skipped). End this release's
+/// `grabbed` rows for them, for the grab's series and each routed sibling,
+/// or they read as downloading for good. An episode no file in the series
+/// folder holds fails. One with a file kept that file, which its row
+/// describes again.
 async fn fail_grab_tags_not_on_disk(
     state: &AppState,
     cfg: &config::Config,
@@ -6232,21 +6258,17 @@ async fn fail_grab_tags_not_on_disk(
         let total = i64::from(series_row.episodes.unwrap_or(0));
         let files =
             crate::services::own_season::read_files(&state.db, series_id, total, files).await;
-        let missing: Vec<i32> = claimed
-            .into_iter()
-            .filter(|ep| !files.held().any(|f| f.holds(*ep)))
-            .collect();
         // A film is one episode. The pack's other numbers (`Films 1-3`) are
         // the films beside it, and none of them is missing here.
-        let (other_films, missing): (Vec<i32>, Vec<i32>) = missing
-            .into_iter()
-            .partition(|ep| *ep > 1 && single_entry::has_one_slot(&series_row));
-        if !other_films.is_empty() {
+        let (not_missing, missing): (Vec<i32>, Vec<i32>) = claimed.into_iter().partition(|ep| {
+            files.held().any(|f| f.holds(*ep)) || *ep > 1 && single_entry::has_one_slot(&series_row)
+        });
+        if !not_missing.is_empty() {
             let _ = episode_tags::clear_grab_rows_for_removal(
                 &state.db,
                 series_id,
                 &grab.torrent_name,
-                Some(&other_films),
+                Some(&not_missing),
             )
             .await;
         }
