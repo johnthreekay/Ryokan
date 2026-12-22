@@ -126,6 +126,8 @@ This shows the Ryokan version and the licenses of what it includes.
 - **Sync interval (minutes)**: how often the watch list is checked. Default 30, minimum 15, maximum 10080 (7 days).
 - **Media Server**: your Jellyfin, Emby or Plex server, which Ryokan asks to refresh its library after each import. Pick the **Type**, then enter its URL and API key. For Jellyfin in the same compose file, the URL is `http://jellyfin:8096`. Otherwise use the address you open the server with in a browser. Emby keys are under **API Keys** in its server settings. For Plex, paste your X-Plex-Token in the API key field. Ryokan connects to one media server at a time.
 - **Seerr (Sonarr API Compatibility)** and **Seerr (Radarr API Compatibility)**: let Seerr and similar tools request anime from Ryokan as if it were Sonarr or Radarr. The Sonarr API is at `/api/v3/`, the Radarr API at `/radarr/api/v3/`, and each has its own key. Turn on **Enable Scan** in Seerr to see download progress there.
+    - **Season numbers** (Sonarr API): the site Seerr takes its series metadata from. Leave it on **TMDB** unless you changed the metadata provider in Seerr to TheTVDB. The two sites number seasons differently: season 2 of Bleach is Thousand-Year Blood War on TMDB and part of the first series on TheTVDB. With the wrong one, a request can add another season than the one you asked for.
+    - A request for one season of a show that is a single entry on AniList, like One Piece, monitors that season's episodes only.
 
 ### Media server files
 

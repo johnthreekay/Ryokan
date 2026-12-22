@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 
+use crate::services::anibridge::SeasonNumbers;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Legacy single-client choice. The client pool reads the
@@ -389,6 +391,30 @@ pub async fn get_search_default_sort(db: &SqlitePool) -> String {
 pub async fn set_search_default_sort(db: &SqlitePool, slug: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE config SET search_default_sort = ? WHERE id = 1")
         .bind(slug)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// Whose season numbers Seerr's requests carry: TMDB's, which is Seerr's
+/// own default, or TheTVDB's. Outside [`Config`] like the two around it.
+pub async fn get_sonarr_season_numbers(db: &SqlitePool) -> SeasonNumbers {
+    sqlx::query_scalar::<_, String>("SELECT sonarr_season_numbers FROM config WHERE id = 1")
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|slug| SeasonNumbers::from_slug(&slug))
+        .unwrap_or(SeasonNumbers::Tmdb)
+}
+
+/// Store whose season numbers Seerr sends. The config row has to exist.
+pub async fn set_sonarr_season_numbers(
+    db: &SqlitePool,
+    numbers: SeasonNumbers,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE config SET sonarr_season_numbers = ? WHERE id = 1")
+        .bind(numbers.as_str())
         .execute(db)
         .await
         .map(|_| ())

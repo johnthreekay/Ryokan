@@ -14,6 +14,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, custom_formats as cf_model, group_source_map};
 use crate::services::naming::{self as naming_service, TemplateKind};
 use crate::services::{
+    anibridge::SeasonNumbers,
     custom_formats as cf_service,
     jellyfin::{JellyfinClient, MediaServerKind},
     logger,
@@ -154,6 +155,8 @@ struct SettingsTemplate {
     /// The Search page order's rows (Quality & Releases), the saved
     /// one marked.
     search_sorts: Vec<crate::handlers::search::SortChoice>,
+    /// Whose season numbers Seerr sends (Connections).
+    sonarr_season_numbers: SeasonNumbers,
     /// A problem beside a save that went through (a media root Ryokan
     /// can't reach, a media server that didn't answer). Save confirmations
     /// are toasts, so this is the only on-page trace and stays until the
@@ -473,6 +476,10 @@ pub struct IntegrationsForm {
     sonarr_enabled: Option<String>,
     #[serde(default)]
     sonarr_api_key: Option<String>,
+    /// Whose season numbers Seerr sends (`anibridge::SeasonNumbers`). Not
+    /// a field of `Config`: absent keeps the stored one.
+    #[serde(default)]
+    sonarr_season_numbers: Option<String>,
     #[serde(default)]
     radarr_enabled: Option<String>,
     #[serde(default)]
@@ -510,6 +517,15 @@ pub(crate) struct IntegrationsFormPartial {
     pub error: Option<String>,
     pub external_account: Option<ExternalAccountView>,
     pub sync_exclusions: Vec<crate::models::sync_exclusions::SyncExclusion>,
+    pub sonarr_season_numbers: SeasonNumbers,
+}
+
+/// What an Integrations form holds outside `Config`, as posted. A refused
+/// save shows it in place of what is stored.
+#[derive(Default)]
+struct TypedIntegrations {
+    prefs: Option<crate::models::external_accounts::ImportPreferences>,
+    season_numbers: Option<SeasonNumbers>,
 }
 
 /// The Quality & Releases tab's form.
@@ -967,6 +983,7 @@ async fn build_settings_template(
         custom_format_edit,
         custom_format_min_score_display,
         search_sorts: search_sort_choices(&state.db).await,
+        sonarr_season_numbers: config::get_sonarr_season_numbers(&state.db).await,
         warning: None,
         custom_format_import_review: import_review,
         message: msg,
@@ -1620,6 +1637,7 @@ pub async fn settings_submit(
             custom_format_edit: None,
             custom_format_min_score_display,
             search_sorts: search_sort_choices(&state.db).await,
+            sonarr_season_numbers: config::get_sonarr_season_numbers(&state.db).await,
             warning: None,
             custom_format_import_review: None,
             message: None,
@@ -1709,6 +1727,7 @@ pub async fn settings_submit(
         custom_format_edit: None,
         custom_format_min_score_display,
         search_sorts: search_sort_choices(&state.db).await,
+        sonarr_season_numbers: config::get_sonarr_season_numbers(&state.db).await,
         warning: None,
         custom_format_import_review: None,
         // Joined with a space, not `<br>`: the template escapes `message`,
@@ -2486,17 +2505,16 @@ pub async fn settings_integrations_submit(
                 import_completed: form.ext_import_completed.is_some(),
                 skip_already_watched: form.ext_skip_already_watched.is_some(),
             });
+    let season_numbers = form
+        .sonarr_season_numbers
+        .as_deref()
+        .and_then(SeasonNumbers::from_slug);
+    let typed = TypedIntegrations {
+        prefs: typed_prefs,
+        season_numbers,
+    };
     if let Some(err) = refused {
-        return integrations_render(
-            &state,
-            Some(cfg),
-            None,
-            None,
-            Some(err),
-            is_htmx,
-            typed_prefs,
-        )
-        .await;
+        return integrations_render(&state, Some(cfg), None, None, Some(err), is_htmx, typed).await;
     }
 
     let mut saved = config::save_config(&state.db, &cfg)
@@ -2515,6 +2533,11 @@ pub async fn settings_integrations_submit(
             Ok(None) => Ok(()),
             Err(e) => Err(e),
         };
+    }
+    if let (true, Some(numbers)) = (saved.is_ok(), season_numbers) {
+        saved = config::set_sonarr_season_numbers(&state.db, numbers)
+            .await
+            .map_err(|e| e.to_string());
     }
     if let Err(e) = saved {
         logger::error(
@@ -2536,7 +2559,7 @@ pub async fn settings_integrations_submit(
             None,
             Some(format!("Failed to save: {}", e)),
             is_htmx,
-            typed_prefs,
+            typed,
         )
         .await;
     }
@@ -2564,7 +2587,7 @@ pub async fn settings_integrations_submit(
         (!warnings.is_empty()).then(|| warnings.join(" ")),
         None,
         is_htmx,
-        None,
+        TypedIntegrations::default(),
     )
     .await
 }
@@ -2578,12 +2601,13 @@ async fn integrations_response(
     error: Option<String>,
     is_htmx: bool,
 ) -> Response {
-    integrations_render(state, cfg, message, None, error, is_htmx, None).await
+    let typed = TypedIntegrations::default();
+    integrations_render(state, cfg, message, None, error, is_htmx, typed).await
 }
 
 /// `integrations_response` with the save's warning, if any
-/// (`SettingsTemplate::warning`), and for a refused save the account
-/// options as posted (`typed_prefs`) in place of the stored ones.
+/// (`SettingsTemplate::warning`), and for a refused save what was posted
+/// outside `Config` (`typed`) in place of the stored values.
 async fn integrations_render(
     state: &AppState,
     cfg: Option<config::Config>,
@@ -2591,7 +2615,7 @@ async fn integrations_render(
     warning: Option<String>,
     error: Option<String>,
     is_htmx: bool,
-    typed_prefs: Option<crate::models::external_accounts::ImportPreferences>,
+    typed: TypedIntegrations,
 ) -> Response {
     let cfg = match cfg {
         Some(c) => c,
@@ -2599,6 +2623,11 @@ async fn integrations_render(
             Ok(Some(c)) => c,
             _ => config::Config::default(),
         },
+    };
+
+    let sonarr_season_numbers = match typed.season_numbers {
+        Some(numbers) => numbers,
+        None => config::get_sonarr_season_numbers(&state.db).await,
     };
 
     if is_htmx {
@@ -2609,7 +2638,7 @@ async fn integrations_render(
             .ok()
             .flatten()
             .map(ExternalAccountView::from_model);
-        if let (Some(view), Some(typed)) = (external_account.as_mut(), typed_prefs) {
+        if let (Some(view), Some(typed)) = (external_account.as_mut(), typed.prefs) {
             view.import_watching = typed.import_watching;
             view.import_planning = typed.import_planning;
             view.import_paused = typed.import_paused;
@@ -2627,6 +2656,7 @@ async fn integrations_render(
                 sync_exclusions: crate::models::sync_exclusions::list(&state.db)
                     .await
                     .unwrap_or_default(),
+                sonarr_season_numbers,
             }
             .render()
             .unwrap_or_default(),
@@ -2646,6 +2676,7 @@ async fn integrations_render(
     )
     .await;
     template.warning = warning;
+    template.sonarr_season_numbers = sonarr_season_numbers;
     Html(template.render().unwrap_or_default()).into_response()
 }
 

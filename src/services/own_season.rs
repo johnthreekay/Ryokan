@@ -249,6 +249,17 @@ impl OwnSeason {
             };
         };
         let placements: Vec<_> = placements.into_iter().filter(|p| p.season > 0).collect();
+        // A stored season comes from a Seerr request, whose numbers are
+        // usually TMDB's. One the mappings don't place the entry in is not
+        // TVDB's, and its tag on a file may be another entry's.
+        if let Some(season) = tvdb_season
+            && !placements.is_empty()
+            && placements.iter().all(|p| p.season != season)
+            && !named.contains(&season)
+            && own.remove(&season)
+        {
+            unclear.insert(season);
+        }
         let alone_in = |season: i32| placements.iter().filter(|p| p.season == season).count() == 1;
         for placed in placements.iter().filter(|p| p.season > 1) {
             let from_its_start = placed.episode_offset.unwrap_or(0) == 0 && alone_in(placed.season);
@@ -1024,6 +1035,29 @@ mod tests {
         assert_eq!(fifth_of(&db, whole, 2).await, OWN);
         assert_eq!(fifth_of(&db, spread, 2).await, Owner::Unclear);
         assert_eq!(fifth_of(&db, spread, 3).await, Owner::OtherSeason);
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// Seerr's season 2 of Bleach is TMDB's: Thousand-Year Blood War, which
+    /// is season 17 on TVDB. `S02E05` is the first series' episode 25.
+    #[tokio::test]
+    async fn a_requested_season_that_is_not_tvdbs_is_unclear() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let asked = seed_series(&db, 7_100_051, "BLEACH: Thousand-Year Blood War").await;
+        set(&db, asked, "tvdb_id = 906, tvdb_season = 2").await;
+        // Its own names say season 2, whatever TVDB does.
+        let named = seed_series(&db, 7_100_052, "Medarot Season 2").await;
+        set(&db, named, "tvdb_id = 907, tvdb_season = 2").await;
+        anibridge::seed_tvdb_placements_for_tests(&[
+            (7_100_051, 906, 17, Some(0)),
+            (7_100_052, 907, 3, Some(0)),
+        ])
+        .await;
+        assert_eq!(fifth_of(&db, asked, 2).await, Owner::Unclear);
+        assert_eq!(fifth_of(&db, asked, 17).await, Owner::Unclear);
+        assert_eq!(fifth_of(&db, asked, 3).await, Owner::OtherSeason);
+        assert_eq!(fifth_of(&db, named, 2).await, OWN);
         anibridge::clear_cache_for_tests().await;
     }
 

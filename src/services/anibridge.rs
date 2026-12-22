@@ -6,6 +6,12 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::services::numbering::TagSeason;
 
+mod season_request;
+pub use season_request::{
+    AskedEpisodes, EpisodePart, RequestedEntry, RequestedSeasons, SeasonNumbers,
+    entries_of_seasons, season_numbers,
+};
+
 /// The zstd copy of the JSON (1.7 MB against 9.4 MB; it changes almost
 /// daily). `v3` is the schema `parse_bytes` reads.
 const MAPPINGS_URL_DEFAULT: &str =
@@ -214,6 +220,9 @@ struct MappingCache {
     /// AniList ID → the episode count AniList gives an entry whose
     /// episode 0 it counts ([`CacheBuilder::leave_out_episode_zero`]).
     counted_with_zero: HashMap<i64, i32>,
+    /// Which seasons of a show hold which episodes of an entry, on TMDB
+    /// and TVDB: what a request for a season is answered from.
+    seasons: season_request::SeasonIndex,
 }
 
 /// Where an AniList entry sits on TVDB: show, season, and the offset
@@ -1360,6 +1369,7 @@ struct CacheBuilder {
     tmdb_movie_to_anime: HashMap<i64, Vec<i64>>,
     anilist_to_tmdb_movie: HashMap<i64, i64>,
     mal_to_tmdb_movie: HashMap<i64, i64>,
+    seasons: season_request::SeasonIndex,
 }
 
 /// What a record that names an entry and a TVDB season says about the two.
@@ -1574,8 +1584,10 @@ impl CacheBuilder {
             tmdb_movie_to_anime,
             anilist_to_tmdb_movie,
             mal_to_tmdb_movie,
+            seasons,
         } = self;
 
+        seasons.add(source_key, target_obj);
         for (season, (tmdb, span)) in compose_episode_spans(source_key, target_obj, "tmdb_show") {
             if span.is_open() {
                 continue;
@@ -1791,6 +1803,7 @@ impl CacheBuilder {
             }
             spans.retain(|s| s.tmdb_start <= s.tmdb_end);
         }
+        self.seasons.leave_out_episode_zero(counted.keys().copied());
         counted
     }
 
@@ -1815,6 +1828,7 @@ impl CacheBuilder {
             tmdb_movie_to_anime,
             anilist_to_tmdb_movie,
             mal_to_tmdb_movie,
+            seasons,
         } = self;
 
         let pairs = IdPairs::new(own_pairs, season_pairs, lone_pairs);
@@ -1877,6 +1891,7 @@ impl CacheBuilder {
             anilist_tvdb_placements,
             anidb_to_anilist,
             counted_with_zero,
+            seasons: seasons.finish(),
         }
     }
 }

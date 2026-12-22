@@ -787,6 +787,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: Some(String::new()), // seed=false → submit→true
                 sonarr_api_key: Some("sonarr-submit-key-0123".to_string()),
+                sonarr_season_numbers: None,
                 radarr_enabled: None, // seed=true → submit→false
                 radarr_api_key: Some("radarr-submit-key-0123".to_string()),
                 external_sync_interval_minutes: Some(120), // seed=60
@@ -1289,6 +1290,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -1336,6 +1338,7 @@ mod non_htmx_path {
             write_nfo_files_shown: None,
             sonarr_enabled: None,
             sonarr_api_key: None,
+            sonarr_season_numbers: None,
             radarr_enabled: None,
             radarr_api_key: None,
             external_sync_interval_minutes: None,
@@ -1828,6 +1831,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -1886,6 +1890,42 @@ mod non_htmx_path {
         }
     }
 
+    /// Whose season numbers Seerr sends: TMDB's until somebody says
+    /// otherwise, and only a choice the page offers is saved.
+    #[tokio::test]
+    async fn integrations_save_stores_whose_season_numbers_seerr_sends() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let stored = || config::get_sonarr_season_numbers(&db);
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
+        let save = |numbers: Option<&str>, key: Option<&str>| {
+            let form = IntegrationsForm {
+                sonarr_season_numbers: numbers.map(str::to_string),
+                sonarr_api_key: key.map(str::to_string),
+                ..integrations_form()
+            };
+            settings_integrations_submit(State(state.clone()), HxRequest(true), axum::Form(form))
+        };
+        const TVDB_PICKED: &str = r#"<option value="tvdb" selected>TheTVDB</option>"#;
+
+        // A refused save (a key too short to be safe) shows what was picked
+        // and stores nothing.
+        let body = body_string(save(Some("tvdb"), Some("short")).await).await;
+        assert!(body.contains(TVDB_PICKED), "{body}");
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
+
+        let body = body_string(save(Some("tvdb"), None).await).await;
+        assert!(body.contains(TVDB_PICKED), "{body}");
+        assert_eq!(stored().await, SeasonNumbers::Tvdb);
+        for keeps in [None, Some("anidb")] {
+            let _ = save(keeps, None).await;
+            assert_eq!(stored().await, SeasonNumbers::Tvdb, "{keeps:?}");
+        }
+        let _ = save(Some("tmdb"), None).await;
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
+    }
+
     #[tokio::test]
     async fn integrations_save_preserves_active_client_rtorrent() {
         let db = in_memory_pool().await;
@@ -1918,6 +1958,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -2029,6 +2070,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -2088,6 +2130,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,

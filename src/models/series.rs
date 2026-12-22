@@ -780,8 +780,28 @@ pub async fn update_monitor_mode(
     id: i64,
     monitor_mode: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE series SET monitor_mode = ? WHERE id = ?")
+    sqlx::query("UPDATE series SET monitor_mode = ?, monitored_by_part = 0 WHERE id = ?")
         .bind(monitor_mode)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether the series' monitor rows are a season request's, covering part
+/// of it. Every write of the mode ends that: the rows are the mode's then.
+pub async fn is_monitored_by_part(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>("SELECT monitored_by_part FROM series WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map(|flag| flag.unwrap_or(false))
+}
+
+/// Record that the rows just written are a season request's
+/// ([`is_monitored_by_part`]).
+pub async fn set_monitored_by_part(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE series SET monitored_by_part = 1 WHERE id = ?")
         .bind(id)
         .execute(db)
         .await?;
@@ -826,7 +846,7 @@ pub async fn update_monitor_mode_with_override(
     flag: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE series SET monitor_mode = ?, monitor_mode_manual_override = ? WHERE id = ?",
+        "UPDATE series SET monitor_mode = ?, monitor_mode_manual_override = ?, monitored_by_part = 0 WHERE id = ?",
     )
     .bind(monitor_mode)
     .bind(if flag { 1_i64 } else { 0_i64 })

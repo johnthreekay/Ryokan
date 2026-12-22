@@ -2649,6 +2649,17 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // Whose season numbers Seerr sends (`anibridge::SeasonNumbers`).
+    sqlx::query("ALTER TABLE config ADD COLUMN sonarr_season_numbers TEXT NOT NULL DEFAULT 'tmdb'")
+        .execute(db)
+        .await
+        .ok();
+    // The series' monitor rows are a season request's and cover part of
+    // it (`monitoring::apply_season_request`).
+    sqlx::query("ALTER TABLE series ADD COLUMN monitored_by_part INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
     // A `services::theme` id: a built-in theme or a file in the data
     // folder's `themes/`.
     sqlx::query("ALTER TABLE config ADD COLUMN theme TEXT NOT NULL DEFAULT 'default'")
