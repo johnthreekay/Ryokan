@@ -11204,6 +11204,22 @@ async fn single_entry(
     std::sync::Arc<AutoSearchRecordingClient>,
     tempfile::TempDir,
 ) {
+    single_entry_in_english(anilist_id, romaji, "", synonyms, relations).await
+}
+
+/// `single_entry` with an English title.
+async fn single_entry_in_english(
+    anilist_id: i64,
+    romaji: &str,
+    english: &str,
+    synonyms: &[&str],
+    relations: &[Relative],
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
     let (state, series_id, client, root) =
         series_on_disk(anilist_id, "Film", &[], default_config()).await;
     make_film(&state, series_id, anilist_id, romaji).await;
@@ -11227,7 +11243,7 @@ async fn single_entry(
     let detail = AnimeDetail {
         format: "MOVIE".into(),
         episodes: Some(1),
-        title_english: String::new(),
+        title_english: english.into(),
         synonyms: synonyms.iter().map(|s| s.to_string()).collect(),
         relations: relations.iter().map(related).collect(),
         ..detail_for(anilist_id, romaji)
@@ -11410,6 +11426,49 @@ async fn a_one_episode_part_takes_no_later_episode() {
     assert_eq!(
         grabbed_titles(&report),
         [FIRST],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+/// MAL's name for the special holds its season. The season's pack is no
+/// release of it, and it was the one release found while the special's own
+/// was blocklisted or missing from the listing.
+#[tokio::test]
+async fn a_special_named_after_its_season_takes_no_pack_of_it() {
+    const SEASON: &str = "[Asakura] That Time I Got Reincarnated as a Slime (2018) - S03 v2 (BD 1080p HEVC x265 FLAC 2.0) | Tensei shitara Slime Datta Ken 3rd Season | 転生したらスライムだった件 (2024)";
+    const SPECIAL: &str = "[Asakura] That Time I Got Reincarnated as a Slime (2018) - S00E13-E14 v2 - Digression (BD 1080p HEVC x265 FLAC 2.0) | Diablo's Journal | Luminus Memories | Tensei shitara Slime Datta Ken 3rd Season: Kanwa - Diablo Nikki | 転生したらスライムだった件";
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry_in_english(
+        9788,
+        "Tensei shitara Slime Datta Ken 3rd Season: Kanwa - Diablo Nikki",
+        "That Time I Got Reincarnated as a Slime Season 3: Digression - Diablo's Journal",
+        &[],
+        &[(
+            "FULL_STORY",
+            116742,
+            "Tensei shitara Slime Datta Ken 2nd Season Part 2",
+            "That Time I Got Reincarnated as a Slime Season 2 Part 2",
+            "TV",
+            Some(12),
+        )],
+    )
+    .await;
+
+    let _nyaa = nyaa_listing(&[(SEASON, 0x9601)]).await;
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+
+    let _nyaa = nyaa_listing(&[(SEASON, 0x9601), (SPECIAL, 0x9602)]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [SPECIAL],
         "{report:?}\n{}",
         dump_logs(&state.db).await
     );

@@ -291,22 +291,44 @@ const SEASON_SIDE_ENTRY_WORDS: &[&str] = &[
 
 /// Whether the text after a season marker makes the entry a side entry of
 /// the season ("Golden Kamuy 2nd Season OVA"), whose name `Golden Kamuy S2 -
-/// 01` does not give. An arc name or a part after the marker ("Season 3: The
-/// Culling Game Part 1") still names the season.
-fn names_a_side_entry(after_marker: &str) -> bool {
+/// 01` does not give. For an entry that can be a season (`can_be_a_season`)
+/// an arc name or a part after the marker still names it ("Season 3: The
+/// Culling Game Part 1"). For any other, all that says more is its own name:
+/// "3rd Season: Kanwa - Diablo Nikki" is one special of the third season.
+fn names_a_side_entry(after_marker: &str, can_be_a_season: bool) -> bool {
     after_marker
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .any(|word| SEASON_SIDE_ENTRY_WORDS.contains(&word))
+        || !can_be_a_season && says_more(&normalize_title(after_marker))
+}
+
+/// Whether an entry can be a season of its show, by its AniList format and
+/// episode count. A film, a one-episode entry, an OVA and a special come
+/// beside the seasons, though their names may hold one's number. An ONA of
+/// several episodes can be one.
+pub fn can_be_a_season(format: &str, episodes: Option<i32>) -> bool {
+    let format = format.trim().to_ascii_uppercase();
+    !media::EntryShape::of(&format, episodes).is_single()
+        && format != "OVA"
+        && !format.contains("SPECIAL")
+}
+
+/// Whether `alias` names a side entry of the season its marker gives
+/// ([`SequelBase::side_entry`]).
+pub fn names_beside_its_season(alias: &str, can_be_a_season: bool) -> bool {
+    extract_sequel_position(alias, can_be_a_season).is_some_and(|(_, _, side_entry)| side_entry)
 }
 
 /// The franchise base and position of the alias's sequel/part marker. Part
 /// and Roman markers must end the alias (or precede a `: subtitle`). The flag
 /// is `names_a_side_entry` for the text after a season marker.
-fn extract_sequel_position(alias: &str) -> Option<(String, u32, bool)> {
+fn extract_sequel_position(alias: &str, can_be_a_season: bool) -> Option<(String, u32, bool)> {
     // The unambiguous season forms first.
-    let side_entry =
-        |cap: &regex_lite::Captures<'_>| cap.get(3).is_some_and(|m| names_a_side_entry(m.as_str()));
+    let side_entry = |cap: &regex_lite::Captures<'_>| {
+        cap.get(3)
+            .is_some_and(|m| names_a_side_entry(m.as_str(), can_be_a_season))
+    };
     if let Some(cap) = RE_ORDINAL_SEASON.captures(alias) {
         let base = cap.get(1)?.as_str().trim();
         let n: u32 = cap.get(2)?.as_str().parse().ok()?;
@@ -375,9 +397,10 @@ fn is_distinctive_base(base: &str) -> bool {
 /// The alias cut at its season or part marker, and the position: "JUJUTSU
 /// KAISEN" and 3 for "JUJUTSU KAISEN Season 3: The Culling Game Part 1". For a
 /// caller that matches the season itself (RSS). `None` with no marker or a
-/// base that isn't distinctive.
-pub fn sequel_base(alias: &str) -> Option<SequelBase> {
-    extract_sequel_position(alias)
+/// base that isn't distinctive. `can_be_a_season` is the entry's
+/// ([`can_be_a_season`]).
+pub fn sequel_base(alias: &str, can_be_a_season: bool) -> Option<SequelBase> {
+    extract_sequel_position(alias, can_be_a_season)
         .filter(|(base, _, _)| is_distinctive_base(base))
         .map(|(name, position, side_entry)| SequelBase {
             name,
@@ -393,8 +416,9 @@ pub struct SequelBase {
     /// The season or part the marker gives.
     pub position: u32,
     /// The entry is a side entry of the season ("Golden Kamuy 2nd Season
-    /// OVA"). A release naming the season names it only when it says it is a
-    /// special itself (`One Punch Man S2 - OVA4`); no variants are built.
+    /// OVA", a special called "3rd Season: Kanwa - Diablo Nikki"). A release
+    /// naming the season names it only when it says it is a special itself
+    /// (`One Punch Man S2 - OVA4`); no variants are built.
     pub side_entry: bool,
 }
 
@@ -403,10 +427,11 @@ pub struct SequelBase {
 /// (Overlord IV), the last only when the alias doesn't already end in it.
 /// Each variant costs a request per sweep, so the set stays small. None for
 /// an alias with no marker, a side entry, or a base that isn't distinctive.
-pub fn sequel_variant_aliases(aliases: &[String]) -> Vec<String> {
+/// `can_be_a_season` is the entry's ([`can_be_a_season`]).
+pub fn sequel_variant_aliases(aliases: &[String], can_be_a_season: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for alias in aliases {
-        let Some((base, pos, side_entry)) = extract_sequel_position(alias) else {
+        let Some((base, pos, side_entry)) = extract_sequel_position(alias, can_be_a_season) else {
             continue;
         };
         if side_entry || !is_distinctive_base(&base) {
@@ -428,15 +453,16 @@ pub fn sequel_variant_aliases(aliases: &[String]) -> Vec<String> {
     dedupe_strings(out)
 }
 
-/// The variants of [`sequel_variant_aliases`] that name a season: not
-/// `- {NN}`, which beside an episode number is no season.
+/// The variants of [`sequel_variant_aliases`] that name a season, for the
+/// names of a show's seasons: not `- {NN}`, which beside an episode number is
+/// no season.
 pub fn season_variant_aliases(aliases: &[String]) -> Vec<String> {
     aliases
         .iter()
         .flat_map(|alias| {
-            let film = extract_sequel_position(alias)
+            let film = extract_sequel_position(alias, true)
                 .map(|(base, pos, _)| format!("{} - {:02}", base, pos));
-            sequel_variant_aliases(std::slice::from_ref(alias))
+            sequel_variant_aliases(std::slice::from_ref(alias), true)
                 .into_iter()
                 .filter(move |variant| Some(variant) != film.as_ref())
         })
@@ -2511,7 +2537,7 @@ mod tests {
     #[test]
     fn sequel_variants_generate_s2_and_s02_from_ordinal_season() {
         let input = vec!["Sono Bisque Doll wa Koi wo Suru 2nd Season".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(
             variants
                 .iter()
@@ -2544,7 +2570,7 @@ mod tests {
             "Youkoso Jitsuryoku Shijou Shugi no Kyoushitsu e 4th Season 2-nensei-hen Ichi Gakki"
                 .to_string(),
         ];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         let base = "Youkoso Jitsuryoku Shijou Shugi no Kyoushitsu e";
         assert!(
             variants.iter().any(|v| v == &format!("{} S4", base)),
@@ -2567,7 +2593,7 @@ mod tests {
     #[test]
     fn sequel_variants_handle_word_season_with_trailing_descriptor() {
         let input = vec!["Some Title Second Season Sub Arc".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(
             variants.iter().any(|v| v == "Some Title S2"),
             "word-form season + trailing arc must still produce S2 variant; got {:?}",
@@ -2579,7 +2605,7 @@ mod tests {
     #[test]
     fn sequel_variants_still_handle_bare_season_markers() {
         let input = vec!["Sono Bisque Doll wa Koi wo Suru 2nd Season".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(
             variants
                 .iter()
@@ -2592,7 +2618,7 @@ mod tests {
         // The alias already ends in the Roman form: no duplicate of it,
         // the other forms still built.
         let input = vec!["Overlord IV".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(variants.iter().any(|v| v == "Overlord S4"));
         assert!(variants.iter().any(|v| v == "Overlord S04"));
         assert!(variants.iter().any(|v| v == "Overlord - 04"));
@@ -2607,7 +2633,7 @@ mod tests {
     fn sequel_variants_generate_movie_trilogy_hyphen_number() {
         // `Kizumonogatari II: Nekketsu-hen`, released as `Kizumonogatari - 02`.
         let input = vec!["Kizumonogatari II: Nekketsu-hen".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(variants.iter().any(|v| v == "Kizumonogatari - 02"));
         assert!(variants.iter().any(|v| v == "Kizumonogatari S2"));
         assert!(variants.iter().any(|v| v == "Kizumonogatari S02"));
@@ -2616,7 +2642,7 @@ mod tests {
     #[test]
     fn sequel_variants_generate_short_s_forms_for_part_numbered() {
         let input = vec!["Some Long Title Part 3".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(variants.iter().any(|v| v == "Some Long Title - 03"));
         assert!(variants.iter().any(|v| v == "Some Long Title S3"));
         assert!(variants.iter().any(|v| v == "Some Long Title S03"));
@@ -2633,11 +2659,11 @@ mod tests {
             "Some Long Title S2 Recap",
         ] {
             assert!(
-                sequel_base(name).is_some_and(|cut| cut.side_entry),
+                sequel_base(name, true).is_some_and(|cut| cut.side_entry),
                 "{name}"
             );
             assert!(
-                sequel_variant_aliases(&[name.to_string()]).is_empty(),
+                sequel_variant_aliases(&[name.to_string()], true).is_empty(),
                 "{name}"
             );
         }
@@ -2656,7 +2682,7 @@ mod tests {
             ("Golden Kamuy 2nd Season", "Golden Kamuy", 2),
         ] {
             assert_eq!(
-                sequel_base(name),
+                sequel_base(name, true),
                 Some(SequelBase {
                     name: base.to_string(),
                     position: season,
@@ -2667,12 +2693,51 @@ mod tests {
         }
     }
 
+    /// MAL and AniList titles of specials that come beside a season. The
+    /// season's number is where they belong, not what they are.
+    #[test]
+    fn a_special_named_after_its_season_gives_no_sequel_variants() {
+        for name in [
+            "Tensei shitara Slime Datta Ken 3rd Season: Kanwa - Diablo Nikki",
+            "Tensei shitara Slime Datta Ken 2nd Season: Kanwa - Veldora Nikki 2",
+            "K-ON! Season 2: Plan!",
+            "VINLAND SAGA SEASON 2: Drowning in the Shadow",
+            "Maria-sama ga Miteru 4th Season: Maria-sama ni wa Naisho.",
+        ] {
+            let names = [name.to_string()];
+            assert!(sequel_variant_aliases(&names, false).is_empty(), "{name}");
+            assert!(names_beside_its_season(name, false), "{name}");
+            // A series by that name is the season, called by its arc.
+            assert!(!sequel_variant_aliases(&names, true).is_empty(), "{name}");
+        }
+        // Nothing after the marker: `S3` is all of the name.
+        let bare = ["Some Long Title Season 3".to_string()];
+        assert!(!sequel_variant_aliases(&bare, false).is_empty());
+
+        for (format, episodes, season) in [
+            ("TV", Some(24), true),
+            ("TV", None, true),
+            ("ONA", Some(12), true),
+            ("ONA", Some(1), false),
+            ("OVA", Some(3), false),
+            ("SPECIAL", Some(11), false),
+            ("TV_SPECIAL", Some(2), false),
+            ("MOVIE", None, false),
+        ] {
+            assert_eq!(
+                can_be_a_season(format, episodes),
+                season,
+                "{format} {episodes:?}"
+            );
+        }
+    }
+
     #[test]
     fn sequel_variants_cap_at_four_per_qualifying_alias() {
         // Each variant is a request per sweep: at most four per alias, so
         // growing the list is a deliberate decision.
         let ordinal_input = vec!["Some Long Title Part 3".to_string()];
-        let ordinal_variants = sequel_variant_aliases(&ordinal_input);
+        let ordinal_variants = sequel_variant_aliases(&ordinal_input, true);
         assert_eq!(
             ordinal_variants.len(),
             4,
@@ -2681,7 +2746,7 @@ mod tests {
         );
         // Three when the alias already ends in the Roman form.
         let roman_input = vec!["Overlord IV".to_string()];
-        let roman_variants = sequel_variant_aliases(&roman_input);
+        let roman_variants = sequel_variant_aliases(&roman_input, true);
         assert_eq!(
             roman_variants.len(),
             3,
@@ -2693,7 +2758,7 @@ mod tests {
     #[test]
     fn sequel_variants_handle_word_season_second() {
         let input = vec!["Monogatari Second Season".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(variants.iter().any(|v| v == "Monogatari S2"));
         assert!(variants.iter().any(|v| v == "Monogatari - 02"));
     }
@@ -2702,7 +2767,7 @@ mod tests {
     fn sequel_variants_reject_short_generic_base() {
         // `Gundam` is too generic a base.
         let input = vec!["Gundam Season 2".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(
             variants.is_empty(),
             "short generic base should be rejected, got {:?}",
@@ -2713,7 +2778,7 @@ mod tests {
     #[test]
     fn sequel_variants_skip_alias_without_marker() {
         let input = vec!["Some Title Without Any Marker".to_string()];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         assert!(variants.is_empty(), "got {:?}", variants);
     }
 
@@ -2724,7 +2789,7 @@ mod tests {
             "Some Long Title 2nd Season".to_string(),
             "Some Long Title Season 2".to_string(),
         ];
-        let variants = sequel_variant_aliases(&input);
+        let variants = sequel_variant_aliases(&input, true);
         let s2_count = variants
             .iter()
             .filter(|v| *v == "Some Long Title S2")
@@ -2736,7 +2801,7 @@ mod tests {
     fn matches_target_accepts_movie_trilogy_hyphen_number_via_variant() {
         // With the variants, `Kizumonogatari - 02` passes for Part 2.
         let primary = vec!["Kizumonogatari II: Nekketsu-hen".to_string()];
-        let variants = sequel_variant_aliases(&primary);
+        let variants = sequel_variant_aliases(&primary, true);
         let all_aliases: Vec<String> = primary.iter().chain(variants.iter()).cloned().collect();
         let precompute = GatePrecompute::build(&all_aliases);
         let release = "[Group] Kizumonogatari - 02 [BD 1080p FLAC].mkv";
@@ -2758,7 +2823,7 @@ mod tests {
     fn matches_target_rejects_wrong_trilogy_entry_via_alias_overlap() {
         // But not `- 01` or `- 03`, the trilogy's other parts.
         let primary = vec!["Kizumonogatari II: Nekketsu-hen".to_string()];
-        let variants = sequel_variant_aliases(&primary);
+        let variants = sequel_variant_aliases(&primary, true);
         let all_aliases: Vec<String> = primary.iter().chain(variants.iter()).cloned().collect();
         let gate = GatePrecompute::build(&all_aliases);
         let wrong_entry = "[Group] Kizumonogatari - 01 [BD 1080p FLAC].mkv";

@@ -29,13 +29,13 @@ mod search_target;
 
 use aliases::{GatePrecompute, names_before_a_number};
 pub use aliases::{
-    MatchOutcome, classify_match, classify_match_detailed, collect_aliases,
+    MatchOutcome, can_be_a_season, classify_match, classify_match_detailed, collect_aliases,
     collect_extended_aliases, collect_extended_aliases_for_single, collect_sibling_aliases,
     dedupe_strings, distinctive_overlap_ratio, entry_name_segments, franchise_names,
-    is_generic_title_token, matches_target, name_words, names_more_than_the_series,
-    normalize_title, season_variant_aliases, sequel_base, sequel_variant_aliases,
-    series_title_names_more, sole_bracket_group, token_overlap_ratio, token_set,
-    with_alternate_titles,
+    is_generic_title_token, matches_target, name_words, names_beside_its_season,
+    names_more_than_the_series, normalize_title, season_variant_aliases, sequel_base,
+    sequel_variant_aliases, series_title_names_more, sole_bracket_group, token_overlap_ratio,
+    token_set, with_alternate_titles,
 };
 pub(crate) use aliases::{distinctive_words, is_season_marker_token};
 use indexer_queries::{indexer_queries, native_script_wanted, title_query};
@@ -2925,7 +2925,10 @@ fn build_group_queries(
     } else {
         dedupe_strings([collect_aliases(detail), alternate_titles.to_vec()].concat())
     };
-    let variant_aliases = sequel_variant_aliases(&canonical_aliases);
+    let variant_aliases = sequel_variant_aliases(
+        &canonical_aliases,
+        can_be_a_season(&detail.format, detail.episodes),
+    );
     let mut queries = Vec::new();
 
     for group in preferred_groups {
@@ -3275,7 +3278,8 @@ fn append_custom_tokens(queries: Vec<String>, tokens: &str) -> Vec<String> {
 /// (`build_queries_mixed`), to bound the request count.
 fn collect_aliases_with_variants(detail: &AnimeDetail) -> (Vec<String>, Vec<String>, Vec<String>) {
     let canonical = collect_aliases(detail);
-    let variants = sequel_variant_aliases(&canonical);
+    let variants =
+        sequel_variant_aliases(&canonical, can_be_a_season(&detail.format, detail.episodes));
     let combined = if variants.is_empty() {
         canonical.clone()
     } else {

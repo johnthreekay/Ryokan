@@ -236,6 +236,10 @@ struct SeriesMeta {
     /// less of an alias (`AliasSet::own_season_words`). A split part's
     /// TVDB season opens the same rule (`own_season_words_for`).
     named_season: Option<i32>,
+    /// `named_season` is the season the entry comes beside, not its own
+    /// (`SequelBase::side_entry`): "3rd Season: Kanwa - Diablo Nikki" is a
+    /// special, and `S3` alone leaves its name out.
+    beside_its_season: bool,
     /// The parts of a season the row's own names give (`Part 2`, `Cour
     /// 2`). A release naming another part of the row's season is that
     /// part's (`named_by_season`).
@@ -282,8 +286,8 @@ struct SeriesMeta {
     /// the row's own names give (`named_season`). A release naming that
     /// season names the series by one of these (`named_by_season`).
     season_bases: Vec<(String, i32)>,
-    /// The same for a name that goes on after its season marker with a
-    /// side entry's word ("One Punch Man 2nd Season OVA",
+    /// The same for a name that goes on after its season marker as a side
+    /// entry's does ("One Punch Man 2nd Season OVA",
     /// `SequelBase::side_entry`): the season's OVA or specials, named by
     /// the season only in a release that says it is a special.
     side_season_bases: Vec<(String, i32)>,
@@ -392,6 +396,10 @@ impl SeriesMeta {
         let named_season = own_aliases
             .iter()
             .find_map(|alias| release_title::named_season(alias));
+        let can_be_a_season = auto_search::can_be_a_season(&series.format, series.episodes);
+        let beside_its_season = own_aliases
+            .iter()
+            .any(|alias| auto_search::names_beside_its_season(alias, can_be_a_season));
         let named_parts = own_aliases
             .iter()
             .filter_map(|alias| release_title::parse(alias).seasons.part)
@@ -454,7 +462,7 @@ impl SeriesMeta {
             .flat_map(|form| form.words.iter().cloned())
             .collect();
         for alias in &own_aliases {
-            let Some(cut) = auto_search::sequel_base(alias) else {
+            let Some(cut) = auto_search::sequel_base(alias, can_be_a_season) else {
                 continue;
             };
             let base = auto_search::normalize_title(&cut.name);
@@ -498,6 +506,7 @@ impl SeriesMeta {
             collapsed_core_aliases: auto_search::dedupe_strings(collapsed_core_aliases),
             season_num,
             named_season,
+            beside_its_season,
             named_parts,
             own_season_words: named_season.iter().map(i32::to_string).collect(),
             aliases,
@@ -514,13 +523,15 @@ impl SeriesMeta {
     /// the season its names give, or the TVDB season a split part counts
     /// in. "JoJo's Bizarre Adventure - S06E08" is Steel Ball Run
     /// 2nd - 3rd STAGE by its tag alone, the way `Mushoku Tensei -
-    /// S03E11` is the third season.
+    /// S03E11` is the third season. Not a season the entry only comes
+    /// beside (`beside_its_season`).
     fn own_season_words_for(&self, season_hint: Option<i32>) -> Option<&HashSet<String>> {
         let season = season_hint?;
         let numbering = self.series.numbering();
         let split_season =
             numbering.reading == numbering::Reading::Absolute && numbering.tag_counts_on(season);
-        (self.named_season == Some(season) || split_season).then_some(&self.own_season_words)
+        let named = self.named_season == Some(season) && !self.beside_its_season;
+        (named || split_season).then_some(&self.own_season_words)
     }
 
     /// The entry's own names and its franchise's words, read off its

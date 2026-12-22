@@ -1982,6 +1982,48 @@ fn a_sequels_pack_tagged_as_a_first_season_is_not_passed_on_to_the_first() {
     assert_eq!(found.map(|m| m.series.id), Some(1));
 }
 
+/// The special's MAL name holds its season, and what follows is the name of
+/// one episode: neither the season's pack nor its first episode is it.
+#[test]
+fn a_special_named_after_its_season_takes_nothing_of_the_season() {
+    let slime = small_graph(
+        &[
+            (
+                1,
+                "Tensei shitara Slime Datta Ken 3rd Season: Kanwa - Diablo Nikki",
+                "That Time I Got Reincarnated as a Slime Season 3: Digression - Diablo's Journal",
+                "TV_SPECIAL",
+                1,
+                2024,
+            ),
+            (
+                2,
+                "Tensei shitara Slime Datta Ken 2nd Season Part 2",
+                "That Time I Got Reincarnated as a Slime Season 2 Part 2",
+                "TV",
+                12,
+                2021,
+            ),
+        ],
+        &[(1, 2, "FULL_STORY")],
+    );
+    let special = fixture_metas(&slime, &[(1, 1)]);
+    for title in [
+        "[TRC] That Time I Got Reincarnated as a Slime - S03E01 [English Dub] [CR WEB-RIP 1080p HEVC-10 AAC] [58E4B7CC].mkv",
+        "[TRC] That Time I Got Reincarnated as a Slime - S03 [English Dub] [CR WEB-RIP 1080p HEVC-10 AAC]",
+        "[Asakura] Tensei Shitara Slime Datta Ken S3 [BDRip 1920x1080 x265 10bit FLAC] | That Time I Got Reincarnated as a Slime Season 3",
+    ] {
+        assert_eq!(sweep_takes(title, &special), None, "{title}");
+    }
+    // Its own name is still its, though it reads as a pack by the season.
+    let title = "[Group] Tensei shitara Slime Datta Ken 3rd Season: Kanwa - Diablo Nikki [1080p]";
+    assert_eq!(
+        sweep_takes(title, &special).map(|(id, _)| id),
+        Some(1),
+        "{title}"
+    );
+}
+
 /// "Golden Kamuy 2nd Season OVA" cuts to "Golden Kamuy" and season 2 like
 /// the season's own name, but an `S2` weekly does not name the OVA.
 #[test]
