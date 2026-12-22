@@ -983,9 +983,14 @@ pub async fn number_for_pick(group: &mut SeriesGroup) {
         .iter()
         .filter_map(|f| season_episode(f, season))
         .collect();
+    // The newest cour's span has no end, and the entry does.
+    let last = pick
+        .episodes
+        .filter(|n| *n > 0 && on_site.iter().any(EpisodeSpan::is_open))
+        .unwrap_or(i32::MAX);
     let all_in_it = numbers
         .iter()
-        .all(|ep| map_tmdb_episode(on_site, *ep).is_some());
+        .all(|ep| map_tmdb_episode(on_site, *ep).is_some_and(|(_, its)| its <= last));
     let unclear = !all_in_it
         || reading == Reading::Unclear
         || numbers.iter().any(|ep| has_two_places(on_site, *ep))
@@ -1549,6 +1554,17 @@ mod tests {
         assert_eq!(
             picked(3, &[1], second).await,
             (vec![(Some(1), None)], false)
+        );
+        // The mappings give a running cour no end. The entry has twelve.
+        seed_tmdb_episode_spans_for_tests(&[(9, 4, 14, i32::MAX / 2, 56, 1)]).await;
+        add_tvdb_episode_spans_for_tests(&[(7, 4, 14, i32::MAX / 2, 56, 1)]).await;
+        assert_eq!(
+            picked(4, &[25], second).await,
+            (vec![(Some(12), Some(25))], false)
+        );
+        assert_eq!(
+            picked(4, &[25, 26], second).await,
+            (vec![(Some(25), None), (Some(26), None)], true)
         );
         clear_cache_for_tests().await;
     }
