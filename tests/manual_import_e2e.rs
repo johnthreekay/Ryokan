@@ -1,10 +1,12 @@
-//! The manual-import matcher's query ladder: when AniList returns nothing
-//! for `title season N`, the bare title is tried next. AniList is a
-//! wiremock behind `RYOKAN_ANILIST_API_BASE`.
+//! The manual-import matcher: the query ladder (when AniList returns nothing
+//! for `title season N`, the bare title is tried next), the sequel chain, and
+//! a library with one series per AniList entry. AniList is a wiremock behind
+//! `RYOKAN_ANILIST_API_BASE`.
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use ryokan::services::anibridge;
 use ryokan::services::anilist;
 use ryokan::services::manual_import::parse::TitleSource;
 use ryokan::services::manual_import::{self, CandidateFile, SeriesGroup};
@@ -321,4 +323,476 @@ async fn live_search_ranks_hits_and_pick_by_id_promotes_one() {
         std::env::remove_var("RYOKAN_ANILIST_API_BASE");
     }
     anilist::reset_state_for_tests();
+}
+
+/// One AniList entry as the search and the detail lookup answer it:
+/// `(id, romaji, english, format, episodes, year, sequel)`.
+type Media = (
+    i64,
+    &'static str,
+    &'static str,
+    &'static str,
+    i32,
+    i32,
+    Option<i64>,
+);
+
+/// AniList's own entries, titles and counts, for the franchises below.
+const MEDIA: &[Media] = &[
+    (
+        21355,
+        "Re:Zero kara Hajimeru Isekai Seikatsu",
+        "Re:ZERO -Starting Life in Another World-",
+        "TV",
+        25,
+        2016,
+        Some(108632),
+    ),
+    (
+        108632,
+        "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season",
+        "Re:ZERO -Starting Life in Another World- Season 2",
+        "TV",
+        13,
+        2020,
+        None,
+    ),
+    (
+        189046,
+        "Re:Zero kara Hajimeru Isekai Seikatsu 4th Season",
+        "Re:ZERO -Starting Life in Another World- Season 4",
+        "TV",
+        19,
+        2026,
+        None,
+    ),
+    (
+        161645,
+        "Kusuriya no Hitorigoto",
+        "The Apothecary Diaries",
+        "TV",
+        24,
+        2023,
+        Some(176301),
+    ),
+    (
+        176301,
+        "Kusuriya no Hitorigoto 2nd Season",
+        "The Apothecary Diaries Season 2",
+        "TV",
+        24,
+        2025,
+        Some(195516),
+    ),
+    (
+        195516,
+        "Kusuriya no Hitorigoto 3rd Season",
+        "The Apothecary Diaries Season 3",
+        "TV",
+        12,
+        2026,
+        None,
+    ),
+    (
+        128712,
+        "Tantei wa Mou, Shindeiru.",
+        "The Detective Is Already Dead",
+        "TV",
+        12,
+        2021,
+        Some(152677),
+    ),
+    (
+        152677,
+        "Tantei wa Mou, Shindeiru. Season 2",
+        "The Detective Is Already Dead Season 2",
+        "TV",
+        13,
+        2026,
+        None,
+    ),
+    (
+        120377,
+        "Cyberpunk: Edgerunners",
+        "Cyberpunk: Edgerunners",
+        "ONA",
+        10,
+        2022,
+        Some(195539),
+    ),
+    (
+        195539,
+        "Cyberpunk: Edgerunners 2",
+        "Cyberpunk: Edgerunners 2",
+        "ONA",
+        10,
+        2026,
+        None,
+    ),
+    (
+        14719,
+        "JoJo no Kimyou na Bouken (TV)",
+        "JoJo's Bizarre Adventure (TV)",
+        "TV",
+        26,
+        2012,
+        None,
+    ),
+    (
+        190327,
+        "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+        "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE",
+        "ONA",
+        1,
+        2026,
+        Some(210482),
+    ),
+    (
+        210482,
+        "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE",
+        "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+        "ONA",
+        11,
+        2026,
+        None,
+    ),
+    (
+        140960,
+        "SPY×FAMILY",
+        "SPY x FAMILY",
+        "TV",
+        12,
+        2022,
+        Some(142838),
+    ),
+    (
+        142838,
+        "SPY×FAMILY Part 2",
+        "SPY x FAMILY Cour 2",
+        "TV",
+        13,
+        2022,
+        None,
+    ),
+    (
+        235,
+        "Meitantei Conan",
+        "Detective Conan",
+        "TV",
+        1100,
+        1996,
+        None,
+    ),
+    (
+        2512,
+        "Meitantei Conan: 16 Nin no Yougisha",
+        "Case Closed: 16 Suspects",
+        "OVA",
+        1,
+        2002,
+        None,
+    ),
+];
+
+/// What AniList's search returns for each query, in its order. Any other
+/// query finds nothing.
+const SEARCHES: &[(&str, &[i64])] = &[
+    (
+        "Re ZERO Starting Life in Another World",
+        &[21355, 108632, 189046],
+    ),
+    (
+        "Re ZERO Starting Life in Another World- Season 4",
+        &[189046],
+    ),
+    ("The Apothecary Diaries", &[161645, 176301, 195516]),
+    ("The Apothecary Diaries Season 3", &[195516]),
+    ("Kusuriya no Hitorigoto", &[161645, 176301, 195516]),
+    ("Kusuriya no Hitorigoto 3rd Season", &[195516]),
+    ("The Detective Is Already Dead", &[128712, 152677]),
+    ("The Detective Is Already Dead Season 2", &[152677]),
+    ("Tantei wa Mou, Shindeiru", &[128712, 152677]),
+    ("Tantei wa Mou, Shindeiru season 2", &[152677]),
+    ("Tantei wa Mou, Shindeiru. Season 2", &[152677]),
+    ("Cyberpunk Edgerunners 2", &[195539]),
+    (
+        "JoJo no Kimyou na Bouken - Steel Ball Run",
+        &[190327, 210482],
+    ),
+    (
+        "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+        &[210482],
+    ),
+    ("SPY x FAMILY Cour 2", &[142838]),
+    ("Case Closed", &[235, 2512]),
+];
+
+fn media_json(m: &Media) -> serde_json::Value {
+    let &(id, romaji, english, format, episodes, year, sequel) = m;
+    let edges: Vec<serde_json::Value> = sequel
+        .and_then(|sid| MEDIA.iter().find(|s| s.0 == sid))
+        .map(|s| {
+            json!({
+                "relationType": "SEQUEL",
+                "node": {
+                    "id": s.0, "idMal": null,
+                    "title": { "romaji": s.1, "english": s.2, "native": "" },
+                    "format": s.3, "status": "FINISHED", "episodes": s.4,
+                    "coverImage": { "large": "" }, "type": "ANIME", "seasonYear": s.5
+                }
+            })
+        })
+        .into_iter()
+        .collect();
+    json!({
+        "id": id, "idMal": null,
+        "title": { "romaji": romaji, "english": english, "native": "" },
+        "synonyms": if id == 235 { json!(["Case Closed"]) } else { json!([]) },
+        "coverImage": { "large": "", "extraLarge": "" },
+        "bannerImage": "",
+        "format": format, "status": "FINISHED", "episodes": episodes, "duration": 24,
+        "season": "FALL", "seasonYear": year, "endDate": { "year": year },
+        "description": "", "genres": [], "averageScore": 80,
+        "nextAiringEpisode": null, "streamingEpisodes": [],
+        "relations": { "edges": edges }
+    })
+}
+
+/// Answers a search from [`SEARCHES`] and a detail lookup from [`MEDIA`].
+fn answer(req: &wiremock::Request) -> ResponseTemplate {
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+    let find = |id: i64| MEDIA.iter().find(|m| m.0 == id).map(media_json);
+    if let Some(q) = body["variables"]["search"].as_str() {
+        let media: Vec<serde_json::Value> = SEARCHES
+            .iter()
+            .find(|(s, _)| s.eq_ignore_ascii_case(q))
+            .map(|(_, ids)| ids.iter().filter_map(|id| find(*id)).collect())
+            .unwrap_or_default();
+        return ok(json!({ "data": { "Page": { "media": media } } }));
+    }
+    match body["variables"]["id"].as_i64().and_then(find) {
+        Some(m) => ok(json!({ "data": { "Media": m } })),
+        None => ResponseTemplate::new(404),
+    }
+}
+
+/// A file as the scan reads it from its path under the scanned folder.
+fn scanned(rel: &str) -> CandidateFile {
+    let path = PathBuf::from(rel);
+    let parsed = manual_import::parse::parse_file(&path);
+    CandidateFile {
+        file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        path,
+        rel_path: rel.to_string(),
+        size_bytes: 1,
+        parsed_title: parsed.title,
+        title_source: parsed.title_source,
+        season: parsed.season,
+        episode: parsed.episode,
+        year: parsed.year,
+        group: parsed.group,
+        quality_label: "Unknown".into(),
+        selected: true,
+        episode_count: parsed.episode_count,
+        special: parsed.special,
+        source_episode: None,
+    }
+}
+
+/// The entry and episode the scan proposes for each path, in order.
+async fn proposed(paths: &[&str]) -> Vec<(i64, Option<i32>, bool)> {
+    let (mut groups, unmatched) =
+        manual_import::group_files(paths.iter().map(|p| scanned(p)).collect());
+    assert!(unmatched.is_empty());
+    manual_import::match_groups(&mut groups, &|| false).await;
+    paths
+        .iter()
+        .map(|p| {
+            let (g, f) = groups
+                .iter()
+                .find_map(|g| g.files.iter().find(|f| f.rel_path == *p).map(|f| (g, f)))
+                .unwrap_or_else(|| panic!("{p} left the review"));
+            let id = g.picked().map(|e| e.id).unwrap_or_default();
+            (id, f.episode, g.low_confidence)
+        })
+        .collect()
+}
+
+/// AniList over [`MEDIA`], and the published mappings' TMDB rows for it.
+async fn start_franchises() -> MockServer {
+    anilist::reset_state_for_tests();
+    let mock = MockServer::start().await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(answer)
+        .mount(&mock)
+        .await;
+    anibridge::seed_tmdb_episode_spans_for_tests(&[
+        (65942, 1, 1, 25, 21355, 1),
+        (65942, 1, 26, 38, 108632, 1),
+        (65942, 1, 67, 85, 189046, 1),
+        (220542, 1, 1, 24, 161645, 1),
+        (220542, 1, 25, 48, 176301, 1),
+        (220542, 1, 49, i32::MAX, 195516, 1),
+        (117061, 1, 1, 12, 128712, 1),
+        (117061, 2, 1, 13, 152677, 1),
+        (105248, 1, 1, 10, 120377, 1),
+        (105248, 2, 1, 10, 195539, 1),
+        (45790, 1, 1, 26, 14719, 1),
+        (45790, 6, 1, 1, 190327, 1),
+        (45790, 6, 2, 12, 210482, 1),
+        (120089, 1, 1, 12, 140960, 1),
+        (120089, 1, 13, 25, 142838, 1),
+        (30983, 1, 1, i32::MAX, 235, 1),
+    ])
+    .await;
+    mock
+}
+
+async fn stop_franchises() {
+    anibridge::clear_cache_for_tests().await;
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+}
+
+/// Every path is proposed as `(entry, episode)`, with nothing to check.
+async fn assert_proposed(expected: &[(&str, i64, i32)]) {
+    let paths: Vec<&str> = expected.iter().map(|(p, _, _)| *p).collect();
+    for ((path, id, ep), got) in expected.iter().zip(proposed(&paths).await) {
+        assert_eq!(got, (*id, Some(*ep), false), "{path}");
+    }
+}
+
+// Three tests, not one: the AniList client spaces its requests, and nextest
+// runs these side by side.
+
+/// One series folder per AniList entry, every file `S01`: Ryokan's own
+/// library, where the title's season words say which entry it is.
+#[tokio::test]
+async fn a_series_per_season_library_matches_the_season_in_the_title() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "Re_ZERO -Starting Life in Another World- Season 4/Season 01/Re_ZERO -Starting Life in Another World- Season 4 - S01E01.mkv",
+            189046,
+            1,
+        ),
+        (
+            "Re_ZERO -Starting Life in Another World- Season 4/Season 01/Re_ZERO -Starting Life in Another World- Season 4 - S01E19.mkv",
+            189046,
+            19,
+        ),
+        (
+            "The Apothecary Diaries Season 3/Season 01/The Apothecary Diaries Season 3 - S01E01.mkv",
+            195516,
+            1,
+        ),
+        (
+            "The Apothecary Diaries Season 3/Season 01/Kusuriya no Hitorigoto 3rd Season - S01E12 - Episode 12.mkv",
+            195516,
+            12,
+        ),
+        (
+            "The Detective Is Already Dead Season 2/Season 01/The Detective Is Already Dead Season 2 - S01E08 - Episode 8.mkv",
+            152677,
+            8,
+        ),
+        (
+            "The Detective Is Already Dead Season 2/Season 01/Tantei wa Mou, Shindeiru. Season 2 - S01E11 - Episode 11.mkv",
+            152677,
+            11,
+        ),
+        (
+            "The Detective Is Already Dead Season 2/Season 01/[SubsPlease] Tantei wa Mou, Shindeiru. S2 - 03 (1080p) [A555AD35].mkv",
+            152677,
+            3,
+        ),
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// The same library's sequels and spin-offs that no season marker names.
+#[tokio::test]
+async fn a_series_per_entry_library_matches_the_entry_in_the_title() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "Cyberpunk_ Edgerunners 2/Season 01/Cyberpunk_ Edgerunners 2 - S01E01 - Last Chance for a Slow Dance.mkv",
+            195539,
+            1,
+        ),
+        (
+            "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE/Season 01/[Erai-raws] JoJo no Kimyou na Bouken - Steel Ball Run - 01 [1080p NF WEB-DL AVC AAC][MultiSub][182262FE].mkv",
+            190327,
+            1,
+        ),
+        // The release counts on from 1st STAGE's one episode.
+        (
+            "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE/Season 01/[Erai-raws] JoJo no Kimyou na Bouken - Steel Ball Run - 06 [1080p NF WEBRip HEVC AAC][MultiSub][01519664].mkv",
+            210482,
+            5,
+        ),
+        (
+            "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE/Season 01/STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE - S01E09 - Frightening Monsters, Part 2.mkv",
+            210482,
+            9,
+        ),
+        // Both cours are TMDB's season 1.
+        (
+            "SPY x FAMILY Cour 2/Season 01/SPY x FAMILY Cour 2 - S01E03.mkv",
+            142838,
+            3,
+        ),
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// TMDB's layout: the show's name, and a season 1 that runs on through the
+/// sequels.
+#[tokio::test]
+async fn a_tmdb_season_one_is_still_mapped_by_its_numbers() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "Re ZERO Starting Life in Another World/Season 01/Re ZERO Starting Life in Another World - S01E05.mkv",
+            21355,
+            5,
+        ),
+        (
+            "Re ZERO Starting Life in Another World/Season 01/Re ZERO Starting Life in Another World - S01E70.mkv",
+            189046,
+            4,
+        ),
+        (
+            "The Apothecary Diaries/Season 01/The Apothecary Diaries - S01E30.mkv",
+            176301,
+            6,
+        ),
+        // The name TMDB has for Detective Conan. The search's best match for
+        // it is a special.
+        ("Case Closed/Season 01/Case Closed - S01E05.mkv", 235, 5),
+    ])
+    .await;
+
+    // A season AniList does not find is flagged, not passed off as the first.
+    let got = proposed(&[
+        "The Apothecary Diaries Season 9/Season 01/The Apothecary Diaries Season 9 - S01E01.mkv",
+    ])
+    .await;
+    assert!(got[0].2, "{got:?}");
+    stop_franchises().await;
 }

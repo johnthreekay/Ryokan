@@ -10,6 +10,11 @@
 //! as its E17). Files no span covers keep their numbers and the search's
 //! pick.
 //!
+//! Season 1 is the exception. A library with one series per AniList entry,
+//! Ryokan's own included, writes `S01` for every one of them
+//! (`Cyberpunk Edgerunners 2 - S01E05`), and TMDB's season 1 is the
+//! franchise's first entry. A title that names a later entry keeps it.
+//!
 //! [`apply_absolute_numbering`] handles a folder with no season and
 //! absolute numbers (`Jujutsu Kaisen - 55.mkv`): when the numbers run past
 //! the matched entry's count, it follows the TV `SEQUEL` chain and routes
@@ -20,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{CandidateFile, SeriesGroup};
+use super::{CandidateFile, SeriesGroup, matching};
 use crate::services::anibridge;
 use crate::services::anilist::{self, AnimeDetail, AnimeEntry};
 
@@ -53,6 +58,24 @@ async fn tmdb_show_for(group: &SeriesGroup) -> Option<i64> {
         }
     }
     None
+}
+
+/// An entry's titles and synonyms.
+fn every_name(d: &AnimeDetail) -> Vec<&str> {
+    [&d.title_romaji, &d.title_english, &d.title_native]
+        .into_iter()
+        .chain(&d.synonyms)
+        .map(String::as_str)
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// The group as it was, noting the mapped entry that could not be looked up.
+fn left_as_parsed(mut group: SeriesGroup, al: i64, season: i32, error: &str) -> SeriesGroup {
+    group.mapping_note = Some(format!(
+        "TMDB mapping names AniList entry {al} for season {season}, but the lookup failed: {error}"
+    ));
+    group
 }
 
 /// Resolve `group` through the TMDB mapping into the groups that replace
@@ -105,6 +128,28 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
         return vec![group];
     }
 
+    // `S01` may be the pick's own when TMDB's season 1 starts with another
+    // entry and the mapping would take files from the pick.
+    let first = order[0];
+    if season == 1
+        && let Some(pick) = group.picked()
+        && pick.id != first
+        && mapped.keys().any(|idx| order[*idx] != pick.id)
+    {
+        match anilist::get_anime_detail(first).await {
+            Ok(d) if matching::names_over(&group.parsed_title, pick, &every_name(&d)) => {
+                let mut g = group;
+                // The number counts within the entry, as in a folder with
+                // no season.
+                g.tmdb_season = None;
+                g.mapping_note = Some("Season 1 is the matched entry's own".to_string());
+                return vec![g];
+            }
+            Ok(_) => {}
+            Err(e) => return vec![left_as_parsed(group, first, season, &e)],
+        }
+    }
+
     // Fetch the mapped entries the title search left out. If AniList can't
     // answer, keep the group as it was rather than renumber against the
     // wrong entry.
@@ -116,13 +161,7 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
         }
         match anilist::get_anime_detail(al).await {
             Ok(d) => candidates.push(entry_from_detail(&d)),
-            Err(e) => {
-                let mut g = group;
-                g.mapping_note = Some(format!(
-                    "TMDB mapping names AniList entry {al} for season {season}, but the lookup failed: {e}"
-                ));
-                return vec![g];
-            }
+            Err(e) => return vec![left_as_parsed(group, al, season, &e)],
         }
     }
 
@@ -139,7 +178,11 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
         g.files = files;
         g.candidates = candidates.clone();
         g.pick = pick;
-        g.low_confidence = false;
+        // A mapped pick is not a guess, unless the title says a season the
+        // entry is not.
+        g.low_confidence = g
+            .picked()
+            .is_some_and(|e| matching::lacks_stated_season(&g.parsed_title, e));
         g.search_error = None;
         g.resolved_by_id = true;
         g.mapping_note = Some(if split && lo <= hi {

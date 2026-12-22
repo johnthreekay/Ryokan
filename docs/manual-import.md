@@ -69,7 +69,7 @@ Files with no series name in the file name or in any folder above them are liste
 
 **Episode number.** A file holding several episodes, such as `Title - 05-06.mkv`, is recorded for each of them.
 
-**Season.** Ryokan reads it from `S02E01`, from a marker in the title (`S2`, `Season 2`, `2nd Season`, `II`), or from a `Season 3` folder. A year in the name, as in `Hunter x Hunter (2011)`, helps pick the right remake.
+**Season.** Ryokan reads it from `S02E01`, from a marker in the title (`S2`, `Season 2`, `2nd Season`, `II`), or from a `Season 3` folder. A marker in the title counts even when the file says `S01`: `The Apothecary Diaries Season 3 - S01E05.mkv`, the way Ryokan itself names files, is episode 5 of season 3. A year in the name, as in `Hunter x Hunter (2011)`, helps pick the right remake.
 
 Each AniList season is its own series in Ryokan, with episodes numbered from 1. So in the preview:
 

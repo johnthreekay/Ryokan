@@ -325,12 +325,21 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
     // A season marker in the title leaves it (AniList can't match it) and
     // names the season. An explicit `S03E18` wins over it; a `Season N`
     // folder is the last resort.
+    //
+    // Beside an `S01` (or `S00`) the marker stays: `Show Season 4 - S01E05`
+    // is a library with one series per AniList entry, Ryokan's own naming
+    // included. The S01 counts within that entry, and the title is all that
+    // says which entry it is.
     let mut season = season;
     if let Some(t) = title.take() {
         let (clean, marker) = split_season_marker(&t);
-        title = Some(clean);
-        if season.is_none() {
-            season = marker;
+        if marker.is_some_and(|m| m > 1) && season.is_some_and(|s| s <= 1) {
+            title = Some(t);
+        } else {
+            title = Some(clean);
+            if season.is_none() {
+                season = marker;
+            }
         }
     }
     // The marker that flagged the special (`- OVA 02`) names the Specials
@@ -524,6 +533,45 @@ mod tests {
             assert_eq!(f.season, Some(season), "{path}");
             assert_eq!(f.episode, Some(ep), "{path}");
         }
+    }
+
+    #[test]
+    fn a_later_seasons_own_name_keeps_its_marker_beside_s01() {
+        // Ryokan's own file names, and folders that hold them.
+        for (path, title) in [
+            (
+                "Re_ZERO -Starting Life in Another World- Season 4/Season 01/Re_ZERO -Starting Life in Another World- Season 4 - S01E01.mkv",
+                "Re ZERO Starting Life in Another World- Season 4",
+            ),
+            (
+                "The Apothecary Diaries Season 3/Season 01/Kusuriya no Hitorigoto 3rd Season - S01E12 - Episode 12.mkv",
+                "Kusuriya no Hitorigoto 3rd Season",
+            ),
+            (
+                "The Detective Is Already Dead Season 2/Season 01/The Detective Is Already Dead Season 2 - S01E08 - Episode 8.mkv",
+                "The Detective Is Already Dead Season 2",
+            ),
+            (
+                "Mob Psycho 100 II/Season 01/S01E05.mkv",
+                "Mob Psycho 100 II",
+            ),
+        ] {
+            let f = p(path);
+            assert_eq!(f.title.as_deref(), Some(title), "{path}");
+            assert_eq!(f.season, Some(1), "{path}");
+        }
+        // Its specials belong to the same entry.
+        let f = p("Mob Psycho 100 II/Specials/Mob Psycho 100 II - S00E01.mkv");
+        assert_eq!(f.title.as_deref(), Some("Mob Psycho 100 II"));
+        assert!(f.special);
+        // A season that agrees with the marker, or a marker of season 1,
+        // says nothing the title has to keep.
+        let f = p("Mob Psycho 100/Season 02/Mob Psycho 100 II - S02E05.mkv");
+        assert_eq!(f.title.as_deref(), Some("Mob Psycho 100"));
+        assert_eq!(f.season, Some(2));
+        let f = p("Mob Psycho 100 Season 1/Mob Psycho 100 Season 1 - S01E05.mkv");
+        assert_eq!(f.title.as_deref(), Some("Mob Psycho 100"));
+        assert_eq!(f.season, Some(1));
     }
 
     #[test]

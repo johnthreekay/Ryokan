@@ -614,9 +614,10 @@ pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
             };
             // Judge confidence against what was searched: after a user
             // re-search the parsed title is stale.
-            group.low_confidence = group
-                .picked()
-                .is_some_and(|e| matching::is_low_confidence(&group.query, e));
+            group.low_confidence = group.picked().is_some_and(|e| {
+                matching::is_low_confidence(&group.query, e)
+                    || (with_fallbacks && matching::lacks_stated_season(&group.parsed_title, e))
+            });
         }
         Err(e) => {
             group.candidates.clear();

@@ -6,10 +6,12 @@
 //! so), reranks the results by what the files know (year, file count,
 //! season), and flags a weak top pick for the preview.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
+use super::parse::split_season_marker;
 use crate::services::anilist::AnimeEntry;
 use crate::services::library_link::share_substantive_token;
 use crate::services::release_title;
@@ -56,7 +58,8 @@ pub fn build_query(title: &str, season: Option<i32>) -> String {
 }
 
 /// Queries to try, in order, when `query` came back empty: the bare
-/// title (drops the `season N` suffix), then the title cut at its
+/// title (drops the `season N` suffix), a title that kept its season
+/// marker as `season N` and then without it, then the title cut at its
 /// first ` - ` / `: ` subtitle separator or parenthetical. Each entry
 /// is distinct from `query` and from the ones before it.
 pub fn fallback_queries(title: &str, query: &str) -> Vec<String> {
@@ -73,6 +76,11 @@ pub fn fallback_queries(title: &str, query: &str) -> Vec<String> {
         }
     };
     push(title.to_string());
+    let (bare, marker) = split_season_marker(title);
+    if marker.is_some() {
+        push(build_query(&bare, marker));
+        push(bare);
+    }
     let head = title
         .split_once(" - ")
         .or_else(|| title.split_once(": "))
@@ -209,14 +217,19 @@ pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -
         }
     }
 
-    match (input.season, entry_season_marker(entry)) {
-        (Some(want), Some(have)) if want > 1 && want == have => score += 0.15,
-        (Some(want), Some(have)) if want > 1 && want != have => score -= 0.10,
-        (Some(want), None) if want > 1 => score -= 0.05,
+    let later = |n: &i32| *n > 1;
+    let want = input
+        .season
+        .filter(later)
+        .or_else(|| season_marker(input.title).filter(later));
+    match (want, entry_season_marker(entry)) {
+        (Some(want), Some(have)) if want == have => score += 0.15,
+        (Some(_), Some(_)) => score -= 0.10,
+        (Some(_), None) => score -= 0.05,
         // Files say season 1 (or nothing); an entry advertising a
         // later season is probably the wrong one.
-        (Some(1) | None, Some(_)) => score -= 0.10,
-        _ => {}
+        (None, Some(_)) => score -= 0.10,
+        (None, None) => {}
     }
 
     score - 0.02 * position as f32
@@ -244,6 +257,62 @@ pub fn is_low_confidence(title: &str, entry: &AnimeEntry) -> bool {
     .iter()
     .any(|slot| !slot.is_empty() && share_substantive_token(title, slot));
     !shares || best_slot_similarity(title, entry) < 0.45
+}
+
+fn title_slots(entry: &AnimeEntry) -> impl Iterator<Item = &str> {
+    [
+        entry.title_romaji.as_str(),
+        entry.title_english.as_str(),
+        entry.title_native.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+}
+
+/// True when the title kept a later season's marker (`Show Season 3`) and
+/// the entry's names do not say that season.
+pub fn lacks_stated_season(title: &str, entry: &AnimeEntry) -> bool {
+    split_season_marker(title)
+        .1
+        .is_some_and(|n| n > 1 && title_slots(entry).all(|slot| season_marker(slot) != Some(n)))
+}
+
+/// A title's words, a closing season marker read as one, so
+/// `Overlord Season 4` and `Overlord IV` are the same name.
+fn name_words(title: &str) -> HashSet<String> {
+    let (bare, season) = split_season_marker(title);
+    normalize_title(&bare)
+        .split(' ')
+        .map(str::to_string)
+        .chain(season.map(|n| format!("season {n}")))
+        .collect()
+}
+
+/// How far `said` is from the nearest of `names`: the fewest words of it
+/// that a name lacks, and the fewest words the two do not share.
+fn name_gap<'a>(said: &HashSet<String>, names: impl Iterator<Item = &'a str>) -> (usize, usize) {
+    let mut gap = (usize::MAX, usize::MAX);
+    for name in names {
+        let words = name_words(name);
+        let missing = said.difference(&words).count();
+        gap.0 = gap.0.min(missing);
+        gap.1 = gap.1.min(missing + words.difference(said).count());
+    }
+    gap
+}
+
+/// True when `title` names `pick` and not the franchise's first entry: it
+/// says a word the first entry is not called by, and is nearer to `pick`'s
+/// name overall.
+///
+/// `first_names` holds the first entry's synonyms as well as its titles. A
+/// show's name on TMDB is often only a synonym (`Case Closed` for Detective
+/// Conan), and it must not pass for the special with that in its title.
+pub fn names_over(title: &str, pick: &AnimeEntry, first_names: &[&str]) -> bool {
+    let said = name_words(title);
+    let (pick_missing, pick_apart) = name_gap(&said, title_slots(pick));
+    let (first_missing, first_apart) = name_gap(&said, first_names.iter().copied());
+    pick_missing < first_missing && pick_apart < first_apart
 }
 
 #[cfg(test)]
@@ -416,6 +485,155 @@ mod tests {
         ];
         let ranked = rank_entries(&input, entries);
         assert_eq!(ranked[0].id, 1);
+    }
+
+    #[test]
+    fn a_marker_the_title_kept_ranks_its_season_first() {
+        // AniList's order for the bare name: Season 4 comes sixth.
+        let base = "Re:ZERO -Starting Life in Another World-";
+        let entries = vec![
+            entry(
+                21355,
+                "Re:Zero kara Hajimeru Isekai Seikatsu",
+                base,
+                "TV",
+                Some(2016),
+            ),
+            entry(
+                163134,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 3rd Season",
+                &format!("{base} Season 3"),
+                "TV",
+                Some(2024),
+            ),
+            entry(
+                100049,
+                "Re:Zero kara Hajimeru Isekai Seikatsu OVA",
+                &format!("{base} OVAs"),
+                "OVA",
+                Some(2018),
+            ),
+            entry(
+                108632,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season",
+                &format!("{base} Season 2"),
+                "TV",
+                Some(2020),
+            ),
+            entry(
+                219904,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 5th Season",
+                "",
+                "TV",
+                None,
+            ),
+            entry(
+                189046,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 4th Season",
+                &format!("{base} Season 4"),
+                "TV",
+                Some(2026),
+            ),
+            entry(
+                119661,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2",
+                &format!("{base} Season 2 Part 2"),
+                "TV",
+                Some(2021),
+            ),
+        ];
+        for (title, id) in [
+            ("Re ZERO Starting Life in Another World- Season 4", 189046),
+            (
+                "Re ZERO Starting Life in Another World Season 2 Part 2",
+                119661,
+            ),
+            ("Re ZERO Starting Life in Another World", 21355),
+        ] {
+            let input = RankInput {
+                title,
+                season: None,
+                year: None,
+                file_count: 19,
+            };
+            assert_eq!(rank_entries(&input, entries.clone())[0].id, id, "{title}");
+        }
+        let first = &entries[0];
+        let fourth = &entries[5];
+        let title = "Re ZERO Starting Life in Another World- Season 4";
+        assert!(lacks_stated_season(title, first));
+        assert!(!lacks_stated_season(title, fourth));
+        assert!(!lacks_stated_season(
+            "Re ZERO Starting Life in Another World",
+            first
+        ));
+    }
+
+    #[test]
+    fn a_kept_marker_has_its_own_fallback_queries() {
+        assert_eq!(
+            fallback_queries(
+                "Kusuriya no Hitorigoto 3rd Season",
+                "Kusuriya no Hitorigoto 3rd Season"
+            ),
+            vec!["Kusuriya no Hitorigoto season 3", "Kusuriya no Hitorigoto"]
+        );
+    }
+
+    #[test]
+    fn names_over_needs_a_word_the_first_entry_is_not_called_by() {
+        let pick = |romaji: &str, english: &str| entry(1, romaji, english, "TV", None);
+        let edgerunners_2 = pick("Cyberpunk: Edgerunners 2", "Cyberpunk: Edgerunners 2");
+        let stage_1 = pick(
+            "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+            "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE",
+        );
+        let jojo: &[&str] = &[
+            "JoJo no Kimyou na Bouken (TV)",
+            "JoJo's Bizarre Adventure (TV)",
+        ];
+        let overlord_4 = pick("Overlord IV", "Overlord IV");
+        let nise = pick("Nisemonogatari", "Nisemonogatari");
+        let second = pick(
+            "Monogatari Series: Second Season",
+            "Monogatari Series: Second Season",
+        );
+        let suspects = pick(
+            "Meitantei Conan: 16 Nin no Yougisha",
+            "Case Closed: 16 Suspects",
+        );
+        let conan: &[&str] = &["Meitantei Conan", "Detective Conan", "Case Closed"];
+
+        for (title, pick, first, want) in [
+            (
+                "Cyberpunk Edgerunners 2",
+                &edgerunners_2,
+                &["Cyberpunk: Edgerunners"][..],
+                true,
+            ),
+            (
+                "Cyberpunk Edgerunners",
+                &edgerunners_2,
+                &["Cyberpunk: Edgerunners"],
+                false,
+            ),
+            (
+                "JoJo no Kimyou na Bouken - Steel Ball Run",
+                &stage_1,
+                jojo,
+                true,
+            ),
+            ("JoJo's Bizarre Adventure", &stage_1, jojo, false),
+            // `Season 4` and `IV` are one marker.
+            ("Overlord Season 4", &overlord_4, &["Overlord"], true),
+            ("Nisemonogatari", &nise, &["Bakemonogatari"], true),
+            // TMDB's names for these shows, which the first entry's own
+            // titles do not hold.
+            ("Monogatari", &second, &["Bakemonogatari"], false),
+            ("Case Closed", &suspects, conan, false),
+        ] {
+            assert_eq!(names_over(title, pick, first), want, "{title}");
+        }
     }
 
     #[test]
