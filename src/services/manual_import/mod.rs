@@ -105,7 +105,10 @@ pub enum SessionStatus {
     Importing,
     /// The import job finished (or was cancelled part-way).
     Done(Box<ImportReport>),
-    Failed(String),
+    /// The scan ended with an error. A sentence for the page.
+    ScanFailed(String),
+    /// The import did, or was refused.
+    ImportFailed(String),
 }
 
 /// One video file under the walk root, as parsed.
@@ -356,11 +359,11 @@ pub async fn start_preview(state: &AppState, session: ImportSession) {
         .await;
         let outcome: Result<(), String> = match result {
             Ok(r) => r,
-            Err(_) => Err("the scan crashed; see the server log".to_string()),
+            Err(_) => Err("The scan crashed. See the server log.".to_string()),
         };
         if let Err(msg) = outcome {
             session::update(&state.import_sessions, &id, |s| {
-                s.status = SessionStatus::Failed(msg.clone());
+                s.status = SessionStatus::ScanFailed(msg.clone());
             });
             logger::warn(
                 &state.db,
@@ -381,11 +384,11 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
     let state = &state;
     let id = id.as_str();
     let Some(session) = session::get(&state.import_sessions, id) else {
-        return Err("preview session vanished".to_string());
+        return Err("The preview has expired.".to_string());
     };
     let cfg = config::get_config(&state.db)
         .await
-        .map_err(|e| format!("config read failed: {e}"))?
+        .map_err(|e| format!("Settings could not be read: {e}"))?
         .unwrap_or_default();
 
     progress::emit(
@@ -459,7 +462,7 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
         )
     })
     .await
-    .map_err(|e| format!("parse task failed: {e}"))?;
+    .map_err(|e| format!("The file names could not be read: {e}"))?;
     progress::emit(
         "match",
         "info",

@@ -225,7 +225,7 @@
 {% else if step == "failed" %}
 <h3 class="import-title">Import an existing library</h3>
 <div class="alert alert-error" role="alert">
-    <strong>The scan of <code>{{ root }}</code> failed.</strong> {{ failed_message }}
+    <strong>The {{ failed_job }} <code>{{ root }}</code> failed.</strong> {{ failed_message }}
 </div>
 <a href="/library/import" class="btn btn-primary">Start over</a>
 

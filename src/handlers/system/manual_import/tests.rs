@@ -1520,6 +1520,27 @@ mod import_router_tests {
     }
 
     #[tokio::test]
+    async fn the_failed_page_names_what_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let src = tmp.path().join("src");
+        let id = session_with_files(&state, &src, true);
+        let app = router(state.clone());
+        for (status, job) in [
+            (SessionStatus::ScanFailed("Why.".into()), "scan of"),
+            (SessionStatus::ImportFailed("Why.".into()), "import from"),
+        ] {
+            session::update(&state.import_sessions, &id, |s| s.status = status);
+            let body = get_page(&app, &format!("/library/import?session={id}")).await;
+            let said = format!(
+                "The {job} <code>{}</code> failed.</strong> Why.",
+                src.display()
+            );
+            assert!(body.contains(&said), "{said}: {body}");
+        }
+    }
+
+    #[tokio::test]
     async fn done_page_renders_the_report() {
         let tmp = tempfile::tempdir().unwrap();
         let db = in_memory_pool().await;

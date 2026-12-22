@@ -127,11 +127,13 @@ async fn an_empty_folder_in_the_librarys_place_is_not_the_library() {
     assert_eq!(lib.held().await, (vec![1], true));
 
     // The bin Ryokan makes inside the root does not fill it.
-    let mut cfg = lib.cfg.clone();
     for bin in [".recycle", "Recycle Bin/ryokan"] {
         let bin = lib.root().join(bin);
         std::fs::create_dir_all(&bin).unwrap();
-        cfg.recycle_bin_path = bin.to_string_lossy().into_owned();
+        let cfg = config::Config {
+            recycle_bin_path: bin.to_string_lossy().into_owned(),
+            ..lib.cfg.clone()
+        };
         assert!(!media_root_is_there(&lib.db, &cfg).await, "{bin:?}");
         std::fs::remove_dir_all(&bin).unwrap();
     }
@@ -155,6 +157,25 @@ async fn an_empty_root_never_seen_before_is_not_the_library_either() {
     assert!(lib.is_there().await);
     std::fs::remove_dir(lib.root().join("New")).unwrap();
     assert!(lib.is_there().await);
+}
+
+/// The same install, and a backup that runs before the share is back makes
+/// its folder in the mount point.
+#[tokio::test]
+async fn a_backup_made_while_the_share_is_away_does_not_fill_the_root() {
+    let mut lib = Library::new().await;
+    lib.import_the_first_episode().await;
+    lib.unmount();
+    let backups = lib.root().join("backups");
+    lib.cfg.backup_directory = backups.to_string_lossy().into_owned();
+    crate::services::backup::make_backup_dir(&backups, &lib.cfg.media_root).unwrap();
+    std::fs::write(backups.join("ryokan-backup.zip"), b"zip").unwrap();
+    assert!(!lib.is_there().await);
+    assert_eq!(lib.held().await, (vec![1], true));
+
+    lib.mount_again();
+    assert!(lib.is_there().await);
+    assert_eq!(lib.held().await, (vec![1], false));
 }
 
 #[tokio::test]

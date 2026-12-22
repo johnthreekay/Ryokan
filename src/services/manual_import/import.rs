@@ -142,11 +142,11 @@ pub async fn start_import(
         .await;
         let outcome: Result<ImportReport, String> = match result {
             Ok(r) => r,
-            Err(_) => Err("the import crashed; see the server log".to_string()),
+            Err(_) => Err("The import crashed. See the server log.".to_string()),
         };
         if let Err(msg) = outcome {
             session::update(&state.import_sessions, &id, |s| {
-                s.status = SessionStatus::Failed(msg.clone());
+                s.status = SessionStatus::ImportFailed(msg.clone());
             });
             logger::error(
                 &state.db,
@@ -379,21 +379,21 @@ pub async fn run_import(
 ) -> Result<ImportReport, String> {
     let state = &state;
     let Some(sess) = session::get(&state.import_sessions, &session_id) else {
-        return Err("preview session vanished".to_string());
+        return Err("The preview has expired.".to_string());
     };
     let cfg = config::get_config(&state.db)
         .await
-        .map_err(|e| format!("config read failed: {e}"))?
+        .map_err(|e| format!("Settings could not be read: {e}"))?
         .unwrap_or_default();
     let media_root = cfg.media_root.trim().to_string();
     if media_root.is_empty() {
-        return Err("media root is not set".to_string());
+        return Err("The media root is not set.".to_string());
     }
     // An unmounted share takes no import, and only folders below the root
     // are the import's to create.
     if !library_root::media_root_is_there(&state.db, &cfg).await {
         return Err(format!(
-            "the media root is not there. {}",
+            "The media root is not there. {}",
             library_root::describe_not_there(&cfg)
         ));
     }
@@ -1137,7 +1137,7 @@ pub async fn run_import(
     session::update(&state.import_sessions, &session_id, |s| {
         s.status = SessionStatus::Done(Box::new(report.clone()));
     })
-    .ok_or_else(|| "preview session vanished".to_string())?;
+    .ok_or_else(|| "The preview has expired.".to_string())?;
     progress::emit("done", kind, title, Some(body), true).await;
     Ok(report)
 }
@@ -1655,7 +1655,8 @@ mod tests {
         );
         let error = run_import(f.state.clone(), id, OPTS).await.unwrap_err();
         assert!(
-            error.contains("Check that the library is mounted"),
+            error.starts_with("The media root is not there. ")
+                && error.contains("Check that the library is mounted"),
             "{error}"
         );
         assert_eq!(fs::read_dir(&f.media).unwrap().count(), 0);

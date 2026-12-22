@@ -238,7 +238,7 @@ fn recent_status(status: &SessionStatus) -> &'static str {
         SessionStatus::Ready => "Ready to review",
         SessionStatus::Importing => "Importing",
         SessionStatus::Done(_) => "Imported",
-        SessionStatus::Failed(_) => "Failed",
+        SessionStatus::ScanFailed(_) | SessionStatus::ImportFailed(_) => "Failed",
     }
 }
 
@@ -300,6 +300,8 @@ struct ImportTemplate {
     write_size: String,
     /// Hardlink mode across filesystems: the import would copy.
     cross_fs_warning: bool,
+    /// What failed, as the message names it before the folder.
+    failed_job: &'static str,
     failed_message: String,
     groups: Vec<GroupCard>,
     unmatched: Vec<UnmatchedView>,
@@ -652,6 +654,7 @@ fn base_template(ctx: &RenderContext) -> ImportTemplate {
         summary: SessionSummary::default(),
         write_size: String::new(),
         cross_fs_warning: false,
+        failed_job: "",
         failed_message: String::new(),
         groups: Vec::new(),
         unmatched: Vec::new(),
@@ -796,8 +799,12 @@ async fn render_session_page(state: &AppState, id: &str, notice: String) -> Html
             t.report_size = human_bytes(report.bytes_written);
             t.report = (**report).clone();
         }
-        SessionStatus::Failed(msg) => {
+        SessionStatus::ScanFailed(msg) | SessionStatus::ImportFailed(msg) => {
             t.step = "failed";
+            t.failed_job = match session.status {
+                SessionStatus::ImportFailed(_) => "import from",
+                _ => "scan of",
+            };
             t.failed_message = msg.clone();
         }
         SessionStatus::Ready => {

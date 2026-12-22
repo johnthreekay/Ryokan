@@ -215,7 +215,7 @@ struct Skips {
 pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
     let root = &opts.root;
     let meta =
-        std::fs::metadata(root).map_err(|e| format!("cannot read {}: {}", root.display(), e))?;
+        std::fs::metadata(root).map_err(|e| format!("Cannot read {}: {}", root.display(), e))?;
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", root.display()));
     }
@@ -367,7 +367,7 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
 pub async fn walk(opts: WalkOptions) -> Result<WalkOutput, String> {
     tokio::task::spawn_blocking(move || walk_blocking(&opts))
         .await
-        .map_err(|e| format!("walk task failed: {e}"))?
+        .map_err(|e| format!("The folders could not be read: {e}"))?
 }
 
 #[cfg(test)]

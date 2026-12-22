@@ -6,7 +6,7 @@
 //! missing, and an import into it lands on the local disk, hidden once the
 //! share is back.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sqlx::SqlitePool;
@@ -21,9 +21,10 @@ use crate::services::{logger, media};
 const SAY_AGAIN_AFTER: Duration = Duration::from_secs(6 * 3600);
 
 /// The media root as it is now, `None` when it is not a folder Ryokan can
-/// list. A hidden entry is not counted, and neither is the recycle bin,
-/// which Ryokan may have made in it since the share went away.
-fn look_at(media_root: &str, recycle_bin: &Path) -> Option<LibraryRoot> {
+/// list. A hidden entry is not counted, and neither is one of
+/// `own_folders`, which Ryokan may have made in it since the share went
+/// away.
+fn look_at(media_root: &str, own_folders: &[PathBuf]) -> Option<LibraryRoot> {
     let root = Path::new(media_root);
     let meta = std::fs::metadata(root).ok().filter(|m| m.is_dir())?;
     #[cfg(unix)]
@@ -37,7 +38,7 @@ fn look_at(media_root: &str, recycle_bin: &Path) -> Option<LibraryRoot> {
     for entry in std::fs::read_dir(root).ok()? {
         let entry = entry.ok()?;
         if !entry.file_name().to_string_lossy().starts_with('.')
-            && !recycle_bin.starts_with(entry.path())
+            && !own_folders.iter().any(|own| own.starts_with(entry.path()))
         {
             entries += 1;
         }
@@ -74,8 +75,9 @@ fn looks_unmounted(now: &LibraryRoot, last: Option<&LibraryRoot>) -> bool {
 /// [`looks_unmounted`] is the same.
 pub async fn media_root_is_there(db: &SqlitePool, cfg: &config::Config) -> bool {
     let root = cfg.media_root.clone();
-    let bin = cfg.recycle_bin_path.clone();
-    let look = tokio::task::spawn_blocking(move || look_at(&root, Path::new(&bin)))
+    let own_folders =
+        [&cfg.recycle_bin_path, &cfg.backup_directory].map(|p| PathBuf::from(p.trim()));
+    let look = tokio::task::spawn_blocking(move || look_at(&root, &own_folders))
         .await
         .ok()
         .flatten();

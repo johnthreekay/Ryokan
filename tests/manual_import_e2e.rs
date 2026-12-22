@@ -3888,7 +3888,7 @@ impl Library {
             let s = session::get(&self.state.import_sessions, &id).unwrap();
             match s.status {
                 SessionStatus::Ready => return s,
-                SessionStatus::Failed(e) => panic!("{e}"),
+                SessionStatus::ScanFailed(e) => panic!("{e}"),
                 _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
             }
         }
