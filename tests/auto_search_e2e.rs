@@ -9224,3 +9224,107 @@ async fn only_a_release_that_says_bluray_replaces_2160p_files_ryokan_chose() {
     }
     unset_nyaa_base();
 }
+
+// ─── A Seerr request's search ────────────────────────────────────
+
+/// Seerr asks for the current season of One Piece, which the library keeps
+/// at None. AniList has one entry for all of it, and its episode 1 search
+/// finds a TV special (`https://nyaa.si/view/726102`).
+#[tokio::test]
+async fn a_seerr_request_for_one_season_of_one_piece_searches_that_season() {
+    use ryokan::services::anibridge;
+    use tower::ServiceExt;
+    const KEY: &str = "test-sonarr-key-one-season";
+    const SPECIAL: &str = "[HorribleSubs] One Piece - Episode of Sabo - 01 [1080p].mkv";
+
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let page = nyaa_results_page(&format!(
+        "{}{}",
+        nyaa_row(
+            "973c46cb76055156b7aa03d6d368d5014e0eca29",
+            726102,
+            SPECIAL,
+            "2.4 GiB",
+            40,
+        ),
+        nyaa_row(
+            "1156115611561156115611561156115611561156",
+            99156,
+            "[Group] One Piece - 1156 (1080p) [WEB].mkv",
+            "1.4 GiB",
+            80,
+        ),
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(page))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    set_provider_bases(&server.uri());
+    anibridge::seed_mappings_for_tests(include_str!("fixtures/anibridge_seerr_seasons.json")).await;
+
+    let state = build_state().await;
+    let db = state.db.clone();
+    ryokan::test_support::seed_sonarr_enabled(&db, KEY).await;
+    let id = ryokan::test_support::seed_series(&db, 21, "ONE PIECE").await;
+    sqlx::query("UPDATE series SET status = 'RELEASING', monitor_mode = 'none' WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let detail = AnimeDetail {
+        status: "RELEASING".into(),
+        episodes: None,
+        season_year: Some(1999),
+        end_year: None,
+        next_airing_episode: Some(1181),
+        next_airing_at: Some(4_000_000_000),
+        ..detail_for(21, "ONE PIECE")
+    };
+    ryokan::models::metadata_cache::upsert(&db, id, 21, None, &detail)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let seasons: Vec<serde_json::Value> = (0..=23)
+        .map(|n| serde_json::json!({"seasonNumber": n, "monitored": n == 23}))
+        .collect();
+    let request = serde_json::json!({
+        "tvdbId": 81797,
+        "title": "One Piece",
+        "seasons": seasons,
+        "monitored": true,
+        "seriesType": "anime",
+        "addOptions": {"ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": true},
+    });
+    let response = ryokan::test_support::sonarr_router_with_series(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v3/series")
+                .header("x-api-key", KEY)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    let monitored = ryokan::models::monitoring::get_monitored_episode_numbers(&db, id)
+        .await
+        .unwrap();
+    assert_eq!(monitored.first(), Some(&1156), "{} on", monitored.len());
+    assert!(monitored.contains(&1180));
+
+    let calls = wait_for_add_calls(&client, 1).await;
+    let logs = dump_logs(&db).await;
+    assert_eq!(calls.len(), 1, "{logs}");
+    assert!(calls[0].1.starts_with("1156"), "{calls:?}");
+    assert!(logs.contains("| 25 target(s), allow_batch=true"), "{logs}");
+    unset_nyaa_base();
+    unset_provider_bases();
+}

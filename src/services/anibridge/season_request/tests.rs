@@ -208,6 +208,34 @@ fn a_show_that_may_be_another_on_tmdb_keeps_tvdbs_numbers() {
     }
 }
 
+/// The entries below as the mappings have them.
+#[test]
+fn a_long_entry_tmdb_is_not_known_for_is_cut_as_tvdb_cuts_it() {
+    // Urusei Yatsura, one entry and four seasons on TVDB, and an entry in
+    // the last two of its show's. The mappings name no TMDB show for either.
+    let data = records(serde_json::json!({
+        "anilist:1293": {"tvdb_show:75113:s1": {"1-54": "1-54"}, "tvdb_show:75113:s2": {"55-106": "1-52"},
+            "tvdb_show:75113:s3": {"107-149": "1-43"}, "tvdb_show:75113:s4": {"150-195": "1-46"}},
+        "anilist:185644": {"tvdb_show:358138:s9": {"1-8": "1-8"}, "tvdb_show:358138:s10": {"9-15": "1-7"}},
+    }));
+    for numbers in SeasonNumbers::ALL {
+        let by = |tvdb, seasons: &[i32]| found(&data, tvdb, seasons, numbers);
+        assert_eq!(by(75113, &[2]), vec![(1293, 2, part(&[(55, Some(106))]))]);
+        assert_eq!(by(75113, &[3, 4]), vec![(1293, 3, part(&[(107, None)]))]);
+        assert_eq!(by(75113, &[1, 2, 3, 4]), whole(&[1293], 1));
+        assert_eq!(by(358138, &[10]), vec![(185644, 10, part(&[(9, None)]))]);
+    }
+    // Nothing says Seerr counts another way.
+    let data = records(serde_json::json!({
+        "anilist:71001": {"tmdb_show:71:s1": {"1-12": "1-12"}, "tvdb_show:72:s2": {"1-12": "1-12"}},
+        "anilist:71002": {"tmdb_show:73:s1": {"1-12": "1-12"}, "tvdb_show:72:s1": {"1-12": "1-12"}},
+    }));
+    assert!(data.seasons.tmdb_show.is_empty());
+    let asked = resolve(&data, 72, &[2], SeasonNumbers::Tmdb);
+    assert_eq!(asked.entries.len(), 1);
+    assert!(asked.read_as_tvdb.is_empty());
+}
+
 #[test]
 fn the_specials_of_a_series_are_the_episodes_numbered_there() {
     use AskedEpisodes::{All, Unknown};

@@ -14,7 +14,7 @@
 //! - TMDB's numbers need the TMDB show behind the TVDB id. It is taken
 //!   only when each is the other's best match and nothing says their first
 //!   seasons begin with different entries ([`SeasonIndex::linked_show`]).
-//!   Otherwise the season is looked up as TVDB's.
+//!   Otherwise the season is TVDB's, and so are its episodes.
 //! - A season can be part of an entry (One Piece is one entry and 23
 //!   seasons, and one of its episodes is a special on TVDB). The part goes
 //!   with the entry ([`AskedEpisodes`]), so the rest of it isn't monitored.
@@ -487,7 +487,23 @@ impl SeasonIndex {
             // Which TMDB show it is isn't known.
             SeasonNumbers::Tmdb => None,
         };
-        found.unwrap_or_else(|| all_at(listed, Place::Listed))
+        // Looked up as TVDB's season, so of an entry TVDB has there it is
+        // that season's episodes, not every one. One that TMDB cuts too, on
+        // a show that may be another, stays without an answer.
+        found.unwrap_or_else(|| {
+            let with_place = |ids: AnimeIds| {
+                let there = ids.anilist_id.is_some_and(|al| {
+                    on_tvdb.contains(&al)
+                        && !self.entries[&al].in_regular_season_on(SeasonNumbers::Tmdb)
+                });
+                let place = match there {
+                    true => Place::Season(tvdb, season),
+                    false => Place::Listed,
+                };
+                (ids, place)
+            };
+            listed.into_iter().map(with_place).collect()
+        })
     }
 
     /// Which episodes of an entry a request asks for that found it at
@@ -602,7 +618,9 @@ fn resolve(
                     .and_then(|al| index.entries.get(&al))
                     .is_some_and(|e| e.in_regular_season_on(SeasonNumbers::Tmdb))
         };
-        if numbers == SeasonNumbers::Tmdb && found.iter().any(moved) {
+        // Only where TMDB's own seasons are known.
+        let tmdb_known = index.tmdb_show.contains_key(&tvdb_id);
+        if numbers == SeasonNumbers::Tmdb && tmdb_known && found.iter().any(moved) {
             out.read_as_tvdb.push(season);
         }
         for (ids, place) in found {
