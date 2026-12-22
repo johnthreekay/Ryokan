@@ -937,6 +937,43 @@ fn adds(count: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
     count.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Added under Future Episodes while AniList gave no answer: every row is a
+/// guess, and the pushed episode has aired, so it is the backlog the mode
+/// leaves out. Missing Episodes asks for just that, and a row turned on by
+/// hand is no guess.
+#[tokio::test]
+async fn a_push_is_not_grabbed_on_a_row_future_episodes_only_guessed() {
+    use crate::models::monitoring::{MonitorMode, set_episode_monitored};
+    let (state, id, count) =
+        pushed_app("Kyoufu Collector", "HORROR COLLECTOR", 12, "RELEASING").await;
+    let third = "[SubsPlease] Kyoufu Collector - 03 (1080p) [DCDE5ACD].mkv";
+    let eighth = "[SubsPlease] Kyoufu Collector - 08 (1080p) [AA64AFE9].mkv";
+    let set_mode = async |mode| {
+        crate::services::monitoring::set_mode(&state.db, id, mode, Some(true))
+            .await
+            .unwrap();
+    };
+
+    set_mode(MonitorMode::Future).await;
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(third, 'a')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(body.contains("not monitored"), "body: {body}");
+    assert_eq!(adds(&count), 0);
+    assert!(grab_rows(&state.db).await.is_empty());
+
+    set_episode_monitored(&state.db, id, 3, true).await.unwrap();
+    let (_, body) = post_payload(autobrr_webhook_router(state.clone()), &push(third, 'a')).await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+
+    set_mode(MonitorMode::Missing).await;
+    let (_, body) = post_payload(autobrr_webhook_router(state.clone()), &push(eighth, 'b')).await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 2);
+}
+
 #[tokio::test]
 async fn a_push_for_an_unmonitored_series_is_skipped() {
     // Monitor None: not grabbed.

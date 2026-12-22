@@ -317,7 +317,7 @@ async fn rows_for(
         let (aired, tag_rows, monitored) = tokio::join!(
             local_metadata::aired_episode_counts(&state.db),
             episode_tags::active_states_all_series(&state.db),
-            monitoring::get_monitored_all_series(&state.db),
+            monitoring::get_grabbable_all_series(&state.db),
         );
         let (aired, mut tag_rows, monitored) = (
             aired.unwrap_or_default(),
@@ -329,7 +329,7 @@ async fn rows_for(
         let monitored = if gained == 0 {
             monitored
         } else {
-            monitoring::get_monitored_all_series(&state.db)
+            monitoring::get_grabbable_all_series(&state.db)
                 .await
                 .unwrap_or(monitored)
         };
@@ -377,7 +377,7 @@ async fn rows_for_series(
         let _ = monitoring_service::ensure_series_monitoring_rows(&state.db, series).await;
         let (aired, monitored_eps) = tokio::join!(
             local_metadata::aired_episode_count(&state.db, series.id),
-            monitoring::get_monitored_episode_numbers(&state.db, series.id),
+            monitoring::get_grabbable_episode_numbers(&state.db, series.id),
         );
         // In the map only when something counts for the series, as in
         // the library-wide one.

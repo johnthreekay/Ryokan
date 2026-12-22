@@ -410,13 +410,15 @@ pub async fn set_episode_monitored(
     Ok(())
 }
 
-/// Every series' monitored episode numbers in one query, for the
-/// Wanted page's library-wide missing list.
-pub async fn get_monitored_all_series(
+/// [`get_grabbable_episode_numbers`] for every series in one query, for the
+/// Wanted page's library-wide missing list and the library cards' count.
+pub async fn get_grabbable_all_series(
     db: &SqlitePool,
 ) -> Result<std::collections::HashMap<i64, std::collections::HashSet<i32>>, sqlx::Error> {
     let rows: Vec<(i64, i32)> = sqlx::query_as(
-        "SELECT series_id, episode_number FROM episode_monitor_state WHERE monitored = 1",
+        "SELECT m.series_id, m.episode_number \
+         FROM episode_monitor_state m JOIN series s ON s.id = m.series_id \
+         WHERE m.monitored = 1 AND (m.provisional & 1 = 0 OR s.monitor_mode = 'missing')",
     )
     .fetch_all(db)
     .await?;
@@ -461,6 +463,32 @@ pub async fn get_monitored_episode_numbers(
         .into_iter()
         .map(|row| row.get("episode_number"))
         .collect())
+}
+
+/// The monitored episodes something automatic may look for or take (a
+/// search, RSS, autobrr, the Wanted page). [`get_monitored_episode_numbers`]
+/// is what a page shows.
+///
+/// Leaves out the rows Future Episodes wrote while nothing said how far the
+/// series had aired. An episode with a release has aired, so taking one on
+/// such a row is taking the backlog the mode was chosen to leave out. The
+/// same rows of Missing Episodes count: that mode asks for what has aired.
+/// Those two are the only modes that write such rows, and a row set by hand
+/// is never one.
+pub async fn get_grabbable_episode_numbers(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT m.episode_number \
+         FROM episode_monitor_state m JOIN series s ON s.id = m.series_id \
+         WHERE m.series_id = ? AND m.monitored = 1 \
+           AND (m.provisional & 1 = 0 OR s.monitor_mode = 'missing') \
+         ORDER BY m.episode_number ASC",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await
 }
 
 #[cfg(test)]

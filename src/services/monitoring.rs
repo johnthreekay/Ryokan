@@ -22,7 +22,10 @@
 //!   has no dates): the rows are written provisional. Missing Episodes
 //!   takes every episode not on disk, Future Episodes the ones past what
 //!   is on disk, and the first pass that knows better decides them again
-//!   ([`settle`]). A row set by hand is never provisional.
+//!   ([`settle`]). A row set by hand is never provisional. Until then
+//!   nothing automatic downloads for a provisional row of Future Episodes
+//!   (`monitoring::get_grabbable_episode_numbers`): it may be the backlog
+//!   the mode leaves out.
 //! - Through episode n: the split both modes are named for.
 //!
 //! A row is provisional too when the only file that holds its episode
@@ -1149,6 +1152,18 @@ mod row_tests {
         id
     }
 
+    /// The episodes something automatic may take, by both queries.
+    async fn grabbable(db: &SqlitePool, id: i64) -> Vec<i32> {
+        let one = monitoring::get_grabbable_episode_numbers(db, id)
+            .await
+            .unwrap();
+        let all = monitoring::get_grabbable_all_series(db).await.unwrap();
+        let mut from_all: Vec<i32> = all.get(&id).into_iter().flatten().copied().collect();
+        from_all.sort_unstable();
+        assert_eq!(from_all, one);
+        one
+    }
+
     /// The airing slot of an episode, `offset` seconds from now.
     async fn slot(db: &SqlitePool, id: i64, episode: i32, offset: i64) {
         sqlx::query(
@@ -1710,10 +1725,12 @@ mod row_tests {
     }
 
     /// Nothing says how far a MAL series has aired (no schedule, no dates
-    /// while the season runs). Future Episodes takes what is past the
-    /// folder, new episodes join, and the rows wait to be decided.
+    /// while the season runs). Future Episodes marks what is past the
+    /// folder, new episodes join, and the rows wait to be decided: until
+    /// then nothing is grabbed for them, since what a release exists for has
+    /// aired. Missing Episodes grabs for its own.
     #[tokio::test]
-    async fn with_nothing_to_say_what_has_aired_new_episodes_are_still_taken() {
+    async fn with_nothing_to_say_what_has_aired_future_rows_wait_to_be_decided() {
         let db = in_memory_pool().await;
         let root = tempfile::tempdir().unwrap();
         config::save_config(
@@ -1740,6 +1757,7 @@ mod row_tests {
         choose(&db, id, MonitorMode::Future).await;
         assert_eq!(monitored(&db, id).await, (4..=12).collect::<Vec<_>>());
         assert_eq!(provisional(&db, id).await.len(), 12);
+        assert!(grabbable(&db, id).await.is_empty());
         // A thirteenth episode is announced.
         sqlx::query("UPDATE series SET episodes = 13 WHERE id = ?")
             .bind(id)
@@ -1756,6 +1774,7 @@ mod row_tests {
             monitored(&db, id).await,
             [2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
+        assert_eq!(grabbable(&db, id).await, monitored(&db, id).await);
 
         // MyAnimeList calls a series finished on the day its last
         // episode airs. What was taken stands: which of it was still
@@ -1765,6 +1784,35 @@ mod row_tests {
         ensure(&db, id).await;
         assert_eq!(monitored(&db, id).await, (4..=13).collect::<Vec<_>>());
         assert!(provisional(&db, id).await.is_empty());
+    }
+
+    /// The air dates of a series added under Future Episodes arrive after
+    /// the add: only then is there something to grab, and it is what is
+    /// still ahead.
+    #[tokio::test]
+    async fn future_episodes_grabs_nothing_until_it_is_known_what_has_aired() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 203_473, Some(12)).await;
+        set_mode(&db, id, MonitorMode::Future, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(monitored(&db, id).await, (1..=12).collect::<Vec<_>>());
+        assert!(grabbable(&db, id).await.is_empty());
+        monitoring::set_episode_monitored(&db, id, 4, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            grabbable(&db, id).await,
+            [4],
+            "a row set by hand is no guess"
+        );
+
+        for ep in 1..=12 {
+            slot(&db, id, ep, i64::from(ep - 11) * 7 * DAY - DAY).await;
+        }
+        ensure(&db, id).await;
+        assert_eq!(monitored(&db, id).await, [4, 12]);
+        assert_eq!(grabbable(&db, id).await, [4, 12]);
     }
 
     /// An add while AniList is down or throttled writes provisional rows

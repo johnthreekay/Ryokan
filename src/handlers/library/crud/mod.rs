@@ -981,8 +981,8 @@ fn follow_new_series(
         if sync {
             crate::services::external_sync::sync_after_choice(&state).await;
         }
-        let monitored = monitoring::get_monitored_episode_numbers(&state.db, series_id).await;
-        if monitored.is_ok_and(|eps| !eps.is_empty()) && search_follows_choice(&state, true).await {
+        let wanted = monitoring::get_grabbable_episode_numbers(&state.db, series_id).await;
+        if wanted.is_ok_and(|eps| !eps.is_empty()) && search_follows_choice(&state, true).await {
             let _ = auto_search_series(
                 axum::extract::State(state),
                 axum::extract::Path(series_id),

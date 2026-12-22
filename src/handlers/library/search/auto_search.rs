@@ -1526,7 +1526,7 @@ pub(crate) async fn search_series(
         let _ =
             crate::services::monitoring::ensure_series_monitoring_rows(&state.db, tracked_series)
                 .await;
-        monitoring::get_monitored_episode_numbers(&state.db, tracked_series.id)
+        monitoring::get_grabbable_episode_numbers(&state.db, tracked_series.id)
             .await
             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     } else {

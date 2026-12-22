@@ -33,6 +33,8 @@ Sometimes Ryokan can't tell how far a series has aired. This happens when you ad
 
 Once the air dates arrive, those episodes follow the mode as usual. Episodes you set by hand are left alone.
 
+With **Future Episodes**, Ryokan doesn't download those episodes by itself while it can't tell, because some of them may have aired before you picked the mode. If the air dates never arrive, pick **Missing Episodes** or **All Episodes** instead, or choose single episodes yourself: click an episode's bookmark off and on again.
+
 ### Future Seasons
 
 On AniList, each new season is a separate entry linked to the previous one as its sequel. A series set to **Future Seasons** watches for those.

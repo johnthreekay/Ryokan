@@ -2507,7 +2507,7 @@ impl<'a> Gates<'a> {
             cached.clone()
         } else {
             let values: HashSet<i32> =
-                monitoring::get_monitored_episode_numbers(db, found.series.id)
+                monitoring::get_grabbable_episode_numbers(db, found.series.id)
                     .await
                     .unwrap_or_default()
                     .into_iter()
