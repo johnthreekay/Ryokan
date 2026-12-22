@@ -1122,7 +1122,8 @@ async fn expand(
     // present, to correct the grab's coverage below.
     //
     // The grab's list was read off the ticked files as if all were the
-    // parent's. An episode only another entry's file has is not on it.
+    // parent's. An episode only another entry's file has is not on it, and
+    // what the grab wrote for it is undone: nothing of the parent's failed.
     let numbers_of = |named: bool| -> std::collections::HashSet<i32> {
         (0..filenames.len())
             .filter(|i| named_elsewhere(*i) == named && !left_specials.contains(i))
@@ -1137,11 +1138,11 @@ async fn expand(
         .iter()
         .partition(|n| elsewhere.contains(n) && !here.contains(n));
     if !not_held.is_empty() {
-        let _ = episode_tags::mark_grab_failed_for_episodes(
+        let _ = episode_tags::clear_grab_rows_for_removal(
             db,
             parent_series_id,
             torrent_title,
-            &not_held,
+            Some(&not_held),
         )
         .await;
     }

@@ -13,7 +13,7 @@ use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{ScriptedClient, cache_detail, done_file, seeding};
 use super::run_once::{ImportFixture, install_pool, seed_import_fixture, state_and_reason};
 use crate::models::pending_grabs::PendingGrab;
-use crate::models::{grabbed_torrents, metadata_cache, series};
+use crate::models::{episode_tags, grabbed_torrents, metadata_cache, series};
 use crate::services::anilist::{self, AnimeDetail, RelatedEntry};
 use crate::services::download_client::{DownloadClient, DownloadFile};
 use crate::services::identify::{FranchiseGraph, GraphNode};
@@ -199,13 +199,15 @@ async fn import(
 }
 
 /// [`import`] with only the files `ticked` takes confirmed in the picker.
+/// Returns what the target's episodes say of it, by episode, in place of the
+/// grab's state.
 async fn import_ticked(
     hash: &'static str,
     target: i64,
     library: &[i64],
     starts: &str,
     ticked: impl Fn(&str) -> bool,
-) -> BTreeMap<i64, Vec<String>> {
+) -> (BTreeMap<i64, Vec<String>>, BTreeMap<i32, String>) {
     let pack = grabbed(hash, target, library, starts).await;
     let GrabbedPack {
         fx, title, files, ..
@@ -254,7 +256,12 @@ async fn import_ticked(
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    import_downloaded(&pack, ticked).await
+    let landed = import_downloaded(&pack, ticked).await;
+    let tags = episode_tags::get_for_series(&fx.db, fx.series_id)
+        .await
+        .unwrap();
+    let states = tags.into_iter().map(|(n, tag)| (n, tag.state)).collect();
+    (landed, states)
 }
 
 /// Import what `wanted` takes of the pack, all of it downloaded.
@@ -431,9 +438,10 @@ async fn a_second_season_ticked_alone_goes_to_its_series() {
         ),
     ] {
         let ticked = |name: &str| name.starts_with(folder);
-        let landed = import_ticked(hash, first, &[second], starts, ticked).await;
+        let (landed, first_says) = import_ticked(hash, first, &[second], starts, ticked).await;
 
         assert_eq!(landed[&first], Vec::<String>::new(), "{starts}");
+        assert_eq!(first_says, BTreeMap::new(), "{starts}");
         let second = numbers(&landed, second, before);
         assert_eq!(second, (1..=13).collect::<Vec<_>>(), "{starts}");
     }
