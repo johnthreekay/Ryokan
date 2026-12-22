@@ -191,3 +191,25 @@ async fn an_upload_is_repeated_after_a_new_login() {
     assert_eq!(adds.len(), 2);
     assert!(adds.iter().all(|a| a.contains("filename=")), "{adds:?}");
 }
+
+/// A usenet indexer saved as Torznab hands out NZBs, and an expired
+/// session a login page. qBittorrent accepts either link and drops it
+/// afterwards, so neither is sent and the grab fails with the reason.
+#[tokio::test]
+async fn a_link_that_holds_no_torrent_is_refused_and_not_sent() {
+    let nzb = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+               <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>";
+    let page = "<!doctype html><html><body>Rate limited. Please log in.</body></html>";
+    for (body, said) in [(nzb, "an NZB"), (page, "a web page")] {
+        let (_indexer, link) = indexer(ResponseTemplate::new(200).set_body_string(body)).await;
+        let (qbit, client) = new_fixture().await;
+        takes_adds(&qbit).await;
+        let err = client
+            .add_torrent_returning_id(&link, "")
+            .await
+            .unwrap_err();
+        assert!(err.contains(said), "{err}");
+        assert!(!err.contains("apikey"), "{err}");
+        assert_eq!(adds(&qbit).await, Vec::<String>::new(), "{said}");
+    }
+}

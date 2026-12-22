@@ -517,7 +517,15 @@ impl QbitClient {
                 let outcome = self.add_url(&magnet, &id, options).await?;
                 Ok((outcome, id))
             }
-            Ok(FetchedRelease::Nzb | FetchedRelease::NoRelease) | Err(_) => {
+            Ok(FetchedRelease::Nzb) => {
+                Err("The link is an NZB, and qBittorrent takes torrents".into())
+            }
+            // With a hash the indexer does know a torrent here, so the
+            // page may be a login that qBittorrent holds the cookie for.
+            Ok(FetchedRelease::NoRelease) if info_hash.is_empty() => {
+                Err("The link is a web page, not a torrent".into())
+            }
+            Ok(FetchedRelease::NoRelease) | Err(_) => {
                 let outcome = self.add_url(url, info_hash, options).await?;
                 Ok((outcome, info_hash.to_string()))
             }
