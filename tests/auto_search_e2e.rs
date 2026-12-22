@@ -13174,3 +13174,28 @@ async fn the_batch_button_goes_on_to_the_pack_in_the_seasons_own_numbers() {
     assert_eq!(grab.episodes, ["[1,2,3,4,5,6,7,8,9,10,11,12,13]"]);
     unset_nyaa_base();
 }
+
+/// A pack one past the offset. It was filed as episodes 2 to 14 after twelve,
+/// and as 14 to 26 with no offset.
+const COUNTS_FROM_ELSEWHERE: &str = "[Group] Oshi no Ko 2nd Season (14-26) (BD 1080p) [Batch]";
+
+#[tokio::test]
+async fn the_batch_button_leaves_a_season_counted_from_another_number() {
+    let _gate = ENV_LOCK.lock().await;
+    let packs = [(COUNTS_FROM_ELSEWHERE, 50)];
+    let (grab, ..) = batch_grab_of_oshi_no_ko_2(13, "", &packs, false).await;
+    assert_eq!(grab.refused, None);
+    assert_eq!(grab.episodes, ["[1,2,3,4,5,6,7,8,9,10,11,12,13]"]);
+
+    for (offset, setting) in [(12, ""), (0, ""), (13, "anilist"), (12, "absolute")] {
+        let (grab, ..) = batch_grab_of_oshi_no_ko_2(offset, setting, &packs, false).await;
+        assert_eq!(grab.sent, Vec::<String>::new(), "{offset} {setting:?}");
+        let message = grab.refused.expect("nothing was grabbed");
+        assert!(message.contains(COUNTS_FROM_ELSEWHERE), "{message}");
+    }
+    // The season's own numbers rank behind it.
+    let packs = [(COUNTS_FROM_ELSEWHERE, 900), (OWN_NUMBERS, 3)];
+    let (grab, ..) = batch_grab_of_oshi_no_ko_2(12, "", &packs, false).await;
+    assert_eq!(grab.sent, [format!("{:040x}", 2)]);
+    unset_nyaa_base();
+}

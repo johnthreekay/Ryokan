@@ -422,19 +422,46 @@ impl Numbering {
                 .all(|n| *n > self.offset && self.own_count.is_some_and(|c| n - self.offset <= c))
     }
 
+    /// Whether the bare `numbers` are one run as long as the series, ending
+    /// past its count, from a start nothing known explains: `(14-26)` for 13
+    /// episodes after 12, whose group counts 13 before them. It is this
+    /// season one number off, or another entry's pack.
+    ///
+    /// A run of any other length says less: `(13-25)` for 12 after 12 has an
+    /// extra episode, and `(14-20)` is a part of something.
+    fn counts_from_elsewhere(&self, numbers: &HashSet<i32>) -> bool {
+        let (Some(count), Some(&first), Some(&last)) =
+            (self.own_count, numbers.iter().min(), numbers.iter().max())
+        else {
+            return false;
+        };
+        let starts_after = |before: i32| first == before.saturating_add(1);
+        numbers.len() > 2
+            && usize::try_from(count).is_ok_and(|count| numbers.len() == count)
+            && last - first < count
+            && last > count
+            && !starts_after(self.absolute_offset())
+            && !self.tag_season.is_some_and(|tag| starts_after(tag.prior))
+    }
+
     /// The reading for a whole release holding `numbers`: a season tag's
     /// ([`Numbering::for_tag`]), or absolute for a range that counts on past
     /// the series' end.
     ///
-    /// `None` when the title names a later season and its range runs past
-    /// that season's end without fitting the offset. Which episodes it holds
-    /// is anyone's guess then, so no automatic path takes it.
+    /// `None` when nothing says which episodes the range holds, so no
+    /// automatic path takes it: it is the whole season counted from a number
+    /// that fits neither the season nor the offset, or the title names a
+    /// later season and its range runs past that season's end without fitting
+    /// the offset.
     pub fn for_release(
         self,
         release: &crate::services::release_title::ParsedTitle,
         numbers: &HashSet<i32>,
     ) -> Option<Self> {
         let tag = season_tag(release);
+        if tag.is_none() && self.counts_from_elsewhere(numbers) {
+            return None;
+        }
         if tag.is_some() || self.reading == Reading::Absolute || !self.runs_past_the_end(numbers) {
             return Some(self.for_tag(tag));
         }
@@ -1163,10 +1190,76 @@ mod tests {
         assert_eq!(held(title, numbering), None);
     }
 
+    // Thirteen episodes before a second season after twelve, or no count of
+    // the earlier ones at all.
+    #[rstest]
+    #[case::one_past_the_offset("[Group] Oshi no Ko 2nd Season (14-26) [Batch]", after(12, 13))]
+    #[case::two_past_the_offset("[Group] Oshi no Ko 2nd Season (13-24) [Batch]", after(11, 12))]
+    #[case::no_offset("[Group] Oshi no Ko 2nd Season (14-26) [Batch]", after(0, 13))]
+    #[case::no_offset_either("[HorribleSubs] No Guns Life S2(13-24) [720p]", after(0, 12))]
+    #[case::three_past_the_offset(
+        "A Will Eternal / Yi Nian Yong Heng - Season 3 [107-165] (1080p) [AnimeXin Subs]",
+        after(103, 59)
+    )]
+    #[case::anilist_numbering_chosen(
+        "[Group] Oshi no Ko 2nd Season (13-24) [Batch]",
+        Numbering::resolve(12, OffsetSource::Walk, NumberingSetting::AniList)
+            .with_own_count(Some(12))
+    )]
+    #[case::absolute_numbering_chosen(
+        "[Group] Oshi no Ko 2nd Season (14-26) [Batch]",
+        Numbering::resolve(12, OffsetSource::Walk, NumberingSetting::Absolute)
+            .with_own_count(Some(13))
+    )]
+    // The season after it.
+    #[case::another_seasons(
+        "[SubsPlease] Kanojo, Okarishimasu (25-36) (1080p) [Batch]",
+        after(12, 12)
+    )]
+    // A first season whose group counts ten of something before it.
+    #[case::no_season_named("[Mangamannn] Slayers - 011-036 (480i DVD)", after(0, 26))]
+    fn a_whole_season_counted_from_an_unknown_number_is_not_placed(
+        #[case] title: &str,
+        #[case] numbering: Numbering,
+    ) {
+        assert_eq!(held(title, numbering), None);
+    }
+
+    /// Dr. Stone's third part of its fourth season has 81 episodes before it
+    /// in the show and 24 in the season.
+    #[test]
+    fn a_run_from_the_start_of_the_part_in_its_season_is_left_to_its_files() {
+        let part = after(81, 13).with_tag_season(Some(TagSeason {
+            season: 4,
+            prior: 24,
+        }));
+        let read = |title: &str| {
+            let release = crate::services::release_title::parse(title);
+            part.for_release(&release, &release.release_episodes())
+        };
+        assert_eq!(
+            read("[SubsPlease] Dr. Stone S4 (25-37) (720p) [Batch]"),
+            Some(part)
+        );
+        assert_eq!(
+            read("[SubsPlease] Dr. Stone (82-94) (720p) [Batch]"),
+            Some(part)
+        );
+        assert_eq!(
+            read("[SubsPlease] Dr. Stone S4 (26-38) (720p) [Batch]"),
+            None
+        );
+    }
+
     #[rstest]
     #[case::its_own_numbers("[Group] Show S2 - 01~13 [1080p]", after(11, 13))]
     #[case::the_end_of_its_own("[Group] Show S2 - 11~13 [1080p]", after(11, 13))]
     #[case::all_past_the_count("[Group] Show S2(13-24) [720p]", after(12, 12))]
+    #[case::an_extra_episode("[Group] Show S2 (13-25) [720p]", after(12, 12))]
+    #[case::part_of_the_season("[Group] Show S2 (14-20) [720p]", after(12, 13))]
+    #[case::two_cours("[Group] Show S2 (01-24) [720p]", after(0, 13))]
+    #[case::a_tag_of_the_whole_season("[Group] Show S02E14-S02E26 [720p]", after(12, 13))]
+    #[case::a_short_entry("[Group] Show S2 - 03-04 [720p]", after(0, 2))]
     // Longer than the season: two cours, or two seasons.
     #[case::more_than_the_season("[Group] Show S2 - 01~24 [1080p]", after(11, 13))]
     // One file, a finale AniList counts once.

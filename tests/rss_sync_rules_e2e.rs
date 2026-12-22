@@ -4419,6 +4419,39 @@ async fn a_range_no_numbering_explains_is_refused_as_a_pack_too() {
     }
 }
 
+/// With one numbering chosen, or for a split part, every bare number counts
+/// on. A pack one past the offset was filed one episode off there too.
+#[tokio::test]
+async fn a_range_no_offset_explains_is_refused_where_numbers_only_count_on() {
+    for (source, setting) in [("walk", "absolute"), ("split", "")] {
+        for (title, taken) in [
+            ("[Group] Oshi no Ko S2 (14-26) (BD 1080p) [Batch]", false),
+            ("[Group] Oshi no Ko S2 (13-25) (BD 1080p) [Batch]", true),
+        ] {
+            let rig = Rig::new().await;
+            let id = finished_sequel(&rig, 12).await;
+            sqlx::query(
+                "UPDATE series SET cumulative_offset_source = ?, episode_numbering = ? \
+                 WHERE id = ?",
+            )
+            .bind(source)
+            .bind(setting)
+            .bind(id)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+            rig.serve(&[item(title, &hash(0x26))]).await;
+            rig.sync().await;
+            let decisions = rig.decisions().await;
+            assert_eq!(
+                rig.client.added().len(),
+                usize::from(taken),
+                "{decisions:#?}"
+            );
+        }
+    }
+}
+
 /// AniList has Mushoku Tensei's second season as two entries of twelve. The
 /// pack of both is the first one's, though a pack of an earlier season and
 /// this one has the same numbers.

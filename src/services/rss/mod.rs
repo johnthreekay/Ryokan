@@ -4838,9 +4838,8 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
 /// that is not its one release (`SeriesMeta::whole_entry_refusal`).
 const CLAIMED_BY_ANOTHER: &str = "claimed_by_another";
 
-/// The same for a range that runs past the last episode of the season the
-/// title names and doesn't fit the count on from the one before either
-/// (`Numbering::for_release`).
+/// The same for a range that runs past the season's last episode and doesn't
+/// fit the count on from the one before either (`Numbering::for_release`).
 const PAST_THE_END: &str = "past_the_end";
 
 /// The series-relative episodes `reading` (the title's episodes for
@@ -4918,6 +4917,11 @@ fn resolve_episode_numbers(
         if tag.is_some() && tag_prior.is_none() {
             return (reading.clone(), "explicit_season");
         }
+        // A whole season from a number the offset doesn't give. As a plain
+        // miss it would pass for a pack that names no range.
+        if numbering.for_release(&parsed.title, reading).is_none() {
+            return (HashSet::new(), PAST_THE_END);
+        }
     } else {
         // `S2 - 13` of a season numbered on through its parts, as the grab's
         // list and the import read it.
@@ -4929,8 +4933,17 @@ fn resolve_episode_numbers(
         }
         // `S2 - 12~24` for a season of 13 can't be its own numbers: mapped
         // below when it counts on from the season before.
-        let Some(whole) = numbering.for_release(&parsed.title, reading) else {
-            return (HashSet::new(), PAST_THE_END);
+        let whole = match numbering.for_release(&parsed.title, reading) {
+            Some(whole) => whole,
+            // Its offset is not known yet, and the range starts where the
+            // tracked seasons before it end: mapped below.
+            None if parsed.season_hint.is_none()
+                && meta.series.cumulative_prior_episodes == 0
+                && first == family_offset_for(meta, family).saturating_add(1) =>
+            {
+                numbering
+            }
+            None => return (HashSet::new(), PAST_THE_END),
         };
         let counts_on = tag.is_none() && whole.reading == numbering::Reading::Absolute;
         if parsed.season_bound && !counts_on {

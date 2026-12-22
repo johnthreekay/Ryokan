@@ -2836,6 +2836,55 @@ fn a_range_past_the_seasons_end_is_not_the_seasons_own_numbers() {
     }
 }
 
+/// A range as long as the season, from a number neither the season nor its
+/// offset gives, was filed one episode off (`2..=14` after twelve).
+#[test]
+fn a_whole_season_counted_from_another_number_is_no_episode_of_it() {
+    let sequel = |offset: i32| {
+        vec![SeriesMeta::from_series(&series(
+            1,
+            "Oshi no Ko 2nd Season",
+            13,
+            offset,
+        ))]
+    };
+    let title = "[Group] Oshi no Ko 2nd Season (14-26) (BD 1080p)";
+    let found = best_series_match(&item(title), &sequel(13)).expect(title);
+    assert_ne!(found.resolution_mode, PAST_THE_END, "it fits the offset");
+    for offset in [0, 12] {
+        let found = best_series_match(&item(title), &sequel(offset)).expect(title);
+        assert!(resolved(&found).is_empty(), "after {offset}");
+        assert_eq!(found.resolution_mode, PAST_THE_END, "after {offset}");
+    }
+}
+
+/// The offset is not stored yet, and the season before it is in the
+/// library with its twelve episodes.
+#[test]
+fn a_range_after_the_tracked_first_season_maps_without_a_stored_offset() {
+    let metas = [
+        SeriesMeta::from_series(&series(1, "Show", 12, 0)),
+        SeriesMeta::from_series(&series(2, "Show 2nd Season", 12, 0))
+            .with_franchise_names(&["Show".to_string()]),
+    ];
+    for (title, episodes) in [
+        (
+            "[Group] Show (13-24) (BD 1080p)",
+            (1..=12).collect::<Vec<i32>>(),
+        ),
+        ("[Group] Show (14-25) (BD 1080p)", Vec::new()),
+    ] {
+        let parsed = parse_release(&item(title));
+        let numbers = parsed.title.for_series(&metas[1].anchors).episodes;
+        let family = related_family(&metas[1], &metas);
+        let (found, mode) =
+            resolve_episode_numbers(&parsed, &numbers, &metas[1], &family, false, &|| true);
+        let mut found: Vec<i32> = found.into_iter().collect();
+        found.sort_unstable();
+        assert_eq!(found, episodes, "{title}: {mode}");
+    }
+}
+
 // ── Specials numbered across a spaced dash ─────────────────────────────────
 
 /// `OVA 01 - 02` holds two OVAs, not the season's first two episodes: a TV
