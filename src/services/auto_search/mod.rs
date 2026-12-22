@@ -556,11 +556,20 @@ fn drop_refused(
     });
 }
 
-/// Drop every pack whose episode range can't be the season's own numbers
-/// and fits no offset (`Numbering::for_release`), and note it for the
-/// report. The import would file it under the numbers its files carry. A
-/// SeaDex pick is dropped too: SeaDex vouches for the series, not for how
-/// the files are numbered.
+/// Whether the title's episode range, if it gives one, can be the season's
+/// own numbers or fits its offset (`Numbering::for_release`).
+fn range_is_placed(title: &str, anchors: &SeriesAnchors, numbering: Numbering) -> bool {
+    let release = release_title::parse(title);
+    let numbers = release.for_series(anchors).episodes;
+    numbering.for_release(&release, &numbers).is_some()
+}
+
+/// Drop every pack whose episode range is not placed ([`range_is_placed`]),
+/// and note it for the report. The import would file it under the numbers
+/// its files carry. A SeaDex pick is dropped too: SeaDex vouches for the
+/// series, not for how the files are numbered. The franchise pass reads its
+/// releases with a numbering that knows no episode count, so its packs are
+/// first judged here.
 fn drop_unplaced_ranges(
     candidates: &mut Vec<SearchResult>,
     anchors: &SeriesAnchors,
@@ -568,9 +577,7 @@ fn drop_unplaced_ranges(
     diag: &std::sync::Mutex<GateDiagnostics>,
 ) {
     candidates.retain(|c| {
-        let release = release_title::parse(&c.title);
-        let numbers = release.for_series(anchors).episodes;
-        let placed = numbering.for_release(&release, &numbers).is_some();
+        let placed = range_is_placed(&c.title, anchors, numbering);
         if !placed {
             tracing::debug!(
                 "auto-search: {:?} runs past the last episode of the season",
@@ -1759,9 +1766,12 @@ async fn collect_scored_for_target(
     run_queries(&queries, ctx, &mut seen, &mut candidates).await;
 
     // The fallback phases below run when nothing usable was found, and a
-    // release the filter will drop is not usable.
+    // release that will be dropped after them is not usable.
     let filter = &series_ctx.group_filter;
-    let admitted = |c: &SearchResult| filter.admits(c);
+    let score_anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
+    let admitted = |c: &SearchResult| {
+        filter.admits(c) && range_is_placed(&c.title, &score_anchors, series_ctx.numbering)
+    };
 
     // Phase 1.5: extended aliases (synonyms, sub-phrases), with the gate
     // rebuilt so the episode check reads them as the series' names.
@@ -1894,10 +1904,15 @@ async fn collect_scored_for_target(
     // Automatic paths take only what the filter admits. A SeaDex pick gets
     // no pass: the filter is the user's explicit choice.
     drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+    drop_unplaced_ranges(
+        &mut candidates,
+        &score_anchors,
+        series_ctx.numbering,
+        &fuzzy_rejected,
+    );
     let past_group_filter = candidates.len();
 
     let mut scored: Vec<SearchResult> = Vec::with_capacity(candidates.len());
-    let score_anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
     for mut c in candidates.drain(..) {
         let classification = source::classify_release(
             db,

@@ -13336,3 +13336,79 @@ async fn the_batch_button_leaves_a_season_counted_from_another_number() {
     assert_eq!(grab.sent, [format!("{:040x}", 2)]);
     unset_nyaa_base();
 }
+
+/// The episodes recorded for what `search` grabbed over episode 12 of Oshi no
+/// Ko's second season, with `offset` episodes before it, while Nyaa lists
+/// `title`. With `curated`, it is SeaDex's pick.
+async fn grabbed_over_oshi_no_ko_2(
+    search: OverFiles,
+    offset: i32,
+    title: &str,
+    curated: bool,
+) -> (Vec<String>, String) {
+    let server = nyaa_listing(&[(title, 1)]).await;
+    set_provider_bases("http://127.0.0.1:9");
+    let state = build_state().await;
+    let (series_id, detail) = seed_oshi_no_ko_2(&state.db, true).await;
+    sqlx::query(
+        "UPDATE series SET cumulative_prior_episodes = ?, cumulative_offset_known = 1, \
+         status = 'FINISHED', folder_name = 'Oshi no Ko 2nd Season' WHERE id = ?",
+    )
+    .bind(offset)
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, detail.id, None, &detail)
+        .await
+        .unwrap();
+    if curated {
+        warm_seadex(&state.db, detail.id, &format!("{:040x}", 1), &[]).await;
+    }
+    install_recording_default_torrent_client(&state).await;
+    let cfg = Config {
+        seadex_enabled: curated,
+        ..default_config()
+    };
+    search.run(&state, series_id, 12, cfg).await;
+    drop(server);
+    let episodes = sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+    (episodes, dump_logs(&state.db).await)
+}
+
+/// Only the button judged a range against the season. The franchise's own
+/// queries and SeaDex brought the same pack to the other searches.
+#[tokio::test]
+async fn a_search_over_files_leaves_a_range_no_offset_explains() {
+    let _gate = ENV_LOCK.lock().await;
+    let mut wrong = Vec::new();
+    for (search, offset, title, curated, taken) in [
+        (OverFiles::Sweep, 11, RUNS_PAST_THE_END, false, true),
+        (OverFiles::Sweep, 12, RUNS_PAST_THE_END, false, false),
+        (OverFiles::Sweep, 12, RUNS_PAST_THE_END, true, false),
+        (OverFiles::Sweep, 0, RUNS_PAST_THE_END, true, false),
+        (OverFiles::Sweep, 12, COUNTS_FROM_ELSEWHERE, false, false),
+        // This one looks a missing offset up before it searches.
+        (OverFiles::Series, 0, RUNS_PAST_THE_END, false, true),
+        (OverFiles::Series, 12, RUNS_PAST_THE_END, false, false),
+        (OverFiles::Series, 12, RUNS_PAST_THE_END, true, false),
+        (OverFiles::Series, 12, COUNTS_FROM_ELSEWHERE, false, false),
+    ] {
+        let (episodes, logs) = grabbed_over_oshi_no_ko_2(search, offset, title, curated).await;
+        let expected: &[&str] = if taken {
+            &["[1,2,3,4,5,6,7,8,9,10,11,12,13]"]
+        } else {
+            &[]
+        };
+        if episodes != expected {
+            wrong.push(format!(
+                "{search:?} offset={offset} curated={curated} {title}: {episodes:?}\n{logs}"
+            ));
+        }
+    }
+    unset_nyaa_base();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
