@@ -1598,8 +1598,11 @@ mod imports {
         assert_eq!(completed(&l, 137667).await, [12]);
 
         l.src = show.join("Season 00");
-        std::fs::remove_dir_all(&l.media).unwrap();
-        std::fs::create_dir_all(&l.media).unwrap();
+        // Emptied, not made again: another folder in its place would be an
+        // unmounted share's.
+        for show in std::fs::read_dir(&l.media).unwrap().flatten() {
+            std::fs::remove_dir_all(show.path()).unwrap();
+        }
         let id = scan(&l, ImportMode::Copy).await;
         confirm(&l, id).await;
         assert_eq!(placed(&l), both[1..]);

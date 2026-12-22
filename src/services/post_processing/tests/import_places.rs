@@ -154,6 +154,122 @@ async fn a_missing_media_root_never_fails_what_waits_for_it() {
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
 }
 
+/// "Show Title" with episodes 1 and 2 in the library and on record, and a
+/// finished download of episode 3. The media root is a folder that can be
+/// moved away. Returns it and the season folder.
+async fn library_with_a_waiting_download(
+    label: &str,
+) -> (ImportFixture, std::path::PathBuf, std::path::PathBuf) {
+    use crate::models::{episode_tags, grabbed_torrents};
+
+    let files = ["[G] Show Title - 03.mkv"];
+    let fx = seed_import_fixture(label, "[G] Show Title - 03", &[3], false, &files).await;
+    write_sources(&fx, &files);
+    let root = fx.media_root.path().join("nas").join("anime");
+    let season = root.join("Show Title").join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    set_media_root(&fx, &root).await;
+    for episode in [1, 2] {
+        let release = format!("[G] Show Title - {episode:02}");
+        let name = format!("Show Title - S01E{episode:02}.mkv");
+        std::fs::write(season.join(&name), OLD_BODY).unwrap();
+        let size = OLD_BODY.len() as i64;
+        let class = crate::services::source::classify_release_sync(&release, None);
+        let grab =
+            grabbed_torrents::record_grab(&fx.db, &name, &release, fx.series_id, &[episode], false)
+                .await
+                .unwrap()
+                .unwrap();
+        grabbed_torrents::mark_imported(&fx.db, grab).await.unwrap();
+        episode_tags::record_grab(
+            &fx.db,
+            fx.series_id,
+            episode,
+            &class,
+            &release,
+            "",
+            size,
+            false,
+        )
+        .await
+        .unwrap();
+        episode_tags::mark_completed(&fx.db, fx.series_id, &[episode])
+            .await
+            .unwrap();
+        episode_tags::mark_grab_history_completed(&fx.db, fx.series_id, episode, &name, size)
+            .await
+            .unwrap();
+    }
+    (fx, root, season)
+}
+
+/// An unmounted share that leaves an empty folder where the media root was:
+/// the import waits rather than landing there, and the classify scan does
+/// not take the episodes on record for gone.
+#[tokio::test]
+async fn an_empty_folder_in_the_librarys_place_takes_no_import() {
+    use crate::models::episode_tags;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, root, season) = library_with_a_waiting_download("rootempty").await;
+    let away = root.with_extension("nas");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    post_processing::run_once(&fx.state).await;
+    post_processing::scan_series_for_unclassified(&fx.state, fx.series_id).await;
+
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        0,
+        "the import wrote under the mount point"
+    );
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    for episode in [1, 2] {
+        assert!(
+            episode_tags::is_completed(&fx.db, fx.series_id, episode).await,
+            "episode {episode} was written off"
+        );
+    }
+
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(season.join("Show Title - S01E03.mkv").is_file());
+}
+
+/// A library started over on a new, empty disk. The media root is set to a
+/// path that does not exist and back, as the log says to, and an import pass
+/// runs between the two saves: what waits for the library goes on waiting,
+/// then lands in it.
+#[tokio::test]
+async fn a_download_waits_out_a_media_root_that_is_set_again() {
+    use crate::models::config;
+    use crate::services::library_root::describe_not_there;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, root, season) = library_with_a_waiting_download("rootsetagain").await;
+    std::fs::rename(&root, root.with_extension("old")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+
+    let mut cfg = config::get_config(&fx.db).await.unwrap().unwrap();
+    let says = describe_not_there(&cfg);
+    assert!(says.contains("doesn't exist, such as /none,"), "{says}");
+    cfg.media_root = "/none".to_string();
+    config::save_config(&fx.db, &cfg).await.unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+
+    cfg.media_root = root.to_string_lossy().into_owned();
+    config::save_config(&fx.db, &cfg).await.unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(season.join("Show Title - S01E03.mkv").is_file());
+}
+
 /// The root is looked for before each file. A share that drops mid-pack is
 /// not made again on the local disk. Here the root goes away once the
 /// first file has landed.

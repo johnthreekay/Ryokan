@@ -15,7 +15,7 @@ use crate::AppState;
 use crate::models::{config, log::LogCategory};
 use crate::services::grab_commit::series_anchors;
 use crate::services::recycle::{self, PurgeReport, RecycleEntry, RecycleKind, RestoreOutcome};
-use crate::services::{logger, media};
+use crate::services::{library_root, logger, media};
 
 #[derive(Template)]
 #[template(path = "recycle.html")]
@@ -435,6 +435,17 @@ async fn restore_entry(state: AppState, entry_id: String) -> Response {
             "An import is running right now. Restore again in a moment.",
         );
     };
+    // What goes back into an unmounted share's folder is on the wrong disk,
+    // and makes the folder look like the library.
+    if let Ok(Some(cfg)) = config::get_config(&state.db).await
+        && !cfg.media_root.is_empty()
+        && !library_root::media_root_is_there(&state.db, &cfg).await
+    {
+        return json_err(
+            axum::http::StatusCode::CONFLICT,
+            &library_root::describe_not_there(&cfg),
+        );
+    }
     match recycle::restore(&bin, &entry_id, &media_root).await {
         Ok(RestoreOutcome::Restored { final_path }) => {
             if let Some(series_id) = series_id {
@@ -782,6 +793,67 @@ mod tests {
         }
         assert!(tagged, "the file came back without its tag, or not at all");
         assert!(file.is_file());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_restored_into_an_unmounted_librarys_folder() {
+        use crate::models::episode_tags;
+        let db = in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("recycle");
+        let media = tmp.path().join("media");
+        for show in ["Deleted", "Kept"] {
+            std::fs::create_dir_all(media.join(show)).unwrap();
+            std::fs::write(media.join(show).join("[G] Show - 01.mkv"), b"bytes").unwrap();
+        }
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: media.display().to_string(),
+                recycle_bin_path: bin.display().to_string(),
+                recycle_bin_age_days: 30,
+                ..config::Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        let kept = crate::test_support::seed_series(&db, 78, "Kept").await;
+        let name = "[G] Show - 01.mkv";
+        let class = crate::services::source::classify_release_sync(name, None);
+        episode_tags::record_grab(&db, kept, 1, &class, name, "", 5, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&db, kept, &[1]).await.unwrap();
+        episode_tags::mark_grab_history_completed(&db, kept, 1, name, 5)
+            .await
+            .unwrap();
+        let outcome = recycle::recycle(
+            &db,
+            bin.to_str().unwrap(),
+            RecycleKind::SeriesFolder,
+            None,
+            "Deleted",
+            &media.join("Deleted"),
+        )
+        .await
+        .unwrap();
+        let recycle::RecycleOutcome::Recycled { entry_id } = outcome else {
+            panic!("expected Recycled");
+        };
+        let state = build_test_app_state(db.clone(), None);
+        let away = tmp.path().join("nas");
+        std::fs::rename(&media, &away).unwrap();
+        std::fs::create_dir(&media).unwrap();
+
+        let resp = restore(State(state.clone()), Path(entry_id.clone())).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_dir(&media).unwrap().count(), 0);
+
+        std::fs::remove_dir(&media).unwrap();
+        std::fs::rename(&away, &media).unwrap();
+        let resp = restore(State(state), Path(entry_id)).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(media.join("Deleted").join(name).is_file());
     }
 
     #[tokio::test]

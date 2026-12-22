@@ -9,6 +9,7 @@ use crate::models::{
 };
 use crate::services::download_client::DownloadClient;
 use crate::services::jellyfin::MetadataFiles;
+use crate::services::library_root::media_root_is_there;
 use crate::services::notifications::script;
 use crate::services::numbering::Numbering;
 use crate::services::recycle;
@@ -1897,16 +1898,6 @@ impl SeriesImportCtx {
     }
 }
 
-/// Whether the media root is a folder Ryokan can see now. A missing root
-/// is an unmounted share, and is never created: one made in its place is
-/// on the wrong disk.
-async fn media_root_is_there(media_root: &str) -> bool {
-    let root = PathBuf::from(media_root);
-    tokio::task::spawn_blocking(move || root.is_dir())
-        .await
-        .unwrap_or(false)
-}
-
 /// Load the [`SeriesImportCtx`] for `series_id`: the row, its folder name
 /// and season folder (created), and the cached metadata. Built once per
 /// series of a routed batch.
@@ -2291,11 +2282,11 @@ async fn import_torrent(
         }
     }
 
-    // The library's side: a missing media root is an unmounted share, and
-    // nothing under it is ever created. Wait for as long as it takes
+    // The library's side: a media root that is not there is an unmounted
+    // share, and nothing under it is ever created. Wait for as long as it takes
     // (`escalate_if_stalled` does not count it): the release did nothing
     // wrong.
-    if !media_root_is_there(&cfg.media_root).await {
+    if !media_root_is_there(&state.db, cfg).await {
         if logger::first_in_window(
             &format!("import-media-root-missing:{}:{}", grab.id, grab.hash),
             std::time::Duration::from_secs(6 * 3600),
@@ -2308,8 +2299,9 @@ async fn import_torrent(
                     grab.torrent_name
                 ),
                 &format!(
-                    "{} is not a folder Ryokan can see; check that the library is mounted. Retrying every tick. hash={}",
-                    cfg.media_root, grab.hash
+                    "{} Retrying every tick. hash={}",
+                    crate::services::library_root::describe_not_there(cfg),
+                    grab.hash
                 ),
             )
             .await;
@@ -2871,7 +2863,7 @@ async fn import_torrent(
         debug_assert!(!unsafe_video_indices.contains(file_idx));
         // A share that drops mid-pack ends the pass: what landed stays,
         // the rest stays in the download.
-        if !media_root_is_there(&cfg.media_root).await {
+        if !media_root_is_there(&state.db, cfg).await {
             library_gone = true;
             break;
         }
@@ -4369,7 +4361,7 @@ async fn import_torrent(
     // Series-level files once for each series a file landed in. Not into
     // a library that went away during the pass: the artwork copy makes
     // its destination's folders, the media root included.
-    let library_there = !library_gone && media_root_is_there(&cfg.media_root).await;
+    let library_there = !library_gone && media_root_is_there(&state.db, cfg).await;
     for series_id in &touched_series {
         if !library_there {
             break;
@@ -5230,7 +5222,7 @@ async fn import_pending(
         // The library going away before anything landed is a wait too.
         let outcome = match outcome {
             Ok(ImportOutcome::AllFailed { .. }) | Err(_)
-                if !media_root_is_there(&cfg.media_root).await =>
+                if !media_root_is_there(&state.db, &cfg).await =>
             {
                 Ok(ImportOutcome::NotReady)
             }
@@ -5629,7 +5621,7 @@ async fn escalate_if_stalled(
     }
     // An unmounted library says nothing about the release. The clock
     // starts over once the folder is back.
-    if !media_root_is_there(&cfg.media_root).await {
+    if !media_root_is_there(&state.db, cfg).await {
         let _ = grabbed_torrents::restart_stall_clock(&state.db, grab.id).await;
         return;
     }

@@ -38,7 +38,26 @@ The download finished but the file hasn't been placed in your library yet.
 
 After 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with **Give up on stuck imports after (hours)** under Settings → General. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
 
-If it's the media root that is missing, like a network share that isn't mounted, Ryokan waits as long as it takes and imports once the folder is back.
+If it's the media root that is missing, like a network share that isn't mounted, Ryokan waits as long as it takes and imports once the folder is back. See [The library's disk or share isn't mounted](#the-librarys-disk-or-share-isnt-mounted).
+
+### The library's disk or share isn't mounted
+
+A share that isn't mounted often leaves an empty folder in its place. If your media root is missing or empty, or holds far fewer folders than it did, Ryokan takes it for an unmounted share. Until the library is back:
+
+- finished downloads wait, and are imported once it's there
+- episodes already in the library are not downloaded again
+- Library Import and restoring from the recycle bin are refused.
+
+Mount the library again, and restart the container if you use Docker. Nothing else is needed.
+
+If the folder is right as it is, for example because you started over on a new disk:
+
+1. Open Settings → General, change **Media root path** to a path that doesn't exist, such as `/none`, and save. Ryokan says it isn't accessible, which is fine here.
+2. Change it back and save again.
+
+Don't use another real folder for the first step, and don't leave the path blank. Ryokan would import finished downloads into that folder, or mark them as done without importing them.
+
+**Files under the mount point.** Older versions of Ryokan could import into that empty folder. Those episodes are on the local disk, and you can't see them while the share is mounted. To find them, stop Ryokan, unmount the share, and look in the folder it's mounted on. In Docker, that's the folder on the host. Move what you find somewhere else, mount the share, and then move it into the library or delete it.
 
 ### Episode shows as downloading with nothing in the queue
 

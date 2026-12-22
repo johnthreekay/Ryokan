@@ -12,6 +12,7 @@ use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
 use ryokan::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
 };
+use ryokan::services::library_root;
 use ryokan::services::rss::{SyncSummary, sync_once};
 use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
 use std::sync::{Arc, Mutex};
@@ -300,6 +301,134 @@ async fn the_same_series_monitored_takes_a_release() {
         "{summary:?}\n{:#?}",
         rig.decisions().await
     );
+}
+
+// ── A library that is not mounted ────────────────────────────────────
+
+/// The share is away and an empty folder is in its place. Neither a season
+/// pack nor an episode on record is downloaded again, and an episode the
+/// library never had still is.
+#[tokio::test]
+async fn an_unmounted_library_is_not_downloaded_again() {
+    const EPISODES: i32 = 3;
+    let disk = tempfile::tempdir().unwrap();
+    let root = disk.path().join("anime");
+    let folder = root.join("Yoru no Kurage wa Oyogenai");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir(root.join("Another Show")).unwrap();
+    std::fs::create_dir(root.join("A Third Show")).unwrap();
+    let cfg = config::Config {
+        rss_enabled: false,
+        post_processing_enabled: true,
+        media_root: root.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let rig = Rig::with_config(cfg.clone()).await;
+    let id = rig
+        .series(
+            9203,
+            "Yoru no Kurage wa Oyogenai",
+            EPISODES + 1,
+            "RELEASING",
+        )
+        .await;
+    for (episode, crc) in (1..=EPISODES).zip(["D98B8FB9", "939ACED3", "BC542271"]) {
+        let name =
+            format!("[SubsPlease] Yoru no Kurage wa Oyogenai - {episode:02} (1080p) [{crc}].mkv");
+        std::fs::write(folder.join(&name), b"video").unwrap();
+        record_in_library(&rig.db, id, episode, &name).await;
+    }
+    rig.serve(&[
+        item(
+            "[GroupA] Yoru no Kurage wa Oyogenai - 01-03 (BD 1080p) [Batch]",
+            &hash(0x01),
+        ),
+        item(
+            "[GroupA] Yoru no Kurage wa Oyogenai - 02 (BD 1080p).mkv",
+            &hash(0x02),
+        ),
+    ])
+    .await;
+    assert!(library_root::media_root_is_there(&rig.db, &cfg).await);
+    let away = disk.path().join("anime.nas");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        Vec::<String>::new(),
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+
+    let decisions = rig.decisions().await;
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("its file can't be seen now")),
+        "{decisions:#?}"
+    );
+
+    // An import once left a series under the mount point.
+    std::fs::create_dir(root.join("Another Show")).unwrap();
+    rig.serve(&[item(
+        "[GroupB] Yoru no Kurage wa Oyogenai - 01-03 (BD 1080p) [Batch]",
+        &hash(0x03),
+    )])
+    .await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new());
+
+    // An episode that is on no record is missing with or without the share.
+    rig.serve(&[item(
+        "[GroupA] Yoru no Kurage wa Oyogenai - 04 (1080p).mkv",
+        &hash(0x04),
+    )])
+    .await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0x04)]);
+
+    // Halfway through setting the media root again.
+    let halfway = config::Config {
+        media_root: "/none".to_string(),
+        ..cfg
+    };
+    config::save_config(&rig.db, &halfway).await.unwrap();
+    rig.serve(&[item(
+        "[GroupC] Yoru no Kurage wa Oyogenai - 01-03 (BD 1080p) [Batch]",
+        &hash(0x05),
+    )])
+    .await;
+    rig.sync().await;
+    assert_eq!(rig.client.added(), vec![hash(0x04)]);
+}
+
+/// `episode` as an import of `name` leaves it on record.
+async fn record_in_library(db: &sqlx::SqlitePool, series_id: i64, episode: i32, name: &str) {
+    use ryokan::models::{episode_tags, grabbed_torrents};
+    let grab = grabbed_torrents::record_grab(
+        db,
+        &hash(0xe0 + episode as u8),
+        name,
+        series_id,
+        &[episode],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    grabbed_torrents::mark_imported(db, grab).await.unwrap();
+    let class = ryokan::services::source::classify_release_sync(name, None);
+    episode_tags::record_grab(db, series_id, episode, &class, name, "", 5, false)
+        .await
+        .unwrap();
+    episode_tags::mark_completed(db, series_id, &[episode])
+        .await
+        .unwrap();
+    episode_tags::mark_grab_history_completed(db, series_id, episode, name, 5)
+        .await
+        .unwrap();
 }
 
 // ── What is already downloading ──────────────────────────────────────

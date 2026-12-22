@@ -16,7 +16,7 @@ use crate::{
     services::source::{self, ClassificationResult, Resolution, Source},
     services::upgrade::GrabsSeen,
     services::{
-        anilist::AnimeDetail, auto_search, identify, indexers, logger, media,
+        anilist::AnimeDetail, auto_search, identify, indexers, library_root, logger, media,
         monitoring as monitoring_service, numbering, own_season, quality, release_title,
     },
 };
@@ -2520,13 +2520,15 @@ impl<'a> Gates<'a> {
         let (disk_files, unclear) = if let Some(cached) = self.disk_cache.get(&found.series.id) {
             cached
         } else {
-            let files = own_season::read_files(
+            let files = library_root::held_files(
                 db,
+                self.cfg,
                 found.series.id,
+                &found.series.folder_name,
                 i64::from(found.series.episodes.unwrap_or(0)),
-                media::scan_series_folder(&self.cfg.media_root, &found.series.folder_name).await,
             )
-            .await;
+            .await
+            .files;
             self.disk_cache
                 .entry(found.series.id)
                 .or_insert((files.present(), files.unclear_episodes()))
@@ -3518,7 +3520,7 @@ fn episode_is_upgradeable(
         return Err(source::UpgradeRejection::ExistingUnclassified);
     };
     if gate.unclear.contains(ep) {
-        return Err(source::UpgradeRejection::SeasonUnclear);
+        return Err(own_season::SeriesFiles::refusal(existing));
     }
     if !gate.series_allows_upgrades {
         return Err(source::UpgradeRejection::SeriesUpgradesOff);

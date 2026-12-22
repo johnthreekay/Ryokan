@@ -74,6 +74,7 @@ use crate::services::identify::{self, Franchise, SeasonName};
 use crate::services::media::{self, EpisodeFile, folder_names_season, is_library_file};
 use crate::services::numbering::Reading;
 use crate::services::post_processing::{ReleaseNames, franchise_of};
+use crate::services::source::UpgradeRejection;
 use crate::services::{anibridge, monitoring, release_title};
 
 /// A series' season as the tags of its files are read by it. The default
@@ -847,6 +848,33 @@ impl SeriesFiles {
     /// Wanted, the searches, RSS.
     pub fn present_episodes(&self) -> HashSet<i32> {
         episodes(self.own.iter().chain(self.not_own()).chain(&self.maybe))
+    }
+
+    /// Count `episodes` as on disk though no file of theirs was seen, for a
+    /// folder that could not be read (`library_root::held_files`). Unclear
+    /// ones, so none is replaced unseen.
+    pub fn hold(&mut self, episodes: impl IntoIterator<Item = i32>) {
+        self.unclear
+            .extend(episodes.into_iter().map(|episode| EpisodeFile {
+                filename: String::new(),
+                episode_number: episode,
+                episode_last: episode,
+                season_number: None,
+                quality: String::new(),
+                size_bytes: 0,
+                size_display: String::new(),
+                modified_secs: None,
+                is_special: false,
+            }));
+    }
+
+    /// Why nothing replaces `file`, one of the unclear ones.
+    pub fn refusal(file: &EpisodeFile) -> UpgradeRejection {
+        if file.filename.is_empty() {
+            UpgradeRejection::FileNotSeen
+        } else {
+            UpgradeRejection::SeasonUnclear
+        }
     }
 
     /// The episodes of the files that are still in `left`, a later scan.

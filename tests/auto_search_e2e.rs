@@ -9073,6 +9073,101 @@ async fn the_franchise_pass_takes_no_number_of_the_sequels_own_season() {
     unset_nyaa_base();
 }
 
+// ─── A library that is not mounted ─────────────────────────────────
+
+/// `episode` as an import of `name` leaves it on record.
+async fn record_in_library(db: &sqlx::SqlitePool, series_id: i64, episode: i32, name: &str) {
+    use ryokan::models::{episode_tags, grabbed_torrents};
+    let grab = grabbed_torrents::record_grab(
+        db,
+        &format!("{:040x}", 0xe000 + episode),
+        name,
+        series_id,
+        &[episode],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    grabbed_torrents::mark_imported(db, grab).await.unwrap();
+    let class = ryokan::services::source::classify_release_sync(name, None);
+    episode_tags::record_grab(db, series_id, episode, &class, name, "", 5, false)
+        .await
+        .unwrap();
+    episode_tags::mark_completed(db, series_id, &[episode])
+        .await
+        .unwrap();
+    episode_tags::mark_grab_history_completed(db, series_id, episode, name, 5)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_series_search_downloads_nothing_again_while_the_library_is_unmounted() {
+    // Episodes 1 to 3 are in the library and on record, 4 never was. The share
+    // is away and an empty folder is in its place: only 4 is searched for.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let title = "Yoru no Kurage wa Oyogenai";
+    let files = [
+        "[SubsPlease] Yoru no Kurage wa Oyogenai - 01 (1080p) [D98B8FB9].mkv",
+        "[SubsPlease] Yoru no Kurage wa Oyogenai - 02 (1080p) [939ACED3].mkv",
+        "[SubsPlease] Yoru no Kurage wa Oyogenai - 03 (1080p) [BC542271].mkv",
+    ];
+    let _nyaa = nyaa_listing(&[
+        (files[0], 0x9101),
+        (files[1], 0x9102),
+        (files[2], 0x9103),
+        (
+            "[Other] Yoru no Kurage wa Oyogenai - 04 (1080p).mkv",
+            0x9104,
+        ),
+    ])
+    .await;
+    let (state, series_id, client, disk) = series_on_disk(9831, title, &[], default_config()).await;
+    let root = disk.path().join("anime");
+    let folder = root.join(title);
+    std::fs::create_dir_all(&folder).unwrap();
+    sqlx::query("UPDATE config SET media_root = ? WHERE id = 1")
+        .bind(root.to_string_lossy().into_owned())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    for (episode, name) in (1..).zip(files) {
+        std::fs::write(folder.join(name), b"video").unwrap();
+        record_in_library(&state.db, series_id, episode, name).await;
+    }
+    for episode in 1..=4 {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    std::fs::rename(&root, disk.path().join("anime.nas")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    let report = search_series(&state, series_id).await;
+    let grabbed: Vec<&str> = report
+        .grabbed
+        .iter()
+        .map(|hit| hit.release_title.as_str())
+        .collect();
+    assert_eq!(
+        grabbed,
+        ["[Other] Yoru no Kurage wa Oyogenai - 04 (1080p).mkv"],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(client.add_calls().len(), 1);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("Check that the library is mounted")),
+        "{report:?}"
+    );
+    unset_nyaa_base();
+}
+
 // ─── Search batch on one film of a franchise pack ──────────────────
 
 /// A client whose torrent holds `files`, or has no file list yet when that

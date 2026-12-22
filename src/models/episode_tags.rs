@@ -1370,6 +1370,33 @@ pub async fn is_completed(db: &SqlitePool, series_id: i64, episode_number: i32) 
     .is_ok_and(|n| n > 0)
 }
 
+/// The series' episodes whose tag row is `completed`.
+pub async fn completed_episodes(db: &SqlitePool, series_id: i64) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT episode_number FROM episode_quality_tags \
+         WHERE series_id = ? AND state = 'completed' AND episode_number > 0",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Whether any series has an episode whose file was seen in the library: a
+/// `completed` tag row with a history row that names the file. A download
+/// finished with post-processing off has only the first. True on a failed
+/// read.
+pub async fn any_library_file_on_record(db: &SqlitePool) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS (SELECT 1 FROM episode_quality_tags t \
+         JOIN episode_grab_history h \
+           ON h.series_id = t.series_id AND h.episode_number = t.episode_number \
+         WHERE t.state = 'completed' AND h.state = 'completed' AND h.file_name != '')",
+    )
+    .fetch_one(db)
+    .await
+    .map_or(true, |found| found != 0)
+}
+
 /// One history row as (series, episode, release title, state).
 pub async fn history_row(
     db: &SqlitePool,

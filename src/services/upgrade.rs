@@ -271,7 +271,7 @@ pub fn judge_release_coverage(
         };
         let refuse = |rejection| Err(CoverageRefusal { episode, rejection });
         if ctx.unclear.contains(&episode) {
-            return refuse(source::UpgradeRejection::SeasonUnclear);
+            return refuse(crate::services::own_season::SeriesFiles::refusal(file));
         }
         if !ctx.series_allows_upgrades {
             return refuse(source::UpgradeRejection::SeriesUpgradesOff);

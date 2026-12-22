@@ -106,6 +106,37 @@ async fn a_download_the_library_links_to_leaves_the_client_without_its_file() {
     }
 }
 
+/// With its share not mounted the library is an empty folder, which says
+/// nothing about the link in it: the download stays until it can be asked.
+#[tokio::test]
+async fn an_unmounted_library_does_not_give_up_the_file_it_links_to() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let hash = "linkedaway";
+    let fx = fixture(hash, "hardlink").await;
+    write_sources(&fx, &[FILE]);
+    let link = series_dir(&fx).join("Season 01/Show Title - S01E01.mkv");
+    std::os::unix::fs::symlink(fx.source_dir.join(FILE), &link).unwrap();
+    let client = client_with(&fx, vec![seeding(hash, &fx.source_dir)]).await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let as_dyn: Arc<dyn crate::services::download_client::DownloadClient> = client.clone();
+    let delete = async || {
+        post_processing::library_use::delete_download(&fx.db, fx.grab_id, hash, &as_dyn, None).await
+    };
+
+    let root = fx.media_root.path();
+    let away = root.with_extension("nas");
+    std::fs::rename(root, &away).unwrap();
+    std::fs::create_dir(root).unwrap();
+    delete().await.unwrap_err();
+    assert!(client.deletes().is_empty());
+
+    std::fs::remove_dir(root).unwrap();
+    std::fs::rename(&away, root).unwrap();
+    delete().await.unwrap();
+    assert_eq!(client.deletes(), vec![(hash.to_string(), false)]);
+}
+
 /// The library has a file of its own, so the client's goes.
 #[tokio::test]
 async fn an_ordinary_download_leaves_the_client_with_its_files() {

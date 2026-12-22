@@ -30,7 +30,8 @@ use crate::services::naming;
 use crate::services::notifications::script;
 use crate::services::recycle;
 use crate::services::{
-    library_link, logger, media, metadata_sync, nfo, plexmatch, post_processing, progress,
+    library_link, library_root, logger, media, metadata_sync, nfo, plexmatch, post_processing,
+    progress,
 };
 
 /// One import at a time (`try_lock`: a second confirm gets "already
@@ -352,14 +353,12 @@ pub async fn run_import(
     if media_root.is_empty() {
         return Err("media root is not set".to_string());
     }
-    // A missing root is an unmounted share. Only folders below it are the
-    // import's to create (as in post-processing's `media_root_is_there`).
-    if !tokio::fs::metadata(&media_root)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
+    // An unmounted share takes no import, and only folders below the root
+    // are the import's to create.
+    if !library_root::media_root_is_there(&state.db, &cfg).await {
         return Err(format!(
-            "the media root {media_root} is not there, check that the library is mounted"
+            "the media root is not there. {}",
+            library_root::describe_not_there(&cfg)
         ));
     }
     let mode = sess.mode.as_str();
@@ -1561,6 +1560,52 @@ mod tests {
         let outcome = run_import(f.state.clone(), id, OPTS).await;
         assert!(outcome.is_err(), "{outcome:?}");
         assert!(!f.media.exists(), "the import created the media root");
+    }
+
+    #[tokio::test]
+    async fn an_import_into_an_unmounted_librarys_folder_is_refused() {
+        // The share is away and an empty folder is in its place. A folder
+        // made in it would also pass for the library from then on.
+        let f = fixture("hardlink", false).await;
+        let other = seed_series(&f.state.db, 7001, "Frieren").await;
+        let folder = f.media.join("Frieren");
+        fs::create_dir_all(&folder).unwrap();
+        let name = "Frieren - S01E01.mkv";
+        fs::write(folder.join(name), b"video").unwrap();
+        let class = source::classify_release_sync(name, None);
+        episode_tags::record_grab(&f.state.db, other, 1, &class, name, "", 5, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&f.state.db, other, &[1])
+            .await
+            .unwrap();
+        episode_tags::mark_grab_history_completed(&f.state.db, other, 1, name, 5)
+            .await
+            .unwrap();
+        fs::rename(&f.media, f.media.with_extension("nas")).unwrap();
+        fs::create_dir(&f.media).unwrap();
+
+        let id = ready_session(
+            &f.state,
+            &f.src,
+            ImportMode::Hardlink,
+            vec![group(
+                vec![candidate(
+                    &f.src,
+                    "Show/[G] Show - 01 [BD 1080p].mkv",
+                    Some(1),
+                )],
+                entry(100, "Show"),
+            )],
+        );
+        let error = run_import(f.state.clone(), id, OPTS).await.unwrap_err();
+        assert!(
+            error.contains("Check that the library is mounted"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(&f.media).unwrap().count(), 0);
+        let cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
+        assert!(!library_root::media_root_is_there(&f.state.db, &cfg).await);
     }
 
     #[tokio::test]

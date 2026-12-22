@@ -2732,6 +2732,19 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await
     .ok();
+    // The folder last taken for the library (`services::library_root`).
+    for column in [
+        "library_root_path TEXT NOT NULL DEFAULT ''",
+        "library_root_inode INTEGER NOT NULL DEFAULT 0",
+        "library_root_entries INTEGER NOT NULL DEFAULT 0",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE config ADD COLUMN {column}"
+        )))
+        .execute(db)
+        .await
+        .ok();
+    }
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.

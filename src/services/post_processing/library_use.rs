@@ -19,7 +19,7 @@ use std::sync::Arc;
 use crate::models::log::LogCategory;
 use crate::models::{config, download_clients, grabbed_torrents};
 use crate::services::download_client::{DownloadClient, DownloadItem};
-use crate::services::{logger, media};
+use crate::services::{library_root, logger, media};
 
 use super::client_paths;
 
@@ -93,28 +93,30 @@ async fn library_file_of(
     grab_id: i64,
     listed: Option<String>,
 ) -> Result<Option<PathBuf>, String> {
-    let media_root = config::get_config(db)
+    let cfg = config::get_config(db)
         .await
         .map_err(|e| e.to_string())?
-        .map(|cfg| cfg.media_root.trim().to_string())
         .unwrap_or_default();
+    let media_root = cfg.media_root.trim();
     if media_root.is_empty() {
         return Ok(None);
+    }
+    // The empty folder an unmounted share leaves would say that no library
+    // file is the download's.
+    if !library_root::media_root_is_there(db, &cfg).await {
+        return Err(library_root::describe_not_there(&cfg));
     }
     let folders: Vec<PathBuf> = grabbed_torrents::series_folders(db, grab_id)
         .await
         .map_err(|e| e.to_string())?
         .into_iter()
         .filter(|folder| media::usable_folder_name(folder))
-        .map(|folder| Path::new(&media_root).join(folder))
+        .map(|folder| Path::new(media_root).join(folder))
         .collect();
     let mut places = grabbed_torrents::get_imported_source_paths(db, grab_id).await;
     places.push(grabbed_torrents::get_client_content_path(db, grab_id).await);
     places.extend(listed);
     tokio::task::spawn_blocking(move || {
-        if !Path::new(&media_root).is_dir() {
-            return Err(format!("{media_root} is not a folder Ryokan can see"));
-        }
         let own = OwnFiles::at(&places);
         let mut inside = HashMap::new();
         for folder in folders {

@@ -12,7 +12,9 @@ use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, monitoring, series};
 use crate::services::upgrade::{GrabbedReleases, GrabsSeen};
-use crate::services::{anilist, auto_search, grab_narrowing, logger, media, nyaa, progress};
+use crate::services::{
+    anilist, auto_search, grab_narrowing, library_root, logger, media, nyaa, progress,
+};
 
 use super::super::reconcile::{
     maybe_hydrate_cumulative_offset, resolve_error_status, resolve_series_context_by,
@@ -1511,11 +1513,12 @@ pub(crate) async fn search_series(
         .as_ref()
         .map(|s| s.folder_name.clone())
         .unwrap_or_default();
-    let files = crate::services::own_season::read_files(
+    let library_root::HeldFiles { files, unseen } = library_root::held_files(
         &state.db,
+        &cfg,
         tracked.as_ref().map_or(0, |s| s.id),
+        &folder_name,
         i64::from(tracked.as_ref().and_then(|s| s.episodes).unwrap_or(0)),
-        media::scan_series_folder(&cfg.media_root, &folder_name).await,
     )
     .await;
     let existing_eps: Vec<i32> = files.present_episodes().into_iter().collect();
@@ -1675,7 +1678,7 @@ pub(crate) async fn search_series(
     let state_clone = state.clone();
     let progress_for_task = progress_handle.clone();
     let handle = tokio::spawn(progress::run_with_progress(progress_for_task, async move {
-        let result = run_auto_search_targets_with_upgrades(
+        let mut result = run_auto_search_targets_with_upgrades(
             &state_clone,
             request_id,
             by_anilist,
@@ -1687,6 +1690,9 @@ pub(crate) async fn search_series(
             nyaa::Asked::Automatically,
         )
         .await;
+        if let (Ok(report), Some(unseen)) = (&mut result, unseen) {
+            report.notes.push(unseen);
+        }
         emit_auto_search_terminal(&result).await;
         result
     }));

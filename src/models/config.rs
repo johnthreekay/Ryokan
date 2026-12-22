@@ -442,6 +442,44 @@ pub async fn set_theme(db: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
         .map(|_| ())
 }
 
+/// A folder taken for the library (`services::library_root`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct LibraryRoot {
+    pub path: String,
+    /// 0 where there is none to read.
+    pub inode: i64,
+    /// How many series folders, and whatever else is not hidden, it holds.
+    pub entries: i64,
+}
+
+/// The media root as it was last taken for the library. `None` before the
+/// first time. A saved change of the media root turns its path into
+/// "(set since)", which is no media root's (`save_config`).
+pub async fn get_library_root_seen(db: &SqlitePool) -> Option<LibraryRoot> {
+    sqlx::query_as::<_, LibraryRoot>(
+        "SELECT library_root_path AS path, library_root_inode AS inode, \
+         library_root_entries AS entries FROM config WHERE id = 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .filter(|root| !root.path.is_empty())
+}
+
+pub async fn set_library_root_seen(db: &SqlitePool, root: &LibraryRoot) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE config SET library_root_path = ?, library_root_inode = ?, \
+         library_root_entries = ? WHERE id = 1",
+    )
+    .bind(&root.path)
+    .bind(root.inode)
+    .bind(root.entries)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 /// The two config values the series-folder template needs at add time.
 /// `series::upsert` reads this itself so its callers needn't pass a
 /// `Config`. Defaults on any error, so an add never fails on naming.
@@ -610,6 +648,8 @@ pub async fn save_config(db: &SqlitePool, config: &Config) -> Result<(), sqlx::E
             quality_cutoff = excluded.quality_cutoff,
             finished_series_quality = excluded.finished_series_quality,
             media_root = excluded.media_root,
+            library_root_path = CASE WHEN media_root = excluded.media_root
+                THEN library_root_path ELSE '(set since)' END,
             title_language = excluded.title_language,
             force_mal_fallback = excluded.force_mal_fallback,
             rss_enabled = excluded.rss_enabled,

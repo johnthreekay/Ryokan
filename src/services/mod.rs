@@ -39,6 +39,7 @@ pub mod healthcheck;
 pub mod identify;
 pub mod interactive_search_cache;
 pub mod library_link;
+pub mod library_root;
 pub mod logger;
 pub mod manual_import;
 pub mod progress;

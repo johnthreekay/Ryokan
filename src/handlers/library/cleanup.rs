@@ -13,9 +13,9 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::{config, grabbed_torrents, series};
 use crate::services::media::{self, EpisodeFile, FolderScan};
-use crate::services::own_season;
 use crate::services::post_processing::client_cleanup::DownloadDeleter;
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
+use crate::services::{library_root, own_season};
 
 /// What deleting a series' files takes from its folder. The remove dialog
 /// and the delete both read this one plan, so the dialog counts exactly
@@ -485,98 +485,110 @@ async fn cleanup_files(
         && !folder_name.trim().is_empty()
     {
         let series_dir = std::path::Path::new(root).join(folder_name);
-        match tokio::fs::canonicalize(root).await {
-            Ok(media_root_canon) => match tokio::fs::canonicalize(&series_dir).await {
-                // Strictly inside: a folder resolving to the root itself
-                // would take every series with it.
-                Ok(series_canon)
-                    if series_canon.starts_with(&media_root_canon)
-                        && series_canon != media_root_canon =>
-                {
-                    // Read now, not before the clients' deletes: those can
-                    // take minutes.
-                    let plan = FolderPlan::of(&state.db, series_id, root, folder_name).await;
-                    report.own_files = plan.files.len();
-                    if !plan.whole {
-                        let kept = delete_own_files(
-                            state,
-                            series_id,
-                            series_title,
-                            recycle_bin_path,
-                            &series_canon,
-                            &plan,
-                        )
-                        .await;
-                        (report.folder_status, report.folder_detail) = match kept {
-                            Ok(()) => ("kept", plan.kept_because()),
-                            Err((err, true)) => ("removed_partly", err),
-                            Err((err, false)) => ("error", err),
-                        };
-                    } else {
-                        // Into the bin when one is set; a permanent delete
-                        // when not. An unwritable bin refuses (Err).
-                        match recycle::recycle(
-                            &state.db,
-                            recycle_bin_path,
-                            RecycleKind::SeriesFolder,
-                            Some(series_id),
-                            series_title,
-                            &series_canon,
-                        )
-                        .await
-                        {
-                            Ok(RecycleOutcome::Recycled { entry_id }) => {
-                                report.folder_status = "recycled";
-                                report.folder_detail = format!(
-                                    "{} (recycle entry {})",
-                                    series_canon.display(),
-                                    entry_id
-                                );
-                            }
-                            Ok(RecycleOutcome::RecycledPartly { left, .. }) => {
-                                report.folder_status = "recycled_partly";
-                                report.folder_detail = left;
-                            }
-                            Ok(RecycleOutcome::DeletedPartly { left }) => {
-                                report.folder_status = "removed_partly";
-                                report.folder_detail = left;
-                            }
-                            Ok(RecycleOutcome::DirectDeleted) => {
-                                report.folder_status = "removed";
-                                report.folder_detail = series_canon.display().to_string();
-                            }
-                            Ok(RecycleOutcome::Missing) => {
-                                report.folder_status = "missing";
-                                report.folder_detail = series_canon.display().to_string();
-                            }
-                            Err(err) => {
-                                report.folder_status = "error";
-                                report.folder_detail =
-                                    format!("{}: {}", series_canon.display(), err);
+        // In the empty folder an unmounted share leaves, no file of the
+        // series is gone: they are only not to be seen.
+        let cfg = config::Config {
+            media_root: root.to_string(),
+            recycle_bin_path: recycle_bin_path.to_string(),
+            ..Default::default()
+        };
+        if !library_root::media_root_is_there(&state.db, &cfg).await {
+            report.folder_status = "error";
+            report.folder_detail = library_root::describe_not_there(&cfg);
+        } else {
+            match tokio::fs::canonicalize(root).await {
+                Ok(media_root_canon) => match tokio::fs::canonicalize(&series_dir).await {
+                    // Strictly inside: a folder resolving to the root itself
+                    // would take every series with it.
+                    Ok(series_canon)
+                        if series_canon.starts_with(&media_root_canon)
+                            && series_canon != media_root_canon =>
+                    {
+                        // Read now, not before the clients' deletes: those can
+                        // take minutes.
+                        let plan = FolderPlan::of(&state.db, series_id, root, folder_name).await;
+                        report.own_files = plan.files.len();
+                        if !plan.whole {
+                            let kept = delete_own_files(
+                                state,
+                                series_id,
+                                series_title,
+                                recycle_bin_path,
+                                &series_canon,
+                                &plan,
+                            )
+                            .await;
+                            (report.folder_status, report.folder_detail) = match kept {
+                                Ok(()) => ("kept", plan.kept_because()),
+                                Err((err, true)) => ("removed_partly", err),
+                                Err((err, false)) => ("error", err),
+                            };
+                        } else {
+                            // Into the bin when one is set; a permanent delete
+                            // when not. An unwritable bin refuses (Err).
+                            match recycle::recycle(
+                                &state.db,
+                                recycle_bin_path,
+                                RecycleKind::SeriesFolder,
+                                Some(series_id),
+                                series_title,
+                                &series_canon,
+                            )
+                            .await
+                            {
+                                Ok(RecycleOutcome::Recycled { entry_id }) => {
+                                    report.folder_status = "recycled";
+                                    report.folder_detail = format!(
+                                        "{} (recycle entry {})",
+                                        series_canon.display(),
+                                        entry_id
+                                    );
+                                }
+                                Ok(RecycleOutcome::RecycledPartly { left, .. }) => {
+                                    report.folder_status = "recycled_partly";
+                                    report.folder_detail = left;
+                                }
+                                Ok(RecycleOutcome::DeletedPartly { left }) => {
+                                    report.folder_status = "removed_partly";
+                                    report.folder_detail = left;
+                                }
+                                Ok(RecycleOutcome::DirectDeleted) => {
+                                    report.folder_status = "removed";
+                                    report.folder_detail = series_canon.display().to_string();
+                                }
+                                Ok(RecycleOutcome::Missing) => {
+                                    report.folder_status = "missing";
+                                    report.folder_detail = series_canon.display().to_string();
+                                }
+                                Err(err) => {
+                                    report.folder_status = "error";
+                                    report.folder_detail =
+                                        format!("{}: {}", series_canon.display(), err);
+                                }
                             }
                         }
                     }
-                }
-                Ok(other) => {
-                    report.folder_status = "refused";
-                    report.folder_detail = format!(
-                        "resolves outside media root: {} -> {}",
-                        series_dir.display(),
-                        other.display()
-                    );
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    report.folder_status = "missing";
-                    report.folder_detail = series_dir.display().to_string();
-                }
+                    Ok(other) => {
+                        report.folder_status = "refused";
+                        report.folder_detail = format!(
+                            "resolves outside media root: {} -> {}",
+                            series_dir.display(),
+                            other.display()
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        report.folder_status = "missing";
+                        report.folder_detail = series_dir.display().to_string();
+                    }
+                    Err(err) => {
+                        report.folder_status = "error";
+                        report.folder_detail = format!("{}: {}", series_dir.display(), err);
+                    }
+                },
                 Err(err) => {
                     report.folder_status = "error";
-                    report.folder_detail = format!("{}: {}", series_dir.display(), err);
+                    report.folder_detail = format!("media_root canonicalize: {}", err);
                 }
-            },
-            Err(err) => {
-                report.folder_status = "error";
-                report.folder_detail = format!("media_root canonicalize: {}", err);
             }
         }
     }
@@ -1642,6 +1654,45 @@ mod shared_folder_tests {
         let mut tagged: Vec<i32> = tags.into_keys().collect();
         tagged.sort();
         tagged
+    }
+
+    /// The empty folder an unmounted share leaves holds none of the series'
+    /// files, and that is no delete: they are still on the share.
+    #[tokio::test]
+    async fn a_delete_while_the_library_is_not_mounted_is_a_failure() {
+        let library = Library::with(&OWN, false).await;
+        tag(&library, &[5, 9]).await;
+        for episode in [5, 9] {
+            episode_tags::mark_grab_history_completed(
+                &library.db,
+                library.id,
+                episode,
+                OWN[0],
+                1024,
+            )
+            .await
+            .unwrap();
+        }
+        let away = library.root.path().join("nas");
+        std::fs::rename(library.media(), &away).unwrap();
+        std::fs::create_dir(library.media()).unwrap();
+
+        let outcome = library.bulk_delete(false).await;
+
+        assert!(outcome.succeeded.is_empty(), "{outcome:?}");
+        let failed = &outcome.failed[0];
+        assert!(
+            failed.reason.contains("Check that the library is mounted"),
+            "{failed:?}"
+        );
+        assert!(!failed.files_deleted && !failed.removed);
+        assert_eq!(tagged(&library).await, [5, 9]);
+
+        std::fs::remove_dir(library.media()).unwrap();
+        std::fs::rename(&away, library.media()).unwrap();
+        assert_eq!(library.bulk_delete(false).await.failed.len(), 0);
+        assert!(tagged(&library).await.is_empty());
+        assert!(!library.show().join(OWN[0]).exists());
     }
 
     /// "Season 3 Part 2" over a folder with the whole third season: none of

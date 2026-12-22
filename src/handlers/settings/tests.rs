@@ -2298,7 +2298,7 @@ mod naming_templates {
             .expect("seed config");
     }
 
-    fn form(series: &str, season: &str, episode: &str) -> GeneralForm {
+    pub(super) fn form(series: &str, season: &str, episode: &str) -> GeneralForm {
         GeneralForm {
             media_root: "/media".to_string(),
             title_language: "english".to_string(),
@@ -2815,4 +2815,61 @@ async fn the_integrations_tab_never_carries_a_saved_credential() {
         assert!(!page.contains(secret), "{secret} reached the page");
     }
     assert!(page.contains(crate::handlers::secret_field::KEEP_PLACEHOLDER));
+}
+
+/// A media root that looks like an unmounted share's folder
+/// (`services::library_root`) says so on the General tab, and is taken as
+/// it is once another path was saved in between.
+#[tokio::test]
+async fn a_doubted_media_root_is_taken_once_it_is_set_again() {
+    use crate::models::episode_tags;
+    use crate::services::library_root::media_root_is_there;
+    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+    let db = in_memory_pool().await;
+    let disk = tempfile::tempdir().unwrap();
+    let root = disk.path().join("anime");
+    std::fs::create_dir(&root).unwrap();
+    let cfg = config::Config {
+        media_root: root.display().to_string(),
+        ..Default::default()
+    };
+    config::save_config(&db, &cfg).await.unwrap();
+    let name = "Show - S01E01.mkv";
+    let series_id = seed_series(&db, 1, "Show").await;
+    let class = crate::services::source::classify_release_sync(name, None);
+    episode_tags::record_grab(&db, series_id, 1, &class, name, "", 5, false)
+        .await
+        .unwrap();
+    episode_tags::mark_completed(&db, series_id, &[1])
+        .await
+        .unwrap();
+    episode_tags::mark_grab_history_completed(&db, series_id, 1, name, 5)
+        .await
+        .unwrap();
+
+    let state = build_test_app_state(db.clone(), None);
+    let save = |media_root: String| {
+        let state = state.clone();
+        async move {
+            let form = GeneralForm {
+                media_root,
+                ..naming_templates::form("", "", "")
+            };
+            let page = settings_general_submit(State(state), HxRequest(true), axum::Form(form))
+                .await
+                .into_response();
+            let body = axum::body::to_bytes(page.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+    };
+    const DOUBT: &str = "Check that the library is mounted";
+    assert!(save(cfg.media_root.clone()).await.contains(DOUBT));
+    assert!(!media_root_is_there(&db, &cfg).await);
+
+    save("/none".to_string()).await;
+    assert!(!save(cfg.media_root.clone()).await.contains(DOUBT));
+    assert!(media_root_is_there(&db, &cfg).await);
 }

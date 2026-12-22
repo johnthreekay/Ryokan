@@ -162,7 +162,7 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
     }
     // With the library's share gone, which downloads its files are links
     // into can't be told.
-    if !super::media_root_is_there(&cfg.media_root).await {
+    if !super::media_root_is_there(&state.db, &cfg).await {
         return Ok(report);
     }
     let rows = grabbed_torrents::list_imported_in_client(&state.db)

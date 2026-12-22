@@ -265,6 +265,9 @@ pub enum UpgradeRejection {
     /// its folder (`services::own_season`), and the import leaves it where
     /// it is.
     SeasonUnclear,
+    /// The episode is on record, and its file could not be looked at
+    /// (`services::library_root`).
+    FileNotSeen,
     BdmvCrossing,
     LowerQuality,
     CutoffMet,
@@ -306,6 +309,9 @@ impl UpgradeRejection {
             }
             Self::SeasonUnclear => {
                 "Existing file may be another season's".to_string()
+            }
+            Self::FileNotSeen => {
+                "Episode is already downloaded, but its file can't be seen now".to_string()
             }
             Self::BdmvCrossing => {
                 "Existing file is not a BDMV release; BDMV upgrades are manual only".to_string()

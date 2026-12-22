@@ -17,7 +17,7 @@ use crate::services::{
     anibridge::SeasonNumbers,
     custom_formats as cf_service,
     jellyfin::{JellyfinClient, MediaServerKind},
-    logger,
+    library_root, logger,
     source::Source,
     theme,
 };
@@ -1898,6 +1898,10 @@ pub async fn settings_general_submit(
             "The media root '{}' is not accessible.",
             cfg.media_root
         ));
+    } else if !cfg.media_root.is_empty()
+        && !library_root::media_root_is_there(&state.db, &cfg).await
+    {
+        warnings.push(library_root::describe_not_there(&cfg));
     }
     let raw_recycle_path = form_recycle_bin_path_raw.trim();
     if !raw_recycle_path.is_empty() && cfg.recycle_bin_path.is_empty() {

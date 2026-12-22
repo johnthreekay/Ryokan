@@ -12,7 +12,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, series};
 use crate::services::numbering::{Numbering, Reading};
 use crate::services::source::{self, SeriesContext};
-use crate::services::{logger, media};
+use crate::services::{library_root, logger, media};
 
 use super::POST_PROC_LOCK;
 
@@ -300,6 +300,12 @@ async fn scan_for_unclassified(
             None => return report,
         };
         if cfg.media_root.is_empty() {
+            return report;
+        }
+        // Read as the library, the empty folder an unmounted share leaves
+        // says every file is gone.
+        if !library_root::media_root_is_there(&state.db, &cfg).await {
+            library_root::warn_not_there(&state.db, &cfg).await;
             return report;
         }
 
@@ -665,13 +671,7 @@ async fn settle_rows_with_no_download(
         media_root.is_dir()
             && match &root {
                 None => true,
-                // Not there at all is known. A link that leads nowhere
-                // is there, and may be a mount that dropped: listing it
-                // fails, like any folder that cannot be read.
-                Some(root) => match std::fs::symlink_metadata(root) {
-                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-                    Ok(_) => folder_read_whole(root, 0),
-                },
+                Some(root) => library_root::series_folder_says_all(root),
             }
     })
     .await
