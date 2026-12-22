@@ -71,6 +71,7 @@ use crate::services::anilist::AnimeEntry;
 use crate::services::anime_relations::{self, EpisodeRange};
 use crate::services::grab_commit::series_anchors;
 use crate::services::identify::{self, Franchise, SeasonName};
+use crate::services::manual_import::parse::folder_season;
 use crate::services::media::{self, EpisodeFile, folder_names_season, is_library_file};
 use crate::services::numbering::Reading;
 use crate::services::post_processing::{ReleaseNames, franchise_of};
@@ -357,17 +358,28 @@ impl OwnSeason {
         if self.titles_its_folder(file) {
             return true;
         }
-        let season = season_of_name(file);
+        self.deletes_of(file, season_of_name(file), base_name(file), names)
+    }
+
+    /// [`OwnSeason::deletes`] for a file of `season`, which `name` says: its
+    /// own name, or a folder's.
+    fn deletes_of(
+        &self,
+        file: &EpisodeFile,
+        season: Option<i32>,
+        name: &str,
+        names: &ReleaseNames,
+    ) -> bool {
         match self.owner(season, file.episode_number, file.episode_last) {
             Owner::Series { .. } => {
                 let first_seasons = self.later && season.is_none_or(|season| season == 1);
-                !first_seasons || names.imported(file)
+                !first_seasons || names.imported(file) || self.names_its_season(file)
             }
             Owner::Unclear => season.is_some_and(|season| {
                 let names_this_part = self.later_part
                     && self.unclear.contains(&season)
                     && file.season_number.is_none()
-                    && names_a_later_part(base_name(file));
+                    && names_a_later_part(name);
                 self.alone.contains(&season) || names_this_part
             }),
             Owner::OtherSeason => false,
@@ -378,6 +390,30 @@ impl OwnSeason {
     /// no season, or season 1, can then be an earlier one's.
     pub fn is_later(&self) -> bool {
         self.later
+    }
+
+    /// Whether the show's name in the file says the series' own later
+    /// season: `Mob Psycho 100 II - S01E03.mkv` is under Ryokan's naming,
+    /// which tags every series `S01`, and not the first season's.
+    fn names_its_season(&self, file: &EpisodeFile) -> bool {
+        release_title::parse(base_name(file))
+            .series_title
+            .is_some_and(|show| {
+                release_title::named_season(&show).is_some_and(|s| self.own.contains(&s))
+                    && !names_a_later_part(&show)
+            })
+    }
+
+    /// Whether `name`, of a disc of the series' own season, is that of a
+    /// later part (`Show Season 3 Part 2`) which is another entry's. Discs
+    /// are sold in parts too, so not when the series is known to be the
+    /// whole season.
+    fn is_another_part(&self, season: i32, name: &str) -> bool {
+        let shared = self
+            .others
+            .as_ref()
+            .is_none_or(|others| others.iter().any(|(of, ..)| *of == season));
+        !self.later_part && shared && names_a_later_part(name)
     }
 
     /// The reading for an entry that need not be in the library, `offset`
@@ -1017,16 +1053,20 @@ fn season_of_name(file: &EpisodeFile) -> Option<i32> {
 }
 
 fn base_name(file: &EpisodeFile) -> &str {
-    file.filename.rsplit('/').next().unwrap_or(&file.filename)
+    last_segment(&file.filename)
+}
+
+/// The name a path ends in, a folder's `/` left out.
+fn last_segment(path: &str) -> &str {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// `Show Season 3 Part 2`: a name or file of a season's second part or
-/// later.
+/// later. A volume is not a part (`Show Season 3 Vol.2`).
 fn names_a_later_part(name: &str) -> bool {
-    release_title::parse(name)
-        .seasons
-        .part
-        .is_some_and(|part| part > 1)
+    let seasons = release_title::parse(name).seasons;
+    !seasons.part_is_volume && seasons.part.is_some_and(|part| part > 1)
 }
 
 /// What a delete of a series with its files takes from its folder.
@@ -1049,13 +1089,14 @@ pub async fn files_to_delete(
 ) -> ToDelete {
     let (mut files, another_entrys) = split_by_folder_name(db, series_id, files).await;
     let mut stay = another_entrys.len();
-    let (others, theirs) = split_by_folder_name(db, series_id, others.to_vec()).await;
+    let (listed_nowhere, theirs) = split_by_folder_name(db, series_id, others.to_vec()).await;
     let mut foreign_others = !theirs.is_empty();
+    let others = seasons_of_others(&listed_nowhere);
     let named_later = files
         .iter()
-        .map(season_of_name)
-        .chain(others.iter().map(season_of_other))
-        .any(|season| season.is_some_and(|s| s > 1));
+        .filter_map(season_of_name)
+        .chain(others.iter().map(|other| other.season))
+        .any(|season| season > 1);
     if !named_later {
         return ToDelete {
             files,
@@ -1075,12 +1116,25 @@ pub async fn files_to_delete(
             stay += 1;
         }
     }
-    let whose = season.whose(&others);
-    foreign_others |= others.iter().zip(&whose).any(|(file, whose)| {
-        let of = season_of_other(file);
+    foreign_others |= others.iter().any(|other| {
+        let OtherSeason {
+            file,
+            season: of,
+            folder,
+        } = *other;
         // A season's NCOP goes where its episodes go.
-        let beside_own = file.episode_number <= 0 && go.iter().any(|f| season_of_name(f) == of);
-        of.is_some() && !beside_own && !season.deletes(file, whose, &names)
+        let beside_own = file.episode_number <= 0
+            && go
+                .iter()
+                .any(|f| season_of_name(f) == Some(of) && f.filename.starts_with(folder));
+        let name = if folder.is_empty() {
+            base_name(file)
+        } else {
+            last_segment(folder)
+        };
+        let goes =
+            season.deletes_of(file, Some(of), name, &names) && !season.is_another_part(of, name);
+        !beside_own && !goes
     });
     ToDelete {
         files: go,
@@ -1089,16 +1143,66 @@ pub async fn files_to_delete(
     }
 }
 
-/// The season of a video no page lists, `None` for one that says nothing:
-/// a special, or an extra outside a season's folder. A disc image is a
-/// season or a volume and has no number (`Show S2.iso`), so its name counts.
-fn season_of_other(file: &EpisodeFile) -> Option<i32> {
-    if file.is_special {
-        None
-    } else if is_library_file(Path::new(&file.filename)) {
-        file.season_number
-    } else {
-        season_of_name(file)
+/// A season that a video no page lists is of.
+#[derive(Clone, Copy)]
+struct OtherSeason<'a> {
+    file: &'a EpisodeFile,
+    season: i32,
+    /// The path of the release folder that names it, with its `/`. Empty
+    /// when the file or a `Season N` folder does.
+    folder: &'a str,
+}
+
+/// The seasons the videos no page lists are of. The files of a disc are
+/// called alike on every disc, so the folder it was put in as released
+/// (`Show S2 [BDMV]/BDMV/STREAM/00001.m2ts`) is often all that says one.
+/// Every name on the way counts, not only the nearest: a wrong guess here
+/// deletes a season. A special says nothing.
+fn seasons_of_others(others: &[EpisodeFile]) -> Vec<OtherSeason<'_>> {
+    let mut read: HashMap<&str, Option<i32>> = HashMap::new();
+    let mut asked: HashSet<&str> = HashSet::new();
+    let mut found = Vec::new();
+    for file in others.iter().filter(|file| !file.is_special) {
+        let path = file.filename.as_str();
+        let of = |season, folder| OtherSeason {
+            file,
+            season,
+            folder,
+        };
+        let folders = path.match_indices('/').filter_map(|(slash, _)| {
+            let folder = &path[..=slash];
+            let season = *read
+                .entry(folder)
+                .or_insert_with(|| season_of_folder(last_segment(folder)));
+            Some(of(season?, folder))
+        });
+        // An extra's own name is not asked. A disc image is a season or a
+        // volume and has no number (`Show S2.iso`), so its name counts.
+        let named = (!is_library_file(Path::new(path)))
+            .then(|| release_title::named_season(base_name(file)))
+            .flatten();
+        let own = [file.season_number, named].into_iter().flatten();
+        let mut seasons: Vec<_> = folders.chain(own.map(|season| of(season, ""))).collect();
+        // Every series has a `Season 01` in Ryokan's own naming: beside a
+        // later season it says nothing.
+        if seasons.iter().any(|other| other.season > 1) {
+            seasons.retain(|other| other.season > 1);
+        }
+        // One of a disc's many files answers for its folder.
+        seasons.retain(|other| {
+            other.folder.is_empty() || file.episode_number > 0 || asked.insert(other.folder)
+        });
+        found.extend(seasons);
+    }
+    found
+}
+
+/// The season a folder named as a release is named for (`Show S2 [BDMV]`).
+/// The scan has read a plain `Season 2` (`EpisodeFile::season_number`).
+fn season_of_folder(name: &str) -> Option<i32> {
+    match folder_season(name) {
+        Some(_) => None,
+        None => release_title::named_season(name),
     }
 }
 
@@ -1462,6 +1566,78 @@ mod tests {
         go.into_iter()
             .map(|f| format!("{}x{}", f.season_number.unwrap_or(0), f.episode_number))
             .collect()
+    }
+
+    /// Whether a series folder that holds `others` beside `files` goes
+    /// whole with the series.
+    async fn goes_whole(db: &SqlitePool, id: i64, files: &[&str], others: &[&str]) -> bool {
+        let at = |path: &&str| EpisodeFile {
+            filename: path.to_string(),
+            season_number: path.rsplit('/').skip(1).find_map(folder_season),
+            ..file(None, 0, 0)
+        };
+        let files = files.iter().filter_map(|path| EpisodeFile::at(path));
+        let others: Vec<_> = others.iter().map(at).collect();
+        let delete = files_to_delete(db, id, files.collect(), &others).await;
+        delete.stay == 0 && !delete.foreign_others
+    }
+
+    /// A season sold in two parts is two entries here, and the discs of
+    /// the second are not the first one's.
+    #[tokio::test]
+    async fn a_disc_named_for_another_part_is_not_this_ones() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let first = (3, 900, 3, Some(0));
+        let later = (4, 900, 3, Some(12));
+        let disc = |folder: &str| format!("{folder}/BDMV/STREAM/00001.m2ts");
+        let whole = disc("Show Season 3 [BDMV]");
+        let part = disc("Show Season 3 Part 2 [BDMV]");
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 3, "Show Season 3").await;
+        let id_later = seed_series(&db, 4, "Show Season 3 Part 2").await;
+
+        anibridge::seed_tvdb_placements_for_tests(&[first, later]).await;
+        assert!(goes_whole(&db, id, &[], &[&whole]).await);
+        assert!(!goes_whole(&db, id, &[], &[&part]).await);
+        assert!(!goes_whole(&db, id_later, &[], &[&whole]).await);
+        assert!(goes_whole(&db, id_later, &[], &[&part]).await);
+        assert!(!goes_whole(&db, id, &[], &["Show Season 3 Part 2.iso"]).await);
+        // A volume of the season is not its second part.
+        let volume = disc("Show Season 3 Vol.2 [BDMV]");
+        assert!(goes_whole(&db, id, &[], &[&volume]).await);
+        assert!(!goes_whole(&db, id_later, &[], &[&volume]).await);
+
+        // Where the entry is the whole season, a part is a box of it.
+        anibridge::seed_tvdb_placements_for_tests(&[first]).await;
+        assert!(goes_whole(&db, id, &[], &[&part]).await);
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// A folder of a season's extras goes with the episodes in it, and
+    /// not with one kept elsewhere.
+    #[tokio::test]
+    async fn extras_in_a_release_folder_go_with_its_episodes() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(1, 900, 1, Some(0))]).await;
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 1, "Show").await;
+        set(
+            &db,
+            id,
+            "cumulative_prior_episodes = 1, cumulative_offset_source = 'split', \
+             cumulative_offset_season = 6",
+        )
+        .await;
+        let extra = ["Show S06 [BD]/Show - NCOP.mkv"];
+        // The folder's season is an untagged file's too.
+        for beside in [
+            "Show S06 [BD]/Show - S06E08.mkv",
+            "Show S06 [BD]/Show - 08.mkv",
+        ] {
+            assert!(goes_whole(&db, id, &[beside], &extra).await, "{beside}");
+        }
+        assert!(!goes_whole(&db, id, &["Show - S06E08.mkv"], &extra).await);
+        anibridge::clear_cache_for_tests().await;
     }
 
     #[tokio::test]

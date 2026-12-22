@@ -249,6 +249,60 @@ test('a_delete_answered_after_its_page_was_left_still_says_how_it_went', async (
   expect(await row(page, 2).getAttribute('class'), "the other series' row is as it was").toBe(before);
 });
 
+// A reverse proxy gives up on a slow move into the recycle bin, or on the
+// way back, while Ryokan goes on with it: neither is a failure.
+test('a_proxy_timeout_is_not_a_failed_delete_or_undo', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7316, title: 'Slow Bin', episodes: 3 });
+  let deletes = 0;
+  await page.route('**/api/series/*/delete-file/*', (route) => {
+    deletes += 1;
+    if (deletes === 1) {
+      return route.fulfill({ status: 504, contentType: 'text/html', body: '<html>Gateway Time-out</html>' });
+    }
+    return route.fulfill({
+      status: 200,
+      headers: {
+        'HX-Trigger': JSON.stringify({
+          'ryokan-episode-deleted': {
+            ok: true,
+            episode_number: 2,
+            episode_numbers: [2],
+            message: 'File moved.',
+            recycle_entry_id: 'e1',
+          },
+        }),
+      },
+      body: '',
+    });
+  });
+  await page.route('**/api/library/recycle/e1/restore', (route) =>
+    route.fulfill({ status: 504, contentType: 'text/html', body: '<html>Gateway Time-out</html>' }),
+  );
+  await page.goto(`/series/${seriesId}`);
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => {
+    const tr = Array.from(document.querySelectorAll('.episode-table tbody tr')).find(
+      (r) => r.querySelector('.ep-col-num').textContent.trim() === '2',
+    );
+    tr.classList.remove('ep-row-missing', 'ep-row-queued', 'ep-row-unaired');
+    tr.classList.add('ep-row-have');
+  });
+  const toasts = page.locator('#ryokan-toast-stack');
+
+  await row(page, 2).locator('.ep-title-btn').click();
+  await page.locator('#btn-delete-file').click();
+  await page.locator('#ryokan-confirm-yes').click();
+  await expect(toasts).toContainText('Still deleting');
+  await settle(page);
+  await expect(toasts).not.toContainText('Request failed');
+
+  await page.locator('#btn-delete-file').click();
+  await page.locator('#ryokan-confirm-yes').click();
+  await toasts.getByRole('button', { name: 'Undo' }).click();
+  await expect(toasts).toContainText('Still restoring');
+  await expect(toasts).not.toContainText('Restore failed');
+});
+
 // The pack file picker over an interactive search. Confirm can be
 // answered after the picker closed (closing is not a cancel), when the
 // search under it may show another episode.

@@ -331,6 +331,18 @@ function markEpisodeFailed(historyId, epNum, btn) {
     });
 }
 
+// For a delete or restore whose request a reverse proxy gave up on: it goes
+// on in Ryokan (`ryokanProxyTimeout`).
+function stillAtIt(title, what) {
+    window.ryokanToast({
+        kind: 'warn',
+        category: 'library',
+        title: title,
+        body: `The connection timed out, but Ryokan goes on with the ${what}. Reload the page in a few minutes.`,
+        sticky: true,
+    });
+}
+
 // Delete File's answer: the handler sends `HX-Trigger:
 // ryokan-episode-deleted` on success and failure (the 200 has no body,
 // `hx-swap="none"`). Bound once, or each boosted visit adds a copy.
@@ -384,10 +396,16 @@ if (!window.__ryokanSeriesListeners) {
                         headers: { 'Content-Type': 'application/json' },
                     })
                         .then(function (r) {
+                            if (window.ryokanProxyTimeout(r)) return { timedOut: true };
                             return r.json().catch(function () { return { ok: false, message: 'HTTP ' + r.status }; });
                         })
                         .then(function (res) {
-                            if (res && res.ok) {
+                            if (res && res.timedOut) {
+                                // A toast of its own: this one closes long
+                                // before a proxy gives up.
+                                handle.dismiss();
+                                stillAtIt('Still restoring', 'restore');
+                            } else if (res && res.ok) {
                                 handle.update({
                                     kind: 'success',
                                     title: label ? `${label} restored` : 'Restored',
@@ -408,6 +426,17 @@ if (!window.__ryokanSeriesListeners) {
     document.body.addEventListener('ryokan-episode-deleted', episodeDeleted);
     document.addEventListener('ryokan-episode-deleted', function (ev) {
         if (ev.target === document) episodeDeleted(ev);
+    });
+    // The answer never came, so there is no trigger. Asked by the source
+    // element and not the event's target, which is `document` once the
+    // button has left the page. `preventDefault()` keeps base.js from
+    // calling it a failure.
+    document.addEventListener('htmx:response:error', function (ev) {
+        const ctx = (ev.detail && ev.detail.ctx) || {};
+        if (!ctx.sourceElement || ctx.sourceElement.id !== 'btn-delete-file') return;
+        if (!ctx.response || !window.ryokanProxyTimeout(ctx.response)) return;
+        ev.preventDefault();
+        stillAtIt('Still deleting', 'delete');
     });
 }
 

@@ -1565,6 +1565,71 @@ mod shared_folder_tests {
         anibridge::clear_cache_for_tests().await;
     }
 
+    /// Every disc calls its files alike, so what says the season is the
+    /// folder the disc was put in as it was released, or the image's name.
+    #[tokio::test]
+    async fn a_later_seasons_disc_in_its_release_folder_keeps_the_folder() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 1, Some(0))]).await;
+        for second in [
+            "Season 2 [BDMV]/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 S2/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 Season 2/BDMV/STREAM/00001.m2ts",
+            "[BDMV] Mob Psycho 100 II/BDMV/STREAM/00001.m2ts",
+            "[BDMV][Mob Psycho 100 II][Vol.1-Vol.6 Fin]/Vol.1/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 II/VIDEO_TS/VTS_01_1.VOB",
+            "Mob Psycho 100 II Vol.1/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 II/Season 01/BDMV/STREAM/00001.m2ts",
+            "Mob Psycho 100 II/Mob Psycho 100 - NCOP.mkv",
+            "Discs/Mob Psycho 100 II Vol.1.iso",
+            "Season 1/Mob Psycho 100 II Vol.1.iso",
+        ] {
+            let library = Library::with(&[OWN[0], OWN[1], second], false).await;
+            assert_eq!(
+                library.dialog().await,
+                "Its 2 episode files (2 KiB) will be deleted from disk. The series folder stays: \
+                 1 other video in it may belong to another season.",
+                "{second}"
+            );
+            assert_eq!(library.remove().await["folder"], "kept", "{second}");
+            assert!(library.show().join(second).is_file(), "{second}");
+            assert!(!library.show().join(OWN[0]).exists(), "{second}");
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// The second season with a disc of its own in such a folder. Its
+    /// episodes are tagged `S01` as Ryokan names them, and the show's name
+    /// tells them from the first season's.
+    #[tokio::test]
+    async fn a_later_seasons_own_disc_goes_with_it() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 2, Some(0))]).await;
+        let disc = "[BDMV] Mob Psycho 100 II/BDMV/STREAM/00001.m2ts";
+        let own = "Season 01/Mob Psycho 100 II - S01E03.mkv";
+        for (files, folder) in [
+            (vec![own, disc], "removed"),
+            (vec![own, disc, OWN[0]], "kept"),
+            (
+                vec![disc, "Mob Psycho 100 S1 [BDMV]/BDMV/STREAM/00001.m2ts"],
+                "kept",
+            ),
+        ] {
+            let library = Library::with(&files, false).await;
+            sqlx::query("UPDATE series SET title_romaji = 'Mob Psycho 100 II' WHERE id = ?")
+                .bind(library.id)
+                .execute(&library.db)
+                .await
+                .unwrap();
+            assert_eq!(library.remove().await["folder"], folder, "{files:?}");
+            assert!(!library.show().join(own).exists(), "{files:?}");
+            if folder == "kept" {
+                assert!(library.show().join(files.last().unwrap()).is_file());
+            }
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
     /// The disc files and extras of the series itself number discs,
     /// volumes and titles, not seasons: a folder that is the series' alone
     /// still goes whole.
@@ -1579,6 +1644,13 @@ mod shared_folder_tests {
             "Disc 2/VIDEO_TS/VTS_02_1.VOB",
             "Mob Psycho 100 Vol.2.iso",
             "Mob Psycho 100 Disc 2.iso",
+            "Mob Psycho 100/BDMV/STREAM/00002.m2ts",
+            "[BDMV] Mob Psycho 100 Vol.2/BDMV/STREAM/00002.m2ts",
+            "[BDMV][Mob Psycho 100][Vol.1-Vol.6 Fin]/Vol.2/BDMV/STREAM/00002.m2ts",
+            "Mob Psycho 100 Volume II/BDMV/STREAM/00002.m2ts",
+            "Mob Psycho 100 Season 1 [BDMV]/Disc 2/BDMV/STREAM/00002.m2ts",
+            "Mob Psycho 100 [BD-BOX 2]/BDMV/STREAM/00002.m2ts",
+            "Mob Psycho 100 (2016)/Disc II/VIDEO_TS/VTS_02_1.VOB",
             "[Moozzi2] Mob Psycho 100 [ BD-BOX 2 ].iso",
             "Season 1/[Judas] Mob Psycho 100 - S01E12.m2ts",
             "Season 1/[Judas] Mob Psycho 100 - NCOP.mkv",

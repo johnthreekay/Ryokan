@@ -1,7 +1,7 @@
 //! Readings the previous parsers got wrong, one named test per reason,
 //! each with a few titles. The corpus snapshot pins the rest.
 
-use super::parse;
+use super::{named_season, parse};
 
 fn episodes(title: &str) -> Vec<i32> {
     let mut eps: Vec<i32> = parse(title).release_episodes().into_iter().collect();
@@ -533,5 +533,47 @@ fn a_tag_a_lone_digit_and_recap_is_a_half_episode() {
     ] {
         assert!(!parse(title).half_episode, "{title}");
         assert_eq!(episodes(title), vec![ep], "{title}");
+    }
+}
+
+/// A numeral before a volume's or disc's number is the season; one after
+/// `Vol` or `Disc` is the volume's.
+#[test]
+fn roman_season_beside_a_volume() {
+    for name in [
+        "Mob Psycho 100 II Vol.1.iso",
+        "Mob Psycho 100 II Vol. 1-6 [BDMV]",
+        "Mob Psycho 100 II Volume 1",
+        "Mob Psycho 100 II Disc 1",
+        "Mob Psycho 100 II Disc2",
+        "Mob Psycho 100 II BD1",
+        "MOB_PSYCHO_100_II_VOL1",
+        "[BDMV][Mob Psycho 100 II][Vol.1-Vol.6 Fin]",
+        "Blue Box II [BDMV]",
+    ] {
+        assert_eq!(named_season(name), Some(2), "{name}");
+    }
+    for name in [
+        "Volume II",
+        "Mob Psycho 100 Vol.II",
+        "Mob Psycho 100 Vol. II Disc 1",
+        "Mob Psycho 100 Disc II [BDMV]",
+        "Mob Psycho 100 BD-BOX II",
+        "Mob Psycho 100 Blu-ray BOX II",
+        "Mob Psycho 100 Vol.2.iso",
+        "Mob Psycho 100 Disc 2",
+        "[BDMV][Mob Psycho 100][Vol.2]",
+        "[BDMV][Mob Psycho 100][Mob Psycho 100 II][Vol.2]",
+        "Lupin III Vol.2",
+    ] {
+        assert_eq!(named_season(name), None, "{name}");
+    }
+    // As one that writes the season out.
+    for name in ["Show II Vol.1 [BD 1080p]", "Show S2 Vol.1 [BD 1080p]"] {
+        let parsed = parse(name);
+        assert_eq!(parsed.season_hint(), Some(2), "{name}");
+        assert_eq!(parsed.seasons.part, Some(1), "{name}");
+        assert!(parsed.seasons.part_is_volume && parsed.is_batch(), "{name}");
+        assert!(episodes(name).is_empty(), "{name}");
     }
 }

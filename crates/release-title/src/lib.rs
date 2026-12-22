@@ -310,13 +310,20 @@ pub fn season_marker(name: &str) -> Option<i32> {
 
 /// [`season_marker`], except a season read only from a `Part N` / `Cour N`
 /// (`seasons.hint_only`): "Made in Abyss: Mezameru Shinpi Part 2" is a
-/// movie's second part, not season 2.
+/// movie's second part, not season 2. A name that is all brackets, as disc
+/// releases are called, is read by the bracket that names the show
+/// (`[BDMV][Mob Psycho 100 II][Vol.1-Vol.6 Fin]`): in any other one a
+/// numeral is an alternate title's.
 pub fn named_season(name: &str) -> Option<i32> {
     let parsed = parse(name);
     match parsed.season_hint().filter(|s| *s > 0) {
         Some(_) if parsed.seasons.hint_only => None,
         Some(season) => Some(season),
-        None => season_marker(name),
+        None => season_marker(name).or_else(|| {
+            let show = parsed.series_title.as_deref()?;
+            let unread = parsed.seasons.numbers.is_empty() && show != name;
+            unread.then(|| season_marker(show))?
+        }),
     }
 }
 

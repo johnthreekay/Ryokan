@@ -2149,9 +2149,10 @@ pub(super) fn roman_before_colon(name: &str) -> Option<u32> {
 }
 
 /// An uppercase `II`..`IX` is a season marker when it ends the title (a
-/// bracket, dash, `|`, the end, or metadata follows) or is followed by an
-/// episode number, never mid-title (`Lupin III vs`, `Lupin III: The
-/// Castle`, `Date A Live IV x DanMachi`).
+/// bracket, dash, `|`, the end, metadata, or a volume's or disc's number
+/// follows) or is followed by an episode number, never mid-title (`Lupin
+/// III vs`, `Lupin III: The Castle`, `Date A Live IV x DanMachi`), and
+/// never the number of a volume or disc itself (`Vol. II`).
 fn roman_is_marker(ctx: &Ctx, i: usize) -> bool {
     // `Lupin III - Part 6 - 05`, `Lupin III: Part 6`: the part after the
     // dash or colon is the season and the numeral is the name.
@@ -2182,7 +2183,7 @@ fn roman_is_marker(ctx: &Ctx, i: usize) -> bool {
     // `Lupin III` is the character's name, never a season (`Lupin III -
     // Daisuke Jigen's Gravestone` would otherwise conflict with every
     // Lupin movie's season).
-    if ctx.toks[p].lower == "lupin" {
+    if ctx.toks[p].lower == "lupin" || names_a_volume(ctx, p) {
         return false;
     }
     let Some(n) = ctx.next(i) else { return true };
@@ -2216,9 +2217,33 @@ fn roman_is_marker(ctx: &Ctx, i: usize) -> bool {
                     ctx.class[n],
                     Class::Batch | Class::End | Class::SeasonShort(1)
                 )
+                || numbers_a_volume(ctx, n)
         }
         _ => false,
     }
+}
+
+/// Whether the word at `i` is one a volume, disc or box is numbered after:
+/// `Vol`, `Disc`, `BD-BOX`, and `BOX` after metadata (`Blu-ray BOX`), since
+/// alone it is a title word (`Blue Box II`).
+fn names_a_volume(ctx: &Ctx, i: usize) -> bool {
+    ctx.class[i] == Class::VolWord
+        || match ctx.toks[i].lower.as_str() {
+            "disc" | "disk" | "bd-box" | "bdbox" | "dvd-box" | "dvdbox" => true,
+            "box" => ctx.prev(i).is_some_and(|p| ctx.class[p].is_meta()),
+            _ => false,
+        }
+}
+
+/// Whether a volume's or disc's number starts at token `i`: `Vol.1`, `Disc
+/// 2`, `Disc2`, `BD1`.
+fn numbers_a_volume(ctx: &Ctx, i: usize) -> bool {
+    let lower = ctx.toks[i].lower.as_str();
+    let glued_to = lower.trim_end_matches(|c: char| c.is_ascii_digit());
+    if glued_to.len() < lower.len() {
+        return matches!(glued_to, "vol" | "volume" | "disc" | "disk" | "bd" | "dvd");
+    }
+    names_a_volume(ctx, i) && ctx.next(i).is_some_and(|k| ctx.num(k).is_some())
 }
 
 // ── Specials ───────────────────────────────────────────────────────────
