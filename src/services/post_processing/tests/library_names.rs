@@ -10,6 +10,7 @@ use crate::services::anibridge;
 use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode};
 use crate::services::post_processing::{
     self, episode_is_in_doubt, library_name_reading, name_is_the_series,
+    without_the_titles_brackets,
 };
 use crate::services::release_title::SeriesAnchors;
 use crate::test_support::{YOUJO_SENKI_2, make_sequel};
@@ -709,6 +710,210 @@ async fn a_file_ryokan_imported_is_retired_under_any_name() {
 
     let names: Vec<&str> = retired.iter().map(|f| f.filename.as_str()).collect();
     assert_eq!(names, vec![name]);
+}
+
+/// The AniList franchise of the Fate series in the provider caches, as the
+/// metadata sync leaves it, with the library row as its entry `id`.
+async fn make_fate(fx: &ImportFixture, id: i64) {
+    use crate::models::{local_metadata, metadata_cache};
+    use crate::services::anilist::RelatedEntry;
+    let graph: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/franchises/fate-zero.json"
+    ))
+    .unwrap();
+    let node = |id: i64| graph.nodes.iter().find(|n| n.id == id);
+    for entry in &graph.nodes {
+        let mut detail = crate::test_support::finished_detail(
+            entry.id,
+            &entry.title_romaji,
+            &entry.title_english,
+            entry.episodes.unwrap_or(1),
+        );
+        detail.title_native = entry.title_native.clone();
+        detail.format = entry.format.clone();
+        detail.season_year = entry.season_year;
+        detail.end_year = entry.end_year;
+        detail.synonyms = entry.synonyms.clone();
+        detail.relations = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from == entry.id)
+            .filter_map(|edge| Some((edge, node(edge.to)?)))
+            .map(|(edge, to)| RelatedEntry {
+                id: to.id,
+                id_mal: to.mal_id,
+                title_romaji: to.title_romaji.clone(),
+                title_english: to.title_english.clone(),
+                title_native: to.title_native.clone(),
+                cover_url: String::new(),
+                format: to.format.clone(),
+                status: "FINISHED".to_string(),
+                status_display: "Finished".to_string(),
+                episodes: to.episodes,
+                relation_type: edge.relation.clone(),
+                season_year: to.season_year,
+                media_type: "ANIME".to_string(),
+            })
+            .collect();
+        local_metadata::replace_relations_for_provider(&fx.db, entry.id, &detail)
+            .await
+            .unwrap();
+        metadata_cache::upsert_provider(&fx.db, entry.id, None, &detail)
+            .await
+            .unwrap();
+        if entry.id == id {
+            metadata_cache::upsert(&fx.db, fx.series_id, id, None, &detail)
+                .await
+                .unwrap();
+        }
+    }
+    let entry = node(id).unwrap();
+    sqlx::query(
+        "UPDATE series SET anilist_id = ?1, title = ?2, title_romaji = ?2, title_english = ?3, \
+         title_native = ?4, format = ?5, episodes = ?6 WHERE id = ?7",
+    )
+    .bind(id)
+    .bind(&entry.title_romaji)
+    .bind(&entry.title_english)
+    .bind(&entry.title_native)
+    .bind(&entry.format)
+    .bind(entry.episodes)
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+}
+
+/// AniList writes the film's title with brackets in the middle, and Ryokan
+/// names its file after it. The words before the bracket are the 2006
+/// series' whole name.
+#[tokio::test]
+async fn an_upgrade_of_a_film_with_brackets_in_its_title_retires_the_old_copy() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let title = "[Beatrice-Raws] Fate stay night Heaven's Feel II - lost butterfly \
+                 [BDRip 1280x720 HEVC Vorbis]";
+    let files = [format!("{title}.mkv")];
+    let files = [files[0].as_str()];
+    let fx = seed_import_fixture("heavensfeel2", title, &[1], false, &files).await;
+    make_fate(&fx, 21718).await;
+    write_sources(&fx, &files);
+    let old = [
+        "Season 01/Fate_stay night [Heaven's Feel] II. lost butterfly - S01E01 [WEB 480p].mkv",
+        "Fate stay night [Heaven's Feel] II. lost butterfly - S01E01 [WEB 480p].mkv",
+    ]
+    .map(|name| write_beside(&fx, name));
+    let others = [
+        "Fate_stay night [Heaven's Feel] I. presage flower - S01E01 [WEB 480p].mkv",
+        "Fate_stay night [Heaven's Feel] III. spring song - S01E01 [WEB 480p].mkv",
+        "Fate_stay night [Heaven's Feel] - S01E01 [WEB 480p].mkv",
+        "Fate_stay night [Unlimited Blade Works] - S01E01 [WEB 480p].mkv",
+        "Fate_stay night - S01E01 [WEB 480p].mkv",
+    ];
+    for name in others {
+        write_beside(&fx, name);
+    }
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    for path in &old {
+        assert!(!path.exists(), "{} is still there", path.display());
+    }
+    let dir = fx.media_root.path().join("Show Title");
+    let gone = left_behind(&dir, &others);
+    assert!(gone.is_empty(), "another entry's went too: {gone:?}");
+}
+
+/// A sequel whose title opens with a bracket: its own files go, and the
+/// first season's stay, whether that season is cached yet or not.
+#[tokio::test]
+async fn brackets_in_a_sequels_title_leave_the_first_seasons_file() {
+    const OSHI_NO_KO_2: crate::test_support::Sequel = crate::test_support::Sequel {
+        anilist_id: 166531,
+        romaji: "[Oshi no Ko] 2nd Season",
+        english: "[Oshi No Ko] Season 2",
+        episodes: 13,
+        prequel_id: 150672,
+        prequel_romaji: "[Oshi no Ko]",
+        prequel_english: "[Oshi No Ko]",
+        prequel_episodes: 11,
+    };
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_placements_for_tests(&[(OSHI_NO_KO_2.anilist_id, 1, 2, Some(0))]).await;
+    let media_root = tempfile::tempdir().unwrap();
+    let dir = media_root.path().join("Oshi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = [
+        "[Oshi No Ko] Season 2 - S01E02.mkv",
+        "[Oshi no Ko] 2nd Season - S01E02.mkv",
+    ];
+    for name in own.iter().chain(&["[Oshi No Ko] - S01E02.mkv"]) {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    for cached in [true, false] {
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_sequel(&db, &OSHI_NO_KO_2).await;
+        if !cached {
+            for sql in [
+                "DELETE FROM provider_relations_cache",
+                "DELETE FROM provider_metadata_cache WHERE provider_id = 150672",
+            ] {
+                sqlx::query(sql).execute(&db).await.unwrap();
+            }
+        }
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let root = media_root.path().to_string_lossy();
+        let files = crate::services::media::scan_series_folder(&root, "Oshi").await;
+        assert_eq!(files.len(), 3, "{files:?}");
+
+        let category = crate::models::log::LogCategory::Library;
+        let retired = post_processing::files_to_retire(&db, category, &row, files, "E02").await;
+
+        let mut names: Vec<&str> = retired.iter().map(|f| f.filename.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, own, "cached: {cached}");
+    }
+}
+
+/// Only the whole of the series' own title before the tag is read past its
+/// brackets.
+#[test]
+fn brackets_are_the_titles_only_in_the_whole_title() {
+    let titles = [
+        "Show Title [Long Road] II. Far Shore",
+        "Show Title [Long Road] √A",
+        "Show Title Other Name",
+    ];
+    let read = |name: &str| without_the_titles_brackets(&titles, name);
+    for name in [
+        "Show Title [Long Road] II. Far Shore - S01E01 [WEB 480p].mkv",
+        "Season 01/Show Title [Long Road] II. Far Shore - S01E01 [WEB 480p].mkv",
+    ] {
+        let words = read(name).unwrap_or_else(|| panic!("{name}"));
+        let named = crate::services::release_title::parse(&words).series_title;
+        assert_eq!(
+            named.as_deref(),
+            Some("Show Title Long Road II Far Shore"),
+            "{name}"
+        );
+    }
+    for name in [
+        "Show Title [Long Road] - S01E01.mkv",
+        "Show Title [Long Road] III. Far Shore - S01E01.mkv",
+        "Show Title II. Far Shore - S01E01.mkv",
+        "[Group] Show Title [Long Road] II. Far Shore - S01E01.mkv",
+        "Show Title [Long Road] II. Far Shore [WEB] - S01E01.mkv",
+        // No first season's tag to say where the name ends.
+        "Show Title [Long Road] II. Far Shore - S02E01.mkv",
+        "Show Title [Long Road] II. Far Shore - 01.mkv",
+        // Nothing to take out.
+        "Show Title Long Road II. Far Shore - S01E01.mkv",
+        // Brackets the title does not have.
+        "Show Title (Other Name) - S01E01.mkv",
+    ] {
+        assert_eq!(read(name), None, "{name}");
+    }
 }
 
 /// Whose a file is that says no season: judged against the rest of the

@@ -944,6 +944,32 @@ fn library_name_reading(
     }
 }
 
+static RE_FIRST_SEASON_TAG: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+    regex_lite::Regex::new(r"(?i)\bS0?1[ ._-]?(E\d)").expect("RE_FIRST_SEASON_TAG compiles")
+});
+
+/// A library file's name with the brackets of the series' own title taken
+/// out, for the readers that end a name at a bracket: `Fate_stay night
+/// [Heaven's Feel] II. lost butterfly - S01E01` read as the 2006 series'.
+/// `None` unless one of the series' `titles` has brackets and is, letter for
+/// letter, everything before the `S01` tag. In any other name they may hold
+/// a group or say which other entry it is.
+fn without_the_titles_brackets(titles: &[&str], rel_path: &str) -> Option<String> {
+    let is_bracket = |c: char| "()[]{}（）［］｛｝【】〔〕〖〗".contains(c);
+    // A file name can't hold every mark a title has.
+    let letters = |text: &str| -> String {
+        crate::services::release_title::fold(text)
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect()
+    };
+    let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    let (name, rest) = base.split_at(RE_FIRST_SEASON_TAG.find(base)?.start());
+    let is_the_name = |title: &&str| title.contains(is_bracket) && letters(title) == letters(name);
+    (name.contains(is_bracket) && titles.iter().any(is_the_name))
+        .then(|| name.replace(is_bracket, " ") + rest)
+}
+
 /// Whether a library file whose name says no season, or only the `S01` of
 /// a tag, is the series' and not another entry's of its franchise:
 /// `Youjo Senki - 02` in Youjo Senki II's folder is the first season's.
@@ -962,9 +988,6 @@ fn name_is_the_series(
     later_season: bool,
 ) -> bool {
     use crate::services::identify::{Verdict, identify};
-    static RE_FIRST_SEASON_TAG: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
-        regex_lite::Regex::new(r"(?i)\bS0?1[ ._-]?(E\d)").expect("RE_FIRST_SEASON_TAG compiles")
-    });
     let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
     let name = RE_FIRST_SEASON_TAG.replace(base, "$1");
     match franchise.map(|franchise| identify(franchise, &name)) {
@@ -1022,6 +1045,12 @@ pub(crate) async fn split_by_own_name(
     use crate::services::own_season::{OwnSeason, Owner};
     let base_of = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
     let anchors = crate::services::grab_commit::series_anchors(row);
+    let titles = [
+        row.title.as_str(),
+        &row.title_romaji,
+        &row.title_english,
+        &row.title_native,
+    ];
     let specials_are_episodes = specials_are_episodes(row);
     let read: Vec<(media::EpisodeFile, Option<Option<i32>>)> = files
         .into_iter()
@@ -1053,9 +1082,14 @@ pub(crate) async fn split_by_own_name(
             // A later season's tag or folder was judged with the scan.
             Some(None) if f.season_number.is_some_and(|season| season > 1) => true,
             Some(None) => {
+                let is_the_series = |name: &str| {
+                    !leaves_the_season_out(row, name)
+                        && name_is_the_series(franchise.as_deref(), name, season.is_later())
+                };
                 imports.imported(f)
-                    || (!leaves_the_season_out(row, &f.filename)
-                        && name_is_the_series(franchise.as_deref(), &f.filename, season.is_later()))
+                    || is_the_series(&f.filename)
+                    || without_the_titles_brackets(&titles, &f.filename)
+                        .is_some_and(|name| is_the_series(&name))
             }
             Some(Some(marked)) => {
                 season.owner(Some(*marked), f.episode_number, f.episode_last) == as_read
