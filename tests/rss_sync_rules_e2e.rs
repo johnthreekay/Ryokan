@@ -2940,16 +2940,85 @@ async fn a_first_cours_season_pack_is_not_sent_for_the_second_cour() {
         sync_pack(&rig, KYOSO, &info_hash, &kyoso_files()).await;
         let decisions = rig.decisions().await;
         assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
-        assert!(
-            decisions[0].contains("its files don't hold this series' episodes"),
-            "{decisions:#?}"
-        );
-        assert_eq!(reads(&rig).await, 1);
+        // Beside the first cour's entry the name alone says whose it is.
+        let (why, asked) = if cached {
+            ("the title is Uma Musume: Cinderella Gray's name exactly", 0)
+        } else {
+            ("its files don't hold this series' episodes", 1)
+        };
+        assert!(decisions[0].contains(why), "{decisions:#?}");
+        assert_eq!(reads(&rig).await, asked);
 
         // The feed goes on listing it. Its files are known by now.
         rig.sync().await;
         assert_eq!(rig.client.added(), Vec::<String>::new());
-        assert_eq!(reads(&rig).await, 1, "the link is read once");
+        assert_eq!(reads(&rig).await, asked, "the link is read once");
+    }
+}
+
+/// The pack the season's tag names, with both cours in the library and
+/// with the second one alone: the first cour's thirteen are never the
+/// second's.
+#[tokio::test]
+async fn a_first_cours_season_pack_goes_to_the_first_cour_when_it_is_there() {
+    let first = Entry {
+        id: 180082,
+        romaji: "Chitose-kun wa Ramune Bin no Naka",
+        english: "Chitose Is in the Ramune Bottle",
+        episodes: 13,
+        year: 2025,
+    };
+    let second = Entry {
+        id: 198727,
+        romaji: "Chitose-kun wa Ramune Bin no Naka Part 2",
+        english: "Chitose Is in the Ramune Bottle 2nd Cour",
+        episodes: 11,
+        year: 2026,
+    };
+    let title = "Chitose Is in the Ramune Bottle S01 1080p BluRay";
+    let files = numbered(
+        "Chitose Is in the Ramune Bottle S01E",
+        1..=13,
+        " 1080p BluRay.mkv",
+    );
+    for (both, info_hash) in [(true, hash(0x93)), (false, hash(0x94))] {
+        let rig = Rig::new().await;
+        second_cour(&rig, &first, &second, true).await;
+        let mut expected = Vec::new();
+        if both {
+            let id = rig
+                .series(first.id, first.romaji, first.episodes, "FINISHED")
+                .await;
+            sqlx::query(
+                "UPDATE series SET title_romaji = ?, title_english = ?, format = 'TV', \
+                 season_year = ?, end_year = ?, cumulative_offset_known = 1 WHERE id = ?",
+            )
+            .bind(first.romaji)
+            .bind(first.english)
+            .bind(first.year)
+            .bind(first.year)
+            .bind(id)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+            let own = cour_detail(&first, &second, "SEQUEL");
+            ryokan::models::metadata_cache::upsert(&rig.db, id, first.id, None, &own)
+                .await
+                .unwrap();
+            expected.push((info_hash.clone(), id));
+        }
+        sync_pack(&rig, title, &info_hash, &files).await;
+        let grabs: Vec<(String, i64)> =
+            sqlx::query_as("SELECT hash, series_id FROM grabbed_torrents")
+                .fetch_all(&rig.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            grabs,
+            expected,
+            "both: {both}\n{:#?}",
+            rig.decisions().await
+        );
     }
 }
 
@@ -3011,7 +3080,7 @@ async fn a_season_pack_is_the_second_cours_when_its_files_are() {
         ),
     ] {
         let rig = Rig::new().await;
-        second_cour(&rig, &GRAY, &GRAY_2, true).await;
+        second_cour(&rig, &GRAY, &GRAY_2, false).await;
         sync_pack(&rig, title, &hash(n), &files).await;
         let expected = if taken { vec![hash(n)] } else { Vec::new() };
         assert_eq!(
@@ -3028,7 +3097,7 @@ async fn a_season_pack_is_the_second_cours_when_its_files_are() {
 async fn a_season_pack_with_no_file_list_to_read_is_not_the_second_cours() {
     // A magnet lists no files, and a link can be down.
     let rig = Rig::new().await;
-    second_cour(&rig, &GRAY, &GRAY_2, true).await;
+    second_cour(&rig, &GRAY, &GRAY_2, false).await;
     let gone = format!("{}/t/gone.torrent", rig.mock.uri());
     rig.serve(&[
         item(KYOSO, &hash(0xb1)),
@@ -3096,7 +3165,7 @@ async fn a_pack_that_names_the_second_cour_is_taken_unread() {
 #[tokio::test]
 async fn a_pushed_season_pack_is_judged_by_its_files_too() {
     let rig = Rig::new().await;
-    second_cour(&rig, &GRAY, &GRAY_2, true).await;
+    second_cour(&rig, &GRAY, &GRAY_2, false).await;
     let cfg = config::Config::default();
     let whole = numbered(
         "[Group] Umamusume - Cinderella Gray - S01E",

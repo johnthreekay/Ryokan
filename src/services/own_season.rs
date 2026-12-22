@@ -1974,9 +1974,17 @@ mod tests {
         ] {
             assert!(!goes_whole(&db, second, &own, &[disc]).await, "{disc}");
         }
+        // With a season 2 in it the folder is numbered by the show, where
+        // `S01E03` is the first season's unless the history says otherwise.
         for disc in [
             "Show S2 [BDMV]/BDMV/STREAM/00001.m2ts",
             "Season 01/Show S02D01/BDMV/STREAM/00001.m2ts",
+        ] {
+            assert!(!goes_whole(&db, second, &own, &[disc]).await, "{disc}");
+        }
+        let own_disc = ["Show S2 [BDMV]/BDMV/STREAM/00001.m2ts"];
+        assert!(goes_whole(&db, second, &[], &own_disc).await);
+        for disc in [
             "Season 01/BDMV/STREAM/00001.m2ts",
             "Season 01/Show II Vol.1.iso",
             "Show [BDMV]/BDMV/STREAM/00001.m2ts",

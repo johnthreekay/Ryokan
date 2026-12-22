@@ -2812,16 +2812,18 @@ async fn search_one_cour(
     titles: &[&'static str],
 ) -> (Vec<(String, String)>, Vec<String>) {
     let posted: Vec<_> = titles.iter().map(|title| (*title, "01 Apr 2024")).collect();
-    search_one_entry(related, franchise, anilist_id, offset, episode, &posted).await
+    search_one_entry(related, franchise, anilist_id, offset, episode, "", &posted).await
 }
 
-/// [`search_one_cour`] with the day each release was posted on.
+/// [`search_one_cour`] with the day each release was posted on, and an
+/// alternate title of the entry's.
 async fn search_one_entry(
     related: bool,
     franchise: &str,
     anilist_id: i64,
     offset: (i32, &str),
     episode: i32,
+    alternate: &str,
     titles: &[(&'static str, &'static str)],
 ) -> (Vec<(String, String)>, Vec<String>) {
     let hashes: Vec<&'static str> = (1..=titles.len())
@@ -2862,12 +2864,13 @@ async fn search_one_entry(
     sqlx::query(
         "UPDATE series SET status = 'FINISHED', cumulative_prior_episodes = ?, \
          cumulative_offset_source = ?, cumulative_offset_season = ?, \
-         cumulative_offset_season_prior = ? WHERE id = ?",
+         cumulative_offset_season_prior = ?, alternate_titles = ? WHERE id = ?",
     )
     .bind(offset.0)
     .bind(offset.1)
     .bind(tag_season.map(|tag| tag.season))
     .bind(tag_season.map(|tag| tag.prior))
+    .bind(alternate)
     .bind(series_id)
     .execute(&state.db)
     .await
@@ -3057,7 +3060,9 @@ async fn a_cour_with_an_episode_0_ends_where_the_next_one_starts() {
 }
 
 /// An OVA whose release was posted after a spin-off of the show began. The
-/// spin-off's own name is nowhere in the title, which says `OVA`.
+/// spin-off's own name is nowhere in the title, which says `OVA`. Its short
+/// name is the user's: a piece of the entry's title is not searched
+/// (`collect_extended_aliases_for_single`).
 #[tokio::test]
 async fn an_ova_posted_after_a_spin_off_began_is_still_the_ovas() {
     let _gate = ENV_LOCK.lock().await;
@@ -3068,6 +3073,7 @@ async fn an_ova_posted_after_a_spin_off_began_is_still_the_ovas() {
         7745,
         (0, "rule"),
         1,
+        "Zettai Karen Children OVA",
         &[
             ("[Chihiro]_Zettai_Karen_Children_OVA_[XviD]", "20 Jul 2010"),
             (bluray, "12 Nov 2018"),
