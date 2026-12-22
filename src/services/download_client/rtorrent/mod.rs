@@ -49,6 +49,14 @@ const LISTED_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(10)
 };
 
+/// The same for a link rtorrent fetches itself: it gives each one 60 s from
+/// when it was queued.
+const LINK_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(65)
+};
+
 /// Base URL to XML-RPC endpoint: trims trailing slashes and appends `/RPC2`
 /// unless it already ends in it (any case). Empty stays empty. Done here,
 /// not at save time, so the stored URL stays as typed.
@@ -296,13 +304,39 @@ impl RtorrentClient {
             FetchedRelease::Magnet(uri) => {
                 self.call_load("load.start_verbose", XmlValue::String(uri))
                     .await?;
+                self.expect_listed(&hash, LISTED_WAIT).await?;
             }
             FetchedRelease::Torrent { bytes, .. } => {
-                self.call_load("load.raw_start", XmlValue::Base64(bytes))
-                    .await?;
+                match self
+                    .call_load("load.raw_start", XmlValue::Base64(bytes))
+                    .await
+                {
+                    Ok(()) => self.expect_listed(&hash, LISTED_WAIT).await?,
+                    // rtorrent and the web server before it cap a request's
+                    // size (512 KB by default on 0.9), which a big pack's
+                    // file goes over. The link is small, so rtorrent gets
+                    // that and fetches the file itself.
+                    Err(refused) => {
+                        tracing::debug!(
+                            target: "ryokan::download_client::rtorrent",
+                            error = %refused,
+                            "the .torrent was refused; handing over its link"
+                        );
+                        self.call_load("load.start_verbose", XmlValue::String(url.to_string()))
+                            .await?;
+                        self.expect_listed(&hash, LINK_WAIT).await.map_err(|e| {
+                            // The list was just read, so rtorrent is up. A
+                            // 502 its web server gave the file must not end
+                            // a sync as an unreachable client does.
+                            if crate::services::upgrade::client_unreachable(&refused) {
+                                return e;
+                            }
+                            format!("{e} It did not take the .torrent file either: {refused}")
+                        })?;
+                    }
+                }
             }
         }
-        self.expect_listed(&hash, LISTED_WAIT).await?;
         Ok(Loaded::Fresh { hash })
     }
 

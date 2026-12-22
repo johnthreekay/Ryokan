@@ -7,11 +7,13 @@ use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 use super::fixture::{
-    array_response, calls, hash_row, install_load, install_xmlrpc, int_response, link_server,
-    new_fixture, torrent_file,
+    array_response, calls, hash_row, install_file_loads, install_load, install_xmlrpc,
+    int_response, link_server, new_fixture, torrent_file,
 };
 use crate::services::download_client::AddOutcome;
 use crate::services::download_client::DownloadClient;
+use crate::services::download_client::rtorrent::RtorrentClient;
+use crate::services::upgrade::client_unreachable;
 
 const MAGNET: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
 const HASH_LC: &str = "aabbccddeeff00112233445566778899aabbccdd";
@@ -283,4 +285,128 @@ async fn refuses_a_non_url_release_before_any_request() {
         &client, &server,
     )
     .await;
+}
+
+/// rtorrent fetches links one at a time and drops the ones it does not get
+/// to within a minute, so grabs sent together must not queue there: each
+/// file is handed over, and no link is.
+#[tokio::test]
+async fn grabs_sent_together_hand_over_their_files_not_their_links() {
+    let (server, client) = new_fixture().await;
+    install_file_loads(&server, "load.raw_start").await;
+    install_xmlrpc(&server, "load.start_verbose", int_response(0)).await;
+    let mut links = Vec::new();
+    for episode in 4..=8 {
+        let (file, hash) = torrent_file(&format!("Show - {episode:02} (480p).mkv"));
+        let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+        links.push((format!("{}/a.torrent", link.uri()), hash, link));
+    }
+    let adds = links
+        .iter()
+        .map(|(url, hash, _)| client.add_torrent(url, hash));
+    for added in futures_util::future::join_all(adds).await {
+        assert_eq!(added, Ok(AddOutcome::Added));
+    }
+
+    assert_eq!(calls(&server, "load.raw_start").await.len(), 5);
+    assert!(calls(&server, "load.start_verbose").await.is_empty());
+}
+
+/// A pack's `.torrent` can be over the request size rtorrent or its web
+/// server allows. The link still gets it in.
+#[tokio::test]
+async fn a_file_too_big_to_hand_over_goes_as_its_link() {
+    let (server, client) = new_fixture().await;
+    let (file, hash) = torrent_file("a.mkv");
+    let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains(
+            "<methodName>load.raw_start</methodName>",
+        ))
+        .respond_with(ResponseTemplate::new(413))
+        .mount(&server)
+        .await;
+    install_load(&server, "load.start_verbose", vec![hash_row(&hash)]).await;
+    let url = format!("{}/a.torrent", link.uri());
+    let outcome = client.add_torrent(&url, &hash).await.expect("add");
+    assert_eq!(outcome, AddOutcome::Added);
+    let loads = calls(&server, "load.start_verbose").await;
+    assert_eq!(loads.len(), 1);
+    assert!(loads[0].contains(&url), "{}", loads[0]);
+}
+
+/// And when the link gets it nowhere, the grab fails and says both.
+#[tokio::test]
+async fn a_file_refused_both_ways_is_an_error() {
+    let (server, client) = new_fixture().await;
+    let (file, hash) = torrent_file("a.mkv");
+    let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains(
+            "<methodName>load.raw_start</methodName>",
+        ))
+        .respond_with(ResponseTemplate::new(413))
+        .mount(&server)
+        .await;
+    install_load(&server, "load.start_verbose", vec![]).await;
+    let err = client.add_torrent(&link.uri(), &hash).await.unwrap_err();
+    assert!(err.contains("did not add the release"), "{err}");
+    assert!(err.contains("413"), "{err}");
+}
+
+/// An error about the release's link, or about the file, is not one about
+/// rtorrent: a sync that took it for one would send rtorrent nothing more.
+#[tokio::test]
+async fn a_dead_link_does_not_read_as_an_unreachable_rtorrent() {
+    let (server, client) = new_fixture().await;
+    install_load(&server, "load.raw_start", vec![]).await;
+    for url in [
+        "http://127.0.0.1:9/dl.torrent",
+        "http://no-such-host.invalid/dl.torrent",
+    ] {
+        let err = client.add_torrent(url, HASH_LC).await.unwrap_err();
+        assert!(err.contains("no connection to its server"), "{err}");
+        assert!(!client_unreachable(&err), "{err}");
+    }
+    // A loop of redirects.
+    let link = link_server(ResponseTemplate::new(302).insert_header("Location", "/again")).await;
+    let err = client.add_torrent(&link.uri(), HASH_LC).await.unwrap_err();
+    assert!(err.contains("redirects too often"), "{err}");
+    assert!(!client_unreachable(&err), "{err}");
+    assert!(calls(&server, "load.raw_start").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_file_the_web_server_refuses_does_not_read_as_an_unreachable_rtorrent() {
+    let (file, hash) = torrent_file("a.mkv");
+    let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+    for (status, named) in [(502, false), (413, true)] {
+        let (server, client) = new_fixture().await;
+        Mock::given(method("POST"))
+            .and(path("/RPC2"))
+            .and(body_string_contains(
+                "<methodName>load.raw_start</methodName>",
+            ))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        install_load(&server, "load.start_verbose", vec![]).await;
+        let err = client.add_torrent(&link.uri(), &hash).await.unwrap_err();
+        assert!(err.contains("did not add the release"), "{err}");
+        assert_eq!(err.contains(&status.to_string()), named, "{err}");
+        assert!(!client_unreachable(&err), "{err}");
+    }
+}
+
+/// rtorrent itself down still ends the pass: every other add would wait out
+/// the same error.
+#[tokio::test]
+async fn an_rtorrent_that_is_down_reads_as_unreachable() {
+    let (file, hash) = torrent_file("a.mkv");
+    let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+    let client = RtorrentClient::new("http://127.0.0.1:9", "", "", "ryokan-test");
+    let err = client.add_torrent(&link.uri(), &hash).await.unwrap_err();
+    assert!(client_unreachable(&err), "{err}");
 }

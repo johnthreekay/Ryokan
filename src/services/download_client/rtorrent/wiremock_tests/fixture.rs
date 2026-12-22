@@ -1,8 +1,8 @@
 //! Mock helpers: per-method XML-RPC responses on `POST /RPC2`, matched by
 //! `<methodName>`. Each helper returns a complete document.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -89,6 +89,41 @@ pub(super) async fn install_load(server: &MockServer, load_method: &str, rows: V
                 &[]
             };
             ResponseTemplate::new(200).set_body_string(array_response(listed))
+        })
+        .mount(server)
+        .await;
+}
+
+/// An rtorrent that lists the torrents whose files `load_method` was given.
+pub(super) async fn install_file_loads(server: &MockServer, load_method: &str) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let loaded: Arc<Mutex<Vec<String>>> = Arc::default();
+    let given = loaded.clone();
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains(format!(
+            "<methodName>{load_method}</methodName>"
+        )))
+        .respond_with(move |request: &Request| {
+            let body = String::from_utf8_lossy(&request.body);
+            let hash = body
+                .split_once("<base64>")
+                .and_then(|(_, rest)| rest.split_once("</base64>"))
+                .and_then(|(file, _)| STANDARD.decode(file).ok())
+                .and_then(|file| crate::services::torrent_file::torrent_info_hash(&file));
+            given.lock().unwrap().extend(hash);
+            ResponseTemplate::new(200).set_body_string(int_response(0))
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains(
+            "<methodName>d.multicall2</methodName>",
+        ))
+        .respond_with(move |_: &Request| {
+            let rows: Vec<String> = loaded.lock().unwrap().iter().map(|h| hash_row(h)).collect();
+            ResponseTemplate::new(200).set_body_string(array_response(&rows))
         })
         .mount(server)
         .await;
