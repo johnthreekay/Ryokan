@@ -798,7 +798,9 @@ impl DownloadClient for QbitClient {
     /// running; the picker's `resume` is harmless here.
     ///
     /// On a metadata timeout the torrent is left running with every file
-    /// wanted, and the picker offers a grab with defaults.
+    /// wanted. The picker waits on, and stops it when its files come
+    /// (`handlers::grab::stop_until_confirmed`), or offers a grab with
+    /// defaults.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         super::check_release_url(url)?;
         if !info_hash.is_empty() {
@@ -828,8 +830,7 @@ impl DownloadClient for QbitClient {
                 }
             }
             Err(_) => {
-                // Left running with every file wanted; the picker sees no
-                // files and shows its timeout dialog.
+                // Left running with every file wanted; see above.
             }
         }
 

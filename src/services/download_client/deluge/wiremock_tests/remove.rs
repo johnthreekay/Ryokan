@@ -3,12 +3,17 @@
 //! that `core.remove_torrent` insists on.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use axum::Json;
+use axum::extract::State;
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::fixture::install_handshake;
+use crate::handlers::grab::{GrabConfirmForm, GrabPreviewForm, grab_confirm, grab_preview};
+use crate::models::pending_grabs;
 use crate::services::download_client::deluge::DelugeClient;
 use crate::services::download_client::{AddOutcome, DownloadClient, SelectiveOutcome};
 
@@ -17,6 +22,8 @@ const MAGNET: &str = "magnet:?xt=urn:btih:75c717c7000000000000000000000000000000
 
 struct FakeTorrent {
     in_client: bool,
+    /// When its metadata is in. No file is listed before.
+    lists_from: Instant,
     priorities: Vec<i64>,
     /// Which files are on disk.
     done: Vec<bool>,
@@ -59,12 +66,17 @@ impl FakeTorrent {
                 return Ok(json!(HASH));
             }
             "core.get_torrent_status" => {
-                let files: Vec<Value> = (0..self.priorities.len())
+                let listed = if Instant::now() < self.lists_from {
+                    0
+                } else {
+                    self.priorities.len()
+                };
+                let files: Vec<Value> = (0..listed)
                     .map(|i| json!({"path": format!("pack/{i:02}.mkv"), "size": 1000, "index": i}))
                     .collect();
                 return Ok(json!({
                     "files": files,
-                    "file_priorities": self.priorities,
+                    "file_priorities": self.priorities[..listed],
                     "is_finished": self.is_finished,
                     "state": self.state(),
                 }));
@@ -115,6 +127,7 @@ impl FakeTorrent {
 async fn fake_deluge(done: &[bool]) -> (MockServer, Arc<Mutex<FakeTorrent>>, DelugeClient) {
     let torrent = Arc::new(Mutex::new(FakeTorrent {
         in_client: false,
+        lists_from: Instant::now(),
         priorities: vec![4; done.len()],
         done: done.to_vec(),
         paused: false,
@@ -168,6 +181,81 @@ async fn a_picker_grab_removed_while_it_downloads_leaves_deluge_whole() {
     client.delete(HASH, true).await.expect("the Remove");
     let torrent = torrent.lock().unwrap();
     assert!(!torrent.in_client && !torrent.broken);
+}
+
+/// One file of a pack picked in the file picker, then the unfinished
+/// torrent removed with Deluge's own Remove button, which readies nothing.
+async fn picked_then_removed_in_deluge(metadata_takes: Duration) {
+    // A confirm starts auto-expand, which asks the metadata providers.
+    for base in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+    }
+    let (_server, torrent, client) = fake_deluge(&[false; 3]).await;
+    torrent.lock().unwrap().lists_from += metadata_takes;
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+    let state = crate::test_support::build_test_app_state(db.clone(), Some(Arc::new(client)));
+
+    let Json(created) = grab_preview(
+        State(state.clone()),
+        Json(GrabPreviewForm {
+            url: MAGNET.into(),
+            info_hash: HASH.into(),
+            series_id: Some(series_id),
+            release_metadata: json!({"title": "[Group] Pack Series [Batch]", "is_batch": true}),
+            indexer_id: None,
+        }),
+    )
+    .await
+    .expect("the preview opens");
+    let opened = Instant::now();
+    loop {
+        let row = pending_grabs::get(&db, &created.preview_id).await.unwrap();
+        if !row.expect("the preview is open").file_list_json.is_empty() {
+            break;
+        }
+        assert!(opened.elapsed() < Duration::from_secs(20), "no file list");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let torrent = torrent.lock().unwrap();
+        assert!(torrent.paused, "nothing downloads while the picker is open");
+        assert!(!torrent.is_finished, "Deluge would forget it is unfinished");
+    }
+
+    let Json(confirmed) = grab_confirm(
+        State(state),
+        Json(GrabConfirmForm {
+            preview_id: created.preview_id,
+            wanted_indices: vec![0],
+            unblock: false,
+        }),
+    )
+    .await
+    .expect("the confirm");
+    assert!(confirmed.ok);
+
+    let mut torrent = torrent.lock().unwrap();
+    assert_eq!(torrent.priorities, [4, 0, 0]);
+    assert!(!torrent.paused);
+    let removed = torrent.call("core.remove_torrent", &json!([HASH, true]));
+    assert_eq!(removed, Ok(json!(true)));
+    assert!(!torrent.broken);
+}
+
+#[tokio::test]
+async fn a_picker_grab_can_be_removed_in_deluge_itself() {
+    picked_then_removed_in_deluge(Duration::ZERO).await;
+}
+
+/// The metadata outlasts the wait inside the add (10 s).
+#[tokio::test]
+async fn a_picker_grab_whose_files_came_late_can_be_removed_in_deluge_itself() {
+    picked_then_removed_in_deluge(Duration::from_millis(12_500)).await;
 }
 
 #[tokio::test]

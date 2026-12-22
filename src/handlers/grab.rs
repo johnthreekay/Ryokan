@@ -696,6 +696,9 @@ async fn add_for_preview(
                 return;
             }
         };
+        if we_added {
+            stop_until_confirmed(&db, client.as_ref(), &preview_id_for_task, &hash, &files).await;
+        }
         let preview_files: Vec<PreviewFile> = files
             .into_iter()
             .map(|f| PreviewFile {
@@ -734,6 +737,40 @@ async fn add_for_preview(
         preview_id,
         status: "fetching_metadata".to_string(),
     }))
+}
+
+/// Stop a torrent this preview added before the picker opens on it. The
+/// add does that itself, except when the metadata outlasts its own wait:
+/// then the torrent still runs with its files wanted, and downloads all of
+/// them until Confirm. Confirm, the walkaway sweep and
+/// [`hand_to_its_grab`] start it again. Left alone when the preview ended
+/// meanwhile or a grab holds the release by now.
+///
+/// Not by skipping the files, which Deluge takes for a finished torrent
+/// and may then fail to remove (`download_client/AGENTS.md`).
+async fn stop_until_confirmed(
+    db: &sqlx::SqlitePool,
+    client: &dyn download_client::DownloadClient,
+    preview_id: &str,
+    info_hash: &str,
+    files: &[download_client::DownloadFile],
+) {
+    if !files.iter().any(|f| f.wanted)
+        || !matches!(pending_grabs::get(db, preview_id).await, Ok(Some(_)))
+        || grabbed_torrents::pending_series_for_hash(db, info_hash)
+            .await
+            .is_some()
+    {
+        return;
+    }
+    if let Err(e) = client.pause(info_hash).await {
+        tracing::warn!(
+            target: "ryokan::handlers::grab",
+            preview_id = %preview_id,
+            error = %e,
+            "could not stop a preview's torrent; it may download before Confirm"
+        );
+    }
 }
 
 /// Metadata wait for the spawned preview task. On qBit the add's own 10 s
@@ -2319,6 +2356,7 @@ mod tests {
             Ok(self.files.lock().unwrap().clone())
         }
         async fn pause(&self, _hash: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push("pause".into());
             Ok(())
         }
         async fn resume(&self, _hash: &str) -> Result<(), String> {
@@ -2363,6 +2401,82 @@ mod tests {
         }
         fn sonarr_impl_name(&self) -> &'static str {
             "QBittorrent"
+        }
+    }
+
+    /// A magnet whose metadata outlasts qBittorrent's own wait inside the
+    /// add: the torrent is running with every file wanted when the list
+    /// arrives, and would download all of it behind the open picker.
+    #[tokio::test]
+    async fn a_torrent_whose_files_arrive_late_is_stopped_before_the_picker_opens() {
+        let pack = |wanted: [bool; 3]| -> Vec<DownloadFile> {
+            (1..=3)
+                .zip(wanted)
+                .map(|(n, wanted)| DownloadFile {
+                    name: format!("Pack/[Group] Pack Series - {n:02} [1080p].mkv"),
+                    size: 1,
+                    progress: 0.0,
+                    wanted,
+                })
+                .collect()
+        };
+        // One file off is qBittorrent's own list of excluded names. All of
+        // them off is the add's work, and a grab's download is not the
+        // picker's: both are left alone.
+        for (wanted, held_by_a_grab, expected) in [
+            ([true; 3], false, vec!["pause"]),
+            ([true, false, true], false, vec!["pause"]),
+            ([false; 3], false, vec![]),
+            ([true; 3], true, vec![]),
+        ] {
+            let db = in_memory_pool().await;
+            let series_id = seed_series(&db, 305, "Pack Series").await;
+            let client = std::sync::Arc::new(FlakyClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            let preview_id = {
+                let Json(created) = grab_preview(
+                    State(state.clone()),
+                    Json(GrabPreviewForm {
+                        url: format!("magnet:?xt=urn:btih:{VALID_HASH}"),
+                        info_hash: VALID_HASH.into(),
+                        series_id: Some(series_id),
+                        release_metadata: serde_json::json!({"title": PACK_TITLE}),
+                        indexer_id: None,
+                    }),
+                )
+                .await
+                .expect("preview opens");
+                created.preview_id
+            };
+            if held_by_a_grab {
+                crate::models::grabbed_torrents::record_grab(
+                    &db,
+                    VALID_HASH,
+                    PACK_TITLE,
+                    series_id,
+                    &[1, 2, 3],
+                    true,
+                )
+                .await
+                .unwrap();
+            }
+            *client.files.lock().unwrap() = pack(wanted);
+
+            let mut ready = false;
+            for _ in 0..100 {
+                let row = pending_grabs::get(&db, &preview_id).await.unwrap().unwrap();
+                if !row.file_list_json.is_empty() {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(ready, "the file list came in");
+            assert_eq!(
+                *client.calls.lock().unwrap(),
+                expected,
+                "wanted={wanted:?} held={held_by_a_grab}"
+            );
         }
     }
 
@@ -3123,14 +3237,6 @@ mod tests {
         for chosen in [false, true] {
             let db = in_memory_pool().await;
             let client = std::sync::Arc::new(FlakyClient::default());
-            *client.files.lock().unwrap() = (0..3)
-                .map(|i| DownloadFile {
-                    name: format!("file {i}.mkv"),
-                    size: 1,
-                    progress: 0.0,
-                    wanted: chosen && i == 0,
-                })
-                .collect();
             let state = build_test_app_state(db.clone(), Some(client.clone()));
             let preview_id = open_preview(&state).await;
             let series = crate::test_support::seed_series(&db, 1, "Show").await;
@@ -3144,6 +3250,15 @@ mod tests {
             )
             .await
             .unwrap();
+            // Only now: the preview stops a torrent no grab holds.
+            *client.files.lock().unwrap() = (0..3)
+                .map(|i| DownloadFile {
+                    name: format!("file {i}.mkv"),
+                    size: 1,
+                    progress: 0.0,
+                    wanted: chosen && i == 0,
+                })
+                .collect();
 
             let _ = grab_cancel(
                 State(state.clone()),
