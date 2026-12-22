@@ -1,0 +1,93 @@
+{
+  "name": "zettai-karen-children",
+  "roots": [
+    4038
+  ],
+  "nodes": [
+    {
+      "id": 4038,
+      "mal_id": 4038,
+      "title_romaji": "Zettai Karen Children",
+      "title_english": "Psychic Squad",
+      "title_native": "絶対可憐チルドレン",
+      "synonyms": [
+        "Absolutely Lovely Children",
+        "ZKC"
+      ],
+      "format": "TV",
+      "episodes": 51,
+      "season_year": 2008,
+      "end_year": 2009
+    },
+    {
+      "id": 7745,
+      "mal_id": 7745,
+      "title_romaji": "Zettai Karen Children OVA: Aitazousei! Ubawareta Mirai?",
+      "title_english": "",
+      "title_native": "絶対可憐チルドレン OVA 〜愛多憎生! 奪われた未来?〜",
+      "synonyms": [
+        "Absolutely Lovely Children",
+        "Zettai Karen Children OAD",
+        "ZKC OVA"
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2010,
+      "end_year": 2010
+    },
+    {
+      "id": 9127,
+      "mal_id": 9127,
+      "title_romaji": "Zettai Karen Children Gentei Kaikin!! OVA Chou Sakidori Special!!",
+      "title_english": "",
+      "title_native": "絶対可憐チルドレン 限定解禁!! OVA超先取りスペシャル!!",
+      "synonyms": [
+        "Absolutely Lovely Children",
+        "ZKC"
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2010,
+      "end_year": 2010
+    },
+    {
+      "id": 16005,
+      "mal_id": 16005,
+      "title_romaji": "Zettai Karen Children: THE UNLIMITED - Hyoubu Kyousuke",
+      "title_english": "Unlimited Psychic Squad",
+      "title_native": "絶対可憐チルドレン THE UNLIMITED 兵部京介",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2013,
+      "end_year": 2013
+    }
+  ],
+  "edges": [
+    {
+      "from": 4038,
+      "to": 7745,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 4038,
+      "to": 9127,
+      "relation": "SUMMARY"
+    },
+    {
+      "from": 4038,
+      "to": 16005,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 7745,
+      "to": 4038,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 16005,
+      "to": 4038,
+      "relation": "PARENT"
+    }
+  ]
+}

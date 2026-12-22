@@ -1138,6 +1138,14 @@ pub fn ends_a_name_of_the_target(franchise: &Franchise, title: &str) -> bool {
 /// alternatives. And its seasons are its own, whatever number they are
 /// given: the 2017 one was posted as `Berserk - 13` to `- 24`.
 ///
+/// A spin-off is no such show for an OVA whose title says `OVA`: `Zettai
+/// Karen Children - OVA` is the 2010 OVA's in 2018 too, though the title
+/// leaves as many words of its name unsaid as of the 2013 series' `THE
+/// UNLIMITED - Hyoubu Kyousuke`. Both have to hold, the format and the
+/// words of its own: a remake under the same name can have an OVA as well.
+/// A season 0 tag is not the word: `Yu-Gi-Oh! [Season 0]` is what the 1998
+/// series is called, and no special of the 2000 one.
+///
 /// `posted` is `None` when the caller doesn't know it, which counts as
 /// now: a feed item or a push is a new release.
 pub fn later_namesake(
@@ -1165,14 +1173,14 @@ pub fn later_namesake(
     if t.said.is_empty() {
         return None;
     }
+    let says_ova = view.claims.special && !view.claims.movie && parsed.seasons.numbers != [0];
     // The show by its name; the episode may be one of a later season's, and
     // a pack may run from the start of one season to the end of another.
     let holds = |r: &Evidence| {
-        // An OVA that says so is not the TV series. `Season 0` says less:
-        // it is a whole series to one group.
-        let says = Some(structure::Fit::Yes);
-        let written = parsed.seasons.numbers != [0];
-        if written && t.fits.format == says && r.fits.format != says {
+        let only_the_targets_format = says_ova
+            && t.fits.format == Some(structure::Fit::Yes)
+            && r.fits.format != Some(structure::Fit::Yes);
+        if only_the_targets_format && leaves_its_own_words_unsaid(r.entry, target, &view) {
             return false;
         }
         if !r.fits.incompatible() {
@@ -1206,6 +1214,28 @@ pub fn later_namesake(
         .map(|(r, began)| Tie {
             entry: r.entry.id,
             title: with_year(&r.entry.title, began),
+        })
+}
+
+/// Whether the title leaves out, of every name it could be calling `entry`
+/// by, a word that no name of the target holds: `entry` has a name of its
+/// own, and the title doesn't say it.
+fn leaves_its_own_words_unsaid(entry: &EntryCard, target: &EntryCard, view: &TitleView) -> bool {
+    let is_the_targets = |word: &String| {
+        NameFields::ALL
+            .iter()
+            .flat_map(|f| target.names.get(*f))
+            .any(|form| form.latin.contains(word))
+    };
+    NameFields::CANONICAL
+        .iter()
+        .filter(|f| target.names.has(**f))
+        .flat_map(|f| entry.names.get(*f))
+        .filter(|form| unsaid_in(form, view).is_some())
+        .all(|form| {
+            form.latin
+                .iter()
+                .any(|word| !view.says_latin(word) && !is_the_targets(word))
         })
 }
 

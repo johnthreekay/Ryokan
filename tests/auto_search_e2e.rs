@@ -2708,7 +2708,7 @@ async fn alternate_title_drives_the_queries_and_counts_as_exact() {
 
 /// Answers a search as Nyaa does: the releases whose titles hold every word
 /// of the query, a number inside a word included (`17` finds `S02E17`).
-struct Index(Vec<(&'static str, &'static str, u64, i32)>);
+struct Index(Vec<(&'static str, &'static str, u64, i32, &'static str)>);
 
 impl wiremock::Respond for Index {
     fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
@@ -2736,8 +2736,8 @@ impl wiremock::Respond for Index {
                 let title: Vec<String> = words(title).into_iter().chain(numbers).collect();
                 asked.iter().all(|w| title.contains(w))
             })
-            .map(|(hash, title, view_id, seeders)| {
-                nyaa_row(hash, *view_id, title, "1.4 GiB", *seeders)
+            .map(|(hash, title, view_id, seeders, day)| {
+                nyaa_row_posted(hash, *view_id, title, "1.4 GiB", *seeders, day)
             })
             .collect();
         ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows))
@@ -2811,6 +2811,19 @@ async fn search_one_cour(
     episode: i32,
     titles: &[&'static str],
 ) -> (Vec<(String, String)>, Vec<String>) {
+    let posted: Vec<_> = titles.iter().map(|title| (*title, "01 Apr 2024")).collect();
+    search_one_entry(related, franchise, anilist_id, offset, episode, &posted).await
+}
+
+/// [`search_one_cour`] with the day each release was posted on.
+async fn search_one_entry(
+    related: bool,
+    franchise: &str,
+    anilist_id: i64,
+    offset: (i32, &str),
+    episode: i32,
+    titles: &[(&'static str, &'static str)],
+) -> (Vec<(String, String)>, Vec<String>) {
     let hashes: Vec<&'static str> = (1..=titles.len())
         .map(|n| &*format!("{n:040x}").leak())
         .collect();
@@ -2823,7 +2836,7 @@ async fn search_one_cour(
                 .iter()
                 .zip(&hashes)
                 .zip(1_000_000..)
-                .map(|((title, hash), view_id)| (*hash, *title, view_id, 50))
+                .map(|(((title, day), hash), view_id)| (*hash, *title, view_id, 50, *day))
                 .collect(),
         ))
         .mount(&server)
@@ -2900,7 +2913,7 @@ async fn search_one_cour(
         .into_iter()
         .map(|(hash, episodes)| {
             let at = hashes.iter().position(|h| *h == hash).unwrap();
-            (titles[at].to_string(), episodes)
+            (titles[at].0.to_string(), episodes)
         })
         .collect();
     (grabs, asked)
@@ -3041,6 +3054,27 @@ async fn a_cour_with_an_episode_0_ends_where_the_next_one_starts() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// An OVA whose release was posted after a spin-off of the show began. The
+/// spin-off's own name is nowhere in the title, which says `OVA`.
+#[tokio::test]
+async fn an_ova_posted_after_a_spin_off_began_is_still_the_ovas() {
+    let _gate = ENV_LOCK.lock().await;
+    let bluray = "[DrK] Zettai Karen Children - OVA (BDRip 1920x1080 x264 FLAC)";
+    let (grabs, _) = search_one_entry(
+        true,
+        "zettai-karen-children",
+        7745,
+        (0, "rule"),
+        1,
+        &[
+            ("[Chihiro]_Zettai_Karen_Children_OVA_[XviD]", "20 Jul 2010"),
+            (bluray, "12 Nov 2018"),
+        ],
+    )
+    .await;
+    assert_eq!(grabs, [(bluray.to_string(), "[1]".to_string())]);
 }
 
 // ─── Ids that collide across numberings ──────────────────────────

@@ -2696,6 +2696,52 @@ fn only_a_later_series_off_the_main_chain_is_a_namesake() {
     assert_eq!(with(|g| g.nodes[2].season_year = Some(2011)), None);
 }
 
+/// The Zettai Karen Children series, its OVA and the later spin-off, with
+/// AniList's titles, relations and counts.
+fn zettai_karen() -> FranchiseGraph {
+    serde_json::from_str(include_str!(
+        "../../../tests/fixtures/franchises/zettai-karen-children.json"
+    ))
+    .expect("the fixture is a graph")
+}
+
+#[test]
+fn a_spin_off_is_no_later_show_for_a_title_that_says_ova() {
+    let g = zettai_karen();
+    let ova = "[DrK] Zettai Karen Children - OVA (BDRip 1920x1080 x264 FLAC)";
+    assert_eq!(verdict(&g, 7745, ova), Verdict::Target);
+    for posted in [Some(2010), Some(2018), None] {
+        assert_eq!(later(&g, 7745, ova, posted), None, "{posted:?}");
+    }
+    // Without the word, or with the spin-off's name, nothing changes. A
+    // season 0 tag can be the name a show goes by.
+    for unsaid in [
+        "[Group] Zettai Karen Children - 01 [1080p]",
+        "Zettai Karen Children [Season 0] [1080p] [Group] [01]",
+    ] {
+        assert!(later(&g, 7745, unsaid, 2018).is_some(), "{unsaid}");
+    }
+    let spin_off = "[Group] Zettai Karen Children - The Unlimited - Hyoubu Kyousuke - 01 [1080p]";
+    assert!(verdict(&g, 7745, spin_off).is_veto());
+
+    // A remake under the show's own name may have an OVA too: the title
+    // could be either's.
+    let mut remade = zettai_karen();
+    let later_show = remade.nodes.iter_mut().find(|n| n.id == 16005).unwrap();
+    later_show.title_romaji = "Zettai Karen Children (2013)".to_string();
+    later_show.title_english = String::new();
+    later_show.title_native = String::new();
+    assert_eq!(
+        later(&remade, 7745, ova, 2018).as_deref(),
+        Some("Zettai Karen Children (2013)")
+    );
+    // And one whose subtitle is the OVA's own.
+    let later_show = remade.nodes.iter_mut().find(|n| n.id == 16005).unwrap();
+    later_show.title_romaji =
+        "Zettai Karen Children: Aitazousei! Ubawareta Mirai? (2013)".to_string();
+    assert!(later(&remade, 7745, ova, 2018).is_some());
+}
+
 /// The 1996 Rurouni Kenshin, its 2023 remake (`ALTERNATIVE`) and the
 /// remake's two sequels, with AniList's titles, relations and counts.
 fn kenshin() -> FranchiseGraph {

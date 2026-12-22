@@ -1007,6 +1007,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("tales-of-zestiria", &[21221]),
     ("kusuriya-no-hitorigoto", &[161645]),
     ("chitose", &[180082]),
+    ("zettai-karen-children", &[4038]),
 ];
 
 /// Fetches the fixtures from AniList and anibridge. One GraphQL request
