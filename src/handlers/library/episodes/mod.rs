@@ -315,7 +315,8 @@ pub async fn delete_episode_file(
 
     // `holds`: a multi-episode file is the file for every episode in its
     // span. The series' own file first, then one whose season is unclear,
-    // never another season's: `S02E05` in a merged folder is not episode 5.
+    // never another season's: `S02E05` in a merged folder is not episode 5,
+    // nor is `K-On!!/05`.
     let files = crate::services::own_season::read_files(
         &state.db,
         tracked.id,

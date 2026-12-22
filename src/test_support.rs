@@ -288,6 +288,47 @@ pub fn seeding_item(hash: &str) -> crate::services::download_client::DownloadIte
     }
 }
 
+/// Make the library row `series_id` K-ON! as the metadata sync leaves it,
+/// in the folder `K-ON!`, with its second season K-ON!! in the provider
+/// caches and not in the library. Only a mark tells the two names apart.
+pub async fn make_k_on(db: &SqlitePool, series_id: i64) {
+    sqlx::query(
+        "UPDATE series SET anilist_id = 5680, title = 'K-ON!', title_romaji = 'K-ON!', \
+         title_english = 'K-ON!', folder_name = 'K-ON!', format = 'TV', episodes = 13, \
+         cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(db)
+    .await
+    .expect("make the row K-ON!");
+    let second = finished_detail(7791, "K-ON!!", "K-ON! Season 2", 26);
+    let mut first = finished_detail(5680, "K-ON!", "K-ON!", 13);
+    first.relations = vec![crate::services::anilist::RelatedEntry {
+        id: second.id,
+        id_mal: None,
+        title_romaji: second.title_romaji.clone(),
+        title_english: second.title_english.clone(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: second.episodes,
+        relation_type: "SEQUEL".to_string(),
+        season_year: Some(2010),
+        media_type: "ANIME".to_string(),
+    }];
+    crate::models::local_metadata::replace_relations_for_provider(db, first.id, &first)
+        .await
+        .expect("cache K-ON!'s relations");
+    crate::models::metadata_cache::upsert_provider(db, second.id, None, &second)
+        .await
+        .expect("cache K-ON!!'s detail");
+    crate::models::metadata_cache::upsert(db, series_id, first.id, None, &first)
+        .await
+        .expect("cache K-ON!'s detail");
+}
+
 /// Seed one `pending` `grabbed_torrents` row and return its id. An empty
 /// `episode_numbers` means `[1]`. Other states are an `UPDATE` after.
 pub async fn seed_grabbed_torrent(

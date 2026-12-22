@@ -851,6 +851,108 @@ fn a_first_season_tag_hands_the_corpus_to_no_other_entry() {
     );
 }
 
+/// A folder inside a series' folder that goes by one of the series' own
+/// titles holds the series' files, whatever other entry the title would be
+/// taken for as a release's: `Hunter x Hunter (2011)`, `Steins;Gate 0`,
+/// `Ranma 1/2 (2024)`, `PSYCHO-PASS 3: First Inspector`.
+#[test]
+fn a_series_own_title_as_a_folder_is_never_another_entry_s() {
+    let vendored = vendored();
+    let labeled: BTreeSet<i64> = vendored.labels.values().flatten().copied().collect();
+    let titles: Vec<(i64, String)> = vendored
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| labeled.contains(&n.id) && matches!(n.format.as_str(), "TV" | "ONA"))
+        .flat_map(|n| [&n.title_romaji, &n.title_english].map(|t| (n.id, t.replace('/', "_"))))
+        .filter(|(_, title)| !title.is_empty())
+        .collect();
+    assert!(titles.len() >= 4_900, "{} titles", titles.len());
+    let wrong: Vec<String> = in_parallel(
+        &vendored.graph,
+        titles,
+        |index, _: &mut (), (id, title): (i64, String)| {
+            let franchise = index.franchise(id)?;
+            (identify::folder_is_another_entrys(&franchise, &title) == Some(true))
+                .then(|| format!("{id}: {title}"))
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Folders of real packs, asked about in the folder of the series they
+/// hold and in a relative's.
+#[test]
+fn a_folder_in_a_series_folder_is_told_by_the_name_it_goes_by() {
+    const K_ON: i64 = 5680;
+    const K_ON_2: i64 = 7791;
+    const STEINS_GATE: i64 = 9253;
+    const STEINS_GATE_0: i64 = 21127;
+    const CHIHAYAFURU: i64 = 10800;
+    const CHIHAYAFURU_2: i64 = 14397;
+    const NARUTO: i64 = 20;
+    const CYBORG_1968: i64 = 8394;
+    const CYBORG_1979: i64 = 4690;
+    const RANMA_1989: i64 = 210;
+    const RANMA_2024: i64 = 178533;
+    let vendored = vendored();
+    let index = vendored.graph.index();
+    let mut wrong = Vec::new();
+    for (series, folder, want) in [
+        (K_ON, "K-On!!", Some(true)),
+        (K_ON, "K-On!", Some(false)),
+        (K_ON, "K-On", Some(false)),
+        (K_ON_2, "K-On!!", Some(false)),
+        (K_ON, "BD", None),
+        // The number is the name's own.
+        (STEINS_GATE, "Steins;Gate 0", Some(true)),
+        (STEINS_GATE_0, "Steins;Gate 0", Some(false)),
+        (
+            STEINS_GATE_0,
+            "[Trix] Steins;Gate (Complete Series)",
+            Some(false),
+        ),
+        (
+            CHIHAYAFURU,
+            "[DB] Chihayafuru 2+OVA [Dual Audio 10bit BD1080p][HEVC-x265]",
+            Some(true),
+        ),
+        (
+            CHIHAYAFURU_2,
+            "[DB] Chihayafuru 2+OVA [Dual Audio 10bit BD1080p][HEVC-x265]",
+            Some(false),
+        ),
+        // A box's number is not: the third film is a `Naruto 3` too.
+        (
+            NARUTO,
+            "[uP] Naruto - Set.3 (BDRip 1080p x264 AC3 Multi)",
+            Some(false),
+        ),
+        (
+            NARUTO,
+            "Naruto - Box 05 Remaster (BDRip 1080p x264 AC3 Multi) - Ryūjin 竜神",
+            Some(false),
+        ),
+        // One name, and a year that tells the shows apart.
+        (CYBORG_1968, "Cyborg 009 (1979) TV 01-35 [ARR]", Some(true)),
+        (CYBORG_1979, "Cyborg 009 (1979) TV 01-35 [ARR]", Some(false)),
+        (CYBORG_1968, "Cyborg 009", Some(false)),
+        (RANMA_1989, "Ranma 1_2 (2024)", Some(true)),
+        (RANMA_2024, "Ranma 1_2 (2024)", Some(false)),
+        (RANMA_1989, "Ranma 1_2", Some(false)),
+    ] {
+        let franchise = index.franchise(series).unwrap();
+        let read = identify::folder_is_another_entrys(&franchise, folder);
+        if read != want {
+            wrong.push(format!("{series}: {folder}: {read:?}, not {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Vendors `franchises.json.gz`: loads anibridge's mappings (cached under
 /// `ID_CACHE`, default `target/identify-cache`), labels every corpus AniDB
 /// anime with its AniList entries, then fetches from AniList, level by

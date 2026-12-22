@@ -1330,6 +1330,214 @@ async fn cancel_leaves_a_download_that_was_imported_since_it_looked() {
     assert_eq!(client.deleted(), vec![HASH_C.to_string()]);
 }
 
+// ─── Another season's file in the folder ────────────────────────────
+
+/// The seasons of a multi-season pack copied into the first one's folder,
+/// under the pack's own folder names. K-ON! has episodes 1 to 6; 7 and 8
+/// are K-ON!!'s. They are not on K-ON!'s page, and Delete takes K-ON!'s
+/// file or none, on a second click too.
+#[tokio::test]
+async fn a_delete_never_takes_a_file_in_a_folder_named_for_another_season() {
+    for (first, second) in [
+        ("K-ON! Season 1 (2009)", "K-ON! Season 2 (2010)"),
+        ("K-On!", "K-On!!"),
+    ] {
+        let lib = library(5680).await;
+        crate::test_support::make_k_on(&lib.db, lib.series_id).await;
+        let folder = lib._tmp.path().join("media/K-ON!");
+        let own = |n: i32| folder.join(format!("{first}/[Trix] K-ON! - {n:02} (BD 1080p AV1).mkv"));
+        let others = |n: i32| {
+            folder.join(format!(
+                "{second}/[Trix] K-ON!! - {n:02} (BD 1080p AV1).mkv"
+            ))
+        };
+        for path in (1..=6).map(own).chain((1..=8).map(others)) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"an episode").unwrap();
+        }
+        let state = build_test_app_state(lib.db.clone(), None);
+        let on_page = crate::services::own_season::read_files(
+            &lib.db,
+            lib.series_id,
+            13,
+            media::scan_series_folder(&lib._tmp.path().join("media").to_string_lossy(), "K-ON!")
+                .await,
+        )
+        .await
+        .shown_episodes();
+        assert_eq!(on_page, (1..=6).collect(), "{second}");
+
+        for (episode, answer) in [
+            (7, StatusCode::NOT_FOUND),
+            (1, StatusCode::OK),
+            (1, StatusCode::NOT_FOUND),
+        ] {
+            let resp = delete_episode_file(
+                State(state.clone()),
+                HxRequest(false),
+                Path((lib.anilist_id, episode)),
+            )
+            .await;
+            assert_eq!(resp.status(), answer, "{second}: episode {episode}");
+        }
+        assert!(!own(1).exists());
+        for path in (2..=6).map(own).chain((1..=8).map(others)) {
+            assert!(path.exists(), "{} was deleted", path.display());
+        }
+    }
+}
+
+/// Series that share a name with another entry of their franchise, each
+/// with its episodes in a folder under its own name, as real packs ship
+/// them (`[DB] Chihayafuru 2+OVA`, `[Trix] Steins;Gate (Complete Series)`,
+/// `[FAV] Hunter x Hunter`, `[Asenshi] Little Witch Academia`).
+/// `(anilist id, title, format, episodes, year)`.
+type Entry = (i64, &'static str, &'static str, i32, i32);
+const OWN_FOLDERS: &[(Entry, &str, Entry, &str, &str)] = &[
+    (
+        (14397, "Chihayafuru 2", "TV", 25, 2013),
+        "PREQUEL",
+        (10800, "Chihayafuru", "TV", 25, 2011),
+        "[DB] Chihayafuru 2+OVA [Dual Audio 10bit BD1080p][HEVC-x265]",
+        "[DB]Chihayafuru 2_-_01_(Dual Audio_10bit_BD1080p_x265).mkv",
+    ),
+    (
+        (20513, "PSYCHO-PASS 2", "TV", 11, 2014),
+        "PREQUEL",
+        (13601, "PSYCHO-PASS", "TV", 22, 2012),
+        "Psycho-Pass 2",
+        "[Cleo]Psycho-Pass_2_-_01_(Dual Audio_10bit_BD1080p_x265).mkv",
+    ),
+    (
+        (21127, "Steins;Gate 0", "TV", 23, 2018),
+        "PREQUEL",
+        (9253, "Steins;Gate", "TV", 24, 2011),
+        "Steins;Gate 0",
+        "[Trix] Steins;Gate 0 - 01 [A1A444CA].mkv",
+    ),
+    (
+        (11061, "Hunter x Hunter (2011)", "TV", 148, 2011),
+        "ALTERNATIVE",
+        (136, "Hunter x Hunter", "TV", 62, 1999),
+        "[FAV] Hunter x Hunter [BD 540p x264 AAC]",
+        "[FAV] Hunter x Hunter - 01 [BD 540p x264 AAC].mkv",
+    ),
+    (
+        (21858, "Little Witch Academia (TV)", "TV", 25, 2017),
+        "ALTERNATIVE",
+        (14349, "Little Witch Academia", "MOVIE", 1, 2013),
+        "[Asenshi] Little Witch Academia [BD 810p AAC]",
+        "[Asenshi] Little Witch Academia - 01 [BD 810p AAC].mkv",
+    ),
+];
+
+/// A series' own files stay its own when their folder goes by the series'
+/// name: on its page, on disk for monitoring, and Delete's to take.
+#[tokio::test]
+async fn a_folder_of_the_series_own_name_holds_its_own_files() {
+    use crate::models::{local_metadata, metadata_cache};
+    use crate::services::{monitoring, own_season};
+    let mut wrong = Vec::new();
+    for (own, relation, other, dir, name) in OWN_FOLDERS {
+        let lib = library(own.0).await;
+        sqlx::query(
+            "UPDATE series SET title = ?1, title_romaji = ?1, title_english = ?1, \
+             folder_name = 'Own', format = ?2, episodes = ?3, status = 'FINISHED', \
+             cumulative_offset_known = 1 WHERE id = ?4",
+        )
+        .bind(own.1)
+        .bind(own.2)
+        .bind(own.3)
+        .bind(lib.series_id)
+        .execute(&lib.db)
+        .await
+        .unwrap();
+        let base = metadata_cache::get_by_series_id(&lib.db, lib.series_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail;
+        let detail = |e: &Entry| {
+            let mut d = base.clone();
+            d.id = e.0;
+            d.title_romaji = e.1.to_string();
+            d.title_english = e.1.to_string();
+            d.title_native = String::new();
+            d.format = e.2.to_string();
+            d.episodes = Some(e.3);
+            d.season_year = Some(e.4);
+            d.end_year = Some(e.4 + 1);
+            d
+        };
+        let theirs = detail(other);
+        let mut ours = detail(own);
+        ours.relations = vec![crate::services::anilist::RelatedEntry {
+            id: other.0,
+            id_mal: None,
+            title_romaji: other.1.to_string(),
+            title_english: other.1.to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: other.2.to_string(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: Some(other.3),
+            relation_type: relation.to_string(),
+            season_year: Some(other.4),
+            media_type: "ANIME".to_string(),
+        }];
+        local_metadata::replace_relations_for_provider(&lib.db, own.0, &ours)
+            .await
+            .unwrap();
+        metadata_cache::upsert_provider(&lib.db, other.0, None, &theirs)
+            .await
+            .unwrap();
+        metadata_cache::upsert(&lib.db, lib.series_id, own.0, None, &ours)
+            .await
+            .unwrap();
+        let media_root = lib._tmp.path().join("media");
+        let file = media_root.join("Own").join(dir).join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"an episode").unwrap();
+
+        let read = own_season::read_files(
+            &lib.db,
+            lib.series_id,
+            i64::from(own.3),
+            media::scan_series_folder(&media_root.to_string_lossy(), "Own").await,
+        )
+        .await;
+        if !read.shown_episodes().contains(&1) {
+            wrong.push(format!("{}: not on the page", own.1));
+        }
+        if !read.present_episodes().contains(&1) {
+            wrong.push(format!("{}: missing to every automatic path", own.1));
+        }
+        monitoring::set_mode(
+            &lib.db,
+            lib.series_id,
+            crate::models::monitoring::MonitorMode::Missing,
+            None,
+        )
+        .await
+        .unwrap();
+        if crate::models::monitoring::get_monitored_episode_numbers(&lib.db, lib.series_id)
+            .await
+            .unwrap()
+            .contains(&1)
+        {
+            wrong.push(format!("{}: Missing Episodes turns it on", own.1));
+        }
+        let state = build_test_app_state(lib.db.clone(), None);
+        let resp =
+            delete_episode_file(State(state), HxRequest(false), Path((lib.anilist_id, 1))).await;
+        if resp.status() != StatusCode::OK {
+            wrong.push(format!("{}: Delete answers {}", own.1, resp.status()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // ─── Plex's match file ──────────────────────────────────────────────
 
 /// Plex's `.plexmatch` lists the series' episode files, so a delete

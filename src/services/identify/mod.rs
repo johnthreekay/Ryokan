@@ -58,6 +58,7 @@
 //! `load::load_franchise` or built from a detail's own relations by
 //! `Franchise::from_detail`.
 
+mod folder;
 mod graph;
 mod load;
 mod names;
@@ -66,6 +67,7 @@ mod structure;
 
 use std::collections::HashSet;
 
+pub use folder::folder_is_another_entrys;
 pub use graph::{
     EntryCard, Franchise, FranchiseGraph, GraphEdge, GraphNode, OffsetRow, Relation, TvdbRow,
 };
@@ -73,6 +75,8 @@ pub use load::{
     GraphIndex, MAX_CHAIN, cached_series_details, load_franchise, load_franchises_for_details,
     load_franchises_for_series, load_graph, tracked_entries,
 };
+
+pub use names::SeasonName;
 
 use crate::services::misgrab::verdict::content_tokens;
 use crate::services::release_title::{self, ClaimRule, ParsedTitle, fold};

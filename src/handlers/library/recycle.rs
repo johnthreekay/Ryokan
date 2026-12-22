@@ -273,11 +273,14 @@ async fn retag_restored_episode(
             let folder = std::path::Path::new(media_root).join(&row.folder_name);
             let total = i64::from(row.episodes.unwrap_or(0));
             let files = media::scan_series_folder(media_root, &row.folder_name).await;
-            crate::services::own_season::read_files(&state.db, series_id, total, files)
-                .await
-                .held()
-                .find(|f| folder.join(&f.filename) == final_path)
-                .cloned()
+            let files =
+                crate::services::own_season::read_files(&state.db, series_id, total, files).await;
+            let is_it = |f: &&media::EpisodeFile| folder.join(&f.filename) == final_path;
+            // A tag row would say the series has the episode.
+            if files.another_entrys.iter().any(|f| is_it(&f)) {
+                return;
+            }
+            files.held().find(is_it).cloned()
         }
         _ => None,
     };
@@ -321,36 +324,43 @@ async fn file_holding_its_episode(
     media_root: &str,
     entry: &RecycleEntry,
 ) -> Option<String> {
+    use std::path::Path;
     let series_id = entry.manifest.series_id?;
     let row = crate::models::series::get_by_id(&state.db, series_id)
         .await
         .ok()
         .flatten()?;
-    let original = std::path::Path::new(&entry.manifest.original_path);
-    let folder = std::path::Path::new(media_root).join(&row.folder_name);
-    let restored = media::EpisodeFile::at(match original.strip_prefix(&folder) {
-        Ok(rel) => rel.to_str()?,
-        Err(_) => original.file_name()?.to_str()?,
-    })?;
-    // Read by the series' season, as one folder: `S02E05` and `S01E05` are
-    // one episode of a sequel kept under season 2, but two in a first
-    // season's folder with the second merged in, and which episode a `- 55`
-    // is depends on the files named like it.
-    use crate::services::own_season::{OwnSeason, Owner};
+    let original = Path::new(&entry.manifest.original_path);
+    let below = original
+        .strip_prefix(Path::new(media_root).join(&row.folder_name))
+        .ok()
+        .or_else(|| original.file_name().map(Path::new))?;
+    let restored = media::EpisodeFile::at(below.to_str()?).filter(|f| !f.is_special)?;
     let mut files = media::scan_series_folder(media_root, &row.folder_name).await;
-    files.push(restored);
-    media::read_by_names(&mut files, &series_anchors(&row));
-    let whose = OwnSeason::load(&state.db, row.id).await.whose(&files);
-    let of = |w: &crate::services::own_season::Whose| match w.owner {
-        Owner::Series { .. } => None,
-        Owner::OtherSeason | Owner::Unclear => w.season,
+    if files.iter().any(|f| f.filename == restored.filename) {
+        return Some(restored.filename);
+    }
+    files.push(restored.clone());
+    // Read together, so both go by the series' season: `S02E05` and
+    // `S01E05` are one episode of a sequel kept under season 2, but two in
+    // a first season's folder with the second merged in. No episode count,
+    // so another season's files are in the answer too. And as one folder:
+    // which episode a `- 55` is depends on the files named like it.
+    let read = crate::services::own_season::read_files(&state.db, row.id, 0, files).await;
+    let beside = |files: &[media::EpisodeFile], by_season: bool| {
+        let restored = files.iter().find(|f| f.filename == restored.filename)?;
+        files
+            .iter()
+            .find(|f| {
+                f.filename != restored.filename
+                    && (!by_season || f.season_number == restored.season_number)
+                    && f.episodes().any(|episode| restored.holds(episode))
+            })
+            .map(|f| f.filename.clone())
     };
-    let (this, held) = whose.split_last()?;
-    files
-        .iter()
-        .zip(held)
-        .find(|(_, w)| of(w) == of(this) && w.first <= this.last && this.first <= w.last)
-        .map(|(f, _)| f.filename.clone())
+    beside(&read.own, false)
+        .or_else(|| beside(&read.unclear, true))
+        .or_else(|| beside(&read.another_entrys, true))
 }
 
 /// Best-effort media server rescan so a restore shows up right away.
@@ -717,6 +727,90 @@ mod tests {
         let resp = restore(State(state), Path(entry_id)).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert!(old.exists());
+    }
+
+    /// Whether the restore finds its episode held goes by whose each file
+    /// is, as everything else about the folder does.
+    #[tokio::test]
+    async fn a_restore_reads_a_season_s_folder_as_the_library_does() {
+        const SECOND: &str = "UPDATE series SET anilist_id = 7791, title = 'K-ON!!', \
+             title_romaji = 'K-ON!!', title_english = 'K-ON! Season 2', \
+             folder_name = 'K-ON!', episodes = 26 WHERE id = ?";
+        for (second_season, deleted, there, held) in [
+            // K-ON!!'s own episode 1, filled again in its own folder.
+            (
+                true,
+                "K-ON! Season 2 (2010)/[Trix] K-ON!! - 01.mkv",
+                "K-ON! Season 2 (2010)/K-ON!! Ep 01 - Seniors!.mkv",
+                true,
+            ),
+            // K-ON!'s episode 1 is back whatever the folder of K-ON!! holds.
+            (
+                false,
+                "K-On!/K-ON! Ep 01 - Dissolution!.mkv",
+                "K-On!!/K-ON!! Ep 01 - Seniors!.mkv",
+                false,
+            ),
+            (
+                false,
+                "K-On!/K-ON! Ep 01 - Dissolution!.mkv",
+                "K-ON! - S01E01.mkv",
+                true,
+            ),
+        ] {
+            let db = in_memory_pool().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = tmp.path().join("recycle");
+            let folder = tmp.path().join("media").join("K-ON!");
+            let (old, there) = (folder.join(deleted), folder.join(there));
+            for path in [&old, &there] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"an episode").unwrap();
+            }
+            config::save_config(
+                &db,
+                &config::Config {
+                    media_root: tmp.path().join("media").display().to_string(),
+                    recycle_bin_path: bin.display().to_string(),
+                    recycle_bin_age_days: 30,
+                    ..config::Config::default()
+                },
+            )
+            .await
+            .unwrap();
+            let series_id = crate::test_support::seed_series(&db, 5680, "K-ON!").await;
+            if second_season {
+                sqlx::query(SECOND)
+                    .bind(series_id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            } else {
+                crate::test_support::make_k_on(&db, series_id).await;
+            }
+            let recycle::RecycleOutcome::Recycled { entry_id } = recycle::recycle(
+                &db,
+                bin.to_str().unwrap(),
+                RecycleKind::Episode,
+                Some(series_id),
+                "K-ON!",
+                &old,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected Recycled");
+            };
+
+            let resp = restore(State(build_test_app_state(db, None)), Path(entry_id)).await;
+
+            let want = if held {
+                axum::http::StatusCode::CONFLICT
+            } else {
+                axum::http::StatusCode::OK
+            };
+            assert_eq!(resp.status(), want, "{deleted}");
+            assert_eq!(old.exists(), !held, "{deleted}");
+        }
     }
 
     #[tokio::test]

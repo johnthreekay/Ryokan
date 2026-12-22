@@ -344,7 +344,7 @@ async fn scan_for_unclassified(
                 disk_files.clone(),
             )
             .await;
-            let present = files.present();
+            let present = files.own_or_maybe();
             settle_rows_with_no_download(state, &cfg, row, Some(&series_root), &present, dead_rows)
                 .await;
             let mut existing = episode_tags::get_for_series(&state.db, row.id)

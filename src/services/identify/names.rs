@@ -136,6 +136,42 @@ impl NameForm {
     }
 }
 
+/// A name that says its season, read to tell whether two are one name
+/// whatever way each writes the season: `K-ON! S2`, `[Group] K-ON! Season 2
+/// (2010)` and AniList's `K-ON! Season 2`. Every other word counts, which
+/// [`NameForm`] doesn't keep (nothing of `K-ON!`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonName {
+    words: Vec<String>,
+    season: i32,
+    part: Option<i32>,
+}
+
+impl SeasonName {
+    /// `None` for a name that says no later season, or nothing else.
+    pub fn of(raw: &str) -> Option<Self> {
+        let parsed = release_title::parse(raw);
+        let name = parsed.name_zones().names.into_iter().next()?;
+        let season = release_title::named_season(&name).filter(|s| *s > 1)?;
+        let (text, _) = strip_roman_sequence(&name);
+        let words = tokens(&strip_cjk_markers(&fold(&text)))
+            .into_iter()
+            .map(|token| match token {
+                Token::Latin(word) | Token::Cjk(word) => word,
+            })
+            .collect();
+        let words: Vec<String> = strip_markers(words)
+            .into_iter()
+            .filter(|word| as_year(word).is_none())
+            .collect();
+        (!words.is_empty()).then_some(Self {
+            words,
+            season,
+            part: parsed.seasons.part,
+        })
+    }
+}
+
 fn as_year(token: &str) -> Option<i32> {
     if token.len() != 4 || !token.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -523,10 +559,38 @@ fn strip_cjk_markers(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::NameForm;
+    use super::{NameForm, SeasonName};
 
     fn latin(name: &str) -> Vec<String> {
         NameForm::of(name).latin
+    }
+
+    #[test]
+    fn a_name_is_one_whatever_way_its_season_is_written() {
+        let second = SeasonName::of("K-ON! Season 2").unwrap();
+        for same in [
+            "K-ON! Season 2 (2010)",
+            "K-On! S2",
+            "K-On!! 2nd Season",
+            "[Group] K-ON! Season 2 (BD 1080p)",
+        ] {
+            assert_eq!(SeasonName::of(same).as_ref(), Some(&second), "{same}");
+        }
+        for other in [
+            "K-ON! Season 3",
+            "Working!! Season 2",
+            "K-ON! Season 2 Part 2",
+        ] {
+            assert_ne!(SeasonName::of(other).as_ref(), Some(&second), "{other}");
+        }
+        // No season, a first one, or nothing but the season.
+        for none in ["K-ON!", "K-ON! Season 1 (2009)", "Season 2", "S02"] {
+            assert_eq!(SeasonName::of(none), None, "{none}");
+        }
+        assert_eq!(
+            SeasonName::of("Mob Psycho 100 II"),
+            SeasonName::of("Mob Psycho 100 Season 2")
+        );
     }
 
     #[test]

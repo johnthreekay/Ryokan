@@ -802,7 +802,7 @@ fn leaves_the_season_out(row: &series::Series, rel_path: &str) -> bool {
 }
 
 /// The franchise of a library series, from its cached metadata.
-async fn franchise_of(
+pub(crate) async fn franchise_of(
     db: &sqlx::SqlitePool,
     row: &series::Series,
 ) -> Option<std::sync::Arc<crate::services::identify::Franchise>> {

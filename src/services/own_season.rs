@@ -11,7 +11,7 @@
 //! under, and the season a split part counts in
 //! (`series.cumulative_offset_season`). A file is then one of three:
 //!
-//! - Own: no season in its name, season 1 (Ryokan's own naming), or a
+//! - Own: no season on it, season 1 (Ryokan's own naming), or a
 //!   season known to be the series'.
 //! - Another season's: any other tag, once the series' season is
 //!   known. A series is known to be a first season when nothing comes
@@ -20,11 +20,19 @@
 //!   the season is shared with an earlier part, whose episodes it may
 //!   number (`S03E05` beside "Season 3 Part 2").
 //!
+//! A file with no tag has the season its folder names (the library scan
+//! reads it: `Season 2`, `K-ON! Season 2 (2010)`). When that is not known
+//! to be the series' own, the folder's name can still say so: `K-ON!
+//! Season 2` is K-ON!!'s English title ([`OwnSeason::whose`]).
+//! And a file whose folder says no season but goes by another entry's name
+//! (`K-On!!` in K-ON!'s folder) is taken for that entry's
+//! ([`SeriesFiles::another_entrys`]).
+//!
 //! The pages show the own files ([`SeriesFiles::shown_episodes`]). What
-//! Ryokan does by itself counts an unclear file as on disk
-//! ([`SeriesFiles::present_episodes`]): not knowing whose it is must not
-//! download the episode again. And it is never replaced: an import only
-//! takes the place of an own file.
+//! Ryokan does by itself counts an unclear file, and one in another
+//! entry's folder, as on disk ([`SeriesFiles::present_episodes`]): not
+//! knowing whose it is must not download the episode again. And neither is
+//! ever replaced: an import only takes the place of an own file.
 //!
 //! A sequel's files can also count on from the entries before it, as its
 //! releases do: `Kusuriya no Hitorigoto - 55` is season 3's episode 7,
@@ -61,9 +69,10 @@ use crate::models::{local_metadata, series};
 use crate::services::anilist::AnimeEntry;
 use crate::services::anime_relations::{self, EpisodeRange};
 use crate::services::grab_commit::series_anchors;
-use crate::services::media::{self, EpisodeFile};
+use crate::services::identify::{self, Franchise, SeasonName};
+use crate::services::media::{self, EpisodeFile, folder_names_season};
 use crate::services::numbering::Reading;
-use crate::services::post_processing::ReleaseNames;
+use crate::services::post_processing::{ReleaseNames, franchise_of};
 use crate::services::{anibridge, monitoring, release_title};
 
 /// A series' season as the tags of its files are read by it. The default
@@ -85,6 +94,8 @@ pub struct OwnSeason {
     /// The series' season is known, so a tag that is none of the above is
     /// another season's.
     known: bool,
+    /// The series' names that say a later season.
+    titles: Vec<SeasonName>,
     /// Unclear seasons the mappings give to this entry and no other (One
     /// Piece is most of its show's seasons).
     alone: BTreeSet<i32>,
@@ -191,6 +202,7 @@ impl OwnSeason {
             .filter_map(|name| release_title::named_season(name))
             .collect();
         let later_part = names.iter().any(|name| names_a_later_part(name));
+        let titles: Vec<SeasonName> = names.iter().filter_map(|n| SeasonName::of(n)).collect();
         let tvdb = series::tvdb_ids(db, row.id).await.ok().flatten();
         let tvdb_season = tvdb.map(|(_, season)| season).filter(|s| *s > 0);
 
@@ -247,6 +259,7 @@ impl OwnSeason {
                     .collect(),
                 others: None,
                 elsewhere: anime_relations::numbers_elsewhere(row.anilist_id, offset),
+                titles,
             };
         };
         let placements: Vec<_> = placements.into_iter().filter(|p| p.season > 0).collect();
@@ -300,6 +313,7 @@ impl OwnSeason {
             placed,
             others,
             elsewhere: anime_relations::numbers_elsewhere(row.anilist_id, offset),
+            titles,
         }
     }
 
@@ -332,9 +346,13 @@ impl OwnSeason {
     /// known to have imported it for this series.
     ///
     /// A number that surely counts on from the earlier entries
-    /// ([`OwnSeason::whose`]) is no first season's.
+    /// ([`OwnSeason::whose`]) is no first season's, and neither is one in a
+    /// folder under this season's whole name.
     fn deletes(&self, file: &EpisodeFile, whose: &Whose, names: &ReleaseNames) -> bool {
         if matches!(whose.owner, Owner::Series { .. }) && whose.first != file.episode_number {
+            return true;
+        }
+        if self.titles_its_folder(file) {
             return true;
         }
         let season = season_of_name(file);
@@ -424,7 +442,12 @@ impl OwnSeason {
                     }
                     maybe = Some((first, last));
                 }
-                let owner = self.owner(file.season_number, first, last);
+                let owner = match self.owner(file.season_number, first, last) {
+                    Owner::OtherSeason | Owner::Unclear if self.titles_its_folder(file) => {
+                        Owner::Series { first, last }
+                    }
+                    owner => owner,
+                };
                 let (first, last) = match owner {
                     Owner::Series { first, last } => (first, last),
                     Owner::OtherSeason | Owner::Unclear => (first, last),
@@ -539,6 +562,20 @@ impl OwnSeason {
             .any(|f| f.episode_number <= below && f.episode_last > 0)
     }
 
+    /// Whether the file's season is its folder's, and that folder goes by
+    /// the series' whole name. A season that is not the series' own, or may
+    /// not be, is then: `Season 2` may number an earlier part's episodes, and
+    /// `K-ON! Season 2 (2010)` is K-ON!!'s English title.
+    fn titles_its_folder(&self, file: &EpisodeFile) -> bool {
+        if self.titles.is_empty() || file.tag_season().is_some() {
+            return false;
+        }
+        folders_of(&file.filename)
+            .find(|dir| folder_names_season(dir).is_some())
+            .and_then(SeasonName::of)
+            .is_some_and(|name| self.titles.contains(&name))
+    }
+
     /// A folder scan read by the series' season. With no episode count
     /// (`known_total` 0) every file is shown and counts, but only an own
     /// file is ever replaced.
@@ -580,6 +617,12 @@ impl OwnSeason {
         }
         read
     }
+}
+
+/// The folders a file of the scan is in below the series' own, the nearest
+/// first.
+fn folders_of(filename: &str) -> impl Iterator<Item = &str> {
+    filename.rsplit('/').skip(1)
 }
 
 /// Whether the mappings give `season` to this entry and no other, in every
@@ -736,6 +779,11 @@ pub struct SeriesFiles {
     pub own: Vec<EpisodeFile>,
     /// Files whose season may be the series' or another's.
     pub unclear: Vec<EpisodeFile>,
+    /// Files in a folder that goes by another entry's name (`K-On!!` in
+    /// K-ON!'s folder). A name alone is less than a season, so they still
+    /// count as on disk: read wrongly, it must not download the series'
+    /// episodes again. Never deleted and never replaced.
+    pub another_entrys: Vec<EpisodeFile>,
     /// The unclear files that are the series' own by its names or stored
     /// ids, read while the mappings were not loaded: shown as before.
     unconfirmed: Vec<EpisodeFile>,
@@ -755,7 +803,7 @@ impl SeriesFiles {
     pub fn shown(&self) -> impl Iterator<Item = &EpisodeFile> {
         self.own
             .iter()
-            .chain(self.unclear.iter().filter(|_| self.shows_all))
+            .chain(self.not_own().filter(|_| self.shows_all))
             .chain(self.unconfirmed.iter().filter(|_| !self.shows_all))
     }
 
@@ -765,22 +813,39 @@ impl SeriesFiles {
         episodes(self.shown())
     }
 
-    /// The series' files as they are named, the own ones first: what a
-    /// person's delete, the tags and the bookkeeping of an import go by.
+    /// The files that are the series' own or may be, the own ones first:
+    /// what a person's delete, the tags and the bookkeeping of an import go
+    /// by.
     pub fn held(&self) -> impl Iterator<Item = &EpisodeFile> {
         self.own.iter().chain(&self.unclear)
+    }
+
+    /// The same with the episodes they may hold instead: what the record of
+    /// an episode as downloaded can rest on.
+    pub fn own_or_maybe(&self) -> Vec<EpisodeFile> {
+        self.held().chain(&self.maybe).cloned().collect()
+    }
+
+    /// The files that are not, or may not be, the series' own.
+    fn not_own(&self) -> impl Iterator<Item = &EpisodeFile> {
+        self.unclear.iter().chain(&self.another_entrys)
     }
 
     /// Every file that keeps an episode from being downloaded by itself,
     /// the own ones first.
     pub fn present(&self) -> Vec<EpisodeFile> {
-        self.held().chain(&self.maybe).cloned().collect()
+        self.own
+            .iter()
+            .chain(self.not_own())
+            .chain(&self.maybe)
+            .cloned()
+            .collect()
     }
 
     /// The episodes nothing automatic takes for missing: monitoring,
     /// Wanted, the searches, RSS.
     pub fn present_episodes(&self) -> HashSet<i32> {
-        episodes(self.held().chain(&self.maybe))
+        episodes(self.own.iter().chain(self.not_own()).chain(&self.maybe))
     }
 
     /// The episodes of the files that are still in `left`, a later scan.
@@ -793,13 +858,13 @@ impl SeriesFiles {
         )
     }
 
-    /// The episodes only an unclear file holds, or may hold. Nothing automatic takes a
+    /// The episodes held only by a file that is not, or may not be, the
+    /// series' own, or that may hold another. Nothing automatic takes a
     /// release for one: the import would leave the file where it is, and
-    /// the release would be an extra copy of it, again for each better
-    /// one.
+    /// the release would be an extra copy of it, again for each better one.
     pub fn unclear_episodes(&self) -> HashSet<i32> {
         let own = episodes(self.own.iter());
-        episodes(self.unclear.iter().chain(&self.maybe))
+        episodes(self.not_own().chain(&self.maybe))
             .difference(&own)
             .copied()
             .collect()
@@ -843,6 +908,52 @@ async fn read_by_names(db: &SqlitePool, series_id: i64, files: &mut [EpisodeFile
     }
 }
 
+/// Whether the nearest folder of `filename` whose name says whose it is
+/// goes by another entry's (`identify::folder_is_another_entrys`).
+fn in_another_entrys_folder(franchise: &Franchise, filename: &str) -> bool {
+    folders_of(filename)
+        .find_map(|dir| identify::folder_is_another_entrys(franchise, dir))
+        .unwrap_or(false)
+}
+
+/// The files kept in a folder of another entry's name taken out of
+/// `files`, and those files. Only a file that no tag and no folder gives
+/// a season is asked about: a tag is [`OwnSeason::owner`]'s to judge, and
+/// Ryokan's own imports carry one. With no cached metadata there is no
+/// other entry to know of.
+async fn split_by_folder_name(
+    db: &SqlitePool,
+    series_id: i64,
+    files: Vec<EpisodeFile>,
+) -> (Vec<EpisodeFile>, Vec<EpisodeFile>) {
+    let folder = |file: &EpisodeFile| {
+        let (dirs, _) = file.filename.rsplit_once('/')?;
+        file.season_number.is_none().then(|| dirs.to_string())
+    };
+    // One file for each folder.
+    let asked: HashMap<String, String> = files
+        .iter()
+        .filter_map(|file| Some((folder(file)?, file.filename.clone())))
+        .collect();
+    if asked.is_empty() {
+        return (files, Vec::new());
+    }
+    let Ok(Some(row)) = series::get_by_id(db, series_id).await else {
+        return (files, Vec::new());
+    };
+    let Some(franchise) = franchise_of(db, &row).await else {
+        return (files, Vec::new());
+    };
+    let others: HashSet<String> = asked
+        .into_iter()
+        .filter(|(_, filename)| in_another_entrys_folder(&franchise, filename))
+        .map(|(dirs, _)| dirs)
+        .collect();
+    files
+        .into_iter()
+        .partition(|file| !folder(file).is_some_and(|dirs| others.contains(&dirs)))
+}
+
 /// A series' folder scan, read by its season. What the season is only
 /// matters, and is only looked up, when a file is tagged with a later one
 /// or numbered past the series' last episode, and so are the series' names
@@ -854,6 +965,7 @@ pub async fn read_files(
     mut files: Vec<EpisodeFile>,
 ) -> SeriesFiles {
     read_by_names(db, series_id, &mut files).await;
+    let (files, another_entrys) = split_by_folder_name(db, series_id, files).await;
     let needs_season = files
         .iter()
         .any(|f| f.season_number.is_some_and(|s| s > 1) || i64::from(f.episode_last) > known_total);
@@ -862,7 +974,10 @@ pub async fn read_files(
     } else {
         OwnSeason::default()
     };
-    season.read(files, known_total)
+    SeriesFiles {
+        another_entrys,
+        ..season.read(files, known_total)
+    }
 }
 
 /// The season a file is of by its tag or folder, else by the show's name
@@ -890,20 +1005,21 @@ fn names_a_later_part(name: &str) -> bool {
 pub async fn files_to_delete(
     db: &SqlitePool,
     series_id: i64,
-    mut files: Vec<EpisodeFile>,
+    files: Vec<EpisodeFile>,
 ) -> (Vec<EpisodeFile>, usize) {
+    let (mut files, another_entrys) = split_by_folder_name(db, series_id, files).await;
+    let mut stay = another_entrys.len();
     if !files
         .iter()
         .any(|f| season_of_name(f).is_some_and(|s| s > 1))
     {
-        return (files, 0);
+        return (files, stay);
     }
     read_by_names(db, series_id, &mut files).await;
     let season = OwnSeason::load(db, series_id).await;
     let names = ReleaseNames::load(db, series_id).await;
     let whose = season.whose(&files);
     let mut go = Vec::new();
-    let mut stay = 0;
     for (file, whose) in files.into_iter().zip(&whose) {
         if season.deletes(&file, whose, &names) {
             go.push(file);
@@ -1842,5 +1958,236 @@ mod tests {
         ] {
             assert_eq!(run_of(&EpisodeFile::at(name).unwrap()), run, "{name}");
         }
+    }
+
+    fn another_entrys(franchise: &Franchise, dirs: &str) -> bool {
+        in_another_entrys_folder(franchise, &format!("{dirs}/05.mkv"))
+    }
+
+    fn in_folder(dirs: &str) -> EpisodeFile {
+        EpisodeFile {
+            filename: format!("{dirs}/Ep 05.mkv"),
+            ..file(None, 5, 5)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_of_another_entry_s_name_holds_that_entry_s_files() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 5680, "K-ON!").await;
+        let own = |dirs: &str, total| {
+            let (db, files) = (db.clone(), vec![in_folder(dirs)]);
+            async move { read_files(&db, id, total, files).await }
+        };
+        // Nothing cached says there is a K-ON!!.
+        assert_eq!(own("K-On!!", 13).await.own.len(), 1);
+
+        crate::test_support::make_k_on(&db, id).await;
+        for theirs in ["K-On!!", "K-On!!/Disc 1", "[Group] K-ON!! [BD 1080p]"] {
+            // With no episode count every file is shown.
+            for (total, shown) in [(13, HashSet::new()), (0, HashSet::from([5]))] {
+                let read = own(theirs, total).await;
+                assert_eq!(read.shown_episodes(), shown, "{theirs}");
+                // A name alone downloads nothing: on disk, and no release
+                // is taken for it.
+                assert_eq!(read.present_episodes(), HashSet::from([5]), "{theirs}");
+                assert_eq!(read.unclear_episodes(), HashSet::from([5]), "{theirs}");
+                // Neither replaced nor deleted.
+                assert!(read.held().next().is_none(), "{theirs}");
+            }
+        }
+        for ours in [
+            "K-On!",
+            "K-ON",
+            "[Group] K-ON! [BD 1080p]",
+            "K-On!/Disc 2",
+            "BD",
+            "Disc 2",
+            "Stuff",
+        ] {
+            assert_eq!(own(ours, 13).await.own.len(), 1, "{ours}");
+        }
+        // Ryokan's own naming is the series' wherever the file is.
+        let tagged = EpisodeFile {
+            filename: "K-On!!/K-ON! - S01E05.mkv".to_string(),
+            ..file(Some(1), 5, 5)
+        };
+        assert_eq!(read_files(&db, id, 13, vec![tagged]).await.own.len(), 1);
+    }
+
+    /// A folder named short proves nothing: every name of the second
+    /// season says so and its own release folder leaves it out, and a
+    /// special's folder says only what kind of thing it holds.
+    #[test]
+    fn a_folder_named_short_is_not_another_entry_s() {
+        use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode};
+        let node = |id: i64, title: &str, format: &str, episodes: i32| GraphNode {
+            id,
+            title_romaji: title.to_string(),
+            format: format.to_string(),
+            episodes: Some(episodes),
+            ..Default::default()
+        };
+        let edge = |from, to, relation: &str| GraphEdge {
+            from,
+            to,
+            relation: relation.to_string(),
+        };
+        let graph = FranchiseGraph {
+            nodes: vec![
+                node(4720, "WHITE ALBUM", "TV", 13),
+                node(6165, "WHITE ALBUM 2nd Season", "TV", 13),
+                node(355, "Shakugan no Shana", "TV", 24),
+                node(
+                    1531,
+                    "Shakugan no Shana Special: Koi to Onsen no Kougai Gakushuu!",
+                    "SPECIAL",
+                    1,
+                ),
+                node(6572, "Shakugan no Shana S", "OVA", 4),
+            ],
+            edges: vec![
+                edge(4720, 6165, "SEQUEL"),
+                edge(355, 1531, "SIDE_STORY"),
+                edge(355, 6572, "SIDE_STORY"),
+            ],
+            ..Default::default()
+        };
+        for (target, folder) in [
+            (6165, "White Album"),
+            (
+                1531,
+                "[Khaoklong] Shakugan no Shana Special (BD 1080p AV1 Opus)",
+            ),
+        ] {
+            let franchise = graph.build(target, &[]).unwrap();
+            assert!(identify::identify(&franchise, folder).is_veto(), "{folder}");
+            assert!(!another_entrys(&franchise, folder), "{folder}");
+        }
+        // The rule still works for a series beside it.
+        let first = graph.build(355, &[]).unwrap();
+        assert!(another_entrys(
+            &first,
+            "[Khaoklong] Shakugan no Shana S (BD 1080p AV1 Opus)"
+        ));
+    }
+
+    /// The first season goes with its files; the second's, in a folder that
+    /// only its name tells apart, stay. In the second season's own folder
+    /// the one under its whole name goes with it.
+    #[tokio::test]
+    async fn a_delete_goes_by_the_name_of_a_folder() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 5680, "K-ON!").await;
+        crate::test_support::make_k_on(&db, id).await;
+        let at = |path: &str| EpisodeFile::at(path).unwrap();
+        let (go, stay) =
+            files_to_delete(&db, id, vec![at("K-On!/Ep 05.mkv"), at("K-On!!/Ep 05.mkv")]).await;
+        assert_eq!((go.len(), stay), (1, 1));
+        assert_eq!(go[0].filename, "K-On!/Ep 05.mkv");
+
+        set(
+            &db,
+            id,
+            "anilist_id = 7791, title = 'K-ON!!', title_romaji = 'K-ON!!', \
+             title_english = 'K-ON! Season 2', episodes = 26",
+        )
+        .await;
+        let (go, stay) = files_to_delete(
+            &db,
+            id,
+            vec![
+                at("K-ON! Season 2 (2010)/Ep 05.mkv"),
+                at("K-ON! Season 3/Ep 05.mkv"),
+            ],
+        )
+        .await;
+        assert_eq!((go.len(), stay), (1, 1), "{go:?}");
+        assert_eq!(go[0].filename, "K-ON! Season 2 (2010)/Ep 05.mkv");
+    }
+
+    const K_ON_2_PLACED: &[(i32, Option<i32>)] = &[(2, Some(-2)), (2, Some(0))];
+
+    /// K-ON!!'s own files in the folder `[ShafinKun]` ships them in, in
+    /// K-ON!!'s library folder. The placements are the mappings' own.
+    #[tokio::test]
+    async fn a_sequel_s_folder_under_its_own_title_is_its_own() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7791, "K-ON!!").await;
+        set(
+            &db,
+            id,
+            "title_english = 'K-ON! Season 2', episodes = 26, format = 'TV', \
+             cumulative_prior_episodes = 13, cumulative_offset_known = 1",
+        )
+        .await;
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let placed = K_ON_2_PLACED
+            .iter()
+            .map(|(season, offset)| anibridge::TvdbPlacement {
+                tvdb_id: 87501,
+                season: *season,
+                episode_offset: *offset,
+                last: None,
+            })
+            .collect();
+        let own = OwnSeason::of_placed(&db, &row, Some(placed)).await;
+        let read = |path: &str| own.read(vec![EpisodeFile::at(path).unwrap()], 26);
+        for dir in ["K-ON! Season 2 (2010)", "K-ON! S2", "K-ON! Season 2/Disc 1"] {
+            let read = read(&format!("{dir}/01. Seniors!.mkv"));
+            assert_eq!(
+                read.shown_episodes(),
+                HashSet::from([1]),
+                "{dir}: not on K-ON!!'s page"
+            );
+            assert_eq!(read.own.len(), 1, "{dir}: not K-ON!!'s own");
+        }
+        // The season alone, and a tag in the file's own name, still go by
+        // the mappings: they may number the first part's episodes.
+        for path in [
+            "Season 2/01. Seniors!.mkv",
+            "K-ON! Season 2 (2010)/K-ON! - S02E01.mkv",
+        ] {
+            assert_eq!(read(path).own.len(), 0, "{path}");
+            assert_eq!(read(path).unclear.len(), 1, "{path}");
+        }
+    }
+
+    /// Ryokan's own imports under templates its settings accept.
+    #[tokio::test]
+    async fn an_import_under_the_users_templates_is_the_series_own() {
+        use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode};
+        use crate::services::naming::{self, TemplateKind};
+        for (kind, template) in [
+            (TemplateKind::SeasonFolder, "{series.title}"),
+            (
+                TemplateKind::EpisodeFile,
+                "{series.title} - {episode.number:00}.{ext}",
+            ),
+        ] {
+            naming::validate(kind, template).unwrap();
+        }
+        let node = |id: i64, title: &str, episodes: i32| GraphNode {
+            id,
+            title_romaji: title.to_string(),
+            title_english: title.to_string(),
+            format: "TV".to_string(),
+            episodes: Some(episodes),
+            ..Default::default()
+        };
+        let graph = FranchiseGraph {
+            nodes: vec![
+                node(13601, "PSYCHO-PASS", 22),
+                node(20513, "PSYCHO-PASS 2", 11),
+            ],
+            edges: vec![GraphEdge {
+                from: 13601,
+                to: 20513,
+                relation: "SEQUEL".to_string(),
+            }],
+            ..Default::default()
+        };
+        let second = graph.build(20513, &[]).unwrap();
+        assert!(!another_entrys(&second, "PSYCHO-PASS 2"));
     }
 }

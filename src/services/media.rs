@@ -51,8 +51,8 @@ pub struct EpisodeFile {
     pub filename: String,
     pub episode_number: i32,
     pub episode_last: i32,
-    /// The season its `SxxEyy` tag names, else the one its `Season N`
-    /// folder names.
+    /// The season its `SxxEyy` tag names, else the one its folder names
+    /// ([`folder_names_season`]).
     pub season_number: Option<i32>,
     pub quality: String,
     pub size_bytes: u64,
@@ -309,9 +309,10 @@ fn dir_key(dir: &Path, _meta: &std::fs::Metadata) -> Option<DirKey> {
 
 /// The folder a scan is reading, as its files see it: its path below the
 /// series folder (`/`-joined, empty at the top), whether it is or sits in
-/// an extras or specials folder, and the season a `Season N` folder names,
-/// decided once per folder. `rel` is `None` below a folder whose name is
-/// not UTF-8: its files go by their own names and count as none of these.
+/// an extras or specials folder, and the season a folder names
+/// ([`folder_names_season`]), decided once per folder. `rel` is `None`
+/// below a folder whose name is not UTF-8: its files go by their own names
+/// and count as none of these.
 struct ScanDir {
     rel: Option<String>,
     extras: bool,
@@ -340,7 +341,7 @@ impl ScanDir {
                 specials: self.specials || name.eq_ignore_ascii_case("specials"),
                 // The Sonarr / Plex / Jellyfin layout: `Season 2/Show -
                 // 05.mkv` is season 2's, `Season 00/` holds specials.
-                season: crate::services::manual_import::parse::folder_season(name).or(self.season),
+                season: folder_names_season(name).or(self.season),
             },
             _ => ScanDir {
                 rel: None,
@@ -378,6 +379,33 @@ impl Found {
             }
         }
     }
+}
+
+/// The season a folder inside a series' folder names: a plain `Season 2`,
+/// or one with more around it, as packs ship them (`K-ON! Season 2
+/// (2010)`, `S02 - Startdust Crusaders`, `Overlord II`), read the way a
+/// release title is. A part alone (`Part 2`) is no season, and a folder
+/// of several (`S1-S3`) names none. Neither does `Season 0` beside a
+/// show's name: fans call the 1998 Yu-Gi-Oh! that (`Yu-Gi-Oh! [Season 0]`),
+/// and its episodes are no specials.
+pub(crate) fn folder_names_season(name: &str) -> Option<i32> {
+    crate::services::manual_import::parse::folder_season(name).or_else(|| {
+        let parsed = crate::services::release_title::parse(name);
+        parsed
+            .season_hint()
+            .filter(|_| !parsed.seasons.hint_only)
+            .filter(|season| *season != 0 || !names_season_zero(name))
+    })
+}
+
+/// `Season 0` in words, with nothing that calls it specials. `S00` and
+/// `Season 00` are how files are numbered and mean them.
+fn names_season_zero(name: &str) -> bool {
+    static RE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"\bseason[\s._-]*0\b").expect("RE compiles")
+    });
+    let name = name.to_lowercase();
+    RE.is_match(&name) && !name.contains("special")
 }
 
 /// Symlinked folders are followed (a season linked in from another drive
@@ -811,7 +839,7 @@ mod scan_tests {
             let folder_season = Path::new(&filename).parent().and_then(|dirs| {
                 dirs.components()
                     .filter_map(|c| c.as_os_str().to_str())
-                    .filter_map(crate::services::manual_import::parse::folder_season)
+                    .filter_map(folder_names_season)
                     .next_back()
             });
             let season = span.season.or(folder_season);
@@ -899,6 +927,9 @@ mod scan_tests {
             ("Season 02/Show - S02E01.mkv", 2100),
             ("Season 2/Show - 05.mkv", 2500),
             ("Season 00/Show - 06.mkv", 600),
+            ("Show Season 2 (2010)/Show - 22.mkv", 2200),
+            ("Show Season 2 (2010)/Disc 1/Show - 23.mkv", 2300),
+            ("Season 0 (Specials)/Show - 24.mkv", 2400),
             ("Extras/Show - 11.mkv", 10),
             ("Extras/Show - OVA 01.mkv", 10),
             ("BD Disc 1 Extras/Show - 12.mkv", 10),
@@ -977,6 +1008,22 @@ mod scan_tests {
             // The folder names the season when the name does not.
             row("Season 2/Show - 05.mkv", 5, 5, Some(2), false, 2500),
             row("Season 02/x\\Show - 21.mkv", 21, 21, Some(2), false, 2121),
+            row(
+                "Show Season 2 (2010)/Show - 22.mkv",
+                22,
+                22,
+                Some(2),
+                false,
+                2200,
+            ),
+            row(
+                "Show Season 2 (2010)/Disc 1/Show - 23.mkv",
+                23,
+                23,
+                Some(2),
+                false,
+                2300,
+            ),
             row("Season 03/Show - S03E01.mkv", 1, 1, Some(3), false, 3100),
             row("Show - 01.mkv", 1, 1, None, false, 1000),
             row("Show - 02.MP4", 2, 2, None, false, 2000),
@@ -1001,6 +1048,14 @@ mod scan_tests {
                 3300,
             ),
             row("Season 00/Show - 06.mkv", 6, 6, Some(0), true, 600),
+            row(
+                "Season 0 (Specials)/Show - 24.mkv",
+                24,
+                24,
+                Some(0),
+                true,
+                2400,
+            ),
             row("SPECIALS/Nested/Show - 04.mkv", 4, 4, None, true, 400),
             row("Show - S00E05.mkv", 5, 5, Some(0), true, 500),
             row("Specials/Show - 02.mkv", 2, 2, None, true, 200),
@@ -1010,6 +1065,52 @@ mod scan_tests {
         assert_eq!(rows(&specials), want);
         let stub = episodes.iter().find(|f| f.filename.ends_with(".strm"));
         assert_eq!(stub.unwrap().size_display, "Stream link");
+    }
+
+    /// Folder names from the file lists of real packs
+    /// (`tests/fixtures/animetosho-corpus`, and `[ShafinKun] K-On!`).
+    #[test]
+    fn a_folder_names_its_season_among_other_words() {
+        for (name, season) in [
+            ("Season 2", 2),
+            ("S02", 2),
+            ("K-ON! Season 1 (2009)", 1),
+            ("K-ON! Season 2 (2010)", 2),
+            ("Mob Psycho 100 (Season 3) [2022]", 3),
+            ("Shinryaku! Ika Musume S2", 2),
+            ("(Hi10) To Aru Majutsu no Index II (BD_720p)", 2),
+            ("Love Live! School Idol Project 2nd Season", 2),
+            ("Season 02 - Against All Rules [JAP only]", 2),
+            ("S03 - Diamond wa Kudakenai", 3),
+            ("Re.Zero S2 Pt. 2", 2),
+            ("Saison 01", 1),
+            ("Season 0 (Specials)", 0),
+            (
+                "[GapMoe] No Game No Life S00 (2014) (1080p BluRay HEVC Dual-Audio FLAC 2.0)",
+                0,
+            ),
+        ] {
+            assert_eq!(folder_names_season(name), Some(season), "{name}");
+        }
+        for name in [
+            "K-On!!",
+            "(Hi10) To Aru Majutsu no Index (BD_720p)",
+            "Mob Psycho Mini (2016)",
+            "Steins;Gate 0",
+            "Persona 4 The Animation",
+            "The Seven Deadly Sins (2014)",
+            "Fullmetal Alchemist Brotherhood (1280x720 HEVC BluRay)[Dual Audio]",
+            "BDRip 1080p (2021)",
+            "DVD 576p (2003)",
+            "Partie 03",
+            "Vol 6",
+            "Disc 2",
+            "Pokemon Episodes 083-118",
+            "Show S1-S3",
+            "Yu☆Gi☆Oh! [Season 0] [1998]",
+        ] {
+            assert_eq!(folder_names_season(name), None, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -1056,7 +1157,7 @@ mod scan_tests {
             format!("{linked:?}"),
             format!("{:?}", reference_scan(&root, "Linked"))
         );
-        assert_eq!(linked.0.len(), 14);
+        assert_eq!(linked.0.len(), 16);
         for name in ["Plain.mkv", "Nothing", ".", ""] {
             let (episodes, specials) = scan_series_folder_split(&root, name);
             assert!(episodes.is_empty() && specials.is_empty(), "{name}");

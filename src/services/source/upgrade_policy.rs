@@ -261,8 +261,9 @@ pub enum UpgradeRejection {
     Pinned,
     /// The file holds episodes the release does not cover.
     SpanNotCovered,
-    /// The file may be another season's, going by its tag or its number
-    /// (`services::own_season`), and the import leaves it where it is.
+    /// The file may be another season's, going by its tag, its number or
+    /// its folder (`services::own_season`), and the import leaves it where
+    /// it is.
     SeasonUnclear,
     BdmvCrossing,
     LowerQuality,
@@ -304,7 +305,7 @@ impl UpgradeRejection {
                 "Existing file holds episodes this release does not cover".to_string()
             }
             Self::SeasonUnclear => {
-                "Existing file may be another season's, going by its name".to_string()
+                "Existing file may be another season's".to_string()
             }
             Self::BdmvCrossing => {
                 "Existing file is not a BDMV release; BDMV upgrades are manual only".to_string()
