@@ -1550,7 +1550,10 @@ fn special_number_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
 
 /// `[03]`, `[08v2]`, `[12END]`, `[01-12 Fin]`, `(01-12)`, `[第01-12话]`,
 /// `[04 of 12]`, `[001-293TV全集]`. A single number needs square
-/// brackets; `(86)` beside a title is an alternate title.
+/// brackets; `(86)` beside a title is an alternate title. It is no episode
+/// where it reads as a picture height (`lone_height`), or where it counts
+/// something of a pack whose range the title wrote before
+/// (`a_range_came_first`).
 fn bracket_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
     for g in ctx.groups {
         // `[224] Title`: a numeric tag opening the title is not an episode.
@@ -1604,14 +1607,79 @@ fn bracket_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
             return Some(ctx.claim(a, a, season, ClaimRule::Bracket));
         }
         if g.kind == '[' && rest_ok {
+            if lone_height(ctx, g).is_some() || a_range_came_first(ctx, g) {
+                continue;
+            }
             return Some(ctx.claim(a, a, season, ClaimRule::Bracket));
         }
     }
     None
 }
 
+/// The bracket right before or after `g`.
+fn beside(ctx: &Ctx, g: &Group) -> [Option<usize>; 2] {
+    let of = |t: Option<usize>, close: bool| {
+        t.filter(|&t| match ctx.toks[t].kind {
+            Kind::Open(_) => !close,
+            Kind::Close(_) => close,
+            _ => false,
+        })
+        .and_then(|t| ctx.groups.iter().position(|o| o.id == ctx.toks[t].group))
+    };
+    [of(ctx.prev(g.open), true), of(ctx.next(g.close), false)]
+}
+
+/// `1-64 [Multi-Audio][7][Multi-Subs][22]`: a number in a bracket among the
+/// metadata, after a range in the title text, counts something else. Right
+/// after the range it is the episode: the range is then part of the show's
+/// name (`Tatsuki Fujimoto 17-26 [01]`).
+fn a_range_came_first(ctx: &Ctx, g: &Group) -> bool {
+    beside(ctx, g)[0].is_some() && bare_range_before(ctx, g.open).is_some()
+}
+
+/// `[1080][Dual-Audio]`, `[480] [Unofficial Batch]`, `01 ~ 24 [720]`: a
+/// picture height that lost its `p`, alone in its bracket beside one of
+/// metadata or a batch word, or after a range of episodes it is outside of.
+/// Only in a title that states no other height (`[One Piece][1080][1080P]`
+/// is episode 1080) and writes its name outside the brackets: a title of
+/// brackets alone has its episode in one (`[One Piece][480][BIG5]`).
+fn lone_height(ctx: &Ctx, g: &Group) -> Option<u32> {
+    let [k] = ctx.content(g)[..] else {
+        return None;
+    };
+    let (value, _, None) = ctx.num(k)? else {
+        return None;
+    };
+    if g.kind != '[' || !matches!(value, 480 | 576 | 720 | 1080 | 2160) {
+        return None;
+    }
+    let states_one = |i: usize| !ctx.skip[i] && matches!(ctx.class[i], Class::Resolution(_));
+    let named_outside = (0..g.open).any(|i| {
+        !ctx.skip[i]
+            && ctx.toks[i].depth == 0
+            && ctx.toks[i].is_word()
+            && ctx.class[i] == Class::Plain
+    });
+    if !named_outside || (0..ctx.toks.len()).any(states_one) {
+        return None;
+    }
+    let among_metadata = beside(ctx, g).into_iter().flatten().any(|o| {
+        ctx.content(&ctx.groups[o])
+            .iter()
+            .any(|&i| ctx.class[i].is_meta() || ctx.class[i] == Class::Batch)
+    });
+    let after_a_range = bare_range_before(ctx, g.open)
+        .is_some_and(|c| !(c.first..=c.last).contains(&(value as i32)));
+    (among_metadata || after_a_range).then_some(value)
+}
+
 fn bare_range_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
-    for k in 0..ctx.toks.len() {
+    bare_range_before(ctx, ctx.toks.len())
+}
+
+/// The first bare range the title text writes before token `end`.
+fn bare_range_before(ctx: &Ctx, end: usize) -> Option<EpisodeClaim> {
+    for k in 0..end {
         if ctx.skip[k] || ctx.toks[k].depth > 0 {
             continue;
         }
@@ -3110,6 +3178,11 @@ fn resolution_after_year(ctx: &Ctx, k: usize) -> bool {
 /// as a resolution only beside metadata and only when it is not the
 /// episode (One Piece's `- 1080` is claimed first).
 fn bare_resolution(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<u32> {
+    if let Some(value) = ctx.groups.iter().find_map(|g| lone_height(ctx, g))
+        && claim.is_none_or(|c| c.first != value as i32 && c.last != value as i32)
+    {
+        return Some(value);
+    }
     for k in 0..ctx.toks.len() {
         if ctx.skip[k] {
             continue;

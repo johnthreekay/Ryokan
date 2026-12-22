@@ -388,6 +388,61 @@
       },
       "verified": "hand",
       "note": "Italian Stagione / Parte; a one-word last bracket is the group"
+    },
+    {
+      "title": "Fullmetal Alchemist Brotherhood 1-64 [Multi-Audio][7][Multi-Subs][22][BDrip HEVC 10bits]",
+      "url": "https://nyaa.si/view/1280244",
+      "expect": {
+        "group": null,
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 64
+        }
+      },
+      "verified": "hand",
+      "note": "the bracketed 7 and 22 count the audio and subtitle tracks; the range in the title is what it holds (64 files)"
+    },
+    {
+      "title": "[HorribleSubs] Parasyte - the maxim 1-24 [1080] (Unofficial Batch)",
+      "url": "https://nyaa.si/view/1428869",
+      "expect": {
+        "group": "HorribleSubs",
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 24
+        },
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a picture height without its p, beside a batch note (24 files)"
+    },
+    {
+      "title": "[FreakCrSuBuS] Minami Kamakura Koukou Joshi Jitensha-bu [1080][Multisub]",
+      "url": "https://nyaa.si/view/990734",
+      "expect": {
+        "group": "FreakCrSuBuS",
+        "batch": false,
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a picture height without its p, beside a metadata bracket; the 13-file pack says nothing of what it holds"
+    },
+    {
+      "title": "Kimi ni Todoke - From Me to You - S1-2 [1080][Dual-Audio][Multi-Subs][KiChiDo]",
+      "url": "https://nyaa.si/view/1923937",
+      "expect": {
+        "group": "KiChiDo",
+        "batch": true,
+        "seasons": [
+          1,
+          2
+        ],
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a two-season pack; 1080 is the picture height (40 files)"
     }
   ]
 }

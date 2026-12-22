@@ -961,3 +961,78 @@ fn a_part_is_read_glued_and_across_a_dash() {
     assert_eq!(parse(title).seasons.part, None);
     assert_eq!(episodes(title), [5]);
 }
+
+/// A lone bracketed number does not beat what the title says it holds: a
+/// range written before it, or a picture height that lost its `p`.
+#[test]
+fn a_lone_bracketed_number_is_not_the_episode_of_a_pack() {
+    for (title, first, last, height) in [
+        (
+            "Fullmetal Alchemist Brotherhood 1-64 [Multi-Audio][7][Multi-Subs][22][BDrip HEVC 10bits]",
+            1,
+            64,
+            None,
+        ),
+        (
+            "[HorribleSubs] Parasyte - the maxim 1-24 [1080] (Unofficial Batch)",
+            1,
+            24,
+            Some(1080),
+        ),
+        (
+            "[AT] Back Arrow 01 ~ 24 [720] (Legendado)",
+            1,
+            24,
+            Some(720),
+        ),
+    ] {
+        let parsed = parse(title);
+        assert!(parsed.is_batch(), "{title}");
+        assert_eq!(
+            episodes(title),
+            (first..=last).collect::<Vec<_>>(),
+            "{title}"
+        );
+        assert_eq!(parsed.resolution, height, "{title}");
+    }
+    for (title, height, batch) in [
+        (
+            "Kimi ni Todoke - From Me to You - S1-2 [1080][Dual-Audio][Multi-Subs][KiChiDo]",
+            1080,
+            true,
+        ),
+        (
+            "[HorribleSubs] The IDOLM@STER Series [480] [Unofficial Batch]",
+            480,
+            true,
+        ),
+        (
+            "[FreakCrSuBuS] Minami Kamakura Koukou Joshi Jitensha-bu [1080][Multisub]",
+            1080,
+            false,
+        ),
+    ] {
+        let parsed = parse(title);
+        assert_eq!(parsed.is_batch(), batch, "{title}");
+        assert!(episodes(title).is_empty(), "{title}");
+        assert_eq!(parsed.resolution, Some(height), "{title}");
+    }
+}
+
+/// The same numbers where they are the episode: the title states its
+/// height elsewhere, writes everything in brackets, or has nothing beside
+/// the number; and a range that is part of the show's name.
+#[test]
+fn a_lone_bracketed_number_stays_the_episode() {
+    for (title, episode) in [
+        ("[One Piece][1080][1080P][MP4]", 1080),
+        ("[Group][One Piece][480][BIG5][RMVB]", 480),
+        ("[Group] One Piece [1080]", 1080),
+        ("[Group] One Piece [1080][1080p][HEVC]", 1080),
+        ("[Group] Show Title [07][Multi-Subs]", 7),
+        ("[Group] Tatsuki Fujimoto 17-26 [01][1080p]", 1),
+    ] {
+        assert_eq!(episodes(title), [episode], "{title}");
+        assert!(!parse(title).is_batch(), "{title}");
+    }
+}
