@@ -88,6 +88,24 @@ async fn a_download_in_the_series_folder_leaves_the_client_without_its_file() {
     }
 }
 
+#[tokio::test]
+async fn a_download_the_library_links_to_leaves_the_client_without_its_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, mode) in [("linkedmove", "move"), ("linkedlink", "hardlink")] {
+        let fx = fixture(hash, mode).await;
+        write_sources(&fx, &[FILE]);
+        let link = series_dir(&fx).join("Season 01/Show Title - S01E01.mkv");
+        std::os::unix::fs::symlink(fx.source_dir.join(FILE), &link).unwrap();
+
+        let save_path = fx.source_dir.clone();
+        let deletes = import_and_sweep(&fx, hash, &save_path).await;
+
+        assert_eq!(deletes, vec![(hash.to_string(), false)], "{mode}");
+        assert!(link.is_symlink());
+        assert_eq!(library_bodies(&fx), vec!["video content"]);
+    }
+}
+
 /// The library has a file of its own, so the client's goes.
 #[tokio::test]
 async fn an_ordinary_download_leaves_the_client_with_its_files() {
