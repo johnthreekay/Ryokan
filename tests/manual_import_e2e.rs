@@ -2249,7 +2249,11 @@ mod imports {
 
     /// Scan `l.src`, as the wizard does, up to the review.
     async fn scan(l: &Library, mode: ImportMode) -> String {
-        let s = ImportSession::new(session::mint_id(), l.src.clone(), mode, false, false);
+        scan_with(l, mode, false).await
+    }
+
+    async fn scan_with(l: &Library, mode: ImportMode, hidden: bool) -> String {
+        let s = ImportSession::new(session::mint_id(), l.src.clone(), mode, false, hidden);
         let id = s.id.clone();
         manual_import::start_preview(&l.state, s).await;
         for _ in 0..600 {
@@ -2410,6 +2414,28 @@ mod imports {
     }
 
     const SKYANIME: &str = "kaguya-sama.love.is.war.s02e03.1080p.web.h264-skyanime.mkv";
+
+    /// A folder a Mac wrote to over the network, scanned with hidden files
+    /// included: beside each video is a `._` file with its whole name.
+    #[tokio::test]
+    async fn a_macs_own_files_are_no_copies_of_the_episodes() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let folder = l.src.join(".anime/Kaguya-sama Love is War");
+        put(&folder.join(SKYANIME));
+        std::fs::write(folder.join(format!("._{SKYANIME}")), vec![0u8; 4096]).unwrap();
+
+        let id = scan_with(&l, ImportMode::Move, true).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        assert_eq!(s.stats.files, 1);
+        let report = confirm(&l, id).await;
+
+        assert_eq!(report.files_written, 1, "{:?}", report.groups);
+        assert_eq!(videos(&l.media), [SKYANIME]);
+        stop_franchises().await;
+    }
 
     /// A name in Shift-JIS, as an old archive leaves it, can't be kept in
     /// the library. The video stays where it is, and the log names it.

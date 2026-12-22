@@ -20,7 +20,7 @@ Folders you've scanned are listed under **Scanned before**. Click one to scan it
 
 You choose how the files reach your media root later, on the preview.
 
-Only video files are imported (`.mkv`, `.mp4`, `.avi`, `.wmv`, `.webm`, `.m4v`, `.ts`), along with `.strm` files (see the [FAQ](faq.md#can-a-strm-file-stand-in-for-an-episode)). Sample clips, the short previews some releases carry, are left out. A video whose name is not valid UTF-8, as in archives from old Japanese Windows systems, is left out too: rename it and scan again. The top of the preview counts the sample clips and the names to fix, and **System → Logs** lists the names.
+Only video files are imported (`.mkv`, `.mp4`, `.avi`, `.wmv`, `.webm`, `.m4v`, `.ts`), along with `.strm` files (see the [FAQ](faq.md#can-a-strm-file-stand-in-for-an-episode)). Sample clips, the short previews some releases carry, are left out, and so are the `._` files macOS leaves on shared folders. A video whose name is not valid UTF-8, as in archives from old Japanese Windows systems, is left out too: rename it and scan again. The top of the preview counts the sample clips and the names to fix, and **System → Logs** lists the names.
 
 A library with hundreds of shows takes a few minutes to scan. You can leave the page meanwhile. **Library → Library Import** lists your scans under **Scans still open**, and Ryokan keeps a finished preview for two hours after you last use it.
 

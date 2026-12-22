@@ -7,9 +7,9 @@
 //! and recycle bin are always excluded, also through a link that is
 //! followed, so a walk over a folder holding them doesn't re-import
 //! tracked files. A release's sample clip is left
-//! out too: it reads as the episode it was cut from. So is a video whose own
-//! name is not valid UTF-8, since nothing that reads the library could read
-//! it.
+//! out too: it reads as the episode it was cut from. So are macOS's `._`
+//! files, which carry a video's whole name, and a video whose own name is
+//! not valid UTF-8, since nothing that reads the library could read it.
 //!
 //! IO and permission errors are counted per entry and skipped. Only a
 //! root that doesn't exist or isn't a directory fails the walk.
@@ -130,6 +130,13 @@ fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
+/// The Finder metadata macOS writes beside each file on a share or an exFAT
+/// disk: `._Show - 01.mkv`, a few KB under the video's name and extension.
+/// Not what "include hidden files" asks for.
+fn is_apple_double(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._")
+}
+
 fn is_junk_dir(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|s| JUNK_DIRS.iter().any(|j| s.eq_ignore_ascii_case(j)))
@@ -206,7 +213,8 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
                 skips.hidden.set(skips.hidden.get() + 1);
                 return false;
             }
-            if e.file_type().is_dir() && is_junk_dir(name) {
+            let is_dir = e.file_type().is_dir();
+            if (is_dir && is_junk_dir(name)) || (!is_dir && is_apple_double(name)) {
                 skips.junk.set(skips.junk.get() + 1);
                 return false;
             }
@@ -408,6 +416,28 @@ mod tests {
         opts.include_hidden = true;
         let out = walk_blocking(&opts).unwrap();
         assert_eq!(out.stats.files, 3);
+        assert_eq!(out.stats.skipped_hidden, 0);
+    }
+
+    /// A share a Mac wrote to, scanned with hidden files included: each
+    /// video has a `._` twin that reads as the same episode.
+    #[test]
+    fn apple_double_files_are_never_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let name = "[Group] Jujutsu Kaisen 2nd Season - 01 [BD 1080p].mkv";
+        touch(&root.join(format!(".library/Jujutsu Kaisen S2/{name}")));
+        touch(&root.join(format!(".library/Jujutsu Kaisen S2/._{name}")));
+        touch(&root.join(".library/._Jujutsu Kaisen S2"));
+
+        let mut opts = WalkOptions::new(root);
+        opts.include_hidden = true;
+        let out = walk_blocking(&opts).unwrap();
+        assert_eq!(
+            rel_names(&out),
+            vec![format!(".library/Jujutsu Kaisen S2/{name}")]
+        );
+        assert_eq!(out.stats.skipped_junk, 2);
         assert_eq!(out.stats.skipped_hidden, 0);
     }
 
