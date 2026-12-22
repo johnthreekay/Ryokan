@@ -70,7 +70,17 @@ fn origin_priority(origin: Origin) -> u8 {
     }
 }
 
-/// Fold evidence into a classification. Rules, in order:
+/// Whether this evidence is the title naming its source in words (`BDRip`,
+/// `WEB-DL`, `(WEB 1080p)`). A codec, a DVD height and a platform tag (`CR`
+/// and `Disney` are title words too) are only signs of one.
+pub(crate) fn states_source(e: &SourceEvidence) -> bool {
+    e.origin == Origin::Filename
+        && (e.detail.ends_with(" keyword") || e.detail.starts_with("keyword: "))
+}
+
+/// Fold evidence into a classification. A source the title names in words
+/// first drops the guesses that disagree with it (see the body). Rules, in
+/// order:
 /// 1. When every strong signal (at least `STRONG_THRESHOLD`) agrees on one
 ///    source and rule 2's sum leads with that source, the highest-confidence
 ///    strong signal wins, ties by [`origin_priority`]. The sum cross-check
@@ -94,6 +104,28 @@ pub fn aggregate(evidence: &[SourceEvidence]) -> ClassificationResult {
         return ClassificationResult::unknown();
     }
 
+    // What a title says in words beats every guess about it. The group table,
+    // the air dates and the codec in the title are there to place a title
+    // that names no source, and a group listed for one source ships others
+    // too (NH's `(WEB 1080p x265 10-bit)`, EMBER's `[BDRip]`). A title that
+    // names two sources keeps the guesses that side with either. Evidence
+    // from the bytes or the description still counts against the title.
+    let stated: Vec<Source> = evidence
+        .iter()
+        .filter(|e| states_source(e))
+        .map(|e| e.source)
+        .collect();
+    let overruled_guess = |e: &SourceEvidence| {
+        let guess = match e.origin {
+            Origin::Group | Origin::Temporal => true,
+            Origin::Filename => {
+                e.detail.starts_with("web audio (") || e.detail.starts_with("lossless audio (")
+            }
+            Origin::Ffprobe | Origin::Dir | Origin::Description => false,
+        };
+        guess && !stated.is_empty() && !stated.contains(&e.source)
+    };
+
     // BD encoders often use AAC for size, and the AAC-means-Web evidence from
     // the file name (0.75) and ffprobe (0.85) then ties a `[BD]` title and
     // trips rule 4. When the file name carries a strong BD keyword, AAC is a
@@ -106,20 +138,17 @@ pub fn aggregate(evidence: &[SourceEvidence]) -> ClassificationResult {
                 || e.detail.contains("Remux keyword")
                 || e.detail.contains("BluRay keyword"))
     });
-    let evidence: Vec<SourceEvidence> = if has_strong_bd_filename_keyword {
-        evidence
-            .iter()
-            .filter(|e| {
-                let is_aac_web = e.source == Source::Web
-                    && (e.detail.starts_with("web audio (")
-                        || e.detail == "AAC audio without lossless track");
-                !is_aac_web
-            })
-            .cloned()
-            .collect()
-    } else {
-        evidence.to_vec()
+    let bd_codec_choice = |e: &SourceEvidence| {
+        has_strong_bd_filename_keyword
+            && e.source == Source::Web
+            && (e.detail.starts_with("web audio (")
+                || e.detail == "AAC audio without lossless track")
     };
+    let evidence: Vec<SourceEvidence> = evidence
+        .iter()
+        .filter(|e| !overruled_guess(e) && !bd_codec_choice(e))
+        .cloned()
+        .collect();
     let evidence = evidence.as_slice();
 
     // Rule 2's sums come first so rule 1 can check against them.
@@ -1916,5 +1945,83 @@ mod tests {
         ];
         let result = aggregate(&evidence);
         assert_eq!(result.source, Source::Web);
+    }
+
+    async fn migrated_db() -> SqlitePool {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::models::migrate(&db).await.unwrap();
+        db
+    }
+
+    /// Every layer that needs no file, for a batch of a show long over: the
+    /// air dates lean BluRay as far as they ever do.
+    async fn classify_old_batch(db: &SqlitePool, title: &str) -> ClassificationResult {
+        let show = SeriesContext {
+            status: "FINISHED",
+            season_year: Some(2001),
+            end_year: Some(2002),
+        };
+        let missing = std::path::Path::new("/nonexistent/file.mkv");
+        classify_post_download(db, missing, None, title, Some(show), true).await
+    }
+
+    /// Groups listed for BluRay whose title says WEB, some with a FLAC track
+    /// or a bare `WEB`.
+    #[rstest]
+    #[case(
+        "[Prof] Shoot! Goal to the Future (WEB 1080p HEVC) [Dual Audio]",
+        "WEB-1080p"
+    )]
+    #[case(
+        "[inid4c] JoJo's Bizarre Adventure - Stone Ocean WEB 01-12 (1080p)",
+        "WEB-1080p"
+    )]
+    #[case(
+        "[Metal] Paradise Kiss Season 1 (WEBRip 720p HEVC 10-bit FLAC)",
+        "WEBRip-720p"
+    )]
+    #[case(
+        "[Koten_Gars] Shaman King {2001, Complete - Uncut} [WEB-DL][h.264][1080p][FLAC]",
+        "WEB-1080p"
+    )]
+    #[tokio::test]
+    async fn a_title_that_says_web_is_web_from_a_bd_group(
+        #[case] title: &str,
+        #[case] label: &str,
+    ) {
+        let db = migrated_db().await;
+        let group = classify_filename(title).release_group.expect("group");
+        let prior = classify_group(&db, &group).await.expect("seeded");
+        assert_eq!(prior.evidence.source, Source::BluRay, "{group}");
+
+        let result = classify_old_batch(&db, title).await;
+        assert_eq!(result.label(), label, "{result:?}");
+        assert!(!result.needs_review, "{result:?}");
+        assert!(!passes_bd_only_filter(&result));
+    }
+
+    #[rstest]
+    // The word is in the show's name, or in the episode's.
+    #[case("[BdGroup] Web Ghosts PiPoPa - 01 (1080p)", Source::BluRay)]
+    #[case("[BdGroup] Web Ghosts PiPoPa [01-24][1080p]", Source::BluRay)]
+    #[case("[BdGroup] Show Title - 05 - Web of Lies (1080p)", Source::BluRay)]
+    // Both: the second one is the tag.
+    #[case("[BdGroup] Web Ghosts PiPoPa - 01 (WEB 1080p)", Source::Web)]
+    #[case("[BdGroup] Show Title - 05 - Web of Lies (Web 1080p)", Source::Web)]
+    // A title that names both sources keeps the group's side.
+    #[case("[BdGroup] Show Title (BD 1080p + WEB-DL Specials)", Source::BluRay)]
+    // A platform tag can be a title word, so it states nothing.
+    #[case("[BdGroup] Disney Show Title - 01 (1080p)", Source::BluRay)]
+    #[tokio::test]
+    async fn a_web_that_may_be_a_title_word_leaves_the_group_to_decide(
+        #[case] title: &str,
+        #[case] source: Source,
+    ) {
+        let db = migrated_db().await;
+        crate::models::group_source_map::upsert_user_edit(&db, "BdGroup", Source::BluRay, 0.95, "")
+            .await
+            .unwrap();
+        let result = classify_old_batch(&db, title).await;
+        assert_eq!(result.source, source, "{result:?}");
     }
 }

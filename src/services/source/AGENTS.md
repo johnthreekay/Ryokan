@@ -20,6 +20,10 @@ BD is the canonical reference and WEB sits a notch below, matching community pre
 
 Setting a manual override via `/api/library/manual-override` writes `manual_override = 1` and clears `needs_review`. **The upgrade sweep skips rows with `manual_override = 1`** — a pinned classification is never silently re-graded by a later reclassification pass.
 
+## A title that states its source beats a guess
+
+Once a filename keyword names a source (`source::states_source`), `aggregate` drops the evidence that only guesses another one: the group's row (a user's own included), the air date, and audio read off the title (`overruled_guess`). A group that mostly does BD still does a web batch, and the group's 0.95 used to outvote the title's own `WEB`. The description, the folder and ffprobe are not guesses and still count. A platform tag states nothing (it can be a title word), nor does a bare `web` that may be one (`source_filename::web_is_a_source_tag`: in brackets or capitals, past the show's name).
+
 ## Release-group identity map (`group_source_map`)
 
 Seeded at startup from a built-in table; seeded rows are re-upserted on every boot but **user-added or user-edited rows are preserved**. The Settings → Release Groups tab also surfaces a "Suggested Mappings" panel derived from repeat manual overrides (N episodes from the same group pinned to the same source), which the user can promote into the identity map.
