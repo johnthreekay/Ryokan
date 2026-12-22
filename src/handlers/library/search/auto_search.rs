@@ -556,8 +556,8 @@ async fn run_auto_search_targets_with_upgrades(
     // The releases this search has sent to a client (info hash, else
     // title). One is never sent twice, whatever its episode list says.
     let mut queued_releases: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // The BD probe's answers, shared by this request's targets (one series).
-    let memo = auto_search::SearchMemo::default();
+    // The answers this request's targets (one series) share.
+    let memo = (total_targets > 1).then(auto_search::SearchMemo::default);
     // The releases a client refused, with its answer. Not sent again by
     // this search.
     let mut refused_releases: std::collections::HashMap<String, String> =
@@ -668,7 +668,7 @@ async fn run_auto_search_targets_with_upgrades(
                     is_upgrade,
                     &cfs,
                     &state.indexers,
-                    Some(&memo),
+                    memo.as_ref(),
                     asked,
                 )
                 .await;

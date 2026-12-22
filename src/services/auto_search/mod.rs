@@ -19,6 +19,7 @@ use crate::services::{
 };
 
 mod aliases;
+mod indexer_queries;
 mod pack_detection;
 mod provenance;
 mod release_parse;
@@ -36,6 +37,7 @@ pub use aliases::{
     sequel_variant_aliases, series_title_names_more, sole_bracket_group, token_overlap_ratio,
     token_set, with_alternate_titles,
 };
+use indexer_queries::{indexer_queries, native_script_wanted, title_query};
 pub use pack_detection::{
     PackFacts, TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
     detect_siblings_by_subtitle, detect_siblings_numbered_from,
@@ -503,6 +505,7 @@ async fn find_all_for_target_with_probes(
         own_reading: None,
         categories: &categories,
         indexers: indexer_slice,
+        native_script_to_indexers: native_script_wanted(config, &series_ctx),
         asked: nyaa::Asked::by_person(),
     };
 
@@ -1100,6 +1103,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
         air_dates: &series_ctx.air_dates,
         indexers,
         memo: None,
+        native_script_to_indexers: native_script_wanted(config, &series_ctx),
         skip_native_script: config.skip_native_script_queries
             && require_verbatim
             && !series_ctx
@@ -1438,7 +1442,8 @@ async fn collect_scored_for_target(
         own_reading: None,
         air_dates: &series_ctx.air_dates,
         indexers,
-        memo: None,
+        memo,
+        native_script_to_indexers: native_script_wanted(config, &series_ctx),
         skip_native_script: config.skip_native_script_queries
             && require_verbatim
             && !series_ctx
@@ -1539,7 +1544,6 @@ async fn collect_scored_for_target(
                 &bd_queries,
                 AutoQueryCtx {
                     phase: MatchPhase::BdProbe,
-                    memo,
                     ..ctx
                 },
                 &mut seen,
@@ -1937,8 +1941,11 @@ struct AutoQueryCtx<'a> {
     /// Torznab / newznab indexers to fan out to beside Nyaa, snapshot once
     /// per collector. Empty: Nyaa only.
     indexers: &'a [std::sync::Arc<dyn crate::services::indexers::Indexer>],
-    /// The series' [`SearchMemo`], set on the BD probe pass only.
+    /// The series' [`SearchMemo`], when the caller searches several of its
+    /// episodes.
     memo: Option<&'a SearchMemo>,
+    /// See [`native_script_wanted`].
+    native_script_to_indexers: bool,
     /// Send no `native_script_query` to Nyaa's English-translated
     /// category. True on the automatic paths when
     /// `config.skip_native_script_queries` is on, unless an alternate
@@ -1970,6 +1977,8 @@ struct InteractiveQueryCtx<'a> {
     expected_season: i32,
     /// See `AutoQueryCtx::indexers`.
     indexers: &'a [std::sync::Arc<dyn crate::services::indexers::Indexer>],
+    /// See [`native_script_wanted`].
+    native_script_to_indexers: bool,
     /// Nyaa categories from `quality::nyaa_categories_for_format`. Never
     /// hardcode `1_0`: it lets raws in with "Allow non-English" off.
     categories: &'a [String],
@@ -1991,11 +2000,12 @@ struct InteractiveQueryCtx<'a> {
     asked: nyaa::Asked,
 }
 
-/// The raw answers of one series' BD probe, shared by every target of the
-/// series so each probe query is sent once (the probe never names the
-/// episode). Answers only: gating, scoring and `seen` stay per target.
-/// Only successful answers are kept, so a failed search is asked again and
-/// still reaches `nyaa::search_failure_since`. Bound: one series' probe
+/// Raw answers one series' search keeps for its next episode, so a question
+/// that names no episode is sent once: the BD probe's, and to the indexers
+/// each title alone ([`SearchMemo::search_indexers`]). Answers only: gating,
+/// scoring and `seen` stay per target. Only successful answers are kept, so
+/// a failed search is asked again and still reaches
+/// `nyaa::search_failure_since`. Bound: one series' titles and probe
 /// queries.
 #[derive(Default)]
 pub struct SearchMemo {
@@ -2045,6 +2055,41 @@ impl SearchMemo {
         let results = search.await?;
         self.nyaa.lock().unwrap().insert(key, results.clone());
         Ok(results)
+    }
+
+    /// The indexers' answers to `query`. One that names the episode
+    /// `number` is asked only of the indexers that have something under its
+    /// title: an indexer matches every word, so one with nothing for `Show`
+    /// has no `Show 09`. The title's own answers count too, for the
+    /// episodes they hold (`S01E09` is no word `09`). A title that could not
+    /// be searched is a failed search, not an empty one.
+    async fn search_indexers(
+        &self,
+        all: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
+        query: crate::services::indexers::SearchQuery,
+        number: Option<i32>,
+    ) -> Vec<crate::services::indexers::IndexerSearchOutcome> {
+        let Some(title) = number.and_then(|number| title_query(&query.q, number)) else {
+            return self.fan_out_search(all, &query).await;
+        };
+        let by_title = crate::services::indexers::SearchQuery {
+            q: title,
+            ..query.clone()
+        };
+        let mut outcomes = self.fan_out_search(all, &by_title).await;
+        let holding: Vec<_> = all
+            .iter()
+            .filter(|idx| {
+                outcomes.iter().any(|o| {
+                    o.indexer_id == idx.id() && o.result.as_ref().is_ok_and(|r| !r.is_empty())
+                })
+            })
+            .cloned()
+            .collect();
+        if !holding.is_empty() {
+            outcomes.extend(crate::services::indexers::fan_out_search(&holding, &query).await);
+        }
+        outcomes
     }
 
     /// `indexers::fan_out_search`, asking only the indexers with no
@@ -2130,8 +2175,7 @@ fn native_script_query(query: &str) -> bool {
 /// The queries sent to Nyaa: one of each set that asks Nyaa the same
 /// question (`nyaa::query_key`), at the place of the set's first, and
 /// the one Nyaa is sent as written when there is one (`Show 05` over
-/// `Show - 05`). Only the Nyaa half is narrowed; the indexers still get
-/// every query as built.
+/// `Show - 05`). The indexers' list is [`indexer_queries`].
 fn unique_nyaa_queries(queries: &[String]) -> Vec<&String> {
     let mut slot: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<&String> = Vec::new();
@@ -2173,7 +2217,7 @@ async fn run_queries(
         .iter()
         .flat_map(|category| {
             // The English-translated category gets no native-script query
-            // (`native_script_query`); other categories and the indexers do.
+            // (`native_script_query`); other categories do.
             let english_only = ctx.skip_native_script && category == "1_2";
             nyaa_queries
                 .iter()
@@ -2201,7 +2245,8 @@ async fn run_queries(
                 };
                 page.map(|r| r.results)
             };
-            match ctx.memo {
+            // Only the BD probe asks Nyaa the same for every episode.
+            match ctx.memo.filter(|_| ctx.phase == MatchPhase::BdProbe) {
                 Some(memo) => memo.nyaa_search(&opts, search).await,
                 None => search.await,
             }
@@ -2210,14 +2255,17 @@ async fn run_queries(
         .collect::<Vec<_>>();
 
     // Indexer fan-out. Raw `Release`s are collected so
-    // `dedup_for_auto_search` can attribute across indexers. The indexers
-    // get `queries`, not `nyaa_queries`: `Show - 05` and `Show 05` are one
-    // search only at Nyaa, whose client drops the lone `-`.
+    // `dedup_for_auto_search` can attribute across indexers.
+    let number = match ctx.target {
+        SearchTarget::Episode(episode) => Some(ctx.numbering.query_episode(*episode)),
+        SearchTarget::Single => None,
+    };
     let indexer_half = async {
         if ctx.indexers.is_empty() {
             return Vec::new();
         }
-        let outcome_streams: Vec<_> = stream::iter(queries.iter().cloned())
+        let asked = indexer_queries(queries, ctx.native_script_to_indexers);
+        let outcome_streams: Vec<_> = stream::iter(asked)
             .map(|query| async move {
                 let search_query = crate::services::indexers::SearchQuery {
                     q: query.clone(),
@@ -2226,7 +2274,10 @@ async fn run_queries(
                     offset: None,
                 };
                 let outcomes = match ctx.memo {
-                    Some(memo) => memo.fan_out_search(ctx.indexers, &search_query).await,
+                    Some(memo) => {
+                        memo.search_indexers(ctx.indexers, search_query, number)
+                            .await
+                    }
                     None => {
                         crate::services::indexers::fan_out_search(ctx.indexers, &search_query).await
                     }
@@ -2410,7 +2461,7 @@ async fn run_queries_interactive(
         .buffer_unordered(nyaa::NYAA_BUFFER)
         .collect::<Vec<_>>();
 
-    // The indexers get the queries as built, not `nyaa_queries`.
+    let asked = indexer_queries(queries, ctx.native_script_to_indexers);
     let indexer_opts = indexer_score_options(
         ctx.preferred_groups,
         ctx.preferred_resolution,
@@ -2420,7 +2471,7 @@ async fn run_queries_interactive(
     let (responses, indexer_responses): (Vec<_>, Vec<SearchResult>) = tokio::join!(
         nyaa_half,
         fan_out_indexers_for_interactive(
-            queries,
+            &asked,
             ctx.indexers,
             ctx.indexer_categories,
             &indexer_opts
@@ -3431,6 +3482,7 @@ mod tests {
             own_reading: None,
             categories: &categories,
             indexers: &[],
+            native_script_to_indexers: false,
             asked: nyaa::Asked::by_person(),
         };
 
@@ -3514,6 +3566,7 @@ mod tests {
             own_reading: None,
             categories: &categories,
             indexers: &[],
+            native_script_to_indexers: false,
             asked: nyaa::Asked::by_person(),
         };
 
@@ -3883,7 +3936,6 @@ mod tests {
 
     /// `Show - 05` and `Show 05` reach Nyaa as one search once its
     /// client drops the lone `-`, so the Nyaa half sends one of them.
-    /// The built list (what the indexers get) keeps both.
     #[test]
     fn nyaa_queries_hold_no_two_that_ask_the_same_search() {
         let canonical = vec!["Frieren".to_string(), "Sousou no Frieren".to_string()];
@@ -4752,6 +4804,7 @@ mod tests {
             own_reading: None,
             categories: &categories,
             indexers: &[],
+            native_script_to_indexers: false,
             indexer_categories: &[],
             asked: nyaa::Asked::by_person(),
         };
@@ -5361,6 +5414,7 @@ mod one_episode_entry_tests {
                 own_reading: None,
                 air_dates: &AirDates::default(),
                 indexers: &[],
+                native_script_to_indexers: false,
                 memo: None,
                 skip_native_script: false,
                 asked: nyaa::Asked::Automatically,
@@ -5388,6 +5442,7 @@ mod one_episode_entry_tests {
                 target,
                 expected_season: 1,
                 indexers: &[],
+                native_script_to_indexers: false,
                 categories: &[],
                 seadex_hashes: &self.seadex,
                 restrict_user: "",

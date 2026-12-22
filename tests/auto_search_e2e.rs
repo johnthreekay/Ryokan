@@ -5535,6 +5535,199 @@ async fn one_memo_sends_each_bd_probe_query_once_for_the_series() {
     unset_nyaa_base();
 }
 
+/// A torznab indexer that holds `titles`: it answers a search with those
+/// that hold every word of it, and notes each query and when it came.
+struct TorznabIndex {
+    titles: Vec<String>,
+    asked: std::sync::Arc<StdMutex<Vec<(std::time::Instant, String)>>>,
+}
+
+impl wiremock::Respond for TorznabIndex {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let words = |text: &str| -> std::collections::HashSet<String> {
+            text.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let q = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let items: String = self
+            .titles
+            .iter()
+            .enumerate()
+            .filter(|(_, title)| words(&q).is_subset(&words(title)))
+            .map(|(n, title)| {
+                format!(
+                    r#"<item><title>{title}</title><guid>g{n}</guid><enclosure url="http://tracker.example/dl/{n}" length="1400000000" type="application/x-bittorrent"/><torznab:attr name="seeders" value="12"/><torznab:attr name="infohash" value="{n:040x}"/><torznab:attr name="category" value="5070"/></item>"#
+                )
+            })
+            .collect();
+        self.asked
+            .lock()
+            .unwrap()
+            .push((std::time::Instant::now(), q));
+        ResponseTemplate::new(200).set_body_string(format!(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>{items}</channel></rss>"#
+        ))
+    }
+}
+
+/// A search of several episodes asks an indexer for each title once, and
+/// for a title's episodes only when it has something under the title: one
+/// form of each, spaced out, in no foreign script. Nyaa's own list is not
+/// narrowed.
+#[tokio::test]
+async fn a_series_search_does_not_flood_an_indexer() {
+    use ryokan::services::indexers::pacing;
+    use std::sync::Arc;
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+    let torznab = MockServer::start().await;
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(TorznabIndex {
+            // Episode 4's number is no word of its own.
+            titles: vec![
+                "[SubsPlease] Sousou no Frieren - 03 (1080p) [77EB1D8E].mkv".into(),
+                "[Group] Sousou no Frieren S01E04 (1080p).mkv".into(),
+            ],
+            asked: asked.clone(),
+        })
+        .mount(&torznab)
+        .await;
+    let state = build_state().await;
+    let row = ryokan::models::indexers::Indexer {
+        id: 9403,
+        name: "flood-indexer".to_string(),
+        kind: ryokan::models::indexers::KIND_TORZNAB.to_string(),
+        url: format!("{}/api", torznab.uri()),
+        api_key: "k".to_string(),
+        priority: 25,
+        enabled: true,
+        is_private_tracker: false,
+        seed_ratio: None,
+        seed_time_minutes: None,
+        min_seeders: 1,
+        request_timeout_secs: Some(5),
+        download_client_id: None,
+        rss_enabled: false,
+        rss_last_polled_at: None,
+        rss_last_poll_error: String::new(),
+        rss_last_item_count: 0,
+        categories: String::new(),
+        caps_json: String::new(),
+        caps_refreshed_at: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    *state.indexers.write().await = Arc::new(vec![
+        ryokan::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+            .expect("indexer must build"),
+    ]);
+
+    let mut detail = detail_for(154587, "Sousou no Frieren");
+    detail.title_english = "Frieren: Beyond Journey’s End".into();
+    detail.title_native = "葬送のフリーレン".into();
+    detail.episodes = Some(28);
+    detail.synonyms = [
+        "Frieren at the Funeral",
+        "장송의 프리렌",
+        "Frieren: Oltre la Fine del Viaggio",
+        "คำอธิษฐานในวันที่จากลา Frieren",
+        "Frieren e a Jornada para o Além",
+        "Frieren – Nach dem Ende der Reise",
+        "葬送的芙莉蓮",
+        "Frieren: Más allá del final del viaje",
+        "Frieren en de reis na het einde",
+        "Pháp sư tiễn táng",
+        "Фрирен, провожающая в последний путь",
+        "Frieren. U kresu drogi",
+        "فريرن: ما وراء نهاية الرحلة",
+    ]
+    .map(String::from)
+    .to_vec();
+    let memo = ryokan::services::auto_search::SearchMemo::default();
+    let mut found = Vec::new();
+    for episode in 3..=8 {
+        let best = ryokan::services::auto_search::find_best_for_target(
+            &state.db,
+            &detail,
+            &default_config(),
+            &SearchTarget::Episode(episode),
+            false,
+            false,
+            &[],
+            &state.indexers,
+            Some(&memo),
+            Asked::Automatically,
+        )
+        .await;
+        found.extend(best.map(|best| (episode, best.title)));
+    }
+    let nyaa_asked = received_searches(&nyaa).await;
+    unset_nyaa_base();
+
+    let asked = asked.lock().unwrap().clone();
+    let queries: Vec<&str> = asked.iter().map(|(_, q)| q.as_str()).collect();
+    // The titles once each, and the numbers of the few it has.
+    assert!(queries.len() <= 40, "{} {queries:#?}", queries.len());
+    let mut seen = std::collections::HashSet::new();
+    for query in &queries {
+        let words: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.trim_start_matches('0').to_string())
+            .collect();
+        assert!(seen.insert(words), "asked twice: {query} in {queries:#?}");
+        assert!(
+            !query
+                .chars()
+                .any(|c| c.is_alphabetic()
+                    && (c > '\u{1EFF}' || ('\u{0370}'..'\u{1E00}').contains(&c))),
+            "{query}"
+        );
+    }
+    assert!(queries.contains(&"Sousou no Frieren 05"), "{queries:#?}");
+    let span = asked[asked.len() - 1].0 - asked[0].0;
+    assert!(
+        span >= pacing::GAP * (asked.len() as u32 - 1) - pacing::GAP,
+        "{} requests in {span:?}",
+        asked.len()
+    );
+    assert_eq!(
+        found,
+        [
+            (
+                3,
+                "[SubsPlease] Sousou no Frieren - 03 (1080p) [77EB1D8E].mkv".to_string()
+            ),
+            (
+                4,
+                "[Group] Sousou no Frieren S01E04 (1080p).mkv".to_string()
+            ),
+        ]
+    );
+    // Nyaa is asked as before, native titles included.
+    assert!(
+        nyaa_asked.iter().any(|(_, q)| q == "葬送のフリーレン 05"),
+        "{nyaa_asked:#?}"
+    );
+}
+
 #[tokio::test]
 async fn a_failed_probe_search_is_asked_again_by_the_next_target() {
     // Only answers are kept: a failed search is asked again, and the

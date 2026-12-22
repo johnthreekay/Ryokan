@@ -721,9 +721,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // and whether or not its add succeeded: a failed one is found
         // again by the next target and fails the same way.
         let mut tried_this_pass: HashSet<String> = HashSet::new();
-        // The BD probe's answers, shared by this series' targets and
-        // dropped when its loop ends.
-        let memo = auto_search::SearchMemo::default();
+        // The answers this series' targets share, dropped when its loop
+        // ends.
+        let memo = (targets.len() > 1).then(auto_search::SearchMemo::default);
         let grab_series = GrabSeries::of(&state.db, row)
             .await
             .with_episode_count(detail.episodes);
@@ -772,7 +772,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 true,
                 &cfs,
                 &state.indexers,
-                Some(&memo),
+                memo.as_ref(),
                 crate::services::nyaa::Asked::Automatically,
             )
             .await;

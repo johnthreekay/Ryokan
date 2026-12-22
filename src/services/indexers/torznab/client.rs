@@ -88,17 +88,26 @@ impl TorznabIndexer {
         url
     }
 
-    /// GET the body, read up to `cap` bytes. Refuses while the
-    /// indexer's 429 cooldown runs, stamps a new one on a 429, and turns
-    /// a non-200 into an error. `<error>` bodies on a 200 are the
-    /// parser's.
-    async fn fetch(&self, url: &str, cap: usize) -> Result<String, String> {
-        if let Some(remaining) = super::super::cooldown::remaining(self.id) {
-            return Err(format!(
+    /// The refusal of a request while the indexer's 429 cooldown runs.
+    fn not_cooling_down(&self) -> Result<(), String> {
+        match super::super::cooldown::remaining(self.id) {
+            Some(remaining) => Err(format!(
                 "Indexer rate-limited (cooldown {}s remaining)",
                 remaining.as_secs()
-            ));
+            )),
+            None => Ok(()),
         }
+    }
+
+    /// GET the body, read up to `cap` bytes, in the indexer's turn
+    /// (`pacing`). Refuses while the indexer's 429 cooldown runs, stamps a
+    /// new one on a 429, and turns a non-200 into an error. `<error>`
+    /// bodies on a 200 are the parser's.
+    async fn fetch(&self, url: &str, cap: usize) -> Result<String, String> {
+        self.not_cooling_down()?;
+        let _turn = super::super::pacing::turn(self.id).await;
+        // A request ahead of this one may have earned a 429 meanwhile.
+        self.not_cooling_down()?;
         let resp = self
             .http
             .get(url)

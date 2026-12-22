@@ -19,11 +19,13 @@
 //! - Anime is category `5070`. Some indexers mis-tag it (`5999`), so a
 //!   release's categories are not trusted to say it is anime.
 //! - Rate limits come from Prowlarr/Jackett as `429 Retry-After`, per
-//!   indexer: see [`cooldown`].
+//!   indexer: see [`cooldown`]. Requests are paced per indexer so that one
+//!   is rarely earned: see [`pacing`].
 //! - Search with `t=tvsearch&cat=5070&q=<title>`. `season` / `ep` don't
 //!   fit: anime trackers put absolute episode numbers in titles.
 
 pub mod cooldown;
+pub mod pacing;
 pub mod torznab;
 
 use serde::{Deserialize, Serialize};
@@ -367,9 +369,9 @@ pub trait Indexer: Send + Sync {
     async fn caps(&self) -> Result<IndexerCaps, String>;
 
     /// Search for `query`. Impls must read `<error>` bodies on a 200,
-    /// honor 429 `Retry-After`, drop releases below the row's
-    /// `min_seeders`, and stamp each [`Release`] with the indexer's id,
-    /// priority and name.
+    /// honor 429 `Retry-After`, wait for their [`pacing::turn`], drop
+    /// releases below the row's `min_seeders`, and stamp each [`Release`]
+    /// with the indexer's id, priority and name.
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String>;
 }
 
@@ -551,7 +553,8 @@ pub fn search_failures_since(since: Instant, indexers: &[Arc<dyn Indexer>]) -> V
         .collect()
 }
 
-/// Search every indexer concurrently, each under its own timeout.
+/// Search every indexer concurrently, each under its own timeout and
+/// [`pacing`].
 /// Failures come back per indexer and are recorded for
 /// [`search_failures_since`].
 pub async fn fan_out_search(
