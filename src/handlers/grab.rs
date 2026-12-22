@@ -1241,6 +1241,21 @@ pub async fn grab_confirm(
         }
     };
 
+    // The picked files are the grab's own now. Not for an abandoned picker
+    // (`grab_sweep`): it opens with every file ticked, another film's too.
+    if joins
+        && let Some(id) = new_grab_id
+        && let Err(e) = crate::models::grabbed_torrents::add_own_files(&state.db, id, &wanted).await
+    {
+        logger::warn(
+            &state.db,
+            LogCategory::Grab,
+            "The picked files were not added to the grab, so they may not be imported",
+            &format!("{release_title}: {e}"),
+        )
+        .await;
+    }
+
     // Unblock: needs a new grab id for the `replaced` rows to point at.
     // Scoped to this series: another series' misgrab row for the hash
     // keeps blocking it there.

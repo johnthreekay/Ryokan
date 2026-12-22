@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{cache_detail, done_file, grab_state, landed, seeding};
 use super::run_once::{ImportFixture, install_pool, seed_import_fixture};
-use crate::models::{grabbed_torrents, metadata_cache};
+use crate::models::{grabbed_torrents, metadata_cache, pending_grabs};
 use crate::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
 };
@@ -160,4 +160,103 @@ async fn a_pass_narrows_with_post_processing_off() {
 
     assert_eq!(wanted(&client), [false, true, true]);
     assert!(!grabbed_torrents::is_narrowing_owed(&fx.db, fx.grab_id).await);
+}
+
+/// The client still has the first arc wanted, for the grab before this
+/// one. Its episode 1 is no episode of the second arc.
+#[tokio::test]
+async fn another_grabs_file_in_the_same_download_is_not_imported() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, _client) = owed_pack("sharedpack").await;
+    grabbed_torrents::set_narrowing_owed(&fx.db, fx.grab_id, false)
+        .await
+        .unwrap();
+    grabbed_torrents::set_own_files(&fx.db, fx.grab_id, Some(&[1, 2]))
+        .await
+        .unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let season = fx.media_root.path().join("Show Title").join("Season 01");
+    let bodies: Vec<String> = landed(&fx)
+        .iter()
+        .map(|name| std::fs::read_to_string(season.join(name)).unwrap())
+        .collect();
+    assert_eq!(bodies, FILES[1..], "the second arc only");
+}
+
+/// The file picker opened again on the series' own download, whose grab
+/// recorded its own files. What the person confirms is imported with it.
+/// What an abandoned picker had ticked is not: it opens with every file
+/// ticked, the other arc's too.
+#[tokio::test]
+async fn only_a_confirmed_pick_joins_the_grabs_own_files() {
+    const HASH: &str = "807a6cfa00112233445566778899aabbccddee01";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (all, own) = (&[0, 1, 2][..], &[1, 2][..]);
+    for (confirmed, ticked, lands) in [(true, own, &FILES[1..]), (false, all, &FILES[1..2])] {
+        let (fx, _client) = owed_pack(HASH).await;
+        grabbed_torrents::set_narrowing_owed(&fx.db, fx.grab_id, false)
+            .await
+            .unwrap();
+        grabbed_torrents::set_own_files(&fx.db, fx.grab_id, Some(&[1]))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE grabbed_torrents SET episode_numbers = '[1]' WHERE id = ?")
+            .bind(fx.grab_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        let release = serde_json::json!({"title": "Show Title Collection", "is_batch": true});
+        pending_grabs::create(
+            &fx.db,
+            "preview",
+            HASH,
+            "transmission",
+            None,
+            Some(fx.series_id),
+            &release.to_string(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let list = FILES.map(|name| serde_json::json!({"name": name, "size": 1}));
+        let list = serde_json::Value::from(list.to_vec()).to_string();
+        pending_grabs::set_file_list(&fx.db, "preview", &list)
+            .await
+            .unwrap();
+
+        if confirmed {
+            let form = serde_json::json!({"preview_id": "preview", "wanted_indices": ticked});
+            let _ = crate::handlers::grab::grab_confirm(
+                axum::extract::State(fx.state.clone()),
+                axum::Json(serde_json::from_value(form).unwrap()),
+            )
+            .await
+            .unwrap();
+        } else {
+            let ticked = serde_json::to_string(ticked).unwrap();
+            pending_grabs::set_wanted_indices(&fx.db, "preview", &ticked)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE pending_grabs SET heartbeat_at = 0")
+                .execute(&fx.db)
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::services::grab_sweep::sweep_once(&fx.state).await,
+                Ok(1)
+            );
+        }
+        post_processing::run_once(&fx.state).await;
+
+        let season = fx.media_root.path().join("Show Title").join("Season 01");
+        let bodies: Vec<String> = landed(&fx)
+            .iter()
+            .map(|name| std::fs::read_to_string(season.join(name)).unwrap())
+            .collect();
+        assert_eq!(bodies, lands, "confirmed: {confirmed}");
+    }
 }

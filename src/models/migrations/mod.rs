@@ -2776,6 +2776,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The files of the download that are this grab's, as a JSON list of the
+    // client's indices, when an earlier grab of the torrent took others
+    // (`services::grab_narrowing`). NULL: every wanted file.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN own_files TEXT")
+        .execute(db)
+        .await
+        .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.

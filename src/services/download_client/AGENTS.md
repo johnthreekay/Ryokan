@@ -31,11 +31,11 @@ Resolution helpers on `AppState`:
 
 ## `services::download_client::rebuild_clients_cache`
 
-Call this from any handler that mutates the `download_clients` table (Settings → Connections add/edit/delete) so the pool sees the change. Reads all rows, builds an `Arc<dyn DownloadClient>` for each enabled row via the per-kind dispatcher, captures per-protocol defaults, and atomic-swaps the `Arc<DownloadClientPool>`.
+Call this from any handler that mutates the `download_clients` table (Settings → Connections add/edit/delete) so the pool sees the change. It builds a client for each enabled row and swaps the whole pool.
 
-**One rebuild at a time, from the table read to the swap** (a `REBUILD_ORDER` mutex inside the function; the Custom Format, indexer and notification-provider rebuilds have their own). Two saves a moment apart each rebuilt on their own, and the earlier save's rebuild, which had read the table before the later save committed, could swap in last: Settings showed the later save and every grab used the earlier one until the next save or a restart.
+**One rebuild at a time, from the table read to the swap** (a `REBUILD_ORDER` mutex inside the function; the Custom Format, indexer and notification-provider rebuilds have their own). Without it the earlier of two saves could swap in last, and every grab used its settings while the page showed the later ones.
 
-`download_clients::update` answers `RowNotFound` for a row that is gone and changes nothing (it used to clear the protocol's other defaults first), and `delete` / `set_default` start with `BEGIN IMMEDIATE`: both read before they write, and a deferred transaction that has read is refused the write lock at once in WAL mode ("database is locked") when another connection wrote meanwhile.
+`download_clients::update` answers `RowNotFound` for a row that is gone and changes nothing, and `delete` / `set_default` start with `BEGIN IMMEDIATE`: both read before they write, and a deferred transaction that has read is refused the write lock at once in WAL mode ("database is locked") when another connection wrote meanwhile.
 
 **"Download client unreachable" has three senders**, all through `notifications::emit_download_client_unreachable` (once an hour for each client): the Settings card's status probe, the probe at startup (`prewarm_dc_status_cache`, whose answer the card then shows from its cache for ten minutes), and `post_processing::run_once` when it cannot list a client that holds pending grabs. **None is sent in the first 90 seconds after a start** (`notifications::DC_UNREACHABLE_STARTUP_GRACE_SECS`, against `AppState.start_time`, checked inside the function so it holds for every sender, and leaving no dedup stamp): Ryokan and its client usually start together. A client still down when that is over is reported by whoever asks next: the startup probe asks the failed ones once more right then and stores that answer, and post-processing asks at its next pass.
 
@@ -61,7 +61,7 @@ Ryokan and the client don't always see the same filesystem (Docker volumes on di
 
 Post-processing maps a client's paths through `post_processing::client_paths` (`resolve`, then `ClientPathMap::apply`), which works out the client's side of the folder per item so a torrent saved in a subfolder of it keeps the subfolder: **`src/services/post_processing/AGENTS.md`** ("The Download path"). A path outside the client's download folder comes back unchanged, never silently rewritten, which would mask a wrong setting as a later "file not found".
 
-`translate_client_path(path, client_save_path, local_download_path)` is the older, plain prefix swap and `per_client_download_path(&config)` reads `config.<client>_download_path`, the field of the single client slot from before rows. Their one caller left is the episode delete's inode-match fallback (`handlers::library::episodes`). Passing an item's own save path as the prefix, as post-processing used to, drops whatever lies between the download folder and the item.
+`translate_client_path` is the older, plain prefix swap and `per_client_download_path(&config)` reads the single client slot from before rows. Their one caller left is the episode delete's inode-match fallback (`handlers::library::episodes`). An item's own save path as the prefix drops whatever lies between the download folder and the item.
 
 Do not reintroduce a single shared global remote-path mapping.
 
@@ -73,11 +73,13 @@ There are two ways to add a torrent and pick a subset of files. Don't conflate t
 
 **A list that has not come in time is `SelectiveOutcome::AwaitingFiles`, not the whole pack**, whose other films or seasons nobody grabbed. Grab paths add through `services::grab_narrowing::add`: it puts `narrowing_owed` on the grab's row, narrows and starts the download once the list is in (a task for 3 minutes, then every post-processing pass) and no import takes it before that. The grab is not refused instead, because a slow magnet of one episode comes this way too. Only qBittorrent holds the torrent meanwhile (quirks below); elsewhere all its files download until then.
 
+**A torrent an earlier grab took other files of keeps those wanted**, so the later grab records its own (`grabbed_torrents.own_files`), and its import reads no other. `add` asks the client what is wanted, never the grab rows: a torrent outlives its row. Files confirmed in the picker join `own_files`, an abandoned picker's don't (it opens with every file ticked).
+
 **2. Interactive (preview→confirm): `add_torrent_paused` + `get_files` + `set_file_wanted` + `resume`.** Used by the grab picker (`handlers/grab.rs`). Preview adds the torrent paused, `get_files` lists what's inside, the user picks via the modal UI, confirm calls `set_file_wanted` then `resume`. Reads through `models::pending_grabs` (the preview persists rows there until confirmed/cancelled). The grab-sweep task GC's previews after `HEARTBEAT_TTL_SECS + SWEEP_INTERVAL ≈ 2 min` of inactivity. `pending_grabs::reserve` stamps the heartbeat before the paused add and `finish_add` stamps it again when the add answers, since rTorrent's add can wait 60 s for metadata; a row a cancel or the sweep dropped mid-add makes the preview take its torrent back (unless another preview holds the hash) and answer 504. That needs the add to outlive its page: `grab_preview` and the handlers that grab a picked release run in a task of their own (`handlers::grab::outlive_request`), since axum drops a handler with its request. **A torrent with no label that was there before the preview gets none on rTorrent**, since Cancel puts nothing back. Confirm and the walkaway commit call `take_over`, last, before the grab is recorded. SAB has a private `add_torrent_paused_returning_id` so the impl can capture the `nzo_id` from the paused-add path.
 
 **Neither flow narrows a download that is a grab's already.** Both change which files of a torrent are wanted, so their callers ask whose the release is first (`grabbed_torrents::pending_series_for_hash`): another series' download is refused before the client hears of it, and the series' own is added plainly, or in the picker only added to. The rule and its callers: **`src/handlers/library/AGENTS.md`** ("Removing a series", the second-grab line).
 
-Distinct from `services::auto_expand` (sibling-series detection inside a batch pack — different problem, different code path).
+Not to be confused with `services::auto_expand`, which finds sibling series inside a pack.
 
 ## `Warning` vs `Errored` (the client's failure report)
 

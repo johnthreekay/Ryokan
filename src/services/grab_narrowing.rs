@@ -12,6 +12,11 @@
 //! that task did not get to (a restart, a list that took minutes). Until
 //! then qBittorrent holds the torrent stopped at its file list, and no
 //! import takes it on any client.
+//!
+//! A trilogy is one torrent for three grabs. The client still has the first
+//! film wanted when the second is grabbed, so the second grab records which
+//! files are its own (`grabbed_torrents.own_files`), and its import leaves
+//! the others alone.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,6 +53,8 @@ pub struct Added {
     /// The client's id for it, which goes on the grab's row.
     pub hash: String,
     pub narrowing: Narrowing,
+    /// The files kept, when the client already had others wanted.
+    own_files: Option<Vec<usize>>,
 }
 
 /// Send a release to its client, narrowed to the files of `narrow_to`
@@ -71,6 +78,11 @@ pub async fn add(
         if let Some(id) = ahead.id() {
             let _ = grabbed_torrents::set_narrowing_owed(db, id, true).await;
         }
+        // What an earlier grab left wanted, read before this one's files
+        // join it. Asked of the client alone: a torrent outlives its grab's
+        // row (an upgrade that kept it seeding, its series removed). One the
+        // client doesn't know is an error or an empty list.
+        let before = client.get_files(info_hash).await.unwrap_or_default();
         let mut pick = |files: &[String]| auto_search::pick_wanted_file_indices(files, detail);
         let narrowing = match client
             .add_torrent_with_file_filter(url, info_hash, &mut pick)
@@ -105,16 +117,45 @@ pub async fn add(
                 return Ok(Added { hash, narrowing });
             }
         };
+        let own_files = match &narrowing {
+            Narrowing::Kept(kept) => own_among_others(&before, kept),
+            _ => None,
+        };
         return Ok(Added {
             hash: info_hash.to_string(),
             narrowing,
+            own_files,
         });
     }
     let (_, hash) = client.add_torrent_returning_id(url, info_hash).await?;
     Ok(Added {
         hash,
         narrowing: Narrowing::NotAsked,
+        own_files: None,
     })
+}
+
+fn is_video(file: &DownloadFile) -> bool {
+    auto_search::is_media_filename(&file.name)
+}
+
+/// A skipped video means the download was narrowed before (by an earlier
+/// grab, or by hand in the client). Other files and samples don't, since
+/// qBittorrent skips the names it is set to exclude by itself.
+fn narrowed_before(files: &[DownloadFile]) -> bool {
+    files
+        .iter()
+        .any(|f| !f.wanted && is_video(f) && !post_processing::is_sample_file(&f.name))
+}
+
+/// `kept`, when the client had this narrowed download's other videos
+/// wanted already: those are an earlier grab's.
+fn own_among_others(before: &[DownloadFile], kept: &[usize]) -> Option<Vec<usize>> {
+    let others = before
+        .iter()
+        .enumerate()
+        .any(|(i, file)| file.wanted && is_video(file) && !kept.contains(&i));
+    (narrowed_before(before) && others).then(|| kept.to_vec())
 }
 
 impl Added {
@@ -142,10 +183,10 @@ impl Added {
         }
     }
 
-    /// Call once the grab is recorded: its row says whether the narrowing
-    /// is still owed, and if so a task waits for the file list. `grab_id`
-    /// is `None` for a grab with no row (a series outside the library),
-    /// which only that task narrows.
+    /// Call once the grab is recorded: its row says which files are its own
+    /// and whether the narrowing is still owed, and if so a task waits for
+    /// the file list. `grab_id` is `None` for a grab with no row (a series
+    /// outside the library), which only that task narrows.
     pub async fn recorded(
         &self,
         db: &SqlitePool,
@@ -156,6 +197,9 @@ impl Added {
     ) {
         let owed = self.narrowing == Narrowing::Owed;
         if let Some(id) = grab_id {
+            if self.own_files.is_some() {
+                let _ = grabbed_torrents::set_own_files(db, id, self.own_files.as_deref()).await;
+            }
             let _ = if self.kept().is_some() {
                 grabbed_torrents::set_narrowed(db, id).await
             } else {
@@ -255,6 +299,10 @@ async fn finish(
     match narrow_and_start(client, hash, files, detail).await {
         Ok(kept) => {
             if let Some(id) = grab_id {
+                let own = kept.as_deref().and_then(|k| own_among_others(files, k));
+                if own.is_some() {
+                    let _ = grabbed_torrents::set_own_files(db, id, own.as_deref()).await;
+                }
                 let _ = if kept.is_some() {
                     grabbed_torrents::set_narrowed(db, id).await
                 } else {
@@ -299,7 +347,6 @@ async fn narrow_and_start(
     files: &[DownloadFile],
     detail: Option<&AnimeDetail>,
 ) -> Result<Option<Vec<usize>>, String> {
-    let is_video = |file: &DownloadFile| auto_search::is_media_filename(&file.name);
     let kept = match detail {
         Some(detail) => {
             let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
@@ -311,13 +358,8 @@ async fn narrow_and_start(
         None => return Err("the series' metadata is not cached".to_string()),
     };
     if let Some(kept) = &kept {
-        // A skipped video means the download was narrowed before (by an
-        // earlier grab, or by hand in the client): only add to it. Other
-        // files and samples don't, since qBittorrent skips the names it is
-        // set to exclude by itself.
-        let narrowed_before = files
-            .iter()
-            .any(|f| !f.wanted && is_video(f) && !post_processing::is_sample_file(&f.name));
+        // Only add to a download that was narrowed before.
+        let narrowed_before = narrowed_before(files);
         let ids: Vec<usize> = if narrowed_before {
             kept.iter().copied().filter(|&i| !files[i].wanted).collect()
         } else {

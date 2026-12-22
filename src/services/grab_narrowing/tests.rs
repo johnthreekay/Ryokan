@@ -30,6 +30,8 @@ enum Add {
     Fails,
     BadLink,
     NeverAnswers,
+    /// Narrows at once, as with a list that is in.
+    Narrows,
 }
 
 struct PackClient {
@@ -89,10 +91,20 @@ impl DownloadClient for PackClient {
         &self,
         _url: &str,
         _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
         self.called("narrowing add".into());
         match self.add {
+            Add::Narrows => {
+                let mut files = self.files.lock().unwrap();
+                let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+                let kept = pick(&names).expect("a file to keep");
+                let first = files.iter().all(|f| f.wanted);
+                for (i, file) in files.iter_mut().enumerate() {
+                    file.wanted = kept.contains(&i) || !first && file.wanted;
+                }
+                Ok(SelectiveOutcome::Filtered(kept))
+            }
             Add::NoListYet => Ok(SelectiveOutcome::AwaitingFiles),
             Add::Fails => Err("connection reset".into()),
             Add::BadLink => Err(download_client::link_error("it answered with status 404")),
@@ -547,4 +559,151 @@ async fn a_download_held_as_a_misgrab_is_not_started() {
     verify("whitelisted").await;
     settle_owed(&state).await;
     assert_eq!(client.calls(), ["skip [0, 2]", "start"]);
+}
+
+fn part_three() -> AnimeDetail {
+    AnimeDetail {
+        id: 21400,
+        title_romaji: "Kizumonogatari III: Reiketsu-hen".to_string(),
+        title_english: "Kizumonogatari Part 3: Reiketsu".to_string(),
+        ..part_two()
+    }
+}
+
+/// What became of Part 2's grab since it took its film of the pack.
+#[derive(Clone, Copy, Debug)]
+enum FirstGrab {
+    Is(&'static str),
+    WentWithItsSeries,
+}
+
+/// Part 3 in the library beside Part 2, or after it.
+async fn with_part_three(state: &AppState, part_two: i64, first: FirstGrab) -> i64 {
+    let id = grabbed_torrents::record_grab(&state.db, HASH, PACK, part_two, &[1], true)
+        .await
+        .unwrap()
+        .unwrap();
+    match first {
+        FirstGrab::Is(now) => {
+            sqlx::query("UPDATE grabbed_torrents SET state = ? WHERE id = ?")
+                .bind(now)
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+        FirstGrab::WentWithItsSeries => {
+            series::remove(&state.db, part_two).await.unwrap();
+        }
+    }
+    let series = seed_series(&state.db, 21400, "Kizumonogatari Part 3: Reiketsu").await;
+    metadata_cache::upsert(&state.db, series, 21400, None, &part_three())
+        .await
+        .unwrap();
+    series
+}
+
+/// The client has the second film wanted for the grab before, whose row
+/// can be over while the torrent stays. The third's grab says which file
+/// is its own, with the file list there and not.
+#[tokio::test]
+async fn the_next_film_of_a_pack_knows_its_own_file() {
+    let firsts = [
+        FirstGrab::Is("imported"),
+        FirstGrab::Is("replaced"),
+        FirstGrab::WentWithItsSeries,
+    ];
+    for first in firsts {
+        for answers in [Add::Narrows, Add::NoListYet] {
+            the_third_film_knows_its_file(first, answers).await;
+        }
+    }
+}
+
+async fn the_third_film_knows_its_file(first: FirstGrab, answers: Add) {
+    let at_once = matches!(answers, Add::Narrows);
+    let case = format!("first grab: {first:?}, list at once: {at_once}");
+    let mut files = films();
+    files[0].wanted = false;
+    files[2].wanted = false;
+    let client = PackClient::new(answers, files);
+    let (state, part_two) = library(&client, true).await;
+    let part_three_id = with_part_three(&state, part_two, first).await;
+    let ahead = row_ahead(&state.db, part_three_id).await;
+    let detail = part_three();
+    let shared: Arc<dyn DownloadClient> = client.clone();
+
+    let added = add(
+        &state.db,
+        &*client,
+        &ahead,
+        "https://nyaa.example/download/1.torrent",
+        HASH,
+        PACK,
+        Some(&detail),
+    )
+    .await
+    .unwrap();
+    let grab = ahead
+        .sent(&added.hash, PACK, part_three_id, &[1], true)
+        .await
+        .unwrap();
+    added
+        .recorded(&state.db, &shared, grab, PACK, &detail)
+        .await;
+    settle_owed(&state).await;
+
+    let grab = grab.expect("a grab row");
+    assert_eq!(
+        grabbed_torrents::own_files(&state.db, grab).await,
+        Some(vec![2]),
+        "{case}"
+    );
+    let wanted: Vec<bool> = client
+        .files
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|f| f.wanted)
+        .collect();
+    assert_eq!(
+        wanted,
+        [false, true, true],
+        "the second film stays chosen ({case})"
+    );
+
+    // The release grabbed afresh starts with every file.
+    sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE id = ?")
+        .bind(grab)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let again = grabbed_torrents::record_grab(&state.db, HASH, PACK, part_three_id, &[1], true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grabbed_torrents::own_files(&state.db, again).await, None);
+}
+
+/// The only grab of a download records nothing: a file the person adds to
+/// it in the client is imported as before.
+#[tokio::test]
+async fn the_first_film_of_a_pack_records_no_file() {
+    let client = PackClient::new(Add::Narrows, films());
+    let (state, series_id) = library(&client, true).await;
+    let ahead = row_ahead(&state.db, series_id).await;
+    let added = add_pack(&state.db, &client, &ahead).await.unwrap();
+    assert_eq!(added.kept(), Some(&[1][..]));
+    let grab = ahead
+        .sent(&added.hash, PACK, series_id, &[1], true)
+        .await
+        .unwrap();
+    let shared: Arc<dyn DownloadClient> = client.clone();
+    added
+        .recorded(&state.db, &shared, grab, PACK, &part_two())
+        .await;
+    assert_eq!(
+        grabbed_torrents::own_files(&state.db, grab.unwrap()).await,
+        None
+    );
 }

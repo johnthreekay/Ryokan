@@ -112,6 +112,7 @@ pub async fn record_grab(
              routed_files_only = 0,
              narrowing_owed = 0,
              files_picked = 0,
+             own_files = NULL,
              grabbed_at = CURRENT_TIMESTAMP,
              verified_at = CASE WHEN verification = 'whitelisted' AND series_id = ?1
                                 THEN verified_at END,
@@ -1440,6 +1441,52 @@ pub async fn import_only_routed_files(db: &SqlitePool, grab_id: i64) -> Result<(
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Record the only files of the download that are this grab's (the
+/// client's indices), for a torrent an earlier grab took other files of.
+/// `None`: every wanted file is.
+pub async fn set_own_files(
+    db: &SqlitePool,
+    grab_id: i64,
+    own_files: Option<&[usize]>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET own_files = ? WHERE id = ?")
+        .bind(own_files.and_then(|ids| serde_json::to_string(ids).ok()))
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The files [`set_own_files`] recorded. `None` on a failed read.
+pub async fn own_files(db: &SqlitePool, grab_id: i64) -> Option<Vec<usize>> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT own_files FROM grabbed_torrents WHERE id = ?")
+            .bind(grab_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+    serde_json::from_str(&stored?).ok()
+}
+
+/// Add files a person picked to the ones [`set_own_files`] recorded, or the
+/// import would leave them in a download it then calls finished. A grab
+/// that recorded none takes every wanted file as it is.
+pub async fn add_own_files(
+    db: &SqlitePool,
+    grab_id: i64,
+    picked: &[usize],
+) -> Result<(), sqlx::Error> {
+    let Some(mut own) = own_files(db, grab_id).await else {
+        return Ok(());
+    };
+    own.extend_from_slice(picked);
+    own.sort_unstable();
+    own.dedup();
+    set_own_files(db, grab_id, Some(&own)).await
 }
 
 /// Whether the grab imports only the files its routes name

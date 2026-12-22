@@ -2389,6 +2389,13 @@ async fn import_torrent(
             .await
             .map_err(|e| ImportError::NoAnswer(format!("get torrent files: {}", e)))?
     };
+    // Another film of the trilogy, wanted in the client by the grab before
+    // this one, is not this series'.
+    if let Some(own) = grabbed_torrents::own_files(&state.db, grab.id).await {
+        for (file_idx, file) in files.iter_mut().enumerate() {
+            file.wanted &= own.contains(&file_idx);
+        }
+    }
     // Wanted videos this pass settled: landed, failed, or not the
     // import's to file (a sample, a superseded version, an extra, a
     // stranger). After the loop, every other wanted video is left behind,
