@@ -185,7 +185,14 @@ You can't remove the Nyaa card, but you can click it to:
 
 ### autobrr webhook
 
-[autobrr](https://autobrr.com) can push new releases from tracker announce channels to Ryokan at `/api/webhook/autobrr`. The webhook has its own API key, shown under **Settings → Indexers**.
+[autobrr](https://autobrr.com) can push new releases from tracker announce channels to Ryokan. The webhook has its own API key. Without one it's off.
+
+1. Under **Settings → Indexers**, generate the API key.
+2. In autobrr, add a **Webhook** action to your filter.
+3. In its **Endpoint** field, enter the address autobrr reaches Ryokan at, followed by the **Webhook URL** from Ryokan. It looks like `http://ryokan:8978/api/webhook/autobrr?apikey=<your key>`. The key has to be in the address, because autobrr's Webhook action can't send it as a header.
+4. Paste the **autobrr webhook body template** from Ryokan into the action's **Payload** field.
+
+If you generate a new key later, change the address in autobrr too.
 
 Name the indexer in Ryokan the same as autobrr's identifier for it, such as `animebytes`, so a push uses its download client and seed rules. A push from `nyaa` uses the Nyaa card's client.
 

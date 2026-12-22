@@ -1,6 +1,6 @@
 //! Fetching what a release's link holds, and reading a torrent's v1
 //! info-hash from a magnet link or a `.torrent` file, for grabs that
-//! arrive without one (an autobrr push with no `{{.InfoHash}}`). Without a
+//! arrive without one (an autobrr push with no `{{ .TorrentHash }}`). Without a
 //! hash the grab can only be found in the client by name, which a
 //! single-file torrent named after its file never matches, so
 //! post-processing would mark it removed mid-download.

@@ -23,9 +23,11 @@
 //! shown on Settings → Indexers. `filter` is logged, not acted on.
 //!
 //! Authentication:
-//! `X-Api-Key` header or `?apikey=` query param, compared in constant
-//! time with `config.autobrr_api_key`. Missing or wrong: 401. No key
-//! configured: 503 ("autobrr webhook is disabled").
+//! `X-Api-Key` header or `?apikey=` query param (autobrr's Webhook action
+//! sends no headers of its own, so the address on the settings page holds
+//! the key), compared in constant time with `config.autobrr_api_key`.
+//! Missing or wrong: 401. No key configured: 503 ("autobrr webhook is
+//! disabled").
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};

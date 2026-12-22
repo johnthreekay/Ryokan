@@ -1187,6 +1187,193 @@ async fn a_push_under_the_franchise_name_goes_to_the_sequel_its_number_maps_into
     assert_eq!(adds(&count), 1);
 }
 
+// ── What Settings tells the user to paste into autobrr ──
+
+/// The fields of autobrr's `domain.Macro` (v1.93.0), which its action
+/// templates are filled in from. Go stops at a name that is not here.
+const AUTOBRR_MACROS: &[&str] = &[
+    "Artists",
+    "Audio",
+    "AudioChannels",
+    "AudioFormat",
+    "Bitrate",
+    "Bonus",
+    "Categories",
+    "Category",
+    "Codec",
+    "Container",
+    "Cookie",
+    "CurrentDay",
+    "CurrentHour",
+    "CurrentMinute",
+    "CurrentMonth",
+    "CurrentSecond",
+    "CurrentYear",
+    "CurrentTimeUnixMS",
+    "CurrentUnixTimeMS",
+    "Description",
+    "DownloadUrl",
+    "Episode",
+    "FilterID",
+    "FilterName",
+    "Freeleech",
+    "FreeleechPercent",
+    "Group",
+    "GroupID",
+    "HDR",
+    "HasCue",
+    "HasLog",
+    "Implementation",
+    "Indexer",
+    "IndexerIdentifier",
+    "IndexerIdentifierExternal",
+    "IndexerName",
+    "InfoUrl",
+    "IsDuplicate",
+    "Language",
+    "Leechers",
+    "LogScore",
+    "MagnetURI",
+    "MetaIMDB",
+    "MetaTMDB",
+    "MetaTVDB",
+    "MetaIGDB",
+    "Origin",
+    "Other",
+    "PreTime",
+    "Protocol",
+    "Proper",
+    "Region",
+    "ReleaseTags",
+    "Repack",
+    "Resolution",
+    "Season",
+    "Seeders",
+    "Size",
+    "SizeString",
+    "SkipDuplicateProfileID",
+    "SkipDuplicateProfileName",
+    "Source",
+    "Tags",
+    "Title",
+    "TorrentDataRawBytes",
+    "TorrentHash",
+    "TorrentID",
+    "TorrentName",
+    "TorrentPathName",
+    "TorrentUrl",
+    "TorrentTmpFile",
+    "Type",
+    "Uploader",
+    "RecordLabel",
+    "RawVars",
+    "Website",
+    "Year",
+    "Month",
+    "Day",
+];
+
+/// The Indexers page's webhook address and body template, as a browser
+/// shows them.
+async fn shown_setup(state: &crate::AppState) -> (String, String) {
+    use axum::extract::{Query, State};
+    let page = crate::handlers::settings::settings_page(
+        State(state.clone()),
+        axum_htmx::HxRequest(false),
+        axum::http::HeaderMap::new(),
+        Query::try_from_uri(&"/settings?tab=indexers".parse().unwrap()).unwrap(),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(page.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = String::from_utf8(bytes.to_vec()).unwrap();
+    let between = |from: &str, start: &str, end: &str| {
+        let rest = html.split_once(from).expect(from).1;
+        let rest = rest.split_once(start).expect(start).1;
+        rest.split_once(end).expect(end).0.to_string()
+    };
+    (
+        between("id=\"autobrr_webhook_url\"", "value=\"", "\""),
+        between("autobrr webhook body template", "code-block\">", "</pre>"),
+    )
+}
+
+/// `template` filled in as autobrr does it: `{{ .Name }}` as it is,
+/// `{{ toJson .Name }}` as a JSON value.
+fn fill_in(template: &str, value: impl Fn(&str) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once("{{") {
+        let (action, after) = after.split_once("}}").expect("an open macro");
+        let action = action.trim();
+        let (json, name) = match action.strip_prefix("toJson ") {
+            Some(name) => (true, name),
+            None => (false, action),
+        };
+        let name = name.strip_prefix('.').expect("a field");
+        assert!(AUTOBRR_MACROS.contains(&name), "autobrr has no .{name}");
+        out.push_str(before);
+        out.push_str(&if json {
+            serde_json::to_string(&value(name)).unwrap()
+        } else {
+            value(name)
+        });
+        rest = after;
+    }
+    out + rest
+}
+
+#[tokio::test]
+async fn the_setup_settings_shows_works_in_autobrr() {
+    let (state, _, count) = pushed_app("Test Show", "Test Show", 12, "RELEASING").await;
+    let (address, template) = shown_setup(&state).await;
+    // The hash is known only when autobrr read the torrent, and a tracker
+    // gives a magnet or a file. A name can hold a quote.
+    let body = fill_in(&template, |name| {
+        match name {
+            "TorrentName" => r#"[Group] Test Show - 05 "Part \ One" (1080p).mkv"#,
+            "TorrentHash" => "aabbccddeeff00112233445566778899aabbccdd",
+            "TorrentUrl" => "https://tracker.example/download/5.torrent?key=a&b=c",
+            "MagnetURI" => "",
+            "IndexerIdentifier" => "nyaa",
+            "FilterName" => r#"My "anime" filter"#,
+            "Size" => "1342496268",
+            other => panic!("no value for .{other}"),
+        }
+        .to_string()
+    });
+    let payload: crate::handlers::webhook::autobrr::AutobrrPayload =
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    assert_eq!(
+        payload.torrent_name,
+        r#"[Group] Test Show - 05 "Part \ One" (1080p).mkv"#
+    );
+    assert_eq!(payload.filter, r#"My "anime" filter"#);
+    assert_eq!(payload.size_bytes, 1_342_496_268);
+
+    // autobrr's Webhook action sends these two headers and no other.
+    let push = Request::builder()
+        .method("POST")
+        .uri(&address)
+        .header("content-type", "application/json")
+        .header("user-agent", "autobrr/v1.93.0 (linux/amd64)")
+        .body(Body::from(body))
+        .unwrap();
+    let answer = autobrr_webhook_router(state.clone())
+        .oneshot(push)
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK, "{address}");
+    assert_eq!(adds(&count), 1);
+}
+
+#[tokio::test]
+async fn the_address_settings_shows_holds_no_key_before_there_is_one() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    assert_eq!(shown_setup(&state).await.0, "/api/webhook/autobrr");
+}
+
 // ── The blocklist by title, and two pushes at once ──
 
 /// A push with no hash and a link nothing answers at, so it goes on

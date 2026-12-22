@@ -130,27 +130,35 @@
                 </button>
             </div>
         {% endcall %}
-        {% call ui::field("Webhook URL path", field_hint = "Put the address autobrr reaches Ryokan at in front, such as <code>http://ryokan:8978</code>.") %}
+        {% call ui::field("Webhook URL", field_hint = "Goes in the action's <em>Endpoint</em> field, with the address autobrr reaches Ryokan at in front, such as <code>http://ryokan:8978</code>. The API key is part of it, because autobrr's Webhook action can't send one as a header.") %}
             <div class="field-with-actions">
                 {# Path only: the host is whatever autobrr reaches Ryokan by,
                    and the browser's origin is often wrong for it (autobrr in
-                   Docker can't use localhost). #}
-                <input type="text" id="autobrr_webhook_url"
-                       value="/api/webhook/autobrr"
+                   Docker can't use localhost). Hidden like the key it holds. #}
+                <input type="{% if config.autobrr_api_key.is_empty() %}text{% else %}password{% endif %}" id="autobrr_webhook_url"
+                       value="/api/webhook/autobrr{% if !config.autobrr_api_key.is_empty() %}?apikey={{ config.autobrr_api_key|urlencode }}{% endif %}"
                        readonly style="font-family: var(--font-mono);">
+                {% if !config.autobrr_api_key.is_empty() %}
+                <button type="button" class="btn btn-secondary"
+                        onclick="toggleApiKeyVisibility('autobrr_webhook_url', this)">Show</button>
+                {% endif %}
                 <button type="button" class="btn btn-secondary"
                         onclick="copyApiKey('autobrr_webhook_url', this)">Copy</button>
             </div>
         {% endcall %}
-        {% call ui::field("autobrr webhook body template", field_hint = "Paste this into autobrr's Webhook action <em>Data (JSON)</em> field. Set Content-Type to <code>application/json</code> and add an <code>X-Api-Key</code> header with the API key above.") %}
+        {# The names are autobrr's macros (its `domain.Macro`, Go's
+           `text/template`): one it doesn't have fails the whole action.
+           `toJson` escapes a quote in a name and adds the quotes itself.
+           `.TorrentHash` is also what makes autobrr read the hash. #}
+        {% call ui::field("autobrr webhook body template", field_hint = "Paste this into the action's <em>Payload</em> field.") %}
             <pre class="code-block">{{ "{" }}
-  "torrent_name": "{{ "{{" }}.TorrentName{{ "}}" }}",
-  "info_hash": "{{ "{{" }}.InfoHash{{ "}}" }}",
-  "magnet_uri": "{{ "{{" }}.MagnetURI{{ "}}" }}",
-  "torrent_url": "{{ "{{" }}.DownloadURL{{ "}}" }}",
-  "indexer": "{{ "{{" }}.IndexerIdentifier{{ "}}" }}",
-  "filter": "{{ "{{" }}.FilterName{{ "}}" }}",
-  "size_bytes": {{ "{{" }}.Size{{ "}}" }}
+  "torrent_name": {{ "{{" }} toJson .TorrentName {{ "}}" }},
+  "info_hash": "{{ "{{" }} .TorrentHash {{ "}}" }}",
+  "magnet_uri": {{ "{{" }} toJson .MagnetURI {{ "}}" }},
+  "torrent_url": {{ "{{" }} toJson .TorrentUrl {{ "}}" }},
+  "indexer": {{ "{{" }} toJson .IndexerIdentifier {{ "}}" }},
+  "filter": {{ "{{" }} toJson .FilterName {{ "}}" }},
+  "size_bytes": {{ "{{" }} .Size {{ "}}" }}
 {{ "}" }}</pre>
         {% endcall %}
     </div>
