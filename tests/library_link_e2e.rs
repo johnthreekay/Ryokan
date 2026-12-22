@@ -7,8 +7,9 @@
 use std::sync::LazyLock;
 
 use ryokan::models::{config, metadata_cache, series};
-use ryokan::services::anilist::{self, AnimeDetail, RelatedEntry};
+use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
 use ryokan::services::library_link::{LibraryLinkOutcome, resolve_or_add_series_for_grab};
+use ryokan::services::{anibridge, anilist};
 use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -944,5 +945,376 @@ async fn a_mal_hit_shared_by_two_library_series_links_neither() {
     match outcome {
         LibraryLinkOutcome::LinkedByAnilist { series, .. } => assert_eq!(series.id, only),
         other => panic!("expected LinkedByAnilist, got {other:?}"),
+    }
+}
+
+/// Mounts AniList's answers for a show: `hits`, its entries as
+/// `(id, title, episodes)`, for a search naming `name` to the letter, and
+/// each entry's detail. A provider the fallbacks would ask is unreachable.
+async fn mount_show(mock: &MockServer, name: &str, hits: &[(i64, &str, i32)]) {
+    unsafe {
+        std::env::set_var("JIKAN_API_BASE", "http://127.0.0.1:9");
+        std::env::set_var("RYOKAN_KITSU_API_BASE", "http://127.0.0.1:9");
+    }
+    let mut found = search_response_for(0, "", "", "");
+    found["data"]["Page"]["media"] = hits
+        .iter()
+        .map(|&(id, title, episodes)| {
+            let one = search_response_for(id, title, title, "");
+            let mut entry = one["data"]["Page"]["media"][0].clone();
+            entry["episodes"] = json!(episodes);
+            entry
+        })
+        .collect();
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("SEARCH_MATCH"))
+        .and(body_string_contains(format!("\"{name}\"")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(found))
+        .mount(mock)
+        .await;
+    for &(id, title, episodes) in hits {
+        mount_detail(mock, id, title, episodes).await;
+    }
+}
+
+async fn mount_detail(mock: &MockServer, id: i64, title: &str, episodes: i32) {
+    let mut detail = detail_response(id, title);
+    detail["data"]["Media"]["episodes"] = json!(episodes);
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(id:"))
+        .and(body_string_contains(id.to_string()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(mock)
+        .await;
+}
+
+async fn series_ids(db: &sqlx::SqlitePool) -> Vec<i64> {
+    sqlx::query_scalar("SELECT anilist_id FROM series ORDER BY anilist_id")
+        .fetch_all(db)
+        .await
+        .unwrap()
+}
+
+const SPY_S03E13: &str = "[ToonsHub] SPY x FAMILY S03E13 1080p CR WEB-DL DUAL AAC2.0 H.264 (SPY×FAMILY, Dual-Audio, Multi-Subs)";
+
+/// AniList answers a show's name with its first season, and a tag says a
+/// later one.
+#[tokio::test]
+async fn a_later_seasons_tag_adds_and_links_that_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (140960, 405920, 1, 1, 12),
+        (142838, 405920, 1, 13, 25),
+        (158927, 405920, 2, 1, 12),
+        (177937, 405920, 3, 1, 13),
+    ])
+    .await;
+    mount_show(
+        &mock,
+        "SPY x FAMILY",
+        &[
+            (140960, "SPY x FAMILY", 12),
+            (142838, "SPY x FAMILY Cour 2", 13),
+            (158927, "SPY x FAMILY Season 2", 12),
+            (177937, "SPY x FAMILY Season 3", 13),
+        ],
+    )
+    .await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    match resolve_or_add_series_for_grab(&state, SPY_S03E13, false).await {
+        LibraryLinkOutcome::AutoAdded {
+            series,
+            episode_numbers,
+            ..
+        } => {
+            assert_eq!(series.anilist_id, 177937);
+            assert_eq!(episode_numbers, vec![13]);
+        }
+        other => panic!("expected the third season to be added, got {other:?}"),
+    }
+    assert_eq!(series_ids(&db).await, vec![177937]);
+
+    // The first season in the library, under its own name or one the
+    // release's is not matched to.
+    for title in ["SPY x FAMILY", "ZZZZZZZZZZZZZZZZ"] {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        seed_series(&db, 140960, title).await;
+        match resolve_or_add_series_for_grab(&state, SPY_S03E13, false).await {
+            LibraryLinkOutcome::AutoAdded { series, .. } => assert_eq!(series.anilist_id, 177937),
+            other => panic!("{title}: {other:?}"),
+        }
+    }
+
+    // The third one is linked by its id.
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    seed_series(&db, 177937, "ZZZZZZZZZZZZZZZZ").await;
+    match resolve_or_add_series_for_grab(&state, SPY_S03E13, false).await {
+        LibraryLinkOutcome::LinkedByAnilist { series, .. } => {
+            assert_eq!(series.anilist_id, 177937);
+        }
+        other => panic!("expected LinkedByAnilist, got {other:?}"),
+    }
+    assert_eq!(series_ids(&db).await, vec![177937]);
+    teardown();
+}
+
+/// Neither the mappings nor a title says which entry the third season is,
+/// so the first is not taken for it.
+#[tokio::test]
+async fn a_later_season_nothing_places_adds_and_links_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::clear_cache_for_tests().await;
+    mount_show(&mock, "SPY x FAMILY", &[(140960, "SPY x FAMILY", 12)]).await;
+
+    for seeded in [None, Some("ZZZZZZZZZZZZZZZZ")] {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        if let Some(title) = seeded {
+            seed_series(&db, 140960, title).await;
+        }
+        let outcome = resolve_or_add_series_for_grab(&state, SPY_S03E13, false).await;
+        assert!(
+            matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(series_ids(&db).await.len(), usize::from(seeded.is_some()));
+    }
+    teardown();
+}
+
+/// A season's third part, which AniList's answer does not list. Its first
+/// episode is TVDB's 25th, so the tag's 37 is its own 13, recorded before
+/// the metadata refresh has stored where the part starts.
+#[tokio::test]
+async fn a_tag_past_a_seasons_first_parts_is_the_part_that_holds_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (105333, 355774, 1, 1, 24),
+        (172019, 355774, 4, 1, 12),
+        (189117, 355774, 4, 13, 24),
+        (199221, 355774, 4, 25, 37),
+    ])
+    .await;
+    mount_show(&mock, "Dr Stone", &[(105333, "Dr. STONE", 24)]).await;
+    mount_detail(&mock, 199221, "Dr. STONE: SCIENCE FUTURE Part 3", 13).await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let title = "[ToonsHub] Dr Stone S04E37 1080p CR WEB-DL AAC2.0 H.264";
+    match resolve_or_add_series_for_grab(&state, title, false).await {
+        LibraryLinkOutcome::AutoAdded {
+            series,
+            episode_numbers,
+            ..
+        } => {
+            assert_eq!(series.anilist_id, 199221);
+            assert_eq!(episode_numbers, vec![13]);
+        }
+        other => panic!("expected the third part to be added, got {other:?}"),
+    }
+    teardown();
+}
+
+/// The `II` is the show's own name and the tag is its season 5. AniList
+/// answers the name with the entry called exactly that, and TVDB's season 5
+/// is another. Searched without the `II` the name is the 2001 series, one
+/// entry over seven TVDB seasons.
+#[tokio::test]
+async fn a_numeral_in_the_shows_name_is_not_its_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (22, 73532, 1, 1, 26),
+        (22, 73532, 5, 1, 27),
+        (11371, 254899, 1, 1, 13),
+        (140187, 254899, 3, 1, 13),
+        (165810, 254899, 4, 1, 13),
+        (199068, 254899, 5, 1, 13),
+    ])
+    .await;
+    let later = [
+        (140187, "The Prince of Tennis II U-17 World Cup", 13),
+        (
+            199068,
+            "The Prince of Tennis II U-17 WORLD CUP: Final Member Selection Match",
+            13,
+        ),
+    ];
+    let with = |first| [vec![first], later.to_vec()].concat();
+    mount_show(
+        &mock,
+        "The Prince of Tennis II",
+        &with((11371, "The Prince of Tennis II", 13)),
+    )
+    .await;
+    mount_show(
+        &mock,
+        "The Prince of Tennis",
+        &with((22, "The Prince of Tennis", 178)),
+    )
+    .await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let title = "The Prince of Tennis II S05E03 Men Who Never Give Up 1080p CR WEB-DL AAC2.0 H.264-VARYG (Shin Tennis no Ouji-sama, Multi-Subs)";
+    let outcome = resolve_or_add_series_for_grab(&state, title, false).await;
+    let added = series_ids(&db).await;
+    teardown();
+    assert_eq!(added, vec![199068], "{outcome:?}");
+}
+
+/// `Part 5` is the episode's title. The tag says the season and the episode.
+#[tokio::test]
+async fn a_part_in_the_episodes_title_is_no_part_of_the_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (113415, 377543, 1, 1, 24),
+        (145064, 377543, 2, 1, 23),
+        (172463, 377543, 3, 1, 12),
+    ])
+    .await;
+    mount_show(
+        &mock,
+        "JUJUTSU KAISEN",
+        &[
+            (113415, "JUJUTSU KAISEN", 24),
+            (145064, "JUJUTSU KAISEN Season 2", 23),
+            (
+                172463,
+                "JUJUTSU KAISEN Season 3: The Culling Game Part 1",
+                12,
+            ),
+        ],
+    )
+    .await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let title = "JUJUTSU KAISEN S03E11 Tokyo No 1 Colony Part 5 1080p CR WEB-DL AAC2.0 H.264-VARYG";
+    let outcome = resolve_or_add_series_for_grab(&state, title, false).await;
+    let added = series_ids(&db).await;
+    teardown();
+    assert_eq!(added, vec![172463], "{outcome:?}");
+}
+
+/// AniList keeps the show as one entry over every TVDB season, and TVDB's
+/// second is its 33 to 53. The pack's files are `S02E01` on, which the import
+/// would file as episodes 1 to 21, so it is not the entry's.
+#[tokio::test]
+async fn a_season_pack_of_a_one_entry_show_does_not_claim_every_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (1735, 79824, 1, 1, 32),
+        (1735, 79824, 2, -31, 21),
+        (1735, 79824, 3, -52, 18),
+    ])
+    .await;
+    mount_show(&mock, "Naruto Shippuden S02", &[]).await;
+    mount_show(
+        &mock,
+        "Naruto Shippuden",
+        &[(1735, "Naruto Shippuden", 500)],
+    )
+    .await;
+
+    let title =
+        "Naruto Shippuden S02 480p NF WEB-DL AAC2.0 H 264 MULTi-Emmid (Multi-Audio, Multi-Subs)";
+    for in_library in [false, true] {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        if in_library {
+            seed_series(&db, 1735, "Naruto Shippuden").await;
+        }
+        let before = series_ids(&db).await;
+        let outcome = resolve_or_add_series_for_grab(&state, title, true).await;
+        assert!(
+            matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }),
+            "in the library: {in_library}, {outcome:?}"
+        );
+        assert_eq!(series_ids(&db).await, before);
+    }
+    teardown();
+}
+
+/// TVDB's season 5 opens AniList's second Fairy Tail entry, which goes on to
+/// the end of season 7. The pack is its first 51 episodes.
+#[tokio::test]
+async fn a_season_pack_claims_no_more_than_its_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (6702, 114801, 1, 1, 48),
+        (20626, 114801, 5, 1, 51),
+        (20626, 114801, 6, -50, 39),
+        (20626, 114801, 7, -89, 12),
+    ])
+    .await;
+    // The release has the year the show began, not the one in this title.
+    let mut detail = detail_response(20626, "Fairy Tail (2014)");
+    detail["data"]["Media"]["episodes"] = json!(102);
+    detail["data"]["Media"]["seasonYear"] = json!(2014);
+    detail["data"]["Media"]["relations"]["edges"] = json!([{
+        "relationType": "PREQUEL",
+        "node": {
+            "id": 6702,
+            "idMal": null,
+            "type": "ANIME",
+            "title": { "romaji": "Fairy Tail", "english": "Fairy Tail", "native": "" },
+            "coverImage": { "large": "" },
+            "format": "TV",
+            "status": "FINISHED",
+            "episodes": 175,
+            "seasonYear": 2009
+        }
+    }]);
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(id:"))
+        .and(body_string_contains("20626"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(&mock)
+        .await;
+    mount_show(
+        &mock,
+        "Fairy Tail",
+        &[(6702, "Fairy Tail", 175), (20626, "Fairy Tail (2014)", 102)],
+    )
+    .await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let title = "[BlackRabbit] Fairy Tail (2009) - S05 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]";
+    let added = resolve_or_add_series_for_grab(&state, title, true).await;
+    let linked = resolve_or_add_series_for_grab(&state, title, true).await;
+    teardown();
+    assert_eq!(series_ids(&db).await, vec![20626]);
+    for outcome in [added, linked] {
+        match outcome {
+            LibraryLinkOutcome::AutoAdded {
+                episode_numbers, ..
+            }
+            | LibraryLinkOutcome::LinkedByAnilist {
+                episode_numbers, ..
+            } => assert_eq!(episode_numbers, (1..=51).collect::<Vec<i32>>()),
+            other => panic!("expected a link, got {other:?}"),
+        }
     }
 }

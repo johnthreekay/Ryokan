@@ -5,8 +5,10 @@
 //!
 //! 1. The RSS title matcher (`rss::match_library_title`), no API calls.
 //! 2. The release title's show name searched on AniList
-//!    (`anilist::search_anime`, which handles the MAL fallback and caching).
-//! 3. The top hit's id looked up in the library, which catches a release
+//!    (`anilist::search_anime`, which handles the MAL fallback and caching),
+//!    and again without its season marker. The top hit is the entry, except
+//!    for a release of a later season, whose entry [`season`] works out.
+//! 3. The hit's id looked up in the library, which catches a release
 //!    worded differently from every stored title.
 //! 4. Auto-add: the full detail fetched and upserted, when
 //!    `config.manual_search_auto_add` is on and the parsed title shares a
@@ -22,6 +24,8 @@
 //! [`grab_episode_list`], so callers can write the grabbed tags before
 //! post-processing runs.
 
+mod season;
+
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -32,7 +36,7 @@ use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list, serie
 use crate::services::identify::{self, Franchise};
 use crate::services::numbering::Numbering;
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
-use crate::services::{anilist, auto_search, logger, metadata_sync, rss};
+use crate::services::{anilist, anime_relations, auto_search, logger, metadata_sync, rss};
 
 /// Result of [`resolve_or_add_series_for_grab`]: enough for the grab
 /// handler to write the linkage rows and pick the toast.
@@ -56,8 +60,9 @@ pub enum LibraryLinkOutcome {
         episode_numbers: Vec<i32>,
     },
     /// The hit shares no substantive token with the parsed title, a MAL
-    /// hit's id names several library series, or the release is another
-    /// entry's than the hit. Nothing is linked or added.
+    /// hit's id names several library series, the release is another
+    /// entry's than the hit, or no hit is the season it names. Nothing is
+    /// linked or added.
     AmbiguousMatch {
         parsed_title: String,
         al_title: String,
@@ -274,6 +279,46 @@ async fn is_another_entrys_than_row(
     )
 }
 
+/// Store what the rules and the TVDB mappings alone say of where a row just
+/// added starts. The metadata refresh stores the whole of it, but the grab's
+/// episode list is written now, and a download can be done first: `S04E37`
+/// is the third part's episode 13, and no episode of it before this.
+async fn store_known_start(
+    db: &sqlx::SqlitePool,
+    anilist_id: i64,
+    mal_id: Option<i64>,
+    series_id: i64,
+) {
+    let Ok(Some(row)) = series::get_by_id(db, series_id).await else {
+        return;
+    };
+    let Some((offset, source)) =
+        anime_relations::cumulative_prior_episodes(db, anilist_id, mal_id).await
+    else {
+        return;
+    };
+    let tag_season = source.tag_season_to_store(&row, anilist_id, offset).await;
+    if offset == 0 && tag_season.is_none() {
+        return;
+    }
+    let decided = matches!(source, anime_relations::OffsetSource::Rule(_));
+    if let Err(e) = series::update_cumulative_prior_episodes(
+        db,
+        series_id,
+        offset,
+        source.stored(),
+        tag_season,
+        decided,
+    )
+    .await
+    {
+        tracing::warn!(
+            series_id,
+            "failed to store where an added series starts: {e}"
+        );
+    }
+}
+
 /// Orchestrator. See module docs for the resolution chain.
 pub async fn resolve_or_add_series_for_grab(
     state: &AppState,
@@ -296,43 +341,82 @@ pub async fn resolve_or_add_series_for_grab(
     // One read, so the stored title and the toast agree.
     let title_pref = title_language(&state.db).await;
 
-    // 3. AniList search (MAL fallback inside).
-    let hits = match anilist::search_anime(&parsed_title).await {
-        Ok(hits) => hits,
-        Err(e) => {
-            logger::warn(
-                &state.db,
-                LogCategory::Library,
-                &format!("Manual grab not linked: the search for \"{parsed_title}\" failed"),
-                &e,
-            )
-            .await;
-            return LibraryLinkOutcome::SearchFailed { parsed_title };
-        }
-    };
-    let Some(top) = hits.into_iter().next() else {
-        return LibraryLinkOutcome::NoMatch {
-            parsed_title: Some(parsed_title),
-        };
+    let release = release_title::parse(title);
+    let ambiguous = |hit: &anilist::AnimeEntry| LibraryLinkOutcome::AmbiguousMatch {
+        parsed_title: parsed_title.clone(),
+        al_title: entry_display_title(&title_pref, hit).to_string(),
     };
 
-    let release = release_title::parse(title);
-    let ambiguous = || LibraryLinkOutcome::AmbiguousMatch {
-        parsed_title: parsed_title.clone(),
-        al_title: entry_display_title(&title_pref, &top).to_string(),
+    // 3. AniList search (MAL fallback inside).
+    let later = season::LaterSeason::of(&release);
+    let bare_name = later
+        .as_ref()
+        .map(|later| later.bare_name.as_str())
+        .filter(|name| *name != parsed_title);
+    let mut found = None;
+    let mut closest = None;
+    for query in std::iter::once(parsed_title.as_str()).chain(bare_name) {
+        let hits = match anilist::search_anime(query).await {
+            Ok(hits) => hits,
+            Err(e) => {
+                logger::warn(
+                    &state.db,
+                    LogCategory::Library,
+                    &format!("Manual grab not linked: the search for \"{query}\" failed"),
+                    &e,
+                )
+                .await;
+                return LibraryLinkOutcome::SearchFailed { parsed_title };
+            }
+        };
+        let Some(top) = hits.first() else {
+            continue;
+        };
+        found = match &later {
+            None => Some(season::Found::whole(top)),
+            Some(later) => match later.entry(&hits).await {
+                Ok(found) => found,
+                Err((al_id, e)) => {
+                    logger::warn(
+                        &state.db,
+                        LogCategory::Library,
+                        &format!("Manual grab not linked: AL detail fetch failed for id={al_id}"),
+                        &e,
+                    )
+                    .await;
+                    return LibraryLinkOutcome::DetailFetchFailed {
+                        al_id,
+                        al_title: entry_display_title(&title_pref, top).to_string(),
+                    };
+                }
+            },
+        };
+        if found.is_some() {
+            break;
+        }
+        closest.get_or_insert_with(|| top.clone());
+    }
+    let Some(season::Found { entry: top, last }) = found else {
+        return match closest {
+            Some(hit) => ambiguous(&hit),
+            None => LibraryLinkOutcome::NoMatch {
+                parsed_title: Some(parsed_title),
+            },
+        };
     };
 
     // 4. The hit's id in the library.
     if let Ok(Some(existing)) = series::get_by_anilist_id(&state.db, top.id).await {
         if is_another_entrys_than_row(&state.db, &release, &existing).await {
-            return ambiguous();
+            return ambiguous(&top);
         }
-        let eps = grab_episode_list(
+        let mut eps = grab_episode_list(
             title,
             &GrabSeries::of(&state.db, &existing).await,
             GrabFor::Whole,
             is_batch,
         );
+        eps.retain(|ep| *ep <= last);
         return LibraryLinkOutcome::LinkedByAnilist {
             series: existing,
             episode_numbers: eps,
@@ -351,7 +435,7 @@ pub async fn resolve_or_add_series_for_grab(
             1 => {
                 let existing = rows.into_iter().next().expect("one row");
                 if is_another_entrys_than_row(&state.db, &release, &existing).await {
-                    return ambiguous();
+                    return ambiguous(&top);
                 }
                 let eps = grab_episode_list(
                     title,
@@ -364,13 +448,13 @@ pub async fn resolve_or_add_series_for_grab(
                     episode_numbers: eps,
                 };
             }
-            _ => return ambiguous(),
+            _ => return ambiguous(&top),
         }
     }
 
     // 5. Refuse an auto-add when the hit shares no substantive token.
     if !al_entry_shares_token(&parsed_title, &top) {
-        return ambiguous();
+        return ambiguous(&top);
     }
 
     // 6. The auto-add toggle.
@@ -416,7 +500,7 @@ pub async fn resolve_or_add_series_for_grab(
         Numbering::relative(),
         Some(&franchise),
     ) {
-        return ambiguous();
+        return ambiguous(&top);
     }
 
     let display_title = detail_display_title(&title_pref, &detail).to_string();
@@ -434,8 +518,8 @@ pub async fn resolve_or_add_series_for_grab(
         season_year: detail.season_year,
         end_year: detail.end_year,
     };
-    let id = match crate::services::library_add::upsert_series(&state.db, core).await {
-        Ok((id, _created)) => id,
+    let (id, created) = match crate::services::library_add::upsert_series(&state.db, core).await {
+        Ok(added) => added,
         Err(e) => {
             logger::warn(
                 &state.db,
@@ -450,6 +534,9 @@ pub async fn resolve_or_add_series_for_grab(
             };
         }
     };
+    if created {
+        store_known_start(&state.db, detail.id, detail.id_mal, id).await;
+    }
     let series_row = match series::get_by_id(&state.db, id).await {
         Ok(Some(s)) => s,
         _ => {
@@ -480,7 +567,7 @@ pub async fn resolve_or_add_series_for_grab(
         }
     });
 
-    let eps = grab_episode_list(
+    let mut eps = grab_episode_list(
         title,
         &GrabSeries::of(&state.db, &series_row)
             .await
@@ -488,6 +575,7 @@ pub async fn resolve_or_add_series_for_grab(
         GrabFor::Whole,
         is_batch,
     );
+    eps.retain(|ep| *ep <= last);
     LibraryLinkOutcome::AutoAdded {
         series: series_row,
         episode_numbers: eps,

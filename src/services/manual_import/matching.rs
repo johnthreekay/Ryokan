@@ -529,7 +529,7 @@ pub fn is_low_confidence(title: &str, entry: &AnimeEntry) -> bool {
     !shares || best_slot_similarity(title, entry) < 0.45
 }
 
-pub(super) fn title_slots(entry: &AnimeEntry) -> impl Iterator<Item = &str> {
+pub(crate) fn title_slots(entry: &AnimeEntry) -> impl Iterator<Item = &str> {
     [
         entry.title_romaji.as_str(),
         entry.title_english.as_str(),
