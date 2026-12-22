@@ -185,6 +185,7 @@ async fn row_ahead(db: &SqlitePool, series_id: i64) -> AheadGrab {
     AheadGrab::write(
         db,
         GrabAhead {
+            usenet_post: None,
             hash: HASH,
             torrent_name: PACK,
             series_id,

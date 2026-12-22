@@ -1161,13 +1161,14 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(reason, "misgrab");
-        assert!(grabbed_torrents::is_blocklisted_release(&db, sid, HASH, "").await);
+        assert!(grabbed_torrents::is_blocklisted_release(&db, sid, HASH, "", None).await);
         assert!(
             grabbed_torrents::is_blocklisted_release(
                 &db,
                 sid,
                 "",
-                "[Group] Grisaia Phantom Trigger The Animation"
+                "[Group] Grisaia Phantom Trigger The Animation",
+                None
             )
             .await,
             "title is blocklisted for the series too"
@@ -1363,7 +1364,7 @@ mod tests {
         assert_eq!(row().await.state, "failed", "it is over");
         assert_eq!(row().await.misgrab_action.as_deref(), Some("removed"));
         assert!(client.deletes().is_empty(), "nothing left to delete");
-        assert!(grabbed_torrents::is_blocklisted_release(&db, sid, HASH, "").await);
+        assert!(grabbed_torrents::is_blocklisted_release(&db, sid, HASH, "", None).await);
         let grabbed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ? AND state = 'grabbed'",
         )

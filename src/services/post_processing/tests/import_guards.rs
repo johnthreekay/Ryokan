@@ -1386,6 +1386,7 @@ async fn an_automatic_grab_cut_off_before_the_clients_answer_keeps_a_pin() {
     let ahead = grabbed_torrents::AheadGrab::write(
         &fx.db,
         grabbed_torrents::GrabAhead {
+            usenet_post: None,
             hash,
             torrent_name: title,
             series_id: fx.series_id,

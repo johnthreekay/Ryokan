@@ -150,6 +150,9 @@ pub struct SearchResult {
     /// Kept beside the id so it survives the indexer's deletion.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub indexer_name: String,
+    /// The usenet post, `None` for a torrent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usenet: Option<crate::models::grabbed_torrents::UsenetPost>,
     /// How the title matched the series (alias, verbatim or fuzzy, search
     /// phase), stamped by the auto-search title gate. `None` for manual
     /// searches and older JSON. Scoring's "Title match confidence" line.
@@ -158,6 +161,18 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
+    /// What tells this release from the others of a search: its hash, or
+    /// the post with its indexer (one title has several), else the title.
+    pub fn dedupe_key(&self) -> String {
+        match &self.usenet {
+            _ if !self.info_hash.is_empty() => self.info_hash.clone(),
+            Some(post) if !post.guid.is_empty() => {
+                format!("nzb:{}:{}", post.indexer_id.unwrap_or(0), post.guid)
+            }
+            _ => self.title.to_lowercase(),
+        }
+    }
+
     /// `link` for an `href`; see [`crate::services::html::safe_href`].
     pub fn safe_link(&self) -> &str {
         crate::services::html::safe_href(&self.link)

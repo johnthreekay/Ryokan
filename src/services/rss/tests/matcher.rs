@@ -44,6 +44,7 @@ fn series(id: i64, title: &str, episodes: i32, cumulative_prior_episodes: i32) -
 
 fn item(title: &str) -> RssItem {
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),

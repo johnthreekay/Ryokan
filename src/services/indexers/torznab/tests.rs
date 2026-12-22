@@ -569,3 +569,31 @@ fn a_magnets_hash_stands_in_for_a_missing_infohash_attribute() {
         assert_eq!(releases[0].info_hash, "", "{fields}");
     }
 }
+
+/// A newznab item's date is its post's (`usenetdate`), the same at every
+/// indexer. A torznab item has only the day it was listed.
+#[test]
+fn a_usenet_items_date_is_its_posts() {
+    let feed = |posted: &str| {
+        format!(
+            r#"<rss><channel><item><title>[G] Show - 03</title><guid>g</guid>
+<pubDate>Mon, 21 Dec 2026 09:00:00 +0000</pubDate>
+<enclosure url="https://indexer.test/3.nzb" length="5" type="application/x-nzb"/>
+{posted}</item></channel></rss>"#
+        )
+    };
+    let read = |xml: &str, kind: &str| {
+        let releases = parse_search_response(xml, kind, 1, 25, "I")
+            .unwrap()
+            .unwrap();
+        (releases[0].publish_date, releases[0].usenet)
+    };
+    let listed = 1_797_843_600;
+    let posted =
+        feed(r#"<newznab:attr name="usenetdate" value="Sun, 20 Dec 2026 09:00:00 +0000"/>"#);
+    assert_eq!(read(&posted, "newznab"), (listed - 24 * 3600, true));
+    assert_eq!(read(&posted, "torznab"), (listed, false));
+    assert_eq!(read(&feed(""), "newznab"), (listed, true));
+    let unreadable = feed(r#"<newznab:attr name="usenetdate" value="recently"/>"#);
+    assert_eq!(read(&unreadable, "newznab"), (listed, true));
+}

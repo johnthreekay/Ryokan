@@ -38,6 +38,7 @@ fn indexer_label_uses_kind_prefix() {
 #[test]
 fn an_items_protocol_is_read_off_its_links() {
     let mk = |magnet: &str, link: &str, torrent: &str| RssItem {
+        usenet: None,
         title: "x".into(),
         link: link.into(),
         guid: String::new(),
@@ -136,6 +137,7 @@ async fn resolve_dispatch_for_item_finds_the_default_client() {
     let state = build_test_app_state(db, Some(stub));
     let cfg = Config::default();
     let item = RssItem {
+        usenet: None,
         title: "[Group] Show - 01 [1080p].mkv".into(),
         link: String::new(),
         guid: "guid-1".into(),

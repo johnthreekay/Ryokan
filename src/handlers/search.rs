@@ -1352,6 +1352,7 @@ mod page_tests {
 
     fn result(title: &str, score: i32) -> nyaa::SearchResult {
         nyaa::SearchResult {
+            usenet: None,
             match_provenance: None,
             title: title.to_string(),
             link: "https://nyaa.si/view/1".to_string(),

@@ -88,6 +88,12 @@ async fn grab_in(sab: &Sab) -> (ImportFixture, MockServer) {
     (fx, server)
 }
 
+/// Whether the release is kept out when the indexer lists the post again.
+async fn blocklisted(fx: &ImportFixture) -> bool {
+    let post = grabbed_torrents::UsenetPost::default();
+    grabbed_torrents::is_blocklisted_release(&fx.db, fx.series_id, "", RELEASE, Some(&post)).await
+}
+
 /// The completed folder's disk is full: SABnzbd fails the job with its
 /// download whole in the incomplete folder, and Retry finishes it under a
 /// new id and the name it had. The pass leaves job and release alone,
@@ -119,8 +125,7 @@ async fn a_job_sabnzbd_had_no_room_to_finish_is_imported_once_retried() {
             "{name}"
         );
         assert_eq!(sab.deleted(), Vec::<String>::new());
-        let blocked =
-            grabbed_torrents::is_blocklisted_release(&fx.db, fx.series_id, "", RELEASE).await;
+        let blocked = blocklisted(&fx).await;
         assert!(!blocked);
 
         // Retried, and still downloading its last bit.
@@ -181,7 +186,7 @@ async fn after_a_failure(message: &str) -> (String, bool, Vec<String>) {
     post_processing::run_once(&fx.state).await;
 
     let state = state_and_reason(&fx.db, fx.grab_id).await.0;
-    let blocked = grabbed_torrents::is_blocklisted_release(&fx.db, fx.series_id, "", RELEASE).await;
+    let blocked = blocklisted(&fx).await;
     (state, blocked, sab.deleted())
 }
 
@@ -248,8 +253,7 @@ async fn a_job_that_never_got_its_nzb_blocklists_nothing() {
         (state.as_str(), reason.as_str()),
         ("removed", grabbed_torrents::NOT_FETCHED)
     );
-    let blocked =
-        grabbed_torrents::is_blocklisted_release(&fx.db, fx.series_id, JOB, RELEASE).await;
+    let blocked = blocklisted(&fx).await;
     assert!(!blocked);
     assert_eq!(fx.tag_states().await, vec![(5, "failed".to_string())]);
     assert_eq!(sab.deleted(), [JOB], "the job is of no more use");

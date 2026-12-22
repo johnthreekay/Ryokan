@@ -61,6 +61,11 @@ pub(super) fn narrows_to_series(
         && auto_search::has_selective_discriminator(detail)
 }
 
+/// The usenet post the page picked, `None` for a torrent.
+fn posted_as(body: &serde_json::Value) -> Option<crate::models::grabbed_torrents::UsenetPost> {
+    serde_json::from_value(body.get("usenet")?.clone()).ok()?
+}
+
 /// The URL a grab sends its client: the release's `.torrent` link when
 /// the grab narrows the release to some of its files, since the file
 /// carries its file list (a magnet waits on peers for it), else the URL
@@ -129,6 +134,7 @@ async fn send_batch(
     let unnumbered = body["unnumbered"].as_bool().unwrap_or(false);
     // `None` for a Nyaa result: routes to the Nyaa card's client.
     let indexer_id: Option<i64> = body["indexer_id"].as_i64();
+    let usenet_post = posted_as(&body);
 
     if url.is_empty() {
         return Err((
@@ -166,6 +172,7 @@ async fn send_batch(
                     source_url: &url,
                     automatic: false,
                     indexer_id,
+                    usenet_post: usenet_post.as_ref(),
                 },
             )
             .await
@@ -421,6 +428,7 @@ async fn send_episode(
     let size_bytes = body["size_bytes"].as_i64().unwrap_or(0);
     // `None` for a Nyaa result: routes to the Nyaa card's client.
     let indexer_id: Option<i64> = body["indexer_id"].as_i64();
+    let usenet_post = posted_as(&body);
     // The match provenance the search stamped on the row, for the grab
     // history and the log. Absent or malformed, the grab still proceeds.
     let match_provenance: Option<auto_search::MatchProvenance> =
@@ -458,6 +466,7 @@ async fn send_episode(
                     source_url: &url,
                     automatic: false,
                     indexer_id,
+                    usenet_post: usenet_post.as_ref(),
                 },
             )
             .await

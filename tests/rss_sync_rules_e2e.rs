@@ -1275,6 +1275,45 @@ async fn a_feed_set_to_a_turned_off_client_grabs_nothing_until_it_is_back() {
 }
 
 #[tokio::test]
+async fn a_failed_nzb_keeps_the_feeds_nzb_out_and_not_its_torrent() {
+    // SABnzbd failed the post. The feed that lists it again gives no date
+    // to tell a repost by, so its NZB stays out. The torrent of the same
+    // release is a download nobody has tried.
+    let rig = Rig::new().await;
+    let id = rig
+        .series(9243, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    let title = "[BHU] Yoru no Kurage wa Oyogenai - 08 (1080p)";
+    let sab = RecordingClient::new("usenet");
+    set_clients(&rig, Some(rig.client.clone()), sab.clone()).await;
+    let grab = ryokan::test_support::seed_grabbed_torrent(
+        &rig.db,
+        id,
+        "8961b021-0358-40cd-b4a7-3ba5fd41d23e",
+        title,
+        &[8],
+    )
+    .await;
+    ryokan::models::grabbed_torrents::mark_failed_with_reason(&rig.db, grab, "client_error")
+        .await
+        .unwrap();
+
+    rig.serve(&[link_item(title, "http://feed.example/jelly08.nzb")])
+        .await;
+    rig.sync().await;
+    assert_eq!(sab.added(), Vec::<String>::new());
+
+    rig.serve(&[item(title, &hash(0x08))]).await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x08)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
 async fn an_nzb_from_an_unpinned_feed_goes_to_the_usenet_client() {
     // An NZB sent to qBittorrent is answered Ok and adds nothing, and
     // the item would be tombstoned as grabbed.

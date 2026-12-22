@@ -759,7 +759,7 @@ async fn is_blocklisted_release_matches_hash_or_series_title() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!is_blocklisted_release(&db, sid, "bbbb", "[G] Show - 02").await);
+    assert!(!is_blocklisted_release(&db, sid, "bbbb", "[G] Show - 02", None).await);
     assert_eq!(
         mark_failed_by_hash_with_reason(&db, "bbbb", "misgrab")
             .await
@@ -767,19 +767,19 @@ async fn is_blocklisted_release_matches_hash_or_series_title() {
         1
     );
     assert!(
-        is_blocklisted_release(&db, sid, "bbbb", "anything").await,
+        is_blocklisted_release(&db, sid, "bbbb", "anything", None).await,
         "a misgrab's hash blocks its own series"
     );
     assert!(
-        !is_blocklisted_release(&db, other, "bbbb", "anything").await,
+        !is_blocklisted_release(&db, other, "bbbb", "anything", None).await,
         "a misgrab means 'not this series', so the release stays open to the others"
     );
     assert!(
-        is_blocklisted_release(&db, sid, "", "[G] Show - 02").await,
+        is_blocklisted_release(&db, sid, "", "[G] Show - 02", None).await,
         "title blocks per series"
     );
     assert!(
-        !is_blocklisted_release(&db, other, "", "[G] Show - 02").await,
+        !is_blocklisted_release(&db, other, "", "[G] Show - 02", None).await,
         "title does not block another series"
     );
     let reason: String =
@@ -791,20 +791,20 @@ async fn is_blocklisted_release_matches_hash_or_series_title() {
     assert_eq!(reason, "misgrab");
     let snap = blocklist_snapshot(&db, 1).await;
     assert!(
-        snap.rejects("BBBB", "unrelated title"),
+        snap.rejects("BBBB", "unrelated title", None),
         "hash match is case-insensitive"
     );
     assert!(
-        snap.rejects("", "[g] show - 02"),
+        snap.rejects("", "[g] show - 02", None),
         "title match is case-insensitive"
     );
     assert!(
         !blocklist_snapshot(&db, 2)
             .await
-            .rejects("", "[G] Show - 02")
+            .rejects("", "[G] Show - 02", None)
     );
     assert!(
-        !blocklist_snapshot(&db, 2).await.rejects("bbbb", "x"),
+        !blocklist_snapshot(&db, 2).await.rejects("bbbb", "x", None),
         "a misgrab's hash is not blocked for another series"
     );
     assert!(is_blocklisted_for(&db, "bbbb", Some(sid)).await.unwrap());
@@ -819,8 +819,8 @@ async fn is_blocklisted_release_matches_hash_or_series_title() {
     mark_failed_by_hash_with_reason(&db, "dddd", "client_error")
         .await
         .unwrap();
-    assert!(is_blocklisted_release(&db, other, "dddd", "anything").await);
-    assert!(blocklist_snapshot(&db, 2).await.rejects("dddd", "x"));
+    assert!(is_blocklisted_release(&db, other, "dddd", "anything", None).await);
+    assert!(blocklist_snapshot(&db, 2).await.rejects("dddd", "x", None));
     assert!(is_blocklisted(&db, "dddd").await.unwrap());
 }
 
@@ -955,7 +955,7 @@ async fn unblocking_a_hash_for_one_series_keeps_another_series_misgrab_block() {
 
     assert!(!is_blocklisted_for(&db, "eeee", Some(z)).await.unwrap());
     assert!(is_blocklisted_for(&db, "eeee", Some(x)).await.unwrap());
-    assert!(blocklist_snapshot(&db, 1).await.rejects("eeee", "x"));
+    assert!(blocklist_snapshot(&db, 1).await.rejects("eeee", "x", None));
     assert_eq!(
         get_verification(&db, x_grab).await.as_deref(),
         Some("misgrab")
@@ -1185,6 +1185,7 @@ async fn ahead_fixture() -> (SqlitePool, i64) {
 
 fn ahead_spec<'a>(hash: &'a str, series_id: i64) -> GrabAhead<'a> {
     GrabAhead {
+        usenet_post: None,
         hash,
         torrent_name: "[G] Show - 03",
         series_id,
@@ -1411,6 +1412,7 @@ async fn automatic_is_off_until_marked_and_cleared_by_a_regrab() {
 async fn an_automatic_grabs_row_says_so_however_it_is_written() {
     fn automatic<'a>(hash: &'a str, series_id: i64) -> GrabAhead<'a> {
         GrabAhead {
+            usenet_post: None,
             automatic: true,
             ..ahead_spec(hash, series_id)
         }
@@ -1948,7 +1950,7 @@ async fn a_release_that_was_never_fetched_is_blocked_only_during_the_re_search()
         .unwrap();
     let blocked = async || {
         let snapshot = blocklist_snapshot(&db, 1).await;
-        let mut titles: Vec<String> = snapshot.titles.into_iter().collect();
+        let mut titles: Vec<String> = snapshot.titles.into_keys().collect();
         titles.sort();
         titles
     };
@@ -1960,7 +1962,7 @@ async fn a_release_that_was_never_fetched_is_blocked_only_during_the_re_search()
     assert_eq!(blocked().await, only_bad);
     block_not_fetched(&db, series_id, bad, 24).await.unwrap();
     assert_eq!(blocked().await, both);
-    assert!(!is_blocklisted_release(&db, other_series, "", release).await);
+    assert!(!is_blocklisted_release(&db, other_series, "", release, None).await);
     unblock_not_fetched(&db, Some(series_id)).await.unwrap();
     assert_eq!(blocked().await, only_bad);
 
@@ -1982,4 +1984,149 @@ async fn a_release_that_was_never_fetched_is_blocked_only_during_the_re_search()
         .await
         .unwrap();
     assert_eq!(blocked().await, both);
+}
+
+/// SABnzbd's job failed because the articles were taken down, or its
+/// folder was never found. The torrent of the release is another download
+/// in another client, whose hash was never tried.
+#[tokio::test]
+async fn a_failed_usenet_job_does_not_blocklist_the_torrent_of_its_title() {
+    let db = misgrab_pool().await;
+    let sid = misgrab_series(&db, 1, "Show").await;
+    let title = "[SubsPlease] Sousou no Frieren S2 - 06 (1080p) [31F231BC].mkv";
+    let job = "f3bbfe44-6204-43d5-a678-16d8dc5faa1b";
+    let torrent = "9c55bde28d84cded9d46963efa9187b0331b5935";
+    let id = record_grab(&db, job, title, sid, &[6], false)
+        .await
+        .unwrap()
+        .unwrap();
+    let blocked = async |usenet: Option<&UsenetPost>| {
+        let hash = if usenet.is_some() { "" } else { torrent };
+        let by_sweep = is_blocklisted_release(&db, sid, hash, title, usenet).await;
+        let by_search = blocklist_snapshot(&db, 1)
+            .await
+            .rejects(hash, title, usenet);
+        assert_eq!(by_sweep, by_search);
+        by_sweep
+    };
+    for (reason, torrent_blocked) in [
+        ("client_error", false),
+        ("import_stalled", false),
+        // Its files are another show's, or no upgrade, or a person refused
+        // it: true of the release however it is downloaded.
+        ("misgrab", true),
+        ("not_an_upgrade", true),
+        ("", true),
+    ] {
+        mark_failed_with_reason(&db, id, reason).await.unwrap();
+        assert_eq!(blocked(None).await, torrent_blocked, "{reason}");
+        // Nothing is known of either post: the failed one again.
+        assert!(blocked(Some(&UsenetPost::default())).await, "{reason}");
+    }
+}
+
+/// A torrent that errored in its client says nothing about the usenet post.
+#[tokio::test]
+async fn a_failed_torrent_does_not_blocklist_the_usenet_post_of_its_title() {
+    let db = misgrab_pool().await;
+    let sid = misgrab_series(&db, 1, "Show").await;
+    let title = "[G] Show - 06 (1080p)";
+    let id = record_grab(&db, &"a1".repeat(20), title, sid, &[6], false)
+        .await
+        .unwrap()
+        .unwrap();
+    mark_failed_with_reason(&db, id, "client_error")
+        .await
+        .unwrap();
+    let post = UsenetPost::default();
+    assert!(!is_blocklisted_release(&db, sid, "", title, Some(&post)).await);
+    // The same release under another hash stays blocked, as it was.
+    assert!(is_blocklisted_release(&db, sid, &"b2".repeat(20), title, None).await);
+}
+
+/// What the row of a failed usenet grab keeps out, by what is known of its
+/// post and of the one on offer.
+#[tokio::test]
+async fn a_failed_usenet_grab_keeps_out_its_own_post() {
+    const POSTED: i64 = 1_766_000_000;
+    const SIZE: i64 = 1_468_006_400;
+    let post = |indexer: i64, guid: &str, posted_at: i64, size_bytes: i64| UsenetPost {
+        indexer_id: Some(indexer),
+        guid: guid.to_string(),
+        posted_at,
+        size_bytes,
+    };
+    let failed = post(1, "p1", POSTED, SIZE);
+    let day = 24 * 3600;
+    // (what is offered, blocked after `client_error`, during the re-search
+    // of a post whose NZB the indexer did not hand over)
+    let cases = [
+        (post(1, "p1", POSTED, SIZE), true, true),
+        // An indexer whose dates move between two answers.
+        (post(1, "p1", POSTED + 600, SIZE), true, true),
+        // The repost, at the same indexer and at another.
+        (post(1, "p2", POSTED + day, SIZE), false, true),
+        (post(2, "x2", POSTED + day, SIZE), false, false),
+        // The failed post as another indexer lists it.
+        (post(2, "x1", POSTED + 60, SIZE + 1_000_000), true, false),
+        // Posted along with it, but another size.
+        (post(2, "x3", POSTED + 60, SIZE * 2), false, false),
+        // No dates: one indexer's guids still tell two posts apart.
+        (post(1, "p2", 0, 0), false, true),
+        (post(2, "x2", 0, 0), true, false),
+        (UsenetPost::default(), true, true),
+    ];
+    let db = misgrab_pool().await;
+    let sid = misgrab_series(&db, 1, "Show").await;
+    let title = "[G] Show - 03 (1080p)";
+    let id = AheadGrab::write(
+        &db,
+        GrabAhead {
+            hash: "",
+            torrent_name: title,
+            series_id: sid,
+            is_batch: false,
+            download_client_id: None,
+            source_url: "http://indexer/nzb/p1",
+            automatic: true,
+            indexer_id: None,
+            usenet_post: Some(&failed),
+        },
+    )
+    .await
+    .sent(
+        "8961b021-0358-40cd-b4a7-3ba5fd41d23e",
+        title,
+        sid,
+        &[3],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(usenet_post_of(&db, id).await.as_ref(), Some(&failed));
+
+    for (offered, after_failure, after_no_nzb) in &cases {
+        for (reason, expected) in [
+            ("client_error", *after_failure),
+            (NOT_FETCHED, *after_no_nzb),
+            // Downloaded in full and never imported: a repost holds the
+            // same files.
+            ("import_stalled", true),
+        ] {
+            mark_failed_with_reason(&db, id, reason).await.unwrap();
+            assert_eq!(
+                is_blocklisted_release(&db, sid, "", title, Some(offered)).await,
+                expected,
+                "{reason}: {offered:?}"
+            );
+            assert_eq!(
+                blocklist_snapshot(&db, 1)
+                    .await
+                    .rejects("", title, Some(offered)),
+                expected,
+                "{reason}: {offered:?}"
+            );
+        }
+    }
 }

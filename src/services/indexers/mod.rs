@@ -273,7 +273,11 @@ pub struct Release {
     /// Magnet URI when the indexer surfaces one, else empty. Always
     /// empty for a newznab row, as `info_hash` is.
     pub magnet: String,
-    /// Unix timestamp of `<pubDate>`. 0 when missing/unparseable.
+    /// Whether it is an NZB (a newznab row's), not a torrent.
+    #[serde(default)]
+    pub usenet: bool,
+    /// Unix timestamp of `<pubDate>`, or of a usenet item's `usenetdate`.
+    /// 0 when missing/unparseable.
     pub publish_date: i64,
     pub size_bytes: u64,
     pub seeders: i32,
@@ -570,6 +574,16 @@ pub async fn fan_out_search(
 }
 
 impl Release {
+    fn usenet_post(&self) -> Option<crate::models::grabbed_torrents::UsenetPost> {
+        self.usenet
+            .then(|| crate::models::grabbed_torrents::UsenetPost {
+                indexer_id: Some(self.indexer_id),
+                guid: self.guid.clone(),
+                posted_at: self.publish_date,
+                size_bytes: i64::try_from(self.size_bytes).unwrap_or(0),
+            })
+    }
+
     /// This release as an RSS item. `RssSource::Indexer` carries the id
     /// and `kind` (the row's `torznab` / `newznab`) so the grab routes
     /// through the indexer's client pin and the protocol check.
@@ -605,6 +619,7 @@ impl Release {
                 name: indexer_name.to_string(),
                 kind: indexer_kind.to_string(),
             },
+            usenet: self.usenet_post(),
         }
     }
 
@@ -617,6 +632,7 @@ impl Release {
             resolution,
             is_batch,
         } = crate::services::release_title::release_fields(&self.title);
+        let usenet = self.usenet_post();
         let indexer_id = self.indexer_id;
         let indexer_name = self.indexer_name;
         crate::services::nyaa::SearchResult {
@@ -647,6 +663,7 @@ impl Release {
             // Becomes `grabbed_torrents.indexer_id` at grab time.
             indexer_id: Some(indexer_id),
             indexer_name,
+            usenet,
         }
     }
 }
@@ -732,6 +749,7 @@ mod tests {
             guid: guid.to_string(),
             link: String::new(),
             magnet: String::new(),
+            usenet: false,
             publish_date: 0,
             size_bytes: 1_000_000_000,
             seeders,

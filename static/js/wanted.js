@@ -399,6 +399,7 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
                 info_hash: result.info_hash,
                 size_bytes: result.size_bytes || 0,
                 indexer_id: result.indexer_id == null ? null : result.indexer_id,
+                usenet: result.usenet == null ? null : result.usenet,
                 match_provenance: result.match_provenance == null ? null : result.match_provenance,
                 unnumbered: unnumbered,
             }),

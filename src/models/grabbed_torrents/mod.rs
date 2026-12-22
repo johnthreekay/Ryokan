@@ -1,5 +1,9 @@
 use sqlx::{Row, SqlitePool};
 
+mod usenet_post;
+
+pub use usenet_post::{UsenetPost, usenet_post_of};
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct GrabbedTorrent {
@@ -319,6 +323,8 @@ pub struct GrabAhead<'a> {
     /// slow link, and a row whose request ended meanwhile still has to
     /// owe the torrent that indexer's seed rules.
     pub indexer_id: Option<i64>,
+    /// Which post of the release it is. `None` for a torrent.
+    pub usenet_post: Option<&'a UsenetPost>,
 }
 
 /// A grab's row, written before its release is sent to the client.
@@ -364,6 +370,8 @@ pub struct AheadGrab {
     /// [`GrabAhead::automatic`], for a grab `sent` records without a
     /// row written ahead.
     automatic: bool,
+    /// [`GrabAhead::usenet_post`], for `sent` to write.
+    usenet_post: Option<UsenetPost>,
     /// Held until the grab has its outcome, or is dropped.
     _open: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
@@ -415,6 +423,7 @@ impl AheadGrab {
                 id: None,
                 series_gone: true,
                 automatic: grab.automatic,
+                usenet_post: None,
                 _open: None,
             };
         }
@@ -453,6 +462,7 @@ impl AheadGrab {
             id,
             series_gone: false,
             automatic: grab.automatic,
+            usenet_post: grab.usenet_post.cloned(),
             _open: Some(open),
         }
     }
@@ -465,6 +475,7 @@ impl AheadGrab {
             id: None,
             series_gone: false,
             automatic: false,
+            usenet_post: None,
             _open: None,
         }
     }
@@ -485,6 +496,24 @@ impl AheadGrab {
     /// row carries [`GrabAhead::automatic`] however it was written.
     pub async fn sent(
         mut self,
+        hash: &str,
+        torrent_name: &str,
+        series_id: i64,
+        episode_numbers: &[i32],
+        is_batch: bool,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        let recorded = self
+            .record_sent(hash, torrent_name, series_id, episode_numbers, is_batch)
+            .await?;
+        if let (Some(id), Some(post)) = (recorded, &self.usenet_post) {
+            // A failed stamp must not read as a failed grab.
+            let _ = usenet_post::set(&self.db, id, post).await;
+        }
+        Ok(recorded)
+    }
+
+    async fn record_sent(
+        &mut self,
         hash: &str,
         torrent_name: &str,
         series_id: i64,
@@ -958,6 +987,24 @@ pub async fn get_client_content_path(db: &SqlitePool, grab_id: i64) -> String {
     .ok()
     .flatten()
     .unwrap_or_default()
+}
+
+/// Whether `file` is all of some grab's download: a usenet job SAB gave
+/// no folder of its own. A row stamped before that was told apart has a
+/// path below the file.
+pub async fn is_a_downloads_content_path(db: &SqlitePool, file: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM grabbed_torrents
+         WHERE client_content_path = ?1
+            OR substr(client_content_path, 1, length(?1) + 1) = ?1 || '/'
+         LIMIT 1",
+    )
+    .bind(file)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 /// Stamp the client-side path of the finished download (its
@@ -2743,43 +2790,59 @@ pub async fn set_source_url(db: &SqlitePool, id: i64, url: &str) -> Result<(), s
 
 /// Blocklisted by hash (as in [`is_blocklisted_for`]) or by exact
 /// release title for this series. Every `failed` row is a blocklist
-/// entry.
+/// entry; one that says only that its own download broke lets the other
+/// downloads of the title through (`usenet_post::FailedGrab::keeps_out`).
+/// `usenet` is the post on offer, `None` for a torrent.
 pub async fn is_blocklisted_release(
     db: &SqlitePool,
     series_id: i64,
     hash: &str,
     title: &str,
+    usenet: Option<&UsenetPost>,
 ) -> bool {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM grabbed_torrents \
-         WHERE state = 'failed' \
-           AND ((? != '' AND hash = ? \
-                 AND (COALESCE(failure_reason, '') != 'misgrab' OR series_id = ?)) \
-                OR (series_id = ? AND torrent_name = ?))",
-    )
-    .bind(hash)
-    .bind(hash)
-    .bind(series_id)
-    .bind(series_id)
-    .bind(title)
-    .fetch_one(db)
-    .await
-    .map(|n| n > 0)
-    .unwrap_or(false)
+    let by_hash = !hash.is_empty()
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM grabbed_torrents \
+             WHERE state = 'failed' AND hash = ? \
+               AND (COALESCE(failure_reason, '') != 'misgrab' OR series_id = ?)",
+        )
+        .bind(hash)
+        .bind(series_id)
+        .fetch_one(db)
+        .await
+        .is_ok_and(|n| n > 0);
+    by_hash
+        || sqlx::query_as::<_, (String, String, String)>(
+            "SELECT hash, COALESCE(failure_reason, ''), usenet_post FROM grabbed_torrents \
+             WHERE state = 'failed' AND series_id = ? AND torrent_name = ?",
+        )
+        .bind(series_id)
+        .bind(title)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .any(|(hash, reason, post)| {
+            usenet_post::FailedGrab::new(&hash, reason, &post).keeps_out(usenet)
+        })
 }
 
 /// One read of the blocklist for a whole search: every failed hash, plus
-/// the failed release titles of the series being searched.
+/// the failed grabs of the series being searched, by lowercase title.
 #[derive(Debug, Default, Clone)]
 pub struct BlocklistSnapshot {
-    pub hashes: std::collections::HashSet<String>,
-    pub titles: std::collections::HashSet<String>,
+    hashes: std::collections::HashSet<String>,
+    titles: std::collections::HashMap<String, Vec<usenet_post::FailedGrab>>,
 }
 
 impl BlocklistSnapshot {
-    pub fn rejects(&self, hash: &str, title: &str) -> bool {
+    /// As [`is_blocklisted_release`].
+    pub fn rejects(&self, hash: &str, title: &str, usenet: Option<&UsenetPost>) -> bool {
         (!hash.is_empty() && self.hashes.contains(&hash.to_ascii_lowercase()))
-            || self.titles.contains(&title.to_lowercase())
+            || self
+                .titles
+                .get(&title.to_lowercase())
+                .is_some_and(|failed| failed.iter().any(|grab| grab.keeps_out(usenet)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2806,8 +2869,9 @@ pub async fn blocklist_snapshot(db: &SqlitePool, anilist_id: i64) -> BlocklistSn
             .hashes
             .extend(hashes.into_iter().map(|h| h.to_ascii_lowercase()));
     }
-    if let Ok(titles) = sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT g.torrent_name FROM series s \
+    if let Ok(failed) = sqlx::query_as::<_, (String, String, String, String)>(
+        "SELECT g.torrent_name, g.hash, COALESCE(g.failure_reason, ''), g.usenet_post \
+         FROM series s \
          JOIN grabbed_torrents g ON g.series_id = s.id AND g.state = 'failed' \
          WHERE s.anilist_id = ? AND g.torrent_name != ''",
     )
@@ -2815,9 +2879,13 @@ pub async fn blocklist_snapshot(db: &SqlitePool, anilist_id: i64) -> BlocklistSn
     .fetch_all(db)
     .await
     {
-        snapshot
-            .titles
-            .extend(titles.into_iter().map(|t| t.to_lowercase()));
+        for (title, hash, reason, post) in failed {
+            snapshot
+                .titles
+                .entry(title.to_lowercase())
+                .or_default()
+                .push(usenet_post::FailedGrab::new(&hash, reason, &post));
+        }
     }
     snapshot
 }

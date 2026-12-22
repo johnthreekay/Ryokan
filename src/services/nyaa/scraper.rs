@@ -196,6 +196,7 @@ fn listed_result(row: ListedRow, opts: &SearchOptions) -> SearchResult {
     let info_hash = extract_hash(&row.magnet);
 
     let mut result = SearchResult {
+        usenet: None,
         match_provenance: None,
         title: row.title,
         link: row.link,
@@ -578,6 +579,7 @@ pub(super) fn parse_view_page(
     let is_batch = classified.is_batch;
 
     let mut result = SearchResult {
+        usenet: None,
         match_provenance: None,
         title,
         link: view_url.to_string(),
@@ -1335,6 +1337,7 @@ mod tests {
         );
 
         let mut results = vec![SearchResult {
+            usenet: None,
             match_provenance: None,
             title: "Show - 01 (1080p).mkv".to_string(),
             link: String::new(),
@@ -1376,6 +1379,7 @@ mod tests {
         crate::models::migrate(&pool).await.unwrap();
 
         let mut results = vec![SearchResult {
+            usenet: None,
             match_provenance: None,
             title: "Show - 01 (BD 1080p).mkv".to_string(),
             link: String::new(),

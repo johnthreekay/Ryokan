@@ -43,6 +43,7 @@ fn series_named(title: &str) -> series::Series {
 
 fn item(title: &str) -> RssItem {
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),

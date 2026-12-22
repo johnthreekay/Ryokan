@@ -431,6 +431,12 @@ pub async fn webhook_autobrr(
             }
         }
     }
+    // A push says little of its post: no guid, no date.
+    let usenet_post = (client.protocol() == "usenet").then(|| grabbed_torrents::UsenetPost {
+        indexer_id,
+        size_bytes: i64::try_from(payload.size_bytes).unwrap_or(0),
+        ..Default::default()
+    });
     // The blocklist as the RSS sync reads it, once the series and final
     // hash are known: the hash (a misgrab blocks it only for its own
     // series), or the release's title for this series, so the same
@@ -440,6 +446,7 @@ pub async fn webhook_autobrr(
         series.id,
         &info_hash_lc,
         &payload.torrent_name,
+        usenet_post.as_ref(),
     )
     .await
     {
@@ -488,6 +495,7 @@ pub async fn webhook_autobrr(
             // only as an upgrade.
             automatic: true,
             indexer_id,
+            usenet_post: usenet_post.as_ref(),
         },
     )
     .await;

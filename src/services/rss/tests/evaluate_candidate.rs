@@ -42,6 +42,7 @@ fn series(status: &str) -> series::Series {
 
 fn item_with(title: &str, is_batch: bool) -> RssItem {
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),

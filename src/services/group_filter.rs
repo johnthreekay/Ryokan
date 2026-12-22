@@ -323,6 +323,7 @@ mod tests {
 
     fn mk(title: &str, group: &str) -> SearchResult {
         SearchResult {
+            usenet: None,
             match_provenance: None,
             title: title.to_string(),
             link: String::new(),

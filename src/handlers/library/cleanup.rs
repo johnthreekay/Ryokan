@@ -976,6 +976,7 @@ mod tests {
         let ahead = grabbed_torrents::AheadGrab::write(
             &db,
             grabbed_torrents::GrabAhead {
+                usenet_post: None,
                 hash,
                 torrent_name: "[G] Removed Mid Grab - 01",
                 series_id,

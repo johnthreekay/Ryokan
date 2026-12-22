@@ -810,6 +810,7 @@ async fn search_and_send_batch(
                             source_url: &url,
                             automatic: false,
                             indexer_id: result.indexer_id,
+                            usenet_post: result.usenet.as_ref(),
                         },
                     )
                     .await

@@ -918,6 +918,7 @@ mod handler_endpoints {
 
     fn empty_search_result(title: &str, info_hash: &str) -> SearchResult {
         SearchResult {
+            usenet: None,
             match_provenance: None,
             title: title.into(),
             link: String::new(),
@@ -1036,6 +1037,7 @@ mod handler_endpoints {
         use askama::Template;
 
         let row = |title: &str, identity: Option<IdentityNote>| SearchResult {
+            usenet: None,
             match_provenance: Some(MatchProvenance {
                 phase: MatchPhase::Primary,
                 kind: MatchKind::Verbatim,
@@ -1106,6 +1108,7 @@ mod handler_endpoints {
         use askama::Template;
 
         let row = |title: &str, group: &str| SearchResult {
+            usenet: None,
             group: group.into(),
             ..empty_search_result(title, "")
         };
@@ -1145,6 +1148,7 @@ mod handler_endpoints {
         use askama::Template;
 
         let mut hit = SearchResult {
+            usenet: None,
             match_provenance: None,
             title: "[Group] Show - 03 [BD 1080p].mkv".into(),
             link: "https://nyaa.example/view/42".into(),

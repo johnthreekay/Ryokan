@@ -160,6 +160,7 @@ function grabInteractiveResult(epNum, btn) {
             info_hash: result.info_hash,
             size_bytes: result.size_bytes || 0,
             indexer_id: result.indexer_id ?? null,
+            usenet: result.usenet ?? null,
             match_provenance: result.match_provenance ?? null
         })
     })
@@ -270,6 +271,7 @@ function grabInteractiveBatchResult(btn) {
             info_hash: result.info_hash,
             size_bytes: result.size_bytes || 0,
             indexer_id: result.indexer_id ?? null,
+            usenet: result.usenet ?? null,
             match_provenance: result.match_provenance ?? null,
             unnumbered
         })

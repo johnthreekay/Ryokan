@@ -975,6 +975,7 @@ async fn run_auto_search_targets_with_upgrades(
                                 // a file with it only as an upgrade.
                                 automatic,
                                 indexer_id: result.indexer_id,
+                                usenet_post: result.usenet.as_ref(),
                             },
                         )
                         .await

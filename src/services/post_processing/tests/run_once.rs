@@ -1881,6 +1881,7 @@ async fn a_grab_that_died_before_the_client_answered_is_imported_when_the_downlo
     let ahead = grabbed_torrents::AheadGrab::write(
         &fx.db,
         grabbed_torrents::GrabAhead {
+            usenet_post: None,
             hash: "diedmidgrab",
             torrent_name: "Show Title - 01",
             series_id: fx.series_id,

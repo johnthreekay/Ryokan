@@ -1292,7 +1292,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
     let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
     if !blocklist.is_empty() {
         let before = scored.len();
-        scored.retain(|c| !blocklist.rejects(&c.info_hash, &c.title));
+        scored.retain(|c| !blocklist.rejects(&c.info_hash, &c.title, c.usenet.as_ref()));
         if scored.len() != before {
             tracing::debug!(
                 "blocklist: dropped {} candidate(s) for anilist_id={}",
@@ -1647,7 +1647,7 @@ async fn collect_scored_for_target(
     let blocklist = crate::models::grabbed_torrents::blocklist_snapshot(db, detail.id).await;
     if !blocklist.is_empty() {
         let before = scored.len();
-        scored.retain(|c| !blocklist.rejects(&c.info_hash, &c.title));
+        scored.retain(|c| !blocklist.rejects(&c.info_hash, &c.title, c.usenet.as_ref()));
         if scored.len() != before {
             tracing::debug!(
                 "blocklist: dropped {} candidate(s) for anilist_id={}",
@@ -2342,14 +2342,10 @@ async fn run_queries(
         }
     }
 
-    // Indexer results take the same dedup and gate. The key (hash, else
-    // title) drops a release Nyaa already returned (Prowlarr's Nyaa).
+    // Indexer results take the same dedup and gate. A hash drops a release
+    // Nyaa already returned (Prowlarr's Nyaa).
     for mut result in indexer_responses {
-        let dedupe_key = if !result.info_hash.is_empty() {
-            result.info_hash.clone()
-        } else {
-            result.title.to_lowercase()
-        };
+        let dedupe_key = result.dedupe_key();
         if seen.contains(&dedupe_key) || rejected_here.contains(&dedupe_key) {
             continue;
         }
@@ -2627,12 +2623,7 @@ fn apply_interactive_filter_and_push(
         Some(id) => id.to_string(),
         None => "nyaa".to_string(),
     };
-    let dedupe_key = if !result.info_hash.is_empty() {
-        format!("{source_tag}:{}", result.info_hash)
-    } else {
-        format!("{source_tag}:{}", result.title.to_lowercase())
-    };
-    if !seen.insert(dedupe_key) {
+    if !seen.insert(format!("{source_tag}:{}", result.dedupe_key())) {
         return;
     }
     // A SeaDex pick skips every check below (see
@@ -3368,6 +3359,7 @@ mod tests {
     async fn interactive_filter_dedup_is_per_source_not_per_hash() {
         use std::collections::HashSet;
         let nyaa_result = SearchResult {
+            usenet: None,
             match_provenance: None,
             title: "[Group] Nisemonogatari".to_string(),
             link: String::new(),
@@ -3454,6 +3446,7 @@ mod tests {
     async fn interactive_filter_still_dedups_within_a_single_source() {
         use std::collections::HashSet;
         let nyaa_result = SearchResult {
+            usenet: None,
             match_provenance: None,
             title: "[Group] Nisemonogatari".to_string(),
             link: String::new(),
@@ -4687,6 +4680,7 @@ mod tests {
         use std::collections::HashSet;
         fn mk(title: &str, hash: &str) -> SearchResult {
             SearchResult {
+                usenet: None,
                 match_provenance: None,
                 title: title.to_string(),
                 link: String::new(),
@@ -4853,6 +4847,7 @@ mod episode_set_tests {
 
     fn hit(title: &str, score: i32, is_batch: bool) -> SearchResult {
         SearchResult {
+            usenet: None,
             match_provenance: None,
             title: title.to_string(),
             link: String::new(),
@@ -5246,6 +5241,7 @@ mod one_episode_entry_tests {
     fn hit(title: &str, info_hash: &str) -> SearchResult {
         let fields = release_title::release_fields(title);
         SearchResult {
+            usenet: None,
             match_provenance: None,
             title: title.to_string(),
             link: String::new(),

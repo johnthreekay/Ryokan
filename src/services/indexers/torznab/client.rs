@@ -467,6 +467,7 @@ mod tests {
 
     fn sample_release(seeders: i32) -> Release {
         Release {
+            usenet: false,
             indexer_id: 7,
             indexer_priority: 25,
             indexer_name: "TestIndexer".to_string(),

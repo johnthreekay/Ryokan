@@ -1042,6 +1042,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     // with it only as an upgrade.
                     automatic: true,
                     indexer_id: result.indexer_id,
+                    usenet_post: result.usenet.as_ref(),
                 },
             )
             .await;

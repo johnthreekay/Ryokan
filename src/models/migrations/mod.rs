@@ -2396,6 +2396,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .await
         .ok();
 
+    // `usenet_post`: which post of its release a usenet grab took (JSON,
+    // `grabbed_torrents::UsenetPost`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN usenet_post TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+
     // Every start: a release blocklisted only while its replacement was
     // searched for, when a restart cut that search.
     crate::models::grabbed_torrents::unblock_not_fetched(db, None)

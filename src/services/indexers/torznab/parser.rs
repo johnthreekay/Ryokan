@@ -81,9 +81,6 @@ fn parse_item_block(
     let title = decode_xml(&extract_tag(block, "title"));
     let guid = decode_xml(&extract_tag(block, "guid"));
     let link = decode_xml(&extract_tag(block, "link"));
-    let pub_date_raw = decode_xml(&extract_tag(block, "pubDate"));
-    let publish_date = parse_rfc2822_to_unix(&pub_date_raw);
-
     // The enclosure URL is the download; `<link>` is sometimes a
     // comments page.
     let enclosure = parse_enclosure(block, usenet);
@@ -96,6 +93,17 @@ fn parse_item_block(
     let all_attrs = torznab_attr_pairs(block);
     let attrs = first_values(&all_attrs);
     let attr = |key: &str| attrs.get(&key.to_ascii_lowercase()).cloned();
+
+    // `pubDate` is when the indexer listed it. The post's own date is the
+    // same at every indexer.
+    let posted = attr("usenetdate")
+        .filter(|_| usenet)
+        .map_or(0, |date| parse_rfc2822_to_unix(&date));
+    let publish_date = if posted > 0 {
+        posted
+    } else {
+        parse_rfc2822_to_unix(&decode_xml(&extract_tag(block, "pubDate")))
+    };
 
     let size_bytes = attr("size")
         .and_then(|s| s.parse::<u64>().ok())
@@ -168,6 +176,7 @@ fn parse_item_block(
         guid,
         link: download_url,
         magnet,
+        usenet,
         publish_date,
         size_bytes,
         seeders,

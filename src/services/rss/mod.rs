@@ -157,6 +157,8 @@ pub struct RssItem {
     /// The day it was posted, when the feed says.
     pub posted: Option<time::Date>,
     pub source: RssSource,
+    /// A newznab item's post. `None` for a torrent, and for a direct feed.
+    pub usenet: Option<crate::models::grabbed_torrents::UsenetPost>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1907,6 +1909,14 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 continue;
             }
         }
+        // A direct feed can carry NZBs too, and says less of them.
+        let usenet_post = (client.protocol() == "usenet").then(|| {
+            let from_feed = || crate::models::grabbed_torrents::UsenetPost {
+                guid: cand.item.guid.clone(),
+                ..Default::default()
+            };
+            cand.item.usenet.clone().unwrap_or_else(from_feed)
+        });
         // Misgrab guardrails: the blocklist wins over RSS matching. A
         // release the sweep removed (or the user failed) is never
         // re-grabbed from a feed, by hash or by exact title.
@@ -1915,6 +1925,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             cand.found.series.id,
             &info_hash,
             &cand.item.title,
+            usenet_post.as_ref(),
         )
         .await
         {
@@ -2056,6 +2067,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 // only as an upgrade.
                 automatic: true,
                 indexer_id: source_indexer,
+                usenet_post: usenet_post.as_ref(),
             },
         )
         .await;
@@ -2806,6 +2818,7 @@ pub async fn match_library_title(
     // `source` is unused by the matcher.
     let fields = release_title::release_fields(title);
     let pseudo = RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),
@@ -3032,6 +3045,7 @@ impl CanonicalHistory {
 fn title_item(title: &str) -> RssItem {
     let fields = release_title::release_fields(title);
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),

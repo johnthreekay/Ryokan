@@ -103,6 +103,7 @@ fn history_matching() {
     for title in &history {
         let fields = release_title::release_fields(title);
         let pseudo = RssItem {
+            usenet: None,
             title: title.clone(),
             link: String::new(),
             guid: String::new(),

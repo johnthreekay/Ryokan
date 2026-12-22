@@ -2439,42 +2439,50 @@ async fn a_release_the_client_never_got_is_skipped_by_its_re_search_only() {
 }
 
 async fn a_refused_release_is_replaced_once(grabbed: &str) {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/"))
-        .and(query_param("page", "rss"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
-        .mount(&server)
-        .await;
-    set_nyaa_base(&server.uri());
-
-    let anilist_id: i64 = 9012;
-    let state = build_state().await;
+    let best = "[Wrong] Research Show - 03 (1080p) [WEB].mkv";
+    let next_best = "[Right] Research Show - 03 (720p) [WEB].mkv";
+    let post = (
+        "p1",
+        "Sun, 20 Dec 2026 05:02:58 +0000",
+        "Sun, 20 Dec 2026 05:00:00 +0000",
+    );
+    let (_nyaa, _usenet, state, series_id, sab) = usenet_only_fixture_serving(
+        9012,
+        "Research Show",
+        newznab_posts(best, &[post]),
+        &[(next_best, 0x9012)],
+    )
+    .await;
+    let torrents = RoutedClient::new("torrent", None);
+    install_clients(
+        &state,
+        &[(7, sab.clone()), (8, torrents.clone())],
+        Some(8),
+        Some(7),
+    )
+    .await;
     let media_root = tempfile::tempdir().unwrap();
     sqlx::query(
-        "INSERT INTO config (id, post_processing_enabled, media_root, auto_redownload_failed) \
-         VALUES (1, 1, ?1, 1) ON CONFLICT(id) DO UPDATE SET \
-         post_processing_enabled = 1, media_root = ?1, auto_redownload_failed = 1",
+        "UPDATE config SET post_processing_enabled = 1, media_root = ?, \
+         auto_redownload_failed = 1",
     )
     .bind(media_root.path().to_string_lossy().into_owned())
     .execute(&state.db)
     .await
     .unwrap();
-    let series_id = seed_series_with_cache(&state, anilist_id, "Research Show").await;
-    let best = "[Wrong] Research Show - 03 (1080p) [WEB].mkv";
-    let job = "8961b021-0358-40cd-b4a7-3ba5fd41d23e";
-    let grab_id =
-        ryokan::test_support::seed_grabbed_torrent(&state.db, series_id, job, best, &[3]).await;
-    sqlx::query(
-        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', ?), download_client_id = 1",
-    )
-    .bind(grabbed)
-    .execute(&state.db)
-    .await
-    .unwrap();
-    let client = install_recording_default_torrent_client(&state).await;
-    client.listed.lock().unwrap().push(DownloadItem {
-        hash: job.to_string(),
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(grabbed_titles(&report), [best], "{report:?}");
+    let (grab_id, job): (i64, String) = sqlx::query_as("SELECT id, hash FROM grabbed_torrents")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', ?)")
+        .bind(grabbed)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sab.listed.lock().unwrap().push(DownloadItem {
+        hash: job,
         name: "http://indexer/3".to_string(),
         size: 0,
         progress: 1.0,
@@ -2500,9 +2508,8 @@ async fn a_refused_release_is_replaced_once(grabbed: &str) {
         "{}",
         dump_logs(&state.db).await
     );
-    let calls = client.add_calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].1, RIGHT_HASH, "{grabbed}");
+    assert_eq!(sab.adds().len(), 1, "{grabbed}");
+    assert_eq!(torrents.adds().len(), 1, "{grabbed}");
     let old = ryokan::models::grabbed_torrents::get_by_id(&state.db, grab_id)
         .await
         .unwrap()
@@ -2516,16 +2523,9 @@ async fn a_refused_release_is_replaced_once(grabbed: &str) {
     ] {
         sqlx::query(sql).execute(&state.db).await.unwrap();
     }
-    let report = auto_search_episode(
-        axum::extract::State(state.clone()),
-        axum::extract::Path((anilist_id, 3_i32)),
-        axum::extract::Query(AutoSearchQuery::default()),
-    )
-    .await
-    .expect("auto-search must succeed")
-    .0;
-    assert_eq!(report.grabbed.len(), 1, "{report:?}");
-    assert_eq!(client.add_calls()[1].1, WRONG_HASH);
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(grabbed_titles(&report), [best], "{report:?}");
+    assert_eq!(sab.adds().len(), 2);
 
     unset_nyaa_base();
 }
@@ -6382,6 +6382,8 @@ struct RoutedClient {
     protocol: &'static str,
     answers: Option<&'static str>,
     adds: StdMutex<Vec<String>>,
+    /// What `list_scoped` answers.
+    listed: StdMutex<Vec<DownloadItem>>,
 }
 
 impl RoutedClient {
@@ -6390,6 +6392,7 @@ impl RoutedClient {
             protocol,
             answers,
             adds: StdMutex::new(Vec::new()),
+            listed: StdMutex::new(Vec::new()),
         })
     }
     fn adds(&self) -> Vec<String> {
@@ -6426,7 +6429,7 @@ impl DownloadClient for RoutedClient {
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(vec![])
+        Ok(self.listed.lock().unwrap().clone())
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(vec![])
@@ -6808,6 +6811,230 @@ async fn a_usenet_mirror_of_a_torrent_is_grabbed_as_its_nzb() {
     }
 }
 
+/// A newznab answer listing posts of `title`: (guid, posted, usenetdate).
+fn newznab_posts(title: &str, posts: &[(&str, &str, &str)]) -> String {
+    let items: String = posts
+        .iter()
+        .map(|(guid, listed, posted)| {
+            format!(
+                r#"<item>
+  <title>{title}</title>
+  <guid>{guid}</guid>
+  <pubDate>{listed}</pubDate>
+  <enclosure url="https://usenet.test/nzb/{guid}.nzb" length="1468006400" type="application/x-nzb"/>
+  <newznab:attr name="usenetdate" value="{posted}"/>
+</item>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+<channel>{items}</channel></rss>"#
+    )
+}
+
+async fn serve_usenet(indexer: &MockServer, feed: String) {
+    indexer.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed))
+        .mount(indexer)
+        .await;
+}
+
+async fn search_episode_3(
+    state: &AppState,
+    series_id: i64,
+) -> ryokan::services::auto_search::AutoSearchReport {
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("search");
+    report
+}
+
+/// What post-processing makes of a job SABnzbd reports as failed.
+async fn fail_the_download(state: &AppState) {
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'failed', failure_reason = 'client_error' \
+         WHERE state = 'pending'",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE episode_quality_tags SET state = 'failed'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_repost_replaces_a_usenet_post_that_failed() {
+    // The first post's articles were taken down. The indexer lists it
+    // beside the repost, same title and same size, and still does once the
+    // repost has failed as well.
+    let _gate = ENV_LOCK.lock().await;
+    let title = "[SubsPlease] Repost Show - 03 (1080p) [C0DE0003]";
+    let first = (
+        "p1",
+        "Sun, 20 Dec 2026 05:02:58 +0000",
+        "Sun, 20 Dec 2026 05:00:00 +0000",
+    );
+    let repost = (
+        "p2",
+        "Mon, 21 Dec 2026 09:02:58 +0000",
+        "Mon, 21 Dec 2026 09:00:00 +0000",
+    );
+    let (_nyaa, usenet, state, series_id, sab) =
+        usenet_only_fixture_serving(9830, "Repost Show", newznab_posts(title, &[first]), &[]).await;
+
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(grabbed_titles(&report), [title], "{report:?}");
+    fail_the_download(&state).await;
+
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(grabbed_titles(&report), Vec::<String>::new(), "{report:?}");
+
+    serve_usenet(&usenet, newznab_posts(title, &[first, repost])).await;
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [title],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(
+        sab.adds(),
+        [
+            "https://usenet.test/nzb/p1.nzb",
+            "https://usenet.test/nzb/p2.nzb"
+        ]
+    );
+    fail_the_download(&state).await;
+
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(grabbed_titles(&report), Vec::<String>::new(), "{report:?}");
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_torrent_of_a_failed_usenet_post_is_grabbed_before_a_worse_release() {
+    // AnimeTosho posts every Nyaa release to usenet under its own title.
+    let _gate = ENV_LOCK.lock().await;
+    let best = "[SubsPlease] Mirrored Show - 03 (1080p) [31F231BC].mkv";
+    let post = (
+        "p1",
+        "Sun, 20 Dec 2026 05:02:58 +0000",
+        "Sun, 20 Dec 2026 05:00:00 +0000",
+    );
+    let (_nyaa, _usenet, state, series_id, sab) = usenet_only_fixture_serving(
+        9831,
+        "Mirrored Show",
+        newznab_posts(best, &[post]),
+        &[
+            (best, 0x8301),
+            (
+                "[SubsPlease] Mirrored Show - 03 (720p) [35689A56].mkv",
+                0x8302,
+            ),
+        ],
+    )
+    .await;
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(sab.adds(), ["https://usenet.test/nzb/p1.nzb"], "{report:?}");
+    fail_the_download(&state).await;
+
+    let torrents = RoutedClient::new("torrent", None);
+    install_clients(
+        &state,
+        &[(7, sab.clone()), (8, torrents.clone())],
+        Some(8),
+        Some(7),
+    )
+    .await;
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [best],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(sab.adds().len(), 1);
+    assert_eq!(torrents.adds().len(), 1);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn an_interactive_pick_of_a_usenet_post_is_remembered_as_that_post() {
+    // Both posts are listed, and the one picked goes back with the grab as
+    // the page sends it.
+    let _gate = ENV_LOCK.lock().await;
+    let title = "[SubsPlease] Picked Show - 03 (1080p) [C0DE0003]";
+    let feed = newznab_posts(
+        title,
+        &[
+            (
+                "p1",
+                "Sun, 20 Dec 2026 05:02:58 +0000",
+                "Sun, 20 Dec 2026 05:00:00 +0000",
+            ),
+            (
+                "p2",
+                "Mon, 21 Dec 2026 09:02:58 +0000",
+                "Mon, 21 Dec 2026 09:00:00 +0000",
+            ),
+        ],
+    );
+    let (_nyaa, _usenet, state, series_id, _sab) =
+        usenet_only_fixture_serving(9832, "Picked Show", feed, &[]).await;
+    let listed = find_all_for_target(
+        &state.db,
+        &detail_for(9832, "Picked Show"),
+        &default_config(),
+        &SearchTarget::Episode(3),
+        true,
+        &[],
+        &state.indexers,
+    )
+    .await;
+    let mut posts: Vec<_> = listed.iter().map(|r| r.usenet.clone().unwrap()).collect();
+    posts.sort_by_key(|post| post.posted_at);
+    assert_eq!(
+        posts.iter().map(|p| p.guid.as_str()).collect::<Vec<_>>(),
+        ["p1", "p2"]
+    );
+    assert_eq!(posts[1].posted_at - posts[0].posted_at, 28 * 3600);
+
+    let result = serde_json::to_value(
+        listed
+            .iter()
+            .find(|r| r.usenet.as_ref().is_some_and(|p| p.guid == "p2")),
+    )
+    .unwrap();
+    let mut body = result.clone();
+    body["url"] = result["torrent"].clone();
+    let _ = ryokan::handlers::library::search::grab_interactive_result(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::response::Json(body),
+    )
+    .await
+    .expect("grab");
+    let grab: i64 = sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        ryokan::models::grabbed_torrents::usenet_post_of(&state.db, grab).await,
+        Some(posts[1].clone())
+    );
+    unset_nyaa_base();
+}
+
 #[tokio::test]
 async fn a_usenet_batch_grab_records_the_id_sabnzbd_gave() {
     // The batch grab keeps the id SABnzbd answers with, rather than the
@@ -6879,6 +7106,7 @@ async fn a_series_search_upgrades_a_film_and_judges_the_release() {
 
 fn seadex_pick(title: &str, hash: &str) -> ryokan::services::nyaa::SearchResult {
     ryokan::services::nyaa::SearchResult {
+        usenet: None,
         match_provenance: None,
         title: title.to_string(),
         link: "https://nyaa.si/view/77".into(),
@@ -7717,6 +7945,7 @@ async fn a_series_search_leaves_an_episode_another_path_grabbed_meanwhile() {
         ryokan::models::grabbed_torrents::AheadGrab::write(
             &state.db,
             ryokan::models::grabbed_torrents::GrabAhead {
+                usenet_post: None,
                 hash: &other_hash,
                 torrent_name: "[RSS] Race Show - 02 [BD 1080p].mkv",
                 series_id,
@@ -8926,4 +9155,109 @@ async fn the_franchise_pass_takes_no_number_of_the_sequels_own_season() {
     assert_eq!(best.as_deref(), Some(COUNTED_ON_PACK));
 
     unset_nyaa_base();
+}
+
+/// SABnzbd fails the post, and the pass that sees it searches again. With
+/// `repost` the feed lists the release a second time, else Nyaa has the
+/// torrent of the same title and a 720p. (what SABnzbd was sent, what the
+/// torrent client was sent, the log)
+async fn failed_usenet_job_is_replaced(
+    repost: bool,
+    anilist: i64,
+) -> (Vec<String>, Vec<String>, String) {
+    let title = "[SubsPlease] Taken Down Show - 03 (1080p) [31F231BC].mkv";
+    let worse = "[SubsPlease] Taken Down Show - 03 (720p) [35689A56].mkv";
+    let first = (
+        "p1",
+        "Sun, 20 Dec 2026 05:02:58 +0000",
+        "Sun, 20 Dec 2026 05:00:00 +0000",
+    );
+    let again = (
+        "p2",
+        "Mon, 21 Dec 2026 09:02:58 +0000",
+        "Mon, 21 Dec 2026 09:00:00 +0000",
+    );
+    let nyaa: &[(&str, u64)] = if repost {
+        &[]
+    } else {
+        &[(title, 0x9301), (worse, 0x9302)]
+    };
+    let (_nyaa, usenet, state, series_id, _) = usenet_only_fixture_serving(
+        anilist,
+        "Taken Down Show",
+        newznab_posts(title, &[first]),
+        nyaa,
+    )
+    .await;
+    let sab = RoutedClient::new("usenet", Some("f3bbfe44-6204-43d5-a678-16d8dc5faa1b"));
+    install_clients(&state, &[(7, sab.clone())], None, Some(7)).await;
+    let media_root = tempfile::tempdir().unwrap();
+    sqlx::query(
+        "UPDATE config SET post_processing_enabled = 1, media_root = ?, auto_redownload_failed = 1",
+    )
+    .bind(media_root.path().to_string_lossy().into_owned())
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let report = search_episode_3(&state, series_id).await;
+    assert_eq!(grabbed_titles(&report), [title], "{report:?}");
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-1 hour')")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    if repost {
+        serve_usenet(&usenet, newznab_posts(title, &[first, again])).await;
+    }
+    let second = RoutedClient::new("usenet", Some("0c1d2e3f-6204-43d5-a678-16d8dc5faa1b"));
+    second.listed.lock().unwrap().push(DownloadItem {
+        hash: "f3bbfe44-6204-43d5-a678-16d8dc5faa1b".to_string(),
+        name: title.to_string(),
+        size: 0,
+        progress: 1.0,
+        dlspeed: 0,
+        state: "Failed".to_string(),
+        category: "anime".to_string(),
+        eta: 0,
+        save_path: String::new(),
+        content_path: String::new(),
+        state_kind: DownloadItemState::Errored,
+        seeding_done: false,
+    });
+    let torrents = RoutedClient::new("torrent", None);
+    install_clients(
+        &state,
+        &[(7, second.clone()), (8, torrents.clone())],
+        Some(8),
+        Some(7),
+    )
+    .await;
+
+    ryokan::services::post_processing::run_once(&state).await;
+    let n = wait_for_log_like(
+        &state.db,
+        "Re-search after a failed download for%release(s)",
+    )
+    .await;
+    let logs = dump_logs(&state.db).await;
+    assert_eq!(n, 1, "{logs}");
+    unset_nyaa_base();
+    (second.adds(), torrents.adds(), logs)
+}
+
+#[tokio::test]
+async fn a_failed_usenet_job_is_replaced_by_its_repost() {
+    let _gate = ENV_LOCK.lock().await;
+    let (sab, torrents, logs) = failed_usenet_job_is_replaced(true, 9930).await;
+    assert_eq!(sab, ["https://usenet.test/nzb/p2.nzb"], "{logs}");
+    assert!(torrents.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_usenet_job_is_replaced_by_the_torrent_of_its_title() {
+    let _gate = ENV_LOCK.lock().await;
+    let (sab, torrents, logs) = failed_usenet_job_is_replaced(false, 9931).await;
+    assert!(sab.is_empty(), "{sab:?}");
+    assert_eq!(torrents.len(), 1, "{logs}");
+    // The 1080p, not the 720p (`9302`).
+    assert!(torrents[0].contains("9301"), "{torrents:?}\n{logs}");
 }

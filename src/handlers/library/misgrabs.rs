@@ -196,6 +196,7 @@ pub async fn restore_misgrab(
             );
         }
     };
+    let usenet_post = grabbed_torrents::usenet_post_of(db, row.id).await;
     // The new row first, then the client (`AheadGrab`). The failed row
     // being restored is not live, so it does not stand in the way.
     let ahead = grabbed_torrents::AheadGrab::write(
@@ -209,6 +210,7 @@ pub async fn restore_misgrab(
             source_url: &url,
             automatic: false,
             indexer_id: row.indexer_id,
+            usenet_post: usenet_post.as_ref(),
         },
     )
     .await;
@@ -840,7 +842,7 @@ mod tests {
         let row = grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap();
         assert_eq!(row.state, "failed");
         assert_eq!(row.misgrab_action.as_deref(), Some("removed"));
-        assert!(grabbed_torrents::is_blocklisted_release(&db, sid, HASH, "").await);
+        assert!(grabbed_torrents::is_blocklisted_release(&db, sid, HASH, "", None).await);
     }
 
     #[tokio::test]

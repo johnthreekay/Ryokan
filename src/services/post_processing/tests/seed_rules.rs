@@ -391,6 +391,7 @@ async fn written_ahead(fx: &ImportFixture) -> i64 {
     let ahead = grabbed_torrents::AheadGrab::write(
         &fx.db,
         grabbed_torrents::GrabAhead {
+            usenet_post: None,
             hash: HASH,
             torrent_name: TITLE,
             series_id: fx.series_id,

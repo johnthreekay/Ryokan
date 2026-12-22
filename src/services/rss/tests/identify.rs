@@ -43,6 +43,7 @@ fn series(id: i64, anilist_id: i64, title: &str, episodes: i32, year: i32) -> se
 fn item(title: &str) -> RssItem {
     let fields = release_title::release_fields(title);
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),

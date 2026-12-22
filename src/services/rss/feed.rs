@@ -236,6 +236,7 @@ pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
         } = crate::services::release_title::release_fields(&title);
 
         items.push(RssItem {
+            usenet: None,
             title,
             link,
             guid,
@@ -508,6 +509,7 @@ mod parser_tests {
 
     fn make_item(info_hash: &str, guid: &str, link: &str, title: &str) -> RssItem {
         RssItem {
+            usenet: None,
             title: title.into(),
             link: link.into(),
             guid: guid.into(),
