@@ -88,7 +88,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Cached for 30s so page loads don't keep waking a spun-down disk, and a
 /// hung network mount times out as unwritable. An empty path is never
 /// unwritable.
-pub async fn check_unwritable(bin_path: &str) -> bool {
+pub async fn check_unwritable(bin_path: &str, media_root: &str) -> bool {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() {
         return false;
@@ -100,7 +100,7 @@ pub async fn check_unwritable(bin_path: &str) -> bool {
         return *v;
     }
     let unwritable = !matches!(
-        tokio::time::timeout(PROBE_TIMEOUT, probe_writable(&bin)).await,
+        tokio::time::timeout(PROBE_TIMEOUT, probe_writable(&bin, media_root)).await,
         Ok(Ok(()))
     );
     *PROBE_CACHE.lock().unwrap() = Some((Instant::now(), bin, unwritable));
@@ -491,7 +491,8 @@ fn recycle_blocking(
     let bin = Path::new(bin);
 
     // Create the bin root first so the containment check below can
-    // canonicalize it on the first recycle too.
+    // canonicalize it on the first recycle too. `path` is there, so the
+    // media root it is in is as well.
     let bin_preexisted = bin.is_dir();
     fs::create_dir_all(bin)
         .map_err(|e| InnerErr::Unwritable(format!("create {}: {e}", bin.display())))?;
@@ -1053,13 +1054,25 @@ pub async fn summary(bin_path: &str) -> Result<(u64, u64), String> {
 
 /// Writability probe: creates the bin directory if needed and touches a
 /// probe file.
-pub async fn probe_writable(bin_path: &str) -> Result<(), String> {
+///
+/// No bin is created while the media root is missing, which is an
+/// unmounted share (`post_processing::media_root_is_there`): with the bin
+/// inside it that would make the root again on the wrong disk, and
+/// downloads would be imported there.
+pub async fn probe_writable(bin_path: &str, media_root: &str) -> Result<(), String> {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() {
         return Err("recycle bin path is empty".to_string());
     }
+    let media_root = media_root.trim().to_string();
     tokio::task::spawn_blocking(move || {
         let bin = Path::new(&bin);
+        if !bin.is_dir() && !media_root.is_empty() && !Path::new(&media_root).is_dir() {
+            return Err(format!(
+                "{} is not there, and neither is the media root {media_root}",
+                bin.display()
+            ));
+        }
         fs::create_dir_all(bin).map_err(|e| format!("create {}: {e}", bin.display()))?;
         let probe = bin.join(".ryokan-write-probe");
         fs::write(&probe, b"").map_err(|e| format!("write {}: {e}", probe.display()))?;

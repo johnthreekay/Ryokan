@@ -1078,6 +1078,55 @@ mod non_htmx_path {
         );
     }
 
+    /// A save while the library share is not mounted, with the recycle bin
+    /// inside the media root, creates neither.
+    #[tokio::test]
+    async fn general_save_never_creates_a_missing_media_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("nas");
+        let media_root = share.join("anime");
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        let resp = settings_general_submit(
+            State(state),
+            HxRequest(true),
+            axum::Form(GeneralForm {
+                media_root: media_root.display().to_string(),
+                title_language: "english".to_string(),
+                rss_master_enabled: None,
+                rss_interval_minutes: 15,
+                post_processing_enabled: None,
+                post_processing_mode: "hardlink".to_string(),
+                search_on_monitoring_change: None,
+                manual_search_auto_add: None,
+                misgrab_auto_remove: None,
+                auto_redownload_failed: None,
+                import_extra_files: None,
+                extra_file_extensions: String::new(),
+                grab_preview_mode: None,
+                auto_grab_on_add: None,
+                recycle_bin_path: media_root.join(".recycle").display().to_string(),
+                recycle_bin_age_days: 30,
+                import_stall_hours: 24,
+                series_folder_format: String::new(),
+                season_folder_format: String::new(),
+                episode_file_format: String::new(),
+                backup_schedule: String::new(),
+                backup_directory: String::new(),
+                backup_retention_count: 7,
+                backup_include_artwork: None,
+                theme: None,
+            }),
+        )
+        .await
+        .into_response();
+        let body = body_string(resp).await;
+        assert!(body.contains("not accessible"), "{body}");
+        assert!(body.contains("is not writable"), "{body}");
+        assert!(!share.exists());
+    }
+
     /// A media root that is a real directory gives no warning.
     #[tokio::test]
     async fn general_save_with_existing_media_root_emits_no_warning() {

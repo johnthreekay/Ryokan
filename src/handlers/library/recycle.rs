@@ -123,6 +123,10 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
         .as_ref()
         .map(|c| c.recycle_bin_path.clone())
         .unwrap_or_default();
+    let media_root = cfg
+        .as_ref()
+        .map(|c| c.media_root.clone())
+        .unwrap_or_default();
     let age_days = cfg.as_ref().map(|c| c.recycle_bin_age_days).unwrap_or(14);
     let enabled = !bin_path.trim().is_empty();
 
@@ -198,7 +202,7 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
         page: "library_recycle".to_string(),
         title_language,
         enabled,
-        unwritable: recycle::check_unwritable(&bin_path).await,
+        unwritable: recycle::check_unwritable(&bin_path, &media_root).await,
         bin_path,
         groups,
         total_entries,
@@ -666,6 +670,31 @@ mod tests {
         let resp = restore(State(state), Path("0123abcd".to_string())).await;
         assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
         assert!(body_string(resp).await.contains("import is running"));
+    }
+
+    /// The bin inside the media root, as the Settings placeholder has it,
+    /// with the library share not mounted. Opening the page must not make
+    /// the media root again on the local disk: an import takes a missing
+    /// one for an unmounted share and waits.
+    #[tokio::test]
+    async fn opening_the_page_never_creates_a_missing_media_root() {
+        let db = in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let media_root = tmp.path().join("nas").join("anime");
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: media_root.display().to_string(),
+                recycle_bin_path: media_root.join(".recycle").display().to_string(),
+                ..config::Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db, None);
+        let html = page(State(state), Query(RecycleQuery::default())).await.0;
+        assert!(html.contains("recycle"), "{html}");
+        assert!(!tmp.path().join("nas").exists());
     }
 
     #[tokio::test]

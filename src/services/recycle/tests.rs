@@ -623,17 +623,17 @@ async fn list_entries_orders_newest_first_and_skips_broken_manifests() {
 async fn probe_writable_reports_both_ways() {
     let tmp = tempfile::tempdir().unwrap();
     let good = tmp.path().join("bin");
-    assert!(probe_writable(good.to_str().unwrap()).await.is_ok());
+    assert!(probe_writable(good.to_str().unwrap(), "").await.is_ok());
     assert!(good.is_dir());
     assert!(!good.join(".ryokan-write-probe").exists());
     let blocker = tmp.path().join("blocker");
     fs::write(&blocker, b"x").unwrap();
     assert!(
-        probe_writable(blocker.join("bin").to_str().unwrap())
+        probe_writable(blocker.join("bin").to_str().unwrap(), "")
             .await
             .is_err()
     );
-    assert!(probe_writable("").await.is_err());
+    assert!(probe_writable("", "").await.is_err());
 }
 
 #[tokio::test]
@@ -1477,4 +1477,43 @@ fn two_mounts_of_one_disk_are_not_an_instant_move() {
     } else {
         eprintln!("skipped: {}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+/// The Settings placeholder puts the bin inside the media root
+/// (`/media/anime/.recycle`). With the library share not mounted the root
+/// is missing, which an import reads as "wait". A probe must not make it
+/// again on the local disk.
+#[tokio::test]
+async fn a_probe_makes_no_bin_while_the_media_root_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let share = tmp.path().join("nas");
+    let media_root = share.join("anime");
+    let root = media_root.to_str().unwrap();
+    let inside = media_root.join(".recycle");
+    let beside = share.join("recycle");
+    for bin in [&inside, &beside] {
+        let err = probe_writable(bin.to_str().unwrap(), root)
+            .await
+            .unwrap_err();
+        assert!(err.contains("media root"), "{err}");
+        invalidate_probe_cache();
+        assert!(check_unwritable(bin.to_str().unwrap(), root).await);
+        assert!(
+            !share.exists(),
+            "{} made {}",
+            bin.display(),
+            share.display()
+        );
+    }
+
+    // The share is back: the first probe makes the bin.
+    fs::create_dir_all(&media_root).unwrap();
+    for bin in [&inside, &beside] {
+        assert_eq!(probe_writable(bin.to_str().unwrap(), root).await, Ok(()));
+        assert!(bin.is_dir());
+    }
+    // A bin on another disk works without the media root.
+    fs::remove_dir_all(&media_root).unwrap();
+    assert_eq!(probe_writable(beside.to_str().unwrap(), root).await, Ok(()));
+    assert!(!media_root.exists());
 }

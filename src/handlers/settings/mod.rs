@@ -1912,7 +1912,8 @@ pub async fn settings_general_submit(
     }
     if !cfg.recycle_bin_path.is_empty() {
         crate::services::recycle::invalidate_probe_cache();
-        match crate::services::recycle::probe_writable(&cfg.recycle_bin_path).await {
+        match crate::services::recycle::probe_writable(&cfg.recycle_bin_path, &cfg.media_root).await
+        {
             Ok(()) => {
                 let bin = std::path::Path::new(&cfg.recycle_bin_path);
                 let root = std::path::Path::new(&cfg.media_root);
@@ -1934,7 +1935,7 @@ pub async fn settings_general_submit(
             )),
         }
         // Keep the banner flag in step with the fresh probe.
-        crate::services::recycle::check_unwritable(&cfg.recycle_bin_path).await;
+        crate::services::recycle::check_unwritable(&cfg.recycle_bin_path, &cfg.media_root).await;
     }
     if cfg.backup_schedule != "disabled" {
         let dir =
