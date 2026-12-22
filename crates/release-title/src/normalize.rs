@@ -150,7 +150,7 @@ pub(super) fn join_bit_depth(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn is_metadata(word: &str) -> bool {
+pub(super) fn is_metadata(word: &str) -> bool {
     matches!(
         classify_word(&word.to_lowercase()),
         Class::Meta | Class::Resolution(_)

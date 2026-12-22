@@ -20,6 +20,11 @@
 //! of them. The import lands a person's pick over any file, so a wrong link
 //! replaces a right episode.
 //!
+//! No step takes a one-episode match for a release that holds other entries'
+//! episodes (`outgrows`). AniList answers `Kizumonogatari` with the 2024
+//! compilation film, and a pack of the three films would be filed as its
+//! episodes 1 to 3.
+//!
 //! Every linked outcome carries the grab's episode list from
 //! [`grab_episode_list`], so callers can write the grabbed tags before
 //! post-processing runs.
@@ -28,15 +33,23 @@ mod season;
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, metadata_cache, series};
-use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list, series_names};
+use crate::services::download_client::{DownloadClient, wait_for_files};
+use crate::services::grab_commit::{
+    GrabFor, GrabSeries, file_slot_episodes, grab_episode_list, relative_title_episodes,
+    series_names,
+};
 use crate::services::identify::{self, Franchise};
-use crate::services::numbering::Numbering;
+use crate::services::numbering::{Numbering, NumberingSetting};
+use crate::services::post_processing::{self, single_entry};
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
-use crate::services::{anilist, anime_relations, auto_search, logger, metadata_sync, rss};
+use crate::services::{
+    anilist, anime_relations, auto_expand, auto_search, logger, media, metadata_sync, rss,
+};
 
 /// Result of [`resolve_or_add_series_for_grab`]: enough for the grab
 /// handler to write the linkage rows and pick the toast.
@@ -67,6 +80,9 @@ pub enum LibraryLinkOutcome {
         parsed_title: String,
         al_title: String,
     },
+    /// The hit is a single episode and the release numbers episodes past
+    /// it. Nothing is linked or added.
+    HoldsMore { al_title: String },
     /// A viable hit, but `manual_search_auto_add` is off.
     AutoAddDisabled { al_id: i64, al_title: String },
     /// The search matched but the detail fetch or the upsert failed. Kept
@@ -89,6 +105,7 @@ impl LibraryLinkOutcome {
             Self::LinkedByAnilist { .. } => "linked",
             Self::AutoAdded { .. } => "added",
             Self::AmbiguousMatch { .. } => "ambiguous",
+            Self::HoldsMore { .. } => "holds_more",
             Self::AutoAddDisabled { .. } => "auto_add_disabled",
             Self::DetailFetchFailed { .. } => "detail_fetch_failed",
             Self::SearchFailed { .. } => "search_failed",
@@ -248,7 +265,10 @@ fn is_another_entrys(
     };
     sequel
         || left_out()
-        || franchise.is_some_and(|f| identify::identify_parsed(f, release).is_veto())
+        || franchise.is_some_and(|f| {
+            identify::identify_parsed(f, release).is_veto()
+                || identify::is_another_film_of_the_run(f, release)
+        })
 }
 
 /// [`is_another_entrys`] for a library row. With no cached metadata only
@@ -319,14 +339,341 @@ async fn store_known_start(
     }
 }
 
+/// Where to read the names of the release's files, which say what it holds
+/// when its title doesn't (`Complete Movie Pack`).
+pub enum ReleaseFiles<'a> {
+    /// The client's whole list in its order, each file with whether it is
+    /// ticked: one left out of the grab shows what the release is as much
+    /// as the others do. Empty when there is none, and the title is all
+    /// there is.
+    Listed(Vec<(String, bool)>),
+    /// Just added to this client, which may still be fetching the list.
+    InClient {
+        client: &'a dyn DownloadClient,
+        hash: &'a str,
+    },
+}
+
+/// How long a grab waits for the client's file list before the title alone
+/// decides. The person is watching the Grab button meanwhile.
+const FILE_LIST_WAIT: Duration = Duration::from_secs(10);
+
+impl ReleaseFiles<'_> {
+    /// The names and which are ticked. Empty when they can't be had.
+    async fn list(self) -> Vec<(String, bool)> {
+        match self {
+            Self::Listed(files) => files,
+            // SABnzbd names a job's files only once it has fetched them.
+            Self::InClient { client, .. } if client.protocol() != "torrent" => Vec::new(),
+            Self::InClient { client, hash } => wait_for_files(client, hash, FILE_LIST_WAIT)
+                .await
+                .map(|files| files.into_iter().map(|f| (f.name, true)).collect())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// A library row as the search would have found it.
+fn entry_of(row: &series::Series) -> anilist::AnimeEntry {
+    anilist::AnimeEntry {
+        id: row.anilist_id,
+        id_mal: row.mal_id,
+        title_romaji: row.title_romaji.clone(),
+        title_english: row.title_english.clone(),
+        title_native: row.title_native.clone(),
+        cover_url: row.cover_url.clone(),
+        format: row.format.clone(),
+        status: row.status.clone(),
+        status_display: String::new(),
+        episodes: row.episodes,
+        season_year: row.season_year,
+        source: String::new(),
+        average_score: None,
+    }
+}
+
+/// The numbers an entry's names carry, Roman ones included. A film series'
+/// releases number each film by its place, so a `- 02` is the one episode
+/// of `Kizumonogatari II` or `... Chapter 2`, not one past it. A number of
+/// the show's own name (`shows`, [`numbers_of_the_show`]) counts only where
+/// the entry has it once more: `Persona 3 the Movie #1` is the first film.
+fn numbers_in_names(entry: &anilist::AnimeEntry, shows: &HashSet<i32>) -> HashSet<i32> {
+    let mut numbers = HashSet::new();
+    for name in [
+        &entry.title_romaji,
+        &entry.title_english,
+        &entry.title_native,
+    ] {
+        let mut shows = shows.clone();
+        numbers.extend(
+            name.split(|c: char| !c.is_ascii_digit())
+                .filter_map(|run| run.parse::<i32>().ok())
+                .filter(|number| !shows.remove(number)),
+        );
+        // One letter is a word or an initial (`X`), not a number.
+        numbers.extend(
+            name.split(|c: char| !c.is_alphanumeric())
+                .filter(|word| word.len() > 1 && word.chars().all(|c| c.is_ascii_uppercase()))
+                .filter_map(release_title::roman_value)
+                .map(|n| n as i32),
+        );
+    }
+    numbers
+}
+
+/// The numbers in the name a pack's numbered files share, given with each
+/// file's own: 3 for `Persona 3 the Movie - 01` and `- 02`. One that is
+/// every file's own as well can be the film's place (`Movie 2 - 02`).
+fn numbers_of_the_show<'a>(files: impl Iterator<Item = (&'a str, i32)>) -> HashSet<i32> {
+    let mut shared: Option<HashSet<i32>> = None;
+    let mut own = HashSet::new();
+    for (name, number) in files {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let show = release_title::parse(base).series_title.unwrap_or_default();
+        let numbers: HashSet<i32> = show
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|run| run.parse().ok())
+            .collect();
+        let still = match shared {
+            Some(shared) => &shared & &numbers,
+            None => numbers,
+        };
+        if still.is_empty() {
+            return still;
+        }
+        shared = Some(still);
+        own.insert(number);
+    }
+    let mut shared = shared.unwrap_or_default();
+    if own.len() == 1 {
+        shared.retain(|number| !own.contains(number));
+    }
+    shared
+}
+
+/// Whether `name` gives `number` as the film's place in its series and then
+/// names the film: `Made In Abyss Movie 3 - Dawn Of The Deep Soul`. Without
+/// the film's own name after it, `Movie 3` can be any film's.
+fn is_the_films_place(name: &str, number: i32, entry: &anilist::AnimeEntry) -> bool {
+    post_processing::FILM_NUMBER
+        .captures_iter(name)
+        .any(|caps| {
+            caps.get(1).is_some_and(|m| {
+                m.as_str().parse() == Ok(number) && al_entry_shares_token(&name[m.end()..], entry)
+            })
+        })
+}
+
+/// True when `entry` is a single episode and the release numbers episodes
+/// past it, so what it holds is another entry's, or several entries'.
+/// `series` is how the entry reads the release.
+///
+/// Only a number is evidence, or the film's own file left unticked. A film's
+/// release with no number is the film whatever else lies beside it (a
+/// trailer, a second encode), and a batch flag says nothing: BD groups put
+/// `[Fin]` on a single film too. Specials and extras are a film's own bonus
+/// files.
+///
+/// What the import would not file as the entry's doesn't count either: the
+/// files beside one named as the entry (`single_entry`), and the files of a
+/// batch that auto-expand gives to a sibling entry.
+///
+/// The import reads the ticked files alone, so they are judged alone too.
+/// The first film of a pack is no episode 1 of the third, but only the third
+/// film's own file says so, by its number or by its name (`tri_3_Kokuhaku`
+/// reads as none): left unticked, the first would be filed as it. With that
+/// file ticked, the rest of a run of films says nothing more.
+async fn outgrows(
+    state: &AppState,
+    entry: &anilist::AnimeEntry,
+    series: &GrabSeries,
+    title: &str,
+    is_batch: bool,
+    files: ReleaseFiles<'_>,
+) -> bool {
+    if entry.episodes != Some(1) {
+        return false;
+    }
+    let files = files.list().await;
+    if files.is_empty() {
+        let own_numbers = numbers_in_names(entry, &HashSet::new());
+        let numbers = relative_title_episodes(title, series, None);
+        return !release_title::parse(title).is_special_for(series.anchors())
+            && numbers.iter().any(|n| *n > 1 && !own_numbers.contains(n))
+            && !matches!(numbers.as_slice(), [only] if is_the_films_place(title, *only, entry));
+    }
+
+    // As auto-expand and the import read them: a file left out is an empty
+    // name in its place.
+    let picked: Vec<String> = files
+        .iter()
+        .map(|(name, ticked)| if *ticked { name.clone() } else { String::new() })
+        .collect();
+    let files: Vec<String> = files.into_iter().map(|(name, _)| name).collect();
+    let is_ticked = |index: usize| !picked[index].is_empty();
+
+    let numbering = series.numbering_of(title, files.iter().map(String::as_str));
+    let videos: Vec<(usize, Option<media::EpisodeSpan>)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            auto_search::is_media_filename(name)
+                && crate::handlers::grab::file_extra_tags(name, series.anchors()).is_empty()
+                && !post_processing::is_sample_file(name)
+        })
+        .map(|(index, name)| (index, media::parse_file_path_for(name, series.anchors())))
+        .collect();
+    if let [(index, Some(span))] = videos.as_slice()
+        && span.first == span.last
+        && is_the_films_place(&files[*index], span.first, entry)
+    {
+        return false;
+    }
+    let numbered = videos.iter().filter_map(|(index, span)| {
+        let span = span.filter(|span| !span.special && span.first == span.last)?;
+        Some((files[*index].as_str(), span.first))
+    });
+    let own_numbers = numbers_in_names(entry, &numbers_of_the_show(numbered));
+    let is_past = |episode: i32| episode > 1 && !own_numbers.contains(&episode);
+    // `pinned_offset`: see `PackSiblings::pinned_offset`.
+    let goes_past = |span: &Option<media::EpisodeSpan>, pinned_offset: Option<i32>| {
+        span.is_some_and(|span| {
+            !span.special
+                && span.season != Some(0)
+                && match pinned_offset {
+                    Some(offset) => span.last - offset > 1,
+                    None => file_slot_episodes(span, numbering).any(is_past),
+                }
+        })
+    };
+    // The entry's own film, by its place in the run.
+    let own_films: Vec<usize> = videos
+        .iter()
+        .filter(|(_, span)| {
+            span.is_some_and(|span| {
+                !span.special && span.first == span.last && own_numbers.contains(&span.first)
+            })
+        })
+        .map(|(index, _)| *index)
+        .collect();
+    let own_film_ticked = own_films.iter().any(|index| is_ticked(*index));
+    let own_film_left_out = !own_films.is_empty() && !own_film_ticked;
+    let by_number = own_film_left_out || videos.iter().any(|(_, span)| goes_past(span, None));
+    if !by_number && videos.iter().all(|(index, _)| is_ticked(*index)) {
+        return false;
+    }
+
+    // A MAL entry has no relations to tell more by.
+    if by_number && entry.id <= 0 {
+        return true;
+    }
+    // The import's own copy first: a film in the library is judged with
+    // AniList down.
+    let detail = match metadata_cache::get_by_provider_id(&state.db, entry.id).await {
+        Ok(Some(cached)) => cached.detail,
+        _ => match anilist::get_anime_detail(entry.id).await {
+            Ok(detail) => detail,
+            Err(_) => return by_number,
+        },
+    };
+    let franchise = identify::load_franchise(&state.db, &detail, 0, &[]).await;
+    let mut videos_read = single_entry::PackFile::all_of(files.iter().map(String::as_str));
+    for file in &mut videos_read {
+        file.wanted = is_ticked(file.idx);
+    }
+    let anchors = series.anchors().clone();
+    // Several parses a file, and a pack can hold hundreds.
+    let Ok(read) = tokio::task::spawn_blocking(move || {
+        single_entry::read(&videos_read, &anchors, Some(&franchise))
+    })
+    .await
+    else {
+        return true;
+    };
+    if read.entry.is_some() || !by_number && !read.left_out {
+        return false;
+    }
+    // Only a batch is expanded, and only an AniList entry's.
+    if !is_batch || entry.id <= 0 {
+        return true;
+    }
+    let own_film_left_out = own_film_left_out || read.left_out;
+    let mut lists = vec![(&picked, own_film_left_out)];
+    // `others` are a series' episodes, one of which has the film's number.
+    if !own_film_ticked || !read.others.is_empty() {
+        lists.push((&files, false));
+    }
+    for (names, film_left_out) in lists {
+        let pack = auto_expand::siblings_of_single_entry(
+            &state.db,
+            title,
+            names,
+            &detail,
+            numbering,
+            series.anchors(),
+        )
+        .await;
+        let pinned_offset = pack.pinned_offset(numbering);
+        let all_by_name = !pack.siblings.is_empty() && pack.siblings.iter().all(|s| !s.by_number);
+        let routed: HashSet<usize> = pack
+            .siblings
+            .into_iter()
+            .flat_map(|sibling| sibling.file_indices)
+            .collect();
+        let is_anothers = |(index, span): &(usize, Option<media::EpisodeSpan>)| {
+            !names[*index].is_empty()
+                && !routed.contains(index)
+                && (film_left_out || goes_past(span, pinned_offset))
+        };
+        if videos.iter().any(is_anothers) {
+            return true;
+        }
+        // Each ticked file names the entry it goes to, whatever the rest is.
+        if film_left_out && all_by_name {
+            return false;
+        }
+    }
+    false
+}
+
+/// [`LibraryLinkOutcome::HoldsMore`], logged here: the picker's commit
+/// logs no outcome of its own.
+async fn holds_more(
+    state: &AppState,
+    title_pref: &str,
+    entry: &anilist::AnimeEntry,
+    title: &str,
+) -> LibraryLinkOutcome {
+    let al_title = entry_display_title(title_pref, entry).to_string();
+    logger::info(
+        &state.db,
+        LogCategory::Grab,
+        &format!(
+            "Manual grab not linked: the closest match, \"{al_title}\", has one episode and the release holds more"
+        ),
+        title,
+    )
+    .await;
+    LibraryLinkOutcome::HoldsMore { al_title }
+}
+
 /// Orchestrator. See module docs for the resolution chain.
 pub async fn resolve_or_add_series_for_grab(
     state: &AppState,
     title: &str,
     is_batch: bool,
+    files: ReleaseFiles<'_>,
 ) -> LibraryLinkOutcome {
     // 1. Cheap fuzzy match (no API).
     if let Some((s, eps)) = rss::match_library_title(&state.db, title, is_batch).await {
+        // The matcher reads the title alone, which can be the whole run's.
+        if s.episodes == Some(1) {
+            let entry = entry_of(&s);
+            let grab_series = GrabSeries::of(&state.db, &s).await;
+            if outgrows(state, &entry, &grab_series, title, is_batch, files).await {
+                return holds_more(state, &title_language(&state.db).await, &entry, title).await;
+            }
+        }
         return LibraryLinkOutcome::LinkedExisting {
             series: s,
             episode_numbers: eps,
@@ -406,50 +753,37 @@ pub async fn resolve_or_add_series_for_grab(
     };
 
     // 4. The hit's id in the library.
-    if let Ok(Some(existing)) = series::get_by_anilist_id(&state.db, top.id).await {
+    let mut existing = series::get_by_anilist_id(&state.db, top.id)
+        .await
+        .ok()
+        .flatten();
+
+    // 4b. A MAL hit (AniList down) can name several library series, since
+    //     AniList splits some MAL entries in two. Link only when there is
+    //     one; never guess between them.
+    if existing.is_none() && top.id < 0 {
+        let mut rows = series::get_all_by_mal_id(&state.db, -top.id)
+            .await
+            .unwrap_or_default();
+        if rows.len() > 1 {
+            return ambiguous(&top);
+        }
+        existing = rows.pop();
+    }
+    if let Some(existing) = existing {
         if is_another_entrys_than_row(&state.db, &release, &existing).await {
             return ambiguous(&top);
         }
-        let mut eps = grab_episode_list(
-            title,
-            &GrabSeries::of(&state.db, &existing).await,
-            GrabFor::Whole,
-            is_batch,
-        );
+        let grab_series = GrabSeries::of(&state.db, &existing).await;
+        if outgrows(state, &top, &grab_series, title, is_batch, files).await {
+            return holds_more(state, &title_pref, &top, title).await;
+        }
+        let mut eps = grab_episode_list(title, &grab_series, GrabFor::Whole, is_batch);
         eps.retain(|ep| *ep <= last);
         return LibraryLinkOutcome::LinkedByAnilist {
             series: existing,
             episode_numbers: eps,
         };
-    }
-
-    // 4b. A MAL hit (AniList down) can name several library series, since
-    //     AniList splits some MAL entries in two. Link only when there is
-    //     one; never guess between them.
-    if top.id < 0 {
-        let rows = series::get_all_by_mal_id(&state.db, -top.id)
-            .await
-            .unwrap_or_default();
-        match rows.len() {
-            0 => {}
-            1 => {
-                let existing = rows.into_iter().next().expect("one row");
-                if is_another_entrys_than_row(&state.db, &release, &existing).await {
-                    return ambiguous(&top);
-                }
-                let eps = grab_episode_list(
-                    title,
-                    &GrabSeries::of(&state.db, &existing).await,
-                    GrabFor::Whole,
-                    is_batch,
-                );
-                return LibraryLinkOutcome::LinkedByAnilist {
-                    series: existing,
-                    episode_numbers: eps,
-                };
-            }
-            _ => return ambiguous(&top),
-        }
     }
 
     // 5. Refuse an auto-add when the hit shares no substantive token.
@@ -501,6 +835,15 @@ pub async fn resolve_or_add_series_for_grab(
         Some(&franchise),
     ) {
         return ambiguous(&top);
+    }
+    let numbering = anime_relations::cumulative_prior_episodes(&state.db, top.id, top.id_mal)
+        .await
+        .map_or(Numbering::relative(), |(offset, source)| {
+            Numbering::resolve(offset, source.stored(), NumberingSetting::Automatic)
+        });
+    let entry_series = GrabSeries::from_entry(&top, numbering);
+    if outgrows(state, &top, &entry_series, title, is_batch, files).await {
+        return holds_more(state, &title_pref, &top, title).await;
     }
 
     let display_title = detail_display_title(&title_pref, &detail).to_string();
@@ -867,5 +1210,46 @@ mod tests {
     #[test]
     fn pick_title_returns_empty_when_all_slots_empty() {
         assert_eq!(pick_title("english", "", "", ""), "");
+    }
+
+    fn own_numbers(name: &str, files: &[(&str, i32)]) -> Vec<i32> {
+        let entry = anilist::AnimeEntry {
+            id: 1,
+            id_mal: None,
+            title_romaji: String::new(),
+            title_english: name.to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "MOVIE".to_string(),
+            status: String::new(),
+            status_display: String::new(),
+            episodes: Some(1),
+            season_year: None,
+            source: String::new(),
+            average_score: None,
+        };
+        let shows = numbers_of_the_show(files.iter().copied());
+        let mut numbers: Vec<i32> = numbers_in_names(&entry, &shows).into_iter().collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    #[test]
+    fn a_number_of_the_shows_name_is_not_the_films() {
+        let run = [
+            ("[Group] Show 3 the Movie - 01 [BD].mkv", 1),
+            ("Pack/[Group] Show 3 the Movie - 02 [BD].mkv", 2),
+        ];
+        assert_eq!(own_numbers("Show 3 the Movie #1 Harbor", &run), [1]);
+        assert_eq!(own_numbers("Show 3 the Movie #3 Falling", &run), [3]);
+        assert_eq!(own_numbers("Show the Movie Part 2", &run), [2]);
+        // The file's own number again, and names that share none.
+        let film = [("[Group] Show Movie 2 - 02 [BD].mkv", 2)];
+        assert_eq!(own_numbers("Show Movie 2 Harbor", &film), [2]);
+        let films = [
+            ("[Group] Show 3 the Movie - 01 [BD].mkv", 1),
+            ("[Group] Harbor - 02 [BD].mkv", 2),
+        ];
+        assert_eq!(own_numbers("Show 3 the Movie #1 Harbor", &films), [1, 3]);
     }
 }

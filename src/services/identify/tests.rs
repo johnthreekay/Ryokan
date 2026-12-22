@@ -448,6 +448,53 @@ fn a_movie_series_part_number_reads_as_its_episode() {
     assert_eq!(verdict(&kizu, 2, title), Verdict::Target);
 }
 
+/// The number 1 is the first film's, though every film of the run has one
+/// episode of its own. AniList's entries and relations.
+#[test]
+fn the_first_film_of_a_run_is_none_of_the_later_ones() {
+    let monogatari: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/franchises/monogatari.json"
+    ))
+    .unwrap();
+    let is_another = |target: i64, title: &str| {
+        let franchise = monogatari.build(target, &[]).unwrap();
+        is_another_film_of_the_run(&franchise, &crate::services::release_title::parse(title))
+    };
+    let (part_1, part_2, koyomi_vamp, bakemonogatari) = (9260, 21399, 181970, 5081);
+    for (target, title, another) in [
+        (part_2, "[MTBB] Kizumonogatari - 01 (BD 1080p)", true),
+        (part_2, "[MTBB] Kizumonogatari - 02 (BD 1080p)", false),
+        (part_1, "[MTBB] Kizumonogatari - 01 (BD 1080p)", false),
+        (part_1, "[MTBB] Kizumonogatari - 02 (BD 1080p)", true),
+        // The pack holds the film.
+        (part_2, "[Group] Kizumonogatari - 01-03 (BD 1080p)", false),
+        (part_2, "[Group] Kizumonogatari - 01-02 (BD 1080p)", false),
+        // The film is named, by its number or its own words.
+        (part_2, "[Group] Kizumonogatari II - 01 (BD 1080p)", false),
+        (
+            part_2,
+            "[Group] Kizumonogatari Part 2 - 01 (BD 1080p)",
+            false,
+        ),
+        (
+            part_2,
+            "[Group] Kizumonogatari Nekketsu-hen - 01 (BD 1080p)",
+            false,
+        ),
+        (part_2, "[Group] Kizumonogatari (BD 1080p)", false),
+        (part_2, "[Group] Kizumonogatari - S00E01 (BD 1080p)", false),
+        // No part of a run, and a series.
+        (koyomi_vamp, "[MTBB] Kizumonogatari - 01 (BD 1080p)", false),
+        (
+            bakemonogatari,
+            "[Group] Bakemonogatari - 01 (BD 1080p)",
+            false,
+        ),
+    ] {
+        assert_eq!(is_another(target, title), another, "{target}: {title}");
+    }
+}
+
 #[test]
 fn a_pack_across_seasons_spans() {
     let mut aot = graph(

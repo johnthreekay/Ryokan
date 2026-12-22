@@ -362,7 +362,7 @@ async fn moving_a_film_out_keeps_the_other_work_in_the_client() {
 }
 
 /// `[Rurōni] Made in Abyss ։ Dawn of the Deep Soul` (the AnimeTosho corpus,
-/// 392342). The film's own file reads as episode 5, from `5.1ch`.
+/// 392342).
 const RURONI: &[&str] = &[
     "[Rurōni] Made in Abyss ։ Dawn of the Deep Soul (ITA BD 1080p - 5.1ch Dual Audio).mkv",
     "[Rurōni] Made in Abyss ։ Dawn of the Deep Soul - BD Menu.mkv",
@@ -377,9 +377,28 @@ const RURONI_NAMES: [&str; 3] = [
     "",
 ];
 
-/// The bigger video is not known to be the entry's. The file that reads as
-/// episode 1 is then no better: a bonus short, one of a run or by itself,
-/// or the first episode of the series (nyaa 1399092).
+/// The `5.1ch` in the film's name is no episode 5, so the film is told by its
+/// name and the numbered shorts beside it are left.
+#[tokio::test]
+async fn a_film_with_its_channels_in_its_name_is_imported_beside_its_shorts() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for is_batch in [false, true] {
+        let hash = format!("channels{is_batch}");
+        let film = "5.1ch Dual Audio).mkv";
+        let fx = film_grab(&hash, RURONI_TITLE, RURONI_NAMES, is_batch, RURONI, film).await;
+        write_library_episode(&fx, 1);
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(library_bodies(&fx), [FILM], "is_batch={is_batch}");
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    }
+}
+
+/// The bigger video is not known to be the entry's (AniList has no English
+/// title for it here). The file that reads as episode 1 is then no better: a
+/// bonus short, one of a run or by itself, or the first episode of the series
+/// (nyaa 1399092).
 #[tokio::test]
 async fn a_number_beside_a_bigger_video_replaces_no_film() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -387,14 +406,14 @@ async fn a_number_beside_a_bigger_video_replaces_no_film() {
         (
             "shorts",
             RURONI_TITLE,
-            RURONI_NAMES,
+            [RURONI_NAMES[0], "", ""],
             RURONI,
             "5.1ch Dual Audio).mkv",
         ),
         (
             "oneshort",
             RURONI_TITLE,
-            RURONI_NAMES,
+            [RURONI_NAMES[0], "", ""],
             &RURONI[..3],
             "5.1ch Dual Audio).mkv",
         ),

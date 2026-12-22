@@ -1120,6 +1120,47 @@ pub fn may_be_a_series_episode(franchise: &Franchise, parsed: &ParsedTitle) -> b
         .any(|r| (!r.fits.incompatible() || r.fits.misnumbered_only()) && names_as_well(&t, &r))
 }
 
+/// The place of a film in its run (`Kizumonogatari II`, `Part 3`).
+fn film_part(entry: &EntryCard) -> Option<i32> {
+    let part = entry.sequence.or_else(|| entry.parts.iter().max().copied());
+    part.filter(|_| entry.is_single_entry())
+}
+
+/// Whether one of the entry's names has the word.
+fn names_hold(entry: &EntryCard, word: &str) -> bool {
+    NameFields::ALL
+        .iter()
+        .flat_map(|field| entry.names.get(*field))
+        .any(|form| form.latin.iter().any(|w| w == word))
+}
+
+/// Whether the release is another film of the run the target is one part
+/// of. Groups number such films by their place, so `Girls und Panzer das
+/// Finale - 01` is the first film, though 1 is also the number of Part 3's
+/// one episode. A release that says its part, or a word no other film of
+/// the run has (`Nekketsu-hen - 01`), has named its film.
+pub fn is_another_film_of_the_run(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    let view = TitleView::of_in(parsed, franchise);
+    let target = franchise.target();
+    let (Some(own), Some((first, last))) = (film_part(target), view.claims.episodes) else {
+        return false;
+    };
+    let says_its_part = view.claims.states(own)
+        || parsed.name_zones().names.iter().any(|name| {
+            let form = NameForm::of(name);
+            [form.season, form.part, form.sequence].contains(&Some(own))
+        });
+    if (first..=last).contains(&own) || view.claims.special || says_its_part {
+        return false;
+    }
+    !view.latin.is_empty()
+        && franchise
+            .entries
+            .iter()
+            .filter(|entry| film_part(entry).is_some_and(|part| part != own))
+            .any(|entry| view.latin.iter().all(|word| names_hold(entry, word)))
+}
+
 /// Whether `file` is one of a run, numbered no higher than `highest`, that
 /// counts the films of a target released in parts. `Monogatari - S09E01`
 /// to `S09E03` are the three Kizumonogatari films, though the show they
@@ -1134,27 +1175,17 @@ pub fn may_count_its_parts(
     parsed: &ParsedTitle,
     highest: i32,
 ) -> bool {
-    let part_of = |entry: &EntryCard| {
-        let part = entry.sequence.or_else(|| entry.parts.iter().max().copied());
-        part.filter(|_| entry.is_single_entry())
-    };
     let target = franchise.target();
-    let parts = franchise.entries.iter().filter_map(part_of).max();
-    if part_of(target).is_none() || parts.is_none_or(|parts| highest > parts) {
+    let parts = franchise.entries.iter().filter_map(film_part).max();
+    if film_part(target).is_none() || parts.is_none_or(|parts| highest > parts) {
         return false;
     }
-    let holds = |entry: &EntryCard, word: &String| {
-        NameFields::ALL
-            .iter()
-            .flat_map(|field| entry.names.get(*field))
-            .any(|form| form.latin.contains(word))
-    };
     let view = TitleView::of_in(parsed, franchise);
     let written: Vec<String> = reading::split(&franchise.apart, &NameForm::of(file).latin);
     let names_the_film_beside = |series: &EntryCard| {
         written
             .iter()
-            .any(|word| holds(target, word) && !holds(series, word))
+            .any(|word| names_hold(target, word) && !names_hold(series, word))
     };
     !franchise
         .entries

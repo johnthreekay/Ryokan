@@ -875,6 +875,15 @@ pub async fn clear_detail_cache_for_tests() {
     DETAIL_CACHE.write().await.clear();
 }
 
+/// Test-only: forget every search's hits, so a test can answer a title it
+/// has searched before with another entry.
+#[cfg(any(test, feature = "test-support"))]
+pub fn clear_search_cache_for_tests() {
+    if let Ok(mut cache) = SEARCH_CACHE.lock() {
+        cache.clear();
+    }
+}
+
 /// Test-only: seed the detail cache, fresh for its 15-minute TTL.
 #[cfg(test)]
 pub async fn seed_detail_cache_for_tests(id: i64, detail: AnimeDetail) {

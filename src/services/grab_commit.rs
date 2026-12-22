@@ -62,7 +62,10 @@ pub async fn commit_grab_and_expand(
             .await;
             return None;
         }
-        None => match link_series(state, release_title, is_batch).await.0 {
+        None => match link_series(state, row, &filenames, release_title, is_batch)
+            .await
+            .0
+        {
             Some(id) => id,
             None => {
                 // Nothing to link: the torrent still downloads, but nothing imports it.
@@ -344,23 +347,37 @@ pub(crate) fn selected_file_names<'a>(
 /// (`library_link::resolve_or_add_series_for_grab`: the library match,
 /// else the AniList match, added when the Search page's auto-add is
 /// on), with the outcome for the caller's report. `None` when it names
-/// no series Ryokan may link it to, or has no title to go by.
+/// no series Ryokan may link it to, or has no title to go by. `row` is the
+/// preview, whose file list shows what the release holds, and `filenames`
+/// its selection ([`selected_file_names`]).
 pub async fn link_series(
     state: &AppState,
+    row: &PendingGrab,
+    filenames: &[String],
     release_title: &str,
     is_batch: bool,
 ) -> (
     Option<i64>,
     Option<crate::services::library_link::LibraryLinkOutcome>,
 ) {
-    use crate::services::library_link::LibraryLinkOutcome;
+    use crate::services::library_link::{LibraryLinkOutcome, ReleaseFiles};
     if release_title.trim().is_empty() {
         return (None, None);
     }
+    let files =
+        serde_json::from_str::<Vec<crate::handlers::grab::PreviewFile>>(&row.file_list_json)
+            .unwrap_or_default();
     let outcome = crate::services::library_link::resolve_or_add_series_for_grab(
         state,
         release_title,
         is_batch,
+        ReleaseFiles::Listed(
+            files
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| (f.name, filenames.get(i).is_none_or(|name| !name.is_empty())))
+                .collect(),
+        ),
     )
     .await;
     let series_id = match &outcome {
@@ -368,6 +385,7 @@ pub async fn link_series(
         | LibraryLinkOutcome::LinkedByAnilist { series, .. }
         | LibraryLinkOutcome::AutoAdded { series, .. } => Some(series.id),
         LibraryLinkOutcome::AmbiguousMatch { .. }
+        | LibraryLinkOutcome::HoldsMore { .. }
         | LibraryLinkOutcome::AutoAddDisabled { .. }
         | LibraryLinkOutcome::DetailFetchFailed { .. }
         | LibraryLinkOutcome::SearchFailed { .. }
@@ -588,6 +606,24 @@ impl GrabSeries {
     pub(crate) fn with_numbering(mut self, numbering: Numbering) -> Self {
         self.numbering = numbering;
         self
+    }
+
+    /// A search hit that is no library series yet. For an entry of one
+    /// episode: the names that tell a longer series' own numbers from the
+    /// earlier entries' are left out.
+    pub(crate) fn from_entry(entry: &anilist::AnimeEntry, numbering: Numbering) -> Self {
+        let names = [
+            entry.title_romaji.as_str(),
+            entry.title_english.as_str(),
+            entry.title_native.as_str(),
+        ];
+        Self {
+            anchors: SeriesAnchors::new(&names)
+                .with_specials_as_episodes(!media::is_tv_format(&entry.format)),
+            numbering,
+            episode_count: entry.episodes,
+            ..Self::default()
+        }
     }
 
     /// The AniList detail's episode count, when it has one: the row's

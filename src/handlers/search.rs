@@ -955,9 +955,16 @@ async fn send_release(
     let hash = canonical_id.clone();
     let mut link_outcome: Option<crate::services::library_link::LibraryLinkOutcome> = None;
     if !title.is_empty() && !hash.is_empty() {
-        let outcome =
-            crate::services::library_link::resolve_or_add_series_for_grab(&state, &title, is_batch)
-                .await;
+        let outcome = crate::services::library_link::resolve_or_add_series_for_grab(
+            &state,
+            &title,
+            is_batch,
+            crate::services::library_link::ReleaseFiles::InClient {
+                client: &*client,
+                hash: &hash,
+            },
+        )
+        .await;
 
         // Only the three linked outcomes record a grab. The rest are
         // logged.
@@ -1168,8 +1175,9 @@ async fn send_release(
                 )
                 .await;
             }
-            // The resolver has logged the failure with its reason.
-            crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. } => {}
+            // The resolver has logged these with the reason.
+            crate::services::library_link::LibraryLinkOutcome::HoldsMore { .. }
+            | crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. } => {}
             crate::services::library_link::LibraryLinkOutcome::NoMatch { parsed_title } => {
                 logger::info(
                     &state.db,
@@ -1222,6 +1230,7 @@ async fn send_release(
             al_title,
             ..
         })
+        | Some(crate::services::library_link::LibraryLinkOutcome::HoldsMore { al_title })
         | Some(crate::services::library_link::LibraryLinkOutcome::AutoAddDisabled {
             al_title,
             ..

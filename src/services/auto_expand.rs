@@ -472,6 +472,235 @@ async fn first_season_of(anilist_id: i64, detail: Option<&AnimeDetail>) -> Optio
     }
 }
 
+/// A pack's parent with its neighbors' relations grafted on, and the details
+/// of those neighbors.
+struct WalkedParent {
+    parent: AnimeDetail,
+    neighbors: HashMap<i64, AnimeDetail>,
+}
+
+async fn walk_relations(parent_detail: &AnimeDetail) -> WalkedParent {
+    // Depth-1 transitive walk: AniList misses direct edges across split
+    // sagas (Owarimonogatari doesn't list Owarimonogatari 2nd Season), so
+    // each walkable neighbor's own relations are grafted onto the parent
+    // before detection. Capped by `TRANSITIVE_WALK_MAX_FETCHES`. A neighbor
+    // that can't be fetched is skipped.
+    let mut walk_ids: Vec<i64> = Vec::new();
+    let mut walk_id_to_type: std::collections::HashMap<i64, String> =
+        std::collections::HashMap::new();
+    for rel in &parent_detail.relations {
+        if walk_ids.len() >= auto_search::TRANSITIVE_WALK_MAX_FETCHES {
+            break;
+        }
+        if !auto_search::is_transitive_walk_source(&rel.relation_type) {
+            continue;
+        }
+        if !rel.media_type.eq_ignore_ascii_case("ANIME") {
+            continue;
+        }
+        if rel.id <= 0 {
+            continue;
+        }
+        walk_ids.push(rel.id);
+        walk_id_to_type.insert(rel.id, rel.relation_type.clone());
+    }
+    let neighbor_details: std::collections::HashMap<i64, anilist::AnimeDetail> =
+        if walk_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            match anilist::get_anime_details_batch(&walk_ids).await {
+                Ok(map) => map,
+                Err(e) => {
+                    tracing::debug!(
+                        "auto-expand: transitive neighbor batch fetch failed err={}",
+                        e
+                    );
+                    // Chunks that finished before the failure are in
+                    // DETAIL_CACHE.
+                    let mut partial = std::collections::HashMap::new();
+                    for rel_id in &walk_ids {
+                        if let Some(detail) = anilist::cached_anime_detail(*rel_id).await {
+                            partial.insert(*rel_id, detail);
+                        }
+                    }
+                    if !partial.is_empty() {
+                        tracing::debug!(
+                            "auto-expand: recovered {} partial neighbor(s) from DETAIL_CACHE",
+                            partial.len()
+                        );
+                    }
+                    partial
+                }
+            }
+        };
+    for rel_id in &walk_ids {
+        if !neighbor_details.contains_key(rel_id) {
+            let rel_type = walk_id_to_type.get(rel_id).cloned().unwrap_or_default();
+            tracing::debug!(
+                "auto-expand: transitive neighbor missing from batch rel_id={} rel_type={}",
+                rel_id,
+                rel_type
+            );
+        }
+    }
+    WalkedParent {
+        parent: auto_search::expand_parent_with_transitive_relations(
+            parent_detail,
+            &neighbor_details,
+        ),
+        neighbors: neighbor_details,
+    }
+}
+
+/// The pack's names, another entry's files blank: those say nothing of how
+/// the parent's are numbered.
+fn names_left_to_the_parent(filenames: &[String], owners: &[Option<FileOwner>]) -> Vec<String> {
+    filenames
+        .iter()
+        .enumerate()
+        .map(|(i, name)| match owners.get(i) {
+            Some(Some(_)) => String::new(),
+            _ => name.clone(),
+        })
+        .collect()
+}
+
+/// The sibling entries a pack's files belong to.
+pub(crate) struct PackSiblings {
+    pub(crate) siblings: Vec<auto_search::SiblingMatch>,
+    /// The parent's part number, when it is one film of a run and the pack
+    /// has its film under that number.
+    own_film_part: Option<i32>,
+}
+
+impl PackSiblings {
+    /// The offset the parent's files are read with when its own film is
+    /// pinned: the import reads the parent's route with it
+    /// (`route_offset_for`), except under the absolute reading.
+    pub(crate) fn pinned_offset(&self, numbering: Numbering) -> Option<i32> {
+        self.own_film_part
+            .filter(|_| numbering.reading != Reading::Absolute)
+            .map(|part| part - 1)
+    }
+}
+
+/// Which files of a pack are sibling entries' and not the parent's, for a
+/// parent with one episode, before anything is written. `numbering` and
+/// `anchors` are how the parent reads the files, and `release` is the pack's
+/// title. No file is another entry's by its name here
+/// ([`files_of_other_entries`]).
+pub(crate) async fn siblings_of_single_entry(
+    db: &SqlitePool,
+    release: &str,
+    filenames: &[String],
+    parent_detail: &AnimeDetail,
+    numbering: Numbering,
+    anchors: &SeriesAnchors,
+) -> PackSiblings {
+    let walked = walk_relations(parent_detail).await;
+    siblings_of(db, release, filenames, &walked, &[], numbering, anchors).await
+}
+
+async fn siblings_of(
+    db: &SqlitePool,
+    release: &str,
+    filenames: &[String],
+    WalkedParent { parent, neighbors }: &WalkedParent,
+    owners: &[Option<FileOwner>],
+    numbering: Numbering,
+    anchors: &SeriesAnchors,
+) -> PackSiblings {
+    let named_elsewhere = |i: usize| owners.get(i).is_some_and(Option::is_some);
+    let parents_names = names_left_to_the_parent(filenames, owners);
+    // A one-film part's own film (`S09E02` or `02` of three films numbered
+    // 1 to 3, grabbed for Part 2) stays with the parent as its episode 1:
+    // what the narrowing leaves of such a pack is that file alone, which
+    // the range fallback would read as past the parent's one episode and
+    // give to the next part. Its number also says the pack counts on from
+    // the earlier parts. Found by the import's own reading of each name.
+    let film_part = auto_search::film_part_number(parent);
+    let own_film: Option<(i32, Vec<usize>)> = film_part
+        .map(|part| {
+            let files = (0..filenames.len())
+                .filter(|&i| {
+                    auto_search::is_media_filename(&filenames[i])
+                        && !named_elsewhere(i)
+                        && media::parse_file_path_for(&filenames[i], anchors).is_some_and(|span| {
+                            !span.special && span.first == part && span.last == part
+                        })
+                })
+                .collect();
+            (part, files)
+        })
+        .filter(|(_, files): &(i32, Vec<usize>)| !files.is_empty());
+    let detect_names: Vec<String> = match &own_film {
+        Some((_, own)) => filenames
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                if own.contains(&i) {
+                    String::new()
+                } else {
+                    name.clone()
+                }
+            })
+            .collect(),
+        None => filenames.to_vec(),
+    };
+    let offset = match &own_film {
+        Some((part, _)) => part - 1,
+        None => counts_on_from(&parents_names, numbering, anchors),
+    };
+    let facts = pack_facts(db, parent, neighbors, release).await;
+    let detect = |names: &[String]| {
+        // A film part whose own number is not in the pack as an episode
+        // (TVDB's `S00E19`): the numbers do not say where the parts begin, so
+        // only a subtitle can name a sibling.
+        if film_part.is_some() && own_film.is_none() {
+            auto_search::detect_siblings_by_subtitle(names, parent, offset, &facts)
+        } else {
+            auto_search::detect_siblings_numbered_from(names, parent, offset, &facts)
+        }
+    };
+    let mut siblings = detect(&detect_names);
+    if owners.iter().any(Option::is_some) {
+        // A file's own name outranks a sibling's subtitle or a range of
+        // numbers that would hold it. A name that fits several entries still
+        // says its number does not run on from the parent's.
+        let contradicted = siblings.iter().any(|s| {
+            s.file_indices.iter().any(|i| match owners.get(*i) {
+                Some(Some(FileOwner::Entry(e))) => e.id != s.anilist_id,
+                Some(Some(FileOwner::Unclear)) => s.by_number,
+                _ => false,
+            })
+        });
+        if contradicted {
+            let by_subtitle: std::collections::HashSet<usize> = siblings
+                .iter()
+                .filter(|s| !s.by_number)
+                .flat_map(|s| s.file_indices.iter().copied())
+                .collect();
+            let unnamed: Vec<String> = detect_names
+                .iter()
+                .zip(owners)
+                .enumerate()
+                .map(|(i, (name, owner))| match owner {
+                    None => name.clone(),
+                    Some(FileOwner::Unclear) if by_subtitle.contains(&i) => name.clone(),
+                    Some(_) => String::new(),
+                })
+                .collect();
+            siblings = detect(&unnamed);
+        }
+        let named = siblings_by_name(db, parent, filenames, owners).await;
+        prefer_names(&mut siblings, named, owners);
+    }
+    PackSiblings {
+        siblings,
+        own_film_part: own_film.map(|(part, _)| part),
+    }
+}
+
 /// Which of the two call sites is asking.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum When {
@@ -573,87 +802,14 @@ async fn expand(
     )
     .await;
 
-    // Depth-1 transitive walk: AniList misses direct edges across split
-    // sagas (Owarimonogatari doesn't list Owarimonogatari 2nd Season), so
-    // each walkable neighbor's own relations are grafted onto the parent
-    // before detection. Capped by `TRANSITIVE_WALK_MAX_FETCHES`. A neighbor
-    // that can't be fetched is skipped.
-    let mut walk_ids: Vec<i64> = Vec::new();
-    let mut walk_id_to_type: std::collections::HashMap<i64, String> =
-        std::collections::HashMap::new();
-    for rel in &parent_detail.relations {
-        if walk_ids.len() >= auto_search::TRANSITIVE_WALK_MAX_FETCHES {
-            break;
-        }
-        if !auto_search::is_transitive_walk_source(&rel.relation_type) {
-            continue;
-        }
-        if !rel.media_type.eq_ignore_ascii_case("ANIME") {
-            continue;
-        }
-        if rel.id <= 0 {
-            continue;
-        }
-        walk_ids.push(rel.id);
-        walk_id_to_type.insert(rel.id, rel.relation_type.clone());
-    }
-    let neighbor_details: std::collections::HashMap<i64, anilist::AnimeDetail> =
-        if walk_ids.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            match anilist::get_anime_details_batch(&walk_ids).await {
-                Ok(map) => map,
-                Err(e) => {
-                    tracing::debug!(
-                        "auto-expand: transitive neighbor batch fetch failed err={}",
-                        e
-                    );
-                    // Chunks that finished before the failure are in
-                    // DETAIL_CACHE.
-                    let mut partial = std::collections::HashMap::new();
-                    for rel_id in &walk_ids {
-                        if let Some(detail) = anilist::cached_anime_detail(*rel_id).await {
-                            partial.insert(*rel_id, detail);
-                        }
-                    }
-                    if !partial.is_empty() {
-                        tracing::debug!(
-                            "auto-expand: recovered {} partial neighbor(s) from DETAIL_CACHE",
-                            partial.len()
-                        );
-                    }
-                    partial
-                }
-            }
-        };
-    for rel_id in &walk_ids {
-        if !neighbor_details.contains_key(rel_id) {
-            let rel_type = walk_id_to_type.get(rel_id).cloned().unwrap_or_default();
-            tracing::debug!(
-                "auto-expand: transitive neighbor missing from batch rel_id={} rel_type={}",
-                rel_id,
-                rel_type
-            );
-        }
-    }
-    let expanded_parent =
-        auto_search::expand_parent_with_transitive_relations(parent_detail, &neighbor_details);
+    let walked = walk_relations(parent_detail).await;
     // A number in the parent's own name is never a file's episode, and an
     // absolute-numbered file lands in its relative slot. The anchors are the
     // import's own (`series_anchors`), so both read a file alike.
     let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
-    let owners =
-        files_of_other_entries(db, parent_row.as_ref(), &expanded_parent, whole_list).await;
+    let owners = files_of_other_entries(db, parent_row.as_ref(), &walked.parent, whole_list).await;
     let named_elsewhere = |i: usize| owners.get(i).is_some_and(Option::is_some);
-    // Another entry's files say nothing of how the parent's are numbered.
-    let parents_names: Vec<String> = filenames
-        .iter()
-        .enumerate()
-        .map(|(i, name)| match named_elsewhere(i) {
-            true => String::new(),
-            false => name.clone(),
-        })
-        .collect();
+    let parents_names = names_left_to_the_parent(filenames, &owners);
     let (parent_numbering, parent_anchors) = match &parent_row {
         Some(row) => {
             let release = cour_tags::Release {
@@ -696,89 +852,18 @@ async fn expand(
                 .with_specials_as_episodes(!media::is_tv_format(&parent_detail.format)),
         ),
     };
-    // A one-film part's own film (`S09E02` or `02` of three films numbered
-    // 1 to 3, grabbed for Part 2) stays with the parent as its episode 1:
-    // what the narrowing leaves of such a pack is that file alone, which
-    // the range fallback would read as past the parent's one episode and
-    // give to the next part. Its number also says the pack counts on from
-    // the earlier parts. Found by the import's own reading of each name.
-    let film_part = auto_search::film_part_number(parent_detail);
-    let own_film: Option<(i32, Vec<usize>)> = film_part
-        .map(|part| {
-            let files = (0..filenames.len())
-                .filter(|&i| {
-                    auto_search::is_media_filename(&filenames[i])
-                        && !named_elsewhere(i)
-                        && media::parse_file_path_for(&filenames[i], &parent_anchors).is_some_and(
-                            |span| !span.special && span.first == part && span.last == part,
-                        )
-                })
-                .collect();
-            (part, files)
-        })
-        .filter(|(_, files): &(i32, Vec<usize>)| !files.is_empty());
-    let detect_names: Vec<String> = match &own_film {
-        Some((_, own)) => filenames
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                if own.contains(&i) {
-                    String::new()
-                } else {
-                    name.clone()
-                }
-            })
-            .collect(),
-        None => filenames.to_vec(),
-    };
-    let offset = match &own_film {
-        Some((part, _)) => part - 1,
-        None => counts_on_from(&parents_names, parent_numbering, &parent_anchors),
-    };
-    let facts = pack_facts(db, &expanded_parent, &neighbor_details, torrent_title).await;
-    let detect = |names: &[String]| {
-        // A film part whose own number is not in the pack as an episode
-        // (TVDB's `S00E19`): the numbers do not say where the parts begin, so
-        // only a subtitle can name a sibling.
-        if film_part.is_some() && own_film.is_none() {
-            auto_search::detect_siblings_by_subtitle(names, &expanded_parent, offset, &facts)
-        } else {
-            auto_search::detect_siblings_numbered_from(names, &expanded_parent, offset, &facts)
-        }
-    };
-    let mut siblings = detect(&detect_names);
-    if owners.iter().any(Option::is_some) {
-        // A file's own name outranks a sibling's subtitle or a range of
-        // numbers that would hold it. A name that fits several entries still
-        // says its number does not run on from the parent's.
-        let contradicted = siblings.iter().any(|s| {
-            s.file_indices.iter().any(|i| match owners.get(*i) {
-                Some(Some(FileOwner::Entry(e))) => e.id != s.anilist_id,
-                Some(Some(FileOwner::Unclear)) => s.by_number,
-                _ => false,
-            })
-        });
-        if contradicted {
-            let by_subtitle: std::collections::HashSet<usize> = siblings
-                .iter()
-                .filter(|s| !s.by_number)
-                .flat_map(|s| s.file_indices.iter().copied())
-                .collect();
-            let unnamed: Vec<String> = detect_names
-                .iter()
-                .zip(&owners)
-                .enumerate()
-                .map(|(i, (name, owner))| match owner {
-                    None => name.clone(),
-                    Some(FileOwner::Unclear) if by_subtitle.contains(&i) => name.clone(),
-                    Some(_) => String::new(),
-                })
-                .collect();
-            siblings = detect(&unnamed);
-        }
-        let named = siblings_by_name(db, &expanded_parent, filenames, &owners).await;
-        prefer_names(&mut siblings, named, &owners);
-    }
+    let pack = siblings_of(
+        db,
+        torrent_title,
+        filenames,
+        &walked,
+        &owners,
+        parent_numbering,
+        &parent_anchors,
+    )
+    .await;
+    let pinned_offset = pack.pinned_offset(parent_numbering);
+    let siblings = pack.siblings;
 
     // No early return without siblings: the parent-file walk below still
     // corrects the grab's `episode_numbers` / `is_batch` from the files. A
@@ -1001,14 +1086,6 @@ async fn expand(
                 && !left_specials.contains(i)
         })
         .collect();
-
-    // The offset the parent's files are read with when its own film is
-    // pinned: the import reads the parent's route with it
-    // (`route_offset_for`), except under the absolute reading.
-    let pinned_offset = own_film
-        .as_ref()
-        .filter(|_| parent_numbering.reading != Reading::Absolute)
-        .map(|(part, _)| part - 1);
 
     // Write grabbed rows for parent files past `parent_episode_numbers` (a
     // BD can split a double-length episode, giving 13 files for AniList's

@@ -385,6 +385,7 @@ async fn link_report(
             })
         }
         LibraryLinkOutcome::AmbiguousMatch { al_title, .. }
+        | LibraryLinkOutcome::HoldsMore { al_title }
         | LibraryLinkOutcome::AutoAddDisabled { al_title, .. }
         | LibraryLinkOutcome::DetailFetchFailed { al_title, .. } => Some(al_title.clone()),
         LibraryLinkOutcome::SearchFailed { .. } | LibraryLinkOutcome::NoMatch { .. } => None,
@@ -1129,6 +1130,10 @@ pub async fn grab_confirm(
     }
     let wanted_set: std::collections::HashSet<usize> = wanted.iter().copied().collect();
     let unwanted: Vec<usize> = (0..total).filter(|i| !wanted_set.contains(i)).collect();
+    // Sibling auto-expand sees only the selected files, so a sibling
+    // whose episodes were all unticked gets no library row.
+    let selected_filenames =
+        grab_commit::selected_file_names(files.iter().map(|f| f.name.as_str()), &wanted);
 
     let release_title =
         extract_release_title(&row.release_metadata_json).unwrap_or_else(|| row.info_hash.clone());
@@ -1151,7 +1156,9 @@ pub async fn grab_confirm(
     let held_by =
         crate::models::grabbed_torrents::pending_series_for_hash(&state.db, &row.info_hash).await;
     if held_by.is_some() && row.series_id.is_none() && release_title != row.info_hash {
-        let (series_id, outcome) = grab_commit::link_series(&state, &release_title, is_batch).await;
+        let (series_id, outcome) =
+            grab_commit::link_series(&state, &row, &selected_filenames, &release_title, is_batch)
+                .await;
         row.series_id = series_id;
         link = outcome;
     }
@@ -1210,13 +1217,12 @@ pub async fn grab_confirm(
         ));
     }
 
-    // Sibling auto-expand sees only the selected files, so a sibling
-    // whose episodes were all unticked gets no library row. Commit before
-    // deleting the pending row: a failed commit leaves it for the sweep.
-    let selected_filenames =
-        grab_commit::selected_file_names(files.iter().map(|f| f.name.as_str()), &wanted);
+    // Commit before deleting the pending row: a failed commit leaves it for
+    // the sweep.
     if row.series_id.is_none() && link.is_none() && release_title != row.info_hash {
-        let (series_id, outcome) = grab_commit::link_series(&state, &release_title, is_batch).await;
+        let (series_id, outcome) =
+            grab_commit::link_series(&state, &row, &selected_filenames, &release_title, is_batch)
+                .await;
         row.series_id = series_id;
         link = outcome;
     }

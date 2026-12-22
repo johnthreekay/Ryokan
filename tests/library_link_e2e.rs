@@ -4,13 +4,27 @@
 //! resolver with a release title, and checks the outcome and whether a
 //! series row was written.
 
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
-use ryokan::models::{config, metadata_cache, series};
+use async_trait::async_trait;
+use axum::Json;
+use axum::extract::State;
+use ryokan::handlers::grab::{GrabConfirmForm, grab_confirm};
+use ryokan::handlers::search::{GrabForm, grab_release};
+use ryokan::models::{config, metadata_cache, pending_grabs, series};
 use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
-use ryokan::services::library_link::{LibraryLinkOutcome, resolve_or_add_series_for_grab};
+use ryokan::services::download_client::{
+    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+};
+use ryokan::services::grab_commit::commit_grab_and_expand;
+use ryokan::services::library_link::{
+    LibraryLinkOutcome, ReleaseFiles, resolve_or_add_series_for_grab,
+};
 use ryokan::services::{anibridge, anilist};
-use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
+use ryokan::test_support::{build_test_app_state, count_series, in_memory_pool, seed_series};
 use serde_json::json;
 use tokio::sync::Mutex;
 use wiremock::matchers::{body_string_contains, method, path};
@@ -91,8 +105,8 @@ fn detail_response(id: i64, title: &str) -> serde_json::Value {
 }
 
 /// Starts the AniList mock, points the env var at it and resets the
-/// rate-limit state. The caller unsets the variable at the end. The
-/// fallbacks answer nothing: an added series' metadata is fetched in the
+/// rate-limit state. The caller ends on [`teardown`]. The providers behind
+/// AniList get a dead address: an added series' metadata is fetched in the
 /// background, past the end of the test.
 async fn al_mock_server() -> MockServer {
     anilist::reset_state_for_tests();
@@ -105,9 +119,11 @@ async fn al_mock_server() -> MockServer {
     mock
 }
 
+/// Points AniList at a dead address rather than back at the real one: the
+/// refresh of an added series is a task of its own and can outlast the test.
 fn teardown() {
     unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9");
     }
     anilist::reset_state_for_tests();
 }
@@ -132,6 +148,7 @@ async fn linked_existing_short_circuits_without_al_call() {
         &state,
         "[Group] Mob Psycho 100 III - 12 [1080p].mkv",
         false,
+        ReleaseFiles::Listed(vec![]),
     )
     .await;
 
@@ -171,9 +188,13 @@ async fn linked_by_anilist_finds_existing_series_via_al_id() {
     let state = build_test_app_state(db.clone(), None);
     seed_series(&db, 999, "ZZZZZZZZZZZZZZZZ").await;
 
-    let outcome =
-        resolve_or_add_series_for_grab(&state, "[Group] Bocchi the Rock! - 01 [1080p].mkv", false)
-            .await;
+    let outcome = resolve_or_add_series_for_grab(
+        &state,
+        "[Group] Bocchi the Rock! - 01 [1080p].mkv",
+        false,
+        ReleaseFiles::Listed(vec![]),
+    )
+    .await;
 
     match outcome {
         LibraryLinkOutcome::LinkedByAnilist { series, .. } => {
@@ -222,8 +243,13 @@ async fn auto_added_inserts_series_and_links_when_toggle_on() {
         "pre-condition: no series row for id=777"
     );
 
-    let outcome =
-        resolve_or_add_series_for_grab(&state, "[Group] Frieren - 01 [1080p].mkv", false).await;
+    let outcome = resolve_or_add_series_for_grab(
+        &state,
+        "[Group] Frieren - 01 [1080p].mkv",
+        false,
+        ReleaseFiles::Listed(vec![]),
+    )
+    .await;
 
     match outcome {
         LibraryLinkOutcome::AutoAdded { series, .. } => {
@@ -262,8 +288,13 @@ async fn auto_add_disabled_returns_disabled_outcome_without_upsert() {
     cfg.manual_search_auto_add = false;
     config::save_config(&db, &cfg).await.expect("save config");
 
-    let outcome =
-        resolve_or_add_series_for_grab(&state, "[Group] Some Series - 01 [1080p].mkv", false).await;
+    let outcome = resolve_or_add_series_for_grab(
+        &state,
+        "[Group] Some Series - 01 [1080p].mkv",
+        false,
+        ReleaseFiles::Listed(vec![]),
+    )
+    .await;
 
     match outcome {
         LibraryLinkOutcome::AutoAddDisabled { al_id, .. } => {
@@ -306,6 +337,7 @@ async fn ambiguous_match_refuses_unrelated_al_top_hit() {
         &state,
         "[Group] Mob Psycho 100 III - 01 [1080p].mkv",
         false,
+        ReleaseFiles::Listed(vec![]),
     )
     .await;
 
@@ -388,7 +420,9 @@ async fn a_release_noted_as_another_entry_adds_no_series() {
         "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
         "[AnimeSkulls] Jojo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) Episode 01 [1080p] [Dual.Audio] [x265] [RD]",
     ] {
-        let outcome = resolve_or_add_series_for_grab(&state, release, false).await;
+        let outcome =
+            resolve_or_add_series_for_grab(&state, release, false, ReleaseFiles::Listed(vec![]))
+                .await;
         assert!(
             matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }),
             "{release}: {outcome:?}"
@@ -411,7 +445,9 @@ async fn a_release_noted_as_another_entry_adds_no_series() {
             20474,
         ),
     ] {
-        match resolve_or_add_series_for_grab(&state, release, false).await {
+        match resolve_or_add_series_for_grab(&state, release, false, ReleaseFiles::Listed(vec![]))
+            .await
+        {
             LibraryLinkOutcome::AutoAdded { series, .. } => assert_eq!(series.anilist_id, id),
             other => panic!("{release}: {other:?}"),
         }
@@ -482,7 +518,8 @@ async fn a_pack_with_a_films_year_links_to_its_first_season() {
     }
 
     let pack = "[Xspitfire911] Kimetsu No Yaiba S01 > S04 + FILM Mugenjou Hen 2025 BDRIP 1080p X265 10bit VOSTFR";
-    let outcome = resolve_or_add_series_for_grab(&state, pack, false).await;
+    let outcome =
+        resolve_or_add_series_for_grab(&state, pack, false, ReleaseFiles::Listed(vec![])).await;
     let linked = match &outcome {
         LibraryLinkOutcome::LinkedExisting { series, .. }
         | LibraryLinkOutcome::LinkedByAnilist { series, .. } => series.id,
@@ -666,7 +703,9 @@ async fn a_pack_of_seasons_is_linked_to_one_it_holds() {
         ] {
             let db = library_of(&MOB, library, hydrated).await;
             let state = build_test_app_state(db, None);
-            let outcome = resolve_or_add_series_for_grab(&state, release, true).await;
+            let outcome =
+                resolve_or_add_series_for_grab(&state, release, true, ReleaseFiles::Listed(vec![]))
+                    .await;
             if linked_to(&outcome) != Some(wanted.0) {
                 wrong.push(format!(
                     "library {library:?}, hydrated {hydrated}: {:?}, not {wanted:?}",
@@ -691,7 +730,9 @@ async fn a_pack_of_seasons_is_not_linked_to_a_later_one_anilist_answers_with() {
     for hydrated in [true, false] {
         let db = library_of(&OVERLORD, &[3], hydrated).await;
         let state = build_test_app_state(db, None);
-        let outcome = resolve_or_add_series_for_grab(&state, release, true).await;
+        let outcome =
+            resolve_or_add_series_for_grab(&state, release, true, ReleaseFiles::Listed(vec![]))
+                .await;
         if !matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }) {
             wrong.push(format!("hydrated {hydrated}: {:?}", linked_to(&outcome)));
         }
@@ -713,7 +754,8 @@ async fn a_pack_of_later_seasons_adds_and_links_no_first_season() {
     for (library, hydrated) in [(&[][..], false), (&[0], false), (&[0], true)] {
         let db = library_of(&SLAYER, library, hydrated).await;
         let state = build_test_app_state(db.clone(), None);
-        let outcome = resolve_or_add_series_for_grab(&state, later, true).await;
+        let outcome =
+            resolve_or_add_series_for_grab(&state, later, true, ReleaseFiles::Listed(vec![])).await;
         let rows: usize = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM series")
             .fetch_one(&db)
             .await
@@ -729,7 +771,8 @@ async fn a_pack_of_later_seasons_adds_and_links_no_first_season() {
     let db = library_of(&SLAYER, &[], false).await;
     let state = build_test_app_state(db, None);
     let whole = "[Group] Kimetsu no Yaiba (Seasons 1-5) [BD 1080p] (Batch)";
-    let added = resolve_or_add_series_for_grab(&state, whole, true).await;
+    let added =
+        resolve_or_add_series_for_grab(&state, whole, true, ReleaseFiles::Listed(vec![])).await;
     teardown();
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(
@@ -774,9 +817,13 @@ async fn detail_fetch_failed_when_al_search_hits_but_detail_5xxs() {
         "pre-condition: no series row for id=444"
     );
 
-    let outcome =
-        resolve_or_add_series_for_grab(&state, "[Group] Dungeon Meshi - 01 [1080p].mkv", false)
-            .await;
+    let outcome = resolve_or_add_series_for_grab(
+        &state,
+        "[Group] Dungeon Meshi - 01 [1080p].mkv",
+        false,
+        ReleaseFiles::Listed(vec![]),
+    )
+    .await;
 
     match outcome {
         LibraryLinkOutcome::DetailFetchFailed { al_id, al_title } => {
@@ -825,6 +872,7 @@ async fn no_match_when_al_search_empty() {
         &state,
         "[Group] Some Random Title That Does Not Exist - 01 [1080p].mkv",
         false,
+        ReleaseFiles::Listed(vec![]),
     )
     .await;
 
@@ -863,6 +911,7 @@ async fn search_failed_when_neither_provider_answers() {
         &state,
         "[Group] A Show Nobody Answers For - 01 [1080p].mkv",
         false,
+        ReleaseFiles::Listed(vec![]),
     )
     .await;
 
@@ -917,7 +966,8 @@ async fn a_mal_hit_shared_by_two_library_series_links_neither() {
             .await
             .unwrap();
     }
-    let outcome = resolve_or_add_series_for_grab(&state, release, false).await;
+    let outcome =
+        resolve_or_add_series_for_grab(&state, release, false, ReleaseFiles::Listed(vec![])).await;
     assert!(
         matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }),
         "{outcome:?}"
@@ -936,7 +986,8 @@ async fn a_mal_hit_shared_by_two_library_series_links_neither() {
         .execute(&db)
         .await
         .unwrap();
-    let outcome = resolve_or_add_series_for_grab(&state, release, false).await;
+    let outcome =
+        resolve_or_add_series_for_grab(&state, release, false, ReleaseFiles::Listed(vec![])).await;
 
     unsafe {
         std::env::remove_var("JIKAN_API_BASE");
@@ -1027,7 +1078,9 @@ async fn a_later_seasons_tag_adds_and_links_that_season() {
 
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
-    match resolve_or_add_series_for_grab(&state, SPY_S03E13, false).await {
+    match resolve_or_add_series_for_grab(&state, SPY_S03E13, false, ReleaseFiles::Listed(vec![]))
+        .await
+    {
         LibraryLinkOutcome::AutoAdded {
             series,
             episode_numbers,
@@ -1046,7 +1099,14 @@ async fn a_later_seasons_tag_adds_and_links_that_season() {
         let db = in_memory_pool().await;
         let state = build_test_app_state(db.clone(), None);
         seed_series(&db, 140960, title).await;
-        match resolve_or_add_series_for_grab(&state, SPY_S03E13, false).await {
+        match resolve_or_add_series_for_grab(
+            &state,
+            SPY_S03E13,
+            false,
+            ReleaseFiles::Listed(vec![]),
+        )
+        .await
+        {
             LibraryLinkOutcome::AutoAdded { series, .. } => assert_eq!(series.anilist_id, 177937),
             other => panic!("{title}: {other:?}"),
         }
@@ -1056,7 +1116,9 @@ async fn a_later_seasons_tag_adds_and_links_that_season() {
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
     seed_series(&db, 177937, "ZZZZZZZZZZZZZZZZ").await;
-    match resolve_or_add_series_for_grab(&state, SPY_S03E13, false).await {
+    match resolve_or_add_series_for_grab(&state, SPY_S03E13, false, ReleaseFiles::Listed(vec![]))
+        .await
+    {
         LibraryLinkOutcome::LinkedByAnilist { series, .. } => {
             assert_eq!(series.anilist_id, 177937);
         }
@@ -1082,7 +1144,9 @@ async fn a_later_season_nothing_places_adds_and_links_nothing() {
         if let Some(title) = seeded {
             seed_series(&db, 140960, title).await;
         }
-        let outcome = resolve_or_add_series_for_grab(&state, SPY_S03E13, false).await;
+        let outcome =
+            resolve_or_add_series_for_grab(&state, SPY_S03E13, false, ReleaseFiles::Listed(vec![]))
+                .await;
         assert!(
             matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }),
             "{outcome:?}"
@@ -1113,7 +1177,7 @@ async fn a_tag_past_a_seasons_first_parts_is_the_part_that_holds_it() {
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
     let title = "[ToonsHub] Dr Stone S04E37 1080p CR WEB-DL AAC2.0 H.264";
-    match resolve_or_add_series_for_grab(&state, title, false).await {
+    match resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![])).await {
         LibraryLinkOutcome::AutoAdded {
             series,
             episode_numbers,
@@ -1124,6 +1188,43 @@ async fn a_tag_past_a_seasons_first_parts_is_the_part_that_holds_it() {
         }
         other => panic!("expected the third part to be added, got {other:?}"),
     }
+    teardown();
+}
+
+/// AniList finds nothing for a name with `S2` in it, and lists the season
+/// for the name without.
+#[tokio::test]
+async fn a_name_with_its_season_is_searched_without_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::clear_cache_for_tests().await;
+    mount_show(&mock, "Hotel Inhumans S2", &[]).await;
+    mount_show(
+        &mock,
+        "Hotel Inhumans",
+        &[
+            (184034, "Hotel Inhumans", 13),
+            (199426, "Hotel Inhumans 2nd Season", 13),
+        ],
+    )
+    .await;
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let title = "[SubsPlease] Hotel Inhumans S2 - 12 (480p) [D1AEBDF5].mkv";
+    match resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![])).await {
+        LibraryLinkOutcome::AutoAdded {
+            series,
+            episode_numbers,
+            ..
+        } => {
+            assert_eq!(series.anilist_id, 199426);
+            assert_eq!(episode_numbers, vec![12]);
+        }
+        other => panic!("expected the second season to be added, got {other:?}"),
+    }
+    assert_eq!(series_ids(&db).await, vec![199426]);
     teardown();
 }
 
@@ -1170,7 +1271,8 @@ async fn a_numeral_in_the_shows_name_is_not_its_season() {
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
     let title = "The Prince of Tennis II S05E03 Men Who Never Give Up 1080p CR WEB-DL AAC2.0 H.264-VARYG (Shin Tennis no Ouji-sama, Multi-Subs)";
-    let outcome = resolve_or_add_series_for_grab(&state, title, false).await;
+    let outcome =
+        resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![])).await;
     let added = series_ids(&db).await;
     teardown();
     assert_eq!(added, vec![199068], "{outcome:?}");
@@ -1206,7 +1308,8 @@ async fn a_part_in_the_episodes_title_is_no_part_of_the_season() {
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
     let title = "JUJUTSU KAISEN S03E11 Tokyo No 1 Colony Part 5 1080p CR WEB-DL AAC2.0 H.264-VARYG";
-    let outcome = resolve_or_add_series_for_grab(&state, title, false).await;
+    let outcome =
+        resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![])).await;
     let added = series_ids(&db).await;
     teardown();
     assert_eq!(added, vec![172463], "{outcome:?}");
@@ -1243,7 +1346,8 @@ async fn a_season_pack_of_a_one_entry_show_does_not_claim_every_episode() {
             seed_series(&db, 1735, "Naruto Shippuden").await;
         }
         let before = series_ids(&db).await;
-        let outcome = resolve_or_add_series_for_grab(&state, title, true).await;
+        let outcome =
+            resolve_or_add_series_for_grab(&state, title, true, ReleaseFiles::Listed(vec![])).await;
         assert!(
             matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }),
             "in the library: {in_library}, {outcome:?}"
@@ -1302,8 +1406,10 @@ async fn a_season_pack_claims_no_more_than_its_season() {
     let db = in_memory_pool().await;
     let state = build_test_app_state(db.clone(), None);
     let title = "[BlackRabbit] Fairy Tail (2009) - S05 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]";
-    let added = resolve_or_add_series_for_grab(&state, title, true).await;
-    let linked = resolve_or_add_series_for_grab(&state, title, true).await;
+    let added =
+        resolve_or_add_series_for_grab(&state, title, true, ReleaseFiles::Listed(vec![])).await;
+    let linked =
+        resolve_or_add_series_for_grab(&state, title, true, ReleaseFiles::Listed(vec![])).await;
     teardown();
     assert_eq!(series_ids(&db).await, vec![20626]);
     for outcome in [added, linked] {
@@ -1319,39 +1425,1371 @@ async fn a_season_pack_claims_no_more_than_its_season() {
     }
 }
 
-/// AniList finds nothing for a name with `S2` in it, and lists the season
-/// for the name without.
-#[tokio::test]
-async fn a_name_with_its_season_is_searched_without_it() {
-    let _gate = ENV_LOCK.lock().await;
-    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+// ─── A one-episode hit and a release that holds more ────────────────
+//
+// Through the two Search-page handlers: the file picker's confirm, which
+// has the release's files, and the direct grab, which asks the client.
+
+const HASH: &str = "632e108df43256cb1a0f8ee3286d768fb53e0a11";
+
+/// A client whose download lists `files`. A usenet one (`files` empty)
+/// leaves the title as the only word on what the release holds.
+#[derive(Default)]
+struct FilesClient {
+    files: Vec<String>,
+    /// Asks answered with no list yet, as while a magnet's metadata is out.
+    asks_without_list: usize,
+    asked: Arc<AtomicUsize>,
+    /// The folder the files were downloaded into, and which of them were.
+    finished: Option<(PathBuf, Vec<usize>)>,
+    /// The finished files' sizes, or none and each holds its own name.
+    sizes: Vec<i64>,
+}
+
+impl FilesClient {
+    fn listing(files: &[&str]) -> Self {
+        Self {
+            files: files.iter().map(|f| f.to_string()).collect(),
+            ..Self::default()
+        }
+    }
+}
+
+#[async_trait]
+impl DownloadClient for FilesClient {
+    async fn test(&self) -> Result<String, String> {
+        Ok("mock".into())
+    }
+    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+        Ok(AddOutcome::Added)
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        _url: &str,
+        _hash: &str,
+        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        Ok(SelectiveOutcome::FullDownload)
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        let Some((folder, _)) = &self.finished else {
+            return Ok(vec![]);
+        };
+        let folder = folder.to_string_lossy().to_string();
+        Ok(vec![DownloadItem {
+            hash: HASH.into(),
+            name: "download".into(),
+            size: 1,
+            progress: 1.0,
+            dlspeed: 0,
+            state: "seeding".into(),
+            category: "anime".into(),
+            eta: 0,
+            save_path: folder.clone(),
+            content_path: folder,
+            state_kind: DownloadItemState::Seeding,
+            seeding_done: false,
+        }])
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) < self.asks_without_list {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, name)| match &self.finished {
+                Some((_, wanted)) => DownloadFile {
+                    name: name.clone(),
+                    size: self.sizes.get(index).copied().unwrap_or(name.len() as i64),
+                    progress: 1.0,
+                    wanted: wanted.contains(&index),
+                },
+                None => DownloadFile {
+                    name: name.clone(),
+                    size: 1_000_000_000,
+                    progress: 0.0,
+                    wanted: true,
+                },
+            })
+            .collect())
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        _files: &[usize],
+        _wanted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+    fn protocol(&self) -> &'static str {
+        if self.files.is_empty() {
+            "usenet"
+        } else {
+            "torrent"
+        }
+    }
+}
+
+/// One AniList film: id, titles, and its relations as `(relation, film)`.
+#[derive(Clone)]
+struct Film {
+    id: i64,
+    romaji: &'static str,
+    english: &'static str,
+    native: &'static str,
+    /// One but for the series a film belongs to.
+    episodes: i32,
+    relations: Vec<(&'static str, Film)>,
+}
+
+fn film(id: i64, romaji: &'static str, english: &'static str) -> Film {
+    Film {
+        id,
+        romaji,
+        english,
+        native: romaji,
+        episodes: 1,
+        relations: Vec::new(),
+    }
+}
+
+impl Film {
+    fn with(mut self, relation: &'static str, film: Film) -> Self {
+        self.relations.push((relation, film));
+        self
+    }
+
+    fn native(mut self, native: &'static str) -> Self {
+        self.native = native;
+        self
+    }
+
+    fn format(&self) -> &'static str {
+        if self.episodes == 1 { "MOVIE" } else { "TV" }
+    }
+
+    /// The entry as AniList gives it, relations and all.
+    fn json(&self) -> serde_json::Value {
+        let mut media = detail_response(self.id, self.romaji)["data"]["Media"].clone();
+        media["title"]["english"] = json!(self.english);
+        media["title"]["native"] = json!(self.native);
+        media["format"] = json!(self.format());
+        media["status"] = json!("FINISHED");
+        media["episodes"] = json!(self.episodes);
+        let edges: Vec<_> = self
+            .relations
+            .iter()
+            .map(|(relation, film)| {
+                json!({
+                    "relationType": relation,
+                    "node": {
+                        "id": film.id,
+                        "idMal": null,
+                        "title": {
+                            "romaji": film.romaji,
+                            "english": film.english,
+                            "native": "",
+                        },
+                        "format": film.format(),
+                        "status": "FINISHED",
+                        "episodes": film.episodes,
+                        "coverImage": { "large": "" },
+                        "type": "ANIME",
+                        "seasonYear": 2016,
+                    },
+                })
+            })
+            .collect();
+        media["relations"]["edges"] = json!(edges);
+        media
+    }
+}
+
+/// AniList answering every search with `hit` first, with the details of it
+/// and of the entries it is related to.
+async fn anilist_naming(hit: &Film) -> MockServer {
     let mock = al_mock_server().await;
-    anibridge::clear_cache_for_tests().await;
-    mount_show(&mock, "Hotel Inhumans S2", &[]).await;
-    mount_show(
-        &mock,
-        "Hotel Inhumans",
+    anilist::clear_search_cache_for_tests();
+    let neighbors: Vec<_> = hit.relations.iter().map(|(_, film)| film.json()).collect();
+    for (query, body) in [
+        ("SEARCH_MATCH", json!({ "Page": { "media": [hit.json()] } })),
+        ("Media(id:", json!({ "Media": hit.json() })),
+        ("id_in", json!({ "Page": { "media": neighbors } })),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains(query))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": body })))
+            .mount(&mock)
+            .await;
+    }
+    mock
+}
+
+/// AniList's first hit for `Kizumonogatari`: the 2024 film cut from the
+/// three of 2016 and 2017, which it lists as its parents.
+fn koyomi_vamp() -> Film {
+    let part_1 = film(
+        9260,
+        "Kizumonogatari I: Tekketsu-hen",
+        "Kizumonogatari Part 1: Tekketsu",
+    );
+    let part_2 = film(
+        21399,
+        "Kizumonogatari II: Nekketsu-hen",
+        "Kizumonogatari Part 2: Nekketsu",
+    );
+    let part_3 = film(
+        21400,
+        "Kizumonogatari III: Reiketsu-hen",
+        "Kizumonogatari Part 3: Reiketsu",
+    );
+    let first = part_1.clone().with("SEQUEL", part_2.clone());
+    let second = part_2
+        .clone()
+        .with("PREQUEL", part_1)
+        .with("SEQUEL", part_3.clone());
+    let third = part_3.with("PREQUEL", part_2);
+    film(
+        181970,
+        "Kizumonogatari: Koyomi Vamp",
+        "KIZUMONOGATARI -Koyomi Vamp-",
+    )
+    .with("PARENT", first)
+    .with("PARENT", second)
+    .with("PARENT", third)
+}
+
+const TRILOGY: &str = "[DB] Kizumonogatari (Complete Movie Pack) [10bit BD1080p][HEVC-x265]";
+const TRILOGY_FILES: [&str; 3] = [
+    "[DB]Kizumonogatari_-_01_(10bit_BD1080p_x265).mkv",
+    "[DB]Kizumonogatari_-_02_(10bit_BD1080p_x265).mkv",
+    "[DB]Kizumonogatari_-_03_(10bit_BD1080p_x265).mkv",
+];
+
+/// The Search page's file picker, open on a batch with its file list in.
+async fn seed_search_page_preview(db: &sqlx::SqlitePool, title: &str, files: &[&str]) {
+    let metadata = json!({ "title": title, "is_batch": true });
+    pending_grabs::create(
+        db,
+        "pid",
+        HASH,
+        "qbittorrent",
+        None,
+        None,
+        &metadata.to_string(),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    let list: Vec<_> = files
+        .iter()
+        .map(|name| json!({ "name": name, "size": 1_000_000_000_i64 }))
+        .collect();
+    pending_grabs::set_file_list(db, "pid", &json!(list).to_string())
+        .await
+        .unwrap();
+}
+
+/// Confirms a picker holding `files` with `wanted` ticked: the answer's
+/// `link_status` and `series_title`.
+async fn confirm(
+    db: &sqlx::SqlitePool,
+    title: &str,
+    files: &[&str],
+    wanted: &[usize],
+) -> (Option<String>, Option<String>) {
+    let client = FilesClient::listing(files);
+    let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+    confirm_in(&state, title, files, wanted).await
+}
+
+async fn confirm_in(
+    state: &ryokan::AppState,
+    title: &str,
+    files: &[&str],
+    wanted: &[usize],
+) -> (Option<String>, Option<String>) {
+    seed_search_page_preview(&state.db, title, files).await;
+    let Json(result) = grab_confirm(
+        State(state.clone()),
+        Json(GrabConfirmForm {
+            preview_id: "pid".into(),
+            wanted_indices: wanted.to_vec(),
+            unblock: false,
+        }),
+    )
+    .await
+    .expect("confirm");
+    assert!(result.ok);
+    (result.link_status, result.series_title)
+}
+
+/// Grabs a release the Search page did not flag as a batch: the answer's
+/// `link_status`.
+async fn grab_directly(db: &sqlx::SqlitePool, title: &str, files: &[&str]) -> String {
+    let client = FilesClient::listing(files);
+    let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+    grab_directly_in(&state, title).await
+}
+
+async fn grab_directly_in(state: &ryokan::AppState, title: &str) -> String {
+    let Json(answer) = grab_release(State(state.clone()), Json(grab_form(title)))
+        .await
+        .expect("grab");
+    answer["link_status"].as_str().unwrap().to_string()
+}
+
+fn grab_form(title: &str) -> GrabForm {
+    serde_json::from_value(json!({
+        "url": format!("magnet:?xt=urn:btih:{HASH}"),
+        "title": title,
+        "info_hash": HASH,
+        "is_batch": false,
+    }))
+    .unwrap()
+}
+
+async fn count_grabs(db: &sqlx::SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents")
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// The pack holds the three older films. Linked to the one-film cut, they
+/// were filed as its episodes 1, 2 and 3.
+#[tokio::test]
+async fn a_film_trilogy_is_not_linked_to_the_one_film_cut_of_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&koyomi_vamp()).await;
+
+    // Whichever films are ticked, the pack is what it is.
+    for wanted in [&[0, 1, 2][..], &[0][..]] {
+        let db = in_memory_pool().await;
+        seed_series(&db, 21399, "Kizumonogatari Part 2: Nekketsu").await;
+        seed_series(&db, 21400, "Kizumonogatari Part 3: Reiketsu").await;
+        let (status, title) = confirm(&db, TRILOGY, &TRILOGY_FILES, wanted).await;
+        assert_eq!(status.as_deref(), Some("holds_more"));
+        assert_eq!(title.as_deref(), Some("KIZUMONOGATARI -Koyomi Vamp-"));
+        assert_eq!(count_series(&db).await, 2, "nothing is added");
+        assert_eq!(count_grabs(&db).await, 0);
+    }
+    teardown();
+}
+
+/// The same with the one-film cut in the library already, where its own
+/// film would have been replaced by the first of the three.
+#[tokio::test]
+async fn a_film_trilogy_is_not_linked_to_the_one_film_cut_in_the_library() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&koyomi_vamp()).await;
+
+    let db = in_memory_pool().await;
+    seed_series(&db, 181970, "KIZUMONOGATARI -Koyomi Vamp-").await;
+    let (status, _) = confirm(&db, TRILOGY, &TRILOGY_FILES, &[0, 1, 2]).await;
+    teardown();
+    assert_eq!(status.as_deref(), Some("holds_more"));
+    assert_eq!(count_grabs(&db).await, 0);
+}
+
+/// A picker left open is committed by the sweep, which links it the same
+/// way.
+#[tokio::test]
+async fn an_abandoned_picker_on_a_film_trilogy_links_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&koyomi_vamp()).await;
+
+    let db = in_memory_pool().await;
+    seed_search_page_preview(&db, TRILOGY, &TRILOGY_FILES).await;
+    let row = pending_grabs::get(&db, "pid").await.unwrap().unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    let names = TRILOGY_FILES.map(String::from).to_vec();
+    let grab = commit_grab_and_expand(&state, &row, names, TRILOGY, true).await;
+    teardown();
+    assert_eq!(grab, None);
+    assert_eq!(count_series(&db).await, 0);
+}
+
+/// A trilogy whose title says nothing of being one goes to the client
+/// without the picker. The client's file list tells.
+#[tokio::test]
+async fn a_film_trilogy_grabbed_without_the_picker_links_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&koyomi_vamp()).await;
+
+    let db = in_memory_pool().await;
+    let status = grab_directly(
+        &db,
+        "[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]",
         &[
-            (184034, "Hotel Inhumans", 13),
-            (199426, "Hotel Inhumans 2nd Season", 13),
+            "[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]/[nav1ko] Kizumonogatari 01 [BD 1080p AV1 10-bit OPUS] [96CA9272].mkv",
+            "[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]/[nav1ko] Kizumonogatari 02 [BD 1080p AV1 10-bit OPUS] [B452022D].mkv",
+            "[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]/[nav1ko] Kizumonogatari 03 [BD 1080p AV1 10-bit OPUS] [FC61030C].mkv",
         ],
     )
     .await;
+    teardown();
+    assert_eq!(status, "holds_more");
+    assert_eq!(count_series(&db).await, 0);
+    assert_eq!(count_grabs(&db).await, 0);
+}
+
+/// With no file list, the episode the title names decides. A number that is
+/// a film of the franchise is that film's.
+#[tokio::test]
+async fn with_no_file_list_the_title_says_what_the_release_holds() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = anilist_naming(&koyomi_vamp()).await;
 
     let db = in_memory_pool().await;
-    let state = build_test_app_state(db.clone(), None);
-    let title = "[SubsPlease] Hotel Inhumans S2 - 12 (480p) [D1AEBDF5].mkv";
-    match resolve_or_add_series_for_grab(&state, title, false).await {
-        LibraryLinkOutcome::AutoAdded {
-            series,
-            episode_numbers,
-            ..
-        } => {
-            assert_eq!(series.anilist_id, 199426);
-            assert_eq!(episode_numbers, vec![12]);
-        }
-        other => panic!("expected the second season to be added, got {other:?}"),
-    }
-    assert_eq!(series_ids(&db).await, vec![199426]);
+    let second = grab_directly(&db, "[MTBB] Kizumonogatari - 02 (BD 1080p)", &[]).await;
+    assert_eq!(second, "ambiguous");
+    assert_eq!(count_series(&db).await, 0);
+    let unnumbered = grab_directly(&db, "[Group] Kizumonogatari (BD 1080p)", &[]).await;
+    assert_eq!(unnumbered, "added");
+    drop(mock);
+
+    let _mock = anilist_naming(&film(990_010, "Paper Harbor", "Paper Harbor")).await;
+    let db = in_memory_pool().await;
+    let second = grab_directly(&db, "[Group] Paper Harbor - 02 (BD 1080p)", &[]).await;
     teardown();
+    assert_eq!(second, "holds_more");
+    assert_eq!(count_series(&db).await, 0);
+}
+
+/// AniList's first hit for `Girls und Panzer das Finale`: the third of the
+/// films, between the two it lists as its neighbors.
+fn das_finale_part_3() -> Film {
+    let part_1 = film(
+        99_938,
+        "Girls und Panzer: Saishuushou 1",
+        "Girls und Panzer das Finale - Part 1",
+    );
+    let part_2 = film(
+        107_208,
+        "Girls und Panzer: Saishuushou 2",
+        "Girls und Panzer das Finale - Part 2",
+    );
+    let part_4 = film(
+        132_420,
+        "Girls und Panzer: Saishuushou 4",
+        "Girls und Panzer das Finale - Part 4",
+    );
+    film(
+        124_115,
+        "Girls und Panzer: Saishuushou 3",
+        "Girls und Panzer das Finale - Part 3",
+    )
+    .with("PREQUEL", part_2.with("PREQUEL", part_1))
+    .with("SEQUEL", part_4)
+}
+
+/// Films of a run are numbered by their place, so `- 01` is the first film
+/// and not the one episode of the third.
+#[tokio::test]
+async fn the_first_film_of_a_run_is_not_linked_to_the_third() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&das_finale_part_3()).await;
+
+    for (title, answer) in [
+        (
+            "[SubsPlease] Girls und Panzer das Finale - 01 (1080p) [7B9F3A3C]",
+            "ambiguous",
+        ),
+        ("[Group] Girls und Panzer das Finale - 03 (1080p)", "added"),
+        (
+            "[Group] Girls und Panzer das Finale Part 3 - 01 (1080p)",
+            "added",
+        ),
+        ("[Group] Girls und Panzer das Finale (1080p)", "added"),
+    ] {
+        let db = in_memory_pool().await;
+        let file = format!("{title}.mkv");
+        let status = grab_directly(&db, title, &[&file]).await;
+        assert_eq!(status, answer, "{title}");
+    }
+    teardown();
+}
+
+/// A pack with the third film in it is that film's: the import takes the
+/// file numbered so, and auto-expand gives the fourth to its own entry. One
+/// without it is not.
+#[tokio::test]
+async fn a_pack_of_a_run_is_linked_when_it_holds_the_film() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&das_finale_part_3()).await;
+
+    for (films, answer) in [(3, "added"), (4, "added"), (2, "holds_more")] {
+        let db = in_memory_pool().await;
+        let files: Vec<String> = (1..=films)
+            .map(|n| format!("[Group] Girls und Panzer das Finale - {n:02} [BD 1080p].mkv"))
+            .collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let wanted: Vec<usize> = (0..files.len()).collect();
+        let (status, _) = confirm(
+            &db,
+            "[Group] Girls und Panzer das Finale (Movie Pack) [BD 1080p]",
+            &files,
+            &wanted,
+        )
+        .await;
+        assert_eq!(status.as_deref(), Some(answer), "{films} films");
+    }
+    teardown();
+}
+
+/// A film's own release still links: whatever lies beside the film, no
+/// file is numbered as a second one.
+#[tokio::test]
+async fn a_films_own_batch_is_linked_with_its_extras() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&film(990_001, "Paper Harbor", "Paper Harbor")).await;
+
+    let db = in_memory_pool().await;
+    let (status, _) = confirm(
+        &db,
+        "[Group] Paper Harbor [BD 1080p] [Fin]",
+        &[
+            "[Group] Paper Harbor [BD 1080p].mkv",
+            "[Group] Paper Harbor - Making Of [BD 1080p].mkv",
+            "Extras/[Group] Paper Harbor - 02 [BD 1080p].mkv",
+            "[Group] Paper Harbor - PV2 [BD 1080p].mkv",
+        ],
+        &[0, 1, 2, 3],
+    )
+    .await;
+    teardown();
+    assert_eq!(status.as_deref(), Some("added"));
+    assert_eq!(count_grabs(&db).await, 1);
+}
+
+/// A number in the entry's own name is its place in a film series, which
+/// is how the film's releases number it.
+#[tokio::test]
+async fn a_film_numbered_by_its_place_in_the_series_is_linked() {
+    let _gate = ENV_LOCK.lock().await;
+    let hit = film(
+        990_002,
+        "Tin Lantern: Kouhen",
+        "Tin Lantern Chapter 2: Embers",
+    );
+    let _mock = anilist_naming(&hit).await;
+
+    let db = in_memory_pool().await;
+    let status = grab_directly(
+        &db,
+        "[Group] Tin Lantern - 02 [1080p]",
+        &["[Group] Tin Lantern - 02 [1080p].mkv"],
+    )
+    .await;
+    teardown();
+    assert_eq!(status, "added");
+}
+
+/// A pack whose second film auto-expand gives to the sequel is linked to
+/// the first: every file has a series to go to.
+#[tokio::test]
+async fn a_pack_of_two_films_is_linked_when_the_second_has_its_own_entry() {
+    let _gate = ENV_LOCK.lock().await;
+    let sequel = film(990_004, "Glass Orchard Part 2", "Glass Orchard Part 2");
+    let hit = film(990_003, "Glass Orchard Part 1", "Glass Orchard Part 1");
+    let mock = anilist_naming(&hit.with("SEQUEL", sequel)).await;
+
+    let db = in_memory_pool().await;
+    let (status, _) = confirm(
+        &db,
+        "[Group] Glass Orchard (Movie Pack) [BD 1080p]",
+        &[
+            "[Group] Glass Orchard - 01 [BD 1080p].mkv",
+            "[Group] Glass Orchard - 02 [BD 1080p].mkv",
+        ],
+        &[0, 1],
+    )
+    .await;
+    assert_eq!(status.as_deref(), Some("added"));
+    drop(mock);
+    teardown();
+}
+
+/// Grabs films whose releases write channel counts, bit depths or the film's
+/// place in its series, and expects each to be linked. All but the two last
+/// names are real files'. `listed` is whether the client has the file list.
+async fn films_with_numbers_in_their_tags_are_linked(listed: bool) {
+    let _gate = ENV_LOCK.lock().await;
+    let abyss = || {
+        film(
+            100_643,
+            "Made in Abyss: Fukaki Tamashii no Reimei",
+            "Made in Abyss: Dawn of the Deep Soul",
+        )
+    };
+    let mut answers = Vec::new();
+    for (hit, name) in [
+        (
+            film(420, "SPRIGGAN", "SPRIGGAN"),
+            "Spriggan (1998) (BDRip 1820x984p x265 HEVC TrueHD, AC3x2 5.1x2+2.0)(Dual Audio)[sxales]",
+        ),
+        (
+            film(111_734, "Eiga Given", "Given The Movie"),
+            "Given - The Movie (2020) (BDRip 1920x1080p x265 HEVC OPUS 5.1x2)(Dual Audio)[MICO XD]",
+        ),
+        (
+            film(141_902, "ONE PIECE FILM: RED", "One Piece Film: Red"),
+            "One.Piece.Film.Red.1080p.Dual.Audio.BDRip.10.bits.DD.x265-EMBER",
+        ),
+        (
+            abyss(),
+            "[Rurōni] Made in Abyss ։ Dawn of the Deep Soul (ITA BD 1080p - 5.1ch Dual Audio)",
+        ),
+        (
+            abyss(),
+            "[Anime Time] Made In Abyss Movie 3 - Dawn Of The Deep Soul (2020) [BD][Dual Audio][1080p][HEVC 10bit x265][AAC][Multi Sub]",
+        ),
+        (
+            film(990_005, "Paper Harbor", "Paper Harbor"),
+            "[Group] Paper Harbor The Movie (BD 1080p HEVC - 10 SDR)",
+        ),
+        (
+            film(990_006, "Tin Lantern", "Tin Lantern"),
+            "[Group] Tin Lantern The Movie (BD 1080p HEVC - 10 AAC)",
+        ),
+    ] {
+        let _mock = anilist_naming(&hit).await;
+        let file = format!("{name}.mkv");
+        let files: &[&str] = if listed { &[&file] } else { &[] };
+        let db = in_memory_pool().await;
+        let status = grab_directly(&db, name, files).await;
+        answers.push((name, status, count_grabs(&db).await));
+    }
+    teardown();
+    let refused: Vec<_> = answers
+        .iter()
+        .filter(|(_, status, grabs)| status != "added" || *grabs != 1)
+        .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
+#[tokio::test]
+async fn a_films_file_with_numbers_in_its_tags_is_no_later_episode() {
+    films_with_numbers_in_their_tags_are_linked(true).await;
+}
+
+#[tokio::test]
+async fn a_films_title_with_numbers_in_its_tags_is_no_later_episode() {
+    films_with_numbers_in_their_tags_are_linked(false).await;
+}
+
+/// A film word before the number says which film it is, not that it is this
+/// one: the film's own name has to follow. Three films are still three.
+#[tokio::test]
+async fn a_pack_of_films_numbered_as_films_is_not_linked_to_one() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&film(990_007, "Paper Harbor", "Paper Harbor")).await;
+
+    let db = in_memory_pool().await;
+    let (status, _) = confirm(
+        &db,
+        "[Group] Paper Harbor (Complete Movie Pack) [BD 1080p]",
+        &[
+            "[Group] Paper Harbor Movie 1 [BD 1080p].mkv",
+            "[Group] Paper Harbor Movie 2 [BD 1080p].mkv",
+            "[Group] Paper Harbor Movie 3 [BD 1080p].mkv",
+        ],
+        &[0, 1, 2],
+    )
+    .await;
+    let single = grab_directly(
+        &db,
+        "[Group] Paper Harbor Movie 3 [BD 1080p]",
+        &["[Group] Paper Harbor Movie 3 [BD 1080p].mkv"],
+    )
+    .await;
+    teardown();
+    assert_eq!(status.as_deref(), Some("holds_more"));
+    assert_eq!(single, "holds_more");
+    assert_eq!(count_series(&db).await, 0);
+}
+
+/// A film and the seven parts of its documentary (nyaa 1721783).
+fn deep_sea_pack() -> (&'static str, Vec<String>) {
+    let mut files = vec!["[DBD-Raws][深海][1080P][BDRip][HEVC-10bit][FLAC].mkv".to_string()];
+    files.extend((1..=7).map(|n| {
+        format!(
+            "幕后纪录片/[DBD-Raws][深海][幕后纪录片][{n:02}][1080P][BDRip][HEVC-10bit][FLAC].mkv"
+        )
+    }));
+    (
+        "[DBD-Raws][深海/Deep Sea][正片+幕后纪录][1080P][BDRip][HEVC-10bit][简繁外挂][FLAC][MKV]",
+        files,
+    )
+}
+
+/// A film beside a numbered documentary. The file named as
+/// the film is the one the import takes, and the others it leaves.
+#[tokio::test]
+async fn a_film_beside_a_numbered_documentary_is_linked() {
+    let _gate = ENV_LOCK.lock().await;
+    let hit = film(990_008, "Shen Hai", "Deep Sea").native("深海");
+    let _mock = anilist_naming(&hit).await;
+
+    let (title, files) = deep_sea_pack();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let db = in_memory_pool().await;
+    let (status, _) = confirm(&db, title, &files, &[0]).await;
+    teardown();
+    assert_eq!(status.as_deref(), Some("added"));
+    assert_eq!(count_grabs(&db).await, 1);
+}
+
+/// The page can be closed while the grab waits for the file list. The
+/// client has the release by then, so it is linked all the same.
+#[tokio::test]
+async fn closing_the_page_during_the_wait_still_records_the_grab() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&film(990_009, "Paper Harbor", "Paper Harbor")).await;
+
+    let db = in_memory_pool().await;
+    let client = FilesClient {
+        asks_without_list: 1,
+        ..FilesClient::listing(&["[Group] Paper Harbor [BD 1080p].mkv"])
+    };
+    let asked = client.asked.clone();
+    let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+    let request = tokio::spawn(grab_release(
+        State(state),
+        Json(grab_form("[Group] Paper Harbor [BD 1080p]")),
+    ));
+    let wait = Duration::from_millis(20);
+    while asked.load(Ordering::SeqCst) == 0 {
+        assert!(!request.is_finished(), "the grab never asked for its files");
+        tokio::time::sleep(wait).await;
+    }
+    request.abort();
+    assert!(
+        request.await.is_err(),
+        "the request ended before the page closed"
+    );
+    for _ in 0..500 {
+        if count_grabs(&db).await > 0 {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+    }
+    teardown();
+    assert_eq!(count_grabs(&db).await, 1);
+}
+
+// ─── The same, up to what the import lands ──────────────────────────
+
+/// A media root and the database of its library, with post-processing on.
+struct Library {
+    db: sqlx::SqlitePool,
+    root: tempfile::TempDir,
+}
+
+/// What the file of a film already in the library holds.
+const OWN_FILE: &str = "the library's own file";
+
+impl Library {
+    async fn empty() -> Self {
+        let library = Self {
+            db: in_memory_pool().await,
+            root: tempfile::TempDir::new().unwrap(),
+        };
+        sqlx::query(
+            "INSERT INTO config (id, post_processing_enabled, media_root, post_processing_mode) \
+             VALUES (1, 1, ?1, 'hardlink') \
+             ON CONFLICT(id) DO UPDATE SET post_processing_enabled = 1, media_root = ?1, \
+             post_processing_mode = 'hardlink'",
+        )
+        .bind(library.root.path().to_string_lossy().to_string())
+        .execute(&library.db)
+        .await
+        .unwrap();
+        library
+    }
+
+    /// With `film` in it: its file, and its metadata as its first refresh
+    /// leaves it.
+    async fn holding(film: &Film) -> Self {
+        let library = Self::empty().await;
+        let id = seed_series(&library.db, film.id, film.english).await;
+        // Named as an import names them, which writes no colon.
+        let folder = film.english.replace(':', "");
+        let name = film.english.replace(':', "_");
+        sqlx::query(
+            "UPDATE series SET format = 'MOVIE', episodes = 1, title_romaji = ?, \
+             title_english = ?, folder_name = ? WHERE id = ?",
+        )
+        .bind(film.romaji)
+        .bind(film.english)
+        .bind(&folder)
+        .bind(id)
+        .execute(&library.db)
+        .await
+        .unwrap();
+        let folder = library.root.path().join(folder).join("Season 01");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = format!("{name} - S01E01 - {name}.mkv");
+        std::fs::write(folder.join(file), OWN_FILE).unwrap();
+        let row = series::get_by_id(&library.db, id).await.unwrap().unwrap();
+        ryokan::services::metadata_sync::refresh_series_metadata(&library.db, &row, false)
+            .await
+            .unwrap();
+        library
+    }
+
+    /// Grabs `title` on the Search page, through the picker with `wanted`
+    /// ticked or directly, and imports the download: the answer's
+    /// `link_status`.
+    async fn grab(&self, title: &str, files: &[&str], wanted: Option<&[usize]>) -> String {
+        self.grab_sized(title, files, &[], wanted).await
+    }
+
+    /// [`Self::grab`] with the size the client gives for each file, by which
+    /// the import tells a film from what lies beside it.
+    async fn grab_sized(
+        &self,
+        title: &str,
+        files: &[&str],
+        sizes: &[i64],
+        wanted: Option<&[usize]>,
+    ) -> String {
+        let download = tempfile::TempDir::new().unwrap();
+        let taken = wanted.map_or_else(|| (0..files.len()).collect(), <[usize]>::to_vec);
+        for index in &taken {
+            let file = download.path().join(files[*index]);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, files[*index]).unwrap();
+        }
+        let client = FilesClient {
+            finished: Some((download.path().to_path_buf(), taken)),
+            sizes: sizes.to_vec(),
+            ..FilesClient::listing(files)
+        };
+        let state = build_test_app_state(self.db.clone(), Some(Arc::new(client)));
+        let status = match wanted {
+            Some(wanted) => confirm_in(&state, title, files, wanted).await.0.unwrap(),
+            None => grab_directly_in(&state, title).await,
+        };
+        // The import routes a pack by the cached metadata, which an added
+        // series gets from a task of its own.
+        for _ in 0..500 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM grabbed_torrents g WHERE NOT EXISTS \
+                 (SELECT 1 FROM series_metadata_cache m WHERE m.series_id = g.series_id)",
+            )
+            .fetch_one(&self.db)
+            .await
+            .unwrap();
+            if waiting == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..2 {
+            ryokan::services::post_processing::run_once(&state).await;
+        }
+        status
+    }
+
+    /// Every video on disk: its series' folder, and what it holds, which
+    /// for an imported one is the name it was downloaded as.
+    fn videos(&self) -> Vec<(String, String)> {
+        fn walk(folder: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "mkv") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(self.root.path(), &mut found);
+        let mut videos: Vec<_> = found
+            .iter()
+            .map(|path| {
+                let inside = path.strip_prefix(self.root.path()).unwrap();
+                let folder = inside.components().next().unwrap().as_os_str();
+                (
+                    folder.to_string_lossy().to_string(),
+                    std::fs::read_to_string(path).unwrap(),
+                )
+            })
+            .collect();
+        videos.sort();
+        videos
+    }
+}
+
+/// The second of the das Finale films.
+fn das_finale_part_2() -> Film {
+    let part_1 = film(
+        99_938,
+        "Girls und Panzer: Saishuushou 1",
+        "Girls und Panzer das Finale - Part 1",
+    );
+    let part_3 = film(
+        124_115,
+        "Girls und Panzer: Saishuushou 3",
+        "Girls und Panzer das Finale - Part 3",
+    );
+    film(
+        107_208,
+        "Girls und Panzer: Saishuushou 2",
+        "Girls und Panzer das Finale - Part 2",
+    )
+    .with("PREQUEL", part_1)
+    .with("SEQUEL", part_3)
+}
+
+/// The first of them. AniList lists only the second beside it.
+fn das_finale_part_1() -> Film {
+    let part_2 = das_finale_part_2();
+    film(
+        99_938,
+        "Girls und Panzer: Saishuushou 1",
+        "Girls und Panzer das Finale - Part 1",
+    )
+    .with("SEQUEL", part_2)
+}
+
+/// Films ticked in a pack, and those that land, as `(part, film)`. A pick
+/// that lands none is refused.
+type Pick<'a> = (&'a [usize], &'a [(usize, usize)]);
+
+/// Picks films out of a pack of the first `films` das Finale films, whose
+/// match is `hit`.
+async fn pick_das_finale_films(hit: Film, films: usize, in_library: bool, picks: &[Pick<'_>]) {
+    let entry = |n: usize| format!("Girls und Panzer das Finale - Part {n}");
+    let name = |n: usize| format!("[Group] Girls und Panzer das Finale - {n:02} [BD 1080p].mkv");
+    let entries: Vec<String> = (1..=films).map(entry).collect();
+    let files: Vec<(String, i64)> = (1..=films).map(|n| (name(n), 1_000)).collect();
+    let title = "[Group] Girls und Panzer das Finale (Movie Pack) [BD 1080p]";
+    pick_films(hit, title, &entries, &files, in_library, picks).await;
+}
+
+/// Picks films out of the pack `title`, whose match is `hit`. `files` are
+/// the films in order, each with its size, and `entries` their titles.
+async fn pick_films(
+    hit: Film,
+    title: &str,
+    entries: &[String],
+    files: &[(String, i64)],
+    in_library: bool,
+    picks: &[Pick<'_>],
+) {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = anilist_naming(&hit).await;
+    // A folder leaves some of a title's punctuation out.
+    let words = |name: &str| -> String { name.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    let sizes: Vec<i64> = files.iter().map(|(_, size)| *size).collect();
+    let mut wrong = Vec::new();
+    for (ticked, lands) in picks {
+        let library = match in_library {
+            true => Library::holding(&hit).await,
+            false => Library::empty().await,
+        };
+        let before = count_series(&library.db).await;
+        let wanted: Vec<usize> = ticked.iter().map(|film| film - 1).collect();
+        let status = library
+            .grab_sized(title, &names, &sizes, Some(&wanted))
+            .await;
+        let mut expected: Vec<(String, String)> = lands
+            .iter()
+            .map(|(part, film)| (words(&entries[part - 1]), names[film - 1].to_string()))
+            .collect();
+        if in_library
+            && !lands
+                .iter()
+                .any(|(part, _)| entries[part - 1] == hit.english)
+        {
+            expected.push((words(hit.english), OWN_FILE.to_string()));
+        }
+        expected.sort();
+        let mut landed: Vec<(String, String)> = library
+            .videos()
+            .into_iter()
+            .map(|(folder, held)| (words(&folder), held))
+            .collect();
+        landed.sort();
+        let refused = status == "holds_more";
+        let nothing_new =
+            count_series(&library.db).await == before && count_grabs(&library.db).await == 0;
+        if landed != expected || refused != lands.is_empty() || (refused && !nothing_new) {
+            wrong.push((ticked, status, landed));
+        }
+    }
+    teardown();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The pack holds the match's own film, so its numbers count the films. A
+/// film ticked without that one is no episode 1 of the match.
+#[tokio::test]
+async fn a_film_picked_from_a_runs_pack_is_not_added_as_another() {
+    let hit = das_finale_part_3();
+    let refused: [&[usize]; 3] = [&[1], &[1, 2], &[4]];
+    pick_das_finale_films(hit, 4, false, &refused.map(|ticked| (ticked, &[][..]))).await;
+}
+
+#[tokio::test]
+async fn a_film_picked_from_a_runs_pack_does_not_replace_another() {
+    let hit = das_finale_part_3();
+    let refused: [&[usize]; 3] = [&[1], &[1, 2], &[4]];
+    pick_das_finale_films(hit, 4, true, &refused.map(|ticked| (ticked, &[][..]))).await;
+}
+
+const WITH_THE_THIRD: [Pick; 2] = [(&[3], &[(3, 3)]), (&[1, 2, 3, 4], &[(3, 3), (4, 4)])];
+
+#[tokio::test]
+async fn the_matchs_own_film_picked_from_a_runs_pack_is_imported() {
+    pick_das_finale_films(das_finale_part_3(), 4, false, &WITH_THE_THIRD).await;
+}
+
+#[tokio::test]
+async fn the_library_films_own_file_picked_from_a_runs_pack_is_imported() {
+    pick_das_finale_films(das_finale_part_3(), 4, true, &WITH_THE_THIRD).await;
+}
+
+/// The match is the last film of the pack, so no number is past its own.
+const OF_TWO_FILMS: [Pick; 3] = [(&[1], &[]), (&[2], &[(2, 2)]), (&[1, 2], &[(2, 2)])];
+
+#[tokio::test]
+async fn a_pack_that_ends_on_the_match_is_read_the_same_way() {
+    pick_das_finale_films(das_finale_part_2(), 2, false, &OF_TWO_FILMS).await;
+}
+
+#[tokio::test]
+async fn a_pack_that_ends_on_the_library_film_is_read_the_same_way() {
+    pick_das_finale_films(das_finale_part_2(), 2, true, &OF_TWO_FILMS).await;
+}
+
+/// The match's own film ticked is enough, though auto-expand can't tell
+/// whose the later ones are.
+const OF_MORE_FILMS: [Pick; 3] = [(&[2], &[(2, 2)]), (&[1, 2], &[(2, 2)]), (&[2, 4], &[])];
+
+#[tokio::test]
+async fn the_matchs_own_film_is_imported_whatever_else_the_pack_holds() {
+    pick_das_finale_films(das_finale_part_2(), 4, false, &OF_MORE_FILMS).await;
+}
+
+#[tokio::test]
+async fn the_library_films_own_file_is_imported_whatever_else_the_pack_holds() {
+    pick_das_finale_films(das_finale_part_2(), 4, true, &OF_MORE_FILMS).await;
+}
+
+/// The same for the first film, whose number is any entry's first episode.
+#[tokio::test]
+async fn the_first_film_picked_from_a_runs_pack_is_imported() {
+    let ticks: [Pick; 3] = [(&[1], &[(1, 1)]), (&[2], &[]), (&[1, 2, 3], &[])];
+    pick_das_finale_films(das_finale_part_1(), 3, true, &ticks).await;
+}
+
+/// A series' episodes are no run of films, though one has the film's number.
+#[tokio::test]
+async fn a_series_episode_with_the_films_number_is_not_the_film() {
+    let _gate = ENV_LOCK.lock().await;
+    let mut hit = film(990_021, "Tin Lantern Movie 3", "Tin Lantern Movie 3");
+    let mut series = film(990_020, "Tin Lantern", "Tin Lantern");
+    series.episodes = 12;
+    hit = hit.with("PARENT", series);
+    let _mock = anilist_naming(&hit).await;
+
+    let mut files: Vec<String> = (1..=12)
+        .map(|n| format!("[Group] Tin Lantern - {n:02} [BD 1080p].mkv"))
+        .collect();
+    files.push("[Group] Tin Lantern Movie 3 [BD 1080p].mkv".to_string());
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let library = Library::holding(&hit).await;
+    let title = "[Group] Tin Lantern Movie 3 + TV [BD 1080p]";
+    let status = library.grab(title, &files, Some(&[2])).await;
+    teardown();
+    assert_eq!(status, "holds_more");
+    let own = (hit.english.to_string(), OWN_FILE.to_string());
+    assert_eq!(library.videos(), [own]);
+}
+
+/// A film grabbed by itself is told from the one in the library by the same
+/// number.
+#[tokio::test]
+async fn the_first_film_of_a_run_does_not_replace_the_third() {
+    let _gate = ENV_LOCK.lock().await;
+    let hit = das_finale_part_3();
+    let _mock = anilist_naming(&hit).await;
+
+    let part_3 = hit.english.to_string();
+    let first = "[SubsPlease] Girls und Panzer das Finale - 01 (1080p) [7B9F3A3C].mkv";
+    let library = Library::holding(&hit).await;
+    let status = library.grab(first, &[first], None).await;
+    assert_eq!(status, "ambiguous");
+    assert_eq!(library.videos(), [(part_3.clone(), OWN_FILE.to_string())]);
+
+    let third = "[Group] Girls und Panzer das Finale - 03 (1080p).mkv";
+    let status = library.grab(third, &[third], None).await;
+    teardown();
+    assert_eq!(status, "linked");
+    assert_eq!(library.videos(), [(part_3, third.to_string())]);
+}
+
+/// Only the documentaries of a film's pack ticked: the file named as the
+/// film is no reason to link what doesn't hold it.
+#[tokio::test]
+async fn a_films_documentaries_picked_without_the_film_are_not_linked() {
+    let _gate = ENV_LOCK.lock().await;
+    let hit = film(990_008, "Shen Hai", "Deep Sea").native("深海");
+    let _mock = anilist_naming(&hit).await;
+
+    let (title, files) = deep_sea_pack();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let db = in_memory_pool().await;
+    let (status, _) = confirm(&db, title, &files, &[1, 2, 3, 4, 5, 6, 7]).await;
+    teardown();
+    assert_eq!(status.as_deref(), Some("holds_more"));
+    assert_eq!(count_series(&db).await, 0);
+}
+
+/// A film in the library is judged by its cached metadata, so its pack is
+/// linked with AniList down.
+#[tokio::test]
+async fn a_library_films_pack_is_linked_with_anilist_down() {
+    let _gate = ENV_LOCK.lock().await;
+    let hit = film(990_008, "Shen Hai", "Deep Sea").native("深海");
+    let mock = anilist_naming(&hit).await;
+    let library = Library::holding(&hit).await;
+    drop(mock);
+    teardown();
+
+    let (title, files) = deep_sea_pack();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let (status, _) = confirm(&library.db, title, &files, &[0]).await;
+    assert_eq!(status.as_deref(), Some("linked"));
+}
+
+/// The film numbered `n` of a run, with the ones around it. `run` is each
+/// film's AniList id, romaji and English title.
+fn film_of(run: &[(i64, &'static str, &'static str)], n: usize) -> Film {
+    let bare = |n: usize| {
+        let (id, romaji, english) = run[n - 1];
+        film(id, romaji, english)
+    };
+    let mut hit = bare(n);
+    if n > 1 {
+        let before = bare(n - 1).with("SEQUEL", bare(n));
+        hit = hit.with("PREQUEL", before);
+    }
+    if n < run.len() {
+        let mut after = bare(n + 1).with("PREQUEL", bare(n));
+        if n + 1 < run.len() {
+            after = after.with("SEQUEL", bare(n + 2));
+        }
+        hit = hit.with("SEQUEL", after);
+    }
+    hit
+}
+
+const DIGIMON_TRI: [(i64, &str, &str); 5] = [
+    (
+        20802,
+        "Digimon Adventure tri. 1: Saikai",
+        "Digimon Adventure tri. Chapter 1: Reunion",
+    ),
+    (
+        21500,
+        "Digimon Adventure tri. 2: Ketsui",
+        "Digimon Adventure tri. Chapter 2: Determination",
+    ),
+    (
+        21596,
+        "Digimon Adventure tri. 3: Kokuhaku",
+        "Digimon Adventure tri. Chapter 3: Confession",
+    ),
+    (
+        97734,
+        "Digimon Adventure tri. 4: Soushitsu",
+        "Digimon Adventure tri. Chapter 4: Loss",
+    ),
+    (
+        98402,
+        "Digimon Adventure tri. 5: Kyousei",
+        "Digimon Adventure tri. Chapter 5: Coexistance",
+    ),
+];
+
+/// The files of a real pack with their sizes (the AnimeTosho corpus,
+/// 431626). No number is read out of these names, and the third film is the
+/// biggest, which the import takes for the film when it is ticked alone.
+const DIGIMON_TRI_FILES: [(&str, i64); 5] = [
+    (
+        "[Cleo]Digimon_Adventure_tri_1_Saikai_(Dual Audio_10bit_BD1080p_x265).mkv",
+        1_530_604_869,
+    ),
+    (
+        "[Cleo]Digimon_Adventure_tri_2_Ketsui_(Dual Audio_10bit_BD1080p_x265).mkv",
+        1_385_457_422,
+    ),
+    (
+        "[Cleo]Digimon_Adventure_tri_3_Kokuhaku_(Dual Audio_10bit_BD1080p_x265).mkv",
+        1_571_242_066,
+    ),
+    (
+        "[Cleo]Digimon_Adventure_tri_4_Soushitsu_(Dual Audio_10bit_BD1080p_x265).mkv",
+        1_422_019_595,
+    ),
+    (
+        "[Cleo]Digimon_Adventure_tri_5_Kyousei_(Dual Audio_10bit_BD1080p_x265).mkv",
+        1_379_438_939,
+    ),
+];
+
+async fn pick_digimon_films(hit: usize, in_library: bool, picks: &[Pick<'_>]) {
+    let entries = DIGIMON_TRI.map(|(_, _, english)| english.to_string());
+    let files = DIGIMON_TRI_FILES.map(|(name, size)| (name.to_string(), size));
+    let title =
+        "[Cleo] Digimon Adventures Tri Movies  [Movie Pack][Dual Audio 10bit BD1080p][HEVC-x265]";
+    let hit = film_of(&DIGIMON_TRI, hit);
+    pick_films(hit, title, &entries, &files, in_library, picks).await;
+}
+
+/// No file has a number to go by, but the match's own is told by its name.
+/// Left unticked, what is ticked is another film.
+#[tokio::test]
+async fn a_film_with_no_number_picked_from_a_runs_pack_is_not_added_as_another() {
+    pick_digimon_films(1, false, &[(&[3], &[]), (&[2], &[]), (&[3, 4], &[])]).await;
+}
+
+#[tokio::test]
+async fn a_film_with_no_number_picked_from_a_runs_pack_does_not_replace_another() {
+    for match_ in [1, 2, 4] {
+        pick_digimon_films(match_, true, &[(&[3], &[])]).await;
+    }
+}
+
+const WITH_THE_FIRST: [Pick; 2] = [(&[1], &[(1, 1)]), (&[1, 2, 3, 4, 5], &[(1, 1)])];
+
+#[tokio::test]
+async fn the_matchs_own_film_with_no_number_is_imported() {
+    pick_digimon_films(1, false, &WITH_THE_FIRST).await;
+}
+
+#[tokio::test]
+async fn the_library_films_own_file_with_no_number_is_imported() {
+    pick_digimon_films(1, true, &WITH_THE_FIRST).await;
+    pick_digimon_films(4, true, &[(&[4], &[(4, 4)])]).await;
+}
+
+const PERSONA_3: [(i64, &str, &str); 4] = [
+    (
+        14407,
+        "PERSONA 3 THE MOVIE: #1 Spring of Birth",
+        "Persona 3 the Movie: #1 Spring of Birth",
+    ),
+    (
+        20736,
+        "PERSONA 3 THE MOVIE: #2 Midsummer Knight's Dream",
+        "Persona 3 the Movie: #2 Midsummer Knight's Dream",
+    ),
+    (
+        20737,
+        "PERSONA 3 THE MOVIE: #3 Falling Down",
+        "Persona 3 the Movie: #3 Falling Down",
+    ),
+    (
+        21248,
+        "PERSONA 3 THE MOVIE: #4 Winter of Rebirth",
+        "Persona 3 the Movie: #4 Winter of Rebirth",
+    ),
+];
+
+/// `titled`: each file carries its film's title behind its number.
+async fn pick_persona_films(hit: usize, titled: bool, in_library: bool, picks: &[Pick<'_>]) {
+    let entries = PERSONA_3.map(|(_, _, english)| english.to_string());
+    let files: Vec<(String, i64)> = PERSONA_3
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, english))| {
+            let film = english.split_once("#").unwrap().1;
+            let subtitle = match titled {
+                true => format!(" - {}", &film[2..]),
+                false => String::new(),
+            };
+            let name = format!(
+                "[Group] Persona 3 the Movie - {:02}{subtitle} [BD 1080p].mkv",
+                i + 1
+            );
+            (name, 1_000)
+        })
+        .collect();
+    let title =
+        "[CBM] Persona 3 the Movie 1-4 Complete (English Subtitled) [BDRip 1080p H.265 10bit]";
+    let hit = film_of(&PERSONA_3, hit);
+    pick_films(hit, title, &entries, &files, in_library, picks).await;
+}
+
+/// The 3 of the show's name is not the first film's place, so `- 03` is not
+/// the first film.
+const OF_PERSONA_1: [Pick; 3] = [(&[1], &[(1, 1)]), (&[3], &[]), (&[1, 3], &[])];
+
+#[tokio::test]
+async fn a_number_of_the_shows_name_adds_no_film_as_another() {
+    pick_persona_films(1, false, false, &OF_PERSONA_1).await;
+}
+
+#[tokio::test]
+async fn a_number_of_the_shows_name_replaces_no_film_with_another() {
+    pick_persona_films(1, false, true, &OF_PERSONA_1).await;
+}
+
+#[tokio::test]
+async fn a_films_place_beside_a_number_of_the_shows_name_is_read() {
+    pick_persona_films(2, false, false, &[(&[2], &[(2, 2)]), (&[3], &[])]).await;
+    pick_persona_films(3, false, true, &[(&[3], &[(3, 3)]), (&[1], &[])]).await;
+}
+
+/// A film ticked without the match's own goes to its own entry when its name
+/// says which that is.
+#[tokio::test]
+async fn a_film_named_with_its_title_goes_to_its_own_entry() {
+    pick_persona_films(1, true, true, &[(&[1], &[(1, 1)]), (&[3], &[(3, 3)])]).await;
+}
+
+/// With nothing known of the film but its name, an unticked file is no
+/// reason to refuse it.
+#[tokio::test]
+async fn a_film_with_an_unticked_extra_is_linked_with_anilist_down() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = al_mock_server().await;
+    let db = in_memory_pool().await;
+    let id = seed_series(&db, 990_010, "Paper Harbor").await;
+    sqlx::query("UPDATE series SET format = 'MOVIE', episodes = 1 WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    teardown();
+    let files = [
+        "[Group] Paper Harbor [BD 1080p].mkv",
+        "[Group] Paper Harbor - Stage Greeting [BD 1080p].mkv",
+    ];
+    let (status, _) = confirm(&db, "[Group] Paper Harbor [BD 1080p]", &files, &[0]).await;
+    assert_eq!(status.as_deref(), Some("linked"));
 }

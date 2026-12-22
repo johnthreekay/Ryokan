@@ -205,6 +205,13 @@ function grabLinkToast(link_status, series_title, detail, bare) {
             body: detail || 'AniList match was ambiguous.',
             category: 'grab',
         });
+    } else if (link_status === 'holds_more') {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'Grabbed (no library link)',
+            body: 'The closest match, ' + series_title + ', has only one episode. This download will not be imported.',
+            category: 'grab',
+        });
     } else if (link_status === 'detail_fetch_failed') {
         window.ryokanToast({
             kind: 'warn',

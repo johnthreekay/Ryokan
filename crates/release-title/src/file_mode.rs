@@ -384,6 +384,17 @@ static RE_DASH_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r" - (\d{1,4})(?:v\d)?(?:\s|\.|\[|\(|$)").expect("RE_DASH_SINGLE compiles")
 });
 
+/// Whether `before` ends inside a bracket, on a word of metadata: a dash
+/// there goes on with the metadata (`(BD 1080p - 5.1ch)`, `(1080p HEVC - 10
+/// AAC)`) and its number is a channel count or a bit depth.
+fn goes_on_with_metadata(before: &str) -> bool {
+    before
+        .rfind(['(', '[', ')', ']'])
+        .filter(|&at| before[at..].starts_with(['(', '[']))
+        .and_then(|at| before[at + 1..].split_whitespace().last())
+        .is_some_and(super::normalize::is_metadata)
+}
+
 /// The release-title reading of a file name (`ParsedTitle::file_span`).
 /// Only when it neither finds an episode nor says the name holds none (a
 /// refused claim, an extra, a half episode, a special, a season or volume
@@ -409,8 +420,12 @@ fn file_reading(title: &super::ParsedTitle, lower: &str) -> Option<EpisodeSpan> 
     }
     let normalized = lower.replace('_', " ");
     let dash = RE_DASH_SINGLE
-        .captures(&normalized)
-        .and_then(|caps| caps.get(1)?.as_str().parse::<i32>().ok());
+        .captures_iter(&normalized)
+        .filter(|caps| {
+            caps.get(0)
+                .is_some_and(|m| !goes_on_with_metadata(&normalized[..m.start()]))
+        })
+        .find_map(|caps| caps.get(1)?.as_str().parse::<i32>().ok());
     // A dotted name with a season marker is a season's folder
     // (`Series.Season.04.HDTV`), not one episode.
     dash.or_else(|| {
@@ -973,6 +988,38 @@ mod tests {
         ] {
             let tv = SeriesAnchors::new(&[alias]);
             assert_eq!(special(name, &tv), Some((ep, false)), "{name}");
+        }
+    }
+
+    /// A dash inside the metadata's bracket: what follows is a channel count
+    /// or a bit depth. The first two are real files (nyaa 1584041, and nyaa
+    /// 1510600 without its tag).
+    #[test]
+    fn a_dash_between_two_pieces_of_metadata_numbers_no_episode() {
+        for name in [
+            "[Rurōni] Made in Abyss ։ Dawn of the Deep Soul (ITA BD 1080p - 5.1ch Dual Audio).mkv",
+            "[naiyas] Shingeki no Kyojin (The Final Season Part 2) - (WEBDL 1080p HEVC - 10 AAC Multiple Subtitle).mkv",
+            "[Group] Show Title The Movie (BD 1080p HEVC - 10 SDR).mkv",
+            "[Group] Show Title The Movie [BD 1080p x265 - 8 FLAC].mkv",
+        ] {
+            assert_eq!(parse_episode_span(&name.to_lowercase()), None, "{name}");
+        }
+        for (name, episode) in [
+            (
+                "[Group] Show Title (BD 1080p HEVC - 10 AAC) - 39 Fanart Corner.mkv",
+                39,
+            ),
+            (
+                "[Group] Show Title - 39 Fanart Corner (BD 1080p HEVC - 10 AAC).mkv",
+                39,
+            ),
+            ("[Group] Show Title [1080p] - 05.mkv", 5),
+            ("[Group] Show Title 1080p - 10 AAC.mkv", 10),
+            ("[Group Show Title - 07 [1080p].mkv", 7),
+            ("[Group] Show Title (TV - 10 The Beginning).mkv", 10),
+        ] {
+            let read = parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+            assert_eq!(read, Some(episode), "{name}");
         }
     }
 

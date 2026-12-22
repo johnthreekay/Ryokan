@@ -10631,7 +10631,9 @@ async fn a_sequel_named_zoku_hen_by_anilist_lists_its_own_releases() {
 /// real first hits.
 #[tokio::test]
 async fn a_release_noted_as_another_entry_is_not_linked_to_the_first() {
-    use ryokan::services::library_link::{LibraryLinkOutcome, resolve_or_add_series_for_grab};
+    use ryokan::services::library_link::{
+        LibraryLinkOutcome, ReleaseFiles, resolve_or_add_series_for_grab,
+    };
     let _gate = ENV_LOCK.lock().await;
     let entry = |id: i64, romaji: &str, english: &str| {
         let mut detail = detail_for(id, romaji);
@@ -10696,7 +10698,9 @@ async fn a_release_noted_as_another_entry_is_not_linked_to_the_first() {
                 .unwrap();
         }
         seed_sequel_in_caches(&state.db, &first, &second).await;
-        let outcome = resolve_or_add_series_for_grab(&state, release, false).await;
+        let outcome =
+            resolve_or_add_series_for_grab(&state, release, false, ReleaseFiles::Listed(vec![]))
+                .await;
         if let LibraryLinkOutcome::LinkedExisting {
             series,
             episode_numbers,

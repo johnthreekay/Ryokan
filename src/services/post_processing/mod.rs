@@ -249,7 +249,7 @@ pub(crate) fn span_from_grab_episodes(episode_numbers: &[i32]) -> Option<media::
 }
 
 /// A film or part word right before a number (`Movie 3`, `Part.2`).
-static FILM_NUMBER: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+pub(crate) static FILM_NUMBER: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
     regex_lite::Regex::new(
         r"(?i)\b(?:movie|film|gekijouban|gekijoban|part|chapter)[\s._-]*(\d{1,2})\b",
     )

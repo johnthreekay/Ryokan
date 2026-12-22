@@ -89,6 +89,9 @@ pub(crate) struct SingleEntryFiles {
     /// The one wanted file named as the entry. `None` when no file is, or
     /// several are: which one is then not known.
     pub(crate) entry: Option<usize>,
+    /// A file is named as the entry and none such is wanted: its own file is
+    /// in the download, unticked.
+    pub(crate) left_out: bool,
     /// Numbered files that are not the entry's. The import adds the
     /// unnumbered ones beside it (`film::complete`).
     pub(crate) others: HashSet<usize>,
@@ -144,8 +147,8 @@ pub(crate) async fn read_for_series(
         })
         .await
         .unwrap_or(SingleEntryFiles {
-            entry: None,
             others: every_file,
+            ..Default::default()
         }),
     )
 }
@@ -237,7 +240,11 @@ pub(crate) fn read(
             .filter(|v| v.span.is_some() && !is_named(v))
             .map(|v| v.idx)
             .collect();
-        return SingleEntryFiles { entry, others };
+        return SingleEntryFiles {
+            entry,
+            left_out: !named.iter().any(|v| v.wanted),
+            others,
+        };
     }
 
     let is_a_series = |v: &Video| {
@@ -289,8 +296,8 @@ pub(crate) fn read(
     if runs_of_a_series.is_empty() {
         let a_season = ticked_alone.filter(|v| of_a_nameless_season(v));
         return SingleEntryFiles {
-            entry: None,
             others: a_season.map(|v| v.idx).into_iter().collect(),
+            ..Default::default()
         };
     }
     // Beside a series, a file that names neither is the entry's only when
@@ -318,8 +325,8 @@ pub(crate) fn read(
         .filter(|idx| Some(*idx) != the_only_one_left && Some(*idx) != the_only_one_ticked)
         .collect();
     SingleEntryFiles {
-        entry: None,
         others,
+        ..Default::default()
     }
 }
 
@@ -650,16 +657,16 @@ mod tests {
         let names = with(season_one(), &[film_file]);
         let read = one_ticked(&names, 0, "Jujutsu Kaisen 0", &show);
         assert_eq!(read.entry, None);
-        assert!(read.others.contains(&0));
+        assert!(read.left_out && read.others.contains(&0));
         let read = one_ticked(&names, 24, "Jujutsu Kaisen 0", &show);
-        assert_eq!(read.entry, Some(24));
+        assert_eq!((read.entry, read.left_out), (Some(24), false));
         // Without the film's file the season's run still says what it is.
         let read = one_ticked(&season_one(), 0, "Jujutsu Kaisen 0", &show);
-        assert!(read.others.contains(&0));
+        assert!(!read.left_out && read.others.contains(&0));
         // Two copies of the film: the one ticked.
         let names = with(season_one(), &[film_file, "Jujutsu Kaisen 0 [720p].mkv"]);
         let read = one_ticked(&names, 25, "Jujutsu Kaisen 0", &show);
-        assert_eq!(read.entry, Some(25));
+        assert_eq!((read.entry, read.left_out), (Some(25), false));
     }
 
     /// Beside a series, one file that names neither can be the entry, as

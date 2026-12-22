@@ -1088,7 +1088,9 @@ fn file_lists_read_as_before() {
     use ryokan::services::media::{parse_file_path, parse_file_path_for};
     // Two fewer since a fraction in an episode's slot reads as none: a
     // recap (`- 24.9`) and a short clip beside its episode (`- 038.1`).
-    const EPISODE_LIKE_READ_MIN: usize = 27_169;
+    // One fewer since a channel count does too: a film's `(ITA BD 1080p -
+    // 5.1ch Dual Audio)` was read as its episode 5.
+    const EPISODE_LIKE_READ_MIN: usize = 27_168;
     const PACKS_WITH_A_TIE_MAX: usize = 53;
     let video = regex_lite::Regex::new(
         r"(?i)\.(mkv|mp4|avi|ts|m2ts|webm|wmv|flv|ogm|mov|m4v|rmvb|mpg|mpeg)$",
