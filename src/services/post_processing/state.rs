@@ -174,6 +174,24 @@ impl ReleaseNames {
             .or_else(|| naming().next())
     }
 
+    /// The group of the release `file` came from, empty for a file that is
+    /// on record under its own name only.
+    pub(crate) fn group_of(&self, file: &media::EpisodeFile) -> String {
+        let base = file.filename.rsplit('/').next().unwrap_or(&file.filename);
+        let Some(row) = self
+            .names(file)
+            .filter(|r| r.release_title != base && r.release_title != stem_of(base))
+        else {
+            return String::new();
+        };
+        if !row.release_group.is_empty() {
+            return row.release_group.clone();
+        }
+        crate::services::source_filename::classify_filename(&row.release_title)
+            .release_group
+            .unwrap_or_default()
+    }
+
     /// True when an import of the series left this file: a history row
     /// names it under a release that is not the file's own name. The
     /// classify scan files a file it only found under its own name.

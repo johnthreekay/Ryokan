@@ -1926,6 +1926,38 @@ fn episode_name_context(
     }
 }
 
+/// Whether the episode template gives the library file `f` the very path it
+/// has. That says which episode it is where the name alone reads as nothing
+/// (`01 [1080p BluRay].mkv`). The quality can be any the template writes:
+/// the file's tag may have changed since. The group could be any word, so it
+/// has to be the one on record for the file: a `01 [Commentary].mkv`
+/// somebody added is not the episode.
+fn named_by_the_template(
+    cfg: &config::Config,
+    ctx: &SeriesImportCtx,
+    names: &ReleaseNames,
+    f: &media::EpisodeFile,
+    title: &str,
+) -> bool {
+    let path = Path::new(&cfg.media_root)
+        .join(&ctx.folder_name)
+        .join(&f.filename);
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let (first, last) = (f.episode_number, f.episode_last);
+    let mut name = episode_name_context(ctx, None, first, last, title, base, ext);
+    name.release_group = names.group_of(f);
+    naming::QUALITY_SOURCES.into_iter().any(|source| {
+        name.quality_source = source.to_string();
+        // The episode's title is often known only after the file landed.
+        [title, ""].into_iter().any(|title| {
+            name.episode_title = title.to_string();
+            let given = naming::episode_file(&cfg.episode_file_format, &name).file_name;
+            ctx.season_dir.join(given) == path
+        })
+    })
+}
+
 /// The naming tokens a file name alone gives (resolution, source label,
 /// release group), each empty when the name doesn't say.
 pub(crate) fn quality_from_name(source_name: &str) -> (String, String, String) {
@@ -3568,12 +3600,14 @@ async fn import_torrent(
         // The file name's `{episode.title}` joins every held episode's
         // title with ` + ` (Sonarr's multi-episode shape); the NFO gets
         // one block per episode below.
-        let ep_title = resolved
-            .episodes()
-            .map(title_for)
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" + ");
+        let joined_titles = |episodes: std::ops::RangeInclusive<i32>| -> String {
+            episodes
+                .map(title_for)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        let ep_title = joined_titles(resolved.episodes());
         let nfo_entries: Vec<nfo::EpisodeNfoEntry> = resolved
             .episodes()
             .map(|ep| nfo::EpisodeNfoEntry {
@@ -3627,11 +3661,13 @@ async fn import_torrent(
         // again with the series' names, `files_to_retire`); a file whose
         // season is unclear is not replaced, and neither is one whose name
         // does not say it is the episode: it stays beside the new one.
-        // The file the new one would land on is always among them, since
-        // the template gives this episode that very name: a name without
-        // the series' (`{episode.number:00}{ext}`) says too little for
-        // `files_to_retire`, and an unlisted file there would be
-        // overwritten, unjudged and past the recycle bin.
+        // A name the template gives says it, to no other episode: the new
+        // file's, whatever the extension, or the one it has for the old
+        // file's quality and group (`named_by_the_template`). Without the
+        // series' name (`{episode.number:00}{ext}`) it reads as nothing
+        // alone. A file under exactly the new one's name is among them
+        // whatever the scan makes of it: unlisted it would be overwritten,
+        // unjudged and past the recycle bin.
         // NFOs and subtitles go with their file through the recycle bin's
         // companion sweep. A `.strm` stub counts as the episode's file.
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
@@ -3653,17 +3689,26 @@ async fn import_torrent(
                     && f.episode_last >= ep_num
                     && series_root.join(&f.filename) != dest_video
             });
-            let mut existing: Vec<(PathBuf, media::EpisodeSpan)> = files_to_retire(
-                &state.db,
-                LogCategory::PostProcess,
-                &ctx.series,
-                holding,
-                &slot,
-            )
-            .await
-            .into_iter()
-            .map(|f| (series_root.join(&f.filename), f.span()))
-            .collect();
+            let new_name = dest_video.with_extension("");
+            let names = ReleaseNames::load(&state.db, ctx.series.id).await;
+            let (mut existing, others): (Vec<_>, Vec<_>) = holding.into_iter().partition(|f| {
+                series_root.join(&f.filename).with_extension("") == new_name
+                    || named_by_the_template(cfg, ctx, &names, f, &joined_titles(f.episodes()))
+            });
+            existing.extend(
+                files_to_retire(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &ctx.series,
+                    others,
+                    &slot,
+                )
+                .await,
+            );
+            let mut existing: Vec<(PathBuf, media::EpisodeSpan)> = existing
+                .into_iter()
+                .map(|f| (series_root.join(&f.filename), f.span()))
+                .collect();
             // Links are not followed, and only "not found" means the name is
             // free: a link whose drive is offline is still the episode's
             // file, and placing the new one would replace the link.

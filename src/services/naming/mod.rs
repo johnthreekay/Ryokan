@@ -382,6 +382,19 @@ impl NameContext {
     }
 }
 
+/// Every value [`quality_source_label`] gives.
+pub const QUALITY_SOURCES: [&str; 9] = [
+    "",
+    "TV",
+    "HDTV",
+    "DVD",
+    "WEB",
+    "WEBRip",
+    "WEB-DL",
+    "BluRay",
+    "BluRay Remux",
+];
+
 /// Compose the `{quality.source}` label from the structured pieces the
 /// classifier and `episode_quality_tags` carry. `source` is the tag
 /// row's / `Source::as_str` label (`BluRay`, `Web`, `DVD`, `HDTV`,

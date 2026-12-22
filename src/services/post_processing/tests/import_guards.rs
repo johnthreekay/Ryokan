@@ -1710,6 +1710,286 @@ async fn an_automatic_import_keeps_to_the_resolution_the_settings_name() {
     }
 }
 
+/// Sets the file template to one that names a file by its number alone.
+async fn name_by_number(fx: &ImportFixture) {
+    sqlx::query("UPDATE config SET episode_file_format = '{episode.number:00}{ext}' WHERE id = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+}
+
+/// `01.mp4` says too little to be read as the episode, but the template
+/// gives the new file that name too. The BluRay is judged like any other,
+/// whatever its container.
+#[tokio::test]
+async fn an_automatic_grab_is_judged_against_its_own_name_with_another_extension() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, old) = worse_release_over_a_better_file("otherext", true).await;
+    name_by_number(&fx).await;
+    let season = fx.media_root.path().join("Show Title/Season 01");
+    std::fs::rename(
+        season.join("Show Title - S01E01.mkv"),
+        season.join("01.mp4"),
+    )
+    .unwrap();
+
+    run_recording_deletes(
+        &fx,
+        "otherext",
+        &["[New] Show Title - 01 (480p WEB-DL).mkv"],
+    )
+    .await;
+
+    assert_eq!(landed(&fx), Vec::<String>::new(), "the 480p file landed");
+    assert_eq!(
+        std::fs::read_to_string(season.join("01.mp4")).unwrap(),
+        OLD_BODY
+    );
+    let (state, _, release) = tag_of_episode_1(&fx).await;
+    assert_eq!((state.as_str(), release.as_str()), ("completed", BD_TITLE));
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "failed");
+    assert_eq!(grab_state(&fx, old).await, "imported");
+}
+
+/// A person's pick replaces it, through the recycle bin, and nothing whose
+/// name only resembles it.
+#[tokio::test]
+async fn a_picked_release_replaces_its_own_name_with_another_extension() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, _old) = worse_release_over_a_better_file("pickext", false).await;
+    name_by_number(&fx).await;
+    let bin = tempfile::TempDir::new().unwrap();
+    sqlx::query("UPDATE config SET recycle_bin_path = ? WHERE id = 1")
+        .bind(bin.path().to_string_lossy().to_string())
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let season = fx.media_root.path().join("Show Title/Season 01");
+    std::fs::rename(
+        season.join("Show Title - S01E01.mkv"),
+        season.join("01.mp4"),
+    )
+    .unwrap();
+    let neighbors = ["1.mp4", "01.5.mp4", "011.mp4", "02.mp4"];
+    for name in neighbors {
+        std::fs::write(season.join(name), name).unwrap();
+    }
+
+    run_recording_deletes(&fx, "pickext", &["[New] Show Title - 01 (480p WEB-DL).mkv"]).await;
+
+    assert_eq!(landed(&fx), vec!["01.mkv"]);
+    assert!(!season.join("01.mp4").exists(), "both files are left");
+    let recycled: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE message LIKE 'Recycled%'")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(recycled, 1);
+    for name in neighbors {
+        assert_eq!(std::fs::read_to_string(season.join(name)).unwrap(), name);
+    }
+    assert_eq!(tag_of_episode_1(&fx).await.2, WEB_480_TITLE);
+}
+
+/// The fixture of [`worse_release_over_a_better_file`] under `template`,
+/// with the BluRay file named `old_name`. Returns the season folder too.
+async fn worse_release_under_a_template(
+    hash: &str,
+    automatic: bool,
+    template: &str,
+    old_name: &str,
+) -> (ImportFixture, std::path::PathBuf) {
+    use crate::services::naming::{TemplateKind, validate};
+    validate(TemplateKind::EpisodeFile, template).expect("Settings accepts it");
+    let (fx, _old) = worse_release_over_a_better_file(hash, automatic).await;
+    sqlx::query("UPDATE config SET episode_file_format = ? WHERE id = 1")
+        .bind(template)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let season = fx.media_root.path().join("Show Title/Season 01");
+    std::fs::rename(
+        season.join("Show Title - S01E01.mkv"),
+        season.join(old_name),
+    )
+    .unwrap();
+    crate::models::episode_tags::mark_grab_history_completed(&fx.db, fx.series_id, 1, old_name, 13)
+        .await
+        .unwrap();
+    (fx, season)
+}
+
+/// The videos of a folder, by name.
+fn video_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.ends_with(".nfo"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Where the template writes the quality or the group, the two releases'
+/// files have different names, and with nothing but a number in front of
+/// them neither says which episode it is.
+#[tokio::test]
+async fn a_worse_automatic_grab_lands_beside_the_file_under_no_template() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let cases = [
+        ("{episode.number:00}{ext}", "01.mp4"),
+        ("{episode.number:00}{ext}", "01.mkv"),
+        (
+            "{episode.number:00} [{quality.full}]{ext}",
+            "01 [1080p BluRay].mkv",
+        ),
+        (
+            "{episode.number:00} [{quality.full}]{ext}",
+            "01 [1080p BluRay].mp4",
+        ),
+        ("{episode.number:00} [{group}]{ext}", "01 [Old].mkv"),
+        (
+            "{episode.number:00} [{quality.full}] [{group}]{ext}",
+            "01 [1080p BluRay] [Old].mkv",
+        ),
+        // A quality that reads as another one, two episodes, and one that
+        // landed before its title was known.
+        (
+            "{episode.number:00} [{quality.full}]{ext}",
+            "01 [480p BluRay].mkv",
+        ),
+        (
+            "{episode.number:00} [{quality.full}]{ext}",
+            "01-02 [1080p BluRay].mkv",
+        ),
+        (
+            "{episode.number:00} - {episode.title} [{quality.full}]{ext}",
+            "01 - A Beginning [1080p BluRay].mkv",
+        ),
+        (
+            "{episode.number:00} [{quality.full}] {episode.title}{ext}",
+            "01 [1080p BluRay].mkv",
+        ),
+        (
+            "E{episode.number:00} [{quality.full}]{ext}",
+            "E01 [1080p BluRay].mkv",
+        ),
+        (
+            "{series.title} - {episode.number:00} [{quality.full}]{ext}",
+            "Show Title - 01 [1080p BluRay].mkv",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (template, old_name)) in cases.into_iter().enumerate() {
+        let hash = format!("template{i}");
+        let (fx, season) = worse_release_under_a_template(&hash, true, template, old_name).await;
+        sqlx::query(
+            "INSERT INTO series_episode_metadata (series_id, episode_number, title_english)
+             VALUES (?, 1, 'A Beginning')",
+        )
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        run_recording_deletes(&fx, &hash, &["[New] Show Title - 01 (480p WEB-DL).mkv"]).await;
+        let (names, tag) = (video_names(&season), tag_of_episode_1(&fx).await);
+        if names != [old_name] || tag.2 != BD_TITLE {
+            wrong.push(format!("{template}: {names:?} tag={}", tag.1));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A person's pick replaces that file and no other: not one somebody added
+/// under a word of their own, on record for the episode by the library
+/// scan, and not another episode's.
+#[tokio::test]
+async fn a_picked_release_replaces_only_the_file_the_template_names() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let quality = "{episode.number:00} [{quality.full}]{ext}";
+    let group = "{episode.number:00} [{group}]{ext}";
+    for (hash, template, old_name, new_name) in [
+        (
+            "pickquality",
+            quality,
+            "01 [1080p BluRay].mkv",
+            "01 [480p WEB-DL].mkv",
+        ),
+        ("pickgroup", group, "01 [Old].mkv", "01 [New].mkv"),
+    ] {
+        let (fx, season) = worse_release_under_a_template(hash, false, template, old_name).await;
+        let others = [
+            "01 [Commentary].mkv",
+            "01 [1080p BluRay] [Commentary].mkv",
+            "OVA 01.mkv",
+            "02 [1080p BluRay].mkv",
+            "02 [Old].mkv",
+        ];
+        // The scan files an added file under its own name, or, for an
+        // episode it knew nothing of, under the grab that lists it.
+        for (name, release) in [
+            (others[0], others[0]),
+            (others[1], others[1]),
+            (others[2], BD_TITLE),
+        ] {
+            std::fs::write(season.join(name), name).unwrap();
+            sqlx::query(
+                "INSERT INTO episode_grab_history
+                     (series_id, episode_number, quality_tag, release_title, file_name, state)
+                 VALUES (?, 1, 'BD-1080p', ?, ?, 'completed')",
+            )
+            .bind(fx.series_id)
+            .bind(release)
+            .bind(name)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        }
+        for name in &others[3..] {
+            std::fs::write(season.join(name), name).unwrap();
+        }
+
+        run_recording_deletes(&fx, hash, &["[New] Show Title - 01 (480p WEB-DL).mkv"]).await;
+
+        let mut expected: Vec<String> = others.map(String::from).to_vec();
+        expected.push(new_name.to_string());
+        expected.sort();
+        assert_eq!(video_names(&season), expected, "{template}");
+        assert_eq!(tag_of_episode_1(&fx).await.2, WEB_480_TITLE);
+    }
+}
+
+/// The name of a file the template named is made again from every source
+/// it can write and the resolution the name states.
+#[test]
+fn a_quality_the_template_wrote_is_found_again() {
+    use crate::services::naming::{QUALITY_SOURCES, quality_full, quality_source_label};
+    for (source, remux, kind) in [
+        ("BluRay", false, ""),
+        ("BluRay", true, ""),
+        ("Web", false, ""),
+        ("Web", false, "WEB-DL"),
+        ("Web", false, "WEBRip"),
+        ("DVD", false, ""),
+        ("HDTV", false, ""),
+        ("TV", false, ""),
+        ("Unknown", false, ""),
+    ] {
+        let label = quality_source_label(source, remux, kind);
+        assert!(QUALITY_SOURCES.contains(&label.as_str()), "{label}");
+        for resolution in ["2160p", "1080p", "720p", "576p", "480p", ""] {
+            let quality = quality_full(resolution, &label);
+            for name in [format!("01 [{quality}].mkv"), format!("01 {quality}.mkv")] {
+                assert_eq!(
+                    post_processing::quality_from_name(&name).0,
+                    resolution,
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
 /// A file Ryokan only found has no release to score, so a release of its
 /// own quality never replaces it for Custom Format score. One it grabbed
 /// has.

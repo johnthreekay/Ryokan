@@ -1455,6 +1455,7 @@ pub async fn mark_file_history_removed(
 pub struct FileRecord {
     pub episode_number: i32,
     pub release_title: String,
+    pub release_group: String,
     pub file_name: String,
     /// The file's size, or the whole download's for a batch.
     pub size_bytes: i64,
@@ -1468,7 +1469,7 @@ pub async fn file_records_for_series(
     series_id: i64,
 ) -> Result<std::collections::HashMap<i32, Vec<FileRecord>>, sqlx::Error> {
     let rows: Vec<FileRecord> = sqlx::query_as(
-        "SELECT episode_number, release_title, file_name, size_bytes, \
+        "SELECT episode_number, release_title, release_group, file_name, size_bytes, \
                 COALESCE(is_batch, 0) AS is_batch, state \
          FROM episode_grab_history WHERE series_id = ? \
          ORDER BY grabbed_at DESC, id DESC",
