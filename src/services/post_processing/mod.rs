@@ -529,8 +529,12 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         }
         // A later season's tag for a series that can only be a first
         // season (`first_season_only`): another season's episode, not
-        // this series' (`S02E01` is no episode 1 here).
-        if span.season.is_some_and(|season| season > 1)
+        // this series' (`S02E01` is no episode 1 here), unless this
+        // download's numbering says where it falls.
+        let numbering: Numbering = (*numbering).into();
+        if span
+            .season
+            .is_some_and(|season| season > 1 && !numbering.tag_counts_on(season))
             && facts.get(series_id).is_some_and(|f| f.first_season_only)
         {
             skipped.insert(*file_idx, SKIP_OTHER_SEASON);
@@ -547,7 +551,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             file_idx: *file_idx,
             series_id: *series_id,
             route_offset: if the_entry { Some(0) } else { *route_offset },
-            numbering: (*numbering).into(),
+            numbering,
             span,
             path: name.as_str(),
             name: filename,
@@ -632,6 +636,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         let files: Vec<other_files::NamedFile<'_>> = named
             .iter()
             .filter(|n| n.series_id == *series_id)
+            .filter(|n| !n.span.season.is_some_and(|s| n.numbering.tag_counts_on(s)))
             .map(|n| other_files::NamedFile {
                 idx: n.file_idx,
                 path: n.path,
@@ -3569,7 +3574,11 @@ async fn import_torrent(
             };
             // The preflight's season rule for a lone file: a later
             // season's tag is no episode of a first season.
-            if ctx.first_season_only && span.season.is_some_and(|season| season > 1) {
+            if ctx.first_season_only
+                && span.season.is_some_and(|season| {
+                    season > 1 && !numbering_of(&ctx.series).tag_counts_on(season)
+                })
+            {
                 if !claims_by_name(*file_idx, Some(span)) {
                     settled.insert(*file_idx);
                     continue;

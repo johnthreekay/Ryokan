@@ -14,6 +14,7 @@ use crate::models::grabbed_torrents;
 use crate::models::log::LogCategory;
 use crate::models::pending_grabs::PendingGrab;
 use crate::models::series::Series;
+use crate::services::anibridge::TvdbPlacement;
 use crate::services::anilist;
 use crate::services::auto_expand::{self, AutoExpandGrabContext};
 use crate::services::auto_search;
@@ -489,6 +490,8 @@ pub(crate) struct GrabSeries {
     own_season: Option<i32>,
     /// The part the series' names give (`Stone Ocean Part 2`).
     own_part: Option<i32>,
+    /// The TVDB seasons the entry sits in (`cour_tags::later_season`).
+    placements: Vec<TvdbPlacement>,
 }
 
 /// `1989`, `(1989)`.
@@ -584,13 +587,17 @@ impl GrabSeries {
             own_names,
             earlier_words: HashSet::new(),
             earlier_titles: HashSet::new(),
+            placements: Vec::new(),
         }
     }
 
-    /// The row and the names of the entries before it.
+    /// The row, the names of the entries before it and its TVDB seasons.
     pub(crate) async fn of(db: &SqlitePool, row: &Series) -> Self {
-        Self::from_row(row)
-            .with_earlier_names(&auto_search::franchise_aliases_for_row(db, row).await)
+        Self {
+            placements: cour_tags::placements_of(row).await,
+            ..Self::from_row(row)
+                .with_earlier_names(&auto_search::franchise_aliases_for_row(db, row).await)
+        }
     }
 
     pub(crate) fn with_earlier_names(mut self, names: &[String]) -> Self {
@@ -912,13 +919,23 @@ fn relative_episodes(
     let cumulative = series.numbering.offset;
     let claim = parsed.episodes.as_ref();
     let tag = numbering::season_tag(parsed);
+    // `S23E01` of a show in one entry is its episode 1156. Not a run over
+    // two seasons, which has no one count.
+    let later = tag
+        .filter(|_| parsed.seasons.numbers.len() == 1)
+        .and_then(|season| cour_tags::later_season(&series.placements, season, first, last));
+    let numbering = match later {
+        Some(_) => series.numbering.with_tag_season(later),
+        None => series.numbering,
+    };
     let bound_and_fits = !pack
         && claim.is_some_and(|c| c.season.is_some())
         && series.episode_count.is_some_and(|n| last <= n);
     let offset = match series.numbering.reading {
         // A tag counts within its season, unless it names the TVDB season
-        // the entry starts part-way into (`S06E07`).
-        _ if tag.is_some() => series.numbering.file_offset(tag, first),
+        // the entry starts part-way into (`S06E07`), or a later one of its
+        // own.
+        _ if tag.is_some() => numbering.file_offset(tag, first),
         Reading::Relative => 0,
         Reading::Absolute => series.numbering.file_offset(None, first),
         Reading::Either if series.counts_on_past_the_end(&numbers) => cumulative,
@@ -937,7 +954,7 @@ fn relative_episodes(
     // (`resolve_episode`: its first episode is no slot), so it records
     // nothing; a pack only loses the earlier part's numbers.
     let counts_on = series.numbering.reading == Reading::Absolute
-        || tag.is_some_and(|season| series.numbering.tag_counts_on(season));
+        || tag.is_some_and(|season| numbering.tag_counts_on(season));
     if counts_on && !pack && first - offset <= 0 {
         return Vec::new();
     }
@@ -2527,6 +2544,74 @@ mod tests {
             vec![13]
         );
         assert!(part.names_other_episodes(own, 1));
+    }
+
+    /// One Piece is one entry over TVDB's 23 seasons, and Dragon Ball and
+    /// Naruto over several.
+    #[tokio::test]
+    async fn a_later_seasons_tag_of_one_entry_records_the_entrys_own_episode() {
+        use crate::services::anibridge;
+        use crate::services::cour_tags::fixtures::*;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        for (id, name, episodes, title, is_batch, expected) in [
+            (
+                ONE_PIECE,
+                "ONE PIECE",
+                None,
+                "[AnoZu] One Piece S23E01 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264 | One Piece",
+                false,
+                vec![1156],
+            ),
+            (
+                DRAGON_BALL,
+                "Dragon Ball",
+                Some(153),
+                "Dragon Ball (1986) - S03E01 - The Roaming Lake [DVD-480p][Opus 1.0][AV1]-BlackRabbit",
+                false,
+                vec![29],
+            ),
+            (
+                NARUTO,
+                "Naruto",
+                Some(220),
+                "Naruto (2002) - S04E01 - For a Friend [DVD-480p][Opus 2.0][AV1]-BlackRabbit",
+                false,
+                vec![132],
+            ),
+            (
+                ONE_PIECE,
+                "ONE PIECE",
+                None,
+                "[Group] One Piece S23E09-E12 (1080p)",
+                true,
+                (1164..=1167).collect(),
+            ),
+            // The show's own number stands, whatever season it is under.
+            (
+                ONE_PIECE,
+                "ONE PIECE",
+                None,
+                "One Piece S31E1156 The Long-sought Elbaph The Big Reunion Banquet 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Dual-Audio, Multi-Subs)",
+                false,
+                vec![1156],
+            ),
+            (
+                ONE_PIECE,
+                "ONE PIECE",
+                None,
+                "[Group] One Piece S01E05 (1080p)",
+                false,
+                vec![5],
+            ),
+        ] {
+            let db = in_memory_pool().await;
+            let series_id = seed_series(&db, id, name).await;
+            make_one_entry_show(&db, series_id, id, name, episodes).await;
+            let show = GrabSeries::load(&db, series_id).await;
+            let list = |target| grab_episode_list(title, &show, target, is_batch);
+            assert_eq!(list(GrabFor::Whole), expected, "{title}");
+            assert_eq!(list(GrabFor::Episode(expected[0])), expected, "{title}");
+        }
     }
 
     /// The offset is stored from the relation, which can come before the

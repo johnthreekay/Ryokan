@@ -1313,6 +1313,33 @@ pub fn ends_a_name_of_the_target(franchise: &Franchise, title: &str) -> bool {
             .any(|entry| !entry.is_single_entry() && has_one(entry))
 }
 
+/// Whether a name the title lists beside its own is word for word another
+/// entry's and not the target's: `Gintama S03 (VOSTFR, Gintama Enchousen,
+/// Gintama Season 3)` is not the 2006 series' third season. The parser
+/// takes a bracket that holds a language or a season for no name, so
+/// [`identify`] never sees this one. The title's own name is for it to
+/// judge: `Hunter x Hunter (2011)` is the 1999 series' but for the year.
+pub fn lists_another_entry(franchise: &Franchise, title: &str) -> bool {
+    let target = franchise.target();
+    let own: HashSet<String> = release_title::parse(title)
+        .name_zones()
+        .names
+        .iter()
+        .map(|name| names::clean_title(name))
+        .collect();
+    title
+        .split([',', '/', '|', '(', ')', '[', ']'])
+        .map(names::clean_title)
+        .filter(|name| !name.is_empty() && !own.contains(name))
+        .filter(|name| !target.exact_names.contains(name))
+        .any(|name| {
+            franchise
+                .entries()
+                .iter()
+                .any(|entry| entry.exact_names.contains(&name))
+        })
+}
+
 /// A later show of the target's name that a release posted in the year
 /// `posted` may be instead: a series off the main chain (a remake) that
 /// began after the target ended and by that year, that the title names at

@@ -372,6 +372,9 @@ fn sibling_anchors(sibling: &auto_search::SiblingMatch) -> SeriesAnchors {
 /// the episodes before it there (`Numbering::tag_season`): Spy x Family Part
 /// 2's `S01E13` to `S01E25` are its own 1 to 13, not a run past its end.
 /// They settle a pack that also holds bare numbers.
+///
+/// Negative for a later season of a show in one entry
+/// (`cour_tags::later_season`).
 fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAnchors) -> i32 {
     let mut bare = None;
     let mut tagged = None;
@@ -1597,6 +1600,63 @@ mod tests {
         let ona = Numbering::relative().with_tag_season(later.tag_season);
         assert_eq!(on(&files(&["S02E14", "S02E25"]), ona), 13);
         assert_eq!(on(&files(&["14", "25"]), ona), 0);
+    }
+
+    /// The last season's pack of a show in one entry runs up to the show's
+    /// end: its files are the show's, not the next entry's.
+    #[tokio::test]
+    async fn the_last_seasons_pack_of_one_entry_stays_with_it() {
+        use crate::services::cour_tags::fixtures::{HUNTER_2011, make_one_entry_show};
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        // The neighbor fetch goes to a dead address.
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        let db = crate::test_support::in_memory_pool().await;
+        let show = crate::test_support::seed_series(&db, HUNTER_2011, "Show Title").await;
+        make_one_entry_show(&db, show, HUNTER_2011, "Show Title", Some(148)).await;
+        crate::test_support::seed_series(&db, 900001, "Show Title Next").await;
+        let mut detail = empty_anime_detail(HUNTER_2011, "Show Title", Some(148));
+        let mut sequel = related_entry(900001, "Show Title Next", Some(12));
+        sequel.relation_type = "SEQUEL".to_string();
+        detail.relations.push(sequel);
+        crate::models::local_metadata::replace_relations_for_provider(&db, HUNTER_2011, &detail)
+            .await
+            .unwrap();
+        let title = "[Group] Show Title S03 (1080p)";
+        let grab_id = grabbed_torrents::record_grab(&db, "laterpack", title, show, &[], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files: Vec<String> = (1..=12)
+            .map(|n| format!("[Group] Show Title - S03E{n:02} (1080p).mkv"))
+            .collect();
+
+        expand_from_files_at_import(
+            &db,
+            &files,
+            &files,
+            &detail,
+            show,
+            &[],
+            grab_id,
+            title,
+            &AutoExpandGrabContext {
+                classification: ClassificationResult::unknown(),
+                release_group: String::new(),
+                size_bytes: 0,
+            },
+            Numbering::relative(),
+        )
+        .await;
+
+        let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+            .await
+            .unwrap();
+        assert!(routes.is_empty(), "{routes:?}");
+        let grab = grabbed_torrents::get_by_id(&db, grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.episode_numbers, (137..=148).collect::<Vec<_>>());
     }
 
     /// A later cour's own pack tagged the TVDB way (13 episodes after

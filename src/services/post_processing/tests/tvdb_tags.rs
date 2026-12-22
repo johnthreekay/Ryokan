@@ -759,3 +759,173 @@ async fn a_cour_with_no_offset_still_reads_its_tvdb_tags() {
     assert_eq!(episode_body(&fx, 1), "tvdb S01E14");
     assert_eq!(episode_body(&fx, 12), "tvdb S01E25");
 }
+
+/// The fixture's series as the show `id` that AniList keeps as one entry
+/// over several TVDB seasons. `before` is the number of episodes of the
+/// shows before it, `None` until a refresh has worked it out.
+async fn make_one_entry_show(
+    fx: &ImportFixture,
+    id: i64,
+    title: &str,
+    episodes: Option<i32>,
+    before: Option<i32>,
+) {
+    cour_tags::fixtures::make_one_entry_show(&fx.db, fx.series_id, id, title, episodes).await;
+    if let Some(before) = before {
+        sqlx::query(
+            "UPDATE series SET cumulative_offset_known = 1, cumulative_prior_episodes = ?, \
+             cumulative_offset_source = 'walk' WHERE id = ?",
+        )
+        .bind(before)
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    }
+}
+
+/// TVDB's `S23E01` is One Piece's episode 1156, and nothing the library
+/// holds as episode 1. The same before the refresh after an add.
+#[tokio::test]
+async fn a_later_seasons_tag_of_one_entry_lands_as_the_entrys_own_episode() {
+    use cour_tags::fixtures::{DRAGON_BALL, NARUTO, ONE_PIECE, SHIPPUDEN};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for (id, name, episodes, before, release, tagged, own) in [
+        (
+            ONE_PIECE,
+            "ONE PIECE",
+            None,
+            Some(0),
+            "[AnoZu] One Piece S23E01 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264",
+            1,
+            1156,
+        ),
+        (
+            ONE_PIECE,
+            "ONE PIECE",
+            None,
+            None,
+            "[AnoZu] One Piece S23E01 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264",
+            1,
+            1156,
+        ),
+        (
+            DRAGON_BALL,
+            "Dragon Ball",
+            Some(153),
+            Some(0),
+            "Dragon Ball (1986) - S03E01 - The Roaming Lake [DVD-480p][Opus 1.0][AV1]-BlackRabbit",
+            1,
+            29,
+        ),
+        (
+            NARUTO,
+            "Naruto",
+            Some(220),
+            Some(0),
+            "Naruto (2002) - S04E01 - For a Friend [DVD-480p][Opus 2.0][AV1]-BlackRabbit",
+            1,
+            132,
+        ),
+        (
+            SHIPPUDEN,
+            "Naruto: Shippuden",
+            Some(500),
+            Some(220),
+            "[Group] Naruto Shippuden - S02E05 (480p)",
+            5,
+            37,
+        ),
+    ] {
+        let file = format!("{release}.mkv");
+        let files = [file.as_str()];
+        let fx = seed_import_fixture("oneentry", release, &[own], false, &files).await;
+        make_one_entry_show(&fx, id, name, episodes, before).await;
+        write_sources(&fx, &files);
+        let same_number = write_library_episode(&fx, tagged);
+
+        import_offline(&fx).await;
+
+        assert_eq!(
+            state_and_reason(&fx.db, fx.grab_id).await.0,
+            "imported",
+            "{release}"
+        );
+        assert_eq!(std::fs::read_to_string(same_number).unwrap(), OLD_BODY);
+        let landed = landed(&fx);
+        assert_eq!(landed.len(), 2, "{landed:?}");
+        assert!(
+            landed
+                .iter()
+                .any(|name| name.contains(&format!("S01E{own:02}"))),
+            "{landed:?}"
+        );
+    }
+}
+
+/// The whole of TVDB's season 2: its twenty-one episodes are the entry's 33
+/// to 53, and the first season the library holds stays.
+#[tokio::test]
+async fn a_later_seasons_pack_of_one_entry_lands_past_the_first_season() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for before in [0, 220] {
+        let names = tagged(2, 1..=21);
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        let title = "[Group] Show Title S02 (BD 1080p)";
+        let fx = seed_import_fixture("oneentrypack", title, &[], true, &files).await;
+        let id = cour_tags::fixtures::SHIPPUDEN;
+        make_one_entry_show(&fx, id, "Show Title", Some(500), Some(before)).await;
+        write_tagged_sources(&fx, &names);
+        let episode_1 = write_library_episode(&fx, 1);
+
+        import_offline(&fx).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(std::fs::read_to_string(episode_1).unwrap(), OLD_BODY);
+        assert_eq!(landed(&fx).len(), 22);
+        assert_eq!(episode_body(&fx, 33), "tvdb S02E01");
+        assert_eq!(episode_body(&fx, 53), "tvdb S02E21");
+    }
+}
+
+/// Tags that say no one episode of the entry are left in the download, as
+/// a first season's import leaves any later season's.
+#[tokio::test]
+async fn a_later_seasons_tag_nothing_places_is_not_filed() {
+    use cour_tags::fixtures::{HUNTER_2011, ONE_PIECE};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for (id, name, release, claimed) in [
+        // Picked by hand for the first season's episode.
+        (
+            ONE_PIECE,
+            "ONE PIECE",
+            "[Group] One Piece - S23E05 (1080p)",
+            5,
+        ),
+        // Episode 63 or 121.
+        (
+            HUNTER_2011,
+            "Hunter x Hunter (2011)",
+            "[Group] Hunter x Hunter (2011) - S02E63 (1080p)",
+            63,
+        ),
+    ] {
+        let file = format!("{release}.mkv");
+        let files = [file.as_str()];
+        let fx = seed_import_fixture("oneentryunclear", release, &[claimed], false, &files).await;
+        make_one_entry_show(&fx, id, name, None, Some(0)).await;
+        write_sources(&fx, &files);
+
+        import_offline(&fx).await;
+
+        assert_ne!(
+            state_and_reason(&fx.db, fx.grab_id).await.0,
+            "imported",
+            "{release}"
+        );
+        assert_eq!(landed(&fx), Vec::<String>::new(), "{release}");
+    }
+}

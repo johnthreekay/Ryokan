@@ -1128,6 +1128,50 @@ async fn a_later_seasons_tag_adds_and_links_that_season() {
     teardown();
 }
 
+/// AniList keeps One Piece as one entry over every TVDB season. The grab is
+/// for the entry's own episode, not for the number inside the season.
+#[tokio::test]
+async fn a_later_seasons_tag_of_one_entry_is_its_own_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_mappings_for_tests(
+        r#"{"anilist:21": {
+            "tvdb_show:81797:s1": {"1-8": "1-8"},
+            "tvdb_show:81797:s22": {"1086-1155": "1-70"},
+            "tvdb_show:81797:s23": {"1156-": "1-"}
+        }}"#,
+    )
+    .await;
+    mount_show(&mock, "One Piece", &[(21, "ONE PIECE", 1180)]).await;
+    let title = "[AnoZu] One Piece S23E01 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264 | One Piece";
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    match resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![])).await {
+        LibraryLinkOutcome::AutoAdded {
+            series,
+            episode_numbers,
+            ..
+        } => {
+            assert_eq!(series.anilist_id, 21);
+            assert_eq!(episode_numbers, vec![1156]);
+        }
+        other => panic!("expected One Piece to be added, got {other:?}"),
+    }
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    seed_series(&db, 21, "ONE PIECE").await;
+    match resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![])).await {
+        LibraryLinkOutcome::LinkedByAnilist {
+            episode_numbers, ..
+        } => assert_eq!(episode_numbers, vec![1156]),
+        other => panic!("expected LinkedByAnilist, got {other:?}"),
+    }
+    teardown();
+}
+
 /// Neither the mappings nor a title says which entry the third season is,
 /// so the first is not taken for it.
 #[tokio::test]

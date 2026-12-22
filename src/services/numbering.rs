@@ -109,7 +109,9 @@ pub enum Reading {
 }
 
 /// The TVDB season an entry starts part-way into, and how many of that
-/// season's episodes come before it.
+/// season's episodes come before it. Negative for a season that starts
+/// part-way into the entry (`cour_tags::later_season`), which only the
+/// numbering of one release has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TagSeason {
     pub season: i32,
