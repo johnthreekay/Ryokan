@@ -752,6 +752,48 @@ pub fn names_only_the_target(franchise: &Franchise, parsed: &ParsedTitle) -> boo
         && !ties(franchise, &view, &t).any(|r| !r.entry.is_single_entry())
 }
 
+/// Whether a title that counts the episodes `first` to `last` counts past
+/// a target that is one release: they are in none of its numberings, nor
+/// its place among one-release entries in a row (`The Final Season Part 3
+/// - 02` is the second of two specials).
+pub fn counts_past_the_target(franchise: &Franchise, first: i32, last: i32) -> bool {
+    let target = franchise.target();
+    let place = franchise.place_in_run;
+    // A film AniList gives no count for is one episode.
+    let end = |lo: i32, hi: Option<i32>| match target.episodes {
+        Some(_) => hi.unwrap_or(i32::MAX),
+        None => hi.unwrap_or(lo),
+    };
+    first > 1
+        && !(first..=last).contains(&place)
+        && !structure::episode_frames(target)
+            .into_iter()
+            .any(|(lo, hi)| lo <= last && first <= end(lo, hi))
+}
+
+/// Whether a title that counts past the target ([`counts_past_the_target`],
+/// from `first`) still names it: it says the whole of one of the target's
+/// titles, season or part marker included, and `first` is not the number of
+/// another part (`Das Finale 03` is not Part 1). The user's alternate titles
+/// don't count: one is often what the releases call the whole show.
+pub fn names_the_target_all_the_same(
+    franchise: &Franchise,
+    parsed: &ParsedTitle,
+    first: i32,
+) -> bool {
+    let target = franchise.target();
+    let numbered = |entry: &EntryCard| entry.sequence.is_some() || !entry.parts.is_empty();
+    let another_part = numbered(target)
+        && franchise.entries().iter().any(|e| {
+            e.id != target.id
+                && e.is_single_entry()
+                && (e.sequence == Some(first) || e.parts.contains(&first))
+        });
+    let view = TitleView::of(parsed);
+    !another_part
+        && Evidence::with_fields(target, &view, |f| f != Field::Alternates).unsaid_marked == Some(0)
+}
+
 /// A later show of the target's name that a release posted in the year
 /// `posted` may be instead: a series off the main chain (a remake) that
 /// began after the target ended and by that year, that the title names at

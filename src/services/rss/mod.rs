@@ -1014,8 +1014,8 @@ async fn named_metas(
     metas
 }
 
-/// What keeps a title that names no episode from being a one-episode
-/// entry's one release (`SeriesMeta::whole_entry_refusal`).
+/// What keeps a title from being a one-episode entry's one release
+/// (`SeriesMeta::whole_entry_refusal` for one that names no episode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WholeEntryRefusal {
     /// The title states a year the entry cannot have: another film or
@@ -1026,6 +1026,9 @@ pub enum WholeEntryRefusal {
     /// Another entry of the franchise, or a library series outside it,
     /// can claim the title as well.
     Claimed(identify::Tie),
+    /// The title counts past the entry
+    /// (`identify::counts_past_the_target`): another entry's episode.
+    PastTheEntry(i32),
 }
 
 impl WholeEntryRefusal {
@@ -1035,6 +1038,7 @@ impl WholeEntryRefusal {
             Self::OtherYear(year) => format!("dated {year}"),
             Self::WithSpecials => "a series with its specials".to_string(),
             Self::Claimed(tie) => format!("also {}", tie.title),
+            Self::PastTheEntry(number) => format!("numbered {number}"),
         }
     }
 }
@@ -1104,8 +1108,8 @@ impl WholeEntry {
         Self { metas }
     }
 
-    /// What keeps `title`, which names no episode, from being the
-    /// entry's one release.
+    /// What keeps `title` from being the entry's one release when no
+    /// number says it is.
     pub fn refusal(&self, title: &str) -> Option<WholeEntryRefusal> {
         let parsed = parse_release(&title_item(title));
         let item_tokens = auto_search::token_set(&parsed.normalized_title);

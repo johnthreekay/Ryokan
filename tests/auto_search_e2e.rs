@@ -8830,3 +8830,63 @@ async fn the_franchise_pass_takes_no_number_of_the_sequels_own_season() {
 
     unset_nyaa_base();
 }
+
+#[tokio::test]
+async fn an_automatic_search_for_a_one_episode_entry_leaves_the_next_entrys_episodes() {
+    // The first stage is one episode, and the group counts through.
+    use ryokan::services::auto_search::find_best_for_target;
+    use ryokan::services::custom_formats::CompiledCustomFormat;
+    let _gate = ENV_LOCK.lock().await;
+    let sixth = "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 06 (1080p) [3D378B86]";
+    let first = "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E01 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]";
+    let state = build_state().await;
+    let mut detail = detail_for(
+        190327,
+        "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+    );
+    detail.title_english = "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE".into();
+    detail.title_native = "ジョジョの奇妙な冒険 スティール・ボール・ラン 1st STAGE".into();
+    detail.synonyms = vec!["JoJo's Bizarre Adventure: Part 7\u{2013}Steel Ball Run".into()];
+    detail.format = "ONA".into();
+    detail.episodes = Some(1);
+    let cfg = default_config();
+    let cfs: Vec<CompiledCustomFormat> = vec![];
+    for (titles, taken) in [(vec![sixth], None), (vec![sixth, first], Some(first))] {
+        let server = MockServer::start().await;
+        let rows: String = titles
+            .iter()
+            .enumerate()
+            .map(|(i, title)| {
+                let hash = format!("{:x}", i + 3).repeat(40);
+                nyaa_row(
+                    &hash,
+                    2000 + i as u64,
+                    title,
+                    "1.4 GiB",
+                    900 - 800 * i as i32,
+                )
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(Listing(nyaa_results_page(&rows)))
+            .mount(&server)
+            .await;
+        set_nyaa_base(&server.uri());
+        let best = find_best_for_target(
+            &state.db,
+            &detail,
+            &cfg,
+            &SearchTarget::Single,
+            false,
+            false,
+            &cfs,
+            &state.indexers,
+            None,
+            Asked::Automatically,
+        )
+        .await;
+        assert_eq!(best.map(|b| b.title).as_deref(), taken);
+        unset_nyaa_base();
+    }
+}

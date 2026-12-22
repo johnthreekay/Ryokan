@@ -273,6 +273,12 @@ impl EntryCard {
 pub struct Franchise {
     pub(super) target: usize,
     pub(super) entries: Vec<EntryCard>,
+    /// The target's place among specials (or OVAs, or ONAs) that are one
+    /// release each and follow one another: 2 for the second of two, 1
+    /// for one that follows a series. Always 1 for a film: a film is
+    /// numbered by its own name (`EntryCard::sequence`), and the fifth
+    /// Detective Conan film is no `Detective Conan 005`.
+    pub(super) place_in_run: i32,
 }
 
 impl Franchise {
@@ -432,8 +438,37 @@ impl FranchiseGraph {
         }
         Some(Franchise {
             target: target_index,
+            place_in_run: self.place_in_run(target, &entries),
             entries,
         })
+    }
+
+    /// `Franchise::place_in_run` for `target`.
+    fn place_in_run(&self, target: i64, entries: &[EntryCard]) -> i32 {
+        let card = |id: i64| {
+            entries
+                .iter()
+                .find(|e| e.id == id && e.is_single_entry() && e.format != "MOVIE")
+        };
+        let mut run: Vec<i64> = vec![target];
+        while let Some(entry) = run.last().and_then(|id| card(*id)) {
+            let before = self
+                .edges
+                .iter()
+                .filter_map(|edge| match Relation::parse(&edge.relation) {
+                    Relation::Prequel if edge.from == entry.id => Some(edge.to),
+                    Relation::Sequel if edge.to == entry.id => Some(edge.from),
+                    _ => None,
+                })
+                .find(|id| {
+                    !run.contains(id) && card(*id).is_some_and(|e| e.format == entry.format)
+                });
+            match before {
+                Some(id) => run.push(id),
+                None => break,
+            }
+        }
+        i32::try_from(run.len()).unwrap_or(i32::MAX)
     }
 
     /// Every node reached from `start` through chain edges: prequels and

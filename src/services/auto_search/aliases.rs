@@ -571,33 +571,49 @@ impl GatePrecompute {
     }
 
     /// For a film or one-episode entry searched as one release: judge a
-    /// title that names no episode by RSS's rule (`rss::WholeEntry`). `None`
-    /// for every other search, including a batch list's `Single` target over
-    /// a series with several episodes.
+    /// title that names no episode of it by RSS's rule (`rss::WholeEntry`).
+    /// `None` for every other search, including a batch list's `Single`
+    /// target over a series with several episodes.
     pub fn with_whole_entry(mut self, whole_entry: Option<Arc<rss::WholeEntry>>) -> Self {
         self.whole_entry = whole_entry;
         self
     }
 
     /// What keeps `title` from being a film's or one-episode entry's one
-    /// release: it names no episode and a series of the same name can claim
-    /// it too, or it is a series with its OVA. A series' disc release names
-    /// no episode either (`[Asenshi] Little Witch Academia [BD 810p AAC]` is
-    /// the 25-episode series, not the 2013 film). `None` with no such entry,
-    /// for an episode target, or for a title that names an episode.
+    /// release. `None` with no such entry, and for an episode target.
+    ///
+    /// - It names no episode, and a series of the same name can claim it
+    ///   too, or it is a series with its OVA. A series' disc release names
+    ///   no episode either (`[Asenshi] Little Witch Academia [BD 810p AAC]`
+    ///   is the 25-episode series, not the 2013 film).
+    /// - It counts past the entry (`Steel Ball Run - JoJo's Bizarre
+    ///   Adventure 06` for the one-episode 1st STAGE): the next entry's
+    ///   episode, whether or not that entry is known. Unless the title
+    ///   says the entry's whole name and nothing else can claim it: a
+    ///   resolution or a group's own count then reads as a number
+    ///   (`Slayers Premium 2001 - 063`). A special's number is left alone,
+    ///   it counts the show's specials.
     pub fn whole_entry_refusal(
         &self,
         title: &str,
         target: &SearchTarget,
     ) -> Option<rss::WholeEntryRefusal> {
         let whole_entry = self.whole_entry.as_ref()?;
-        if !matches!(target, SearchTarget::Single)
-            || !release_title::parse(title)
-                .for_series(&self.anchors)
-                .episodes
-                .is_empty()
-        {
+        if !matches!(target, SearchTarget::Single) {
             return None;
+        }
+        let parsed = release_title::parse(title);
+        let episodes = parsed.for_series(&self.anchors).episodes;
+        if let (Some(&first), Some(&last)) = (episodes.iter().min(), episodes.iter().max()) {
+            let franchise = self.franchise.as_ref()?;
+            if parsed.is_special_for(&self.anchors)
+                || !identify::counts_past_the_target(franchise, first, last)
+            {
+                return None;
+            }
+            if !identify::names_the_target_all_the_same(franchise, &parsed, first) {
+                return Some(rss::WholeEntryRefusal::PastTheEntry(first));
+            }
         }
         whole_entry.refusal(title)
     }
