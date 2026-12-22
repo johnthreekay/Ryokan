@@ -888,7 +888,8 @@ const STILL_DOWNLOADING: &str = "EXISTS (SELECT 1 FROM grabbed_torrents g
 ///   (which leaves the row alone when it grabs). The row becomes the
 ///   landed file's, release and group included.
 ///
-/// A pinned row keeps its classification and only leaves `grabbed`.
+/// A pinned row keeps its classification and leaves `grabbed`. Its release
+/// is the landed file's all the same: the pin is on the quality.
 pub async fn record_landed(
     db: &SqlitePool,
     series_id: i64,
@@ -966,9 +967,13 @@ pub async fn record_landed(
     if !written {
         sqlx::query(
             "UPDATE episode_quality_tags
-             SET state = 'completed', displaced_tag = NULL, updated_at = CURRENT_TIMESTAMP
-             WHERE series_id = ? AND episode_number = ? AND state = 'grabbed'",
+             SET release_title = ?, release_group = ?,
+                 state = CASE state WHEN 'grabbed' THEN 'completed' ELSE state END,
+                 displaced_tag = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE series_id = ? AND episode_number = ?",
         )
+        .bind(release_title)
+        .bind(release_group)
         .bind(series_id)
         .bind(episode_number)
         .execute(&mut *tx)
@@ -1242,8 +1247,9 @@ pub async fn clear_tags_for_removal(
 /// nothing kept is left for the caller to fail or delete. `episodes`
 /// narrows it.
 ///
-/// A row pinned since the grab keeps its classification and only gets
-/// `completed` back.
+/// A row pinned since the grab keeps its classification. It gets the
+/// file's release back too, or the file would pass for the release that
+/// never landed, which is then refused as the one already there.
 async fn restore_displaced_tags(
     db: &mut sqlx::SqliteConnection,
     series_id: i64,
@@ -1273,8 +1279,10 @@ async fn restore_displaced_tags(
            AND COALESCE(manual_override, 0) = 0{only}"
     );
     let pinned = format!(
-        "UPDATE episode_quality_tags
-         SET state = 'completed', displaced_tag = NULL, updated_at = CURRENT_TIMESTAMP
+        "UPDATE episode_quality_tags SET
+             release_title = json_extract(displaced_tag, '$.release_title'),
+             release_group = json_extract(displaced_tag, '$.release_group'),
+             state = 'completed', displaced_tag = NULL, updated_at = CURRENT_TIMESTAMP
          WHERE series_id = ? AND release_title = ? AND state = 'grabbed'
            AND displaced_tag IS NOT NULL{only}"
     );
@@ -1288,6 +1296,18 @@ async fn restore_displaced_tags(
         q.execute(&mut *db).await?;
     }
     Ok(())
+}
+
+/// [`restore_displaced_tags`] for one episode, with the grab's history left
+/// as it is.
+pub async fn give_back_displaced_tag(
+    db: &SqlitePool,
+    series_id: i64,
+    release_title: &str,
+    episode_number: i32,
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.acquire().await?;
+    restore_displaced_tags(&mut conn, series_id, release_title, Some(&[episode_number])).await
 }
 
 /// ` AND episode_number IN (?, ...)` for a statement that takes an
@@ -1793,7 +1813,7 @@ pub async fn grabbed_rows_with_no_download(
 ///   failed upgrade's quality on the file still on disk, which read as
 ///   at the cutoff. The row is rebuilt from that history row
 ///   ([`restore_overwritten_file_tags`]). A pinned row keeps its
-///   classification and gets only `completed` back.
+///   classification and gets the rest back.
 pub async fn repair_tags_of_ended_grabs(db: &SqlitePool) -> Result<(), sqlx::Error> {
     use crate::models::group_source_map::{
         ensure_schema_migrations_table, mark_migration_applied, migration_already_applied,
@@ -2826,6 +2846,112 @@ mod grab_history_state_tests {
         assert_eq!((state.as_str(), src.as_str()), ("", "Web"));
     }
 
+    /// (quality, state, release, group) of a tag row.
+    async fn named(db: &SqlitePool, sid: i64, ep: i32) -> (String, String, String, String) {
+        sqlx::query_as(
+            "SELECT quality_tag, state, release_title, release_group FROM episode_quality_tags \
+             WHERE series_id = ? AND episode_number = ?",
+        )
+        .bind(sid)
+        .bind(ep)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    fn row(quality: &str, state: &str, release: &str, group: &str) -> [String; 4] {
+        [quality, state, release, group].map(str::to_string)
+    }
+
+    /// An episode pinned while its upgrade downloads: however the upgrade
+    /// ends without importing, the row names the release the file on disk
+    /// came from, under the user's quality.
+    #[tokio::test]
+    async fn an_ended_upgrade_gives_a_pinned_row_its_files_release_back() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        let upgrade = "[B] Show - 1080p";
+        let mut history = Vec::new();
+        for ep in 1..=4 {
+            history.push(file_then_upgrade(&db, sid, ep).await);
+            set_manual_override(&db, sid, ep, "Web", "480p", false, false, "")
+                .await
+                .unwrap();
+        }
+
+        mark_grab_failed(&db, history[0]).await.unwrap();
+        mark_grab_failed_for_episodes(&db, sid, upgrade, &[2])
+            .await
+            .unwrap();
+        clear_grab_rows_for_removal(&db, sid, upgrade, Some(&[3]))
+            .await
+            .unwrap();
+        mark_grab_failed_for_release(&db, sid, upgrade)
+            .await
+            .unwrap();
+
+        for ep in 1..=4 {
+            assert_eq!(
+                <[String; 4]>::from(named(&db, sid, ep).await),
+                row("WEB-480p", "completed", "[W] Show - 720p", "W"),
+                "episode {ep}"
+            );
+        }
+    }
+
+    /// What lands for a pinned episode gives the row its release and
+    /// leaves the quality: a `v1` whose `v2` the row was already about, a
+    /// release picked by hand over the pinned file, and the next file of
+    /// an episode whose pinned one was deleted.
+    #[tokio::test]
+    async fn a_file_landing_for_a_pinned_episode_gives_the_row_its_release() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        let web = quality(source::Source::Web, source::Resolution::R1080p);
+        let pin = |ep| {
+            let db = db.clone();
+            async move {
+                set_manual_override(&db, sid, ep, "Web", "480p", false, false, "")
+                    .await
+                    .unwrap();
+            }
+        };
+        let (v1, v2, picked) = ("[A] Show - 01", "[B] Show - 01v2", "[C] Show - 02");
+        for (title, group) in [(v1, "A"), (v2, "B")] {
+            record_grab(&db, sid, 1, &web, title, group, 1, false)
+                .await
+                .unwrap();
+            grab_row(&db, sid, title, "pending").await;
+        }
+        pin(1).await;
+        for ep in [2, 3] {
+            record_grab(&db, sid, ep, &web, "[W] Show - 720p", "W", 1, false)
+                .await
+                .unwrap();
+            mark_completed(&db, sid, &[ep]).await.unwrap();
+            pin(ep).await;
+        }
+        clear_episode_tag(&db, sid, 3).await.unwrap();
+
+        for (ep, title, group) in [(1, v1, "A"), (2, picked, "C"), (3, picked, "C")] {
+            record_landed(&db, sid, ep, &web, title, group)
+                .await
+                .unwrap();
+        }
+
+        for (ep, expected) in [
+            (1, row("WEB-480p", "completed", v1, "A")),
+            (2, row("WEB-480p", "completed", picked, "C")),
+            (3, row("WEB-480p", "", picked, "C")),
+        ] {
+            assert_eq!(
+                <[String; 4]>::from(named(&db, sid, ep).await),
+                expected,
+                "episode {ep}"
+            );
+        }
+    }
+
     async fn grab_row(db: &SqlitePool, sid: i64, title: &str, state: &str) {
         sqlx::query(
             "INSERT INTO grabbed_torrents (series_id, hash, torrent_name, episode_numbers, state) \
@@ -3017,6 +3143,7 @@ mod grab_history_state_tests {
             ("completed", "BluRay", "1080p"),
             "the user's pin stays"
         );
+        assert_eq!(pinned.3, file.as_ref().unwrap().3, "on the file's release");
         assert_eq!(tag_of(&db, sid, 6).await.unwrap().0, "failed");
     }
 

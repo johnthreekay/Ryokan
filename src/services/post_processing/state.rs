@@ -723,7 +723,8 @@ pub(crate) async fn folder_is_known(media_root: &str, series_root: Option<&Path>
 /// * A file holds the episode: the row goes back to the file it
 ///   displaced, or is dropped for the scan to write again from the file
 ///   under the release the history names for it. A pinned row keeps its
-///   classification and becomes `completed`.
+///   classification and becomes `completed`, under the release it
+///   displaced if it did.
 /// * No file holds it: the row fails when a grab of its release failed
 ///   or was imported without it, and is undone like a cancelled grab's
 ///   otherwise. Nothing is given back to a file that is not there.
@@ -752,6 +753,13 @@ async fn settle_rows_with_no_download(
         let ep = dead.episode_number;
         let written = if present.iter().any(|f| f.holds(ep)) {
             if dead.pinned {
+                let _ = episode_tags::give_back_displaced_tag(
+                    &state.db,
+                    row.id,
+                    &dead.release_title,
+                    ep,
+                )
+                .await;
                 let _ = episode_tags::mark_completed(&state.db, row.id, &[ep]).await;
             }
             episode_tags::clear_grab_rows_for_removal(

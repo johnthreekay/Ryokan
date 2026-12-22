@@ -1792,8 +1792,8 @@ async fn import_special_file(
 
 /// Undoes what a grab wrote for episodes whose file on disk it was refused
 /// to replace: its history rows fail, and a tag row it took over describes
-/// that file again. A `completed` row still does and a pinned one was never
-/// taken over; both stay.
+/// that file again. A `completed` row still does and a pinned one is the
+/// user's; both stay.
 async fn give_back_episodes(
     state: &AppState,
     ctx: &SeriesImportCtx,
@@ -3840,12 +3840,19 @@ async fn import_torrent(
 
         // The quality and group tokens read the tag row (else the source
         // name). The post-download reclassify below does not rename.
+        // Only this release's row, or the quality of a pinned one: the
+        // group in that is another release's.
+        let tag = match ctx.existing_tags.get(&ep_num) {
+            Some(t) if t.release_title == grab.torrent_name => Some(t.clone()),
+            Some(t) if t.manual_override => Some(episode_tags::EpisodeQualityTag {
+                release_group: String::new(),
+                ..t.clone()
+            }),
+            _ => None,
+        };
         let name_ctx = episode_name_context(
             ctx,
-            // Only this release's row, or a pinned one.
-            ctx.existing_tags
-                .get(&ep_num)
-                .filter(|t| t.manual_override || t.release_title == grab.torrent_name),
+            tag.as_ref(),
             ep_num,
             ep_last,
             &ep_title,
@@ -4018,7 +4025,7 @@ async fn import_torrent(
             // Fail only the refused episodes' grab-time rows (a batch's
             // other files land in this pass, and `mark_completed` promotes
             // `grabbed` rows only), then rebuild their tags from the file
-            // on disk. A pinned row was never taken over and stays.
+            // on disk. A pinned row is the user's and stays.
             let refused: Vec<i32> = resolved.episodes().collect();
             let _ = episode_tags::mark_grab_failed_for_episodes(
                 &state.db,

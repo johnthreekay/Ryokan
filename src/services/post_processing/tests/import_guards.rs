@@ -1584,6 +1584,121 @@ async fn no_setting_changed_while_an_upgrade_waits_blocklists_it() {
     }
 }
 
+/// Pin episode 1 to `resolution` web, or unpin it with an empty one, as the
+/// series page's quality menu does.
+async fn pin_episode_1(fx: &ImportFixture, resolution: &str) {
+    let source = if resolution.is_empty() { "" } else { "Web" };
+    crate::models::episode_tags::set_manual_override(
+        &fx.db,
+        fx.series_id,
+        1,
+        source,
+        resolution,
+        false,
+        false,
+        "",
+    )
+    .await
+    .unwrap();
+}
+
+/// Episode 1 is pinned while its upgrade downloads, and the import refuses
+/// the upgrade. The file on disk is still the old release's, so once it is
+/// unpinned the upgrade is wanted again.
+#[tokio::test]
+async fn an_upgrade_refused_for_a_pin_is_wanted_again_once_unpinned() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let file = format!("{NEW_WEB_TITLE}.mkv");
+    let (fx, _) = an_upgrade_waiting_for_its_import("pinnedwait", NEW_WEB_TITLE).await;
+    pin_episode_1(&fx, "720p").await;
+
+    run_recording_deletes(&fx, "pinnedwait", &[&file]).await;
+
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY], "the pin is kept");
+    assert_eq!(
+        tag_of_episode_1(&fx).await,
+        (
+            "completed".to_string(),
+            "WEB-720p".to_string(),
+            OLD_WEB_TITLE.to_string()
+        ),
+        "the row names the refused release"
+    );
+
+    pin_episode_1(&fx, "").await;
+
+    let tags = crate::models::episode_tags::get_for_series(&fx.db, fx.series_id)
+        .await
+        .unwrap();
+    let quality = crate::services::source::classify_release_sync;
+    let cfg = crate::models::config::get_config(&fx.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let verdict = crate::services::upgrade::judge_release_for_episode(
+        &crate::services::source::UpgradePolicy::from_config(&cfg),
+        &fx.state.custom_formats.read().await.clone(),
+        &quality(OLD_WEB_TITLE, None),
+        tags.get(&1),
+        None,
+        &quality(NEW_WEB_TITLE, None),
+        &crate::services::custom_formats::test_helpers::candidate(
+            NEW_WEB_TITLE,
+            "New",
+            13,
+            "pinnedwait",
+        ),
+        &crate::services::upgrade::GrabbedReleases::read(&fx.db, fx.series_id).await,
+    );
+    assert_eq!(
+        verdict,
+        Ok(crate::services::source::UpgradeKind::FormatScore)
+    );
+    grab_unattended(&fx, "pinnedwait", NEW_WEB_TITLE).await;
+    run_recording_deletes(&fx, "pinnedwait", &[&file]).await;
+    assert_eq!(library_bodies(&fx), vec!["video content"]);
+}
+
+/// A release picked by hand replaces a pinned file. The quality stays the
+/// user's; the release and its group, in the row and in the file's name,
+/// are the new file's.
+#[tokio::test]
+async fn a_release_picked_over_a_pinned_file_is_recorded_as_its_own() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, _) = worse_release_over_a_better_file("pickedpin", false).await;
+    pin_episode_1(&fx, "720p").await;
+    sqlx::query(
+        "UPDATE config SET episode_file_format = \
+         '[{group}] {series.title} - {episode.number:00} [{quality.full}]{ext}'",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+
+    run_recording_deletes(
+        &fx,
+        "pickedpin",
+        &["[New] Show Title - 01 (480p WEB-DL).mkv"],
+    )
+    .await;
+
+    assert_eq!(library_bodies(&fx), vec!["video content"]);
+    assert_eq!(landed(&fx), vec!["[New] Show Title - 01 [720p WEB].mkv"]);
+    assert_eq!(
+        tag_of_episode_1(&fx).await,
+        (
+            "completed".to_string(),
+            "WEB-720p".to_string(),
+            WEB_480_TITLE.to_string()
+        )
+    );
+    let group: String = sqlx::query_scalar("SELECT release_group FROM episode_quality_tags")
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    assert_eq!(group, "New");
+}
+
 /// Nothing changed, or nothing that decides an upgrade did: it lands.
 #[tokio::test]
 async fn an_upgrade_lands_under_the_settings_it_was_grabbed_under() {

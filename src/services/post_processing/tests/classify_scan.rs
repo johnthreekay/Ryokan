@@ -528,6 +528,55 @@ async fn a_row_behind_an_imported_pack_that_never_held_the_episode_is_settled() 
     );
 }
 
+/// The same with the episode pinned: the user's quality stays, and the row
+/// names the release the file came from.
+#[tokio::test]
+async fn a_pinned_row_with_no_download_gets_its_files_release_back() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    let web = "[BH25] Show Title - 04 (WEB 1080p) [FFFF0004].mkv";
+    // 5 has a file Ryokan had no record of when the pack was grabbed.
+    for ep in [4, 5] {
+        lib.put(&format!("Season 01/Show Title - S01E{ep:02}.mkv"), 4);
+    }
+    lib.imported(4, web, "Show Title - S01E04.mkv", 4).await;
+    lib.grabbed(&[4, 5]).await;
+    lib.pack_grab("packhash", &[4, 5], "removed").await;
+    for ep in [4, 5] {
+        episode_tags::set_manual_override(
+            &lib.db,
+            lib.series_id,
+            ep,
+            "Web",
+            "720p",
+            false,
+            false,
+            "",
+        )
+        .await
+        .unwrap();
+    }
+    lib.age_rows().await;
+
+    lib.scan().await;
+
+    let tag = |state: &str, release: &str| {
+        Some((
+            state.to_string(),
+            "Web".to_string(),
+            "720p".to_string(),
+            release.to_string(),
+        ))
+    };
+    assert_eq!(lib.tag(4).await, tag("completed", web));
+    assert_eq!(lib.tag(5).await.unwrap().0, "completed");
+    assert!(
+        episode_tags::downloading_episodes(&lib.db, lib.series_id)
+            .await
+            .is_empty()
+    );
+}
+
 /// A pack that failed or was removed after writing rows for a series with
 /// no folder yet: the rows end as the grab did.
 #[tokio::test]
