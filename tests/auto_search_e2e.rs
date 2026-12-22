@@ -12547,6 +12547,13 @@ async fn single_entry_in_english(
     let (state, series_id, client, root) =
         series_on_disk(anilist_id, "Film", &[], default_config()).await;
     make_film(&state, series_id, anilist_id, romaji).await;
+    sqlx::query("UPDATE series SET title_romaji = ?, title_english = ? WHERE id = ?")
+        .bind(romaji)
+        .bind(english)
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
     let related = |&(relation, id, romaji, english, format, episodes): &Relative| {
         ryokan::services::anilist::RelatedEntry {
             id,
@@ -12701,6 +12708,48 @@ async fn a_film_takes_no_episode_of_the_show_it_was_cut_from() {
             dump_logs(&state.db).await
         );
     }
+    unset_nyaa_base();
+}
+
+/// The film follows an OVA series whose name is the first half of its own, so
+/// a pack of the OVAs matches by name and none of its files is the film.
+#[tokio::test]
+async fn a_film_takes_no_run_of_the_ovas_it_follows() {
+    const OVAS: &str = "[TOMA] Armitage III OVA 1-4 MKV";
+    const FILM: &str = "Armitage III Dual-Matrix (Dual Audio and SRT File)";
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry_in_english(
+        492,
+        "Armitage III: DUAL-MATRIX",
+        "Armitage III: Dual Matrix",
+        &["Amiteeji the Third Gekijouban"],
+        &[(
+            "PREQUEL",
+            1079,
+            "Armitage III",
+            "Armitage III",
+            "OVA",
+            Some(4),
+        )],
+    )
+    .await;
+
+    let _nyaa = nyaa_listing(&[(OVAS, 0x9701)]).await;
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+
+    let _nyaa = nyaa_listing(&[(OVAS, 0x9701), (FILM, 0x9702)]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [FILM],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
     unset_nyaa_base();
 }
 

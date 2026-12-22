@@ -6740,6 +6740,33 @@ mod one_episode_entry_tests {
         }
     }
 
+    /// The older OVA series has the first half of the film's title, and
+    /// groups number its episodes. A run of them is not the film.
+    #[test]
+    fn an_automatic_search_for_a_film_takes_no_run_of_ovas() {
+        let mut film = detail(
+            (492, "Armitage III: DUAL-MATRIX", "MOVIE", 1, 2002),
+            vec![related("PREQUEL", (1079, "Armitage III", "OVA", 4, 1995))],
+        );
+        film.title_english = "Armitage III: Dual Matrix".to_string();
+        film.synonyms = vec!["Amiteeji the Third Gekijouban".to_string()];
+        let search = Search::of(&film, &SearchTarget::Single, &[]);
+        for (title, taken) in [
+            ("[TOMA] Armitage III OVA 1-4 MKV", false),
+            ("[Sasuke] Armitage III All Ovas [DVD]", false),
+            ("[Exiled-Destiny] Armitage III OAV [Dual Audio]", false),
+            ("Armitage III (DVD x264 Dual-Audio AC3) [eva]", false),
+            ("Armitage III Dual-Matrix (Dual Audio and SRT File)", true),
+            (
+                "Armitage III Dual Matrix (2002) (BDRip 1440x1080p x265 HEVC FLACx4 2.0x2+5.1x2)(Dual Audio)[sxales]",
+                true,
+            ),
+        ] {
+            assert_eq!(search.takes(title), taken, "{title}");
+            assert_eq!(takes_by_any_name(&film, title), taken, "{title}");
+        }
+    }
+
     /// A name a user gives the first part is the set's, and the numbers after
     /// it are the later parts', also when AniList relates none.
     #[test]

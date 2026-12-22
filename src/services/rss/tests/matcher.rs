@@ -1983,11 +1983,12 @@ fn a_sequels_pack_tagged_as_a_first_season_is_not_passed_on_to_the_first() {
 }
 
 /// A film with the show's name takes no season, run or episode of the show,
-/// also when AniList relates no show to it. `Gates::judge` refuses these
-/// before a finished entry's pack path can take them.
+/// also when AniList relates no show to it, and no run of the OVAs beside it.
+/// `Gates::judge` refuses these before a finished entry's pack path can take
+/// them.
 #[test]
 fn a_one_episode_entry_takes_no_season_or_run() {
-    let graph = small_graph(
+    let mut graph = small_graph(
         &[
             (
                 459,
@@ -2007,9 +2008,28 @@ fn a_one_episode_entry_takes_no_season_or_run() {
                 8,
                 2025,
             ),
+            (
+                21425,
+                "Kuroshitsuji: Book of the Atlantic",
+                "Black Butler: Book of the Atlantic",
+                "MOVIE",
+                1,
+                2017,
+            ),
+            (
+                20670,
+                "Kuroshitsuji: Book of Murder",
+                "Black Butler: Book of Murder",
+                "OVA",
+                2,
+                2014,
+            ),
         ],
-        &[(459, 21, "PARENT")],
+        &[(459, 21, "PARENT"), (21425, 20670, "PREQUEL")],
     );
+    // AniList lists the show's names among the film's synonyms.
+    let atlantic = graph.nodes.iter_mut().find(|n| n.id == 21425).unwrap();
+    atlantic.synonyms = vec!["Kuroshitsuji".to_string(), "Black Butler".to_string()];
     for (id, title, refused) in [
         (
             459,
@@ -2025,6 +2045,12 @@ fn a_one_episode_entry_takes_no_season_or_run() {
         ),
         (2594, "[Group] Piano no Mori (01-12) [1080p]", true),
         (2594, "[Group] Piano no Mori (2007) [BD 1080p]", false),
+        // The two OVAs before the film.
+        (
+            21425,
+            "[Holomux] Black Butler S00E09-E10 (BD 1080p x264 Hi10P FLAC) [Dual Audio] | Black Butler: Book of Murder | Kuroshitsuji: Book of Murder",
+            true,
+        ),
         (
             198188,
             "[Erai-raws] Tatsuki Fujimoto 17-26 - 01 ~ 08 [1080p AMZN WEB-DL AVC EAC3][MultiSub] [BATCH]",
