@@ -236,11 +236,13 @@ impl Indexer for TorznabIndexer {
         let url = self.build_url("tvsearch", &params);
         let body = self.fetch(&url, SEARCH_BODY_CAP).await?;
         // A full page is ~15 ms of parsing in a release build.
-        let (id, priority, name) = (self.id, self.priority, self.name.clone());
-        let parsed =
-            tokio::task::spawn_blocking(move || parse_search_response(&body, id, priority, &name))
-                .await
-                .map_err(|e| format!("indexer response parse failed: {e}"))??;
+        let (id, priority) = (self.id, self.priority);
+        let (name, kind) = (self.name.clone(), self.kind.clone());
+        let parsed = tokio::task::spawn_blocking(move || {
+            parse_search_response(&body, &kind, id, priority, &name)
+        })
+        .await
+        .map_err(|e| format!("indexer response parse failed: {e}"))??;
         let mut releases = match parsed {
             Ok(rs) => rs,
             Err(e) => return Err(format_torznab_error(&e)),

@@ -9,6 +9,8 @@ use axum::{
 use crate::AppState;
 use crate::models::episode_tags;
 use crate::models::log::LogCategory;
+use crate::services::anilist::AnimeDetail;
+use crate::services::download_client::DownloadClient;
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::{auto_expand::AutoExpandGrabContext, auto_search, logger};
 
@@ -43,6 +45,19 @@ async fn joins_own_download(
             "This release is already downloading for another series.".to_string(),
         )),
     }
+}
+
+/// Whether a grab narrows its release to this series' files. Only for a
+/// torrent client: SABnzbd takes an NZB whole, and a filtered add returns
+/// no id, so the grab's row would never match its job.
+pub(super) fn narrows_to_series(
+    client: &dyn DownloadClient,
+    info_hash: &str,
+    detail: &AnimeDetail,
+) -> bool {
+    client.protocol() == "torrent"
+        && !info_hash.is_empty()
+        && auto_search::has_selective_discriminator(detail)
 }
 
 /// The URL a grab sends its client: the release's `.torrent` link when
@@ -134,8 +149,7 @@ pub async fn grab_batch_result(
     // Narrow a megapack to the target when it has its own subtitle or part
     // number. A franchise root (JoJo S1) has none and falls through to
     // the auto-expand below, which routes each sibling's files.
-    let wants_selective =
-        !info_hash.is_empty() && auto_search::has_selective_discriminator(&detail);
+    let wants_selective = narrows_to_series(&*qbit, &info_hash, &detail);
     let url = grab_url(url, body["torrent"].as_str().unwrap_or(""), wants_selective);
     // `effective_hash` (below) is the id stored on the grab row: the info
     // hash for a BT client, SABnzbd's `nzo_id` (the only id its queue and
@@ -182,7 +196,7 @@ pub async fn grab_batch_result(
                 .await
             {
                 // No id comes back from a filtered add; the info hash
-                // stands. NZBs have no info hash and never take this branch.
+                // stands (`narrows_to_series`: a torrent client's).
                 Ok(crate::services::download_client::SelectiveOutcome::Filtered(kept)) => {
                     (Some(kept), info_hash.clone())
                 }
@@ -460,8 +474,7 @@ pub async fn grab_interactive_result(
     // A multi-part entry ("Kizumonogatari II") or a subtitled season
     // ("Stardust Crusaders") takes only its files from a megapack. A
     // single-episode grab never auto-expands.
-    let wants_selective =
-        !info_hash.is_empty() && auto_search::has_selective_discriminator(&detail);
+    let wants_selective = narrows_to_series(&*qbit, &info_hash, &detail);
     let url = grab_url(url, body["torrent"].as_str().unwrap_or(""), wants_selective);
     // The row first, then the client (`AheadGrab`), as in
     // `grab_batch_result`.

@@ -5506,11 +5506,27 @@ async fn usenet_only_fixture(
     i64,
     std::sync::Arc<RoutedClient>,
 ) {
+    usenet_only_fixture_serving(anilist_id, show, newznab_feed(title), nyaa_rows).await
+}
+
+/// [`usenet_only_fixture`] with the indexer's whole answer.
+async fn usenet_only_fixture_serving(
+    anilist_id: i64,
+    show: &str,
+    feed: String,
+    nyaa_rows: &[(&str, u64)],
+) -> (
+    MockServer,
+    MockServer,
+    AppState,
+    i64,
+    std::sync::Arc<RoutedClient>,
+) {
     let nyaa = nyaa_listing(nyaa_rows).await;
     let usenet = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(newznab_feed(title)))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed))
         .mount(&usenet)
         .await;
     let state = build_state().await;
@@ -5581,6 +5597,67 @@ async fn a_usenet_only_setup_can_auto_search() {
             .unwrap();
     assert_eq!(row, ("SABnzbd_nzo_abc123".to_string(), Some(7)));
     unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_usenet_mirror_of_a_torrent_is_grabbed_as_its_nzb() {
+    // AnimeTosho's items name the torrent they mirror: its hash, its magnet
+    // and, on one of its two addresses, its `.torrent` before the NZB. A
+    // title with a subtitle used to take the narrowing add, which kept the
+    // torrent's hash as the grab's id, and a plain one sent the magnet.
+    let _gate = ENV_LOCK.lock().await;
+    const HASH: &str = "bff4afebcd50c21949ed6a06323d2120c649bd82";
+    let torrent = r#"<enclosure url="https://usenet.test/1.torrent" type="application/x-bittorrent" length="0"/>
+  <enclosure url"#;
+    let mut anilist_id = 9813;
+    for show in ["Mirror Show: Second Journey", "Mirror Show"] {
+        for torrent_first in [true, false] {
+            let title = format!("[Grp] {} - 03 (WEB-DL 1080p).mkv", show.replace(':', ""));
+            let mut feed = newznab_feed(&title).replace(
+                "</item>",
+                &format!(
+                    r#"<torznab:attr name="infohash" value="{HASH}"/>
+  <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:{HASH}"/>
+</item>"#
+                ),
+            );
+            if torrent_first {
+                feed = feed.replace("<enclosure url", torrent);
+            }
+            let (_nyaa, _usenet, state, series_id, sab) =
+                usenet_only_fixture_serving(anilist_id, show, feed, &[]).await;
+            anilist_id += 1;
+
+            let axum::response::Json(report) = auto_search_episode(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((series_id, 3)),
+                axum::extract::Query(AutoSearchQuery::default()),
+            )
+            .await
+            .expect("search");
+
+            assert_eq!(
+                grabbed_titles(&report),
+                [title.as_str()],
+                "{report:?}\n{}",
+                dump_logs(&state.db).await
+            );
+            assert_eq!(
+                sab.adds(),
+                ["https://usenet.test/nzb/1.nzb"],
+                "{show} torrent_first={torrent_first}"
+            );
+            let hash: String = sqlx::query_scalar("SELECT hash FROM grabbed_torrents")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            assert_eq!(
+                hash, "SABnzbd_nzo_abc123",
+                "{show} torrent_first={torrent_first}"
+            );
+            unset_nyaa_base();
+        }
+    }
 }
 
 #[tokio::test]

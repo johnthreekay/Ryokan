@@ -19,10 +19,11 @@
 //! - No per-file selection: an NZB is opaque until SAB extracts it.
 //!   `set_file_wanted` is a no-op and `add_torrent_with_file_filter`
 //!   returns `FullDownload`.
-//! - Known gap: paths through `add_torrent_with_file_filter` (the picker,
-//!   selective batches) don't get the `nzo_id` back, so their row holds a
-//!   BT-style hash that never matches and is marked removed after 60s. RSS,
-//!   autobrr, manual grabs and the upgrade sweep store the real id.
+//! - Known gap: the picker doesn't get the `nzo_id` back, so its row would
+//!   hold a BT-style hash that never matches and is marked removed after
+//!   60s. It opens only for a release with an info hash, which a newznab
+//!   result never has. Every other grab stores the real id, and none goes
+//!   through `add_torrent_with_file_filter`.
 //! - `priority=-1` adds at SAB's "Paused" priority. Fine for the picker:
 //!   an NZB lists its files up front.
 //! - `cat=<label>` is both the scope filter and SAB's output folder

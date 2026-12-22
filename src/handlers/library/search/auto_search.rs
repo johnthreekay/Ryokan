@@ -872,8 +872,8 @@ async fn run_auto_search_targets_with_upgrades(
                 }
                 // A selective add prefers the `.torrent` URL: the client
                 // reads the file list from it without waiting on DHT.
-                let wants_selective = !result.info_hash.is_empty()
-                    && auto_search::has_selective_discriminator(&detail);
+                let wants_selective =
+                    super::grab::narrows_to_series(&*qbit, &result.info_hash, &detail);
                 let url = if wants_selective && !result.torrent.is_empty() {
                     result.torrent.clone()
                 } else if !result.magnet.is_empty() {
@@ -1000,7 +1000,7 @@ async fn run_auto_search_targets_with_upgrades(
                             .await
                         {
                             // No id comes back from a filtered add; the
-                            // info hash stands (NZBs never take this branch).
+                            // info hash stands (a torrent client's).
                             Ok(crate::services::download_client::SelectiveOutcome::Filtered(
                                 kept,
                             )) => Ok((Some(kept), result.info_hash.clone())),

@@ -270,7 +270,8 @@ pub struct Release {
     /// Download URL. From Prowlarr, a proxy URL carrying the API key
     /// that goes stale when Prowlarr restarts: don't cache it.
     pub link: String,
-    /// Magnet URI when the indexer surfaces one, else empty.
+    /// Magnet URI when the indexer surfaces one, else empty. Always
+    /// empty for a newznab row, as `info_hash` is.
     pub magnet: String,
     /// Unix timestamp of `<pubDate>`. 0 when missing/unparseable.
     pub publish_date: i64,
@@ -278,7 +279,8 @@ pub struct Release {
     pub seeders: i32,
     pub leechers: i32,
     /// Lowercase hex. Empty when the indexer omits it (some private
-    /// trackers, every newznab one).
+    /// trackers) and for every newznab row, even when the item names the
+    /// torrent it mirrors.
     pub info_hash: String,
     /// What it is filed under, custom ids included; the ones asked for
     /// when the indexer names none. See [`filed_for_series`].

@@ -5,6 +5,7 @@ use super::parser::{
     extract_all_categories, parse_caps_response, parse_error, parse_repeating_attr,
     parse_search_response,
 };
+use crate::models::indexers::KIND_TORZNAB;
 
 // ── parse_error ──────────────────────────────────────────────────
 
@@ -73,7 +74,7 @@ const SEARCH_RESPONSE_BASIC: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 #[test]
 fn search_response_extracts_basic_release_fields() {
-    let result = parse_search_response(SEARCH_RESPONSE_BASIC, 7, 25, "TestIndexer")
+    let result = parse_search_response(SEARCH_RESPONSE_BASIC, KIND_TORZNAB, 7, 25, "TestIndexer")
         .expect("parse must succeed")
         .expect("body must not be an error");
     assert_eq!(result.len(), 1);
@@ -98,7 +99,7 @@ fn search_response_extracts_basic_release_fields() {
 fn search_response_promotes_enclosure_url_over_link() {
     // <link> is sometimes a comments page.
     let xml = SEARCH_RESPONSE_BASIC;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(
@@ -118,7 +119,7 @@ fn search_response_falls_back_to_size_from_enclosure_when_no_size_attr() {
   <enclosure url="u" length="500000000" type="application/x-bittorrent"/>
   <torznab:attr name="seeders" value="10"/>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(result[0].size_bytes, 500_000_000);
@@ -135,7 +136,7 @@ fn search_response_derives_leechers_from_peers_when_missing() {
   <torznab:attr name="seeders" value="40"/>
   <torznab:attr name="peers" value="50"/>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(
@@ -152,7 +153,7 @@ fn search_response_skips_items_with_empty_title() {
 <item><title></title><guid>g1</guid></item>
 <item><title>Real Title</title><guid>g2</guid></item>
 </channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(result.len(), 1, "title-less items must drop");
@@ -167,7 +168,7 @@ fn search_response_decodes_xml_entities_in_title() {
   <title>Show &amp; Friends</title>
   <guid>g1</guid>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(result[0].title, "Show & Friends");
@@ -181,7 +182,7 @@ fn search_response_handles_cdata_wrapped_title() {
   <title><![CDATA[Show & <Friends>]]></title>
   <guid>g1</guid>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(result[0].title, "Show & <Friends>");
@@ -191,8 +192,8 @@ fn search_response_handles_cdata_wrapped_title() {
 fn search_response_returns_inner_err_for_torznab_error_body() {
     let err_xml = r#"<?xml version="1.0"?>
 <error code="100" description="Bad API Key"/>"#;
-    let result =
-        parse_search_response(err_xml, 1, 25, "TestIndexer").expect("outer parse must not fail");
+    let result = parse_search_response(err_xml, KIND_TORZNAB, 1, 25, "TestIndexer")
+        .expect("outer parse must not fail");
     let err = match result {
         Err(e) => e,
         Ok(_) => panic!("error body must surface as Err"),
@@ -204,7 +205,7 @@ fn search_response_returns_inner_err_for_torznab_error_body() {
 fn search_response_empty_channel_returns_empty_releases_not_error() {
     let xml = r#"<?xml version="1.0"?>
 <rss version="2.0"><channel><title>Empty</title></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert!(result.is_empty());
@@ -222,7 +223,7 @@ fn search_response_carries_multiple_categories_when_release_is_double_tagged() {
   <torznab:attr name="category" value="5070"/>
   <torznab:attr name="seeders" value="10"/>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(result[0].categories.len(), 2, "both cats must surface");
@@ -240,7 +241,7 @@ fn search_response_collects_unrecognized_attrs_into_extra() {
   <torznab:attr name="seeders" value="5"/>
   <torznab:attr name="customField" value="indexer-specific-data"/>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(
@@ -259,7 +260,7 @@ fn search_response_pubdate_parses_to_unix_timestamp() {
   <guid>g1</guid>
   <pubDate>Thu, 01 Jan 1970 00:00:00 +0000</pubDate>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(result[0].publish_date, 0, "epoch should round-trip to 0");
@@ -275,7 +276,7 @@ fn search_response_pubdate_handles_positive_timezone_offset() {
   <guid>g1</guid>
   <pubDate>Thu, 01 Jan 1970 05:00:00 +0500</pubDate>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(
@@ -294,7 +295,7 @@ fn search_response_pubdate_handles_negative_timezone_offset() {
   <guid>g1</guid>
   <pubDate>Wed, 31 Dec 1969 19:00:00 -0500</pubDate>
 </item></channel></rss>"#;
-    let result = parse_search_response(xml, 1, 25, "TestIndexer")
+    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
         .expect("parse")
         .expect("not error");
     assert_eq!(
@@ -450,7 +451,9 @@ fn a_page_is_read_up_to_the_item_cap() {
         "<rss><channel>{}</channel></rss>",
         item("[G] Show - 01").repeat(1001)
     );
-    let releases = parse_search_response(&xml, 1, 25, "ix").unwrap().unwrap();
+    let releases = parse_search_response(&xml, KIND_TORZNAB, 1, 25, "ix")
+        .unwrap()
+        .unwrap();
     assert_eq!(releases.len(), super::parser::MAX_ITEMS);
 }
 
@@ -462,7 +465,9 @@ fn an_item_whose_title_is_over_the_cap_is_dropped() {
         item(&long),
         item("[G] Show - 01")
     );
-    let releases = parse_search_response(&xml, 1, 25, "ix").unwrap().unwrap();
+    let releases = parse_search_response(&xml, KIND_TORZNAB, 1, 25, "ix")
+        .unwrap()
+        .unwrap();
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].title, "[G] Show - 01");
 }
@@ -472,7 +477,9 @@ fn tag_names_must_end_where_the_tag_name_ends() {
     // `<items>` is no item and `<titles>` no title; names compare
     // without case.
     let xml = r#"<rss><channel><items><title>nope</title></items><ITEM><Titles>no</Titles><TITLE>[G] Show - 02</TITLE><link>https://ix/2</link></ITEM></channel></rss>"#;
-    let releases = parse_search_response(xml, 1, 25, "ix").unwrap().unwrap();
+    let releases = parse_search_response(xml, KIND_TORZNAB, 1, 25, "ix")
+        .unwrap()
+        .unwrap();
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].title, "[G] Show - 02");
 }
@@ -481,7 +488,9 @@ fn tag_names_must_end_where_the_tag_name_ends() {
 fn attribute_names_never_match_inside_another_name() {
     // `x-url` is not `url`; the pair scan reads `url` itself.
     let xml = r#"<rss><channel><item><title>[G] Show - 03</title><enclosure x-url="https://bad/" URL="https://ix/dl/3" length="7"/><torznab:attr data-name="seeders" name="seeders" value="9"/></item></channel></rss>"#;
-    let releases = parse_search_response(xml, 1, 25, "ix").unwrap().unwrap();
+    let releases = parse_search_response(xml, KIND_TORZNAB, 1, 25, "ix")
+        .unwrap()
+        .unwrap();
     assert_eq!(releases[0].link, "https://ix/dl/3");
     assert_eq!(releases[0].size_bytes, 7);
     assert_eq!(releases[0].seeders, 9);
@@ -538,9 +547,10 @@ fn a_magnets_hash_stands_in_for_a_missing_infohash_attribute() {
         format!(r#"<enclosure url="{MAGNET}" length="1" type="application/x-bittorrent"/>"#),
         format!("<link>{MAGNET}</link>"),
     ] {
-        let releases = parse_search_response(&item_without_infohash(&fields), 1, 25, "T")
-            .unwrap()
-            .unwrap();
+        let releases =
+            parse_search_response(&item_without_infohash(&fields), KIND_TORZNAB, 1, 25, "T")
+                .unwrap()
+                .unwrap();
         assert_eq!(
             releases[0].info_hash, "161538007edcbd204d78f39ddb50182e5a81a040",
             "{fields}"
@@ -552,9 +562,10 @@ fn a_magnets_hash_stands_in_for_a_missing_infohash_attribute() {
         r#"<enclosure url="https://indexer.test/dl/32.torrent" length="1" type="application/x-bittorrent"/>"#,
         r#"<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:all"/>"#,
     ] {
-        let releases = parse_search_response(&item_without_infohash(fields), 1, 25, "T")
-            .unwrap()
-            .unwrap();
+        let releases =
+            parse_search_response(&item_without_infohash(fields), KIND_TORZNAB, 1, 25, "T")
+                .unwrap()
+                .unwrap();
         assert_eq!(releases[0].info_hash, "", "{fields}");
     }
 }

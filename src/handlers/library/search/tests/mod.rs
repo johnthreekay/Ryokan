@@ -813,6 +813,23 @@ mod pure_helpers {
         detail.title_romaji = String::new();
         assert_eq!(display_title_for_progress(&detail), "");
     }
+
+    /// A hash on the release (a page opened before an update still posts
+    /// one) does not make a usenet client's grab a narrowing one.
+    #[test]
+    fn only_a_torrent_client_narrows_a_release() {
+        use super::super::grab::narrows_to_series;
+        use crate::services::download_client::{qbittorrent::QbitClient, sabnzbd::SabClient};
+
+        let hash = "bff4afebcd50c21949ed6a06323d2120c649bd82";
+        let qbit = QbitClient::new("http://q", "", "", "ryokan");
+        let sab = SabClient::new("http://s", "", "key", "ryokan");
+        let subtitled = empty_anime_detail(1, "Mirror Show: Second Journey");
+
+        assert!(narrows_to_series(&qbit, hash, &subtitled));
+        assert!(!narrows_to_series(&qbit, "", &subtitled));
+        assert!(!narrows_to_series(&sab, hash, &subtitled));
+    }
 }
 
 // ── series_still_in_library ──────────────────────────────────────────

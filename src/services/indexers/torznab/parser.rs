@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use super::super::{CategoryCap, IndexerCaps, Release, SearchModeCap};
+use crate::models::indexers::KIND_NEWZNAB;
 
 /// A decoded `<error code="N" description="..."/>` body, which arrives
 /// with HTTP 200.
@@ -30,10 +31,12 @@ pub fn parse_error(xml: &str) -> Option<TorznabError> {
 }
 
 /// A search response's releases, each stamped with the indexer's id,
-/// priority and name. `Ok(Err(_))` for an `<error/>` body; an empty
-/// list is not a failure.
+/// priority and name. `kind` is the row's, `torznab` or `newznab`: one
+/// item can offer a torrent and an NZB, and the row says which is wanted.
+/// `Ok(Err(_))` for an `<error/>` body; an empty list is not a failure.
 pub fn parse_search_response(
     xml: &str,
+    kind: &str,
     indexer_id: i64,
     indexer_priority: i32,
     indexer_name: &str,
@@ -44,7 +47,11 @@ pub fn parse_search_response(
 
     let mut releases = Vec::new();
     for block in item_blocks(xml).take(MAX_ITEMS) {
-        let release = parse_item_block(block, indexer_id, indexer_priority, indexer_name);
+        let Some(release) =
+            parse_item_block(block, kind, indexer_id, indexer_priority, indexer_name)
+        else {
+            continue;
+        };
         // A mangled item is skipped, not the page. A title past the
         // release-title cap is no real release.
         if release.title.is_empty()
@@ -61,12 +68,16 @@ pub fn parse_search_response(
 /// pages at 100 and Jackett's aggregate rarely passes a few hundred.
 pub(crate) const MAX_ITEMS: usize = 1000;
 
+/// `None` for a newznab item that offers only a torrent: there is no NZB
+/// (yet) to send a usenet client.
 fn parse_item_block(
     block: &str,
+    kind: &str,
     indexer_id: i64,
     indexer_priority: i32,
     indexer_name: &str,
-) -> Release {
+) -> Option<Release> {
+    let usenet = kind == KIND_NEWZNAB;
     let title = decode_xml(&extract_tag(block, "title"));
     let guid = decode_xml(&extract_tag(block, "guid"));
     let link = decode_xml(&extract_tag(block, "link"));
@@ -75,7 +86,10 @@ fn parse_item_block(
 
     // The enclosure URL is the download; `<link>` is sometimes a
     // comments page.
-    let enclosure = parse_enclosure(block);
+    let enclosure = parse_enclosure(block, usenet);
+    if usenet && enclosure.is_torrent() {
+        return None;
+    }
     let size_from_enclosure = enclosure.length;
 
     // Names lowercased: some private trackers case them differently.
@@ -99,21 +113,30 @@ fn parse_item_block(
         })
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0);
-    let magnet = attr("magneturl").unwrap_or_default();
-    // Only a real hash is kept (`normalize_info_hash`: some indexers
-    // send `all`). Without the attribute the hash comes from the item's
-    // magnet, wherever it is: a grab with no hash can't be found in the
-    // client again, and dedup and the blocklist miss it.
-    let info_hash = attr("infohash")
-        .and_then(|s| crate::services::download_client::normalize_info_hash(&s))
-        .or_else(|| {
-            [magnet.as_str(), enclosure.url.as_str(), link.as_str()]
-                .into_iter()
-                .filter(|url| url.starts_with("magnet:"))
-                .map(crate::services::nyaa::extract_hash)
-                .find(|hash| !hash.is_empty())
-        })
-        .unwrap_or_default();
+    // An indexer that mirrors torrents to usenet names the torrent on the
+    // usenet item too. A newznab release carries none of it: the grab
+    // paths send a magnet before the link, and a hash on the grab's row
+    // stands for a torrent, never for the usenet client's job.
+    let (magnet, info_hash) = if usenet {
+        (String::new(), String::new())
+    } else {
+        let magnet = attr("magneturl").unwrap_or_default();
+        // Only a real hash is kept (`normalize_info_hash`: some indexers
+        // send `all`). Without the attribute the hash comes from the
+        // item's magnet, wherever it is: a grab with no hash can't be
+        // found in the client again, and dedup and the blocklist miss it.
+        let info_hash = attr("infohash")
+            .and_then(|s| crate::services::download_client::normalize_info_hash(&s))
+            .or_else(|| {
+                [magnet.as_str(), enclosure.url.as_str(), link.as_str()]
+                    .into_iter()
+                    .filter(|url| url.starts_with("magnet:"))
+                    .map(crate::services::nyaa::extract_hash)
+                    .find(|hash| !hash.is_empty())
+            })
+            .unwrap_or_default();
+        (magnet, info_hash)
+    };
 
     // Every `category`, not the first: an item may carry both 5070 and
     // a mis-tag like 5999.
@@ -137,7 +160,7 @@ fn parse_item_block(
         link.clone()
     };
 
-    Release {
+    Some(Release {
         indexer_id,
         indexer_priority,
         indexer_name: indexer_name.to_string(),
@@ -154,7 +177,7 @@ fn parse_item_block(
         download_volume_factor,
         upload_volume_factor,
         extra,
-    }
+    })
 }
 
 const WELL_KNOWN_ATTRS: &[&str] = &[
@@ -169,22 +192,52 @@ const WELL_KNOWN_ATTRS: &[&str] = &[
     "uploadvolumefactor",
 ];
 
+const NZB_TYPE: &str = "application/x-nzb";
+const TORRENT_TYPE: &str = "application/x-bittorrent";
+
 #[derive(Default)]
 struct EnclosureAttrs {
     url: String,
     length: u64,
+    mime_type: String,
 }
 
-fn parse_enclosure(block: &str) -> EnclosureAttrs {
-    let Some(tag) = next_open_tag(block, &["enclosure"], 0) else {
-        return EnclosureAttrs::default();
-    };
-    EnclosureAttrs {
-        url: extract_xml_attr(tag.attrs, "url"),
-        length: extract_xml_attr(tag.attrs, "length")
-            .parse::<u64>()
-            .unwrap_or(0),
+impl EnclosureAttrs {
+    fn is_torrent(&self) -> bool {
+        self.mime_type.starts_with(TORRENT_TYPE) || self.url.starts_with("magnet:")
     }
+}
+
+/// The item's download for a row of this kind. AnimeTosho's items carry
+/// the `.torrent` first and the `.nzb` second, so the row's own type
+/// wins. With none of that type it is the first one, except that a usenet
+/// row takes a torrent only when there is nothing else.
+fn parse_enclosure(block: &str, usenet: bool) -> EnclosureAttrs {
+    let own_type = if usenet { NZB_TYPE } else { TORRENT_TYPE };
+    let mut picked: Option<EnclosureAttrs> = None;
+    let mut from = 0;
+    while let Some(tag) = next_open_tag(block, &["enclosure"], from) {
+        from = tag.end;
+        let enclosure = EnclosureAttrs {
+            url: extract_xml_attr(tag.attrs, "url"),
+            length: extract_xml_attr(tag.attrs, "length")
+                .parse::<u64>()
+                .unwrap_or(0),
+            mime_type: extract_xml_attr(tag.attrs, "type")
+                .trim()
+                .to_ascii_lowercase(),
+        };
+        if enclosure.mime_type.starts_with(own_type) {
+            return enclosure;
+        }
+        if picked
+            .as_ref()
+            .is_none_or(|first| usenet && first.is_torrent())
+        {
+            picked = Some(enclosure);
+        }
+    }
+    picked.unwrap_or_default()
 }
 
 /// Every `<torznab:attr name="X" value="Y"/>` (or `newznab:attr`) in
@@ -635,6 +688,7 @@ fn parse_rfc2822_to_unix(s: &str) -> i64 {
 #[cfg(test)]
 mod info_hash_tests {
     use super::*;
+    use crate::models::indexers::KIND_TORZNAB;
 
     fn item_with_hash(hash: &str) -> String {
         format!(
@@ -646,15 +700,18 @@ mod info_hash_tests {
     #[test]
     fn an_infohash_that_is_not_a_hash_is_dropped() {
         for bad in ["all", "ABC", "aabbccddeeff00112233445566778899aabbccdd|x"] {
-            let release = parse_item_block(&item_with_hash(bad), 1, 0, "idx");
+            let release =
+                parse_item_block(&item_with_hash(bad), KIND_TORZNAB, 1, 0, "idx").unwrap();
             assert_eq!(release.info_hash, "", "{bad}");
         }
         let release = parse_item_block(
             &item_with_hash("AABBCCDDEEFF00112233445566778899AABBCCDD"),
+            KIND_TORZNAB,
             1,
             0,
             "idx",
-        );
+        )
+        .unwrap();
         assert_eq!(
             release.info_hash,
             "aabbccddeeff00112233445566778899aabbccdd"

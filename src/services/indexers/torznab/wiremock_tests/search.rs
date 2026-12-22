@@ -65,7 +65,11 @@ async fn newznab_search_stamps_indexer_name() {
         .and(path("/api"))
         .and(query_param("t", "tvsearch"))
         .and(query_param("apikey", TEST_API_KEY))
-        .respond_with(ResponseTemplate::new(200).set_body_string(SEARCH_BODY))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(
+                SEARCH_BODY.replace("application/x-bittorrent", "application/x-nzb"),
+            ),
+        )
         .expect(1)
         .mount(&server)
         .await;
