@@ -802,8 +802,9 @@ async fn first_answer(
 /// and sets `search_error`, so the preview can say why.
 ///
 /// `with_fallbacks` (the automatic pass) retries an empty result with
-/// [`matching::fallback_queries`]; a typed query is searched as typed. The
-/// query that produced the hits becomes `group.query`.
+/// [`matching::fallback_queries`] and reads a franchise's bare name as the
+/// show ([`matching::put_the_show_first`]); a typed query is searched as
+/// typed. The query that produced the hits becomes `group.query`.
 pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
     group.search_error = None;
     let input = matching::RankInput {
@@ -816,6 +817,10 @@ pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
         Ok((query, hits)) => {
             group.query = query;
             group.candidates = matching::rank_entries(&input, hits);
+            if with_fallbacks {
+                let numbered = group.files.iter().any(|f| f.episode.is_some());
+                matching::put_the_show_first(&input, numbered, &mut group.candidates);
+            }
             group.pick = if group.candidates.is_empty() {
                 None
             } else {

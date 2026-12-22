@@ -57,7 +57,9 @@ async fn search(folder: &ShowFolder) -> Result<Vec<AnimeEntry>, String> {
         year: folder.year,
         file_count: 0,
     };
-    Ok(matching::rank_entries(&input, hits))
+    let mut ranked = matching::rank_entries(&input, hits);
+    matching::put_the_show_first(&input, true, &mut ranked);
+    Ok(ranked)
 }
 
 async fn is_special(f: &CandidateFile, pick: &AnimeEntry, asked: &mut Asked) -> bool {
@@ -102,7 +104,7 @@ async fn is_special(f: &CandidateFile, pick: &AnimeEntry, asked: &mut Asked) -> 
                 };
                 let names = mapping::every_name(&detail);
                 // Only the show's full name says whose folder it is: the
-                // first hit for `Guimi Zhi Zhu` is the sequel.
+                // first hit for a name several entries share is a guess.
                 if names.iter().any(|n| matching::same_name(&show.title, n)) {
                     // Past the entry's count the number is not its own.
                     let past_the_end = pick

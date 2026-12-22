@@ -342,6 +342,42 @@ type Media = (
 /// AniList's own entries, titles and counts, for the franchises below.
 const MEDIA: &[Media] = &[
     (
+        21776,
+        "Kobayashi-san Chi no Maidragon",
+        "Miss Kobayashi's Dragon Maid",
+        "TV",
+        13,
+        2017,
+        Some(107717),
+    ),
+    (
+        107717,
+        "Kobayashi-san Chi no Maidragon S",
+        "Miss Kobayashi's Dragon Maid S",
+        "TV",
+        12,
+        2021,
+        None,
+    ),
+    (
+        136436,
+        "Kobayashi-san Chi no Maidragon S: Nippon no Omotenashi (Attend wa Dragon desu)",
+        "Miss Kobayashi’s Dragon Maid S: Japanese Hospitality (The Attendant Is a Dragon)",
+        "OVA",
+        1,
+        2022,
+        None,
+    ),
+    (
+        132096,
+        "Kobayashi-san Chi no Maidragon S: Mini Dra",
+        "Miss Kobayashi's Dragon Maid S: Miniature Dragon",
+        "ONA",
+        16,
+        2021,
+        None,
+    ),
+    (
         21355,
         "Re:Zero kara Hajimeru Isekai Seikatsu",
         "Re:ZERO -Starting Life in Another World-",
@@ -1043,6 +1079,11 @@ const MEDIA: &[Media] = &[
 /// query finds nothing.
 const SEARCHES: &[(&str, &[i64])] = &[
     (
+        "Miss Kobayashi's Dragon Maid",
+        &[21776, 107717, 136436, 132096],
+    ),
+    ("Miss Kobayashi's Dragon Maid S", &[107717, 136436, 132096]),
+    (
         "Re ZERO Starting Life in Another World",
         &[21355, 108632, 189046],
     ),
@@ -1140,6 +1181,10 @@ const SEARCHES: &[(&str, &[i64])] = &[
 
 fn media_json(m: &Media) -> serde_json::Value {
     let &(id, romaji, english, format, episodes, year, sequel) = m;
+    let status = |episodes: i32| match episodes {
+        0 => "NOT_YET_RELEASED",
+        _ => "FINISHED",
+    };
     let edges: Vec<serde_json::Value> = sequel
         .and_then(|sid| MEDIA.iter().find(|s| s.0 == sid))
         .map(|s| {
@@ -1148,7 +1193,7 @@ fn media_json(m: &Media) -> serde_json::Value {
                 "node": {
                     "id": s.0, "idMal": null,
                     "title": { "romaji": s.1, "english": s.2, "native": "" },
-                    "format": s.3, "status": "FINISHED", "episodes": s.4,
+                    "format": s.3, "status": status(s.4), "episodes": s.4,
                     "coverImage": { "large": "" }, "type": "ANIME", "seasonYear": s.5
                 }
             })
@@ -1161,7 +1206,7 @@ fn media_json(m: &Media) -> serde_json::Value {
         "synonyms": if id == 235 { json!(["Case Closed"]) } else { json!([]) },
         "coverImage": { "large": "", "extraLarge": "" },
         "bannerImage": "",
-        "format": format, "status": "FINISHED", "episodes": episodes, "duration": 24,
+        "format": format, "status": status(episodes), "episodes": episodes, "duration": 24,
         "season": "FALL", "seasonYear": year, "endDate": { "year": year },
         "description": "", "genres": [], "averageScore": 80,
         "nextAiringEpisode": null, "streamingEpisodes": [],
@@ -1248,6 +1293,8 @@ async fn start_franchises() -> MockServer {
         .mount(&mock)
         .await;
     anibridge::seed_tmdb_episode_spans_for_tests(&[
+        (69291, 1, 1, 13, 21776, 1),
+        (69291, 2, 1, 12, 107717, 1),
         (65942, 1, 1, 25, 21355, 1),
         (65942, 1, 26, 38, 108632, 1),
         (65942, 1, 67, 85, 189046, 1),
@@ -1309,6 +1356,8 @@ async fn start_franchises() -> MockServer {
     .await;
     // The same shows by TVDB's seasons.
     anibridge::add_tvdb_episode_spans_for_tests(&[
+        (318893, 1, 1, 13, 21776, 1),
+        (318893, 2, 1, 12, 107717, 1),
         (309532, 1, 1, 12, 21455, 1),
         (309532, 2, 1, 12, 98292, 1),
         (79076, 1, 1, 62, 136, 1),
@@ -2996,6 +3045,93 @@ mod imports {
             let expected = vec![format!("Season 01/{real}"), format!("Specials/{special}")];
             assert_eq!(got, (expected, vec![12], 0), "{folder}");
         }
+        stop_franchises().await;
+    }
+
+    /// Files called only what the show, its sequel, its specials and its
+    /// shorts are all called. AniList's first answer for the name is the
+    /// sequel, which is not out, and its second the shorts.
+    #[tokio::test]
+    async fn a_franchises_bare_name_is_the_show_and_not_its_unaired_sequel() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let special = "Guimi Zhi Zhu - 12 [1080p].mkv";
+        for (folder, place) in [
+            ("Guimi Zhi Zhu/Season 00", "Specials"),
+            ("Guimi Zhi Zhu/Specials", "Specials"),
+            ("Season 00", "Specials"),
+            ("Guimi Zhi Zhu", "Season 01"),
+        ] {
+            let l = library().await;
+            put(&l.src.join(folder).join(special));
+            let id = scan(&l, ImportMode::Copy).await;
+            let report = confirm(&l, id).await;
+            assert_eq!(
+                (report.series_created, report.files_written),
+                (1, 1),
+                "{folder}: {report:?}"
+            );
+            assert_eq!(placed(&l), [format!("{place}/{special}")], "{folder}");
+            let held = if place == "Specials" {
+                vec![]
+            } else {
+                vec![12]
+            };
+            assert_eq!(completed(&l, 137667).await, held, "{folder}");
+        }
+        stop_franchises().await;
+    }
+
+    /// A second season named in full replaces no episode of the first, by a
+    /// release's name or by the one Ryokan gives a file, where TMDB's season
+    /// 1 is the first season.
+    #[tokio::test]
+    async fn a_sequel_named_in_full_takes_no_episode_of_the_first_season() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let held = [
+            "Miss Kobayashi's Dragon Maid - 11 [WEB 480p].mkv",
+            "Miss Kobayashi's Dragon Maid - 12 [WEB 480p].mkv",
+        ];
+        for name in held {
+            put(&l.src.join(name));
+        }
+        let id = scan(&l, ImportMode::Move).await;
+        confirm(&l, id).await;
+
+        for (name, created) in [
+            (
+                "[Golumpa] Miss Kobayashi's Dragon Maid S - 11 (Kobayashi-san Chi no Maid Dragon S) [English Dub] [FuniDub 1080p x264 AAC] [MKV] [A3B12267].mkv",
+                1,
+            ),
+            (
+                "Miss Kobayashi's Dragon Maid S/Season 01/Miss Kobayashi's Dragon Maid S - S01E12 - WEBDL-1080p.mkv",
+                0,
+            ),
+        ] {
+            put(&l.src.join(name));
+            let id = scan(&l, ImportMode::Move).await;
+            let report = confirm(&l, id).await;
+            assert_eq!(
+                (
+                    report.series_created,
+                    report.files_written,
+                    report.files_replaced
+                ),
+                (created, 1, 0),
+                "{name}: {report:?}"
+            );
+        }
+        let library = videos(&l.media);
+        assert!(
+            held.iter().all(|name| library.iter().any(|v| v == name)),
+            "{library:?}"
+        );
+        assert_eq!(completed(&l, 21776).await, vec![11, 12]);
+        assert_eq!(completed(&l, 107717).await, vec![11, 12]);
         stop_franchises().await;
     }
 

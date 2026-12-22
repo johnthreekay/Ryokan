@@ -6,12 +6,13 @@
 //! so), reranks the results by what the files know (year, file count,
 //! season), and flags a weak top pick for the preview.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
 use super::parse::{split_season_marker, strip_special_marker};
+use crate::models::local_metadata::not_started;
 use crate::services::anilist::AnimeEntry;
 use crate::services::library_link::share_substantive_token;
 use crate::services::release_title;
@@ -429,6 +430,92 @@ pub fn rank_entries(input: &RankInput<'_>, entries: Vec<AnimeEntry>) -> Vec<Anim
     scored.into_iter().map(|(_, _, e)| e).collect()
 }
 
+/// True when a name of `entry` is `show`'s name in the same language with
+/// more words after it (`Lord of Mysteries: Chibi Theatre`, `Lord of
+/// Mysteries`). A closing `(TV)` or `(1979)` tells namesakes apart and is no
+/// such word.
+fn is_named_after(entry: &AnimeEntry, show: &AnimeEntry) -> bool {
+    [
+        (&entry.title_romaji, &show.title_romaji),
+        (&entry.title_english, &show.title_english),
+        (&entry.title_native, &show.title_native),
+    ]
+    .into_iter()
+    .any(|(name, start)| {
+        let start = normalize_title(start);
+        !start.is_empty()
+            && normalize_title(&RE_TRAILING_NOTE.replace(name, ""))
+                .strip_prefix(&start)
+                .is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
+/// Move the show to the front of a ranked list when the title does not
+/// tell the entries apart: every word of `Guimi Zhi Zhu` is in the names of
+/// a show, its sequel, its specials and its shorts, and the scores then only
+/// repeat AniList's order, which can start with the sequel.
+///
+/// Of the entries the title and the files fit as well as the first one: one
+/// called exactly that, then one that has aired, since the files exist. With
+/// none called exactly that, the one the first is named after. A stated later
+/// season leaves the order alone. For a title read off the files only: a typed
+/// search asks for what it says.
+///
+/// `numbered`: a file has an episode number, so a file on its own is no
+/// film.
+pub fn put_the_show_first(input: &RankInput<'_>, numbered: bool, ranked: &mut [AnimeEntry]) {
+    let Some(first) = ranked.first() else {
+        return;
+    };
+    let said = name_words(input.title);
+    // Words of the title the entry's names lack, and words apart.
+    let gap = |e: &AnimeEntry| name_gap(&said, title_slots(e));
+    let later = |n: Option<i32>| n.is_some_and(|n| n > 1);
+    if later(input.season) || later(season_marker(input.title)) || gap(first).0 > 0 {
+        return;
+    }
+    // Two files count for no format.
+    let no_film = numbered || not_started(&first.status);
+    let input = RankInput {
+        file_count: input.file_count.max(if no_film { 2 } else { 0 }),
+        ..input.clone()
+    };
+    // What the year, the season and the file count say, without how close
+    // the names are: that is only how long the rest of each name is.
+    let said_of = |e: &AnimeEntry| score_entry(&input, e, 0) - best_slot_similarity(input.title, e);
+    let least = said_of(first) - 0.001;
+    // `WORKING!!!` is not `WORKING!!`.
+    let spelled = !marked_unlike(input.title, first);
+    let mut fits: Vec<usize> = (0..ranked.len())
+        .filter(|i| {
+            let e = &ranked[*i];
+            gap(e).0 == 0 && said_of(e) >= least && !(spelled && marked_unlike(input.title, e))
+        })
+        .collect();
+    let mut keep = |wanted: &dyn Fn(&AnimeEntry) -> bool| {
+        if fits.iter().any(|i| wanted(&ranked[*i])) {
+            fits.retain(|i| wanted(&ranked[*i]));
+        }
+    };
+    let in_full = |e: &AnimeEntry| gap(e).1 == 0;
+    keep(&in_full);
+    keep(&|e| !not_started(&e.status));
+    let first = fits[0];
+    let show = fits
+        .iter()
+        .copied()
+        .find(|show| {
+            !in_full(&ranked[first])
+                && is_named_after(&ranked[first], &ranked[*show])
+                && !is_the_specials(&ranked[*show])
+                && !fits
+                    .iter()
+                    .any(|i| is_named_after(&ranked[*show], &ranked[*i]))
+        })
+        .unwrap_or(first);
+    ranked[..=show].rotate_right(1);
+}
+
 /// True when the top pick deserves a "check this" flag: no substantive
 /// token shared with the parsed title, or a weak best similarity.
 pub fn is_low_confidence(title: &str, entry: &AnimeEntry) -> bool {
@@ -474,12 +561,22 @@ pub fn is_the_specials(entry: &AnimeEntry) -> bool {
 
 /// A title's words, a closing season marker read as one, so
 /// `Overlord Season 4` and `Overlord IV` are the same name.
-fn name_words(title: &str) -> HashSet<String> {
+///
+/// Each has its count, since AniList tells some entries apart by a word said
+/// again: the `S` of `Miss Kobayashi's Dragon Maid S` is also the end of
+/// `Kobayashi's`, and `Bocchi the Rock! Re:Re:` is not `Re:`.
+fn name_words(title: &str) -> HashSet<(String, usize)> {
     let (bare, season) = split_season_marker(title);
+    let mut counts: HashMap<String, usize> = HashMap::new();
     normalize_title(&bare)
         .split(' ')
         .map(str::to_string)
         .chain(season.map(|n| format!("season {n}")))
+        .map(|word| {
+            let count = counts.entry(word.clone()).or_default();
+            *count += 1;
+            (word, *count)
+        })
         .collect()
 }
 
@@ -491,7 +588,10 @@ pub fn is_called<'a>(title: &str, names: impl IntoIterator<Item = &'a str>) -> b
 
 /// How far `said` is from the nearest of `names`: the fewest words of it
 /// that a name lacks, and the fewest words the two do not share.
-fn name_gap<'a>(said: &HashSet<String>, names: impl Iterator<Item = &'a str>) -> (usize, usize) {
+fn name_gap<'a>(
+    said: &HashSet<(String, usize)>,
+    names: impl Iterator<Item = &'a str>,
+) -> (usize, usize) {
     let mut gap = (usize::MAX, usize::MAX);
     for name in names {
         let words = name_words(name);
@@ -724,6 +824,19 @@ mod tests {
         ));
         assert!(says_no_more("Show", "Show - Another Name"));
         assert!(!says_no_more("Show OVA", "Show"));
+
+        // A word said again is one more.
+        let (first, second) = (
+            "Miss Kobayashi's Dragon Maid",
+            "Miss Kobayashi's Dragon Maid S",
+        );
+        assert!(!same_name(first, second));
+        assert!(!says_no_more(second, first));
+        assert!(names_over(
+            second,
+            &entry(107717, "", second, "TV", Some(2021)),
+            &[first]
+        ));
     }
 
     #[test]
@@ -1023,6 +1136,275 @@ mod tests {
             "Re ZERO Starting Life in Another World",
             first
         ));
+    }
+
+    /// The pick for `title` out of AniList's `hits`, in AniList's order.
+    fn picked(title: &str, year: Option<i32>, hits: &[AnimeEntry]) -> i64 {
+        let input = RankInput {
+            title,
+            season: None,
+            year,
+            file_count: 3,
+        };
+        let mut ranked = rank_entries(&input, hits.to_vec());
+        put_the_show_first(&input, true, &mut ranked);
+        let mut ids: Vec<i64> = ranked.iter().map(|e| e.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), hits.len(), "every candidate is still offered");
+        ranked[0].id
+    }
+
+    fn unaired(mut e: AnimeEntry) -> AnimeEntry {
+        e.status = "NOT_YET_RELEASED".to_string();
+        e
+    }
+
+    #[test]
+    fn a_bare_franchise_name_is_the_show() {
+        // AniList's answer for `Guimi Zhi Zhu`.
+        let mut hits = vec![
+            unaired(entry(
+                206874,
+                "Guimi Zhi Zhu: Wu Mian Ren Pian",
+                "",
+                "ONA",
+                Some(2027),
+            )),
+            entry(
+                206875,
+                "Guimi Zhi Zhu: Caidan",
+                "Lord of Mysteries: Chibi Theatre",
+                "ONA",
+                Some(2025),
+            ),
+            entry(
+                199448,
+                "Guimi Zhi Zhu Specials",
+                "Lord of Mysteries Specials",
+                "ONA",
+                Some(2026),
+            ),
+            entry(
+                137667,
+                "Guimi Zhi Zhu: Xiaochou Pian",
+                "Lord of Mysteries",
+                "ONA",
+                Some(2025),
+            ),
+        ];
+        assert_eq!(picked("Guimi Zhi Zhu", None, &hits), 137667);
+        assert_eq!(picked("Guimi Zhi Zhu", Some(2025), &hits), 137667);
+        // What the files say about themselves counts first.
+        assert_eq!(picked("Guimi Zhi Zhu", Some(2027), &hits), 206874);
+        assert_eq!(
+            picked("Guimi Zhi Zhu Wu Mian Ren Pian", None, &hits),
+            206874
+        );
+        assert_eq!(picked("Guimi Zhi Zhu Caidan", None, &hits), 206875);
+        assert_eq!(picked("Guimi Zhi Zhu Specials", None, &hits), 199448);
+        // Nothing but the sequel to choose from.
+        assert_eq!(picked("Guimi Zhi Zhu", None, &hits[..1]), 206874);
+
+        // Files of a stated later season are not the first one's.
+        let input = RankInput {
+            title: "Guimi Zhi Zhu",
+            season: Some(2),
+            year: None,
+            file_count: 3,
+        };
+        put_the_show_first(&input, true, &mut hits);
+        assert_eq!(hits[0].id, 206874);
+    }
+
+    #[test]
+    fn one_numbered_file_with_a_bare_name_is_no_film() {
+        // AniList's answer for the name, the film not out yet first.
+        let hits = [
+            unaired(entry(
+                205081,
+                "Kaguya-sama wa Kokurasetai: Kanketsu-hen",
+                "",
+                "MOVIE",
+                None,
+            )),
+            entry(
+                125367,
+                "Kaguya-sama wa Kokurasetai: Ultra Romantic",
+                "Kaguya-sama: Love is War -Ultra Romantic-",
+                "TV",
+                Some(2022),
+            ),
+            entry(
+                151384,
+                "Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai",
+                "Kaguya-sama: Love is War -The First Kiss That Never Ends-",
+                "MOVIE",
+                Some(2022),
+            ),
+            entry(
+                101921,
+                "Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen",
+                "Kaguya-sama: Love is War",
+                "TV",
+                Some(2019),
+            ),
+        ];
+        for file_count in [1, 2, 12] {
+            let pick = |title: &str| {
+                let input = RankInput {
+                    title,
+                    season: None,
+                    year: None,
+                    file_count,
+                };
+                let mut ranked = rank_entries(&input, hits.to_vec());
+                put_the_show_first(&input, true, &mut ranked);
+                ranked[0].id
+            };
+            assert_eq!(pick("Kaguya-sama wa Kokurasetai"), 101921, "{file_count}");
+            assert_eq!(
+                pick("Kaguya-sama wa Kokurasetai First Kiss wa Owaranai"),
+                151384,
+                "{file_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_file_with_no_number_can_be_the_film() {
+        // `[Cerberus] Eve no Jikan (Movie) (Time of Eve) [BD 1080p].mkv`.
+        let hits = [
+            entry(
+                7465,
+                "Eve no Jikan Movie",
+                "Time of Eve: The Movie",
+                "MOVIE",
+                Some(2010),
+            ),
+            entry(
+                3167,
+                "Eve no Jikan: Are you enjoying the time of EVE?",
+                "Time of Eve",
+                "ONA",
+                Some(2008),
+            ),
+        ];
+        let input = RankInput {
+            title: "Eve no Jikan",
+            season: None,
+            year: None,
+            file_count: 1,
+        };
+        for (numbered, id) in [(false, 7465), (true, 3167)] {
+            let mut ranked = rank_entries(&input, hits.to_vec());
+            put_the_show_first(&input, numbered, &mut ranked);
+            assert_eq!(ranked[0].id, id, "{numbered}");
+        }
+    }
+
+    #[test]
+    fn of_two_entries_with_one_name_the_aired_one_is_on_disk() {
+        let hits = [
+            unaired(entry(2, "Show", "Show", "TV", Some(2027))),
+            entry(3, "Show: Side Story", "Show: Side Story", "OVA", Some(2001)),
+            entry(1, "Show", "Show", "TV", Some(1999)),
+        ];
+        assert_eq!(picked("Show", None, &hits), 1);
+        assert_eq!(picked("Show", Some(2027), &hits), 2);
+        // An early copy of a new show is not its aired side story's.
+        assert_eq!(picked("Show", None, &hits[..2]), 2);
+    }
+
+    #[test]
+    fn an_unaired_season_the_punctuation_names_stays_first() {
+        // AniList's names, before the third season aired.
+        let hits = [
+            unaired(entry(20853, "WORKING!!!", "Wagnaria!!3", "TV", Some(2015))),
+            entry(6956, "WORKING!!", "Wagnaria!!", "TV", Some(2010)),
+        ];
+        assert_eq!(picked("WORKING!!!", None, &hits), 20853);
+        assert_eq!(picked("WORKING!!", None, &hits), 6956);
+        assert_eq!(picked("WORKING", None, &hits), 6956);
+    }
+
+    #[test]
+    fn a_sequel_the_files_name_in_full_stays() {
+        // The `s` of `Kobayashi's` is a word too, so as a set of words both
+        // names are the same.
+        let mut hits = vec![
+            entry(
+                107717,
+                "Kobayashi-san Chi no Maidragon S",
+                "Miss Kobayashi's Dragon Maid S",
+                "TV",
+                Some(2021),
+            ),
+            entry(
+                21776,
+                "Kobayashi-san Chi no Maidragon",
+                "Miss Kobayashi's Dragon Maid",
+                "TV",
+                Some(2017),
+            ),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                picked("Miss Kobayashi's Dragon Maid S", None, &hits),
+                107717
+            );
+            assert_eq!(picked("Miss Kobayashi's Dragon Maid", None, &hits), 21776);
+            hits.reverse();
+        }
+    }
+
+    #[test]
+    fn an_entry_named_in_full_does_not_give_way_to_the_one_it_is_named_after() {
+        // Both are called `Yu-Gi-Oh!`, one of them in English only.
+        let mut hits = vec![
+            entry(
+                481,
+                "Yu☆Gi☆Oh! Duel Monsters",
+                "Yu-Gi-Oh!",
+                "TV",
+                Some(2000),
+            ),
+            entry(550, "Yu☆Gi☆Oh!", "", "TV", Some(1998)),
+        ];
+        assert_eq!(picked("Yu-Gi-Oh!", None, &hits), 481);
+        hits.reverse();
+        assert_eq!(picked("Yu-Gi-Oh!", None, &hits), 550);
+    }
+
+    #[test]
+    fn a_note_in_parentheses_does_not_name_an_entry_after_another() {
+        let hits = [
+            entry(
+                129874,
+                "Kimetsu no Yaiba: Mugen Ressha-hen (TV)",
+                "Demon Slayer: Kimetsu no Yaiba Mugen Train Arc",
+                "TV",
+                Some(2021),
+            ),
+            entry(
+                112151,
+                "Kimetsu no Yaiba: Mugen Ressha-hen",
+                "Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train",
+                "MOVIE",
+                Some(2020),
+            ),
+        ];
+        for file_count in [1, 2, 7] {
+            let input = RankInput {
+                title: "Demon Slayer Kimetsu no Yaiba Mugen Train",
+                season: None,
+                year: None,
+                file_count,
+            };
+            let mut ranked = rank_entries(&input, hits.to_vec());
+            put_the_show_first(&input, true, &mut ranked);
+            assert_eq!(ranked[0].id, 129874, "{file_count}");
+        }
     }
 
     #[test]
