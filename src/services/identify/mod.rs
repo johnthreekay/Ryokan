@@ -85,6 +85,7 @@ pub use load::{
     GraphIndex, MAX_CHAIN, cached_series_details, load_franchise, load_franchises_for_details,
     load_franchises_for_series, load_graph, load_listed_franchise, tracked_entries,
 };
+pub use reading::respelled;
 
 pub use names::SeasonName;
 pub use pack::{FileOwner, OwnerEntry, files_of_other_entries};
@@ -192,7 +193,7 @@ pub fn is_another_series_name(franchise: &Franchise, name: &str) -> bool {
     else {
         return false;
     };
-    let view = &title.view;
+    let view = &*title.view.spelled_in(franchise);
     let words = |entry: &EntryCard, fields: &[Field]| -> HashSet<String> {
         fields
             .iter()
@@ -250,7 +251,8 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
     // By every name of the target, its alternate titles too: a number one
     // of them holds is no season.
     let read = title.view.read_in(franchise);
-    let untagged = title.untagged.as_ref();
+    let untagged = title.untagged.as_ref().map(|v| v.spelled_in(franchise));
+    let untagged = untagged.as_deref();
     let named = named_for(franchise, &read);
     let verdict = verdict_in(named, &read, untagged);
     // The alternate titles can still refuse a title the target doesn't fit:
@@ -1024,6 +1026,7 @@ fn ties<'a>(
 pub fn names_another_season(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
     let target = franchise.target();
     let view = TitleView::of(parsed);
+    let view = view.spelled_in(franchise);
     let stated = &view.claims.seasons;
     if parsed.seasons.hint_only
         || stated.is_empty()
@@ -1147,7 +1150,7 @@ pub fn may_count_its_parts(
             .any(|form| form.latin.contains(word))
     };
     let view = TitleView::of_in(parsed, franchise);
-    let written = NameForm::of(file).latin;
+    let written: Vec<String> = reading::split(&franchise.apart, &NameForm::of(file).latin);
     let names_the_film_beside = |series: &EntryCard| {
         written
             .iter()
@@ -1255,6 +1258,7 @@ pub fn names_the_target_all_the_same(
                 && (e.sequence == Some(first) || e.parts.contains(&first))
         });
     let view = TitleView::of(parsed);
+    let view = view.spelled_in(franchise);
     !another_part
         && Evidence::with_fields(target, &view, |f| f != Field::Alternates).unsaid_marked == Some(0)
 }
@@ -1263,7 +1267,7 @@ pub fn names_the_target_all_the_same(
 /// entry with several episodes has a name that ends so: `Ephemeral Bond`,
 /// from a file that leaves the show out.
 pub fn ends_a_name_of_the_target(franchise: &Franchise, title: &str) -> bool {
-    let words = NameForm::of(title).latin;
+    let words: Vec<String> = reading::split(&franchise.apart, &NameForm::of(title).latin);
     let has_one = |entry: &EntryCard| {
         NameFields::ALL
             .iter()
@@ -1444,7 +1448,9 @@ pub fn names_past_a_tie(franchise: &Franchise, entry: i64, parsed: &ParsedTitle)
         .name_zones()
         .names
         .iter()
-        .flat_map(|name| NameForm::of(name).latin)
+        .flat_map(|name| -> Vec<String> {
+            reading::split(&franchise.apart, &NameForm::of(name).latin)
+        })
         .any(|word| !known.contains(word.as_str()) && names_something(&word))
 }
 

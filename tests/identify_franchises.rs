@@ -1045,6 +1045,25 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[SubsPlease] Burn the Witch - 02 (1080p) [6CE13449].mkv",
         Rival(Structure, 116673),
     ),
+    // One word to AniList, two to every group. (Nyaa.)
+    (
+        "aoashi",
+        191788,
+        "[SubsPlease] Ao Ashi S2 - 12 (480p) [166B9FF3].mkv",
+        Target,
+    ),
+    (
+        "aoashi",
+        134732,
+        "[SubsPlease] Ao Ashi S2 - 12 (480p) [166B9FF3].mkv",
+        Rival(Structure, 191788),
+    ),
+    (
+        "aoashi",
+        191788,
+        "[Group] Ao Ashi - 12 [1080p].mkv",
+        Rival(Marker, 134732),
+    ),
     // A padded number is a name's own or a pack's first episode, never a
     // season. (Nyaa, and constructed after it.)
     (
@@ -1392,6 +1411,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("zettai-karen-children", &[4038]),
     ("tantei-wa-mou", &[128712]),
     ("burn-the-witch", &[116673]),
+    ("aoashi", &[134732]),
     ("digimon-adventure", &[552]),
     ("naruto", &[20]),
 ];

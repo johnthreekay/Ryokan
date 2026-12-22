@@ -1505,3 +1505,37 @@ fn a_name_with_a_padded_number_matches_its_one_episode() {
     let alone = vec![meta(&first, &graph)];
     assert!(identified_series_match(&release, &alone).found().is_none());
 }
+
+/// The group's spelling of the name, known from a relative's synonym.
+#[test]
+fn a_release_spelled_apart_matches_the_series_written_as_one_word() {
+    let graph = FranchiseGraph {
+        nodes: vec![
+            GraphNode {
+                synonyms: vec!["Ao Ashi - Playmaker".to_string()],
+                ..node(134732, "Aoashi", "TV", 24, 2022)
+            },
+            node(191788, "Aoashi 2nd Season", "TV", 24, 2026),
+        ],
+        edges: vec![GraphEdge {
+            from: 191788,
+            to: 134732,
+            relation: "PREQUEL".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    let second = series(2, 191788, "Aoashi 2nd Season", 24, 2026);
+    let all = vec![meta(&second, &graph)];
+    let found = identified_series_match(
+        &item("[SubsPlease] Ao Ashi S2 - 12 (480p) [166B9FF3].mkv"),
+        &all,
+    )
+    .found()
+    .expect("the same name");
+    assert_eq!(found.resolved_eps.iter().copied().collect::<Vec<_>>(), [12]);
+    assert!(
+        identified_series_match(&item("[Group] Ao Ashi - 12 [1080p].mkv"), &all)
+            .found()
+            .is_none()
+    );
+}

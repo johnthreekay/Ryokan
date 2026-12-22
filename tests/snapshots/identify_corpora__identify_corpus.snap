@@ -134,6 +134,8 @@ missed [126192] [126192: rival 154692 (structure)] relatives [] x1
     [Yameii] Girlfriend, Girlfriend - S02E10 [English Dub] [CR WEB-DL 1080p] [1C121FFF] (Kanojo mo Kanojo Season 2 | S2)
 missed [126213] [126213: rival 156131 (structure)] relatives [] x2
     [EMBER] Banished from the Hero`s Party, I Decided to Live a Quiet Life in the Countryside (2024) (Season 2) [1080p] [Dual Audio HEVC WEBRip] (Shin no Nakama ja Nai to Yuusha no Party o Oidasareta node, Henkyou de Slow Life Suru Koto ni Shimashita) (Batch)
+missed [126403] [126403: rival 136145 (names_more)] relatives [] x1
+    [Mehul] Link Click S00E01 - Marrying by Contesting (BD Remux 1080p AVC FLAC) [Dual-Audio] | Link Click Episode 5.5 | Shiguang Dailiren Fanwai Pian: Biwu Zhaoqin | Shiguang Dailiren Episode 5.5
 missed [126403] [126403: rival 191832 (structure)] relatives [] x2
     [Doomdos] - 时光代理人 Linck Click 第三季 - 第11话（超大抢先）话 - [1080p BILIBILI COM WEB-DL]
 missed [126662] [126662: rival 110786 (structure)] relatives [101036: target] x1
@@ -344,6 +346,8 @@ missed [20631] [20631: rival 21874 (names_more)] relatives [] x1
     [Yoghurt] Trinity Seven - Eternity Library & Alchemic Girl [BD 1920x1080 x264 FLAC]
 missed [20631] [20631: rival 21874 (structure)] relatives [] x2
     [BlurayDesuYo] Trinity Seven - Movie 01 (BD 1280x720 10bit AAC) [7C37170E].mkv
+missed [20704] [20704: rival by year] relatives [] x1
+    Taimadou Gakuen 35 Shiken Shoutai 9 - 12 (BDRip 1920x1080 x264 FLAC)
 missed [207] [207: rival 206 (names_more)] relatives [206: target] x1
     Record of Lodoss War - Chronicles of the Heroic Knight (480p DVDrip) (Dual Audio)
 missed [20832] [20832: rival 133844 (structure)] relatives [] x20
@@ -484,7 +488,9 @@ missed [30] [30: rival 31 (names_more)] relatives [] x1
     [Beatrice-Raws] Neon Genesis Evangelion - Death & Rebirth [BDRip 1920x1080 HEVC TrueHD]
 missed [30] [30: rival 32 (names_more)] relatives [32: target] x1
     [Beatrice-Raws] Neon Genesis Evangelion - The End of Evangelion [BDRip 1920x1080 HEVC TrueHD]
-missed [30] [30: rival 3786 (structure)] relatives [3784: tie 3786] x1
+missed [30] [30: rival 3786 (names_more)] relatives [] x1
+    Evangelion: 3.0 + 1.0 - 10 Minute Teaser [ENG/FRE Sub]
+missed [30] [30: rival 3786 (structure)] relatives [3784: target] x1
     [AOT] Evangelion: 2.0 (2.22) You Can (Not) Advance Movie [720p 500MB]
 missed [331] [331: rival 98144 (structure)] relatives [] x1
     [Okay-Subs] Mahoujin Guru Guru (2017) (BD 1080p)
@@ -706,8 +712,6 @@ tie [10495] [10495: tie 12403] relatives [12403: tie 10495, 102090: tie 10495] x
     Yuru Yuri (Complete Batch) [BD 720p]
 tie [105333] [105333: rival 131518 (structure)] relatives [131518: tie 162670] x2
     [Breeze] Dr. STONE - New World - S03 v3 + Ryuusui [1080p BD AV1][Dual Audio]
-tie [106509, 108511, 116742, 139498, 161802] [106509: tie 108511] relatives [101280: tie 108511] x1
-    [Vodes] Tensei Shitara Slime Datta Ken S2 Part 1 [BD 1080p HEVC 10bit FLAC]
 tie [106509, 139498, 161802] [106509: target] relatives [101280: tie 106509] x1
     [Beatrice-Raws] Tensei Shitara Slime Datta Ken OAD [BDRip 1920x1080 HEVC FLAC]
 tie [109261] [] relatives [103572: rival 109261 (structure), 163327: tie 109261, 177191: tie 109261] x1
@@ -796,7 +800,7 @@ tie [20605] [20605: rival 21132 (names_fully)] relatives [21132: tie 21326, 2132
     [Moxie] Tokyo Ghoul - OVA (BD Remux 1080p FLAC) [Dual Audio] (Jack, Pinto)
 tie [20657] [20657: tie 21180] relatives [21180: tie 20657] x1
     [Beatrice-Raws] Saenai Heroine no Sodatekata [BDRip 1920x1080 HEVC FLAC]
-tie [20958] [] relatives [16498: tie 110277] x2
+tie [20958] [] relatives [16498: tie 110277] x1
     [Nep_Blanc] Attack on Titan 2 - Shingeki no Kyojin 2 [1080p] [x265] [10Bit] [Dual Audio] [Subbed] [Small]
 tie [21209, 21247, 21489, 100451, 102508] [] relatives [20678: rival 21110 (names_more), 21110: tie 102508] x1
     [Nep_Blanc] Shinmai Maou No Testament BURST OVA [1080p] [x265] [10Bit] [Subbed]
@@ -826,12 +830,6 @@ tie [2471] [2471: tie 501] relatives [501: tie 2471, 8687: tie 501] x6
     Doraemon 0001 - 0010 [Orange-Flash]
 tie [264, 265, 12069] [] relatives [263: tie 19647] x1
     [nekotan] Hajime no Ippo S00E03 (BD Remux 1080p x264 8-bit AC3 5.1) | Fighting Spirit: Mashiba vs. Kimura
-tie [30] [30: rival 3786 (structure)] relatives [3784: tie 3786] x1
-    [AOT] Evangelion: 2.0 (2.22) You Can (Not) Advance Movie [720p 500MB]
-tie [31, 32, 2759, 3784, 3785, 3786, 155399] [2759: tie 30] relatives [30: tie 3786] x1
-    [Beatrice-Raws] Evangelion 1.0 (1.11) You Are (Not) Alone [BDRip 3840x2160 HEVC TrueHD]
-tie [31, 32, 2759, 3784, 3785, 3786] [3784: tie 30] relatives [30: tie 3786] x1
-    [Beatrice-Raws] Evangelion 2.0 (2.22) You Can (Not) Advance [BDRip 3840x2160 HEVC TrueHD]
 tie [356] [356: rival 19603 (names_more)] relatives [6922: tie 19603, 19603: target] x1
     [Beatrice-Raws] Fate Stay Night - Unlimited Blade Works TV-1 [BDRip 1920x1080 HEVC TrueHD]
 tie [4081] [4081: target] relatives [21710: tie 4081] x2
@@ -984,8 +982,6 @@ wrong [11209, 12449, 15565, 20750] [] relatives [9936: target] x1
     [Kametsu] Maken-ki Two (BD 720p Hi10 AAC) [Dual-Audio]
 wrong [1128] [] relatives [1127: target] x1
     [Exiled-Destiny] UFO Ultramaiden Valkyrie 2 [Dual Audio]
-wrong [113180] [] relatives [9645: target] x1
-    [Saizen-HnG]_Be-Bop_High_School_Kaizokuban_-_03_[DVD][083FF23A].mkv
 wrong [1135, 1174, 6169] [1174: target] relatives [5702: target] x1
     [Genesis] Munto S01 (BD 1080p x265 Opus) | Munto TV (Sora wo Miageru Shoujo no Hitomi ni Utsuru Sekai)
 wrong [113936] [] relatives [105333: target] x1
@@ -1272,8 +1268,6 @@ wrong [20631] [20631: rival 21874 (names_more)] relatives [21874: target] x1
     [Nep_Blanc] Trinity Seven - Eternal Library & Alchemic Girl [1080p] [x265] [10Bit] [Subbed]
 wrong [206356] [] relatives [105626: target] x2
     Stellar Transformation 7th Season (Best English Subtitles) 星辰变 4K
-wrong [20636] [] relatives [19919: target] x9
-    [Fafnyr] Tesagure! Bukatsu-mono Encore 01 (Script only)
 wrong [206914] [206914: target] relatives [216346: target] x10
     [Sokudo] NIPPON SANGOKU The Three Nations of the Crimson Sun S01E01 [1080p WEB-DL AV1][Dual Audio] (weekly)
 wrong [207251] [] relatives [107693: target] x1
@@ -1414,6 +1408,8 @@ wrong [2951, 6945, 7472, 9735, 9969, 10643, 15335, 20760, 20882, 21501, 21588, 1
     [Reza] Gintama - S01E012-024 [DVDRip 480p HEVC FLAC]
 wrong [30] [30: rival 32 (names_more)] relatives [32: target] x1
     [Beatrice-Raws] Neon Genesis Evangelion - The End of Evangelion [BDRip 1920x1080 HEVC TrueHD]
+wrong [30] [30: rival 3786 (structure)] relatives [3784: target] x1
+    [AOT] Evangelion: 2.0 (2.22) You Can (Not) Advance Movie [720p 500MB]
 wrong [31, 32, 2759, 3784, 3785, 3786] [] relatives [30: target] x1
     [BDMV] Neon Genesis Evangelion: The Complete Series (Standard Edition) [UKBD ANI0634] [H.264 DTS-HD MA]
 wrong [356] [356: rival 19603 (names_more)] relatives [6922: rival 19603 (names_fully), 19603: target] x1

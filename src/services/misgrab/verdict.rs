@@ -28,9 +28,9 @@ pub const SAMPLE_LIMIT: usize = 5;
 pub const FILE_MATCH_RATIO: f32 = 0.6;
 /// The shortest word [`joined_words`] gives. Shorter ones meet by chance:
 /// "Togainu no Chi" is not "Ame Nochi Hare".
-const JOINED_MIN_CHARS: usize = 6;
+pub(crate) const JOINED_MIN_CHARS: usize = 6;
 /// The most words [`joined_words`] joins, so a long name stays cheap.
-const JOINED_MAX_WORDS: usize = 6;
+pub(crate) const JOINED_MAX_WORDS: usize = 6;
 
 /// Release-side words that appear in file names without saying which
 /// series the file belongs to. `normalize_title` already drops bracket

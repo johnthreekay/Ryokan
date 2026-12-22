@@ -733,16 +733,22 @@ async fn find_all_for_target_with_probes(
     // franchise names as the series' names.
     if candidates.is_empty() {
         let extended = collect_extended_aliases(detail);
-        if !extended.is_empty() {
+        let respelled = respelled_aliases(
+            &franchise,
+            &aliases,
+            can_be_a_season(&detail.format, detail.episodes),
+        );
+        if !extended.is_empty() || !respelled.is_empty() {
             let ext_queries = append_custom_tokens(
-                build_queries_from_aliases(
+                build_queries_mixed(
                     &extended,
+                    &respelled,
                     &query_target,
                     !series_ctx.restrict_user.is_empty(),
                 ),
                 &series_ctx.custom_tokens,
             );
-            let all_aliases = [aliases.clone(), extended].concat();
+            let all_aliases = [aliases.clone(), extended, respelled].concat();
             let ext_precompute =
                 GatePrecompute::build_with_anchors(&all_aliases, &franchise_names(detail))
                     .with_series_format(&detail.format)
@@ -1723,16 +1729,22 @@ async fn collect_scored_for_target(
             SearchTarget::Single => collect_extended_aliases_for_single(detail),
             SearchTarget::Episode(_) => collect_extended_aliases(detail),
         };
-        if !extended.is_empty() {
+        let respelled = respelled_aliases(
+            &franchise,
+            &aliases,
+            can_be_a_season(&detail.format, detail.episodes),
+        );
+        if !extended.is_empty() || !respelled.is_empty() {
             let ext_queries = append_custom_tokens(
-                build_queries_from_aliases(
+                build_queries_mixed(
                     &extended,
+                    &respelled,
                     &query_target,
                     !series_ctx.restrict_user.is_empty(),
                 ),
                 &series_ctx.custom_tokens,
             );
-            let all_aliases = [aliases.clone(), extended].concat();
+            let all_aliases = [aliases.clone(), extended, respelled].concat();
             let ext_precompute =
                 GatePrecompute::build_with_anchors(&all_aliases, &names_before_a_number(detail))
                     .with_series_format(&detail.format)
@@ -3545,6 +3557,22 @@ fn collect_aliases_with_variants(detail: &AnimeDetail) -> (Vec<String>, Vec<Stri
         dedupe_strings(canonical.iter().chain(variants.iter()).cloned().collect())
     };
     (combined, canonical, variants)
+}
+
+/// The series' names as a relative's name spaces them
+/// (`identify::respelled`), with their sequel variants, for a franchise
+/// whose cached names hold both spellings.
+fn respelled_aliases(
+    franchise: &identify::Franchise,
+    aliases: &[String],
+    can_be_a_season: bool,
+) -> Vec<String> {
+    let mut respelled: Vec<String> = aliases
+        .iter()
+        .filter_map(|alias| identify::respelled(franchise, alias))
+        .collect();
+    respelled.extend(sequel_variant_aliases(&respelled, can_be_a_season));
+    dedupe_strings(respelled)
 }
 
 /// The query list: canonical aliases at full fan-out, variants collapsed.

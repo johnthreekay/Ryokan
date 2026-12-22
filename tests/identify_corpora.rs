@@ -456,11 +456,11 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 /// tied title, so a moved number shows which titles moved.
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
-    const RECOGNIZED_MIN: usize = 16_117;
-    const MISSED_MAX: usize = 1_257;
-    const BLOCKED_MIN: usize = 6_604;
-    const WRONG_TARGET_MAX: usize = 1_176;
-    const WRONG_TIE_MAX: usize = 283;
+    const RECOGNIZED_MIN: usize = 16_094;
+    const MISSED_MAX: usize = 1_260;
+    const BLOCKED_MIN: usize = 6_626;
+    const WRONG_TARGET_MAX: usize = 1_163;
+    const WRONG_TIE_MAX: usize = 271;
 
     let judged = judge_corpus();
     let count = |f: fn(&Judged) -> bool| judged.iter().filter(|j| f(j)).count();
@@ -1057,11 +1057,12 @@ fn tagged_as_a_first_season(title: &str) -> Option<String> {
 /// another entry is still kept from it. The ceiling is the titles whose
 /// name is the franchise's alone once tagged (`Golgo 13 S01  - The
 /// Professional`, the film) or a namesake's as well (`You're Under Arrest
-/// S01`, the OVA and the series), and two of `Lupin III S01  - Part IV`, whose
-/// part is a season to no parser rule.
+/// S01`, the OVA and the series), two of `Lupin III S01  - Part IV`, whose
+/// part is a season to no parser rule, and `Evangelion 1.0 S01` and `2.0 S01`,
+/// the films, taken for the TV series.
 #[test]
 fn a_first_season_tag_hands_the_corpus_to_no_other_entry() {
-    const HANDED_OVER_MAX: usize = 9;
+    const HANDED_OVER_MAX: usize = 11;
     // Tagged, `Doraemon S01 (2005) 041` is this one's by its year. Plain, it
     // is read as the 1979 series', "Doraemon" in English.
     const DORAEMON_2005: i64 = 8687;

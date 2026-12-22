@@ -453,6 +453,7 @@ fn read(franchise: &Franchise, index: usize, path: &str) -> Option<File> {
         .filter(|n| !(span.first..=span.last).contains(n));
     let written = Written::of(base, &parsed)?;
     let mut title = PreparedTitle::of(&parsed);
+    title.view = title.view.spelled_in(franchise).into_owned();
     let marked: Vec<_> = written.marked().cloned().collect();
     if let Some(untagged) = &mut title.untagged {
         untagged.marked.clone_from(&marked);

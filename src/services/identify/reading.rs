@@ -1,22 +1,26 @@
 //! What only the franchise's names can explain in a title's name.
 //!
-//! The parser reads a title with no series to ask, and leaves two kinds of
-//! number beside the name: the one the name ends in (`Sousou no Frieren 2 -
-//! 05`) and a fraction in the episode's place (`Burn the Witch - #0.8`).
-//! [`TitleView::read_in`] settles them once the entries are known: a number
-//! one of their names holds is a word of the name, and any other number
-//! that ends a name is the season.
+//! The parser reads a title with no series to ask. It leaves two kinds of
+//! number beside the name, the one the name ends in (`Sousou no Frieren 2 -
+//! 05`) and a fraction in the episode's place (`Burn the Witch - #0.8`),
+//! and it takes the spaces as written (`Ao Ashi` for AniList's "Aoashi").
+//! [`TitleView::read_in`] settles them once the entries are known: a word
+//! their names write both ways is one word, a number one of their names
+//! holds is a word of the name, and any other number that ends a name is
+//! the season.
 //!
 //! A relative's synonym proves nothing: a sequel has "Show 2" there in some
 //! language, and with it the rule never ran. The known miss is `Taimadou
 //! Gakuen 35 Shiken Shoutai 9 - 12`, a pack from episode 9.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use super::graph::{EntryCard, Franchise, NameFields};
 use super::names::NameForm;
 use super::{TitleView, unsaid_in};
-use crate::services::release_title::ParsedTitle;
+use crate::services::misgrab::verdict::{JOINED_MAX_WORDS, JOINED_MIN_CHARS};
+use crate::services::release_title::{ParsedTitle, fold};
 
 /// The highest number read as a season. A higher one that ends a name is
 /// likelier a pack's first episode (`KochiKame 11 - 20`) or the name's own
@@ -65,6 +69,75 @@ fn ending_number(name: &str) -> Option<i32> {
     (!before.is_empty() && !counted).then(|| number.parse().ok())?
 }
 
+/// The words one entry's names write only as one and another's apart, each
+/// with its pieces: `aoashi` is `ao ashi`, for "Aoashi 2nd Season" beside
+/// the first season's synonym "Ao Ashi - Playmaker". As in the misgrab
+/// verdict, a short word is no evidence, and a number is not a piece of a
+/// word.
+pub(super) fn written_apart(entries: &[EntryCard]) -> HashMap<String, Vec<String>> {
+    fn words(entry: &EntryCard) -> impl Iterator<Item = &String> {
+        entry.names.all().flat_map(|form| &form.latin)
+    }
+    let known: HashSet<&String> = entries
+        .iter()
+        .flat_map(words)
+        .filter(|word| {
+            word.chars().count() >= JOINED_MIN_CHARS && word.chars().all(char::is_alphabetic)
+        })
+        .collect();
+    let mut apart: HashMap<String, Vec<String>> = HashMap::new();
+    let mut only_as_one: HashSet<&String> = HashSet::new();
+    for entry in entries {
+        let mut both = HashSet::new();
+        for form in entry.names.all() {
+            for run in (2..=JOINED_MAX_WORDS).flat_map(|len| form.latin.windows(len)) {
+                let word = run.concat();
+                if known.contains(&word) {
+                    apart.entry(word.clone()).or_insert_with(|| run.to_vec());
+                    both.insert(word);
+                }
+            }
+        }
+        only_as_one.extend(words(entry).filter(|word| !both.contains(*word)));
+    }
+    apart.retain(|word, _| only_as_one.contains(word));
+    apart
+}
+
+/// `words` with every word of `apart` in its pieces.
+pub(super) fn split<'a, C: FromIterator<String>>(
+    apart: &HashMap<String, Vec<String>>,
+    words: impl IntoIterator<Item = &'a String>,
+) -> C {
+    words
+        .into_iter()
+        .flat_map(|word| {
+            let pieces = apart.get(word).map(Vec::as_slice);
+            pieces.unwrap_or(std::slice::from_ref(word))
+        })
+        .cloned()
+        .collect()
+}
+
+/// `name` with a word written apart, when a name of the franchise writes it
+/// so: `Ao Ashi 2nd Season` for `Aoashi 2nd Season`. Nyaa finds only whole
+/// words, so a release under that spelling answers no search for the other.
+/// `None` when no name does.
+pub fn respelled(franchise: &Franchise, name: &str) -> Option<String> {
+    let mut changed = false;
+    let words: Vec<String> = name
+        .split_whitespace()
+        .map(|word| {
+            let folded = fold(word);
+            let bare = folded.trim_matches(|c: char| !c.is_alphanumeric());
+            let apart = franchise.apart.get(bare).map(|pieces| pieces.join(" "));
+            changed |= apart.is_some();
+            apart.unwrap_or_else(|| word.to_string())
+        })
+        .collect();
+    changed.then(|| words.join(" "))
+}
+
 /// The fractions a name writes (`BURN THE WITCH #0.8`).
 pub(super) fn fractions(name: &str) -> impl Iterator<Item = &str> {
     name.split(|c: char| !c.is_ascii_digit() && c != '.')
@@ -93,9 +166,31 @@ pub(super) fn counts(entry: &EntryCard, number: i32) -> bool {
 }
 
 impl TitleView {
+    /// The view with its words in the pieces the franchise's names have them
+    /// in. Whatever compares the two needs it.
+    pub(super) fn spelled_in(&self, franchise: &Franchise) -> Cow<'_, TitleView> {
+        let mut view = Cow::Borrowed(self);
+        let apart = &franchise.apart;
+        if self
+            .latin
+            .union(&self.notes_latin)
+            .any(|word| apart.contains_key(word))
+        {
+            let view = view.to_mut();
+            view.latin = split(apart, &self.latin);
+            view.notes_latin = split(apart, &self.notes_latin);
+            view.continued = self
+                .continued
+                .iter()
+                .map(|note| split(apart, note))
+                .collect();
+        }
+        view
+    }
+
     /// The view with the title's name read by the franchise's names.
     pub(super) fn read_in(&self, franchise: &Franchise) -> Cow<'_, TitleView> {
-        let mut view = Cow::Borrowed(self);
+        let mut view = self.spelled_in(franchise);
         if let Some(fraction) = &self.fraction
             && franchise
                 .entries()

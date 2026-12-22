@@ -176,6 +176,18 @@ impl NameFields {
         Self::ALL.into_iter().flat_map(|field| self.get(field))
     }
 
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut NameForm> {
+        [
+            &mut self.romaji,
+            &mut self.english,
+            &mut self.native,
+            &mut self.synonyms,
+            &mut self.alternates,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     /// Fields that name the entry: romaji, English, native, alternates.
     pub const CANONICAL: [Field; 4] = [
         Field::Romaji,
@@ -320,6 +332,9 @@ pub struct Franchise {
     /// The franchise without the target's alternate titles, for a target
     /// whose own titles call it the final season.
     pub(super) own_titled: Option<Box<Franchise>>,
+    /// `reading::written_apart`. The entries' names have these words in
+    /// their pieces.
+    pub(super) apart: HashMap<String, Vec<String>>,
 }
 
 impl Franchise {
@@ -520,12 +535,25 @@ impl FranchiseGraph {
             }
         }
         self.mark_first_parts(&mut entries);
+        let apart = reading::written_apart(&entries);
+        if !apart.is_empty() {
+            for form in entries.iter_mut().flat_map(|e| e.names.all_mut()) {
+                let words: Vec<String> = reading::split(&apart, &form.latin);
+                form.latin.clear();
+                for word in words {
+                    if !form.latin.contains(&word) {
+                        form.latin.push(word);
+                    }
+                }
+            }
+        }
         Some(Franchise {
             target: target_index,
             place_in_run: self.place_in_run(target, &entries),
             among_specials: self.is_among_specials(&entries[target_index]),
             entries,
             own_titled,
+            apart,
         })
     }
 

@@ -4017,3 +4017,65 @@ fn a_series_continued_by_its_second_part_is_the_first() {
     let first = "[Erai-raws] Hataraku Maou-sama!! - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][RUS]";
     assert_eq!(verdict(&g, 130592, first), Verdict::Target);
 }
+
+#[test]
+fn a_word_only_a_relative_writes_apart_is_the_same_word() {
+    let mut g = graph(
+        &[
+            tv(134732, "Aoashi", "Aoashi", 24, 2022),
+            tv(191788, "Aoashi 2nd Season", "Aoashi Season 2", 24, 2026),
+        ],
+        &[(191788, 134732)],
+    );
+    let of = |g: &FranchiseGraph| g.build(191788, &[]).unwrap();
+    assert_eq!(respelled(&of(&g), "Aoashi 2nd Season"), None);
+    g.nodes[0].synonyms = vec!["Ao Ashi - Playmaker".to_string()];
+    assert_eq!(
+        respelled(&of(&g), "Aoashi 2nd Season").as_deref(),
+        Some("ao ashi 2nd Season")
+    );
+    assert_eq!(respelled(&of(&g), "Another Show"), None);
+    let second = "[SubsPlease] Ao Ashi S2 - 12 (480p) [166B9FF3].mkv";
+    assert_eq!(verdict(&g, 191788, second), Verdict::Target);
+    assert!(verdict(&g, 134732, second).is_veto());
+    // The first season's, under either spelling.
+    for title in [
+        "[Group] Ao Ashi - 12 [1080p].mkv",
+        "[Group] Aoashi - 12 [1080p].mkv",
+    ] {
+        assert_eq!(verdict(&g, 134732, title), Verdict::Target, "{title}");
+        assert!(verdict(&g, 191788, title).is_veto(), "{title}");
+    }
+}
+
+#[test]
+fn a_relatives_file_is_told_by_a_name_written_apart() {
+    let mut g = graph(
+        &[
+            tv(4898, "Kuroshitsuji", "Black Butler", 24, 2008),
+            tv(179054, "Kuroshitsuji: Midori no Majo-hen", "", 13, 2025),
+        ],
+        &[(179054, 4898)],
+    );
+    let episodes = |name: &str| -> Vec<String> {
+        (1..=13)
+            .map(|n| format!("[Group] {name} - {n:02} [1080p].mkv"))
+            .collect()
+    };
+    let own = episodes("Kuroshitsuji");
+    let arc = episodes("Kuroshitsuji - Midori no Majo-hen");
+    for synonym in [None, Some("Kuro Shitsuji".to_string())] {
+        g.nodes[1].synonyms = synonym.into_iter().collect();
+        let first = g.build(4898, &[]).unwrap();
+        assert!(is_another_series_name(&first, &arc[4]));
+        assert!(!is_another_series_name(&first, &own[4]));
+        let owners = files_of_other_entries(&first, &[&own[..], &arc[..]].concat(), 0);
+        assert!(owners[..13].iter().all(Option::is_none), "{owners:?}");
+        assert!(
+            owners[13..]
+                .iter()
+                .all(|o| matches!(o, Some(FileOwner::Entry(e)) if e.id == 179054)),
+            "{owners:?}"
+        );
+    }
+}
