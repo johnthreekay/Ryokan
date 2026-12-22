@@ -482,9 +482,13 @@ async fn run_with_grace(
     }
 
     let started = Instant::now();
-    let mut child = spawn_child(&mut command)
-        .await
-        .map_err(|e| format!("couldn't start {}: {}", path.display(), spawn_reason(&e)))?;
+    let mut child = match spawn_child(&mut command).await {
+        Ok(child) => child,
+        Err(e) => {
+            let reason = spawn_reason(path, &e).await;
+            return Err(format!("couldn't start {}: {reason}", path.display()));
+        }
+    };
     let group = child.id();
     let stdout = Tail::capture(child.stdout.take());
     let stderr = Tail::capture(child.stderr.take());
@@ -549,11 +553,44 @@ async fn spawn_child(
     }
 }
 
-fn spawn_reason(e: &std::io::Error) -> String {
+/// Why the script did not start. The system answers a first line that
+/// names a missing program with the "no such file" of a missing script,
+/// so that line is looked at before the script is called missing.
+async fn spawn_reason(path: &Path, e: &std::io::Error) -> String {
     if e.raw_os_error() == Some(nix::errno::Errno::ENOEXEC as i32) {
         return "it isn't a program the system can run. A script needs a first line such as #!/bin/sh".to_string();
     }
+    if e.kind() == std::io::ErrorKind::NotFound
+        && let Some(program) = first_line_program(path).await
+    {
+        // Saved on Windows, `#!/bin/sh` asks for a program `/bin/sh\r`.
+        return if program.ends_with('\r') {
+            "the file has Windows line endings. Save it with Unix line endings (LF), or run dos2unix on it".to_string()
+        } else {
+            format!(
+                "its first line asks for {program}, and there is no such program. In Docker, the program has to be inside the container"
+            )
+        };
+    }
     io_reason(e)
+}
+
+/// The program a script's `#!` line names, as the system reads it: up to
+/// the first space or tab, with a `\r` kept. `None` without such a line.
+async fn first_line_program(path: &Path) -> Option<String> {
+    // As much of the line as Linux reads.
+    const FIRST_LINE_MAX: u64 = 256;
+    let mut head = Vec::new();
+    let file = tokio::fs::File::open(path).await.ok()?;
+    file.take(FIRST_LINE_MAX)
+        .read_to_end(&mut head)
+        .await
+        .ok()?;
+    let line = head.strip_prefix(b"#!")?.split(|b| *b == b'\n').next()?;
+    let line = String::from_utf8_lossy(line);
+    line.split([' ', '\t'])
+        .find(|word| !word.is_empty())
+        .map(str::to_string)
 }
 
 /// Signal the script's process group. Best effort: by the time the
@@ -1333,6 +1370,42 @@ echo "to stderr" >&2"#,
             // fails on its first word.
             Ok(output) => assert!(!output.succeeded(), "{output:?}"),
         }
+    }
+
+    /// The save accepts these files: they are there and executable. The
+    /// system's "no such file" is about the program on their first line.
+    #[tokio::test]
+    async fn a_script_whose_first_line_names_no_program_says_what_is_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body, says) in [
+            (
+                "crlf.sh",
+                "#!/bin/sh\r\necho hi\r\n",
+                "the file has Windows line endings",
+            ),
+            (
+                "post.py",
+                "#! /opt/no-such-dir/python3 -u\nprint(1)\n",
+                "its first line asks for /opt/no-such-dir/python3,",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            validate_path(path.to_str().unwrap(), &PathPolicy::default()).unwrap();
+            let err = run(&path, &test_env(), Duration::from_secs(5))
+                .await
+                .expect_err("the program can't start");
+            assert!(err.contains(says), "{name}: {err}");
+            assert!(!err.contains("no such file"), "{name}: {err}");
+        }
+
+        // A script that went away since the check is what is missing.
+        let gone = dir.path().join("gone.sh");
+        let err = run(&gone, &test_env(), Duration::from_secs(5))
+            .await
+            .expect_err("nothing to run");
+        assert!(err.ends_with("no such file"), "{err}");
     }
 
     // ── the queue and the provider ──

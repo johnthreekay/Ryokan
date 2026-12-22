@@ -129,7 +129,7 @@ echo "Imported: $ryokan_dest_path" >> /config/imports.log
 
 The script file has to meet these requirements:
 
-- The file has to be marked executable (`chmod +x`) and, for a script, start with a line such as `#!/bin/sh`.
+- The file has to be marked executable (`chmod +x`) and, for a script, start with a line such as `#!/bin/sh`. If you write it on Windows, save it with Unix line endings (LF).
 - In Docker, the path is the one inside the container, and the script has to be on a volume the container can see.
 - It can't be in a system folder such as `/usr/bin`, and it can't be a downloaded file: Ryokan won't run anything in your media library, the recycle bin, a download client's download path, or a release it grabbed.
 
