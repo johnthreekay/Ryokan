@@ -70,6 +70,15 @@ impl ScriptedClient {
         self
     }
 
+    pub(super) fn with_sized_files(mut self, hash: &str, files: &[(&str, i64)]) -> Self {
+        let files = files.iter().map(|&(name, size)| DownloadFile {
+            size,
+            ..done_file(name)
+        });
+        self.files.insert(hash.to_string(), files.collect());
+        self
+    }
+
     /// Leaves only these files of the download ticked.
     pub(super) fn with_only_wanted(mut self, hash: &str, wanted: &[usize]) -> Self {
         for (i, f) in self.files.get_mut(hash).unwrap().iter_mut().enumerate() {

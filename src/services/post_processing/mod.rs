@@ -19,6 +19,7 @@ mod artwork_copy;
 pub mod client_cleanup;
 mod client_paths;
 pub mod extras;
+mod film;
 mod hashless;
 pub(crate) mod retried;
 mod seed_rules;
@@ -2241,6 +2242,8 @@ async fn import_torrent(
         let mut anchors_by_series = HashMap::new();
         let mut facts_by_series: HashMap<i64, PackSeries> = HashMap::new();
         let mut tv_series: HashSet<i64> = HashSet::new();
+        let videos: Vec<usize> = video_files.iter().map(|(idx, _)| *idx).collect();
+        let mut film_unclear = false;
         let mut batch_files = Vec::with_capacity(video_files.len());
         let wanted_now: HashSet<usize> = video_files.iter().map(|(idx, _)| *idx).collect();
         for (file_idx, file) in &video_files {
@@ -2287,7 +2290,20 @@ async fn import_torrent(
                             wanted: wanted_now.contains(&idx),
                         })
                         .collect();
-                    let single = single_entry::read_for_series(&state.db, &row, own_files).await;
+                    let read = single_entry::read_for_series(&state.db, &row, own_files).await;
+                    // Only for the entry the grab was made for, and never
+                    // beside files auto-expand gave to another series.
+                    let single = match read {
+                        Some(read)
+                            if target_series_id == grab.series_id && routes_by_file.is_empty() =>
+                        {
+                            let anchors = &anchors_by_series[&row.id];
+                            let read = film::complete(read, &files, &videos, &row, anchors);
+                            film_unclear = !read.decided();
+                            Some(read)
+                        }
+                        read => read,
+                    };
                     facts_by_series.insert(
                         target_series_id,
                         PackSeries {
@@ -2320,12 +2336,54 @@ async fn import_torrent(
                 file.name.clone(),
             ));
         }
-        validate_batch_episode_map_with_anchors(
+        let plan = validate_batch_episode_map_with_anchors(
             &batch_files,
             &tv_series,
             &anchors_by_series,
             &facts_by_series,
-        )?
+        )?;
+        // Filed as the film, an extra replaces the one on disk and, in move
+        // mode, takes the download with the film in it out of the client.
+        if film_unclear
+            && let Some(first) = plan
+                .slots
+                .iter()
+                .find(|(_, slot)| slot.episodes().contains(&1))
+                .map(|(idx, _)| *idx)
+        {
+            let unplaced: Vec<usize> = videos
+                .iter()
+                .copied()
+                .filter(|idx| !plan.specials.contains(idx))
+                .collect();
+            if let Some(bigger) = film::bigger_than_the_first(
+                &files,
+                &unplaced,
+                first,
+                &anchors_by_series[&grab.series_id],
+            ) {
+                if logger::first_in_window(
+                    &format!("import-film-unclear:{}:{}", grab.id, grab.hash),
+                    std::time::Duration::from_secs(6 * 3600),
+                ) {
+                    logger::warn(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Import waiting for '{}': more than one video could be its episode",
+                            grab.torrent_name
+                        ),
+                        &format!(
+                            "'{}' reads as episode 1, but '{}' is bigger. hash={}",
+                            files[first].name, files[bigger].name, grab.hash
+                        ),
+                    )
+                    .await;
+                }
+                return Ok(ImportOutcome::NotReady);
+            }
+        }
+        plan
     } else {
         BatchPlan::default()
     };

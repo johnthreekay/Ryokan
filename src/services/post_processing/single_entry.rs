@@ -60,7 +60,8 @@ pub(crate) struct SingleEntryFiles {
     /// The one wanted file named as the entry. `None` when no file is, or
     /// several are: which one is then not known.
     pub(crate) entry: Option<usize>,
-    /// Numbered files that are not the entry's.
+    /// Numbered files that are not the entry's. The import adds the
+    /// unnumbered ones beside it (`film::complete`).
     pub(crate) others: HashSet<usize>,
 }
 
