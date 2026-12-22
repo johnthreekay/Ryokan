@@ -15,6 +15,7 @@ use regex_lite::Regex;
 
 use super::matching::{is_quoted, name_mark, normalize_title, title_marks};
 use crate::services::post_processing::SPECIALS_FOLDER;
+use crate::services::release_title::{ClaimRule, EpisodeClaim};
 use crate::services::{library_link, media, release_title};
 
 /// Where a file's title hint came from, shown in the preview so a wrong
@@ -719,9 +720,10 @@ fn cut_by_note(name: &str, title: &str) -> Option<(String, String)> {
 }
 
 /// The show's name in a file's own name, of which the parser read `title`.
-fn whole_title(name: &str, stem: &str, title: &str) -> String {
+fn whole_title(name: &str, stem: &str, title: &str, claim: Option<&EpisodeClaim>) -> String {
     let (number, season) = cut_by_note(name, title).unwrap_or_default();
     let named = with_closing_marks(stem, format!("{title} {number}").trim_end());
+    let named = with_own_number(stem, named, claim);
     format!("{named} {season}").trim_end().to_string()
 }
 
@@ -730,6 +732,29 @@ fn whole_title(name: &str, stem: &str, title: &str) -> String {
 fn is_title(head: &str, title: &str) -> bool {
     let (head, _) = split_season_marker(&clean_folder_name(head));
     show_name(&head) == show_name(title)
+}
+
+/// `title` with the number `name` glues to it (`Marginal#4 - Kiss - 05`), at
+/// which the release-title reading ends a title. Only where `claim` found the
+/// episode elsewhere, since `Show#5` is episode 5. So is a padded `#05`.
+fn with_own_number(name: &str, title: String, claim: Option<&EpisodeClaim>) -> String {
+    if claim.is_none_or(|c| c.rule == ClaimRule::EpisodeWord) {
+        return title;
+    }
+    let name = name.replace('_', " ");
+    let numbered = format!("{}#", title.trim_end_matches('#'));
+    let own = name.match_indices(&numbered).find_map(|(at, _)| {
+        let after = &name[at + numbered.len()..];
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let (number, rest) = after.split_at(digits);
+        let whole = !name[..at].ends_with(char::is_alphanumeric)
+            && rest.chars().next().is_none_or(char::is_whitespace);
+        (whole && !number.is_empty() && !number.starts_with('0')).then_some(number)
+    });
+    match own {
+        Some(number) => format!("{numbered}{number}"),
+        None => title,
+    }
 }
 
 /// The year `name` puts right after `title` (`Hunter x Hunter (2011) - 01`,
@@ -815,7 +840,7 @@ pub fn parse_file_under(root: &Path, rel_path: &Path) -> ParsedFile {
     let names_a_show = !parsed.names_only_an_extra();
     let own_title = parsed
         .series_title
-        .map(|s| whole_title(&file_name, &stem, s.trim()));
+        .map(|s| whole_title(&file_name, &stem, s.trim(), parsed.episodes.as_ref()));
     let mut season_words = own_title
         .clone()
         .filter(|s| release_title::is_season_words(s));
@@ -956,6 +981,37 @@ mod tests {
             ("Show - 05 ★.mkv", "Show"),
         ] {
             assert_eq!(p(name).title.as_deref(), Some(title), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_number_glued_to_the_title_is_the_shows_when_the_episode_has_its_own() {
+        for (name, title, episode) in [
+            (
+                "Marginal#4 - Kiss kara Tsukuru Big Bang - 04 [BD 1080p].mkv",
+                "Marginal#4",
+                4,
+            ),
+            (
+                "[HorribleSubs] Marginal#4 - Kiss kara Tsukuru Big Bang - 05 [1080p].mkv",
+                "Marginal#4",
+                5,
+            ),
+            (
+                "[G]_Marginal#4_-_Kiss_kara_Tsukuru_Big_Bang_-_05.mkv",
+                "Marginal#4",
+                5,
+            ),
+            ("Marginal#4 (2017) - S01E05.mkv", "Marginal#4", 5),
+            // The episode.
+            ("Show#5 [1080p].mkv", "Show", 5),
+            ("Show#05 - S01E05.mkv", "Show", 5),
+            ("Show #5 [1080p].mkv", "Show", 5),
+        ] {
+            let parsed = p(name);
+            assert_eq!(parsed.title.as_deref(), Some(title), "{name}");
+            assert_eq!(parsed.season.unwrap_or(1), 1, "{name}");
+            assert_eq!(parsed.episode, Some(episode), "{name}");
         }
     }
 

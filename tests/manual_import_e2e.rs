@@ -1344,6 +1344,35 @@ const MEDIA: &[Media] = &[
         None,
     ),
     (213359, "Yami Shibai 17", "", "TV_SHORT", 13, 2026, None),
+    (
+        1912,
+        "Marginal Prince: Gekkeiju no Ouji-tachi",
+        "Marginal Prince",
+        "TV",
+        13,
+        2006,
+        None,
+    ),
+    (156854, "THE MARGINAL SERVICE", "", "TV", 12, 2023, None),
+    (3661, "Joker: Marginal City", "", "OVA", 1, 1992, None),
+    (
+        21645,
+        "MARGINAL#4: KISS kara Tsukuru Big Bang",
+        "MARGINAL #4 the Animation",
+        "TV",
+        12,
+        2017,
+        None,
+    ),
+    (
+        18729,
+        "Marginal Prince: Gekkeiju no Ouji-tachi - TOKYO Merry-Go-Round",
+        "Marginal Prince: Tokyo Merry-Go-Round",
+        "SPECIAL",
+        1,
+        2007,
+        None,
+    ),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -1441,6 +1470,8 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("Oshi No Ko Season 2", &[166531]),
     ("Oshi No Ko Season 3", &[182587]),
     ("Oshi No Ko Final Season", &[209827]),
+    ("Marginal", &[1912, 156854, 3661, 21645, 18729]),
+    ("Marginal#4", &[1912, 156854, 3661, 21645, 18729]),
     // A season alone finds whichever show lists one first.
     ("Season 2", &[108632]),
     ("Final Season", &[108632]),
@@ -4145,5 +4176,20 @@ async fn the_folder_shows_are_kept_in_is_not_the_show() {
     ])
     .await;
     assert_eq!(got, [(145728, Some(5), false), (145728, Some(6), false)]);
+    stop_franchises().await;
+}
+
+/// The show's name ends in a number behind a `#`. Without it the search's
+/// first answer is another show, which starts with the same word.
+#[tokio::test]
+async fn a_show_with_a_number_sign_in_its_name_is_matched_by_all_of_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let from_a_disc = "Marginal#4/Marginal#4 - Kiss kara Tsukuru Big Bang - 04 [BD 1080p].mkv";
+    let from_tv =
+        "Marginal#4/[HorribleSubs] Marginal#4 - Kiss kara Tsukuru Big Bang - 05 [1080p].mkv";
+    assert_proposed(&[(from_a_disc, 21645, 4), (from_tv, 21645, 5)]).await;
+    assert_eq!(unticked(&[from_a_disc, from_tv]).await, 0);
     stop_franchises().await;
 }
