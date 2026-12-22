@@ -1,10 +1,13 @@
 //! `list_scoped`: the category query, decoding, state mapping.
 
+use std::sync::Arc;
+
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
 use super::fixture::{new_fixture, new_with_category};
 use crate::services::download_client::{DownloadClient, DownloadItemState};
+use crate::services::post_processing::client_cleanup::DownloadDeleter;
 
 fn seeded_torrents() -> serde_json::Value {
     serde_json::json!([
@@ -156,4 +159,84 @@ async fn seeding_done_reads_the_effective_share_limits() {
     assert!(done("done"));
     assert!(!done("seeding"));
     assert!(!done("paused"));
+}
+
+#[tokio::test]
+async fn a_torrent_moved_to_a_subcategory_is_not_listed_as_ours() {
+    // qBittorrent 5.3 answers `?category=ryokan-test` with the category's
+    // subcategories too (`ryokan-test/keep`), measured on 5.3.0. A
+    // download the user filed there to keep seeding is no longer
+    // Ryokan's, as one moved to any other category is.
+    let (server, client) = new_with_category("ryokan-test").await;
+    let mut torrents = seeded_torrents();
+    torrents[1]["category"] = serde_json::json!("ryokan-test/keep");
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", "ryokan-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(torrents))
+        .mount(&server)
+        .await;
+    let items = client.list_scoped().await.expect("list_scoped");
+    let hashes: Vec<&str> = items.iter().map(|i| i.hash.as_str()).collect();
+    assert_eq!(
+        hashes,
+        ["a1"],
+        "the subcategory's torrent b2 was listed as Ryokan's"
+    );
+}
+
+/// What deletes a grab's download (an episode delete, an upgrade, a
+/// series removal) leaves that one in qBittorrent.
+#[tokio::test]
+async fn a_torrent_moved_to_a_subcategory_is_not_deleted() {
+    const KEPT: &str = "c519d1a400000000000000000000000000000000";
+    const OURS: &str = "70d3db2300000000000000000000000000000000";
+    let (server, client) = new_with_category("ryokan-test").await;
+    let mut torrents = seeded_torrents();
+    torrents[0]["hash"] = serde_json::json!(OURS);
+    torrents[1]["hash"] = serde_json::json!(KEPT);
+    torrents[1]["category"] = serde_json::json!("ryokan-test/keep");
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(torrents))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let client: Arc<dyn DownloadClient> = Arc::new(client);
+    let db = crate::test_support::in_memory_pool().await;
+    let mut deleter = DownloadDeleter::default();
+    for (hash, deleted) in [(KEPT, false), (OURS, true)] {
+        let answer = deleter.delete(&db, 1, hash, (1, &client)).await;
+        assert_eq!(answer, Ok(deleted), "{hash}");
+    }
+    let sent = server.received_requests().await.unwrap();
+    let deletes: Vec<_> = sent
+        .iter()
+        .filter(|r| r.url.path() == "/api/v2/torrents/delete")
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].contains(OURS), "{deletes:?}");
+}
+
+/// Ryokan's own category may be a subcategory itself, and with none set
+/// every torrent is listed.
+#[tokio::test]
+async fn a_subcategory_of_another_category_is_listed() {
+    for category in ["media/anime", ""] {
+        let (server, client) = new_with_category(category).await;
+        let mut torrents = seeded_torrents();
+        torrents[0]["category"] = serde_json::json!("media/anime");
+        torrents[1]["category"] = serde_json::json!("media/anime");
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(torrents))
+            .mount(&server)
+            .await;
+        assert_eq!(client.list_scoped().await.unwrap().len(), 2, "{category:?}");
+    }
 }

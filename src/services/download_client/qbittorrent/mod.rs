@@ -742,7 +742,16 @@ impl QbitClient {
             .await
             .map_err(|e| format!("failed to parse torrents: {}", e))?;
 
-        Ok(raw.into_iter().map(to_download_item).collect())
+        // qBittorrent answers a category with its subcategories too. A
+        // torrent the user filed in one (`anime/keep`) left Ryokan's
+        // category like any other move, and what is listed here Ryokan
+        // also removes, files included.
+        let subcategories = format!("{}/", self.category);
+        Ok(raw
+            .into_iter()
+            .filter(|t| self.category.is_empty() || !t.category.starts_with(&subcategories))
+            .map(to_download_item)
+            .collect())
     }
 }
 
