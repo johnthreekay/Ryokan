@@ -560,22 +560,10 @@ async fn add_for_preview(
 
     // The client is fixed here and stamped on the row: confirm and
     // cancel must reach the client holding the paused torrent.
-    let resolved = if form.indexer_id.is_some() {
-        state.client_for_indexer_with_id(form.indexer_id).await
-    } else {
-        let cfg = crate::models::config::get_config(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        state
-            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
-            .await
-    };
-    let (client, dispatch_client_id) = resolved.ok_or((
-        StatusCode::BAD_REQUEST,
-        "Download client not configured".to_string(),
-    ))?;
+    let (client, dispatch_client_id) = state
+        .client_for_pick(form.indexer_id)
+        .await
+        .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
     let client_kind = client.sonarr_impl_name().to_string();
     let metadata_json = form.release_metadata.to_string();
 

@@ -53,7 +53,7 @@
                     </td>
                     <td>
                         {% if let Some(pin) = feed.download_client_id %}
-                        {% for dc in download_clients %}{% if dc.id == *pin %}{{ dc.name }}{% endif %}{% endfor %}
+                        {% for dc in download_clients %}{% if dc.id == *pin %}{{ dc.name }}{% if !dc.enabled %} (turned off){% endif %}{% endif %}{% endfor %}
                         {% else %}
                         <span class="form-hint">(default)</span>
                         {% endif %}

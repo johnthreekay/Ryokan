@@ -369,24 +369,21 @@ pub async fn webhook_autobrr(
         state.client_for_indexer_with_id(indexer_id).await
     };
     let (client, dispatch_client_id) = match resolved {
-        Some(t) => t,
+        Ok(route) => route,
         // Unmatched, hashless and no torrent client: most likely a Usenet
         // push on a Usenet-only install, which a 503 would retry forever.
-        None if unmatched && info_hash_lc.is_empty() && !magnet => {
+        Err(_) if unmatched && info_hash_lc.is_empty() && !magnet => {
             return skip_not_a_torrent(&state, &safe_indexer, &safe_release).await;
         }
-        None => {
+        Err(why) => {
             logger::error(
                 &state.db,
                 LogCategory::Grab,
-                "autobrr: no download client configured — cannot dispatch push",
+                &format!("autobrr: cannot dispatch push: {why}"),
                 &safe_release,
             )
             .await;
-            return err_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no download client configured",
-            );
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, &why);
         }
     };
     // No hash in the push or the magnet: read it from the .torrent, so

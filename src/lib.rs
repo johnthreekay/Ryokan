@@ -79,6 +79,13 @@ impl DownloadClientPool {
     }
 }
 
+/// Where a new download goes, with the client's id, or why it can't be sent:
+/// text for the person who asked, or for the log.
+pub type ClientRoute = Result<(Arc<dyn DownloadClient>, i64), String>;
+
+/// The reason in a [`ClientRoute`] when no client of the protocol is set up.
+pub const NO_DOWNLOAD_CLIENT: &str = "Download client not configured";
+
 /// Same swap-on-write shape as [`IndexerCache`]: the read lock is released
 /// before any HTTP call.
 pub type DownloadClientsCache = Arc<RwLock<Arc<DownloadClientPool>>>;
@@ -171,70 +178,79 @@ pub struct DcStatusEntry {
 pub const DC_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl AppState {
-    /// The client for a grab from `indexer_id`: the indexer's pin, else the
-    /// default of its protocol. A pin naming a deleted client falls through
-    /// to the default. Reads the [`IndexerCache`] snapshot, not the database.
-    pub async fn client_for_indexer(
-        &self,
-        indexer_id: Option<i64>,
-    ) -> Option<Arc<dyn DownloadClient>> {
-        self.client_for_indexer_with_id(indexer_id)
-            .await
-            .map(|(c, _)| c)
-    }
-
-    /// [`Self::client_for_indexer`] plus the resolved id, for stamping
-    /// `grabbed_torrents.download_client_id`.
+    /// The client for a new download from `source` (an indexer's or a feed's
+    /// name, or "Nyaa"): its pin, else the default of its protocol, which is
+    /// torrent where it can't be told.
     ///
-    /// With no indexer, or one whose protocol can't be told (unknown kind,
-    /// not in the cache), this falls back to the torrent default.
-    pub async fn client_for_indexer_with_id(
+    /// A pin is a choice, so one that can't be followed is an error and
+    /// never the default: a client that is turned off is still the one the
+    /// user picked. Only a pin whose client was deleted falls through. The refusal
+    /// goes to the log too, once every six hours: automatic grabs repeat it
+    /// on every pass and show it to nobody.
+    pub async fn client_for_source(
         &self,
-        indexer_id: Option<i64>,
-    ) -> Option<(Arc<dyn DownloadClient>, i64)> {
+        source: &str,
+        pin: Option<i64>,
+        protocol: Option<&str>,
+    ) -> ClientRoute {
         let pool = self.download_clients.read().await.clone();
-        let mut protocol: &str = "torrent";
-        if let Some(id) = indexer_id {
-            let indexers = self.indexers.read().await.clone();
-            if let Some(idx) = indexers.iter().find(|i| i.id() == id) {
-                if let Some(pinned) = idx.download_client_id()
-                    && let Some(client) = pool.clients.get(&pinned)
-                {
-                    return Some((client.clone(), pinned));
+        if let Some(pin) = pin {
+            let refusal = match pool.clients.get(&pin) {
+                Some(client) => return Ok((client.clone(), pin)),
+                None => self.client_name(pin).await.map(|name| {
+                    format!(
+                        "Download client turned off: releases from {source} go only to {name}. \
+                         Turn it on, or choose another client for {source} in Settings."
+                    )
+                }),
+            };
+            if let Some(refusal) = refusal {
+                if services::logger::first_in_window(
+                    &format!("pin-refused:{source}:{pin}"),
+                    std::time::Duration::from_secs(6 * 60 * 60),
+                ) {
+                    services::logger::warn(
+                        &self.db,
+                        models::log::LogCategory::DownloadClient,
+                        &refusal,
+                        "",
+                    )
+                    .await;
                 }
-                if let Some(p) =
-                    crate::services::download_client::protocol_for_indexer_kind(idx.kind())
-                {
-                    protocol = p;
-                }
+                return Err(refusal);
             }
         }
-        let default_id = pool.default_for_protocol(protocol)?;
-        let client = pool.clients.get(&default_id)?.clone();
-        Some((client, default_id))
+        pool.default_for_protocol(protocol.unwrap_or("torrent"))
+            .and_then(|id| Some((pool.clients.get(&id)?.clone(), id)))
+            .ok_or_else(|| NO_DOWNLOAD_CLIENT.to_string())
     }
 
-    /// The client for a built-in Nyaa grab: `nyaa_pin`
-    /// (`config.nyaa_download_client_id`), else the torrent default.
-    pub async fn client_for_nyaa(&self, nyaa_pin: Option<i64>) -> Option<Arc<dyn DownloadClient>> {
-        self.client_for_nyaa_with_id(nyaa_pin).await.map(|(c, _)| c)
-    }
-
-    /// [`Self::client_for_nyaa`] plus the resolved id. Never the usenet
-    /// default: Nyaa items are magnets or `.torrent` URLs.
-    pub async fn client_for_nyaa_with_id(
-        &self,
-        nyaa_pin: Option<i64>,
-    ) -> Option<(Arc<dyn DownloadClient>, i64)> {
-        let pool = self.download_clients.read().await.clone();
-        if let Some(pinned) = nyaa_pin
-            && let Some(client) = pool.clients.get(&pinned)
-        {
-            return Some((client.clone(), pinned));
+    /// [`Self::client_for_source`] for a grab from `indexer_id`, with the id
+    /// to stamp on `grabbed_torrents.download_client_id`. Reads the
+    /// [`IndexerCache`] snapshot, not the database.
+    ///
+    /// No indexer, or one that is not in the cache, is the torrent default.
+    pub async fn client_for_indexer_with_id(&self, indexer_id: Option<i64>) -> ClientRoute {
+        let indexers = self.indexers.read().await.clone();
+        match indexers.iter().find(|i| Some(i.id()) == indexer_id) {
+            Some(indexer) => {
+                self.client_for_source(
+                    indexer.name(),
+                    indexer.download_client_id(),
+                    services::download_client::protocol_for_indexer_kind(indexer.kind()),
+                )
+                .await
+            }
+            None => self.client_for_source("", None, None).await,
         }
-        let default_id = pool.default_torrent_id?;
-        let client = pool.clients.get(&default_id)?.clone();
-        Some((client, default_id))
+    }
+
+    /// [`Self::client_for_source`] for a built-in Nyaa grab. `nyaa_pin` is
+    /// `config.nyaa_download_client_id`. Never the usenet default: Nyaa
+    /// items are magnets or `.torrent` URLs.
+    pub async fn client_for_nyaa_with_id(&self, nyaa_pin: Option<i64>) -> ClientRoute {
+        self.client_for_source("Nyaa", nyaa_pin, Some("torrent"))
+            .await
     }
 
     /// The client a search result is sent to: its indexer's, or for a
@@ -245,11 +261,25 @@ impl AppState {
         &self,
         indexer_id: Option<i64>,
         nyaa_pin: Option<i64>,
-    ) -> Option<(Arc<dyn DownloadClient>, i64)> {
+    ) -> ClientRoute {
         match indexer_id {
             Some(_) => self.client_for_indexer_with_id(indexer_id).await,
             None => self.client_for_nyaa_with_id(nyaa_pin).await,
         }
+    }
+
+    /// [`Self::client_for_release_with_id`] for a release a person picked,
+    /// with the Nyaa card's pin read here.
+    pub async fn client_for_pick(&self, indexer_id: Option<i64>) -> ClientRoute {
+        let nyaa_pin = match indexer_id {
+            Some(_) => None,
+            None => models::config::get_config(&self.db)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|cfg| cfg.nyaa_download_client_id),
+        };
+        self.client_for_release_with_id(indexer_id, nyaa_pin).await
     }
 
     /// The torrent default, for paths with no indexer or Nyaa pin.
@@ -552,6 +582,32 @@ mod resolve_grab_client_tests {
         assert_eq!(several.could_hold(HASH), [6, 1, 9], "the default first");
         assert!(several.could_hold("SABnzbd_nzo_abcdef12").is_empty());
         assert_eq!(pool.could_hold("some other id"), [1, 2]);
+    }
+
+    /// A source's client is a choice. Turned off, it is not swapped for the
+    /// default. Deleted, it is.
+    #[tokio::test]
+    async fn a_pin_to_a_turned_off_client_is_refused_and_a_deleted_one_falls_through() {
+        let state = state_with_clients_turned_off().await;
+
+        let why = state.client_for_nyaa_with_id(Some(3)).await.err().unwrap();
+        assert_eq!(
+            why,
+            "Download client turned off: releases from Nyaa go only to Seedbox. Turn it on, or \
+             choose another client for Nyaa in Settings."
+        );
+        let logged: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE level = 'warn' AND message = ?")
+                .bind(&why)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(logged, 1, "an automatic path shows it to nobody else");
+
+        let (_, id) = state.client_for_nyaa_with_id(Some(999)).await.unwrap();
+        assert_eq!(id, 1, "a deleted client's pin is no choice any more");
+        let (_, id) = state.client_for_nyaa_with_id(None).await.unwrap();
+        assert_eq!(id, 1);
     }
 
     /// A stamp naming a deleted client falls back to the hash heuristic.

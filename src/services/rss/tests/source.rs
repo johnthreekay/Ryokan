@@ -123,7 +123,7 @@ fn source_dedup_key_distinguishes_indexer_from_userfeed_at_same_id() {
 }
 
 #[tokio::test]
-async fn resolve_dispatch_for_item_returns_some_when_pool_has_default_client() {
+async fn resolve_dispatch_for_item_finds_the_default_client() {
     // With no Nyaa pin, the torrent default.
     use crate::models::config::Config;
     use crate::services::download_client::DownloadClient;
@@ -152,8 +152,8 @@ async fn resolve_dispatch_for_item_returns_some_when_pool_has_default_client() {
     let pins: HashMap<i64, Option<i64>> = HashMap::new();
     let result = resolve_dispatch_for_item(&state, &cfg, &item, &pins).await;
     assert!(
-        result.is_some(),
-        "Nyaa item with default torrent client must resolve to Some(...)"
+        result.is_ok(),
+        "Nyaa item with default torrent client must resolve"
     );
 }
 

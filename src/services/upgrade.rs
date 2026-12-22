@@ -55,25 +55,42 @@ pub(crate) fn client_unreachable(err: &str) -> bool {
 const CLIENT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The clients an automatic grab can go to: the Nyaa card's when Nyaa is
-/// searched, and each indexer's. Empty means nothing a search finds could
-/// be sent anywhere. (Asking for a torrent default instead would refuse
-/// every search of a SABnzbd-only setup.)
-pub(crate) async fn grab_routes(state: &AppState, cfg: &config::Config) -> HashSet<i64> {
+/// searched, and each indexer's. `Err` when nothing a search finds could
+/// be sent anywhere, with the reason. (Asking for a torrent default instead
+/// would refuse every search of a SABnzbd-only setup.)
+pub(crate) async fn grab_routes(
+    state: &AppState,
+    cfg: &config::Config,
+) -> Result<HashSet<i64>, String> {
     let indexer_ids: Vec<i64> = state.indexers.read().await.iter().map(|i| i.id()).collect();
-    let mut routes: HashSet<i64> = HashSet::new();
-    if cfg.nyaa_enabled
-        && let Some((_, id)) = state
-            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
-            .await
-    {
-        routes.insert(id);
+    let mut answers = Vec::new();
+    if cfg.nyaa_enabled {
+        answers.push(
+            state
+                .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
+                .await,
+        );
     }
     for indexer_id in indexer_ids {
-        if let Some((_, id)) = state.client_for_indexer_with_id(Some(indexer_id)).await {
-            routes.insert(id);
+        answers.push(state.client_for_indexer_with_id(Some(indexer_id)).await);
+    }
+    let mut routes: HashSet<i64> = HashSet::new();
+    let mut why = crate::NO_DOWNLOAD_CLIENT.to_string();
+    for answer in answers {
+        match answer {
+            Ok((_, id)) => {
+                routes.insert(id);
+            }
+            // A source whose own client is off says more than one with no
+            // client at all.
+            Err(reason) if why == crate::NO_DOWNLOAD_CLIENT => why = reason,
+            Err(_) => {}
         }
     }
-    routes
+    if routes.is_empty() {
+        return Err(why);
+    }
+    Ok(routes)
 }
 
 /// Ask each client in `routes` once (`DownloadClient::test`), in parallel
@@ -488,16 +505,18 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
 
     // The client is resolved per result in the loop. Bail here only when
     // there is none at all.
-    let routes = grab_routes(state, &cfg).await;
-    if routes.is_empty() {
-        return Ok(UpgradeSummary {
-            series_checked: 0,
-            episodes_checked: 0,
-            upgrades_grabbed: 0,
-            detail: "Download client not configured; skipping upgrade search".to_string(),
-            status: "ok",
-        });
-    }
+    let routes = match grab_routes(state, &cfg).await {
+        Ok(routes) => routes,
+        Err(why) => {
+            return Ok(UpgradeSummary {
+                series_checked: 0,
+                episodes_checked: 0,
+                upgrades_grabbed: 0,
+                detail: format!("Skipping upgrade search: {why}"),
+                status: "ok",
+            });
+        }
+    };
 
     let mut total_series_checked: usize = 0;
     let mut total_episodes_checked: usize = 0;
@@ -881,18 +900,21 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 // The client per result, so indexer pins and the Nyaa card's
                 // client all hold in one sweep. A release with no client to
                 // go to is passed over for the next.
-                let Some((client, dispatch_client_id)) = state
+                let route = state
                     .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
-                    .await
-                else {
-                    logger::debug(
-                        &state.db,
-                        LogCategory::DownloadClient,
-                        &format!("Upgrade: no download client for {}", result.title),
-                        "no client is set up for this release's source",
-                    )
                     .await;
-                    continue;
+                let (client, dispatch_client_id) = match route {
+                    Ok(route) => route,
+                    Err(why) => {
+                        logger::debug(
+                            &state.db,
+                            LogCategory::DownloadClient,
+                            &format!("Upgrade: no download client for {}", result.title),
+                            &why,
+                        )
+                        .await;
+                        continue;
+                    }
                 };
                 let ep_nums =
                     grab_episode_list(&result.title, &grab_series, grab_for, result.is_batch);
@@ -2444,7 +2466,7 @@ mod tests {
             default_usenet_id: None,
         });
         // Nyaa's client alone: none answers.
-        let routes = grab_routes(&state, &nyaa(true)).await;
+        let routes = grab_routes(&state, &nyaa(true)).await.unwrap();
         assert_eq!(routes, HashSet::from([1]));
         assert!(no_route_reachable(
             &routes,
@@ -2452,13 +2474,13 @@ mod tests {
         ));
 
         add_reachable_indexer_route(&state).await;
-        let routes = grab_routes(&state, &nyaa(true)).await;
+        let routes = grab_routes(&state, &nyaa(true)).await.unwrap();
         assert_eq!(routes, HashSet::from([1, 2]));
         let down = unreachable_routes(&state, &routes).await;
         assert_eq!(down.keys().copied().collect::<Vec<_>>(), [1]);
         assert!(!no_route_reachable(&routes, &down));
         // Nyaa off: the indexer's client is the only route.
-        let routes = grab_routes(&state, &nyaa(false)).await;
+        let routes = grab_routes(&state, &nyaa(false)).await.unwrap();
         assert_eq!(routes, HashSet::from([2]));
         assert!(!no_route_reachable(
             &routes,

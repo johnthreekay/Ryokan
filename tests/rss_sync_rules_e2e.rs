@@ -1057,6 +1057,53 @@ async fn a_usenet_only_setup_grabs_through_rss() {
 }
 
 #[tokio::test]
+async fn a_feed_set_to_a_turned_off_client_grabs_nothing_until_it_is_back() {
+    // The item is not sent to the default instead, and it is not written
+    // off: the first sync after the client is back takes it.
+    let rig = Rig::new().await;
+    rig.series(9243, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    for sql in [
+        "INSERT INTO download_clients (id, name, kind, url, enabled) \
+         VALUES (4, 'Seedbox', 'qbittorrent', 'http://seedbox.example', 0)",
+        "UPDATE direct_rss_feeds SET download_client_id = 4",
+    ] {
+        sqlx::query(sql).execute(&rig.db).await.unwrap();
+    }
+    rig.serve(&[item(
+        "[BHT] Yoru no Kurage wa Oyogenai - 09 (1080p)",
+        &hash(0x49),
+    )])
+    .await;
+
+    let summary = rig.sync().await;
+    let decisions = format!("{:#?}", rig.decisions().await);
+    assert!(rig.client.added().is_empty(), "{summary:?}\n{decisions}");
+    assert!(
+        decisions.contains("go only to Seedbox. Turn it on"),
+        "{decisions}"
+    );
+
+    sqlx::query("UPDATE download_clients SET enabled = 1")
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    let seedbox = RecordingClient::new("torrent");
+    *rig.state.download_clients.write().await = Arc::new(ryokan::DownloadClientPool {
+        clients: [
+            (1, rig.client.clone() as Arc<dyn DownloadClient>),
+            (4, seedbox.clone() as Arc<dyn DownloadClient>),
+        ]
+        .into(),
+        default_torrent_id: Some(1),
+        default_usenet_id: None,
+    });
+    let summary = rig.sync().await;
+    assert_eq!(seedbox.added().len(), 1, "{summary:?}");
+    assert!(rig.client.added().is_empty());
+}
+
+#[tokio::test]
 async fn an_nzb_from_an_unpinned_feed_goes_to_the_usenet_client() {
     // An NZB sent to qBittorrent is answered Ok and adds nothing, and
     // the item would be tombstoned as grabbed.

@@ -78,7 +78,7 @@
                         {% if let Some(pin) = config.nyaa_download_client_id %}
                         <div class="dc-card-meta-row">
                             <dt>Client</dt>
-                            <dd>{% for dc in download_clients %}{% if dc.id == *pin %}{{ dc.name }}{% endif %}{% endfor %}</dd>
+                            <dd>{% for dc in download_clients %}{% if dc.id == *pin %}{{ dc.name }}{% if !dc.enabled %} (turned off){% endif %}{% endif %}{% endfor %}</dd>
                         </div>
                         {% endif %}
                         {% if !config.default_restrict_to_uploader.is_empty() %}
@@ -144,7 +144,7 @@
                         {% if let Some(pin) = idx.download_client_id %}
                         <div class="dc-card-meta-row">
                             <dt>Client</dt>
-                            <dd>{% for dc in download_clients %}{% if dc.id == *pin %}{{ dc.name }}{% endif %}{% endfor %}</dd>
+                            <dd>{% for dc in download_clients %}{% if dc.id == *pin %}{{ dc.name }}{% if !dc.enabled %} (turned off){% endif %}{% endif %}{% endfor %}</dd>
                         </div>
                         {% endif %}
                     </dl>

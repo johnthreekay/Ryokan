@@ -722,27 +722,11 @@ async fn search_and_send_batch(
 
     // Is there a client any result could be sent to? The client itself is
     // resolved per release below, so an NZB goes to SABnzbd.
-    if crate::services::upgrade::grab_routes(&state, &cfg)
-        .await
-        .is_empty()
-    {
+    if let Err(why) = crate::services::upgrade::grab_routes(&state, &cfg).await {
         if let Some(h) = &progress_handle {
-            let h = h.clone();
-            tokio::spawn(async move {
-                h.emit(
-                    "error",
-                    "error",
-                    "Download client not configured",
-                    None,
-                    true,
-                )
-                .await;
-            });
+            h.emit("error", "error", &why, None, true).await;
         }
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            "Download client not configured".to_string(),
-        ));
+        return Err((axum::http::StatusCode::BAD_REQUEST, why));
     }
 
     match best {
@@ -764,29 +748,16 @@ async fn search_and_send_batch(
         }
         Some(result) => {
             // The indexer's client pin, or the Nyaa card's client.
-            let (qbit, dispatch_client_id) = match state
+            let route = state
                 .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
-                .await
-            {
-                Some(pair) => pair,
-                None => {
+                .await;
+            let (qbit, dispatch_client_id) = match route {
+                Ok(route) => route,
+                Err(why) => {
                     if let Some(h) = &progress_handle {
-                        let h = h.clone();
-                        tokio::spawn(async move {
-                            h.emit(
-                                "error",
-                                "error",
-                                "No download client configured for this indexer",
-                                None,
-                                true,
-                            )
-                            .await;
-                        });
+                        h.emit("error", "error", &why, None, true).await;
                     }
-                    return Err((
-                        axum::http::StatusCode::BAD_REQUEST,
-                        "No download client configured for this indexer".to_string(),
-                    ));
+                    return Err((axum::http::StatusCode::BAD_REQUEST, why));
                 }
             };
             let url = if !result.magnet.is_empty() {

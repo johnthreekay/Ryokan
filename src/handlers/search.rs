@@ -905,30 +905,17 @@ async fn send_release(
             "info_hash must be a 40- or 64-character hex info-hash".to_string(),
         ))?,
     };
-    // The indexer's pin, else (no `indexer_id` means Nyaa) the Nyaa pin,
-    // else the default.
-    let resolved = if form.indexer_id.is_some() {
-        state.client_for_indexer_with_id(form.indexer_id).await
-    } else {
-        let cfg = crate::models::config::get_config(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        state
-            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
-            .await
-    };
-    let (client, dispatch_client_id) = resolved.ok_or((
-        axum::http::StatusCode::BAD_REQUEST,
-        "Download client not configured".to_string(),
-    ))?;
-
     let info_hash = if !form_hash.is_empty() {
         form_hash
     } else {
         crate::services::nyaa::extract_hash(&form.url)
     };
+    // The indexer's pin, else (no `indexer_id` means Nyaa) the Nyaa pin,
+    // else the default.
+    let (client, dispatch_client_id) = state
+        .client_for_pick(form.indexer_id)
+        .await
+        .map_err(|why| (axum::http::StatusCode::BAD_REQUEST, why))?;
     // Not `AheadGrab`, deliberately: the series is only resolved below,
     // which can add one to the library, and that must not happen for a
     // release the client then refuses.

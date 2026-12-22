@@ -447,15 +447,9 @@ async fn run_auto_search_targets_with_upgrades(
     // default, which a SABnzbd-only setup lacks). The client is resolved
     // per release below: one function-wide default client would send
     // NZBs to qBittorrent, which takes the URL but yields no hash.
-    if crate::services::upgrade::grab_routes(state, &cfg)
+    crate::services::upgrade::grab_routes(state, &cfg)
         .await
-        .is_empty()
-    {
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            "Download client not configured".to_string(),
-        ));
-    }
+        .map_err(|why| (axum::http::StatusCode::BAD_REQUEST, why))?;
     // What another path grabs from here on is not grabbed again. A
     // person's search of one episode takes what it finds all the same.
     let automatic = asked == nyaa::Asked::Automatically || upgrades.ryokans_pick;
@@ -739,19 +733,22 @@ async fn run_auto_search_targets_with_upgrades(
             // Per-release routing: the indexer's client pin, or the Nyaa
             // card's client. A release with no client to go to is passed
             // over. The id is stamped on the grab row for later deletes.
-            let Some((qbit, dispatch_client_id)) = state
+            let route = state
                 .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
-                .await
-            else {
-                logger::debug(
-                    &state.db,
-                    LogCategory::AutoSearch,
-                    &format!("{}: no download client for this release's source", label),
-                    &result.title,
-                )
                 .await;
-                passed_over.get_or_insert("no download client for its source".to_string());
-                continue;
+            let (qbit, dispatch_client_id) = match route {
+                Ok(route) => route,
+                Err(why) => {
+                    logger::debug(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        &format!("{label}: passed over a release: {why}"),
+                        &result.title,
+                    )
+                    .await;
+                    passed_over.get_or_insert(why);
+                    continue;
+                }
             };
             let incoming_classification = crate::services::source::classify_release(
                 &state.db,

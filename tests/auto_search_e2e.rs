@@ -6535,6 +6535,93 @@ async fn an_automatic_nyaa_grab_goes_to_the_nyaa_cards_client() {
     unset_nyaa_base();
 }
 
+/// The Nyaa card names client 2, which is turned off. Nothing goes to the
+/// default instead: the client was picked for these releases, and the one in
+/// its place can be the wrong machine. The answer says why.
+#[tokio::test]
+async fn a_grab_waits_while_the_nyaa_cards_client_is_turned_off() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Grp] Pin Off - 03 (1080p) [WEB].mkv", 0x8063),
+        ("[Grp] Pin Off (01-12) [BD 1080p]", 0x8064),
+    ])
+    .await;
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, 9812, "Pin Off").await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO download_clients (id, name, kind, url, enabled, is_default) VALUES \
+         (1, 'Main', 'qbittorrent', 'http://main', 1, 1), \
+         (2, 'Seedbox', 'qbittorrent', 'http://seedbox', 0, 0)",
+        "UPDATE config SET nyaa_download_client_id = 2 WHERE id = 1",
+    ] {
+        sqlx::query(sql).execute(&state.db).await.unwrap();
+    }
+    let main = RoutedClient::new("torrent", None);
+    install_clients(&state, &[(1, main.clone())], Some(1), None).await;
+    let refused = "Download client turned off: releases from Nyaa go only to Seedbox.";
+    let episode = || {
+        auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((series_id, 3)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+    };
+    let batch = || {
+        ryokan::handlers::library::search::search_batch_releases(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(series_id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+    };
+
+    // Nyaa is the only source, so neither search starts.
+    let (_, why) = episode().await.map(|_| ()).unwrap_err();
+    assert!(why.starts_with(refused), "{why}");
+    let (_, why) = batch().await.map(|_| ()).unwrap_err();
+    assert!(why.starts_with(refused), "{why}");
+
+    // With an indexer that has a client, the search runs and Nyaa's release
+    // is passed over.
+    ryokan::models::indexers::insert(
+        &state.db,
+        ryokan::models::indexers::IndexerForm {
+            name: "Tracker",
+            kind: ryokan::models::indexers::KIND_TORZNAB,
+            url: "http://127.0.0.1:9/api",
+            api_key: "key",
+            priority: 25,
+            enabled: true,
+            is_private_tracker: false,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: false,
+            categories: "",
+        },
+    )
+    .await
+    .unwrap();
+    ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
+    let axum::response::Json(report) = episode().await.expect("the search runs");
+    let report = serde_json::to_string(&report).unwrap();
+    assert!(report.contains(refused), "{report}");
+    let (_, why) = batch().await.map(|_| ()).unwrap_err();
+    assert!(why.starts_with(refused), "{why}");
+
+    assert_eq!(main.adds(), Vec::<String>::new());
+    let grabs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(grabs, 0);
+    unset_nyaa_base();
+}
+
 /// A newznab answer holding one NZB.
 fn newznab_feed(title: &str) -> String {
     format!(

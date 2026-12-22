@@ -131,6 +131,8 @@ With more than one client, Ryokan chooses in this order:
 
 The download keeps the client it was sent to, so changing a default later doesn't affect downloads already running.
 
+If the client set on an indexer, a feed or the Nyaa card is turned off, Ryokan grabs nothing from that source until you turn the client back on or choose another one. It doesn't use the default client instead. Settings → Indexers marks such a client **(turned off)**, and System → Logs says which source is waiting.
+
 ## Troubleshooting
 
 ### Test fails

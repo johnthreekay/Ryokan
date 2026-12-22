@@ -137,22 +137,10 @@ async fn send_batch(
         ));
     }
 
-    let resolved_client = if indexer_id.is_some() {
-        state.client_for_indexer_with_id(indexer_id).await
-    } else {
-        let cfg = crate::models::config::get_config(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        state
-            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
-            .await
-    };
-    let (qbit, dispatch_client_id) = resolved_client.ok_or((
-        axum::http::StatusCode::BAD_REQUEST,
-        "Download client not configured".to_string(),
-    ))?;
+    let (qbit, dispatch_client_id) = state
+        .client_for_pick(indexer_id)
+        .await
+        .map_err(|why| (axum::http::StatusCode::BAD_REQUEST, why))?;
 
     // Narrow a megapack to the target when it has its own subtitle or part
     // number. A franchise root (JoJo S1) has none and falls through to
@@ -440,22 +428,10 @@ async fn send_episode(
         ));
     }
 
-    let resolved_client = if indexer_id.is_some() {
-        state.client_for_indexer_with_id(indexer_id).await
-    } else {
-        let cfg = crate::models::config::get_config(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        state
-            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
-            .await
-    };
-    let (qbit, dispatch_client_id) = resolved_client.ok_or((
-        axum::http::StatusCode::BAD_REQUEST,
-        "Download client not configured".to_string(),
-    ))?;
+    let (qbit, dispatch_client_id) = state
+        .client_for_pick(indexer_id)
+        .await
+        .map_err(|why| (axum::http::StatusCode::BAD_REQUEST, why))?;
 
     // A multi-part entry ("Kizumonogatari II") or a subtitled season
     // ("Stardust Crusaders") takes only its files from a megapack. A

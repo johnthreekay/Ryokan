@@ -35,18 +35,15 @@ fn source_dedup_key(s: &RssSource) -> (&'static str, Option<i64>) {
 
 /// The client an item is sent to, by its source's pin
 /// (`config.nyaa_download_client_id`, `indexers.download_client_id`,
-/// `direct_rss_feeds.download_client_id`), else a default. `None` rejects
-/// this item only. `direct_feed_pins` is loaded once per sync so the grab
-/// loop does no query per item.
+/// `direct_rss_feeds.download_client_id`), else a default. An `Err` rejects this item only, with that reason.
+/// `direct_feed_pins` is loaded once per sync so the grab loop does no
+/// query per item.
 async fn resolve_dispatch_for_item(
     state: &AppState,
     cfg: &config::Config,
     item: &RssItem,
     direct_feed_pins: &std::collections::HashMap<i64, Option<i64>>,
-) -> Option<(
-    std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
-    i64,
-)> {
+) -> crate::ClientRoute {
     match &item.source {
         RssSource::Nyaa => {
             state
@@ -54,19 +51,16 @@ async fn resolve_dispatch_for_item(
                 .await
         }
         RssSource::Indexer { id, .. } => state.client_for_indexer_with_id(Some(*id)).await,
-        RssSource::UserFeed { id, .. } => {
-            let pin = direct_feed_pins.get(id).copied().unwrap_or(None);
-            let pool = state.download_clients.read().await.clone();
-            if let Some(pinned) = pin
-                && let Some(client) = pool.clients.get(&pinned)
-            {
-                return Some((client.clone(), pinned));
-            }
-            // No pin: the default for what the item is. A torrent client
-            // answers Ok to an NZB and adds nothing.
-            let default_id = pool.default_for_protocol(item_protocol(item).unwrap_or("torrent"))?;
-            let client = pool.clients.get(&default_id)?.clone();
-            Some((client, default_id))
+        // By what the item is: a torrent client answers Ok to an NZB and
+        // adds nothing.
+        RssSource::UserFeed { id, name, .. } => {
+            state
+                .client_for_source(
+                    name,
+                    direct_feed_pins.get(id).copied().flatten(),
+                    item_protocol(item),
+                )
+                .await
         }
     }
 }
@@ -1819,34 +1813,36 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         } else {
             cand.item.info_hash.clone()
         };
-        let Some((client, dispatch_client_id)) =
-            resolve_dispatch_for_item(state, &cfg, &cand.item, &direct_feed_pins).await
-        else {
-            skipped += 1;
-            let reason = format!(
-                "No download client resolves for source {} | {}",
-                cand.item.source.label(),
-                build_match_diag(&cand.item, Some(&cand.found), cand.score)
-            );
-            let (src_str, src_id) = source_dedup_key(&cand.item.source);
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
-            continue;
+        let route = resolve_dispatch_for_item(state, &cfg, &cand.item, &direct_feed_pins).await;
+        let (client, dispatch_client_id) = match route {
+            Ok(route) => route,
+            Err(why) => {
+                skipped += 1;
+                let reason = format!(
+                    "{} | {}",
+                    why,
+                    build_match_diag(&cand.item, Some(&cand.found), cand.score)
+                );
+                let (src_str, src_id) = source_dedup_key(&cand.item.source);
+                let _ = rss::record_decision(
+                    &state.db,
+                    rss::DecisionRecord {
+                        item_key: &cand.item_key,
+                        title: &cand.item.title,
+                        link: &cand.item.link,
+                        series_id: Some(cand.found.series.id),
+                        series_title: &cand.found.series.title,
+                        group_name: &cand.item.group,
+                        is_batch: cand.item.is_batch,
+                        decision: "rejected",
+                        reason: &reason,
+                        source: src_str,
+                        source_id: src_id,
+                    },
+                )
+                .await;
+                continue;
+            }
         };
         // No hash in the feed or a magnet: read it from the .torrent, as
         // the autobrr receiver does. Without one the grab can only be
@@ -2336,10 +2332,14 @@ impl<'a> Gates<'a> {
         // torrent default unless the Nyaa card names another). Every
         // grab still pending is read from the database, whichever
         // client it went to.
-        let queue_client = state
-            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
-            .await
-            .map(|(client, _)| client);
+        let nyaa_client = match cfg.nyaa_download_client_id {
+            Some(id) => state.client_by_id(id).await,
+            None => None,
+        };
+        let queue_client = match nyaa_client {
+            Some(client) => Some(client),
+            None => state.default_download_client().await,
+        };
         let grabs_seen = GrabsSeen::read(&state.db, None).await;
         let all_meta = series_metas(&state.db, tracked).await;
         let history = load_canonical_history(&state.db, queue_client.as_deref(), &all_meta).await;

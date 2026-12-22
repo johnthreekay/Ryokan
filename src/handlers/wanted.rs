@@ -675,7 +675,7 @@ pub async fn search(
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            let routes = upgrade::grab_routes(&state, &cfg).await;
+            let routes = upgrade::grab_routes(&state, &cfg).await.unwrap_or_default();
             // The check can wait up to 15 s on a client that does not
             // answer: say so rather than leave the toast blank.
             if let Some(h) = &handle

@@ -212,7 +212,10 @@ async fn no_download_client_returns_503() {
     let body = r#"{"torrent_name": "Test Show - 01 [BD 1080p]", "info_hash": "feedfacefeedfacefeedfacefeedfacefeedface", "magnet_uri": "magnet:m", "indexer": "Nyaa"}"#;
     let (status, body) = post_payload(app, body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body.contains("download client"), "body: {body}");
+    assert!(
+        body.contains("Download client not configured"),
+        "body: {body}"
+    );
 }
 
 #[tokio::test]
