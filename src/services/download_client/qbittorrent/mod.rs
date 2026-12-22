@@ -96,17 +96,16 @@ type AddOption = (&'static str, &'static str);
 /// with a free slot is started within a second.
 const QUEUE_CHECK: Duration = Duration::from_millis(1500);
 
+/// Sent with every `torrents/add` (`paused` is the name before 5.0), for a
+/// user whose qBittorrent adds torrents stopped: nothing would start the
+/// grab, and a stopped magnet never fetches its file list.
+const START: [AddOption; 2] = [("stopped", "false"), ("paused", "false")];
+
 /// `torrents/add` parameters that stop the torrent once its file list is
 /// in, whether from a `.torrent` link or from peers, before any of its
 /// files download. An older qBittorrent ignores it (4.5 stops a magnet
 /// only, 4.4 nothing) and downloads until the files are picked.
-/// `stopped` (`paused` before 5.0) is sent for a user whose torrents are
-/// added stopped by default: a stopped magnet never fetches its list.
-const STOP_AT_FILE_LIST: [AddOption; 3] = [
-    ("stopCondition", "MetadataReceived"),
-    ("stopped", "false"),
-    ("paused", "false"),
-];
+const STOP_AT_FILE_LIST: [AddOption; 1] = [("stopCondition", "MetadataReceived")];
 
 /// How long a release's link may take to answer Ryokan. qBittorrent gets
 /// to try it after that.
@@ -717,6 +716,7 @@ impl QbitClient {
             ("category", self.category.as_str()),
             ("contentLayout", CONTENT_LAYOUT),
         ];
+        form.extend_from_slice(&START);
         form.extend_from_slice(options);
         let resp = self.do_post_form("/api/v2/torrents/add", &form).await?;
         self.add_answer(resp, url, info_hash).await
@@ -738,8 +738,9 @@ impl QbitClient {
                     .part("torrents", part)
                     .text("category", self.category.clone())
                     .text("contentLayout", CONTENT_LAYOUT);
-                let form = options
+                let form = START
                     .iter()
+                    .chain(options)
                     .fold(form, |form, &(name, value)| form.text(name, value));
                 // Up to 10 MB, to a seedbox perhaps.
                 req.multipart(form).timeout(UPLOAD_TIMEOUT)

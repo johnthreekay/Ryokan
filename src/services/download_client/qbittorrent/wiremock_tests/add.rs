@@ -208,3 +208,20 @@ async fn a_client_with_no_category_takes_a_release_held_under_any() {
     let outcome = client.add_torrent(MAGNET, HASH).await.expect("add");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
 }
+
+/// qBittorrent can be set to add torrents stopped, and nothing starts a
+/// grab later. `stopped` is qBittorrent 5's name for it, `paused` the
+/// older one.
+#[tokio::test]
+async fn every_add_asks_for_a_running_torrent() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains("stopped=false"))
+        .and(body_string_contains("paused=false"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client.add_torrent(MAGNET, HASH).await.expect("add");
+}

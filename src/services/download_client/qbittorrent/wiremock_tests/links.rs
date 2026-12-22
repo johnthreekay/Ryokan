@@ -86,6 +86,11 @@ async fn a_torrent_link_is_uploaded_and_its_hash_returned() {
     let add = &adds[0];
     assert!(add.contains(std::str::from_utf8(TORRENT).unwrap()), "{add}");
     assert!(add.contains("filename="), "sent as a file: {add}");
+    // Running, whatever qBittorrent's own setting for new torrents is.
+    for field in ["stopped", "paused"] {
+        let part = format!("name=\"{field}\"\r\n\r\nfalse");
+        assert!(add.contains(&part), "{field} in {add}");
+    }
     assert!(
         add.contains("name=\"category\"\r\n\r\nryokan-test"),
         "{add}"

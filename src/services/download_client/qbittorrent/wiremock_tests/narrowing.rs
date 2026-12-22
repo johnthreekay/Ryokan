@@ -186,7 +186,7 @@ async fn a_torrent_stopped_without_its_file_list_is_started_to_fetch_it() {
     );
 }
 
-/// A plain add leaves the torrent to qBittorrent's own settings.
+/// A plain add does not stop at the file list: nothing would start it again.
 #[tokio::test]
 async fn a_plain_add_is_not_held() {
     let (server, client) = new_fixture().await;
@@ -196,7 +196,5 @@ async fn a_plain_add_is_not_held() {
 
     let posts = posts(&server).await;
     assert_eq!(names(&posts), ["add"]);
-    for field in ["stopCondition", "stopped", "paused"] {
-        assert!(!posts[0].1.contains(field), "{field} in {}", posts[0].1);
-    }
+    assert!(!posts[0].1.contains("stopCondition"), "{}", posts[0].1);
 }
