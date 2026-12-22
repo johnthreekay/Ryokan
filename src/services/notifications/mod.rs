@@ -70,8 +70,20 @@ pub fn empty_cache() -> NotificationProviders {
 /// `notification_settings` (a missing row means off). Returns at once;
 /// each failure or timeout is a `Notifications` warn row.
 pub fn dispatch(cache: &NotificationProviders, db: SqlitePool, event: NotificationEvent) {
+    dispatch_holding(cache, db, event, None);
+}
+
+/// [`dispatch`], keeping `claim` until every provider has been sent the
+/// event. A script's run is queued by then, with a claim of its own.
+fn dispatch_holding(
+    cache: &NotificationProviders,
+    db: SqlitePool,
+    event: NotificationEvent,
+    claim: Option<script::Claim>,
+) {
     let cache = cache.clone();
     tokio::spawn(async move {
+        let _claim = claim;
         let providers = cache.read().await.clone();
         if providers.is_empty() {
             return;
@@ -351,17 +363,27 @@ pub async fn emit_imported(
     .ok()
     .flatten()
     .unwrap_or_default();
-    dispatch(
+    let event = NotificationEvent::Imported {
+        series_id,
+        series_title,
+        episode_number,
+        source_path: source_path.to_string(),
+        dest_path: dest_path.to_string(),
+        quality_tag,
+    };
+    // Claimed here, not only when the spawned task queues the run: the
+    // import goes straight on to the next download, which can be a better
+    // release of this episode.
+    let claim = if providers.iter().any(|p| p.kind() == "script") {
+        script::claim(&event)
+    } else {
+        None
+    };
+    dispatch_holding(
         &state.notification_providers,
         state.db.clone(),
-        NotificationEvent::Imported {
-            series_id,
-            series_title,
-            episode_number,
-            source_path: source_path.to_string(),
-            dest_path: dest_path.to_string(),
-            quality_tag,
-        },
+        event,
+        claim,
     );
 }
 
@@ -711,6 +733,50 @@ mod tests {
             score: None,
             client_kind: None,
         }
+    }
+
+    /// The pass that imported the file goes on to its next download before
+    /// the script's run is queued, and that can be the same episode.
+    #[tokio::test]
+    async fn an_import_with_a_script_to_run_has_claimed_its_file_on_return() {
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 9023, "Show").await;
+        let library = tempfile::tempdir().unwrap();
+        let folder = library.path().join("Show");
+        let file = folder.join("Season 01/Show - S01E05.mkv");
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let import = || emit_imported(&state, series_id, 5, "", file.to_str().unwrap());
+
+        let sent = Arc::new(AtomicUsize::new(0));
+        let id = build_provider(&db, 1, "hook", true).await;
+        let hook: Arc<dyn NotificationProvider> = Arc::new(RecordingProvider {
+            id,
+            name: "hook".into(),
+            sent: sent.clone(),
+            behavior: Behavior::Ok,
+        });
+        *state.notification_providers.write().await = Arc::new(vec![hook]);
+        import().await;
+        assert!(
+            script::at_work_on(&folder, 5..=5).is_none(),
+            "no script, nothing to wait for"
+        );
+
+        let script =
+            script::ScriptProvider::from_row(2, "post".into(), r#"{"path": "/x/post.sh"}"#, db)
+                .unwrap();
+        *state.notification_providers.write().await = Arc::new(vec![Arc::new(script)]);
+        import().await;
+        assert!(script::at_work_on(&folder, 5..=5).is_some());
+        // The event is off for this script: nothing is queued, and the
+        // claim goes with the dispatch.
+        for _ in 0..500 {
+            if script::at_work_on(&folder, 5..=5).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the claim outlived the dispatch");
     }
 
     #[tokio::test]

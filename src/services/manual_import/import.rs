@@ -27,6 +27,7 @@ use crate::models::{
 use crate::services::jellyfin::MetadataFiles;
 use crate::services::monitoring as monitoring_service;
 use crate::services::naming;
+use crate::services::notifications::script;
 use crate::services::recycle;
 use crate::services::{
     library_link, logger, media, metadata_sync, nfo, plexmatch, post_processing, progress,
@@ -722,6 +723,23 @@ pub async fn run_import(
             {
                 gr.errors.push(format!(
                     "{}: the library already has a file for this episode, left alone",
+                    file.rel_path
+                ));
+                report.files_failed += 1;
+                done_files += 1;
+                continue;
+            }
+
+            // A custom script still at work on the episode's file would put
+            // its output over the new one, or delete it.
+            if script::at_work_on(
+                &Path::new(&media_root).join(&row.folder_name),
+                ep..=ep + file.episode_count.max(1) - 1,
+            )
+            .is_some()
+            {
+                gr.errors.push(format!(
+                    "{}: a custom script has not finished with this episode's file, left alone",
                     file.rel_path
                 ));
                 report.files_failed += 1;
@@ -1824,6 +1842,61 @@ mod tests {
             states,
             vec!["replaced".to_string(), "completed".to_string()]
         );
+    }
+
+    /// The script of the file's own import is still encoding it: its output
+    /// would land on top of the file put there now.
+    #[tokio::test]
+    async fn a_file_a_custom_script_works_on_is_not_replaced() {
+        let f = fixture("hardlink", false).await;
+        let sid = seed_series(&f.state.db, 100, "Show").await;
+        let old = f.media.join("Show/Season 01/Show - 01 [WEB 720p].mkv");
+        touch(&old);
+        let class = source::classify_release_sync("Show - 01 [WEB 720p].mkv", None);
+        episode_tags::record_grab(
+            &f.state.db,
+            sid,
+            1,
+            &class,
+            "Show - 01 [WEB 720p].mkv",
+            "",
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[1])
+            .await
+            .unwrap();
+        let _at_work = script::claim(
+            &crate::services::notifications::NotificationEvent::Imported {
+                series_id: sid,
+                series_title: "Show".into(),
+                episode_number: 1,
+                source_path: String::new(),
+                dest_path: old.display().to_string(),
+                quality_tag: String::new(),
+            },
+        );
+
+        let files = vec![
+            candidate(&f.src, "Show/[G] Show - 01 [BD 1080p].mkv", Some(1)),
+            candidate(&f.src, "Show/[G] Show - 02 [BD 1080p].mkv", Some(2)),
+        ];
+        let mut g = group(files, entry(100, "Show"));
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+
+        assert_eq!(report.files_replaced, 0);
+        assert_eq!(report.files_failed, 1);
+        assert!(
+            report.groups[0].errors[0].contains("a custom script has not finished"),
+            "{:?}",
+            report.groups[0].errors
+        );
+        assert!(old.exists());
+        assert_eq!(report.files_written, 1, "episode 2 has nothing to wait for");
     }
 
     /// A Replace whose new file cannot be placed (the source went away

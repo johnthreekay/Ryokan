@@ -136,6 +136,7 @@ The script file has to meet these requirements:
 Ryokan runs scripts like this:
 
 - Scripts run in the background, one at a time. If a script is still running at its time limit, Ryokan stops it along with anything it started.
+- Ryokan doesn't replace an episode's file while a script is running or waiting to run on it. If a better release finishes downloading in the meantime, Ryokan imports it once the script has ended. This only works if your script keeps running until its work is done, so don't let it leave an encoder in the background.
 - Disabling or deleting a script drops its waiting runs. If you change a script's path, its waiting runs use the new one.
 - Stopping Ryokan stops a running script and drops the waiting runs permanently.
 - Ryokan records each run in **System → Logs** under Notifications, with its exit code and the end of anything it wrote to stderr.
@@ -170,4 +171,4 @@ The buttons on the **Maintenance** card each run right away.
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-22.*

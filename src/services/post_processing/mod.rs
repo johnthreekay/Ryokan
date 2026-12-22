@@ -9,6 +9,7 @@ use crate::models::{
 };
 use crate::services::download_client::DownloadClient;
 use crate::services::jellyfin::MetadataFiles;
+use crate::services::notifications::script;
 use crate::services::numbering::Numbering;
 use crate::services::recycle;
 use crate::services::source::{self, SeriesContext};
@@ -1815,6 +1816,11 @@ pub(crate) enum ImportOutcome {
     /// The grab was ended (Cancel download, Mark failed) before filing
     /// began. Nothing was placed and the row is left as it is.
     Ended,
+    /// A custom script is queued or running for `file`, which holds an
+    /// episode of this download. Nothing was placed; the grab waits.
+    ScriptAtWork {
+        file: PathBuf,
+    },
 }
 
 /// Import one completed download. Files with a route in
@@ -2229,6 +2235,7 @@ async fn import_torrent(
                 .await
                 .map_err(|e| e.to_string())?
                 .is_some_and(|row| single_entry::has_one_slot(&row));
+    let mut series_folders: HashMap<i64, PathBuf> = HashMap::new();
     let batch_episode_plan = if preflight_ran {
         let mut numbering_by_series = HashMap::new();
         let mut anchors_by_series = HashMap::new();
@@ -2251,6 +2258,12 @@ async fn import_torrent(
                         .ok_or_else(|| format!("series {} not found", target_series_id))?;
                     if media::is_tv_format(&row.format) {
                         tv_series.insert(target_series_id);
+                    }
+                    if media::usable_folder_name(&row.folder_name) {
+                        series_folders.insert(
+                            target_series_id,
+                            Path::new(&cfg.media_root).join(&row.folder_name),
+                        );
                     }
                     anchors_by_series.insert(
                         target_series_id,
@@ -2316,6 +2329,19 @@ async fn import_torrent(
     } else {
         BatchPlan::default()
     };
+    // A script still at work on one of the pack's episodes holds the whole
+    // pack: a file left out of an import is never come back for.
+    for (file_idx, slot) in &batch_episode_plan.slots {
+        let route = routes_by_file.get(file_idx);
+        let folder = series_folders.get(&route.map_or(grab.series_id, |(id, _)| *id));
+        if let Some(file) = folder.and_then(|dir| script::at_work_on(dir, slot.episodes()))
+            && slot.raw_episodes().chain(slot.episodes()).any(|n| {
+                grab_claims_episode(grab.is_batch, route.is_some(), &grab.episode_numbers, n)
+            })
+        {
+            return Ok(ImportOutcome::ScriptAtWork { file });
+        }
+    }
     // The ffprobe of every video this pass may land, run in parallel once,
     // just before the first file is placed, so a grab that waits or is
     // refused probes nothing.
@@ -2813,6 +2839,20 @@ async fn import_torrent(
             )
             .await;
             settled.insert(*file_idx);
+            continue;
+        }
+        // The same for a file the preflight gave no slot: a lone video, by
+        // its name or by the grab's list.
+        if !batch_episode_plan.slots.contains_key(file_idx)
+            && let Some(file) = script::at_work_on(
+                &Path::new(&cfg.media_root).join(&ctx.folder_name),
+                resolved.episodes(),
+            )
+        {
+            if imported_count + specials_imported == 0 {
+                return Ok(ImportOutcome::ScriptAtWork { file });
+            }
+            // Others of the download landed already: left behind.
             continue;
         }
         // From here it lands, or it is one of `failed_episodes`.
@@ -4873,6 +4913,31 @@ async fn import_pending(
                 }
             }
             Ok(ImportOutcome::Ended) => {}
+            Ok(ImportOutcome::ScriptAtWork { file }) => {
+                // Not a stall: the release did nothing wrong, and a queue
+                // of encodes can outlast the stall timer. The script's own
+                // time limit ends the wait.
+                let _ = grabbed_torrents::restart_stall_clock(&state.db, grab.id).await;
+                if logger::first_in_window(
+                    &format!("import-script-at-work:{}:{}", grab.id, grab.hash),
+                    std::time::Duration::from_secs(6 * 3600),
+                ) {
+                    logger::info(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Import waiting for '{}': a custom script has not finished with the episode's current file",
+                            grab.torrent_name
+                        ),
+                        &format!(
+                            "file={}; it is imported once the script has ended. hash={}",
+                            file.display(),
+                            grab.hash
+                        ),
+                    )
+                    .await;
+                }
+            }
             Ok(ImportOutcome::NotReady) => {
                 // Stays pending; only the stall timer ends the wait.
                 escalate_if_stalled(state, &cfg, grab).await;

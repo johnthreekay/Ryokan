@@ -15,6 +15,14 @@
 //! queue is process-wide because provider objects are rebuilt on every
 //! settings save, and a queue inside one would drop its waiting runs.
 //!
+//! What the queue costs:
+//! An import no longer waits for the script, so the episode's next
+//! release could take the path a script is still working on, and the
+//! script would then put its output over the new file, or delete it as
+//! "the original". So a run claims the file it is for ([`Claim`]) until
+//! it has ended, and an importer leaves a claimed file alone
+//! ([`at_work_on`]).
+//!
 //! Guards:
 //! On by default, as in Sonarr. `RYOKAN_CUSTOM_SCRIPTS=0` turns the kind
 //! off ([`enabled`]). Otherwise the path must be absolute, a regular
@@ -30,9 +38,10 @@
 //! download folder Ryokan was never told about passes. What keeps a
 //! stranger out is the login, as in Sonarr.
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -643,6 +652,62 @@ impl Tail {
     }
 }
 
+// ── The files runs are at work on ──────────────────────────────────────────
+
+/// A library file and the (first) episode it holds.
+struct LibraryFile {
+    path: PathBuf,
+    episode: i32,
+}
+
+/// The files with a live [`Claim`].
+static AT_WORK: StdMutex<Vec<Weak<LibraryFile>>> = StdMutex::new(Vec::new());
+
+/// A run's claim on the library file it was queued for. It ends when it
+/// is dropped, so a run that never starts lets go of its file too.
+pub struct Claim {
+    _file: Arc<LibraryFile>,
+}
+
+/// Claim the file an `Imported` event is about. `None` for the other
+/// events, which name no library file.
+pub(crate) fn claim(event: &NotificationEvent) -> Option<Claim> {
+    let NotificationEvent::Imported {
+        dest_path,
+        episode_number,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let file = Arc::new(LibraryFile {
+        path: PathBuf::from(dest_path),
+        episode: *episode_number,
+    });
+    let mut at_work = AT_WORK.lock().unwrap();
+    at_work.retain(|file| file.strong_count() > 0);
+    at_work.push(Arc::downgrade(&file));
+    Some(Claim { _file: file })
+}
+
+/// The file in `series_folder` that a script is queued or running for and
+/// that holds one of `episodes`. Nothing may be placed for those episodes
+/// meanwhile.
+///
+/// By episode, not by path: a script may have replaced the file with one
+/// of another container by now, and the next release's name can differ.
+/// The first episode of a file is enough, since only a release covering
+/// the whole file replaces it.
+pub(crate) fn at_work_on(series_folder: &Path, episodes: RangeInclusive<i32>) -> Option<PathBuf> {
+    AT_WORK
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|file| episodes.contains(&file.episode) && file.path.starts_with(series_folder))
+        .map(|file| file.path.clone())
+}
+
 // ── The queue ──────────────────────────────────────────────────────────────
 
 /// One queued run. Carries the provider's id, not its settings: the row
@@ -654,6 +719,8 @@ pub struct Job {
     pub provider_name: String,
     pub event_kind: &'static str,
     pub env: Vec<(String, String)>,
+    /// Held until the run has ended or is dropped.
+    pub claim: Option<Claim>,
 }
 
 /// The process-wide queue's sender. `None` until the first run is
@@ -900,6 +967,7 @@ impl NotificationProvider for ScriptProvider {
             provider_name: self.name.clone(),
             event_kind: event.kind(),
             env: event_env(event),
+            claim: claim(event),
         })
     }
 }
@@ -1275,6 +1343,7 @@ echo "to stderr" >&2"#,
             provider_name: "post".into(),
             event_kind: "Imported",
             env,
+            claim: None,
         }
     }
 
@@ -1322,6 +1391,103 @@ echo "to stderr" >&2"#,
             }
         }
         assert!(refused.expect("no room").contains("queue is full"));
+    }
+
+    /// An import's event for episode 3 of a show under `library`.
+    fn imported_into(library: &Path) -> NotificationEvent {
+        let file = library.join("Frieren/Season 01/Frieren - S01E03.mkv");
+        NotificationEvent::Imported {
+            series_id: 7,
+            series_title: "Sousou no Frieren".into(),
+            episode_number: 3,
+            source_path: String::new(),
+            dest_path: file.display().to_string(),
+            quality_tag: String::new(),
+        }
+    }
+
+    async fn wait_until_let_go(folder: &Path) {
+        for _ in 0..500 {
+            if at_work_on(folder, 3..=3).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the claim outlived its run");
+    }
+
+    #[test]
+    fn a_claim_covers_its_episode_in_its_own_folder() {
+        let library = tempfile::tempdir().unwrap();
+        let show = library.path().join("Frieren");
+        let held = claim(&imported_into(library.path())).unwrap();
+        assert!(at_work_on(&show, 3..=3).is_some());
+        assert!(at_work_on(&show, 1..=12).is_some(), "a file over episode 3");
+        assert!(at_work_on(&show, 4..=4).is_none());
+        assert!(at_work_on(&library.path().join("Frieren 2"), 3..=3).is_none());
+        assert!(at_work_on(&library.path().join("Frier"), 3..=3).is_none());
+        drop(held);
+        assert!(at_work_on(&show, 3..=3).is_none());
+        assert!(
+            claim(&NotificationEvent::Health {
+                kind: String::new(),
+                message: String::new(),
+            })
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_claims_its_file_while_it_waits_and_works() {
+        let db = in_memory_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("Frieren");
+        let script = write_script(
+            dir.path(),
+            "slow.sh",
+            "echo run >> runs\nwhile [ ! -e go ]; do sleep 0.05; done",
+            0o755,
+        );
+        save_provider(&db, 1, &script).await;
+        let config = serde_json::json!({"path": script.to_str().unwrap()}).to_string();
+        let runner = Runner::start(1);
+        let provider = ScriptProvider::from_row(1, "post".into(), &config, db.clone())
+            .unwrap()
+            .with_runner(runner.clone());
+
+        // Another episode's run is under way; this one only waits.
+        runner.submit(job(&db, 1, vec![])).unwrap();
+        wait_for_line(&dir.path().join("runs")).await;
+        provider.send(&imported_into(dir.path())).await.unwrap();
+        assert!(at_work_on(&show, 3..=3).is_some(), "waiting");
+        std::fs::write(dir.path().join("go"), b"").unwrap();
+        wait_until_let_go(&show).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("runs")).unwrap(),
+            "run\nrun\n",
+            "let go once its own run had ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_that_never_starts_lets_go_of_its_file() {
+        let db = in_memory_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("Frieren");
+        // No such provider: dropped when it comes up.
+        let runner = Runner::start(1);
+        let mut dropped = job(&db, 1, vec![]);
+        dropped.claim = claim(&imported_into(dir.path()));
+        runner.submit(dropped).unwrap();
+        wait_until_let_go(&show).await;
+
+        // No room in the queue: dropped at once. The worker cannot take a
+        // run before this test gives way.
+        runner.submit(job(&db, 1, vec![])).unwrap();
+        let mut refused = job(&db, 1, vec![]);
+        refused.claim = claim(&imported_into(dir.path()));
+        assert!(runner.submit(refused).is_err());
+        assert!(at_work_on(&show, 3..=3).is_none());
     }
 
     #[tokio::test]

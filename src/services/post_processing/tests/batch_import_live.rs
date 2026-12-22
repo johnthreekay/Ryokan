@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::POST_PROC_TEST_SERIALIZER;
 
 /// One canned complete torrent and file list, saved in a real temp dir.
-struct BatchClient {
+pub(super) struct BatchClient {
     torrent: DownloadItem,
     /// An earlier download that is still in the client.
     earlier: Option<DownloadItem>,
@@ -28,7 +28,7 @@ struct BatchClient {
 }
 
 impl BatchClient {
-    fn new(torrent: DownloadItem, files: Vec<DownloadFile>) -> Self {
+    pub(super) fn new(torrent: DownloadItem, files: Vec<DownloadFile>) -> Self {
         Self {
             torrent,
             earlier: None,
@@ -91,7 +91,7 @@ impl DownloadClient for BatchClient {
     }
 }
 
-fn complete_torrent(hash: &str, save_path: &Path) -> DownloadItem {
+pub(super) fn complete_torrent(hash: &str, save_path: &Path) -> DownloadItem {
     DownloadItem {
         hash: hash.to_string(),
         name: format!("torrent-{hash}"),
@@ -108,7 +108,7 @@ fn complete_torrent(hash: &str, save_path: &Path) -> DownloadItem {
     }
 }
 
-fn complete_file(name: &str) -> DownloadFile {
+pub(super) fn complete_file(name: &str) -> DownloadFile {
     DownloadFile {
         name: name.to_string(),
         size: 100,
@@ -119,7 +119,7 @@ fn complete_file(name: &str) -> DownloadFile {
 
 /// Fresh per-test tree `<tmp>/ryokan-live-<tag>-<pid>/{downloads,media}`,
 /// cleared of any crashed run's leftovers first.
-fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+pub(super) fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = std::env::temp_dir().join(format!("ryokan-live-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let downloads = root.join("downloads");
@@ -129,7 +129,7 @@ fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     (root, downloads, media)
 }
 
-async fn seed_config(db: &sqlx::SqlitePool, media_root: &Path) {
+pub(super) async fn seed_config(db: &sqlx::SqlitePool, media_root: &Path) {
     sqlx::query(
         "INSERT INTO config (id, post_processing_enabled, media_root) \
          VALUES (1, 1, ?) \
@@ -142,7 +142,7 @@ async fn seed_config(db: &sqlx::SqlitePool, media_root: &Path) {
 }
 
 /// Recursively collect basenames of files with the given extension.
-fn collect_files(root: &Path, ext: &str) -> Vec<String> {
+pub(super) fn collect_files(root: &Path, ext: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -162,7 +162,7 @@ fn collect_files(root: &Path, ext: &str) -> Vec<String> {
     out
 }
 
-async fn grab_state(db: &sqlx::SqlitePool, id: i64) -> String {
+pub(super) async fn grab_state(db: &sqlx::SqlitePool, id: i64) -> String {
     sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
         .bind(id)
         .fetch_one(db)
@@ -409,7 +409,11 @@ async fn live_batch_import_skips_corpus_pack_extras() {
 
 /// `<media>/Show/Season 01/Show - S01E05.mkv` holding `old bytes`, with
 /// an imported grab row for episode 5 as its predecessor.
-async fn seed_imported_e05(db: &sqlx::SqlitePool, media: &Path, series_id: i64) -> (PathBuf, i64) {
+pub(super) async fn seed_imported_e05(
+    db: &sqlx::SqlitePool,
+    media: &Path,
+    series_id: i64,
+) -> (PathBuf, i64) {
     let season_dir = media.join("Show").join("Season 01");
     std::fs::create_dir_all(&season_dir).expect("create season dir");
     let dest = season_dir.join("Show - S01E05.mkv");
