@@ -37,8 +37,9 @@ pub use aliases::{
     with_alternate_titles,
 };
 pub use pack_detection::{
-    TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack, detect_siblings_numbered_from,
-    expand_parent_with_transitive_relations, is_transitive_walk_source,
+    TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack, detect_siblings_by_subtitle,
+    detect_siblings_numbered_from, expand_parent_with_transitive_relations,
+    is_transitive_walk_source,
 };
 pub use provenance::{
     AliasMatch, IdentityNote, IdentityVerdict, MatchKind, MatchPhase, MatchProvenance,
@@ -46,7 +47,8 @@ pub use provenance::{
 };
 pub(crate) use release_parse::is_media_filename;
 pub use release_parse::{
-    has_selective_discriminator, infer_season_from_detail, pick_wanted_file_indices,
+    film_part_number, has_selective_discriminator, infer_season_from_detail,
+    pick_wanted_file_indices,
 };
 use release_parse::{normalize_subtitle, trailing_subtitle_of, within_episode_slack};
 use scoring::{

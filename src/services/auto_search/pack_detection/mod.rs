@@ -170,6 +170,26 @@ pub fn detect_siblings_numbered_from(
     parent_detail: &AnimeDetail,
     parent_offset: i32,
 ) -> Vec<SiblingMatch> {
+    detect_siblings(filenames, parent_detail, parent_offset, true)
+}
+
+/// [`detect_siblings_numbered_from`] by subtitle only, with no
+/// episode-range fallback: for a pack whose numbers say nothing about
+/// where the parent's episodes end.
+pub fn detect_siblings_by_subtitle(
+    filenames: &[String],
+    parent_detail: &AnimeDetail,
+    parent_offset: i32,
+) -> Vec<SiblingMatch> {
+    detect_siblings(filenames, parent_detail, parent_offset, false)
+}
+
+fn detect_siblings(
+    filenames: &[String],
+    parent_detail: &AnimeDetail,
+    parent_offset: i32,
+    range_fallback: bool,
+) -> Vec<SiblingMatch> {
     if parent_detail.id <= 0 {
         return Vec::new();
     }
@@ -325,7 +345,7 @@ pub fn detect_siblings_numbered_from(
     // Episode-range fallback, only when no subtitle matched (it can't
     // supplement partial matches): attribute files numbered past the
     // parent's count to siblings whose episode counts fit the range.
-    if out.is_empty() {
+    if out.is_empty() && range_fallback {
         out.extend(detect_sibling_via_episode_range(
             filenames,
             parent_detail,

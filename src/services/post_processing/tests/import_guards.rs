@@ -1711,3 +1711,93 @@ async fn a_series_files_are_not_deleted_from_under_its_import() {
     let _ = remove().await.expect("nothing is in the way now");
     assert!(!series_dir.exists(), "the series folder was left behind");
 }
+
+// ── A one-film part's own film ───────────────────────────────────────
+
+/// A pack of three films numbered 1 to 3, narrowed for the second: only
+/// `S09E02` downloads. The part is one film with one film before it (a
+/// relations rule), and the next part, a sequel, is in the library. The
+/// import's auto-expand retry used to send the film to the next part,
+/// where it replaced that part's film. It lands as the part's episode 1.
+#[tokio::test]
+async fn a_narrowed_film_pack_lands_the_film_as_its_parts_episode_one() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    // The neighbor fetch goes to a dead address.
+    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+    let files = [
+        "[G] Show Title - S09E01 - First.mkv",
+        "[G] Show Title - S09E02 - Second.mkv",
+        "[G] Show Title - S09E03 - Third.mkv",
+    ];
+    let fx = seed_import_fixture(
+        "filmpack",
+        "[G] Show Title Films (BD 1080p)",
+        &[1],
+        true,
+        &files,
+    )
+    .await;
+    let third = crate::test_support::seed_series(&fx.db, 9003, "Show Title Part 3").await;
+    for (id, offset) in [(fx.series_id, 1), (third, 2)] {
+        sqlx::query(
+            "UPDATE series SET format = 'MOVIE', episodes = 1, cumulative_prior_episodes = ?, \
+             cumulative_offset_source = 'rule' WHERE id = ?",
+        )
+        .bind(offset)
+        .bind(id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    }
+    let sequel = crate::services::anilist::RelatedEntry {
+        id: 9003,
+        id_mal: None,
+        title_romaji: "Show Title Part 3: Third".to_string(),
+        title_english: "Show Title Part 3: Third".to_string(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "MOVIE".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: Some(1),
+        relation_type: "SEQUEL".to_string(),
+        season_year: Some(2020),
+        media_type: "ANIME".to_string(),
+    };
+    cache_detail(&fx, 1).await;
+    let mut detail = crate::models::metadata_cache::get_by_series_id(&fx.db, fx.series_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .detail;
+    detail.title_english = "Show Title Part 2: Second".to_string();
+    detail.title_romaji = "Show Title Part 2: Second".to_string();
+    detail.format = "MOVIE".to_string();
+    detail.relations = vec![sequel];
+    crate::models::metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
+        .await
+        .unwrap();
+    write_sources(&fx, &files[1..2]);
+    let mut client = ScriptedClient::new(vec![seeding("filmpack", &fx.source_dir)])
+        .with_files("filmpack", &files);
+    for skipped in [0, 2] {
+        client.files.get_mut("filmpack").unwrap()[skipped].wanted = false;
+    }
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+    post_processing::run_once(&fx.state).await;
+    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
+
+    let routes = grabbed_torrents::get_series_routes(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    assert!(
+        routes.iter().all(|r| r.series_id != third),
+        "the film was routed to the next part: {:?}",
+        routes.iter().map(|r| r.series_id).collect::<Vec<_>>()
+    );
+    let landed = landed(&fx);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].contains("S01E01"), "{landed:?}");
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+}

@@ -142,6 +142,16 @@ fn pick_by_part_number(
     Some(matches)
 }
 
+/// The part number of a one-film part past the first (`Kizumonogatari
+/// Part 2`): its film is the file numbered so in a pack that numbers the
+/// parts, and the earlier parts come before it.
+pub fn film_part_number(detail: &AnimeDetail) -> Option<i32> {
+    if detail.effective_episode_count() != 1 {
+        return None;
+    }
+    extract_part_number(detail).filter(|part| *part > 1)
+}
+
 fn pick_by_subtitle_include(
     filenames: &[String],
     subtitle: &str,
@@ -429,6 +439,17 @@ mod tests {
         let d = detail_with_titles("Kizumonogatari II: Nekketsu-hen", "Kizumonogatari II");
         let picked = pick_wanted_file_indices(&files, &d).expect("should narrow");
         assert_eq!(picked, vec![1]);
+    }
+
+    #[test]
+    fn a_film_part_number_is_a_one_episode_entrys_past_the_first() {
+        let d = detail_with_titles("Show Title Part 2: Second", "Show Title Part 2");
+        assert_eq!(film_part_number(&d), Some(2));
+        let mut series = d.clone();
+        series.episodes = Some(3);
+        assert_eq!(film_part_number(&series), None);
+        let first = detail_with_titles("Show Title Part 1: First", "Show Title Part 1");
+        assert_eq!(film_part_number(&first), None);
     }
 
     #[test]
