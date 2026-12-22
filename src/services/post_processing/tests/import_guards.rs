@@ -36,6 +36,8 @@ pub(super) struct ScriptedClient {
     on_get_files: Option<String>,
     /// How long a file list takes to come back.
     files_delay: Duration,
+    /// How many requests for a file list fail before one is answered.
+    unanswered_file_lists: Mutex<u32>,
     /// When set, the first delete says it has been asked for and answers
     /// once it is let go.
     hold_first_delete: Mutex<Option<Held>>,
@@ -59,6 +61,7 @@ impl ScriptedClient {
             after_first_list: None,
             on_get_files: None,
             files_delay: Duration::ZERO,
+            unanswered_file_lists: Mutex::new(0),
             hold_first_delete: Mutex::new(None),
         }
     }
@@ -134,6 +137,15 @@ impl DownloadClient for ScriptedClient {
         self.run(&self.on_get_files).await;
         if !self.files_delay.is_zero() {
             tokio::time::sleep(self.files_delay).await;
+        }
+        {
+            let mut left = self.unanswered_file_lists.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err("request failed: error sending request for url \
+                     (http://qbittorrent:8080/api/v2/torrents/files): Connection refused"
+                    .to_string());
+            }
         }
         Ok(self.files.get(hash).cloned().unwrap_or_default())
     }
@@ -300,6 +312,71 @@ async fn a_pack_judged_a_misgrab_during_its_own_import_is_not_imported() {
     assert_eq!(verification(&fx).await.as_deref(), Some("misgrab"));
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
     assert_eq!(landed(&fx), Vec::<String>::new(), "a misgrab was imported");
+}
+
+// ── A client that does not answer ────────────────────────────────────
+
+/// The client lists a finished download, then fails the request for its
+/// files (its container restarts, a slow disk outlasts the timeout). That
+/// says nothing about the release: the next pass asks again, and nothing
+/// is on the blocklist.
+#[tokio::test]
+async fn a_download_whose_file_list_went_unanswered_is_imported_by_a_later_pass() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[Group] Show Title - 01 (1080p).mkv"];
+    let title = "[Group] Show Title - 01 (1080p).mkv";
+    let fx = seed_import_fixture("nofilelist", title, &[1], false, &files).await;
+    fx.seed_grab_tags(title, &[1]).await;
+    write_sources(&fx, &files);
+    let mut client = ScriptedClient::new(vec![seeding("nofilelist", &fx.source_dir)])
+        .with_files("nofilelist", &files);
+    client.unanswered_file_lists = Mutex::new(2);
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+    for _ in 0..2 {
+        post_processing::run_once(&fx.state).await;
+        let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+        assert_eq!((state.as_str(), reason.as_str()), ("pending", ""));
+        assert_eq!(fx.tag_states().await, [(1, "grabbed".to_string())]);
+    }
+    let said: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM logs WHERE level IN ('warn', 'error') AND category = 'post_process'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(said, 1, "the wait is said once, not every pass");
+
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(landed(&fx).len(), 1);
+}
+
+/// A client that never gives the file list does not hold the grab for
+/// good: the stall timer ends the wait.
+#[tokio::test]
+async fn a_file_list_that_never_comes_ends_at_the_stall_timer() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[Group] Show Title - 01 (1080p).mkv"];
+    let fx = seed_import_fixture("neverfilelist", files[0], &[1], false, &files).await;
+    write_sources(&fx, &files);
+    let mut client = ScriptedClient::new(vec![seeding("neverfilelist", &fx.source_dir)]);
+    client.unanswered_file_lists = Mutex::new(u32::MAX);
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+    post_processing::run_once(&fx.state).await;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET completed_seen_at = datetime('now', '-25 hours') WHERE id = ?",
+    )
+    .bind(fx.grab_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(state, "failed");
+    assert_eq!(reason, post_processing::IMPORT_STALLED_REASON);
 }
 
 // ── A batch import and the grab's episode list ───────────────────────

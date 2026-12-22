@@ -1913,6 +1913,27 @@ pub(crate) enum ImportOutcome {
     },
 }
 
+/// Why [`import_torrent`] has no outcome.
+enum ImportError {
+    /// The client or the database gave no answer. That says nothing about
+    /// the release: the grab waits and is asked about again.
+    NoAnswer(String),
+    /// The download can't be imported as it is.
+    Release(String),
+}
+
+impl From<sqlx::Error> for ImportError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::NoAnswer(e.to_string())
+    }
+}
+
+impl From<String> for ImportError {
+    fn from(e: String) -> Self {
+        Self::Release(e)
+    }
+}
+
 /// Import one completed download. Files with a route in
 /// `grabbed_torrent_series` (auto-expand) go to the sibling series'
 /// folder; every other file targets `grab.series_id`.
@@ -1930,11 +1951,11 @@ async fn import_torrent(
     // and provider question is answered, and kept by the caller until
     // the outcome is on the row.
     filing: &mut Option<grabbed_torrents::Filing>,
-) -> Result<ImportOutcome, String> {
+) -> Result<ImportOutcome, ImportError> {
     let mut files = client
         .get_files(torrent_hash)
         .await
-        .map_err(|e| format!("get torrent files: {}", e))?;
+        .map_err(|e| ImportError::NoAnswer(format!("get torrent files: {}", e)))?;
     // Wanted videos this pass settled: landed, failed, or not the
     // import's to file (a sample, a superseded version, an extra, a
     // stranger). After the loop, every other wanted video is left behind,
@@ -2344,8 +2365,7 @@ async fn import_torrent(
     let preflight_ran = requires_episode_map_preflight(grab.is_batch, video_files.len())
         || ticked_of_a_pack
             && series::get_by_id(&state.db, grab.series_id)
-                .await
-                .map_err(|e| e.to_string())?
+                .await?
                 .is_some_and(|row| single_entry::has_one_slot(&row));
     let mut series_folders: HashMap<i64, PathBuf> = HashMap::new();
     let batch_episode_plan = if preflight_ran {
@@ -2367,8 +2387,7 @@ async fn import_torrent(
                     *value
                 } else {
                     let row = series::get_by_id(&state.db, target_series_id)
-                        .await
-                        .map_err(|e| e.to_string())?
+                        .await?
                         .ok_or_else(|| format!("series {} not found", target_series_id))?;
                     if media::is_tv_format(&row.format) {
                         tv_series.insert(target_series_id);
@@ -2389,8 +2408,7 @@ async fn import_torrent(
                     if target_series_id == grab.series_id && single_entry::has_one_slot(&row) {
                         for sibling in routes.iter().map(|r| r.series_id) {
                             if series::get_by_id(&state.db, sibling)
-                                .await
-                                .map_err(|e| e.to_string())?
+                                .await?
                                 .is_some_and(|row| !single_entry::has_one_slot(&row))
                             {
                                 read_together.insert(sibling);
@@ -5116,7 +5134,7 @@ async fn import_pending(
                 // Stays pending; only the stall timer ends the wait.
                 escalate_if_stalled(state, &cfg, grab).await;
             }
-            Err(e) => {
+            Err(ImportError::Release(e)) => {
                 logger::error(
                     &state.db,
                     LogCategory::PostProcess,
@@ -5130,6 +5148,28 @@ async fn import_pending(
                 {
                     fail_grab_tags(state, grab).await;
                 }
+            }
+            Err(ImportError::NoAnswer(e)) => {
+                // One lost answer (a client restarting, a timeout) must
+                // not put a good release on the blocklist. The next pass
+                // asks again, and the stall timer ends a wait for an
+                // answer that never comes.
+                if logger::first_in_window(
+                    &format!("import-no-answer:{}:{}", grab.id, grab.hash),
+                    std::time::Duration::from_secs(6 * 3600),
+                ) {
+                    logger::warn(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Import waiting for '{}': its files could not be read",
+                            grab.torrent_name
+                        ),
+                        &format!("{e}; the next pass asks again. hash={}", grab.hash),
+                    )
+                    .await;
+                }
+                escalate_if_stalled(state, &cfg, grab).await;
             }
         }
     }
