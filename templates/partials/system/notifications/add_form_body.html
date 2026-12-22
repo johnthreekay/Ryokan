@@ -8,7 +8,8 @@
       class="notif-modal-form"
       hx-post="/system/notifications/upsert"
       hx-target="#notif-section"
-      hx-swap="outerHTML">
+      hx-swap="outerHTML"
+      hx-disable="find button[type=submit]">
     <div class="modal-body dialog-rows">
         <div class="form-row">
             {% call ui::field("Name", for_id = "notif-add-name") %}

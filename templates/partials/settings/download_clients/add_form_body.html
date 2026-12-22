@@ -12,7 +12,8 @@
       class="dc-modal-form"
       hx-post="/settings/download-clients/upsert"
       hx-target="#dc-section"
-      hx-swap="outerHTML">
+      hx-swap="outerHTML"
+      hx-disable="find button[type=submit]">
     <div class="modal-body dialog-rows">
         <div class="form-group">
             <label for="dc-add-name">Name</label>

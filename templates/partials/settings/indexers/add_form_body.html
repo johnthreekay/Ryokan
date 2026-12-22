@@ -9,7 +9,8 @@
       class="dc-modal-form"
       hx-post="/settings/indexers/upsert"
       hx-target="#indexer-section"
-      hx-swap="outerHTML">
+      hx-swap="outerHTML"
+      hx-disable="find button[type=submit]">
     <div class="modal-body dialog-rows">
         {% if let Some(seed) = seed %}
         {% if !seed.notes.is_empty() %}

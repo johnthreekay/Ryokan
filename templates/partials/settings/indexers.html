@@ -82,7 +82,8 @@
         {% endif %}
 
         <h3 class="settings-subheading" style="margin-top: 0;">Add direct RSS feed</h3>
-        <form method="post" action="/settings/direct-rss-feeds/upsert" class="settings-form settings-subform">
+        <form method="post" action="/settings/direct-rss-feeds/upsert" class="settings-form settings-subform"
+              hx-disable="find button[type=submit]">
             <div class="form-row">
                 {% call ui::field("Name", for_id = "rss-add-name") %}
                     <input id="rss-add-name" type="text" name="name" required maxlength="100" placeholder="e.g. SubsPlease 1080p">
