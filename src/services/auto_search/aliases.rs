@@ -1621,13 +1621,16 @@ pub fn series_title_names_more(claimed: &str, known: &HashSet<String>) -> bool {
 fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     let leftover = |text: &str| -> Vec<String> {
         let normalized = normalize_title(text);
+        let mut words = crate::services::misgrab::verdict::content_tokens(&normalized);
         // Noise in a file name. The one `normalize_title` keeps is the name's.
-        let dual = normalized.split_whitespace().find(|w| *w == "dual");
-        crate::services::misgrab::verdict::content_tokens(&normalized)
-            .into_iter()
-            .chain(dual.map(str::to_string))
-            .filter(|t| !known.contains(t))
-            .collect()
+        if normalized.split_whitespace().any(|word| word == "dual") {
+            words.insert("dual".to_string());
+        }
+        if says_sd(&normalized, known) {
+            words.insert("sd".to_string());
+        }
+        words.retain(|t| !known.contains(t));
+        words.into_iter().collect()
     };
     let segments: Vec<&str> = claimed
         .split(" - ")
@@ -1659,6 +1662,21 @@ fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
         });
     }
     name_ends_in_a_letter || !leftover(claimed).is_empty()
+}
+
+/// Whether a normalized name says `SD` as a word of its own: the chibi
+/// spin-off `Naruto SD - 01`, which no relation of Naruto's leads to.
+/// `content_tokens` leaves the word out as a definition. Groups write that
+/// one in brackets or after the episode, so inside a name it is one only
+/// behind a number the series' names don't have (`One Piece 403 SD`).
+fn says_sd(name: &str, known: &HashSet<String>) -> bool {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    words.iter().enumerate().any(|(at, word)| {
+        let after_an_episode = at.checked_sub(1).is_some_and(|before| {
+            words[before].chars().all(|c| c.is_ascii_digit()) && !known.contains(words[before])
+        });
+        *word == "sd" && !after_an_episode
+    })
 }
 
 /// Whether the release's show name runs on after a ` - ` to words of which
@@ -2067,6 +2085,39 @@ mod tests {
             "[G] Kimetsu no Yaiba (Demon Slayer) Mugen Ressha-hen - 05",
             &kny
         ));
+    }
+
+    #[test]
+    fn names_more_than_the_series_tells_a_chibi_spin_off_from_a_definition() {
+        let naruto = vec!["NARUTO".to_string(), "Naruto".to_string()];
+        for title in [
+            "[NARUTO-BASE.RU] Naruto SD - 01 [720p][ENG].mkv",
+            "[HorribleSubs] Naruto SD - Rock Lee no Seishun Full-Power Ninden - 01 [720p].mkv",
+            "[HorribleSubs] Naruto SD - Rock Lee no Seishun Full-Power Ninden 01-51 [1080p]",
+        ] {
+            assert!(names_more_than_the_series(title, &naruto), "{title}");
+            let spin_off = vec!["NARUTO SD Rock Lee no Seishun Full-Power Ninden".to_string()];
+            assert!(!names_more_than_the_series(title, &spin_off), "{title}");
+        }
+        // As a definition it stands outside the show's name.
+        for (title, name) in [
+            ("One Piece (0001-1155) SD [480p]", "ONE PIECE"),
+            ("One Piece 403 SD [Jap dub eng sub][FLV]", "ONE PIECE"),
+            (
+                "[KNF] Akame Ga Kill! - 01 SD VOSTFR (720x400 XviD MP3).avi",
+                "Akame ga Kill!",
+            ),
+            ("[RKB]Zero no Tsukaima F 01-12 SD", "Zero no Tsukaima F"),
+            (
+                "[BDMV] Blue Seed {Dual Audio} (US, Discotek) [SD.Blu-ray - 480i]",
+                "Blue Seed",
+            ),
+        ] {
+            assert!(
+                !names_more_than_the_series(title, &[name.to_string()]),
+                "{title}"
+            );
+        }
     }
 
     #[test]

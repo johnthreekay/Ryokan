@@ -11137,6 +11137,56 @@ async fn a_spin_off_named_after_the_franchises_name_is_not_the_first_season() {
     unset_nyaa_base();
 }
 
+/// `SD` in a show's name is a chibi spin-off, not standard definition.
+/// AniList relates this one to Shippuuden alone, and as `OTHER`, so
+/// `identify` never hears of it.
+#[tokio::test]
+async fn an_sd_spin_off_is_not_the_series() {
+    let _gate = ENV_LOCK.lock().await;
+    // Nyaa's rows for `Naruto 1`, and the shape that writes no brackets.
+    let spin_off = [
+        ("[NARUTO-BASE.RU] Naruto SD - 01 [720p][ENG].mkv", 0x8231),
+        ("[NARUTO-BASE.RU] Naruto SD - 01 [480p][ENG].mkv", 0x8232),
+        (
+            "[HorribleSubs] Naruto SD - Rock Lee no Seishun Full-Power Ninden - 01 [720p].mkv",
+            0x8233,
+        ),
+        ("Naruto SD S01E01 1080p WEB-DL AAC2.0 H.264-GRP", 0x8234),
+    ];
+    let nyaa = nyaa_listing(&spin_off).await;
+    let (state, naruto, _client, _root) = series_on_disk(20, "NARUTO", &[], default_config()).await;
+    let report = search_episode(&state, naruto, 1).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.contains("none named the series exactly") && s.contains("Naruto SD")),
+        "{report:?}"
+    );
+
+    // Shippuuden falls back to the bare name, which the spin-off has too.
+    let title = "NARUTO: Shippuuden";
+    let (state, shippuuden, _client, _root) =
+        series_on_disk(1735, title, &[], default_config()).await;
+    let rock_lee = detail_for(12979, "NARUTO SD Rock Lee no Seishun Full-Power Ninden");
+    seed_relatives_in_caches(&state.db, &detail_for(1735, title), &[(&rock_lee, "OTHER")]).await;
+    let report = search_episode(&state, shippuuden, 1).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    drop(nyaa);
+
+    // The series' own episode beside them is taken.
+    let own = "[Group] Naruto - 01 [480p].mkv";
+    let mut rows = spin_off.to_vec();
+    rows.push((own, 0x8235));
+    let _nyaa = nyaa_listing(&rows).await;
+    let (state, naruto, _client, _root) = series_on_disk(20, "NARUTO", &[], default_config()).await;
+    let report = search_episode(&state, naruto, 1).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(report.grabbed[0].release_title, own);
+    unset_nyaa_base();
+}
+
 /// The franchise's name is still the first season's short name, and a
 /// subtitle of the series' own may follow it.
 #[tokio::test]

@@ -1165,11 +1165,14 @@ fn a_release_naming_more_than_the_series_is_no_match() {
     let metas = [
         SeriesMeta::from_series(&series(1, "DEATH NOTE", 37, 0)),
         SeriesMeta::from_series(&series(2, "Toaru Majutsu no Index", 24, 0)),
+        SeriesMeta::from_series(&series(3, "NARUTO", 220, 0)),
     ];
     for title in [
         "[Group] Death Note The Musical - 30 (1080p).mkv",
         "[Group] DEATH NOTE Another Story - 05 (1080p).mkv",
         "[Group] Toaru Majutsu no Index II - S01E05 [1080p][HEVC x265 10bit]",
+        "[NARUTO-BASE.RU] Naruto SD - 01 [720p][ENG].mkv",
+        "[HorribleSubs] Naruto SD - Rock Lee no Seishun Full-Power Ninden - 01 [720p].mkv",
     ] {
         assert_eq!(sweep_takes(title, &metas), None, "{title}");
     }
