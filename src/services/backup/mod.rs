@@ -203,6 +203,12 @@ pub fn parse_backup_name(name: &str) -> Option<(BackupKind, i64)> {
     None
 }
 
+/// Whether a file of this name is an archive this module wrote, or is
+/// writing.
+pub(crate) fn is_archive_name(name: &str) -> bool {
+    parse_backup_name(name.strip_suffix(".partial").unwrap_or(name)).is_some()
+}
+
 #[derive(Clone, Debug)]
 pub struct BackupFile {
     pub name: String,

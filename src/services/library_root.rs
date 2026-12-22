@@ -16,14 +16,13 @@ use crate::models::episode_tags;
 use crate::models::log::LogCategory;
 use crate::services::own_season::{self, SeriesFiles};
 use crate::services::post_processing::folder_read_whole;
-use crate::services::{logger, media};
+use crate::services::{backup, logger, media};
 
 const SAY_AGAIN_AFTER: Duration = Duration::from_secs(6 * 3600);
 
 /// The media root as it is now, `None` when it is not a folder Ryokan can
-/// list. A hidden entry is not counted, and neither is one of
-/// `own_folders`, which Ryokan may have made in it since the share went
-/// away.
+/// list. What Ryokan may have made in it since the share went away is not
+/// counted: a hidden entry, a backup's archive, one of `own_folders`.
 fn look_at(media_root: &str, own_folders: &[PathBuf]) -> Option<LibraryRoot> {
     let root = Path::new(media_root);
     let meta = std::fs::metadata(root).ok().filter(|m| m.is_dir())?;
@@ -34,20 +33,57 @@ fn look_at(media_root: &str, own_folders: &[PathBuf]) -> Option<LibraryRoot> {
         let _ = meta;
         0
     };
-    let mut entries = 0;
+    let mut held = Vec::new();
     for entry in std::fs::read_dir(root).ok()? {
         let entry = entry.ok()?;
-        if !entry.file_name().to_string_lossy().starts_with('.')
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with('.')
+            && !backup::is_archive_name(&name)
             && !own_folders.iter().any(|own| own.starts_with(entry.path()))
         {
-            entries += 1;
+            held.push(entry.path());
         }
     }
+    // Only a root with next to nothing in it is worth asking where its
+    // folders lead: one of `own_folders` can be on another disk, and a disk
+    // that hangs would hold up every search and import.
+    let only_own = held.len() <= own_folders.len()
+        && held
+            .iter()
+            .all(|entry| own_folders.iter().any(|own| leads_into(own, entry)));
     Some(LibraryRoot {
         path: media_root.to_string(),
         inode,
-        entries,
+        entries: if only_own { 0 } else { held.len() as i64 },
     })
+}
+
+/// Whether `own` is the folder `entry` or lies in it, though its path does
+/// not say so: it goes through a link or `..`, or is a second mount of the
+/// folder, as another Docker volume is. An `entry` that is itself a link is
+/// not followed: a show kept on the disk the backups go to is a show.
+fn leads_into(own: &Path, entry: &Path) -> bool {
+    let (Ok(own), Some(entry)) = (std::fs::canonicalize(own), folder_id(entry)) else {
+        return false;
+    };
+    own.ancestors()
+        .any(|at| folder_id(at).as_ref() == Some(&entry))
+}
+
+#[cfg(unix)]
+fn folder_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_dir() && meta.ino() != 0).then(|| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn folder_id(path: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_dir()
+        .then(|| std::fs::canonicalize(path).ok())
+        .flatten()
 }
 
 /// Whether `now` looks like what an unmounted share leaves, going by the

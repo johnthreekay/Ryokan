@@ -178,6 +178,102 @@ async fn a_backup_made_while_the_share_is_away_does_not_fill_the_root() {
     assert_eq!(lib.held().await, (vec![1], false));
 }
 
+/// Backups can go to the media root itself. Their archives lie among the
+/// series then, one more a day.
+#[tokio::test]
+async fn backups_in_the_root_itself_do_not_fill_it() {
+    use crate::services::backup::{BackupKind, backup_file_name, make_backup_dir};
+    for seen_before in [false, true] {
+        let mut lib = Library::new().await;
+        lib.cfg.backup_directory = lib.cfg.media_root.clone();
+        lib.import_the_first_episode().await;
+        lib.add_folders(2);
+        if seen_before {
+            assert!(lib.is_there().await);
+        }
+
+        lib.unmount();
+        make_backup_dir(&lib.root(), &lib.cfg.media_root).unwrap();
+        let day = 24 * 60 * 60;
+        for name in [
+            backup_file_name(BackupKind::Scheduled, 1_797_900_000),
+            backup_file_name(BackupKind::Scheduled, 1_797_900_000 + day),
+            backup_file_name(BackupKind::PreRestore, 1_797_900_000 + day + 60),
+            // The one being written.
+            backup_file_name(BackupKind::Scheduled, 1_797_900_000 + 2 * day) + ".partial",
+        ] {
+            std::fs::write(lib.root().join(name), b"archive").unwrap();
+            assert!(!lib.is_there().await, "seen before: {seen_before}");
+        }
+        assert_eq!(lib.held().await, (vec![1], true));
+
+        lib.mount_again();
+        assert!(lib.is_there().await);
+        assert_eq!(lib.held().await, (vec![1], false));
+    }
+}
+
+/// The backup folder and the recycle bin can be set by a path that does not
+/// start with the media root's and still leads into it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_own_folder_in_the_root_is_known_by_any_path() {
+    use std::os::unix::fs::symlink;
+    for below in ["backups", "ryokan/backups"] {
+        for by in ["a link", "dots", "the root is the link"] {
+            for is_bin in [false, true] {
+                let what = format!("{below}, {by}, bin: {is_bin}");
+                let mut lib = Library::new().await;
+                lib.import_the_first_episode().await;
+                lib.unmount();
+                let link = lib.disk.path().join("nas");
+                symlink(lib.root(), &link).unwrap();
+                let own = match by {
+                    "a link" => link.join(below),
+                    "dots" => lib.root().join("../anime").join(below),
+                    _ => {
+                        lib.cfg.media_root = link.to_string_lossy().into_owned();
+                        lib.root().join(below)
+                    }
+                };
+                // The folder is not made yet.
+                let set = own.to_string_lossy().into_owned();
+                if is_bin {
+                    lib.cfg.recycle_bin_path = set;
+                } else {
+                    lib.cfg.backup_directory = set;
+                }
+                assert!(!lib.is_there().await, "{what}");
+
+                crate::services::backup::make_backup_dir(&own, &lib.cfg.media_root).unwrap();
+                assert!(!lib.is_there().await, "{what}");
+                assert_eq!(lib.held().await, (vec![1], true), "{what}");
+
+                // A series beside it is a library.
+                std::fs::create_dir(lib.root().join("New")).unwrap();
+                assert!(lib.is_there().await, "{what}");
+            }
+        }
+    }
+}
+
+/// A library of one show, kept on the disk the backups go to and linked
+/// into the root.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_show_beside_the_backups_is_not_an_own_folder() {
+    let mut lib = Library::new().await;
+    lib.import_the_first_episode().await;
+    let other_disk = lib.disk.path().join("other-disk");
+    std::fs::rename(lib.root().join(TITLE), &other_disk).unwrap();
+    std::os::unix::fs::symlink(&other_disk, lib.root().join(TITLE)).unwrap();
+    let backups = other_disk.join("backups");
+    std::fs::create_dir(&backups).unwrap();
+    lib.cfg.backup_directory = backups.to_string_lossy().into_owned();
+    assert!(lib.is_there().await);
+    assert_eq!(lib.held().await, (vec![1], false));
+}
+
 #[tokio::test]
 async fn a_library_emptied_by_hand_is_still_the_library() {
     let lib = Library::new().await;
