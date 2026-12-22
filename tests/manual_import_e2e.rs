@@ -645,6 +645,33 @@ const MEDIA: &[Media] = &[
         "TV",
         12,
         2020,
+        Some(125367),
+    ),
+    (
+        125367,
+        "Kaguya-sama wa Kokurasetai: Ultra Romantic",
+        "Kaguya-sama: Love is War -Ultra Romantic-",
+        "TV",
+        13,
+        2022,
+        Some(151384),
+    ),
+    (
+        151384,
+        "Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai",
+        "Kaguya-sama: Love is War -The First Kiss That Never Ends-",
+        "TV",
+        4,
+        2023,
+        Some(194884),
+    ),
+    (
+        205081,
+        "Kaguya-sama wa Kokurasetai: Kanketsu-hen",
+        "",
+        "MOVIE",
+        0,
+        2026,
         None,
     ),
     (
@@ -760,7 +787,7 @@ const MEDIA: &[Media] = &[
         "SPECIAL",
         2,
         2025,
-        None,
+        Some(205081),
     ),
     (
         206875,
@@ -881,6 +908,42 @@ const MEDIA: &[Media] = &[
         None,
     ),
     (97667, "High School Fleet OVA", "", "OVA", 2, 2017, None),
+    (
+        696,
+        "Tenchi Muyou!",
+        "Tenchi Muyo! Tenchi Universe",
+        "TV",
+        26,
+        1995,
+        None,
+    ),
+    (
+        539,
+        "Tenchi Muyou! Ryououki Dai 1-ki",
+        "Tenchi Muyo! Ryo-Ohki",
+        "OVA",
+        6,
+        1992,
+        None,
+    ),
+    (
+        30,
+        "Shin Seiki Evangelion",
+        "Neon Genesis Evangelion",
+        "TV",
+        26,
+        1995,
+        Some(32),
+    ),
+    (
+        32,
+        "Shin Seiki Evangelion Movie: Air / Magokoro wo, Kimi ni",
+        "Neon Genesis Evangelion: The End of Evangelion",
+        "MOVIE",
+        1,
+        1997,
+        None,
+    ),
     // Not out yet, so AniList has no count: 0 reads as unknown.
     (
         206874,
@@ -1414,14 +1477,25 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("Lord of Mysteries", &[137667, 199448, 206874, 206875]),
     ("Sailor Moon Crystal", &[14751, 21462]),
     ("Guimi Zhi Zhu", &[206874, 206875, 199448, 137667]),
+    ("Guimi Zhi Zhu Xiaochou Pian", &[137667]),
     ("That Time I Got Reincarnated as a Slime", &[101280, 161802]),
     ("Kaguya-sama Love Is War", &[101921, 112641, 194884]),
     ("Kaguya-sama Stairway to Adulthood", &[194884]),
+    ("Tenchi Muyo", &[696, 539]),
+    ("Tenchi Muyo! Ryo-Ohki", &[539]),
+    ("Evangelion", &[32, 30]),
+    ("Neon Genesis Evangelion - The End of Evangelion", &[32]),
     ("Attack on Titan", &[16498, 20811]),
     ("Shingeki no Kyojin: Kuinaki Sentaku", &[20811]),
     ("Re Zero kara Hajimeru Break Time", &[21780]),
     ("Tensei shitara Slime Datta Ken - Coleus no Yume", &[161802]),
     ("Kaguya-sama wa Kokurasetai - Otona e no Kaidan", &[194884]),
+    ("Kaguya-sama wa Kokurasetai - Kaidan", &[194884]),
+    ("Kaguya-sama wa Kokurasetai - Ultra Romantic", &[125367]),
+    (
+        "Kaguya-sama wa Kokurasetai",
+        &[125367, 205081, 194884, 151384, 101921, 112641],
+    ),
     ("kaguya-sama love is war", &[101921, 112641]),
     ("kaguya-sama love is war season 2", &[112641]),
     ("Reincarnated as a Sword season 2", &[159042]),
@@ -1513,11 +1587,14 @@ fn media_json(m: &Media) -> serde_json::Value {
         0 => "NOT_YET_RELEASED",
         _ => "FINISHED",
     };
-    let edges: Vec<serde_json::Value> = sequel
-        .and_then(|sid| MEDIA.iter().find(|s| s.0 == sid))
-        .map(|s| {
+    let sequel = MEDIA.iter().find(|s| Some(s.0) == sequel);
+    let prequel = MEDIA.iter().find(|s| s.6 == Some(id));
+    let edges: Vec<serde_json::Value> = [("SEQUEL", sequel), ("PREQUEL", prequel)]
+        .into_iter()
+        .filter_map(|(relation, s)| Some((relation, s?)))
+        .map(|(relation, s)| {
             json!({
-                "relationType": "SEQUEL",
+                "relationType": relation,
                 "node": {
                     "id": s.0, "idMal": null,
                     "title": { "romaji": s.1, "english": s.2, "native": "" },
@@ -1526,7 +1603,6 @@ fn media_json(m: &Media) -> serde_json::Value {
                 }
             })
         })
-        .into_iter()
         .collect();
     json!({
         "id": id, "idMal": null,
@@ -2355,6 +2431,64 @@ async fn a_specials_folder_can_be_a_collection_of_shows() {
         ),
         // Nothing says whose specials they are.
         ("Anime/Specials/Lord of Mysteries - 03.mkv", 137667, true),
+    ])
+    .await;
+}
+
+/// A folder called what several entries' names have in common is the show's,
+/// and the film kept in it is the film.
+#[tokio::test]
+async fn a_film_in_a_folder_with_part_of_the_shows_name_is_the_film() {
+    assert_specials(&[(
+        "Evangelion/Specials/Neon Genesis Evangelion - The End of Evangelion - 01.mkv",
+        32,
+        false,
+    )])
+    .await;
+}
+
+/// In such a folder a number is the match's own only when the match can be
+/// no show and no season.
+#[tokio::test]
+async fn a_folder_with_part_of_the_shows_name_holds_specials() {
+    assert_specials(&[
+        // Past the entry's end.
+        (
+            "Kaguya-sama wa Kokurasetai/Specials/Kaguya-sama wa Kokurasetai - Otona e no Kaidan - 03.mkv",
+            194884,
+            true,
+        ),
+        // Only a part of the entry's name.
+        (
+            "Kaguya-sama wa Kokurasetai/Specials/Kaguya-sama wa Kokurasetai - Kaidan - 01.mkv",
+            194884,
+            true,
+        ),
+        // A season's extras are numbered under its name as well.
+        (
+            "Kaguya-sama wa Kokurasetai/Season 00/Kaguya-sama wa Kokurasetai - Ultra Romantic - 02.mkv",
+            125367,
+            true,
+        ),
+    ])
+    .await;
+}
+
+/// The show itself, by its full name in a folder with a part of it.
+#[tokio::test]
+async fn a_shows_full_name_in_a_folder_with_part_of_it_is_no_episode() {
+    assert_specials(&[
+        (
+            "Guimi Zhi Zhu/Specials/Guimi Zhi Zhu Xiaochou Pian - 12.mkv",
+            137667,
+            true,
+        ),
+        // An OVA can be the first of a franchise.
+        (
+            "Tenchi Muyo/Specials/Tenchi Muyo! Ryo-Ohki - 02.mkv",
+            539,
+            true,
+        ),
     ])
     .await;
 }
@@ -3635,6 +3769,9 @@ mod imports {
                 COLEUS,
             ),
             (194884, "Kaguya-sama Love Is War/Specials", OTONA),
+            // The start of all the show's names, and none of them in full.
+            (194884, "Kaguya-sama wa Kokurasetai/Specials", OTONA),
+            (194884, "Kaguya-sama wa Kokurasetai/Season 00", OTONA),
         ] {
             let rel = names.map(|n| format!("{folder}/{n}"));
             let got = imported(id, &[], &rel.each_ref().map(String::as_str)).await;

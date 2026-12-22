@@ -9,8 +9,10 @@
 //! The two are told apart by looking the folder's show up. The names alone
 //! cannot: `Guimi Zhi Zhu` is part of `Guimi Zhi Zhu: Xiaochou Pian` as
 //! `Attack on Titan` is of `Attack on Titan: No Regrets`, and only the first
-//! two are one show. Whatever stays unclear is a special, since a special
-//! taken for an episode can replace the real one.
+//! two are one show. A folder called what several entries' names begin with
+//! is the show's when AniList puts the match behind or under another of them
+//! ([`is_side_entry_of`]). Whatever stays unclear is a special, since a
+//! special taken for an episode can replace the real one.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -62,6 +64,34 @@ async fn search(folder: &ShowFolder) -> Result<Vec<AnimeEntry>, String> {
     Ok(ranked)
 }
 
+/// Whether a file called `title` names `pick` in full, and `pick` is an OVA,
+/// special or film that AniList lists after or under another entry `folder`
+/// is part of the name of (`Kaguya-sama wa Kokurasetai`). The folder is then
+/// the show's and not `pick`'s.
+///
+/// A season follows another as well, but its own extras are numbered under
+/// its name. The show itself follows none, whichever entry the search has
+/// first.
+async fn is_side_entry_of(folder: &str, title: &str, pick: &AnimeEntry) -> bool {
+    let no_season = matches!(
+        pick.format.to_ascii_uppercase().as_str(),
+        "OVA" | "SPECIAL" | "MOVIE"
+    );
+    if !no_season || !matching::is_called(title, matching::title_slots(pick)) {
+        return false;
+    }
+    let Ok(detail) = anilist::get_anime_detail(pick.id).await else {
+        return false;
+    };
+    detail.relations.iter().any(|r| {
+        matches!(r.relation_type.as_str(), "PREQUEL" | "PARENT")
+            && r.media_type == "ANIME"
+            && [&r.title_romaji, &r.title_english, &r.title_native]
+                .into_iter()
+                .any(|name| matching::says_no_more(folder, name))
+    })
+}
+
 async fn is_special(f: &CandidateFile, pick: &AnimeEntry, asked: &mut Asked) -> bool {
     let span = media::parse_file_path(&f.rel_path);
     if span.is_some_and(|s| s.season == Some(0)) {
@@ -103,9 +133,12 @@ async fn is_special(f: &CandidateFile, pick: &AnimeEntry, asked: &mut Asked) -> 
                     return true;
                 };
                 let names = mapping::every_name(&detail);
-                // Only the show's full name says whose folder it is: the
-                // first hit for a name several entries share is a guess.
-                if names.iter().any(|n| matching::same_name(&show.title, n)) {
+                // The first hit for a name several entries share is a guess.
+                // The show's full name says whose folder it is, and so does
+                // a match that can only be a side entry of that show.
+                if names.iter().any(|n| matching::same_name(&show.title, n))
+                    || is_side_entry_of(&show.title, title, pick).await
+                {
                     // Past the entry's count the number is not its own.
                     let past_the_end = pick
                         .episodes
