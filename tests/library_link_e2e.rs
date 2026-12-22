@@ -1866,7 +1866,7 @@ async fn an_abandoned_picker_on_a_film_trilogy_links_nothing() {
     let names = TRILOGY_FILES.map(String::from).to_vec();
     let grab = commit_grab_and_expand(&state, &row, names, TRILOGY, true).await;
     teardown();
-    assert_eq!(grab, None);
+    assert_eq!(grab, Ok(None));
     assert_eq!(count_series(&db).await, 0);
 }
 

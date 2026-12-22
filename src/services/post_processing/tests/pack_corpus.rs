@@ -258,6 +258,7 @@ async fn import_ticked(
     let selected = grab_commit::selected_file_names(files.iter().map(String::as_str), &wanted);
     let grab = grab_commit::commit_grab_and_expand(&fx.state, &pending, selected, title, true)
         .await
+        .unwrap()
         .unwrap();
     // The expansion runs on after the commit.
     for _ in 0..200 {

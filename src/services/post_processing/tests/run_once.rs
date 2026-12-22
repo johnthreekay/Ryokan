@@ -3011,6 +3011,7 @@ async fn import_a_picked_pack(pack: PickedPack<'_>) -> PickedPackResult {
         &state, &pending, names, pack.title, true,
     )
     .await
+    .unwrap()
     .expect("a grab row");
     let torrent = DownloadItem {
         hash: "pickedpack".into(),

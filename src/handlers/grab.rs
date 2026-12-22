@@ -1059,7 +1059,10 @@ pub async fn grab_selection(
         unwanted files is best-effort: the grab still commits and the \
         error is reported in the result. If the client rejects the \
         wanted files or the resume, nothing is committed: the response \
-        is 502 and the preview stays, so Confirm can be sent again. \
+        is 502 and the preview stays, so Confirm can be sent again. It \
+        also stays when the database does not take the grab (500). If the \
+        torrent runs by then and neither Confirm nor a cancel follows, the \
+        walkaway sweep records the grab. \
         Returns 404 if the preview was already committed or swept. \
         \
         NOTE: unlike grab_cancel, confirm does NOT gate on \
@@ -1080,6 +1083,7 @@ pub async fn grab_selection(
         (status = 400, description = "preview_id missing, file list not yet populated, or no file selected"),
         (status = 404, description = "Preview not found"),
         (status = 409, description = "The release is downloading for another series; nothing was changed"),
+        (status = 500, description = "The database did not take the grab; Confirm can be sent again"),
         (status = 502, description = "The download client rejected the selection or the resume; nothing was committed"),
         (status = 503, description = "The preview's download client is no longer available"),
     ),
@@ -1193,6 +1197,22 @@ pub async fn grab_confirm(
         }
     };
 
+    // Kept before the client is asked: the walkaway sweep goes by it when the
+    // grab can't be recorded below, and the picker's own post of it may have
+    // been refused as well.
+    let selection = serde_json::to_string(&wanted)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    pending_grabs::set_wanted_indices(&state.db, &form.preview_id, &selection)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "Ryokan could not save the file selection, so nothing was grabbed. Try Confirm again. ({e})"
+                ),
+            )
+        })?;
+
     let mut file_priority_errors: Vec<String> = Vec::new();
     if !joins
         && !unwanted.is_empty()
@@ -1236,8 +1256,10 @@ pub async fn grab_confirm(
         ));
     }
 
+    pending_grabs::note_started(&form.preview_id, &wanted);
+
     // Commit before deleting the pending row: a failed commit leaves it for
-    // the sweep.
+    // another Confirm, or for the sweep.
     if row.series_id.is_none() && link.is_none() && release_title != row.info_hash {
         let (series_id, outcome) =
             grab_commit::link_series(&state, &row, &selected_filenames, &release_title, is_batch)
@@ -1257,6 +1279,14 @@ pub async fn grab_confirm(
                 is_batch,
             )
             .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "The torrent started, but Ryokan could not save the grab. Try Confirm again. ({e})"
+                    ),
+                )
+            })?
         }
     };
 
@@ -3055,6 +3085,114 @@ mod tests {
             "a torrent left paused is not a grab: {res:?}"
         );
         assert_eq!(commit_footprint(&db, "pid-paused").await, (0, 0, true));
+    }
+
+    /// The database is busy when the grab of the started torrent is to be
+    /// recorded. Confirm says so and the preview stays: pressed again, it
+    /// records the grab. When the browser is gone instead, the walkaway sweep
+    /// does, for the files confirmed and without asking the client again.
+    #[tokio::test]
+    async fn confirm_keeps_the_preview_when_the_database_refuses_the_grab() {
+        // A commit starts auto-expand, which asks the metadata providers.
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        for browser_dies in [false, true] {
+            let db = in_memory_pool().await;
+            seed_pack_preview(&db, "pid-busy").await;
+            // The picker's own post, from before the last file was unticked.
+            pending_grabs::set_wanted_indices(&db, "pid-busy", "[0,1,2]")
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER busy BEFORE INSERT ON grabbed_torrents \
+                 BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+            let client = std::sync::Arc::new(FlakyClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            let confirm = || {
+                grab_confirm(
+                    State(state.clone()),
+                    Json(GrabConfirmForm {
+                        preview_id: "pid-busy".into(),
+                        wanted_indices: vec![0, 1],
+                        unblock: false,
+                    }),
+                )
+            };
+
+            let res = confirm().await;
+            let Err((status, message)) = res else {
+                panic!("a grab with no row is never imported: {res:?}");
+            };
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(message.contains("database is locked"), "{message}");
+            assert_eq!(commit_footprint(&db, "pid-busy").await, (0, 0, true));
+            let asked = client.calls.lock().unwrap().clone();
+            assert_eq!(asked, ["wanted=false [2]", "wanted=true [0, 1]", "resume"]);
+
+            sqlx::query("DROP TRIGGER busy").execute(&db).await.unwrap();
+            if browser_dies {
+                sqlx::query("UPDATE pending_grabs SET heartbeat_at = 0")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                assert_eq!(crate::services::grab_sweep::sweep_once(&state).await, Ok(1));
+                assert_eq!(*client.calls.lock().unwrap(), asked);
+            } else {
+                assert!(confirm().await.expect("the retry commits").ok);
+            }
+            let case = format!("browser dies: {browser_dies}");
+            assert_eq!(
+                grabs(&db).await,
+                [("pending".to_string(), "[1,2]".to_string())],
+                "{case}"
+            );
+            assert_eq!(grabbed_tags(&db).await, [1, 2], "{case}");
+            assert!(pending_grabs::get(&db, "pid-busy").await.unwrap().is_none());
+        }
+    }
+
+    /// The database takes no write at all: nothing is started, and the
+    /// message says that nothing was grabbed.
+    #[tokio::test]
+    async fn confirm_starts_nothing_when_the_selection_cannot_be_saved() {
+        let db = in_memory_pool().await;
+        seed_pack_preview(&db, "pid-locked").await;
+        sqlx::query(
+            "CREATE TRIGGER busy BEFORE UPDATE ON pending_grabs \
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let client = std::sync::Arc::new(FlakyClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+        let res = grab_confirm(
+            State(state),
+            Json(GrabConfirmForm {
+                preview_id: "pid-locked".into(),
+                wanted_indices: vec![0, 1],
+                unblock: false,
+            }),
+        )
+        .await;
+
+        let Err((status, message)) = res else {
+            panic!("nothing was saved: {res:?}");
+        };
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(message.contains("nothing was grabbed"), "{message}");
+        assert!(client.calls.lock().unwrap().is_empty());
+        assert_eq!(commit_footprint(&db, "pid-locked").await, (0, 0, true));
     }
 
     #[tokio::test]

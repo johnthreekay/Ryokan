@@ -35,6 +35,10 @@ use crate::services::{media, post_processing};
 /// (no series, empty title, or a live row for the hash that this series
 /// can't join).
 ///
+/// `Err` when the database did not take the row but may later. The torrent
+/// runs, and without a row nothing imports it, so the caller keeps the
+/// pending grab for another try.
+///
 /// `filenames` comes from [`selected_file_names`]: the client's whole list in
 /// its order, an empty name for each file left out. Auto-expand routes only
 /// named files, and its routes hold the client's file indices, which is how
@@ -48,7 +52,7 @@ pub async fn commit_grab_and_expand(
     filenames: Vec<String>,
     release_title: &str,
     is_batch: bool,
-) -> Option<i64> {
+) -> Result<Option<i64>, String> {
     // A Search-page grab carries no series: link it the way the same grab
     // without the picker is (`handlers::search::grab_release`), or it never
     // imports. `grab_confirm` resolves it first to report the outcome; the
@@ -64,7 +68,7 @@ pub async fn commit_grab_and_expand(
                 &row.info_hash,
             )
             .await;
-            return None;
+            return Ok(None);
         }
         None => match link_series(state, row, &filenames, release_title, is_batch)
             .await
@@ -80,7 +84,7 @@ pub async fn commit_grab_and_expand(
                     &format!("{} ({})", release_title, row.info_hash),
                 )
                 .await;
-                return None;
+                return Ok(None);
             }
         },
     };
@@ -93,7 +97,7 @@ pub async fn commit_grab_and_expand(
             &row.info_hash,
         )
         .await;
-        return None;
+        return Ok(None);
     }
 
     let being_added = library_add::awaits_metadata(&state.db, series_id);
@@ -185,7 +189,7 @@ pub async fn commit_grab_and_expand(
                     &row.info_hash,
                 )
                 .await;
-                return None;
+                return Ok(None);
             };
             joined = true;
             id
@@ -198,7 +202,11 @@ pub async fn commit_grab_and_expand(
                 &format!("{} ({})", e, row.info_hash),
             )
             .await;
-            return None;
+            return if may_pass_later(&e) {
+                Err(e.to_string())
+            } else {
+                Ok(None)
+            };
         }
     };
 
@@ -240,7 +248,7 @@ pub async fn commit_grab_and_expand(
     // of the list.
     if joined {
         // The joined grab already announced and expanded it.
-        return Some(grab_id);
+        return Ok(Some(grab_id));
     }
     notifications::emit_grabbed(
         state,
@@ -285,7 +293,15 @@ pub async fn commit_grab_and_expand(
         });
     }
 
-    Some(grab_id)
+    Ok(Some(grab_id))
+}
+
+/// Whether a refused write may go through when it is sent again: the
+/// database was busy or the disk full. A broken constraint stays broken (the
+/// series is gone), and trying forever would hold the release's pending
+/// grab open.
+fn may_pass_later(error: &sqlx::Error) -> bool {
+    !matches!(error, sqlx::Error::Database(e) if e.kind() != sqlx::error::ErrorKind::Other)
 }
 
 /// What a person chose in the picker.
@@ -1423,7 +1439,9 @@ mod tests {
         let db = in_memory_pool().await;
         let state = build_test_app_state(db.clone(), None);
         let row = pending_grab_for(None, "deadbeef");
-        let result = commit_grab_and_expand(&state, &row, vec![], "deadbeef", false).await;
+        let result = commit_grab_and_expand(&state, &row, vec![], "deadbeef", false)
+            .await
+            .unwrap();
         assert!(result.is_none());
         // Nothing was written.
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents")
@@ -1452,6 +1470,7 @@ mod tests {
             true,
         )
         .await
+        .unwrap()
         .expect("a grab row");
         let recorded: (i64, String) =
             sqlx::query_as("SELECT series_id, episode_numbers FROM grabbed_torrents WHERE id = ?")
@@ -1469,7 +1488,9 @@ mod tests {
         let series_id = seed_series(&db, 1, "Show").await;
         let state = build_test_app_state(db.clone(), None);
         let row = pending_grab_for(Some(series_id), "deadbeef");
-        let result = commit_grab_and_expand(&state, &row, vec!["a.mkv".into()], "  ", false).await;
+        let result = commit_grab_and_expand(&state, &row, vec!["a.mkv".into()], "  ", false)
+            .await
+            .unwrap();
         assert!(result.is_none());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grabbed_torrents")
             .fetch_one(&db)
@@ -1494,6 +1515,7 @@ mod tests {
             false,
         )
         .await
+        .unwrap()
         .expect("commit should succeed and return a grab id");
 
         let (got_hash, got_series, got_eps): (String, i64, String) = sqlx::query_as(
@@ -1619,6 +1641,7 @@ mod tests {
         let row = pending_grab_for(Some(series_id), "unparseable01");
         let id = commit_grab_and_expand(&state, &row, vec![], "Some Movie [1080p]", false)
             .await
+            .unwrap()
             .expect("commit should succeed even with unparseable title");
         let eps: String =
             sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
@@ -1644,6 +1667,7 @@ mod tests {
 
         let first = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01.mkv", false)
             .await
+            .unwrap()
             .expect("first commit");
         // As an automatic path leaves the grab it began.
         sqlx::query("UPDATE grabbed_torrents SET automatic = 1 WHERE id = ?")
@@ -1652,8 +1676,9 @@ mod tests {
             .await
             .unwrap();
 
-        let second =
-            commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01-02.mkv", false).await;
+        let second = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01-02.mkv", false)
+            .await
+            .unwrap();
         assert_eq!(second, Some(first), "the same grab, joined");
         let (count, episodes): (i64, String) = sqlx::query_as(
             "SELECT COUNT(*), MAX(episode_numbers) FROM grabbed_torrents \
@@ -1675,8 +1700,9 @@ mod tests {
         assert_eq!(tagged, vec![1, 2]);
 
         let elsewhere = pending_grab_for(Some(other), "dup-hash-1");
-        let third =
-            commit_grab_and_expand(&state, &elsewhere, vec![], "[G] Show - 01.mkv", false).await;
+        let third = commit_grab_and_expand(&state, &elsewhere, vec![], "[G] Show - 01.mkv", false)
+            .await
+            .unwrap();
         assert!(third.is_none(), "another series' download is not joined");
         let tagged_elsewhere: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
@@ -1728,6 +1754,7 @@ mod tests {
             let files = files.map(String::from).to_vec();
             let id = commit_grab_and_expand(&state, &row, files, TITLE, true)
                 .await
+                .unwrap()
                 .expect("commit");
             assert_eq!(
                 grabbed_torrents::files_were_picked(&db, id).await.unwrap(),
@@ -1759,6 +1786,7 @@ mod tests {
         row.download_client_id = Some(7);
         let id = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 01.mkv", false)
             .await
+            .unwrap()
             .expect("commit");
         let stamped: Option<i64> =
             sqlx::query_scalar("SELECT download_client_id FROM grabbed_torrents WHERE id = ?")
@@ -1778,6 +1806,7 @@ mod tests {
         let row = pending_grab_for(Some(series_id), "null-stamp-hash");
         let id = commit_grab_and_expand(&state, &row, vec![], "[G] Show - 02.mkv", false)
             .await
+            .unwrap()
             .expect("commit");
         let stamped: Option<i64> =
             sqlx::query_scalar("SELECT download_client_id FROM grabbed_torrents WHERE id = ?")
@@ -1796,6 +1825,7 @@ mod tests {
         let row = pending_grab_for(Some(series_id), "batch-hash");
         let id = commit_grab_and_expand(&state, &row, vec![], "[G] Show 01-12 Batch [1080p]", true)
             .await
+            .unwrap()
             .expect("commit");
         let is_batch: i64 =
             sqlx::query_scalar("SELECT is_batch FROM grabbed_torrents WHERE id = ?")
@@ -3028,6 +3058,7 @@ mod tests {
             true,
         )
         .await
+        .unwrap()
         .expect("a grab row");
         let recorded: String =
             sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
