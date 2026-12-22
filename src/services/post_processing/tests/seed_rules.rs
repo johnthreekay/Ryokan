@@ -167,7 +167,7 @@ impl DownloadClient for OneTorrent {
 }
 
 /// A tracker with a ratio and a seed time.
-async fn tracker(fx: &ImportFixture) -> i64 {
+pub(super) async fn tracker(fx: &ImportFixture) -> i64 {
     insert_indexer(
         &fx.db,
         IndexerForm {

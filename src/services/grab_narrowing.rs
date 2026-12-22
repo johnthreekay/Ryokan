@@ -156,7 +156,11 @@ impl Added {
     ) {
         let owed = self.narrowing == Narrowing::Owed;
         if let Some(id) = grab_id {
-            let _ = grabbed_torrents::set_narrowing_owed(db, id, owed).await;
+            let _ = if self.kept().is_some() {
+                grabbed_torrents::set_narrowed(db, id).await
+            } else {
+                grabbed_torrents::set_narrowing_owed(db, id, owed).await
+            };
         }
         if !owed {
             return;
@@ -251,7 +255,11 @@ async fn finish(
     match narrow_and_start(client, hash, files, detail).await {
         Ok(kept) => {
             if let Some(id) = grab_id {
-                let _ = grabbed_torrents::set_narrowing_owed(db, id, false).await;
+                let _ = if kept.is_some() {
+                    grabbed_torrents::set_narrowed(db, id).await
+                } else {
+                    grabbed_torrents::set_narrowing_owed(db, id, false).await
+                };
             }
             if let Some(kept) = kept {
                 let names: Vec<&str> = kept.iter().map(|&i| files[i].name.as_str()).collect();

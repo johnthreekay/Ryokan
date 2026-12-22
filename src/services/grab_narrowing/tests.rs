@@ -453,6 +453,44 @@ async fn a_sample_the_client_skipped_does_not_stop_the_narrowing() {
     assert_eq!(client.calls(), ["skip [0, 2, 3]", "start"]);
 }
 
+/// A client that stopped uncleanly comes back with every file wanted.
+#[tokio::test]
+async fn a_narrowed_pack_the_client_forgot_is_narrowed_again() {
+    let client = PackClient::new(Add::NoListYet, films());
+    let (state, series_id) = library(&client, true).await;
+    let id = owed_grab(&state.db, series_id).await;
+    settle_owed(&state).await;
+    *client.files.lock().unwrap() = films();
+
+    grabbed_torrents::owe_what_the_client_lost(&state.db, id)
+        .await
+        .unwrap();
+    settle_owed(&state).await;
+
+    assert_eq!(
+        client.calls(),
+        ["skip [0, 2]", "start", "skip [0, 2]", "start"]
+    );
+}
+
+/// One that was taken whole is not narrowed now either.
+#[tokio::test]
+async fn a_pack_taken_whole_stays_whole_after_the_client_forgot_it() {
+    let client = PackClient::new(Add::NoListYet, films());
+    let (state, series_id) = library(&client, true).await;
+    let id = owed_grab(&state.db, series_id).await;
+    grabbed_torrents::set_narrowing_owed(&state.db, id, false)
+        .await
+        .unwrap();
+
+    grabbed_torrents::owe_what_the_client_lost(&state.db, id)
+        .await
+        .unwrap();
+    settle_owed(&state).await;
+
+    assert_eq!(client.calls(), Vec::<String>::new());
+}
+
 /// A download the person ended is not started again, and grabbing the
 /// release afresh starts with nothing owed.
 #[tokio::test]

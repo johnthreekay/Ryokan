@@ -32,6 +32,7 @@ mod seed_rules;
 pub(crate) mod single_entry;
 mod state;
 pub mod temp_sweep;
+pub(crate) mod unlabeled;
 
 use artwork_copy::{copy_series_and_season_poster, copy_series_banner_and_backdrop};
 pub use client_cleanup::{
@@ -6151,6 +6152,18 @@ async fn give_up_if_never_told_apart(
     .await;
 }
 
+/// Whether the grab's own client still has its download and only stopped
+/// listing it as Ryokan's ([`unlabeled::take_back`]).
+async fn lost_its_label(state: &AppState, grab: &grabbed_torrents::GrabbedTorrent) -> bool {
+    let Some(id) = grab.download_client_id else {
+        return false;
+    };
+    match state.client_by_id(id).await {
+        Some(client) => unlabeled::take_back(&state.db, &*client, grab).await,
+        None => false,
+    }
+}
+
 /// End a grab that is not in its client's list: one over a minute old was
 /// removed there, or never arrived. Not one whose client's entry was just
 /// deleted (`may_get_its_client_back`).
@@ -6169,6 +6182,7 @@ async fn end_if_gone_from_client(
         state::sqlite_age_secs(&grab.grabbed_at).is_some_and(|age| age - listing_age_secs > 60);
     if !stale_when_listed
         || grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
+        || lost_its_label(state, grab).await
         || !grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
             .await
             .unwrap_or(false)

@@ -1654,11 +1654,22 @@ async fn download_progress_within(
             {
                 continue;
             }
+            let stale = crate::services::post_processing::grab_is_stale(&grab.grabbed_at, 30);
+            if listing_came_back
+                && stale
+                && let Some(client) = grab.download_client_id.and_then(|id| pool.clients.get(&id))
+                && crate::services::post_processing::unlabeled::take_back(
+                    &state.db, &**client, grab,
+                )
+                .await
+            {
+                continue;
+            }
             // Only a still-pending grab: post-processing may have imported
             // it since this poll read it, and `removed` over `imported`
             // would take the episode's tags.
             if listing_came_back
-                && crate::services::post_processing::grab_is_stale(&grab.grabbed_at, 30)
+                && stale
                 && !grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
                 && crate::models::grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
                     .await

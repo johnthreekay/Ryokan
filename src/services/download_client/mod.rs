@@ -222,6 +222,19 @@ pub trait DownloadClient: Send + Sync {
         Ok(None)
     }
 
+    /// Take back a torrent [`list_scoped`](Self::list_scoped) misses
+    /// although the client has it: one that came out of an unclean stop
+    /// of the client without what Ryokan lists it by. `true` when it is
+    /// Ryokan's again. `grab_age_secs` is how long ago it was grabbed.
+    /// Whatever else Ryokan had asked for is lost with it (the files
+    /// kept, the seed limits) and is the caller's to ask for again.
+    ///
+    /// Never one another app or the person has claimed since. The default
+    /// is a client that loses nothing.
+    async fn reclaim(&self, _info_hash: &str, _grab_age_secs: i64) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Files inside a torrent; empty while metadata isn't in yet (qBit
     /// answers 404, Deluge and Transmission an empty list). See
     /// [`wait_for_files`].

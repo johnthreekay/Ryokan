@@ -40,6 +40,7 @@ mod sabnzbd_output;
 mod script_at_work;
 mod seed_rules;
 mod tvdb_tags;
+mod unlabeled;
 mod unstamped;
 #[cfg(unix)]
 mod unusable_files;

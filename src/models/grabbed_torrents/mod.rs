@@ -1274,7 +1274,8 @@ pub async fn is_automatic(db: &SqlitePool, grab_id: i64) -> bool {
 }
 
 /// Record whether the grab's download is still to be narrowed to its
-/// series' files (`services::grab_narrowing`).
+/// series' files (`services::grab_narrowing`): `narrowing_owed` is 1 for
+/// one that is, 2 for one that was ([`set_narrowed`]), else 0.
 pub async fn set_narrowing_owed(
     db: &SqlitePool,
     grab_id: i64,
@@ -1285,6 +1286,32 @@ pub async fn set_narrowing_owed(
         .bind(grab_id)
         .execute(db)
         .await?;
+    Ok(())
+}
+
+/// Record that the grab's download was narrowed to its series' files, so
+/// that [`owe_what_the_client_lost`] knows to do it again.
+pub async fn set_narrowed(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET narrowing_owed = 2 WHERE id = ?")
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The client lost what it was told about the grab's download: one that
+/// was narrowed is to be narrowed again, and one under an indexer's seed
+/// rules is owed them again.
+pub async fn owe_what_the_client_lost(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE grabbed_torrents SET \
+             narrowing_owed = CASE narrowing_owed WHEN 2 THEN 1 ELSE narrowing_owed END, \
+             seed_rules_owed = CASE respect_seed_rules WHEN 1 THEN 1 ELSE seed_rules_owed END \
+         WHERE id = ?",
+    )
+    .bind(grab_id)
+    .execute(db)
+    .await?;
     Ok(())
 }
 

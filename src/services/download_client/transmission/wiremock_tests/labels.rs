@@ -25,6 +25,8 @@ struct Held {
     added: bool,
     labels: Vec<String>,
     calls: Vec<(String, Value)>,
+    /// How long the daemon has been up.
+    up_for_secs: i64,
 }
 
 impl Held {
@@ -85,6 +87,9 @@ impl Respond for Daemon {
                     _ => {}
                 }
                 json!({})
+            }
+            "session-stats" => {
+                json!({"current-stats": {"secondsActive": held.up_for_secs, "sessionCount": 1}})
             }
             "torrent-remove" => {
                 held.added = false;
@@ -233,4 +238,50 @@ async fn a_version_with_no_labels_is_refused_by_test_and_before_any_add() {
 async fn test_answers_the_version_on_3_00() {
     let (_server, client, _) = daemon("3.00 (bb6b5a062e)", 16, "ryokan-anime").await;
     assert_eq!(client.test().await.as_deref(), Ok("3.00 (bb6b5a062e)"));
+}
+
+/// Killed before it saved the label, the daemon comes back with the bare
+/// torrent.
+#[tokio::test]
+async fn a_label_lost_when_the_daemon_was_killed_is_put_back() {
+    let (_server, client, held) = daemon("4.1.5", 19, "ryokan-anime").await;
+    client.add_torrent(URL, HASH).await.expect("add");
+    {
+        let mut held = held.lock().unwrap();
+        held.labels.clear();
+        held.up_for_secs = 20;
+    }
+    assert_eq!(listed(&client).await, Vec::<String>::new());
+
+    assert_eq!(client.reclaim(HASH, 75).await, Ok(true));
+    assert_eq!(listed(&client).await, [HASH]);
+}
+
+#[tokio::test]
+async fn a_torrent_someone_else_has_claimed_is_left_alone() {
+    for (added, labels, up_for_secs) in [
+        // Another app's label, or the person's.
+        (true, vec!["movies".to_string()], 20),
+        // Cleared by hand: the daemon has been up since before the grab.
+        (true, vec![], 86_400),
+        // Removed in the client.
+        (false, vec![], 20),
+    ] {
+        let (_server, client, held) = daemon("4.1.5", 19, "ryokan-anime").await;
+        {
+            let mut held = held.lock().unwrap();
+            held.added = added;
+            held.labels = labels.clone();
+            held.up_for_secs = up_for_secs;
+        }
+
+        assert_eq!(
+            client.reclaim(HASH, 75).await,
+            Ok(false),
+            "{added} {labels:?} {up_for_secs}"
+        );
+        let held = held.lock().unwrap();
+        assert_eq!(held.labels, labels);
+        assert!(held.calls_to("torrent-set").is_empty());
+    }
 }
