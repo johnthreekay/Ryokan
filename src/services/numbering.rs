@@ -314,16 +314,31 @@ impl Numbering {
             return self;
         };
         match self.tag_prior(season) {
-            Some(prior) => Numbering {
+            Some(prior) if prior > 0 => Numbering {
                 offset: prior,
                 reading: Reading::Absolute,
                 ..self
             },
-            None if self.reading == Reading::Absolute => Numbering {
+            _ if self.reading == Reading::Absolute => Numbering {
                 reading: Reading::Relative,
                 ..self
             },
-            None => self,
+            _ => self,
+        }
+    }
+
+    /// The reading for a target already counted on by `offset`, as the
+    /// franchise pass searches one: every number as it stands. The season
+    /// the entry's tags count on in stays one of its own (`S01E16` for a
+    /// second cour's episode 3 after 13), unless those tags start from
+    /// another episode than `offset` and the target is no number of theirs.
+    pub fn counted_on(self, offset: i32) -> Self {
+        Numbering {
+            tag_season: self
+                .tag_season
+                .filter(|tag| tag.prior == offset)
+                .map(|tag| TagSeason { prior: 0, ..tag }),
+            ..Numbering::relative()
         }
     }
 
@@ -605,6 +620,33 @@ mod tests {
         assert!(!tagged.accepts(&set(&[1]), 1), "S01E01 is the first cour's");
         assert_eq!(n.for_tag(Some(2)), n);
         assert_eq!(n.for_tag(None), n);
+    }
+
+    /// The franchise pass counts episode 3 on to 16 itself, so the tag
+    /// adds nothing more and still names one of the cour's seasons.
+    #[test]
+    fn a_target_counted_on_beforehand_keeps_the_season_its_tags_count_in() {
+        let own = Numbering::either(13).with_tag_season(Some(TagSeason {
+            season: 1,
+            prior: 13,
+        }));
+        let pass = own.counted_on(13);
+        let anchors = crate::services::release_title::SeriesAnchors::default();
+        let release = |title: &str| crate::services::release_title::parse(title);
+        let first = release("[Group] Show S01E16 (1080p).mkv");
+        assert!(!Numbering::relative().season_allowed(&first, 2, &anchors));
+        assert!(pass.season_allowed(&first, 2, &anchors));
+        assert!(!pass.season_allowed(&release("[Group] Show S03E16.mkv"), 2, &anchors));
+        assert!(pass.for_tag(Some(1)).accepts(&set(&[16]), 16));
+        assert!(!pass.for_tag(Some(1)).accepts(&set(&[29]), 16));
+        assert!(pass.for_tag(None).accepts(&set(&[16]), 16));
+        // Re:Zero 2nd Season Part 2 is 13 into season 2 and 38 into the
+        // show: 41 is no number of season 2.
+        let rezero = Numbering::either(38).with_tag_season(Some(TagSeason {
+            season: 2,
+            prior: 13,
+        }));
+        assert_eq!(rezero.counted_on(38), Numbering::relative());
     }
 
     /// Re:Zero 2nd Season Part 2: 38 episodes before it in the show, 13 in

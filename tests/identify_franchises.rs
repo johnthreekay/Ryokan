@@ -108,6 +108,20 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[AnimeSkulls] Jojo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) Episode 01 [1080p] [Dual.Audio] [x265] [RD]",
         Target,
     ),
+    // The second cour's weekly goes by the show's name, under the season
+    // both cours share: only the number says which. (Nyaa.)
+    (
+        "chitose",
+        198727,
+        "Chitose Is in the Ramune Bottle S01E16 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+        Target,
+    ),
+    (
+        "chitose",
+        180082,
+        "Chitose Is in the Ramune Bottle S01E16 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+        Rival(Structure, 198727),
+    ),
     // Sibling-overlap cases. (Constructed.)
     (
         "jujutsu-kaisen",
@@ -766,6 +780,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("danmachi", &[20920]),
     ("tales-of-zestiria", &[21221]),
     ("kusuriya-no-hitorigoto", &[161645]),
+    ("chitose", &[180082]),
 ];
 
 /// Fetches the fixtures from AniList and anibridge. One GraphQL request

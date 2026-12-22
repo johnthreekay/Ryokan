@@ -599,8 +599,7 @@ async fn find_all_for_target_with_probes(
             aliases: &franchise_pass.aliases,
             gate: &franchise_precompute,
             target: &franchise_pass.target,
-            // `target` already carries the absolute number.
-            numbering: Numbering::relative(),
+            numbering: franchise_pass.numbering,
             own_reading: Some(franchise_pass.own_reading),
             ..ctx
         };
@@ -1564,7 +1563,7 @@ async fn collect_scored_for_target(
             aliases: &franchise_pass.aliases,
             gate: &franchise_precompute,
             target: &franchise_pass.target,
-            numbering: Numbering::relative(),
+            numbering: franchise_pass.numbering,
             own_reading: Some(franchise_pass.own_reading),
             ..ctx
         };
@@ -2869,6 +2868,9 @@ struct SeriesSearchCtx {
 struct FranchisePass {
     /// The absolute episode.
     target: SearchTarget,
+    /// How a release's numbers are held against that target
+    /// ([`Numbering::counted_on`]).
+    numbering: Numbering,
     /// The series' own numbering and the episode searched for
     /// ([`is_another_of_its_season`]).
     own_reading: (Numbering, i32),
@@ -2903,6 +2905,7 @@ impl SeriesSearchCtx {
         );
         Some(FranchisePass {
             target,
+            numbering: self.numbering.counted_on(self.franchise_offset),
             own_reading: (self.numbering, *ep),
             aliases: dedupe_strings([self.franchise_aliases.clone(), seasons].concat()),
             queries,

@@ -1,0 +1,69 @@
+{
+  "name": "chitose",
+  "roots": [
+    180082
+  ],
+  "nodes": [
+    {
+      "id": 180082,
+      "mal_id": 59517,
+      "title_romaji": "Chitose-kun wa Ramune Bin no Naka",
+      "title_english": "Chitose Is in the Ramune Bottle",
+      "title_native": "千歳くんはラムネ瓶のなか",
+      "synonyms": [
+        "Ramune no Bin ni Shizunda Biidama no Tsuki",
+        "ラムネの瓶に沈んだビー玉の月",
+        "Chiramune",
+        "チラムネ",
+        "ชีวิตรสโซดาของจิโตะเสะคุง"
+      ],
+      "format": "TV",
+      "episodes": 13,
+      "season_year": 2025,
+      "end_year": 2026
+    },
+    {
+      "id": 198727,
+      "mal_id": 62484,
+      "title_romaji": "Chitose-kun wa Ramune Bin no Naka Part 2",
+      "title_english": "Chitose Is in the Ramune Bottle 2nd Cour",
+      "title_native": "千歳くんはラムネ瓶のなか 2クール",
+      "synonyms": [
+        "Chiramune",
+        "チラムネ",
+        "Chitose Is in the Ramune Bottle Part 2"
+      ],
+      "format": "TV",
+      "episodes": 11,
+      "season_year": 2026,
+      "end_year": 2026
+    }
+  ],
+  "edges": [
+    {
+      "from": 180082,
+      "to": 198727,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 198727,
+      "to": 180082,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 180082,
+      "tvdb_id": 453057,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 198727,
+      "tvdb_id": 453057,
+      "season": 1,
+      "episode_offset": 13
+    }
+  ],
+  "offsets": []
+}

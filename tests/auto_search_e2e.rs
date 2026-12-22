@@ -2706,7 +2706,7 @@ async fn alternate_title_drives_the_queries_and_counts_as_exact() {
 // ─── A second cour numbered on from the first ────────────────────
 
 /// Answers a search as Nyaa does: the releases whose titles hold every word
-/// of the query.
+/// of the query, a number inside a word included (`17` finds `S02E17`).
 struct Index(Vec<(&'static str, &'static str, u64, i32)>);
 
 impl wiremock::Respond for Index {
@@ -2728,7 +2728,11 @@ impl wiremock::Respond for Index {
             .0
             .iter()
             .filter(|(_, title, ..)| {
-                let title = words(title);
+                let numbers = title
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string);
+                let title: Vec<String> = words(title).into_iter().chain(numbers).collect();
                 asked.iter().all(|w| title.contains(w))
             })
             .map(|(hash, title, view_id, seeders)| {
@@ -2835,15 +2839,21 @@ async fn search_one_cour(
         .map(|row| (row.id, row.tvdb_id, row.season, row.episode_offset))
         .collect();
     ryokan::services::anibridge::seed_tvdb_placements_for_tests(&placements).await;
+    let tag_season = ryokan::services::anibridge::tag_season(anilist_id, offset.0)
+        .await
+        .flatten();
     let entry = details.iter().find(|d| d.id == anilist_id).unwrap();
     let series_id =
         ryokan::test_support::seed_series(&state.db, anilist_id, &entry.title_english).await;
     sqlx::query(
         "UPDATE series SET status = 'FINISHED', cumulative_prior_episodes = ?, \
-         cumulative_offset_source = ? WHERE id = ?",
+         cumulative_offset_source = ?, cumulative_offset_season = ?, \
+         cumulative_offset_season_prior = ? WHERE id = ?",
     )
     .bind(offset.0)
     .bind(offset.1)
+    .bind(tag_season.map(|tag| tag.season))
+    .bind(tag_season.map(|tag| tag.prior))
     .bind(series_id)
     .execute(&state.db)
     .await
@@ -2926,6 +2936,24 @@ async fn a_second_cours_episode_is_searched_for_and_taken_by_its_number_in_the_s
             "{asked:?}"
         );
     }
+}
+
+/// The second cour's weekly goes by the show's name and counts on under
+/// the season's tag, `S01E16` for the cour's episode 3.
+#[tokio::test]
+async fn a_second_cours_weekly_under_the_first_seasons_tag_is_taken() {
+    let _gate = ENV_LOCK.lock().await;
+    let titles = [
+        "Chitose Is in the Ramune Bottle S01E14 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+        "Chitose Is in the Ramune Bottle S01E16 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+        "[Group] Chitose-kun wa Ramune Bin no Naka - 03 (1080p).mkv",
+    ];
+    let (grabs, asked) = search_one_cour(true, "chitose", 198727, (13, "walk"), 3, &titles).await;
+    assert_eq!(
+        grabs,
+        [(titles[1].to_string(), "[3]".to_string())],
+        "{asked:#?}"
+    );
 }
 
 /// A first cour with an episode 0: AniList counts 13 episodes, the groups

@@ -106,7 +106,7 @@ pub fn is_running() -> bool {
 
 // ── Pre-compiled regexes ───────────────────────────────────────────────────
 static RE_CORE_TITLE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|s\d{1,2}(?:e\d{1,4})?|part\s*\d+|cour\s*\d+|final|end(?:ing)?s?)\b").unwrap()
+    Regex::new(r"(?i)\b(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+(?:season|cour)|s\d{1,2}(?:e\d{1,4})?|part\s*\d+|cour\s*\d+|final|end(?:ing)?s?)\b").unwrap()
 });
 // A list of parts in a series' own title ("4th Season Part 1 & 2",
 // normalized "part 1 2"), cut whole from its core: `RE_CORE_TITLE` alone

@@ -2013,6 +2013,57 @@ fn an_announced_cour_takes_no_weekly_from_the_season_before_it() {
     }
 }
 
+/// Groups number a season's second cour on under the season's own tag, and
+/// name the show as they did in the first. AniList has the cour as an entry
+/// of its own, `Part 2`.
+#[test]
+fn a_second_cours_weekly_under_the_shows_name_is_the_cours() {
+    let graph = franchise_graph("chitose");
+    let metas = |rows: &[(i64, i64)]| {
+        let mut metas = fixture_metas(&graph, rows);
+        for meta in metas.iter_mut().filter(|m| m.series.anilist_id == 198727) {
+            meta.series.cumulative_prior_episodes = 13;
+            meta.series.cumulative_offset_source = "walk".to_string();
+            meta.series.cumulative_offset_season = Some(1);
+        }
+        metas
+    };
+    let titles = [
+        "Chitose Is in the Ramune Bottle S01E16 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+        "[DKB] Chitose-kun wa Ramune Bin no Naka - S01E16 [1080p][HEVC x265 10bit][Multi-Subs][weekly]",
+        "[Judas] Chitose-kun wa Ramune Bin no Naka (Chitose Is in the Ramune Bottle) - S01E16 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)",
+        "[Unfucked] Chitose Is in the Ramune Bottle - S01E16 (1080p CR WEB-DL AVC AAC 2.0) [Multi-Subs] | Chitose-kun wa Ramune Bin no Naka Part 2",
+        "[SubsPlease] Chitose-kun wa Ramune Bin no Naka - 16 (1080p) [419838FC].mkv",
+        "[Erai-raws] Chitose-kun wa Ramune Bin no Naka Part 2 - 03 [1080p CR WEB-DL AVC AAC][MultiSub][53F7EE37]",
+    ];
+    let mut wrong = Vec::new();
+    for rows in [
+        &[(1, 180082), (2, 198727)][..],
+        &[(1, 198727), (2, 180082)],
+        &[(1, 198727)],
+    ] {
+        let metas = metas(rows);
+        for title in titles {
+            let best = best_series_match(&item(title), &metas).map(|m| {
+                (
+                    m.series.anilist_id,
+                    resolved(&m),
+                    m.alias_score,
+                    m.resolution_mode,
+                )
+            });
+            let got = identified_series_match(&item(title), &metas)
+                .found()
+                .filter(|m| m.alias_score >= 1.0)
+                .map(|m| (m.series.anilist_id, resolved(&m)));
+            if got != Some((198727, vec![3])) {
+                wrong.push(format!("{rows:?} {title}: {got:?} best {best:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // ── A recap numbered after the finale ──────────────────────────────────────
 
 /// `13.5` with its dot written as a space is no release of the finale
