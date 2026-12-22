@@ -5583,13 +5583,6 @@ async fn end_if_gone_from_client(
     {
         return;
     }
-    logger::warn(
-        &state.db,
-        LogCategory::PostProcess,
-        &format!("Item removed from download client: '{}'", grab.torrent_name),
-        "Marking as removed (not found in client)",
-    )
-    .await;
     // Only this grab's rows, never by episode number.
     let _ = episode_tags::end_rows_of_grab(
         &state.db,
@@ -5597,6 +5590,21 @@ async fn end_if_gone_from_client(
         grab.series_id,
         &grab.torrent_name,
         episode_tags::GrabEnd::Removed,
+    )
+    .await;
+    // Last: the client may be slow to answer.
+    let mut detail = "Marking as removed (not found in client)".to_string();
+    if let Some(id) = grab.download_client_id
+        && let Some(client) = state.client_by_id(id).await
+        && let Some(warning) = client.settings_warning().await
+    {
+        detail = format!("{detail}. {warning}");
+    }
+    logger::warn(
+        &state.db,
+        LogCategory::PostProcess,
+        &format!("Item removed from download client: '{}'", grab.torrent_name),
+        &detail,
     )
     .await;
 }

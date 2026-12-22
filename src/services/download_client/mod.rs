@@ -118,6 +118,14 @@ pub trait DownloadClient: Send + Sync {
     /// Test connection and return the client's version string.
     async fn test(&self) -> Result<String, String>;
 
+    /// A setting of the client's own that keeps downloads from being
+    /// imported, as sentences for a person. Test shows it, and the log
+    /// line for a download that is gone from the client gives it as a
+    /// possible reason. `None` when there is none or it can't be read.
+    async fn settings_warning(&self) -> Option<String> {
+        None
+    }
+
     /// Add a torrent by magnet or `.torrent` URL. `info_hash` is the
     /// hash Ryokan already knows for it (may be empty).
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String>;

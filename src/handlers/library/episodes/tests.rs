@@ -933,6 +933,90 @@ mod episodes_ci {
         assert_eq!(grab_state(&db, grab).await, "removed");
     }
 
+    /// The page is left while qBittorrent is asked why the download may be
+    /// gone. The grab has ended by then, so its episode must be free too:
+    /// a tag left at "grabbed" keeps every search off it.
+    #[tokio::test]
+    async fn a_poll_cut_off_after_a_removal_leaves_no_tag_of_the_grab() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        const ASKED: &str = "/api/v2/app/preferences";
+        let qbit = MockServer::start().await;
+        for (verb, at, body, secs) in [
+            ("POST", "/api/v2/auth/login", "Ok.", 0),
+            ("GET", "/api/v2/torrents/info", "[]", 0),
+            ("GET", ASKED, "{}", 60),
+        ] {
+            let answer = ResponseTemplate::new(200)
+                .set_body_string(body)
+                .set_delay(std::time::Duration::from_secs(secs));
+            Mock::given(method(verb))
+                .and(path(at))
+                .respond_with(answer)
+                .mount(&qbit)
+                .await;
+        }
+        let db = in_memory_pool().await;
+        let anilist_id: i64 = 59055;
+        let series_id = seed_series(&db, anilist_id, "Page Left").await;
+        let grab =
+            stale_pending_grab(&db, series_id, "7777777777777777777777777777777777777777").await;
+        sqlx::query("UPDATE grabbed_torrents SET download_client_id = 1 WHERE id = ?")
+            .bind(grab)
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::models::episode_tags::record_grab(
+            &db,
+            series_id,
+            1,
+            &crate::services::source::ClassificationResult::unknown(),
+            "pack",
+            "",
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        let client: std::sync::Arc<dyn crate::services::download_client::DownloadClient> =
+            std::sync::Arc::new(
+                crate::services::download_client::qbittorrent::QbitClient::new(
+                    &qbit.uri(),
+                    "admin",
+                    "adminadmin",
+                    "ryokan",
+                ),
+            );
+        let state = build_test_app_state(db.clone(), None);
+        *state.download_clients.write().await = std::sync::Arc::new(crate::DownloadClientPool {
+            clients: [(1_i64, client)].into_iter().collect(),
+            default_torrent_id: Some(1),
+            default_usenet_id: None,
+        });
+
+        let poll = tokio::spawn(episode_download_progress(State(state), Path(anilist_id)));
+        let mut asked = false;
+        for _ in 0..200 {
+            let requests = qbit.received_requests().await.unwrap();
+            asked = requests.iter().any(|r| r.url.path() == ASKED);
+            if asked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(asked, "the poll never asked qBittorrent");
+        poll.abort();
+
+        assert_eq!(grab_state(&db, grab).await, "removed");
+        let tags: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
+                .bind(series_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(tags, 0);
+    }
+
     /// A `ListingClient` that counts its `list_scoped` calls.
     struct CountingClient {
         items: Vec<crate::services::download_client::DownloadItem>,

@@ -898,6 +898,84 @@ async fn run_once_marks_grab_removed_when_client_loses_torrent_and_grab_is_stale
     );
 }
 
+/// qBittorrent set to remove a torrent at a seeding limit takes a finished
+/// download before the import sees it. The row ends as for any download
+/// that is gone, and the log says what may have taken it.
+#[tokio::test]
+async fn a_download_gone_from_a_qbittorrent_that_removes_torrents_says_why() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let qbit = MockServer::start().await;
+    for (verb, at, answer) in [
+        ("POST", "/api/v2/auth/login", "Ok."),
+        ("GET", "/api/v2/torrents/info", "[]"),
+        (
+            "GET",
+            "/api/v2/app/preferences",
+            r#"{"max_ratio_enabled":true,"max_ratio":0,"max_ratio_act":3}"#,
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_string(answer))
+            .mount(&qbit)
+            .await;
+    }
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    let series_id = seed_series(&db, 1, "Sousou no Frieren 2nd Season").await;
+    let release = "[SubsPlease] Sousou no Frieren S2 - 03 (480p) [4ECA7CBD].mkv";
+    let g = grabbed_torrents::record_grab(
+        &db,
+        "376e5df8406871656eff027a17d3ada6500fe6c8",
+        release,
+        series_id,
+        &[3],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    grabbed_torrents::set_download_client(&db, g, Some(1))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes') WHERE id = ?",
+    )
+    .bind(g)
+    .execute(&db)
+    .await
+    .unwrap();
+    let client = crate::services::download_client::qbittorrent::QbitClient::new(
+        &qbit.uri(),
+        "admin",
+        "adminadmin",
+        "ryokan",
+    );
+    let state = build_test_app_state(db.clone(), None);
+    install_pool(
+        &state,
+        vec![(1, Arc::new(client) as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+
+    post_processing::run_once(&state).await;
+
+    let ended: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+        .bind(g)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(ended, "removed");
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM logs WHERE message LIKE 'Item removed%'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(detail.contains("Seeding Limits"), "{detail}");
+}
+
 #[tokio::test]
 async fn run_once_does_not_mark_fresh_grab_removed_when_client_has_not_seen_it_yet() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

@@ -114,7 +114,7 @@ Ryokan never removes downloads that were only partly imported, or torrents you p
 To keep seeding a torrent for good, move it to another category once Ryokan has imported it. Ryokan then leaves it in the client, even when you delete the episode or a better release replaces it. In qBittorrent, a subcategory of Ryokan's category counts as another category.
 
 !!! note "Let Ryokan do the removing"
-    The client has to keep a finished download until Ryokan has imported it. Set torrent clients to pause or stop at their limit, not to delete, and set SABnzbd to keep completed jobs in its history. If the client removes a download first, Ryokan never sees it finish.
+    The client has to keep a finished download until Ryokan has imported it. Set torrent clients to pause or stop at their limit, not to delete, and set SABnzbd to keep completed jobs in its history. If the client removes a download first, Ryokan never sees it finish. For qBittorrent, **Test** warns you about this setting.
 
 ## Per-client download paths
 

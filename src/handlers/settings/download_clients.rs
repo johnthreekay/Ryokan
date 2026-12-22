@@ -880,7 +880,13 @@ pub async fn settings_download_clients_test(
     };
 
     match client.test().await {
-        Ok(version) => test_result_response(true, &format!("Connected: {version}")),
+        Ok(version) => {
+            let message = match client.settings_warning().await {
+                Some(warning) => format!("Connected: {version}. Warning: {warning}"),
+                None => format!("Connected: {version}"),
+            };
+            test_result_response(true, &message)
+        }
         Err(err) => test_result_response(false, &err),
     }
 }
@@ -1947,6 +1953,65 @@ mod write_only_secret_tests {
             .unwrap_or("")
             .to_string();
         assert!(trigger.contains("address changed"), "{trigger}");
+    }
+
+    /// qBittorrent removing a finished torrent at a seeding limit takes
+    /// it before the import sees it. Test connects, and says so.
+    #[tokio::test]
+    async fn test_warns_when_qbittorrent_removes_torrents_at_a_seeding_limit() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (action, warns) in [(3, true), (0, false)] {
+            let qbit = MockServer::start().await;
+            let limits = serde_json::json!({
+                "max_ratio_enabled": true, "max_ratio": 0, "max_ratio_act": action
+            });
+            for (verb, at, answer) in [
+                (
+                    "POST",
+                    "/api/v2/auth/login",
+                    ResponseTemplate::new(200).set_body_string("Ok."),
+                ),
+                (
+                    "GET",
+                    "/api/v2/app/version",
+                    ResponseTemplate::new(200).set_body_string("v5.3.0"),
+                ),
+                (
+                    "GET",
+                    "/api/v2/app/preferences",
+                    ResponseTemplate::new(200).set_body_json(limits),
+                ),
+            ] {
+                Mock::given(method(verb))
+                    .and(path(at))
+                    .respond_with(answer)
+                    .mount(&qbit)
+                    .await;
+            }
+            let state = build_test_app_state(in_memory_pool().await, None);
+            let resp = settings_download_clients_test(
+                State(state),
+                Form(DownloadClientTestForm {
+                    id: None,
+                    kind: "qbittorrent".into(),
+                    url: qbit.uri(),
+                    username: "admin".into(),
+                    password: "adminadmin".into(),
+                    label: "ryokan".into(),
+                }),
+            )
+            .await;
+            let trigger = resp.headers()["HX-Trigger"].to_str().unwrap();
+            let result: serde_json::Value = serde_json::from_str(trigger).unwrap();
+            let result = &result["ryokan-dc-test-result"];
+            let message = result["message"].as_str().unwrap();
+            assert_eq!(result["ok"], true);
+            assert!(message.starts_with("Connected: v5.3.0"), "{message}");
+            assert_eq!(message.contains("seeding limit"), warns, "{message}");
+            // The toast's length cap leaves the advice whole.
+            assert!(!warns || message.ends_with("instead."), "{message}");
+        }
     }
 
     #[tokio::test]

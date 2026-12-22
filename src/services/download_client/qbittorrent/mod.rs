@@ -189,6 +189,34 @@ struct QbitRawFile {
     priority: i32,
 }
 
+/// The seeding limits in `/app/preferences`. Times are minutes. A build
+/// without one of them (inactive limits arrived in 4.6) has no such limit.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct QbitSeedingLimits {
+    max_ratio_enabled: bool,
+    max_seeding_time_enabled: bool,
+    max_seeding_time: i64,
+    max_inactive_seeding_time_enabled: bool,
+    max_inactive_seeding_time: i64,
+    /// 0 stop, 1 remove, 2 super seeding, 3 remove with the files.
+    max_ratio_act: i64,
+}
+
+impl QbitSeedingLimits {
+    /// Whether qBittorrent may remove a finished torrent before the import
+    /// has seen it. Any ratio can be met while the download still runs. A
+    /// time of a day or more leaves the import, which runs every minute,
+    /// long enough.
+    fn can_outrun_the_import(&self) -> bool {
+        const DAY: i64 = 24 * 60;
+        matches!(self.max_ratio_act, 1 | 3)
+            && (self.max_ratio_enabled
+                || (self.max_seeding_time_enabled && self.max_seeding_time < DAY)
+                || (self.max_inactive_seeding_time_enabled && self.max_inactive_seeding_time < DAY))
+    }
+}
+
 fn default_file_priority() -> i32 {
     1
 }
@@ -776,6 +804,23 @@ impl DownloadClient for QbitClient {
             );
         }
         Ok(version.to_string())
+    }
+
+    /// Not an error of [`test`](Self::test): the upgrade sweep and Wanted
+    /// ask that before they search, and a limit that is met late (or
+    /// overridden on the category) works.
+    async fn settings_warning(&self) -> Option<String> {
+        let resp = self.do_get("/api/v2/app/preferences").await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let limits: QbitSeedingLimits = resp.json().await.ok()?;
+        limits.can_outrun_the_import().then(|| {
+            "qBittorrent is set to remove torrents that reach a seeding limit, which can happen \
+             before Ryokan has imported them. In qBittorrent's options, under BitTorrent > \
+             Seeding Limits, choose to stop the torrent instead."
+                .to_string()
+        })
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {

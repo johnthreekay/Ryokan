@@ -1630,19 +1630,6 @@ async fn download_progress_within(
                     .await
                     .unwrap_or(false)
             {
-                logger::info(
-                    &state.db,
-                    LogCategory::DownloadClient,
-                    &format!(
-                        "Torrent removed in download client — reconciling '{}'",
-                        grab.torrent_name
-                    ),
-                    &format!(
-                        "series_id={} grab_id={} hash={}",
-                        grab.series_id, grab.id, grab.hash
-                    ),
-                )
-                .await;
                 // Only the rows this grab wrote, for each series it feeds.
                 let _ = episode_tags::end_rows_of_grab(
                     &state.db,
@@ -1650,6 +1637,27 @@ async fn download_progress_within(
                     grab.series_id,
                     &grab.torrent_name,
                     episode_tags::GrabEnd::Removed,
+                )
+                .await;
+                // Last: the page can be left while the client answers, which
+                // ends this request where it stands.
+                let client = grab.download_client_id.and_then(|id| pool.clients.get(&id));
+                let warning = match client {
+                    Some(client) => client.settings_warning().await.unwrap_or_default(),
+                    None => String::new(),
+                };
+                logger::info(
+                    &state.db,
+                    LogCategory::DownloadClient,
+                    &format!(
+                        "Torrent removed in download client — reconciling '{}'",
+                        grab.torrent_name
+                    ),
+                    format!(
+                        "series_id={} grab_id={} hash={} {warning}",
+                        grab.series_id, grab.id, grab.hash
+                    )
+                    .trim_end(),
                 )
                 .await;
             }
