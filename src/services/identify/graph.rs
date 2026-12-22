@@ -239,6 +239,19 @@ impl EntryCard {
         (self.is_tv() || self.format == "ONA") && !self.is_single_entry()
     }
 
+    /// The seasons a pack of several (`Seasons 1-4`) counts the entry as.
+    /// An OVA or special is a season only where TVDB numbers it as one
+    /// (`Strike the Blood II`, all of `Ginga Eiyuu Densetsu`), whatever
+    /// number its name carries: `Golden Kamuy 2nd Season OVA` comes
+    /// beside the seasons.
+    pub fn seasons_in_a_pack(&self) -> Vec<i32> {
+        if matches!(self.format.as_str(), "OVA" | "SPECIAL") {
+            self.frames.tvdb.iter().map(|&(season, _)| season).collect()
+        } else {
+            self.seasons.clone()
+        }
+    }
+
     /// One release is the whole entry (`media::EntryShape`).
     pub(super) fn is_single_entry(&self) -> bool {
         crate::services::media::EntryShape::of(&self.format, self.episodes).is_single()

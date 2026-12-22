@@ -1273,6 +1273,59 @@ fn a_sequel_titled_with_a_subtitle_or_a_roman_numeral_matches_its_season_names()
     }
 }
 
+/// A pack of several seasons under the show's name is for a season it
+/// holds, and for the first of them whichever row is older: the import
+/// places that season's files and leaves the others'.
+#[test]
+fn a_pack_of_seasons_goes_to_the_first_it_holds() {
+    let rows = |order: &[i32]| -> Vec<SeriesMeta> {
+        (1..)
+            .zip(order)
+            .map(|(id, season)| {
+                let title = match season {
+                    1 => "Mob Psycho 100",
+                    2 => "Mob Psycho 100 II",
+                    _ => "Mob Psycho 100 III",
+                };
+                SeriesMeta::from_series(&series(id, title, 12, 0))
+            })
+            .collect()
+    };
+    let first_two = [
+        "[Judas] Mob Psycho 100 (Seasons 1-2 + OVA + Specials) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)",
+        "Mob Psycho 100 - S1 + S2 (Batch, HEVC, Dual Audio, 1080p)",
+    ];
+    let all_three = "[Group] Mob Psycho 100 (Seasons 1-3) [BD 1080p] (Batch)";
+    let last_two = "[Group] Mob Psycho 100 (Seasons 2-3) [BD 1080p] (Batch)";
+    let taken = |title: &str, order: &[i32]| {
+        best_series_match(&item(title), &rows(order))
+            .map(|m| order[usize::try_from(m.series.id).unwrap() - 1])
+    };
+    for title in first_two {
+        for (order, wanted) in [
+            (&[3, 2, 1][..], Some(1)),
+            (&[1, 2, 3], Some(1)),
+            (&[3, 2], Some(2)),
+            (&[3], None),
+        ] {
+            assert_eq!(taken(title, order), wanted, "{title} {order:?}");
+        }
+    }
+    assert_eq!(taken(all_three, &[3, 2, 1]), Some(1));
+    assert_eq!(taken(all_three, &[3]), Some(3));
+    assert_eq!(taken(last_two, &[1, 3, 2]), Some(2));
+    assert_eq!(taken(last_two, &[1]), None);
+    // A fourth season named by no pack of the first three.
+    let shield = [SeriesMeta::from_series(&series(
+        1,
+        "Tate no Yuusha no Nariagari Season 4",
+        12,
+        0,
+    ))];
+    let title = "[IceBlue] Tate no Yuusha no Nariagari (Season 1, 2, 3) [BD 1080p] (Batch)";
+    assert!(best_series_match(&item(title), &shield).is_none());
+}
+
 /// SubsPlease numbers the third season on from the first (`- 55`): the
 /// franchise name plus a number past the row's offset.
 #[test]

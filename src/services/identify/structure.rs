@@ -19,6 +19,8 @@ pub(super) struct Claims {
     pub season: Option<i32>,
     /// Several seasons (`S01-S04`): a pack across entries.
     pub multi_season: bool,
+    /// Every season the title names, season 0 aside.
+    pub seasons: Vec<i32>,
     pub part: Option<i32>,
     /// First and last episode the title names.
     pub episodes: Option<(i32, i32)>,
@@ -60,6 +62,7 @@ impl Claims {
         Self {
             season,
             multi_season: positive.len() > 1,
+            seasons: positive,
             part,
             episodes,
             special: parsed.special || season_zero,
@@ -127,7 +130,14 @@ impl Fits {
 
 pub(super) fn fit(entry: &EntryCard, claims: &Claims) -> Fits {
     Fits {
-        season: claims.season.map(|s| season_fit(entry, s)),
+        season: match claims.season {
+            Some(season) => Some(season_fit(entry, &[season])),
+            None if !claims.multi_season => None,
+            // A film or OVA comes beside the seasons a pack counts,
+            // whatever number its own name carries.
+            None if !entry.is_series() => Some(Fit::Unknown),
+            None => Some(season_fit(entry, &claims.seasons)),
+        },
         part: claims.part.map(|p| part_fit(entry, p)),
         episode: claims.episodes.map(|(first, last)| {
             // A special's number is no episode of a TV or movie entry.
@@ -146,10 +156,11 @@ fn is_special_format(entry: &EntryCard) -> bool {
     matches!(entry.format.as_str(), "OVA" | "ONA" | "SPECIAL")
 }
 
-fn season_fit(entry: &EntryCard, season: i32) -> Fit {
+/// Whether one of `claimed` is a season the entry answers to.
+fn season_fit(entry: &EntryCard, claimed: &[i32]) -> Fit {
     if entry.seasons.is_empty() {
         Fit::Unknown
-    } else if entry.seasons.contains(&season) {
+    } else if entry.seasons.iter().any(|s| claimed.contains(s)) {
         Fit::Yes
     } else {
         Fit::No

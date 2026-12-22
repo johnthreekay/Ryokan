@@ -718,3 +718,289 @@ fn a_remakes_second_season_does_not_go_to_the_original() {
         );
     }
 }
+
+/// One entry of a franchise as AniList and TVDB have it: id, names,
+/// format, episodes, year, TVDB seasons, and the entry it follows.
+struct Entry {
+    id: i64,
+    romaji: &'static str,
+    english: &'static str,
+    format: &'static str,
+    episodes: i32,
+    year: i32,
+    tvdb: &'static [i32],
+    after: Option<i64>,
+}
+
+/// The entry the release goes to with the `library` rows added in that
+/// order, each told what the whole franchise is.
+fn taken_by(entries: &[Entry], library: &[i64], title: &str) -> Option<i64> {
+    let graph = FranchiseGraph {
+        nodes: entries
+            .iter()
+            .map(|e| GraphNode {
+                title_english: e.english.to_string(),
+                ..node(e.id, e.romaji, e.format, e.episodes, e.year)
+            })
+            .collect(),
+        edges: entries
+            .iter()
+            .filter_map(|e| {
+                Some(GraphEdge {
+                    from: e.id,
+                    to: e.after?,
+                    relation: if e.format == "OVA" {
+                        "PARENT"
+                    } else {
+                        "PREQUEL"
+                    }
+                    .to_string(),
+                })
+            })
+            .collect(),
+        tvdb: entries
+            .iter()
+            .flat_map(|e| {
+                e.tvdb.iter().map(|&season| TvdbRow {
+                    id: e.id,
+                    tvdb_id: 1,
+                    season,
+                    episode_offset: Some(0),
+                })
+            })
+            .collect(),
+        ..FranchiseGraph::default()
+    };
+    let rows: Vec<SeriesMeta> = (1..)
+        .zip(library)
+        .map(|(row, id)| {
+            let e = entries.iter().find(|e| e.id == *id).unwrap();
+            let mut s = series(row, e.id, e.romaji, e.episodes, e.year);
+            s.title_english = e.english.to_string();
+            s.format = e.format.to_string();
+            meta(&s, &graph)
+        })
+        .collect();
+    identified_series_match(&item(title), &rows)
+        .found()
+        .map(|m| m.series.anilist_id)
+}
+
+const ONE_PUNCH_MAN: [Entry; 3] = [
+    Entry {
+        id: 21087,
+        romaji: "One Punch Man",
+        english: "One-Punch Man",
+        format: "TV",
+        episodes: 12,
+        year: 2015,
+        tvdb: &[1],
+        after: None,
+    },
+    Entry {
+        id: 21416,
+        romaji: "One Punch Man OVA",
+        english: "One-Punch Man OVA",
+        format: "OVA",
+        episodes: 6,
+        year: 2016,
+        tvdb: &[0],
+        after: Some(21087),
+    },
+    Entry {
+        id: 97668,
+        romaji: "One Punch Man 2",
+        english: "One-Punch Man Season 2",
+        format: "TV",
+        episodes: 12,
+        year: 2019,
+        tvdb: &[2],
+        after: Some(21087),
+    },
+];
+
+/// An OVA's name has no season number either, and it is no first season:
+/// the import filed the first season's episodes 1 to 6 as the OVA's.
+#[test]
+fn a_pack_of_seasons_is_not_for_an_ova_beside_them() {
+    let title = "[Judas] One Punch Man (Seasons 1-2 + OVAs + Specials) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)";
+    for (library, wanted) in [
+        (&[97668, 21416, 21087][..], Some(21087)),
+        (&[21416, 21087], Some(21087)),
+        (&[21416, 97668], Some(97668)),
+        (&[21416], None),
+    ] {
+        assert_eq!(
+            taken_by(&ONE_PUNCH_MAN, library, title),
+            wanted,
+            "{library:?}"
+        );
+    }
+}
+
+/// `The Final Season` is the fourth by TVDB alone. A pack from the first
+/// season on goes to the first: for the fourth the import finds two files
+/// for one episode and fails.
+#[test]
+fn a_pack_of_seasons_is_not_first_for_a_later_one_named_by_its_arc() {
+    let titan = [
+        Entry {
+            id: 16498,
+            romaji: "Shingeki no Kyojin",
+            english: "Attack on Titan",
+            format: "TV",
+            episodes: 25,
+            year: 2013,
+            tvdb: &[1],
+            after: None,
+        },
+        Entry {
+            id: 110277,
+            romaji: "Shingeki no Kyojin: The Final Season",
+            english: "Attack on Titan Final Season",
+            format: "TV",
+            episodes: 16,
+            year: 2021,
+            tvdb: &[4],
+            after: Some(16498),
+        },
+    ];
+    for title in [
+        "[Anime Time] Attack On Titan (Complete Series) (S01-S04+OVA) [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] (Shingeki no Kyojin)",
+        "[Ari-M] Shingeki no Kyojin - Attack on Titan Complete Series (S1-S2-S3-S4) [CR & Funi Web-dl & BD 1080p x265][Multisub]-HEVC",
+        "[EMBER] Shingeki no Kyojin (2013-2021) (Season 1+2+3+4 {Part 1}) [BDRip] [1080p Dual Audio HEVC 10 bits] (Attack on Titan)",
+    ] {
+        for library in [[110277, 16498], [16498, 110277]] {
+            assert_eq!(taken_by(&titan, &library, title), Some(16498), "{title}");
+        }
+    }
+    // Nothing of the fourth season in it.
+    let first_three = "[HorribleSubs] Shingeki no Kyojin S1 + S2 + S3 [1080p] (Unofficial Batch)";
+    assert_eq!(taken_by(&titan, &[110277], first_three), None);
+}
+
+/// A show no name of which gives a season is in the pack by the seasons
+/// TVDB splits it into, and the remake's second season is not the one the
+/// old show's pack means.
+#[test]
+fn a_pack_of_seasons_is_for_the_show_tvdb_splits_into_them() {
+    let ranma = [
+        Entry {
+            id: 149939,
+            romaji: "Ranma 1/2: Nettou-hen",
+            english: "Ranma ½ (1989)",
+            format: "TV",
+            episodes: 143,
+            year: 1989,
+            tvdb: &[2, 3, 4, 5, 6, 7],
+            after: None,
+        },
+        Entry {
+            id: 185731,
+            romaji: "Ranma 1/2 (2024) 2nd Season",
+            english: "Ranma1/2 (2024) Season 2",
+            format: "TV",
+            episodes: 12,
+            year: 2025,
+            tvdb: &[2],
+            after: None,
+        },
+    ];
+    let title = "[BBT-RMX] Ranma ½ Seasons 2-7 (BD 1080p x264 Hi10P FLAC) | Ranma ½ (1989) | Ranma 1/2: Nettou-hen";
+    for library in [&[149939, 185731][..], &[149939]] {
+        assert_eq!(
+            taken_by(&ranma, library, title),
+            Some(149939),
+            "{library:?}"
+        );
+    }
+
+    let shippuuden = [Entry {
+        id: 1735,
+        romaji: "NARUTO: Shippuuden",
+        english: "Naruto: Shippuden",
+        format: "TV",
+        episodes: 500,
+        year: 2007,
+        tvdb: &[1, 8, 9, 10, 21, 22],
+        after: None,
+    }];
+    let title = "[Koten_Gars] Naruto Shippuden (Seasons 8-21, Final v2) {F} [iTunes][h.264][1080p][AC3] (Dual Audio)";
+    assert_eq!(taken_by(&shippuuden, &[1735], title), Some(1735));
+
+    let slayer = [
+        Entry {
+            id: 101922,
+            romaji: "Kimetsu no Yaiba",
+            english: "Demon Slayer: Kimetsu no Yaiba",
+            format: "TV",
+            episodes: 26,
+            year: 2019,
+            tvdb: &[1],
+            after: None,
+        },
+        Entry {
+            id: 145139,
+            romaji: "Kimetsu no Yaiba: Katanakaji no Sato-hen",
+            english: "Demon Slayer: Kimetsu no Yaiba Swordsmith Village Arc",
+            format: "TV",
+            episodes: 11,
+            year: 2023,
+            tvdb: &[4],
+            after: Some(101922),
+        },
+    ];
+    let title = "[Tenrai-Sensei] Demon Slayer - Kimetsu no Yaiba S4+S5 [BD][1080p][HEVC 10bit x265][Dual Audio]  Katanakaji no Sato-hen (Swordsmith Village Arc) | Hashira Geiko-hen (Hashira Training Arc)";
+    for (library, wanted) in [
+        (&[145139][..], Some(145139)),
+        (&[101922, 145139], Some(145139)),
+        (&[101922], None),
+    ] {
+        assert_eq!(taken_by(&slayer, library, title), wanted, "{library:?}");
+    }
+}
+
+/// An OVA TVDB numbers as seasons is one of a pack's, and a first season
+/// nothing gives a number for still wins over a later one.
+#[test]
+fn a_pack_of_seasons_reaches_an_ova_series_and_an_unnumbered_first_season() {
+    let galactic = [Entry {
+        id: 820,
+        romaji: "Ginga Eiyuu Densetsu",
+        english: "Legend of the Galactic Heroes",
+        format: "OVA",
+        episodes: 110,
+        year: 1988,
+        tvdb: &[1, 2, 3, 4],
+        after: None,
+    }];
+    let title = "[Group] Ginga Eiyuu Densetsu (Seasons 1-4) [BD 1080p] (Batch)";
+    assert_eq!(taken_by(&galactic, &[820], title), Some(820));
+
+    let alpha = [
+        Entry {
+            id: 1,
+            romaji: "Alpha Bravo",
+            english: "",
+            format: "ONA",
+            episodes: 12,
+            year: 2019,
+            tvdb: &[],
+            after: None,
+        },
+        Entry {
+            id: 2,
+            romaji: "Alpha Bravo 2nd Season",
+            english: "",
+            format: "ONA",
+            episodes: 12,
+            year: 2021,
+            tvdb: &[],
+            after: Some(1),
+        },
+    ];
+    let title = "[Group] Alpha Bravo (Seasons 1-2) [1080p] (Batch)";
+    for library in [[2, 1], [1, 2]] {
+        assert_eq!(taken_by(&alpha, &library, title), Some(1), "{library:?}");
+    }
+}

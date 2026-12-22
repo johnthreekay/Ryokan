@@ -296,6 +296,25 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "Fate/Zero.S02.1080p.Blu-Ray.10-Bit.Dual-Audio.LPCM.x265-iAHD",
         Rival(Structure, 11741),
     ),
+    // A pack of several seasons is for the seasons it holds.
+    (
+        "mushoku-tensei",
+        108465,
+        "[Anime Time] Mushoku Tensei Jobless Reincarnation (Season 1 & 2) [BD] [Dual Audio][1080p][HEVC 10bit x265][OPUS][Eng Sub] [Batch]  Mushoku Tensei: Isekai Ittara Honki Dasu",
+        Spans,
+    ),
+    (
+        "mushoku-tensei",
+        178789,
+        "[Anime Time] Mushoku Tensei Jobless Reincarnation (Season 1 & 2) [BD] [Dual Audio][1080p][HEVC 10bit x265][OPUS][Eng Sub] [Batch]  Mushoku Tensei: Isekai Ittara Honki Dasu",
+        Rival(Structure, 108465),
+    ),
+    (
+        "kimetsu-no-yaiba",
+        101922,
+        "[Tenrai-Sensei] Demon Slayer - Kimetsu no Yaiba S4+S5 [BD][1080p][HEVC 10bit x265][Dual Audio]  Katanakaji no Sato-hen (Swordsmith Village Arc) | Hashira Geiko-hen (Hashira Training Arc)",
+        Rival(Structure, 145139),
+    ),
     // A year after the first season ended, and no entry named so in full.
     (
         "shingeki-no-kyojin",

@@ -196,7 +196,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             .iter()
             .all(|e| structure::year_fit(e, year) == Fit::No)
     });
-    if !dated_past_all && spans(franchise, view, &all) {
+    if !dated_past_all && spans(franchise, view, &t, &all) {
         return Verdict::Spans;
     }
     // A number that is another entry's in the numbering the two share fits
@@ -1130,10 +1130,12 @@ fn veto(
 }
 
 /// A pack across entries: several seasons, or an episode range no single
-/// entry holds that two or more entries' numberings overlap.
-fn spans(franchise: &Franchise, view: &TitleView, all: &[Evidence]) -> bool {
+/// entry holds that two or more entries' numberings overlap. Several
+/// seasons that leave the target's out are a pack of the others: `Mob
+/// Psycho 100 (Seasons 1-2)` holds nothing of the third.
+fn spans(franchise: &Franchise, view: &TitleView, t: &Evidence, all: &[Evidence]) -> bool {
     if view.claims.multi_season {
-        return true;
+        return t.fits.season != Some(structure::Fit::No);
     }
     let Some((first, last)) = view.claims.episodes.filter(|(f, l)| l > f) else {
         return false;

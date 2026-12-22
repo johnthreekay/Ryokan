@@ -572,6 +572,51 @@ impl SeriesMeta {
         self
     }
 
+    /// The search gate's season rule (`Numbering::season_allowed`), a row
+    /// named by no season read as the first.
+    fn season_allowed(&self, title: &release_title::ParsedTitle) -> bool {
+        self.series
+            .numbering()
+            .season_allowed(title, self.season_num.unwrap_or(0), &self.anchors)
+    }
+
+    /// What the series is to a pack of several seasons whose first is
+    /// `first`; `None` when the pack holds nothing of it.
+    ///
+    /// Its own names give its season, else the franchise data does: a
+    /// later season named by its arc (`Shingeki no Kyojin: The Final
+    /// Season`, TVDB's 4) is no first season, and Naruto Shippuden is in
+    /// `Seasons 8-21`. An OVA of several episodes that is no season of its
+    /// own is refused, though the pack may hold it: the import reads the
+    /// first season's `S01E01` as its episode 1 (One Punch Man's six), or
+    /// finds two files for it and fails.
+    fn place_in_pack(&self, first: i32, title: &release_title::ParsedTitle) -> Option<InPack> {
+        let format = self.series.format.trim().to_ascii_uppercase();
+        let is_side_format = matches!(format.as_str(), "OVA" | "SPECIAL");
+        if media::EntryShape::of(&format, self.series.episodes).is_single() {
+            return self.season_allowed(title).then_some(InPack::Beside);
+        }
+        let seasons = match (self.season_num, &self.franchise) {
+            (Some(own), _) if !is_side_format => vec![own],
+            (_, Some(franchise)) => franchise.target().seasons_in_a_pack(),
+            (_, None) => Vec::new(),
+        };
+        if is_side_format && seasons.is_empty() {
+            return None;
+        }
+        let holds = seasons.iter().any(|s| title.seasons.numbers.contains(s));
+        if !holds && !self.season_allowed(title) {
+            return None;
+        }
+        Some(if seasons.is_empty() {
+            InPack::Unplaced
+        } else if seasons.contains(&first) && !is_side_format {
+            InPack::First
+        } else {
+            InPack::Later
+        })
+    }
+
     /// More names the franchise's absolute-numbered releases carry
     /// (`franchise_names`).
     fn with_franchise_names(mut self, names: &[String]) -> Self {
@@ -3458,8 +3503,32 @@ fn is_finished_status(status: &str) -> bool {
 }
 
 /// Tie-break between equal match scores: exact alias, the item's own
-/// season, episodes within the series' known count, then the oldest row.
-type MatchTie = (bool, bool, bool, std::cmp::Reverse<i64>);
+/// season (for a pack of several, [`InPack`]), episodes within the series'
+/// known count, then the oldest row.
+type MatchTie = (bool, u8, bool, std::cmp::Reverse<i64>);
+
+/// What a series is to a pack of several seasons, the best match last.
+/// The import places the files of the first season it holds and leaves
+/// the others'. For a later season it finds two files for one episode,
+/// and fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum InPack {
+    /// A film or other one-episode entry, which comes beside the seasons.
+    Beside,
+    /// Not its first season.
+    Later,
+    /// A show nothing gives a season for: more likely the first than one
+    /// that something calls a later one.
+    Unplaced,
+    First,
+}
+
+/// The first season a pack of several names (`Seasons 1-2`), season 0
+/// aside. `None` for a title that names one season or none.
+fn first_season_of_pack(title: &release_title::ParsedTitle) -> Option<i32> {
+    let seasons = || title.seasons.numbers.iter().copied().filter(|&n| n > 0);
+    seasons().min().filter(|_| seasons().count() > 1)
+}
 
 fn best_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> Option<MatchResult> {
     best_series_match_among(item, all_meta, |_| true)
@@ -3544,17 +3613,16 @@ fn match_against(
     if alias_score < 0.82 {
         return None;
     }
-    // `Show (Zoku-hen) - 02` says "sequel" and gives no season number for
-    // the score below to judge.
-    if parsed.title.names_a_sequel()
-        && !meta.series.numbering().season_allowed(
-            &parsed.title,
-            meta.season_num.unwrap_or(0),
-            &meta.anchors,
-        )
-    {
-        return None;
-    }
+    // `Show (Zoku-hen) - 02` says "sequel" and `Show (Seasons 1-2)` names
+    // two seasons: neither gives one season number for the score below to
+    // judge.
+    let in_pack = match first_season_of_pack(&parsed.title) {
+        Some(first) => Some(meta.place_in_pack(first, &parsed.title)?),
+        None if parsed.title.names_a_sequel() && !meta.season_allowed(&parsed.title) => {
+            return None;
+        }
+        None => None,
+    };
 
     let siblings = related_family(meta, all_meta);
     let reading = parsed.title.for_series(&meta.anchors);
@@ -3621,11 +3689,11 @@ fn match_against(
         matched.parse_mode = "after_name";
     }
     // Ties: an exact alias (an entry name is not one), then the item's
-    // own season, then episodes this series can place, then the oldest
-    // row. A season tag is taken as written, so a number past the series'
-    // known count (`S01E06` for one-episode Steel Ball Run 1st STAGE)
-    // places nothing: the row that shares the alias and holds that
-    // episode wins the tie.
+    // own season (the first of a pack of several), then episodes this
+    // series can place, then the oldest row. A season tag is taken as
+    // written, so a number past the series' known count (`S01E06` for
+    // one-episode Steel Ball Run 1st STAGE) places nothing: the row that
+    // shares the alias and holds that episode wins the tie.
     let placed = !resolved_eps.is_empty()
         && meta
             .series
@@ -3633,7 +3701,10 @@ fn match_against(
             .is_none_or(|total| resolved_eps.iter().all(|n| (1..=total).contains(n)));
     let tie = (
         exact_alias,
-        parsed.season_hint.is_some_and(own_season),
+        in_pack.map_or_else(
+            || u8::from(parsed.season_hint.is_some_and(own_season)),
+            |place| place as u8,
+        ),
         placed,
         std::cmp::Reverse(meta.series.id),
     );

@@ -1703,3 +1703,46 @@ fn a_tie_between_two_names_that_both_stop_short_of_the_titles_is_seen() {
         .unwrap();
     assert!(!names_past_a_tie(&named, 142877, &parsed));
 }
+
+/// Real Nyaa titles, seasons 1 and 2 only: a pack of the two for either,
+/// and nothing of the third season.
+#[test]
+fn a_pack_of_earlier_seasons_does_not_span_a_later_one() {
+    let mob = graph(
+        &[
+            tv(1, "Mob Psycho 100", "Mob Psycho 100", 12, 2016),
+            tv(2, "Mob Psycho 100 II", "Mob Psycho 100 II", 13, 2019),
+            tv(3, "Mob Psycho 100 III", "Mob Psycho 100 III", 12, 2022),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    for title in [
+        "[Judas] Mob Psycho 100 (Seasons 1-2 + OVA + Specials) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)",
+        "Mob Psycho 100 - S1 + S2 (Batch, HEVC, Dual Audio, 1080p)",
+    ] {
+        assert_eq!(verdict(&mob, 1, title), Verdict::Spans, "{title}");
+        assert_eq!(verdict(&mob, 2, title), Verdict::Spans, "{title}");
+        assert_rival(verdict(&mob, 3, title), 1, Tier::Structure);
+    }
+    // A pack that holds the third season is a pack for it as well.
+    let whole = "[Group] Mob Psycho 100 (Seasons 1-3) [BD 1080p] (Batch)";
+    for target in [1, 2, 3] {
+        assert_eq!(verdict(&mob, target, whole), Verdict::Spans, "{target}");
+    }
+}
+
+/// A pack counts seasons. A film beside them has none, and an entry whose
+/// season the caches don't give may be one of them: neither is refused.
+#[test]
+fn a_pack_of_seasons_leaves_an_entry_of_no_known_season_alone() {
+    let g = graph(
+        &[
+            tv(1, "Alpha Bravo", "", 12, 2016),
+            tv(2, "Alpha Bravo 2nd Season", "", 12, 2018),
+            movie(3, "Alpha Bravo Movie 3", 2020),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    let title = "[Group] Alpha Bravo (Seasons 1-2 + Movies) [BD 1080p] (Batch)";
+    assert_eq!(verdict(&g, 3, title), Verdict::Spans);
+}

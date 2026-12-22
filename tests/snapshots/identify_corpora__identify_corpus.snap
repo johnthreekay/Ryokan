@@ -44,7 +44,7 @@ missed [101922] [101922: rival 129874 (structure)] relatives [] x1
     [BlackRabbit] Demon Slayer - Kimetsu no Yaiba (2019) - S02 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]
 missed [101922] [101922: rival 142329 (structure)] relatives [] x1
     [BlackRabbit] Demon Slayer - Kimetsu no Yaiba (2019) - S03 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]
-missed [101922] [101922: rival 145139 (structure)] relatives [] x1
+missed [101922] [101922: rival 145139 (structure)] relatives [] x2
     [BlackRabbit] Demon Slayer - Kimetsu no Yaiba (2019) - S04 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]
 missed [101973] [101973: rival 141878 (names_more)] relatives [141878: target] x1
     [Erai-raws] Meng Qi Shi Shen - Huanxi Zhui Hun - 04 [1080p][HEVC][Multiple Subtitle] [US][BR][MX][ES][SA][FR][DE][IT][RU]
@@ -362,6 +362,8 @@ missed [20912, 21255, 21376, 21638, 98338, 98876, 100178, 101992, 150429, 177008
     [MTBB] Hibike! Euphonium Vol. 2 (BD 1080p FLAC) (ReinForce raws patch)
 missed [20920, 21660, 101166, 112125, 127368] [20920: rival 101167 (structure)] relatives [] x2
     [BlurayDesuYo] DanMachi - 14 (OVA 01) (BD 1280x720 10bit AAC) (Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka)
+missed [20920, 21660, 101166, 112125, 127368] [20920: rival 112124 (structure)] relatives [] x1
+    [neoDESU] Is It Wrong to Try to Pick Up Girls in a Dungeon [Season 3-5 + Special + OVA] [BD WEB 1080p HEVC AV1 OPUS AAC AC3] [Dual Audio] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka | DanMachi
 missed [20920, 21660, 101166, 112125, 127368] [20920: rival 129196 (structure)] relatives [] x1
     [neoHEVC] Is It Wrong to Try to Pick Up Girls in a Dungeon [Season 4 Part 1 + Recap] [BD 1080p x265 HEVC AAC] [Dual Audio]
 missed [20] [20: rival 10589 (names_more)] relatives [] x3
@@ -466,6 +468,8 @@ missed [2699] [2699: rival 2700 (names_more)] relatives [] x1
     [2ndfire] Space Pirate Mito / Uchuu Kaizoku Mito no Daibouken + Space Pirate Mito: Pair of Queens / Futari no Joou-sama [DVD][480p][AV1][10bit]
 missed [2747] [2747: rival 3044 (structure)] relatives [971: rival 3044 (structure), 3044: target] x1
     Astro Boy (1980) USA DVD Box Set Extras
+missed [2951, 6945, 7472, 9735, 10643, 15335, 20760, 20882, 20996, 21501, 21588, 114129, 126819, 169000, 178436] [20996: rival 918 (structure)] relatives [918: spans, 9969: rival 918 (structure), 15417: rival 918 (structure), 97889: spans, 99714: rival 918 (structure)] x1
+    [Yousei-raws] Gintama S1- S4 銀魂 (2006-2010)  [DVDrip 760x576 x264 FLAC] + Subs
 missed [2951, 6945, 7472, 9735, 9969, 10643, 15335, 20760, 20882, 21501, 21588, 114129, 126819, 169000, 178436] [9969: rival 162890 (names_more)] relatives [918: rival 162890 (names_more), 15417: rival 162890 (names_more), 20996: rival 162890 (names_more), 97889: rival 162890 (names_more), 99714: rival 162890 (names_more)] x39
     Gintama - Mr. Ginpachi's Zany Class - 06 | 3-nen Z-gumi Ginpachi-sensei [English Dub][720p]
 missed [2951, 6945, 7472, 9735, 9969, 10643, 15335, 20760, 20882, 21501, 21588, 114129, 126819, 169000, 178436] [9969: rival 162890 (structure)] relatives [918: rival 162890 (structure), 15417: rival 162890 (structure), 20996: rival 162890 (structure), 97889: rival 162890 (structure), 99714: rival 162890 (structure)] x1
