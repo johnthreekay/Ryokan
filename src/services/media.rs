@@ -49,6 +49,8 @@ pub struct EpisodeFile {
     pub filename: String,
     pub episode_number: i32,
     pub episode_last: i32,
+    /// The season its `SxxEyy` tag names, else the one its `Season N`
+    /// folder names.
     pub season_number: Option<i32>,
     pub quality: String,
     pub size_bytes: u64,
@@ -57,8 +59,8 @@ pub struct EpisodeFile {
     /// The upgrade policy's RSS revision window reads it as the file's
     /// age.
     pub modified_secs: Option<i64>,
-    /// The file is in a Specials folder or numbered `S00Exx`, so its
-    /// number is no episode of the series. Decided by place and season
+    /// The file is in a Specials or `Season 00` folder or numbered
+    /// `S00Exx`, so its number is no episode of the series. Decided by place and season
     /// only, never a name marker: an OVA-format series' `OVA 01` files are
     /// its episodes. `scan_series_folder` drops these;
     /// `scan_series_folder_split` lists them.
@@ -230,14 +232,15 @@ fn dir_key(dir: &Path, _meta: &std::fs::Metadata) -> Option<DirKey> {
 }
 
 /// The folder a scan is reading, as its files see it: its path below the
-/// series folder (`/`-joined, empty at the top), and whether it is or sits
-/// in an extras or specials folder, decided once per folder. `rel` is
-/// `None` below a folder whose name is not UTF-8: its files go by their
-/// own names and count as neither.
+/// series folder (`/`-joined, empty at the top), whether it is or sits in
+/// an extras or specials folder, and the season a `Season N` folder names,
+/// decided once per folder. `rel` is `None` below a folder whose name is
+/// not UTF-8: its files go by their own names and count as none of these.
 struct ScanDir {
     rel: Option<String>,
     extras: bool,
     specials: bool,
+    season: Option<i32>,
 }
 
 impl ScanDir {
@@ -245,6 +248,7 @@ impl ScanDir {
         rel: Some(String::new()),
         extras: false,
         specials: false,
+        season: None,
     };
 
     fn child(&self, name: &std::ffi::OsStr) -> ScanDir {
@@ -258,11 +262,15 @@ impl ScanDir {
                 // `path_names_extras` reads every segment but the last.
                 extras: self.extras || path_names_extras(&format!("{name}/")),
                 specials: self.specials || name.eq_ignore_ascii_case("specials"),
+                // The Sonarr / Plex / Jellyfin layout: `Season 2/Show -
+                // 05.mkv` is season 2's, `Season 00/` holds specials.
+                season: crate::services::manual_import::parse::folder_season(name).or(self.season),
             },
             _ => ScanDir {
                 rel: None,
                 extras: false,
                 specials: false,
+                season: None,
             },
         }
     }
@@ -462,12 +470,14 @@ fn parse_episode_file(
         _ => basename.to_string(),
     };
 
-    let is_special = span.season == Some(0) || at.specials;
+    // A tag in the name wins over the folder's season.
+    let season = span.season.or(at.season);
+    let is_special = season == Some(0) || at.specials;
     Some(EpisodeFile {
         filename,
         episode_number: span.first,
         episode_last: span.last,
-        season_number: span.season,
+        season_number: season,
         quality,
         size_bytes,
         size_display,
@@ -656,12 +666,19 @@ mod scan_tests {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
             let filename = relative.unwrap_or(&basename).to_string();
-            let is_special = span.season == Some(0) || path_names_specials(Path::new(&filename));
+            let folder_season = Path::new(&filename).parent().and_then(|dirs| {
+                dirs.components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .filter_map(crate::services::manual_import::parse::folder_season)
+                    .next_back()
+            });
+            let season = span.season.or(folder_season);
+            let is_special = season == Some(0) || path_names_specials(Path::new(&filename));
             Some(EpisodeFile {
                 filename,
                 episode_number: span.first,
                 episode_last: span.last,
-                season_number: span.season,
+                season_number: season,
                 quality,
                 size_bytes,
                 size_display,
@@ -738,6 +755,8 @@ mod scan_tests {
             ("Season 01/Extras/Show - 10.mkv", 10),
             ("Season 01/Specials/Show - 03.mkv", 3300),
             ("Season 02/Show - S02E01.mkv", 2100),
+            ("Season 2/Show - 05.mkv", 2500),
+            ("Season 00/Show - 06.mkv", 600),
             ("Extras/Show - 11.mkv", 10),
             ("Extras/Show - OVA 01.mkv", 10),
             ("BD Disc 1 Extras/Show - 12.mkv", 10),
@@ -813,7 +832,9 @@ mod scan_tests {
                 30,
             ),
             row("Season 02/Show - S02E01.mkv", 1, 1, Some(2), false, 2100),
-            row("Season 02/x\\Show - 21.mkv", 21, 21, None, false, 2121),
+            // The folder names the season when the name does not.
+            row("Season 2/Show - 05.mkv", 5, 5, Some(2), false, 2500),
+            row("Season 02/x\\Show - 21.mkv", 21, 21, Some(2), false, 2121),
             row("Season 03/Show - S03E01.mkv", 1, 1, Some(3), false, 3100),
             row("Show - 01.mkv", 1, 1, None, false, 1000),
             row("Show - 02.MP4", 2, 2, None, false, 2000),
@@ -833,10 +854,11 @@ mod scan_tests {
                 &format!("{s1}/Specials/Show - 03.mkv"),
                 3,
                 3,
-                None,
+                Some(1),
                 true,
                 3300,
             ),
+            row("Season 00/Show - 06.mkv", 6, 6, Some(0), true, 600),
             row("SPECIALS/Nested/Show - 04.mkv", 4, 4, None, true, 400),
             row("Show - S00E05.mkv", 5, 5, Some(0), true, 500),
             row("Specials/Show - 02.mkv", 2, 2, None, true, 200),
@@ -892,7 +914,7 @@ mod scan_tests {
             format!("{linked:?}"),
             format!("{:?}", reference_scan(&root, "Linked"))
         );
-        assert_eq!(linked.0.len(), 13);
+        assert_eq!(linked.0.len(), 14);
         for name in ["Plain.mkv", "Nothing", ".", ""] {
             let (episodes, specials) = scan_series_folder_split(&root, name);
             assert!(episodes.is_empty() && specials.is_empty(), "{name}");
