@@ -2053,6 +2053,130 @@ fn a_one_episode_entry_takes_no_season_or_run() {
     }
 }
 
+/// A film or special takes no release by a part of its title that the show or
+/// another film has too, and still takes one by a name only it has, or by the
+/// name of the set it is the first of.
+#[test]
+fn a_one_episode_entry_is_not_named_by_a_part_others_share() {
+    let graph = small_graph(
+        &[
+            (
+                177442,
+                "Dragon Ball Z: The Real 4-D at Super Tenkaichi Budokai",
+                "",
+                "SPECIAL",
+                1,
+                2017,
+            ),
+            (
+                9786,
+                "Meitantei Conan: Conan vs. Kid - Shikkoku no Sniper",
+                "",
+                "MOVIE",
+                1,
+                2006,
+            ),
+            (
+                132232,
+                "RE:cycle of the PENGUINDRUM: Zenpen - Kimi no Ressha wa Seizon Senryaku",
+                "RE:cycle of the PENGUINDRUM Part 1: Your Train Is the Survival Tactic",
+                "MOVIE",
+                1,
+                2022,
+            ),
+            (
+                148179,
+                "RE:cycle of the PENGUINDRUM: Kouhen - Boku wa Kimi wo Aishiteru",
+                "RE:cycle of the PENGUINDRUM Part 2 I Love You",
+                "MOVIE",
+                1,
+                2022,
+            ),
+            (10721, "Mawaru Penguindrum", "Penguindrum", "TV", 24, 2011),
+            (
+                1,
+                "Tensei shitara Slime Datta Ken 3rd Season: Kanwa - Diablo Nikki",
+                "",
+                "SPECIAL",
+                1,
+                2024,
+            ),
+            (
+                2449,
+                "Koukaku Kidoutai: Stand Alone Complex - The Laughing Man",
+                "Ghost in the Shell: Stand Alone Complex - The Laughing Man",
+                "OVA",
+                1,
+                2005,
+            ),
+            (
+                10947,
+                "Koukaku Kidoutai: Stand Alone Complex - The Laughing Man - Tachikoma no Hibi",
+                "Ghost in the Shell: Stand Alone Complex - The Laughing Man - Tachikomatic Days",
+                "SPECIAL",
+                1,
+                2005,
+            ),
+        ],
+        &[
+            (2449, 10947, "SIDE_STORY"),
+            (132232, 10721, "ALTERNATIVE"),
+            (132232, 148179, "SEQUEL"),
+            (148179, 132232, "PREQUEL"),
+        ],
+    );
+    for (id, title, taken) in [
+        (177442, "[Group] Dragon Ball Z 001 Remaster [1080p]", false),
+        (
+            177442,
+            "[Cryon] Dragon Ball Z - SP1&2 (TV Specials) - 1080p SoM CC AV1 Opus Dual Audio",
+            false,
+        ),
+        (
+            177442,
+            "[Group] Dragon Ball Z - The Real 4-D at Super Tenkaichi Budokai [1080p]",
+            true,
+        ),
+        (9786, "[Group] Conan vs. Kid [BD 1080p]", false),
+        (
+            9786,
+            "[Group] Detective Conan - Conan vs. Kid - 01 [BD 1080p]",
+            false,
+        ),
+        (
+            9786,
+            "[Group] Meitantei Conan - Conan vs. Kid - Shikkoku no Sniper [DVD 480p]",
+            true,
+        ),
+        (
+            132232,
+            "[SubsPlease] Re-cycle of the Penguindrum - 01 (1080p) [298D89E7].mkv",
+            true,
+        ),
+        (
+            148179,
+            "[SubsPlease] Re-cycle of the Penguindrum - 01 (1080p) [298D89E7].mkv",
+            false,
+        ),
+        (148179, "[Group] Boku wa Kimi wo Aishiteru [BD 1080p]", true),
+        (
+            2449,
+            "[Commie] The Ghost in the Shell - 01 [2AD765A3].mkv",
+            false,
+        ),
+        (
+            1,
+            "[Beatrice-Raws] Tensei Shitara Slime Datta Ken 3rd Season [BDRip 1920x1080 HEVC FLAC]",
+            false,
+        ),
+    ] {
+        let metas = fixture_metas(&graph, &[(1, id)]);
+        let found = best_series_match(&item(title), &metas)
+            .filter(|m| m.alias_score >= 1.0 && m.resolution_mode != CLAIMED_BY_ANOTHER);
+        assert_eq!(found.is_some(), taken, "{id} {title}");
+    }
+}
+
 /// The special's MAL name holds its season, and what follows is the name of
 /// one episode: neither the season's pack nor its first episode is it.
 #[test]

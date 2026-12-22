@@ -671,6 +671,13 @@ impl SeriesMeta {
                 name_texts.push(segment);
             }
         }
+        // All of them stay anchors. A one-episode entry is matched only by
+        // those no other entry has.
+        if media::EntryShape::of(&self.series.format, self.series.episodes).is_single() {
+            let own = auto_search::entry_names_for_single(detail);
+            let mut texts = name_texts.iter();
+            names.retain(|_| texts.next().is_some_and(|text| own.contains(text)));
+        }
         self.entry_names = names;
         if !name_texts.is_empty() || !franchise_names.is_empty() {
             self.anchors = release_title::SeriesAnchors::new(

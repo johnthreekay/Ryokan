@@ -849,27 +849,21 @@ struct EntryPieces {
 
 impl EntryPieces {
     fn of(detail: &AnimeDetail) -> Self {
-        fn parts(title: &str) -> Vec<String> {
-            title_parts(title)
-                .iter()
-                .map(|part| normalize_title(part))
-                .collect()
-        }
         let related = related_anime_titles(detail);
         Self {
             own: collect_aliases(detail)
                 .iter()
                 .chain(&detail.synonyms)
                 .filter(|title| !related.contains(&normalize_title(title)))
-                .map(|title| parts(title))
+                .map(|title| normalized_parts(title))
                 .collect(),
             related: related_anime(detail)
                 .flat_map(titles_of)
-                .map(|title| parts(title))
+                .map(|title| normalized_parts(title))
                 .collect(),
             earlier: earlier_entries(detail)
                 .flat_map(titles_of)
-                .map(|title| parts(title))
+                .map(|title| normalized_parts(title))
                 .collect(),
         }
     }
@@ -1014,6 +1008,80 @@ pub fn entry_name_segments(detail: &AnimeDetail) -> Vec<String> {
         &related,
         &franchise,
     ))
+}
+
+/// [`entry_name_segments`] of a film or one-episode entry that say which
+/// entry it is, for a caller that takes a release by one of them alone. It
+/// has no episode number to check, so a name the show or another entry has
+/// too says nothing: "Dragon Ball Z" of a special, "Conan vs. Kid" of "Conan
+/// vs. Kid - Shikkoku no Sniper".
+///
+/// A set of films may have the name ("RE:cycle of the PENGUINDRUM", which
+/// groups number on). It is the first one's then. With no related entry to
+/// say whose the end of a title is, only the whole title counts.
+pub fn entry_names_for_single(detail: &AnimeDetail) -> Vec<String> {
+    let pieces = EntryPieces::of(detail);
+    let unrelated = related_anime(detail).next().is_none();
+    entry_name_segments(detail)
+        .into_iter()
+        .filter(|segment| {
+            let piece = normalize_title(segment);
+            let is_an_end = || {
+                pieces
+                    .own
+                    .iter()
+                    .any(|parts| parts.len() > 1 && parts.last() == Some(&piece))
+            };
+            pieces.names_the_entry(&piece) && !(unrelated && is_an_end())
+                || names_a_set_from_here(detail, &piece)
+        })
+        .collect()
+}
+
+/// Whether `piece` (normalized) is the name of a set of films or one-episode
+/// entries that `detail` is the first of: another one has it, no entry with
+/// several episodes does, and none that comes before. Not when the set's name
+/// goes on ("Ghost in the Shell" of "Ghost in the Shell: Stand Alone Complex
+/// - The Laughing Man").
+fn names_a_set_from_here(detail: &AnimeDetail, piece: &str) -> bool {
+    let has_it = |rel: &RelatedEntry| {
+        titles_of(rel)
+            .into_iter()
+            .flat_map(|title| normalized_parts(title))
+            .any(|part| {
+                part.strip_prefix(piece)
+                    .is_some_and(|more| more.is_empty() || more.starts_with(' '))
+            })
+    };
+    let is_single =
+        |rel: &RelatedEntry| media::EntryShape::of(&rel.format, rel.episodes).is_single();
+    // The part after the piece, and whether the title goes on after that.
+    let next_part = |title: &String| {
+        let parts = normalized_parts(title);
+        let at = parts.iter().position(|part| part == piece)?;
+        Some((parts.get(at + 1)?.clone(), parts.len() > at + 2))
+    };
+    let set_goes_on: Vec<String> = collect_aliases(detail)
+        .iter()
+        .filter_map(next_part)
+        .filter_map(|(part, more)| more.then_some(part))
+        .collect();
+    related_anime(detail).any(has_it)
+        && related_anime(detail)
+            .filter(|rel| has_it(rel))
+            .all(is_single)
+        && !earlier_entries(detail).any(has_it)
+        && !related_anime(detail)
+            .flat_map(titles_of)
+            .filter_map(next_part)
+            .any(|(part, _)| set_goes_on.contains(&part))
+}
+
+fn normalized_parts(title: &str) -> Vec<String> {
+    title_parts(title)
+        .iter()
+        .map(|part| normalize_title(part))
+        .collect()
 }
 
 /// `franchise_names`, normalized: the form segments are compared in.

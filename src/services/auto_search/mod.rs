@@ -32,10 +32,10 @@ pub use aliases::{
     MatchOutcome, bracketed_words, can_be_a_season, classify_match, classify_match_detailed,
     collect_aliases, collect_extended_aliases, collect_extended_aliases_for_single,
     collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio, entry_name_segments,
-    franchise_names, is_generic_title_token, matches_target, name_words, names_beside_its_season,
-    names_more_than_the_series, normalize_title, season_variant_aliases, sequel_base,
-    sequel_variant_aliases, series_title_names_more, sole_bracket_group, token_overlap_ratio,
-    token_set, with_alternate_titles,
+    entry_names_for_single, franchise_names, is_generic_title_token, matches_target, name_words,
+    names_beside_its_season, names_more_than_the_series, normalize_title, season_variant_aliases,
+    sequel_base, sequel_variant_aliases, series_title_names_more, sole_bracket_group,
+    token_overlap_ratio, token_set, with_alternate_titles,
 };
 pub(crate) use aliases::{distinctive_words, is_season_marker_token};
 use indexer_queries::{indexer_queries, native_script_wanted, title_query};
