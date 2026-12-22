@@ -24,7 +24,8 @@
       "title_native": "テイルズ オブ ゼスティリア ザ クロス",
       "synonyms": [],
       "format": "TV",
-      "episodes": 13,
+      "episodes": 12,
+      "counted_with_zero": 13,
       "season_year": 2016,
       "end_year": 2016
     },
@@ -74,13 +75,13 @@
       "id": 21221,
       "tvdb_id": 311014,
       "season": 0,
-      "episode_offset": 1
+      "episode_offset": 2
     },
     {
       "id": 21221,
       "tvdb_id": 311014,
       "season": 1,
-      "episode_offset": -1
+      "episode_offset": 0
     },
     {
       "id": 97645,

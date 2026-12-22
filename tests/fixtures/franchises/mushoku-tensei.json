@@ -67,7 +67,8 @@
         "无职转生～到了异世界就拿出真本事～第2季"
       ],
       "format": "TV",
-      "episodes": 13,
+      "episodes": 12,
+      "counted_with_zero": 13,
       "season_year": 2023,
       "end_year": 2023
     },
@@ -201,13 +202,13 @@
       "id": 146065,
       "tvdb_id": 371310,
       "season": 0,
-      "episode_offset": 1
+      "episode_offset": 2
     },
     {
       "id": 146065,
       "tvdb_id": 371310,
       "season": 2,
-      "episode_offset": -1
+      "episode_offset": 0
     },
     {
       "id": 166873,

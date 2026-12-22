@@ -5,7 +5,7 @@ use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-use crate::services::jikan;
+use crate::services::{anibridge, jikan};
 
 pub mod airing_schedules;
 mod rate_limit;
@@ -623,7 +623,7 @@ pub async fn search_anime_with_options(
         }
     };
 
-    let entries: Vec<AnimeEntry> = media
+    let mut entries: Vec<AnimeEntry> = media
         .iter()
         .filter_map(|m| {
             // Drop an entry with no usable id rather than keep it as 0.
@@ -648,6 +648,10 @@ pub async fn search_anime_with_options(
             })
         })
         .collect();
+    let with_zero = anibridge::counted_with_zero().await;
+    for entry in &mut entries {
+        leave_out_episode_zero(entry.id, &mut entry.episodes, &with_zero);
+    }
 
     search_cache_put(cache_key, entries.clone());
     Ok(entries)
@@ -731,6 +735,29 @@ pub fn plausible_episode_count(n: i64) -> Option<i32> {
     (1..=i64::from(MAX_PLAUSIBLE_EPISODES))
         .contains(&n)
         .then_some(n as i32)
+}
+
+/// Take the episode 0 out of a count AniList includes it in
+/// (`anibridge::counted_with_zero`). Any other count, a corrected one
+/// too, stays.
+pub fn leave_out_episode_zero(id: i64, episodes: &mut Option<i32>, with_zero: &HashMap<i64, i32>) {
+    if let Some(n) = with_zero.get(&id).filter(|n| *episodes == Some(**n)) {
+        *episodes = Some(n - 1);
+    }
+}
+
+/// [`leave_out_episode_zero`] for details as AniList sent them, their
+/// relations' counts included (the numbering offsets are summed from
+/// those).
+async fn own_counts(mut details: Vec<AnimeDetail>) -> Vec<AnimeDetail> {
+    let with_zero = anibridge::counted_with_zero().await;
+    for detail in &mut details {
+        leave_out_episode_zero(detail.id, &mut detail.episodes, &with_zero);
+        for related in &mut detail.relations {
+            leave_out_episode_zero(related.id, &mut related.episodes, &with_zero);
+        }
+    }
+    details
 }
 
 /// [`plausible_episode_count`] for a cached detail blob, so a count
@@ -1066,7 +1093,7 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
         return Err(msg);
     }
 
-    Ok(match selector {
+    let details = match selector {
         MediaSelector::Id(_) => parse_media_node(&body["data"]["Media"])
             .into_iter()
             .collect(),
@@ -1074,7 +1101,8 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
             .as_array()
             .map(|nodes| nodes.iter().filter_map(parse_media_node).collect())
             .unwrap_or_default(),
-    })
+    };
+    Ok(own_counts(details).await)
 }
 
 /// One `Media` node as an `AnimeDetail`, or `None` without a positive id.
@@ -1296,7 +1324,7 @@ pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDe
 
         let media_arr = body["data"]["Page"]["media"].as_array();
         if let Some(media) = media_arr {
-            let details: Vec<AnimeDetail> = media.iter().filter_map(parse_media_node).collect();
+            let details = own_counts(media.iter().filter_map(parse_media_node).collect()).await;
             remember_details(&mut *DETAIL_CACHE.write().await, details.iter().cloned());
             out.extend(details.into_iter().map(|d| (d.id, d)));
         }

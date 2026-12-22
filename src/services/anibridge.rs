@@ -211,6 +211,9 @@ struct MappingCache {
     /// AniDB anime ID → every AniList entry paired with it, ascending.
     /// AniDB and AniList split shows differently, so it is a set.
     anidb_to_anilist: HashMap<i64, Vec<i64>>,
+    /// AniList ID → the episode count AniList gives an entry whose
+    /// episode 0 it counts ([`CacheBuilder::leave_out_episode_zero`]).
+    counted_with_zero: HashMap<i64, i32>,
 }
 
 /// Where an AniList entry sits on TVDB: show, season, and the offset
@@ -588,6 +591,17 @@ pub async fn tag_season(anilist_id: i64, offset: i32) -> Option<Option<TagSeason
             prior: p.episode_offset.filter(|prior| *prior > 0)?,
         })
     }))
+}
+
+/// The entries whose episode 0 AniList counts, each with that count: one
+/// more than the numbers its releases, MAL and TVDB give it. Empty while
+/// the mappings are not loaded.
+pub async fn counted_with_zero() -> HashMap<i64, i32> {
+    let cache = CACHE.read().await;
+    cache
+        .as_ref()
+        .map(|c| c.data.counted_with_zero.clone())
+        .unwrap_or_default()
 }
 
 /// The AniList entries the mappings pair AniDB anime `aid` with,
@@ -1320,6 +1334,9 @@ struct CacheBuilder {
     anilist_tvdb_placements: HashMap<i64, Vec<TvdbPlacement>>,
     // Seasons an entry is named in, for placements no span covers.
     anilist_tvdb_seasons: HashMap<i64, Vec<(i64, i32)>>,
+    // Entries whose episode 2 is a TVDB season's first, each with the
+    // show, the season and the season's number of its last episode.
+    anilist_from_second: Vec<(i64, i64, i32, i32)>,
     anidb_to_anilist: HashMap<i64, Vec<i64>>,
     tmdb_movie_to_anime: HashMap<i64, Vec<i64>>,
     anilist_to_tmdb_movie: HashMap<i64, i64>,
@@ -1533,6 +1550,7 @@ impl CacheBuilder {
             mal_to_tvdb,
             anilist_tvdb_placements,
             anilist_tvdb_seasons,
+            anilist_from_second,
             anidb_to_anilist,
             tmdb_movie_to_anime,
             anilist_to_tmdb_movie,
@@ -1565,6 +1583,9 @@ impl CacheBuilder {
             }) {
                 Some(known) => known.last = known.last.zip(placement.last).map(|(a, b)| a.max(b)),
                 None => list.push(placement),
+            }
+            if season > 0 && span.tmdb_start == 1 && span.anilist_start == 2 {
+                anilist_from_second.push((span.anilist_id, tvdb_id, season, span.tmdb_end));
             }
         }
 
@@ -1705,8 +1726,58 @@ impl CacheBuilder {
         }
     }
 
-    /// The sorting and dedup that need every entry.
-    fn finish(self) -> MappingCache {
+    /// Number an entry from its episode 1 when AniList counts an episode 0
+    /// before it (Mushoku Tensei II: 13 episodes, released as `S2 - 00` to
+    /// `S2 - 12`), and name the count that includes it.
+    ///
+    /// Only where another entry follows right behind in the same TVDB
+    /// season: there AniList's last number is the next entry's first
+    /// release (`S2 - 13`). MAL, TVDB and every release leave the episode
+    /// 0 out, so all of Ryokan does.
+    fn leave_out_episode_zero(&mut self) -> HashMap<i64, i32> {
+        let mut counted = HashMap::new();
+        let placed = |al: i64| self.anilist_tvdb_placements.get(&al).into_iter().flatten();
+        for &(al, tvdb_id, season, last) in &self.anilist_from_second {
+            let in_one_season = placed(al).filter(|p| p.season > 0).count() == 1;
+            let next = (tvdb_id, season, Some(last));
+            let followed = self
+                .tvdb_to_anime
+                .get(&(tvdb_id, season))
+                .into_iter()
+                .flatten()
+                .map(|(entry, _)| *entry)
+                .any(|other| {
+                    other != al
+                        && placed(other).any(|p| (p.tvdb_id, p.season, p.episode_offset) == next)
+                });
+            if in_one_season && followed {
+                counted.insert(al, last + 1);
+            }
+        }
+        for al in counted.keys() {
+            for placement in self.anilist_tvdb_placements.entry(*al).or_default() {
+                placement.episode_offset = placement.episode_offset.map(|o| o + 1);
+            }
+        }
+        for spans in self.tmdb_episode_spans.values_mut() {
+            for span in spans
+                .iter_mut()
+                .filter(|s| counted.contains_key(&s.anilist_id))
+            {
+                if span.anilist_start == 1 {
+                    span.tmdb_start += 1;
+                } else {
+                    span.anilist_start -= 1;
+                }
+            }
+            spans.retain(|s| s.tmdb_start <= s.tmdb_end);
+        }
+        counted
+    }
+
+    /// The renumbering, sorting and dedup that need every entry.
+    fn finish(mut self) -> MappingCache {
+        let counted_with_zero = self.leave_out_episode_zero();
         let CacheBuilder {
             tmdb_to_anime,
             tvdb_to_anime,
@@ -1720,6 +1791,7 @@ impl CacheBuilder {
             mal_to_tvdb,
             mut anilist_tvdb_placements,
             anilist_tvdb_seasons,
+            anilist_from_second: _,
             mut anidb_to_anilist,
             tmdb_movie_to_anime,
             anilist_to_tmdb_movie,
@@ -1785,6 +1857,7 @@ impl CacheBuilder {
             mal_to_tvdb,
             anilist_tvdb_placements,
             anidb_to_anilist,
+            counted_with_zero,
         }
     }
 }
@@ -3313,6 +3386,65 @@ mod episode_span_tests {
         );
         assert_eq!(map_tmdb_episode(&s3, 18), Some((1002, 6)));
         assert_eq!(map_tmdb_episode(&s3, 12), Some((1001, 12)));
+    }
+
+    /// The mappings' records for Mushoku Tensei II, which AniList counts
+    /// with its episode 0, and Part 2, which follows it in TVDB's season 2.
+    fn counted_with_an_episode_zero() -> serde_json::Value {
+        json!({
+            "anilist:146065": {
+                "mal:51179": {"2-13": "1-12"},
+                "mal:55818": {"1": "1"},
+                "tmdb_show:94664:s0": {"1": "2"},
+                "tmdb_show:94664:s2": {"2-13": "1-12"},
+                "tvdb_show:371310:s0": {"1": "2"},
+                "tvdb_show:371310:s2": {"2-13": "1-12"}
+            },
+            "anilist:166873": {
+                "mal:55888": {"1-12": "1-12"},
+                "tmdb_show:94664:s2": {"1-12": "13-24"},
+                "tvdb_show:371310:s2": {"1-12": "13-24"}
+            },
+            "tvdb_show:371310:s2": {
+                "anilist:146065": {"1-12": "2-13"},
+                "anilist:166873": {"13-24": "1-12"}
+            }
+        })
+    }
+
+    #[test]
+    fn an_entry_counted_with_its_episode_zero_is_numbered_from_one() {
+        let cache = build_cache(&counted_with_an_episode_zero());
+        assert_eq!(cache.counted_with_zero, HashMap::from([(146065, 13)]));
+        let offset = |al: i64, season| {
+            cache.anilist_tvdb_placements[&al]
+                .iter()
+                .find(|p| p.season == season)
+                .and_then(|p| p.episode_offset)
+        };
+        assert_eq!(offset(146065, 2), Some(0));
+        assert_eq!(offset(166873, 2), Some(12));
+        // TMDB's season 2 reads the same way, its last episode included.
+        let s2 = spans(&cache, 94664, 2);
+        assert_eq!(map_tmdb_episode(&s2, 1), Some((146065, 1)));
+        assert_eq!(map_tmdb_episode(&s2, 12), Some((146065, 12)));
+        assert_eq!(map_tmdb_episode(&s2, 13), Some((166873, 1)));
+        // The episode 0 is a special with no number of the entry's.
+        assert_eq!(map_tmdb_episode(&spans(&cache, 94664, 0), 2), None);
+    }
+
+    #[test]
+    fn an_episode_zero_is_left_in_when_no_entry_follows_it() {
+        // Nothing takes the last number, so nothing says it is not the
+        // entry's.
+        let mut data = counted_with_an_episode_zero();
+        let data = data.as_object_mut().unwrap();
+        data.remove("anilist:166873");
+        data.remove("tvdb_show:371310:s2");
+        let cache = build_cache(&json!(data));
+        assert!(cache.counted_with_zero.is_empty());
+        let s2 = spans(&cache, 94664, 2);
+        assert_eq!(map_tmdb_episode(&s2, 12), Some((146065, 13)));
     }
 
     #[test]

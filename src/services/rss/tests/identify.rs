@@ -615,8 +615,27 @@ fn a_cour_with_an_episode_0_leaves_13_to_the_next_one() {
             "[HorribleSubs] Tales of Zestiria the X - 05 [1080p].mkv",
         ),
     ];
-    for (json, (first, before), second, next, own) in cases {
-        let graph: FranchiseGraph = serde_json::from_str(json).unwrap();
+    // Each with the episode 0 left out, and as AniList counts it: what a
+    // library's caches hold while the mappings are not loaded.
+    let as_counted = |mut graph: FranchiseGraph| {
+        for node in &mut graph.nodes {
+            let Some(count) = node.counted_with_zero.take() else {
+                continue;
+            };
+            node.episodes = Some(count);
+            for row in graph.tvdb.iter_mut().filter(|r| r.id == node.id) {
+                row.episode_offset = row.episode_offset.map(|o| o - 1);
+            }
+        }
+        graph
+    };
+    let cases = cases
+        .into_iter()
+        .flat_map(|(json, first, second, next, own)| {
+            let graph: FranchiseGraph = serde_json::from_str(json).unwrap();
+            [as_counted(graph.clone()), graph].map(|graph| (graph, first, second, next, own))
+        });
+    for (graph, (first, before), second, next, own) in cases {
         let row = |id, anilist_id, before| {
             let node = graph.nodes.iter().find(|n| n.id == anilist_id).unwrap();
             let mut row = series(

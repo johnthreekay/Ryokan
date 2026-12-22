@@ -760,8 +760,6 @@ struct TitleView {
     /// The part or cour stated anywhere in the title, an episode's own
     /// title included: never a claim, only a reason to hold back.
     part_word: Option<i32>,
-    /// `END`, `Fin`: the number is the last of a run.
-    end_marker: bool,
     /// The main names as `names::clean_title` reads them, each with the
     /// words it was joined from.
     exact: Vec<(String, Vec<String>)>,
@@ -800,7 +798,6 @@ impl TitleView {
         };
         Self {
             name: zones.names.first().cloned().unwrap_or_default(),
-            end_marker: parsed.end_marker,
             latin,
             cjk_text: names::fold(&zones.names.join(" ")),
             numbers,

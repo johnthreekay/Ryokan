@@ -37,6 +37,15 @@ Callers match on the **prefix string**, not HTTP codes. Adding new wordings requ
 
 `services::jikan::JIKAN_COOLDOWN_UNTIL` is the Jikan equivalent of the AL rate-limit machine, simpler. When Jikan 429s, sets "unavailable until Instant" so subsequent calls return a clean cooldown error rather than hammering the API and piling up more 429s. **60s default, 300s max**, honors response `Retry-After` when present. Read `services/jikan.rs` if you're touching how the fallback chain handles rate limits — the AL→Jikan handoff assumes both sides have working cooldowns.
 
+## Episode 0
+
+AniList counts the episode 0 of some entries: Mushoku Tensei II is 13 episodes, released as `S2 - 00` to `S2 - 12`, and `S2 - 13` is Part 2's first. MAL, TVDB, TMDB and every release leave it out, so Ryokan does too, in two places that have to agree:
+
+- `anibridge::CacheBuilder::leave_out_episode_zero` renumbers the entry's TVDB and TMDB ranges from its episode 1 when the mappings load, and keeps the count that includes the 0 (`counted_with_zero`).
+- `own_counts` takes the 0 out of that count, and only that one, in every detail and relation AniList sends (the search results likewise). A count AniList corrects later matches nothing and stays.
+
+Only an entry another one follows right behind in the same TVDB season (four in the mappings of December 2026). There the last number is the next entry's first release, which filled an episode that does not exist. Elsewhere nothing takes the number, and nothing says it is not the entry's. An existing row gets its count at its next metadata refresh.
+
 ## `DETAIL_CACHE`
 
 Per-AL-id memoization. Partial-recovery paths read from it after a failed batch fetch — `get_anime_details_batch` aborts on first Err but writes from completed chunks survive in the cache. Auto-expand's transitive neighbor-fetch fallback relies on this.

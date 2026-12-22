@@ -128,7 +128,8 @@
         "Судьба/Ночь схватки: Бесконечный мир клинков"
       ],
       "format": "TV",
-      "episodes": 13,
+      "episodes": 12,
+      "counted_with_zero": 13,
       "season_year": 2014,
       "end_year": 2014
     },
@@ -614,13 +615,13 @@
       "id": 19603,
       "tvdb_id": 278626,
       "season": 0,
-      "episode_offset": 0
+      "episode_offset": 1
     },
     {
       "id": 19603,
       "tvdb_id": 278626,
       "season": 1,
-      "episode_offset": -1
+      "episode_offset": 0
     },
     {
       "id": 20792,

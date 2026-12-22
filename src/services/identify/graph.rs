@@ -45,6 +45,10 @@ pub struct GraphNode {
     pub format: String,
     #[serde(default)]
     pub episodes: Option<i32>,
+    /// AniList's own count, where that includes an episode 0 `episodes`
+    /// leaves out (`anibridge::counted_with_zero`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted_with_zero: Option<i32>,
     #[serde(default)]
     pub season_year: Option<i32>,
     #[serde(default)]
@@ -207,6 +211,8 @@ pub struct EntryCard {
     pub title: String,
     pub format: String,
     pub episodes: Option<i32>,
+    /// [`GraphNode::counted_with_zero`].
+    pub(super) counted_with_zero: Option<i32>,
     pub season_year: Option<i32>,
     pub end_year: Option<i32>,
     pub(super) names: NameFields,
@@ -575,6 +581,7 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         title,
         format: node.format.clone(),
         episodes: node.episodes.filter(|n| *n > 0),
+        counted_with_zero: node.counted_with_zero,
         season_year: node.season_year,
         end_year: node.end_year,
         names,

@@ -24,6 +24,8 @@ pub(super) struct Claims {
     pub part: Option<i32>,
     /// First and last episode the title names.
     pub episodes: Option<(i32, i32)>,
+    /// The number is marked as the last one (`13 END`).
+    pub finale: bool,
     pub special: bool,
     pub movie: bool,
     pub year: Option<i32>,
@@ -65,6 +67,7 @@ impl Claims {
             seasons: positive,
             part,
             episodes,
+            finale: parsed.end_marker,
             special: parsed.special || season_zero,
             movie: parsed.movie,
             year: parsed.year,
@@ -143,6 +146,9 @@ pub(super) fn fit(entry: &EntryCard, claims: &Claims) -> Fits {
             // A special's number is no episode of a TV or movie entry.
             if claims.special && !is_special_format(entry) {
                 Fit::Unknown
+            } else if claims.finale && first == last && entry.counted_with_zero == Some(last) {
+                // The episode 0 counted as 1 (`The Cross - 13 END`).
+                Fit::Yes
             } else {
                 episode_fit(entry, first, last)
             }

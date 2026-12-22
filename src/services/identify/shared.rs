@@ -210,7 +210,8 @@ fn holder(franchise: &Franchise, view: &TitleView, all: &[Evidence], i: usize) -
     }
     // With an episode 0 counted as 1, the entry's last has the number of the
     // next one's first: `The Cross - 13 END` is no first.
-    let finale = view.end_marker && entry.episodes == Some(numbers.1);
+    let finale =
+        view.claims.finale && [entry.episodes, entry.counted_with_zero].contains(&Some(numbers.1));
     entries.iter().enumerate().position(|(j, other)| {
         j != i
             && all[j].fits.confirmed()

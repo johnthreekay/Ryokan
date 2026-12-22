@@ -315,6 +315,31 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[Tenrai-Sensei] Demon Slayer - Kimetsu no Yaiba S4+S5 [BD][1080p][HEVC 10bit x265][Dual Audio]  Katanakaji no Sato-hen (Swordsmith Village Arc) | Hashira Geiko-hen (Hashira Training Arc)",
         Rival(Structure, 145139),
     ),
+    // A first cour released as 00 to 12: 13 is the next cour's.
+    (
+        "mushoku-tensei",
+        146065,
+        "[SubsPlease] Mushoku Tensei S2 - 12 (1080p) [BAA0EBAD].mkv",
+        Target,
+    ),
+    (
+        "mushoku-tensei",
+        146065,
+        "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv",
+        Rival(Structure, 166873),
+    ),
+    (
+        "mushoku-tensei",
+        166873,
+        "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv",
+        Target,
+    ),
+    (
+        "fate-zero",
+        19603,
+        "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 13 [1080p].mkv",
+        Rival(Structure, 20792),
+    ),
     // A year after the first season ended, and no entry named so in full.
     (
         "shingeki-no-kyojin",

@@ -98,7 +98,10 @@ impl Collector {
     /// The graph, with TVDB rows and curated offsets for every entry.
     pub async fn finish(self) -> FranchiseGraph {
         let mut graph = self.snapshot();
-        for node in &graph.nodes {
+        let with_zero = anibridge::counted_with_zero().await;
+        for node in &mut graph.nodes {
+            anilist::leave_out_episode_zero(node.id, &mut node.episodes, &with_zero);
+            node.counted_with_zero = with_zero.get(&node.id).copied();
             for placement in anibridge::tvdb_placements(node.id).await {
                 graph.tvdb.push(TvdbRow {
                     id: node.id,
@@ -194,5 +197,6 @@ fn to_node(media: &Value) -> GraphNode {
         episodes: media["episodes"].as_i64().map(|n| n as i32),
         season_year: year(&media["seasonYear"]).or(year(&media["startDate"]["year"])),
         end_year: year(&media["endDate"]["year"]),
+        counted_with_zero: None,
     }
 }

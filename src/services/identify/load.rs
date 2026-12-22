@@ -18,7 +18,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use sqlx::{Row, SqlitePool};
 
 use crate::models::local_metadata::same_relation_entry;
-use crate::services::anilist::{AnimeDetail, RelatedEntry};
+use crate::services::anilist::{AnimeDetail, RelatedEntry, leave_out_episode_zero};
 use crate::services::{anibridge, anime_relations};
 
 use super::graph::{
@@ -467,6 +467,16 @@ pub async fn load_graph(db: &SqlitePool, detail: &AnimeDetail, offset: i32) -> F
             *node = node_from_detail(&cached);
         }
     }
+    // A count cached before the mappings were loaded.
+    let with_zero = anibridge::counted_with_zero().await;
+    for node in nodes.values_mut() {
+        let counted = node.episodes;
+        leave_out_episode_zero(node.id, &mut node.episodes, &with_zero);
+        node.counted_with_zero = with_zero
+            .get(&node.id)
+            .copied()
+            .filter(|n| counted == Some(*n) || node.episodes == Some(n - 1));
+    }
     merge_cross_provider(&mut nodes, &mut edges);
     edges.retain(|e| nodes.contains_key(&e.from) && nodes.contains_key(&e.to));
     edges.sort_by(|a, b| (a.from, a.to, &a.relation).cmp(&(b.from, b.to, &b.relation)));
@@ -654,6 +664,7 @@ fn node_from_detail(detail: &AnimeDetail) -> GraphNode {
         episodes: detail.episodes,
         season_year: detail.season_year,
         end_year: detail.end_year,
+        counted_with_zero: None,
     }
 }
 
@@ -669,6 +680,7 @@ fn node_from_related(rel: &RelatedEntry) -> GraphNode {
         episodes: rel.episodes,
         season_year: rel.season_year,
         end_year: None,
+        counted_with_zero: None,
     }
 }
 
@@ -684,6 +696,7 @@ fn node_from_row(row: &RelationRow) -> GraphNode {
         episodes: row.episodes,
         season_year: row.season_year,
         end_year: None,
+        counted_with_zero: None,
     }
 }
 
@@ -743,6 +756,54 @@ mod tests {
         metadata_cache::upsert_provider(db, d.id, d.id_mal, d)
             .await
             .unwrap();
+    }
+
+    /// A library that cached AniList's 13 reads `S2 - 13` right before its
+    /// next refresh too.
+    #[tokio::test]
+    async fn a_count_cached_with_its_episode_zero_is_read_without_it() {
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_mappings_for_tests(
+            &serde_json::json!({
+                "anilist:146065": {"tvdb_show:371310:s2": {"2-13": "1-12"}},
+                "anilist:166873": {"tvdb_show:371310:s2": {"1-12": "13-24"}}
+            })
+            .to_string(),
+        )
+        .await;
+        let db = test_pool().await;
+        let season = detail(
+            146065,
+            "Mushoku Tensei II",
+            "TV",
+            13,
+            &["Mushoku Tensei S2"],
+            &[(166873, "SEQUEL", "TV", 12)],
+        );
+        let part_2 = detail(
+            166873,
+            "Mushoku Tensei II Part 2",
+            "TV",
+            12,
+            &["Mushoku Tensei S2 Part 2"],
+            &[(146065, "PREQUEL", "TV", 13)],
+        );
+        cache(&db, &season).await;
+        cache(&db, &part_2).await;
+        let franchise = load_graph(&db, &season, 0)
+            .await
+            .build(146065, &[])
+            .unwrap();
+        anibridge::clear_cache_for_tests().await;
+        assert_eq!(franchise.target().episodes, Some(12));
+        let verdict = crate::services::identify::identify(
+            &franchise,
+            "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv",
+        );
+        assert!(
+            matches!(&verdict, crate::services::identify::Verdict::Rival(r) if r.entry == Some(166873)),
+            "{verdict:?}"
+        );
     }
 
     #[tokio::test]

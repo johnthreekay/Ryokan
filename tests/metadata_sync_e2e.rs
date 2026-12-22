@@ -7,9 +7,9 @@
 //! episode provider, empty `relations.edges` walks nothing, and `idMal:
 //! null` with blank titles gives the AniList failure paths no fallback.
 
-use ryokan::models::{local_metadata, metadata_cache, series};
-use ryokan::services::{anilist, metadata_sync};
-use ryokan::test_support::in_memory_pool;
+use ryokan::models::{config, local_metadata, metadata_cache, series};
+use ryokan::services::{anibridge, anilist, metadata_sync, monitoring, rss};
+use ryokan::test_support::{build_test_app_state, in_memory_pool};
 use serde_json::json;
 use sqlx::SqlitePool;
 use std::sync::LazyLock;
@@ -3122,4 +3122,162 @@ async fn a_rebuild_only_kitsu_answers_keeps_every_series_own_record() {
     );
     anilist::reset_state_for_tests();
     ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+/// One entry as the detail query answers it.
+fn tv_entry(id: i64, mal: i64, titles: [&str; 2], episodes: i32, year: i32) -> serde_json::Value {
+    let mut media = media_detail_response(id)["data"]["Media"].clone();
+    media["idMal"] = json!(mal);
+    media["title"] = json!({ "romaji": titles[0], "english": titles[1], "native": "" });
+    media["format"] = json!("TV");
+    media["episodes"] = json!(episodes);
+    media["seasonYear"] = json!(year);
+    media["endDate"] = json!({ "year": year });
+    media
+}
+
+/// AniList counts the episode 0 of Mushoku Tensei II among its 13. The
+/// releases run `S2 - 00` to `S2 - 12`, and `S2 - 13` opens Part 2, so a
+/// thirteenth episode of this entry would be filled with Part 2's first.
+#[tokio::test]
+async fn an_episode_zero_anilist_counts_leaves_no_last_episode_to_fill() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(
+        &json!({
+            "anilist:146065": {
+                "mal:51179": {"2-13": "1-12"},
+                "tvdb_show:371310:s0": {"1": "2"},
+                "tvdb_show:371310:s2": {"2-13": "1-12"}
+            },
+            "anilist:166873": {
+                "mal:55888": {"1-12": "1-12"},
+                "tvdb_show:371310:s2": {"1-12": "13-24"}
+            }
+        })
+        .to_string(),
+    )
+    .await;
+
+    let titles = [
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 2",
+    ];
+    let mut season = tv_entry(146065, 51179, titles, 13, 2023);
+    season["synonyms"] = json!(["Mushoku Tensei: Isekai Ittara Honki Dasu 2nd Season"]);
+    let mut part_2 = tv_entry(
+        166873,
+        55888,
+        [
+            "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+            "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+        ],
+        12,
+        2024,
+    );
+    let mut node = part_2.clone();
+    node["type"] = json!("ANIME");
+    season["relations"] = json!({ "edges": [{ "relationType": "SEQUEL", "node": node }] });
+    let mut node = season.clone();
+    node["type"] = json!("ANIME");
+    part_2["relations"] = json!({ "edges": [{ "relationType": "PREQUEL", "node": node }] });
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            let variables = &body["variables"];
+            let data = if variables["ids"].is_array() {
+                json!({ "Page": { "media": [season, part_2] } })
+            } else if variables["id"] == 146065 {
+                json!({ "Media": season })
+            } else {
+                json!({ "Media": part_2 })
+            };
+            ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+        })
+        .mount(&mock)
+        .await;
+    // SAFETY: serialized via ENV_LOCK. Every GET (the MAL and Kitsu
+    // episode lists) answers 404.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+
+    let db = in_memory_pool().await;
+    let (id, _) = series::upsert(
+        &db,
+        series::SeriesCore {
+            anilist_id: 146065,
+            mal_id: Some(51179),
+            title: titles[1],
+            title_romaji: titles[0],
+            title_english: titles[1],
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status: "FINISHED",
+            episodes: Some(13),
+            season_year: Some(2023),
+            end_year: Some(2023),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE series SET monitor_mode = 'all' WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    // The row of the count before the refresh: thirteen wanted episodes.
+    monitoring::recompute_series_monitoring(&db, id)
+        .await
+        .unwrap();
+    let tracked = series::get_by_id(&db, id).await.unwrap().unwrap();
+    metadata_sync::refresh_series_metadata(&db, &tracked, false)
+        .await
+        .expect("refresh");
+
+    let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.episodes, Some(12));
+    let listed = local_metadata::get_episode_map_for_series(&db, id)
+        .await
+        .unwrap();
+    assert_eq!(listed.keys().max(), Some(&12));
+    // Part 2's offset is summed from the same count.
+    let relations: Option<i32> = sqlx::query_scalar(
+        "SELECT episodes FROM provider_relations_cache \
+         WHERE provider_id = 166873 AND related_provider_id = 146065",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(relations, Some(12));
+
+    let state = build_test_app_state(db, None);
+    let cfg = config::Config::default();
+    let push = async |title: &str| rss::judge_push(&state, &cfg, title, "", None).await;
+    let last = push("[SubsPlease] Mushoku Tensei S2 - 12 (1080p) [BAA0EBAD].mkv")
+        .await
+        .map(|grab| grab.episodes);
+    assert_eq!(last, Ok(vec![12]));
+    let next = push("[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv")
+        .await
+        .map(|grab| grab.episodes);
+    assert!(
+        next.as_ref()
+            .is_err_and(|why| why.contains("Isekai Ittara Honki Dasu Part 2")),
+        "{next:?}"
+    );
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+    }
+    anibridge::clear_cache_for_tests().await;
+    anilist::reset_state_for_tests();
 }
