@@ -901,10 +901,12 @@ pub async fn seed_tmdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64
 pub static TEST_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Test-only: replace the cache with TVDB placements, each `(anilist_id,
-/// tvdb_id, season, episode_offset)`, and nothing else.
+/// tvdb_id, season, episode_offset)`, the TVDB id table that agrees with
+/// them, and nothing else.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_tvdb_placements_for_tests(placements: &[(i64, i64, i32, Option<i32>)]) {
     let mut anilist_tvdb_placements: HashMap<i64, Vec<TvdbPlacement>> = HashMap::new();
+    let mut tvdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>> = HashMap::new();
     for &(anilist_id, tvdb_id, season, episode_offset) in placements {
         anilist_tvdb_placements
             .entry(anilist_id)
@@ -914,10 +916,17 @@ pub async fn seed_tvdb_placements_for_tests(placements: &[(i64, i64, i32, Option
                 season,
                 episode_offset,
             });
+        let entries = tvdb_to_anime.entry((tvdb_id, season)).or_default();
+        if !entries.iter().any(|e| e.anilist_id == Some(anilist_id)) {
+            entries.push(AnimeIds {
+                anilist_id: Some(anilist_id),
+                mal_id: None,
+            });
+        }
     }
     let data = MappingCache {
         tmdb_to_anime: HashMap::new(),
-        tvdb_to_anime: HashMap::new(),
+        tvdb_to_anime,
         anilist_to_tmdb: HashMap::new(),
         mal_to_tmdb: HashMap::new(),
         mal_to_anilist: HashMap::new(),

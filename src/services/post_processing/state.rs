@@ -160,6 +160,20 @@ impl ReleaseNames {
             .or_else(|| naming().next())
     }
 
+    /// True when an import of the series left this file: a history row
+    /// names it under a release that is not the file's own name. The
+    /// classify scan files a file it only found under its own name.
+    pub(crate) fn imported(&self, file: &media::EpisodeFile) -> bool {
+        let base = file.filename.rsplit('/').next().unwrap_or(&file.filename);
+        let stem = stem_of(base);
+        self.records(file.episode_number).iter().any(|r| {
+            stem_of(&r.file_name) == stem
+                && !r.release_title.is_empty()
+                && r.release_title != base
+                && r.release_title != stem
+        })
+    }
+
     /// True when the file Ryokan imported for the episode is known to be
     /// another one: nothing in the history names `file`, and the imported
     /// size (exact only for a single-file grab) differs. A hand rename keeps

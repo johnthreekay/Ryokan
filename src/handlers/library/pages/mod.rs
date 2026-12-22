@@ -19,6 +19,7 @@ use crate::services::{
     anilist, artwork, jikan, kitsu, logger, media, monitoring as monitoring_service, own_season,
 };
 
+use super::cleanup::FolderPlan;
 use super::reconcile::{populate_series_cover_urls, resolve_series_context_with};
 use super::{Episode, ErrorTemplate, IndexTemplate, RelationCard, RelationGroup, SeriesTemplate};
 
@@ -723,7 +724,7 @@ pub async fn series_detail(
         refresh_fut,
     );
     let (metadata_refreshed_at, metadata_is_stale) = refresh_meta;
-    let (episodes, on_disk_count, downloaded_count, size_display, monitored_count) = episodes_out;
+    let (episodes, removal, downloaded_count, size_display, monitored_count) = episodes_out;
     // An entry outside the library caches its art on page views, not on
     // every refresh whose relation tree holds it. Every view starts the
     // task: `cache_image` asks the host only for a changed URL or once
@@ -843,7 +844,7 @@ pub async fn series_detail(
         media_root,
         episodes,
         ep_total,
-        on_disk_count,
+        removal,
         downloaded_count,
         size_display,
         title_language,
@@ -931,7 +932,8 @@ fn pinned_label(
         .map(|t| t.quality_tag.clone())
 }
 
-/// The episode list for one series (no chain walk). `media_root` and
+/// The episode list for one series (no chain walk), and what deleting its
+/// files would take, read from the same folder scan. `media_root` and
 /// `force_kitsu_fallback` come from the caller's config read.
 pub(super) async fn build_episodes(
     db: &SqlitePool,
@@ -940,15 +942,20 @@ pub(super) async fn build_episodes(
     folder_name: &str,
     media_root: &str,
     force_kitsu_fallback: bool,
-) -> (Vec<Episode>, i32, i32, String, i32) {
+) -> (Vec<Episode>, FolderPlan, i32, String, i32) {
     let ep_count = detail.effective_episode_count();
     // Independent reads, run concurrently: the folder scan, the cached
     // episode map, and for a library series the monitored set, the tags
     // and the aired count.
     let disk_files_fut = async move {
-        let files = media::scan_series_folder(media_root, folder_name).await;
+        let scan = media::scan_series_videos(media_root, folder_name).await;
+        let files = scan.episodes.clone();
+        let removal = match db_id {
+            Some(id) => FolderPlan::read(db, id, scan).await,
+            None => FolderPlan::default(),
+        };
         let read = own_season::read_files(db, db_id.unwrap_or(0), i64::from(ep_count), files).await;
-        read.shown().cloned().collect::<Vec<_>>()
+        (read.shown().cloned().collect::<Vec<_>>(), removal)
     };
 
     let detail_id = detail.id;
@@ -1002,7 +1009,7 @@ pub(super) async fn build_episodes(
         }
     };
 
-    let (disk_files, mut cached_eps, monitored_lookup, quality_tags, aired_count) = tokio::join!(
+    let ((disk_files, removal), mut cached_eps, monitored_lookup, quality_tags, aired_count) = tokio::join!(
         disk_files_fut,
         cached_eps_fut,
         monitored_fut,
@@ -1072,7 +1079,6 @@ pub(super) async fn build_episodes(
     let is_tracked = db_id.is_some();
 
     let mut episodes = Vec::with_capacity(ep_count.max(0) as usize);
-    let mut on_disk_count = 0i32;
     let mut downloaded_count = 0i32;
     let mut total_size: u64 = 0;
     // A multi-episode file counts its size once.
@@ -1107,13 +1113,10 @@ pub(super) async fn build_episodes(
             None => (false, String::new(), String::new(), 0i64, String::new()),
         };
 
-        if on_disk {
-            on_disk_count += 1;
-            if let Some(f) = disk_match
-                && sized_files.insert(f.filename.clone())
-            {
-                total_size += f.size_bytes;
-            }
+        if let Some(f) = disk_match
+            && sized_files.insert(f.filename.clone())
+        {
+            total_size += f.size_bytes;
         }
 
         let use_series_fallback = ep_count <= 1;
@@ -1333,7 +1336,6 @@ pub(super) async fn build_episodes(
                 continue;
             }
 
-            on_disk_count += 1;
             downloaded_count += 1;
             if sized_files.insert(f.filename.clone()) {
                 total_size += f.size_bytes;
@@ -1444,7 +1446,7 @@ pub(super) async fn build_episodes(
     let size_display = format_size(total_size);
     (
         episodes,
-        on_disk_count,
+        removal,
         downloaded_count,
         size_display,
         monitored_count,
@@ -1888,4 +1890,4 @@ fn format_size(bytes: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

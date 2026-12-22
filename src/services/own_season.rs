@@ -41,6 +41,7 @@ use sqlx::SqlitePool;
 use crate::models::{local_metadata, series};
 use crate::services::media::{EpisodeFile, EpisodeSpan};
 use crate::services::numbering::Reading;
+use crate::services::post_processing::ReleaseNames;
 use crate::services::{anibridge, release_title};
 
 /// A series' season as the tags of its files are read by it. The default
@@ -62,6 +63,13 @@ pub struct OwnSeason {
     /// The series' season is known, so a tag that is none of the above is
     /// another season's.
     known: bool,
+    /// Unclear seasons the mappings give to this entry and no other (One
+    /// Piece is most of its show's seasons).
+    alone: BTreeSet<i32>,
+    /// The series' names or stored ids put it in a later season.
+    later: bool,
+    /// The series is a season's second part or later.
+    later_part: bool,
 }
 
 /// Whose a file is, by its season tag.
@@ -120,12 +128,7 @@ impl OwnSeason {
             .iter()
             .filter_map(|name| release_title::named_season(name))
             .collect();
-        let later_part = names.iter().any(|name| {
-            release_title::parse(name)
-                .seasons
-                .part
-                .is_some_and(|part| part > 1)
-        });
+        let later_part = names.iter().any(|name| names_a_later_part(name));
         let tvdb = series::tvdb_ids(db, row.id).await.ok().flatten();
         let tvdb_season = tvdb.map(|(_, season)| season).filter(|s| *s > 0);
 
@@ -136,6 +139,7 @@ impl OwnSeason {
             .filter(|s| *s > 1)
             .collect();
         let mut unclear = BTreeSet::new();
+        let mut shared = false;
         // A later part starts past its season's first episode, so the
         // season's tags number the earlier part's episodes too.
         if later_part {
@@ -147,12 +151,14 @@ impl OwnSeason {
         {
             own.remove(&season);
             unclear.insert(season);
+            shared = true;
         }
         let numbering = row.numbering();
         let split = numbering
             .tag_season
             .filter(|season| *season > 1 && numbering.reading == Reading::Absolute)
             .map(|season| (season, numbering.offset));
+        let later = split.is_some() || !own.is_empty() || !unclear.is_empty();
         // The mappings only take certainty away: an entry they place in a
         // later season (Suzumiya Haruhi (2009) is in two) may well have
         // that tag on its files. Not loaded, they may take any of it.
@@ -163,6 +169,9 @@ impl OwnSeason {
                 unconfirmed: own,
                 split,
                 known: false,
+                alone: BTreeSet::new(),
+                later,
+                later_part,
             };
         };
         let placements: Vec<_> = placements.into_iter().filter(|p| p.season > 0).collect();
@@ -178,6 +187,14 @@ impl OwnSeason {
                 unclear.insert(placed.season);
             }
         }
+        let mut alone = BTreeSet::new();
+        if !later_part && !shared {
+            for &season in &unclear {
+                if alone_in_season(row.anilist_id, season, &placements).await {
+                    alone.insert(season);
+                }
+            }
+        }
         let known = split.is_some()
             || tvdb_season.is_some()
             || !named.is_empty()
@@ -188,6 +205,9 @@ impl OwnSeason {
             unconfirmed: BTreeSet::new(),
             split,
             known,
+            alone,
+            later,
+            later_part,
         }
     }
 
@@ -209,6 +229,29 @@ impl OwnSeason {
                 _ if self.known => Owner::OtherSeason,
                 _ => Owner::Unclear,
             },
+        }
+    }
+
+    /// Whether the file goes when the series is deleted with its files. A
+    /// wrong yes destroys another season's episode, so this asks more than
+    /// [`OwnSeason::owner`]. For a folder with later seasons' tags in it:
+    /// there `S01E05` is the first season's episode, unless Ryokan is
+    /// known to have imported it for this series.
+    fn deletes(&self, file: &EpisodeFile, names: &ReleaseNames) -> bool {
+        let season = season_of_name(file);
+        match self.owner(season, file.episode_number, file.episode_last) {
+            Owner::Series { .. } => {
+                let first_seasons = self.later && season.is_none_or(|season| season == 1);
+                !first_seasons || names.imported(file)
+            }
+            Owner::Unclear => season.is_some_and(|season| {
+                let names_this_part = self.later_part
+                    && self.unclear.contains(&season)
+                    && file.season_number.is_none()
+                    && names_a_later_part(base_name(file));
+                self.alone.contains(&season) || names_this_part
+            }),
+            Owner::OtherSeason => false,
         }
     }
 
@@ -246,6 +289,24 @@ impl OwnSeason {
         }
         read
     }
+}
+
+/// Whether the mappings give `season` to this entry and no other, in every
+/// show they place it in.
+async fn alone_in_season(
+    anilist_id: i64,
+    season: i32,
+    placements: &[anibridge::TvdbPlacement],
+) -> bool {
+    let mut alone = false;
+    for placed in placements.iter().filter(|p| p.season == season) {
+        let entries = anibridge::lookup_by_tvdb(placed.tvdb_id, Some(season)).await;
+        if entries.is_empty() || entries.iter().any(|e| e.anilist_id != Some(anilist_id)) {
+            return false;
+        }
+        alone = true;
+    }
+    alone
 }
 
 /// Whether another library series is stored under the same TVDB season:
@@ -362,6 +423,47 @@ pub async fn read_files(
         OwnSeason::default()
     };
     season.read(files, known_total)
+}
+
+/// The season a file is of by its tag or folder, else by the show's name
+/// in it (`[Group] Show S2 - 05.mkv`), which the scan does not read.
+fn season_of_name(file: &EpisodeFile) -> Option<i32> {
+    file.season_number
+        .or_else(|| release_title::named_season(base_name(file)))
+}
+
+fn base_name(file: &EpisodeFile) -> &str {
+    file.filename.rsplit('/').next().unwrap_or(&file.filename)
+}
+
+/// `Show Season 3 Part 2`: a name or file of a season's second part or
+/// later.
+fn names_a_later_part(name: &str) -> bool {
+    release_title::parse(name)
+        .seasons
+        .part
+        .is_some_and(|part| part > 1)
+}
+
+/// The episode files of a series folder that go when the series is deleted
+/// with its files, and how many stay.
+pub async fn files_to_delete(
+    db: &SqlitePool,
+    series_id: i64,
+    files: Vec<EpisodeFile>,
+) -> (Vec<EpisodeFile>, usize) {
+    if !files
+        .iter()
+        .any(|f| season_of_name(f).is_some_and(|s| s > 1))
+    {
+        return (files, 0);
+    }
+    let season = OwnSeason::load(db, series_id).await;
+    let names = ReleaseNames::load(db, series_id).await;
+    let (go, stay): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .partition(|file| season.deletes(file, &names));
+    (go, stay.len())
 }
 
 /// [`read_files`] for a batch scan (`media::scan_series_folders_batch`),
@@ -638,5 +740,94 @@ mod tests {
         assert_eq!(read.shown_episodes(), HashSet::from([1]));
         assert_eq!(read.present_episodes(), HashSet::from([1, 2, 3, 4]));
         assert_eq!(read.unclear_episodes(), HashSet::from([2, 3, 4]));
+    }
+
+    async fn deleted(db: &SqlitePool, id: i64, files: &[(Option<i32>, i32)]) -> Vec<String> {
+        let files = files.iter().map(|(s, e)| file(*s, *e, *e)).collect();
+        let (go, _) = files_to_delete(db, id, files).await;
+        go.into_iter()
+            .map(|f| format!("{}x{}", f.season_number.unwrap_or(0), f.episode_number))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_delete_of_a_later_season_leaves_the_first_season_s_files() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(2, 900, 2, Some(0)), (3, 900, 3, Some(12))])
+            .await;
+        let db = in_memory_pool().await;
+        let folder = [(Some(1), 1), (Some(2), 1), (Some(3), 1), (None, 7)];
+
+        let second = seed_series(&db, 2, "Show Season 2").await;
+        assert_eq!(deleted(&db, second, &folder).await, ["2x1"]);
+        // A folder with no later tag is under Ryokan's own naming.
+        assert_eq!(
+            deleted(&db, second, &[(Some(1), 1), (None, 7)]).await,
+            ["1x1", "0x7"]
+        );
+        // The season's tags number the earlier part's episodes too.
+        let part = seed_series(&db, 3, "Show Season 3 Part 2").await;
+        assert_eq!(deleted(&db, part, &folder).await, Vec::<String>::new());
+        // The show's name in a file is as good as a tag.
+        let first = seed_series(&db, 1, "Show").await;
+        for (name, takes_it) in [
+            ("Season/Show S2 - 05.mkv", [false, true, false]),
+            ("Show S3 - 05.mkv", [false, false, false]),
+            ("Show S3 Part 2 - 05.mkv", [false, false, true]),
+            ("Show - 05.mkv", [true, true, true]),
+        ] {
+            for (id, takes) in [first, second, part].into_iter().zip(takes_it) {
+                let mut file = file(None, 5, 5);
+                file.filename = name.to_string();
+                let (go, _) = files_to_delete(&db, id, vec![file]).await;
+                assert_eq!(go.len() == 1, takes, "{name}");
+            }
+        }
+
+        // One Ryokan imported for the series is its own.
+        let unknown = crate::services::source::ClassificationResult::unknown();
+        let name = file(Some(1), 1, 1).filename;
+        for release in [name.as_str(), "[Group] Show S2 - 01 [1080p]"] {
+            crate::models::episode_tags::record_grab(
+                &db, second, 1, &unknown, release, "", 1, false,
+            )
+            .await
+            .unwrap();
+            crate::models::episode_tags::mark_grab_history_completed(&db, second, 1, &name, 1)
+                .await
+                .unwrap();
+            let expected: &[&str] = if release == name {
+                &["2x1"]
+            } else {
+                &["1x1", "2x1"]
+            };
+            assert_eq!(deleted(&db, second, &folder).await, expected, "{release}");
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// One Piece is one entry over most of its show's seasons, so a folder
+    /// kept by season is still all its own.
+    #[tokio::test]
+    async fn seasons_the_mappings_give_to_one_entry_alone_go_with_it() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 21, "Long Show").await;
+        let folder = [(Some(1), 1), (Some(2), 1), (Some(3), 1)];
+        let placements = [
+            (21, 900, 1, Some(0)),
+            (21, 900, 2, Some(8)),
+            (21, 900, 3, Some(30)),
+        ];
+        anibridge::seed_tvdb_placements_for_tests(&placements).await;
+        assert_eq!(deleted(&db, id, &folder).await, ["1x1", "2x1", "3x1"]);
+
+        // Another entry in the third season.
+        let shared = [&placements[..], &[(22, 900, 3, Some(0))]].concat();
+        anibridge::seed_tvdb_placements_for_tests(&shared).await;
+        assert_eq!(deleted(&db, id, &folder).await, ["1x1", "2x1"]);
+
+        anibridge::clear_cache_for_tests().await;
+        assert_eq!(deleted(&db, id, &folder).await, ["1x1"]);
     }
 }

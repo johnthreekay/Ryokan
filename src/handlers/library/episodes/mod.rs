@@ -117,8 +117,19 @@ pub(super) struct LibraryFile {
 }
 
 /// Every regular file under a series folder, for
-/// [`sources_to_unlink`]. Same depth as the scanner's walk.
-pub(super) async fn library_files(series_dir: std::path::PathBuf) -> Vec<LibraryFile> {
+/// [`sources_to_unlink`]. Same depth as the scanner's walk. With `only`,
+/// those files and no others: the ones a delete takes from a folder that
+/// stays.
+pub(super) async fn library_files(
+    series_dir: std::path::PathBuf,
+    only: Option<Vec<std::path::PathBuf>>,
+) -> Vec<LibraryFile> {
+    fn of(meta: &std::fs::Metadata) -> LibraryFile {
+        LibraryFile {
+            id: file_id(meta),
+            size: Some(meta.len()),
+        }
+    }
     fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<LibraryFile>) {
         if depth > 4 {
             return;
@@ -133,14 +144,19 @@ pub(super) async fn library_files(series_dir: std::path::PathBuf) -> Vec<Library
             if meta.is_dir() {
                 walk(&entry.path(), depth + 1, out);
             } else if meta.is_file() {
-                out.push(LibraryFile {
-                    id: file_id(&meta),
-                    size: Some(meta.len()),
-                });
+                out.push(of(&meta));
             }
         }
     }
     tokio::task::spawn_blocking(move || {
+        if let Some(only) = only {
+            return only
+                .iter()
+                .filter_map(|path| std::fs::metadata(path).ok())
+                .filter(|meta| meta.is_file())
+                .map(|meta| of(&meta))
+                .collect();
+        }
         let mut out = Vec::new();
         walk(&series_dir, 0, &mut out);
         out

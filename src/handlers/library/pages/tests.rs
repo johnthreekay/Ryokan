@@ -16,7 +16,11 @@ fn unique_media_root(suffix: &str) -> std::path::PathBuf {
     root
 }
 
-fn empty_anime_detail(id: i64, title_english: &str, episodes: Option<i32>) -> anilist::AnimeDetail {
+pub(in crate::handlers::library) fn empty_anime_detail(
+    id: i64,
+    title_english: &str,
+    episodes: Option<i32>,
+) -> anilist::AnimeDetail {
     anilist::AnimeDetail {
         is_adult: false,
         id,
@@ -89,7 +93,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
 
     let detail = empty_anime_detail(21320, "Owarimonogatari", Some(12));
 
-    let (episodes, on_disk_count, downloaded_count, _size, _monitored) = build_episodes(
+    let (episodes, removal, downloaded_count, _size, _monitored) = build_episodes(
         &db,
         &detail,
         Some(series_id),
@@ -111,7 +115,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
         .find(|e| e.number == 13)
         .expect("ep 13 row present");
     assert!(ep13.on_disk, "ep 13 must render as on_disk");
-    assert_eq!(on_disk_count, 13, "on_disk_count must include the overflow");
+    assert_eq!(removal.files.len(), 13, "a delete takes the overflow too");
     assert_eq!(downloaded_count, 13, "downloaded_count same");
 
     // Cleanup (best effort).
@@ -224,7 +228,7 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
 
     let detail = empty_anime_detail(21262, "Owarimonogatari", Some(12));
 
-    let (episodes, on_disk_count, downloaded_count, _size, _monitored) = build_episodes(
+    let (episodes, removal, downloaded_count, _size, _monitored) = build_episodes(
         &db,
         &detail,
         Some(series_id),
@@ -247,7 +251,7 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
     assert!(!ep13.on_disk, "no disk file yet, so on_disk must be false");
     assert!(!ep13.downloaded, "tag state is 'grabbed', not 'completed'");
     assert_eq!(ep13.quality_state, "grabbed");
-    assert_eq!(on_disk_count, 0, "nothing on disk yet");
+    assert!(removal.files.is_empty(), "nothing on disk yet");
     assert_eq!(downloaded_count, 0, "nothing completed yet");
 
     std::fs::remove_dir_all(&media_root).ok();
@@ -1131,7 +1135,7 @@ async fn a_sequel_s_own_season_files_are_its_episodes_on_the_page_and_the_card()
             std::fs::write(season.join(format!("Kept Show - S02E{ep:02}.mkv")), b"x").unwrap();
         }
         let detail = empty_anime_detail(anilist_id, title, Some(3));
-        let (episodes, count, _, _, _) = build_episodes(
+        let (episodes, ..) = build_episodes(
             &db,
             &detail,
             Some(id),
@@ -1141,7 +1145,7 @@ async fn a_sequel_s_own_season_files_are_its_episodes_on_the_page_and_the_card()
         )
         .await;
         assert_eq!(episodes.len(), 3, "{title}: no second row for a file");
-        on_disk.push(count);
+        on_disk.push(episodes.iter().filter(|e| e.on_disk).count());
     }
     assert_eq!(on_disk, [3, 0]);
 

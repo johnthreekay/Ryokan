@@ -136,6 +136,8 @@ function performRemoveSeries(dbId) {
                 ? 'The series folder is in the recycle bin, but part of it could not be removed from the library'
                 : 'Part of the series folder could not be deleted';
             leftovers.push(`${went}: ${data.folder_detail || 'unknown error'}.`);
+        } else if (data && data.folder === 'kept') {
+            leftovers.push(`The series folder was kept: ${data.folder_detail}.`);
         } else if (folderFailed) {
             leftovers.push(`The series folder was not deleted: ${data.folder_detail || 'unknown error'}. Its files are still on disk.`);
         }

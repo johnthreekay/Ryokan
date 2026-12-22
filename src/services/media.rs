@@ -153,35 +153,85 @@ fn scan_split(
     folder_name: &str,
     stat_files: bool,
 ) -> (Vec<EpisodeFile>, Vec<EpisodeFile>) {
+    let scan = scan_videos(media_root, folder_name, stat_files);
+    (scan.episodes, scan.specials)
+}
+
+/// Every video in a series folder, for a reader that has to know what
+/// else is there ([`scan_series_videos`]).
+#[derive(Debug, Clone, Default)]
+pub struct FolderScan {
+    pub episodes: Vec<EpisodeFile>,
+    pub specials: Vec<EpisodeFile>,
+    /// Videos that are no episode by their name or place
+    /// (`Show - OVA.mkv`, `Extras/`), and their size.
+    pub unnumbered: usize,
+    pub unnumbered_bytes: u64,
+    /// Every folder was listed down to the last, or there is no folder.
+    /// Without it there may be videos this scan does not know of.
+    pub read_whole: bool,
+}
+
+impl FolderScan {
+    /// The scan of a folder that is not there.
+    fn nothing() -> Self {
+        Self {
+            read_whole: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// [`scan_series_folder`] with the specials and the videos it leaves out.
+pub async fn scan_series_videos(media_root: &str, folder_name: &str) -> FolderScan {
+    if media_root.is_empty() || folder_name.is_empty() {
+        return FolderScan::nothing();
+    }
+    let media_root = media_root.to_string();
+    let folder_name = folder_name.to_string();
+    tokio::task::spawn_blocking(move || scan_videos(&media_root, &folder_name, true))
+        .await
+        .unwrap_or_default()
+}
+
+fn scan_videos(media_root: &str, folder_name: &str, stat_files: bool) -> FolderScan {
     if !usable_folder_name(folder_name) {
-        return (Vec::new(), Vec::new());
+        return FolderScan::default();
     }
     let series_path = Path::new(media_root).join(folder_name);
-    let Some(meta) = std::fs::metadata(&series_path).ok().filter(|m| m.is_dir()) else {
-        return (Vec::new(), Vec::new());
+    let meta = match std::fs::metadata(&series_path) {
+        Ok(meta) if meta.is_dir() => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FolderScan::nothing(),
+        _ => return FolderScan::default(),
     };
 
-    let mut files = Vec::new();
+    let mut found = Found::default();
     scan_dir_recursive(
         &series_path,
         &meta,
         &ScanDir::ROOT,
         stat_files,
-        &mut files,
+        &mut found,
         0,
         &mut HashSet::new(),
     );
-    let (specials, mut files): (Vec<EpisodeFile>, Vec<EpisodeFile>) =
-        files.into_iter().partition(|f| f.is_special);
+    let (specials, mut episodes): (Vec<EpisodeFile>, Vec<EpisodeFile>) =
+        found.files.into_iter().partition(|f| f.is_special);
 
-    files.sort_by(|a, b| {
+    episodes.sort_by(|a, b| {
         a.season_number
             .unwrap_or(0)
             .cmp(&b.season_number.unwrap_or(0))
             .then(a.episode_number.cmp(&b.episode_number))
     });
 
-    (files, specials)
+    FolderScan {
+        episodes,
+        specials,
+        unnumbered: found.unnumbered,
+        unnumbered_bytes: found.unnumbered_bytes,
+        read_whole: !found.missed,
+    }
 }
 
 /// List top-level directories in the media root.
@@ -276,6 +326,34 @@ impl ScanDir {
     }
 }
 
+/// What the scan has found so far.
+#[derive(Default)]
+struct Found {
+    files: Vec<EpisodeFile>,
+    unnumbered: usize,
+    unnumbered_bytes: u64,
+    /// Something could not be read, or lies past [`MAX_SCAN_DEPTH`].
+    missed: bool,
+}
+
+impl Found {
+    /// The video `name` of the folder `at`. `stat` runs at most once.
+    fn video(
+        &mut self,
+        name: &std::ffi::OsStr,
+        at: &ScanDir,
+        stat: impl Fn() -> Option<std::fs::Metadata>,
+    ) {
+        match parse_episode_file(name, at, &stat) {
+            Some(ep) => self.files.push(ep),
+            None => {
+                self.unnumbered += 1;
+                self.unnumbered_bytes += stat().map_or(0, |m| m.len());
+            }
+        }
+    }
+}
+
 /// Symlinked folders are followed (a season linked in from another drive
 /// is a real layout), but each real directory is read once and never past
 /// [`MAX_SCAN_DEPTH`], so a link to a parent can't recurse until the stack
@@ -289,14 +367,16 @@ fn scan_dir_recursive(
     meta: &std::fs::Metadata,
     at: &ScanDir,
     stat_files: bool,
-    files: &mut Vec<EpisodeFile>,
+    found: &mut Found,
     depth: usize,
     visited: &mut HashSet<DirKey>,
 ) {
     if depth > MAX_SCAN_DEPTH {
+        found.missed = true;
         return;
     }
     let Some(key) = dir_key(dir, meta) else {
+        found.missed = true;
         return;
     };
     if !visited.insert(key) {
@@ -304,21 +384,27 @@ fn scan_dir_recursive(
     }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(_) => {
+            found.missed = true;
+            return;
+        }
     };
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            found.missed = true;
+            continue;
+        };
         let name = entry.file_name();
         match entry.file_type() {
-            Ok(t) if t.is_dir() => {
-                if depth < MAX_SCAN_DEPTH
-                    && let Ok(sub) = entry.metadata()
-                {
+            Ok(t) if t.is_dir() => match entry.metadata() {
+                Ok(sub) if depth < MAX_SCAN_DEPTH => {
                     let path = entry.path();
                     let child = at.child(&name);
-                    scan_dir_recursive(&path, &sub, &child, stat_files, files, depth + 1, visited);
+                    scan_dir_recursive(&path, &sub, &child, stat_files, found, depth + 1, visited);
                 }
-            }
+                _ => found.missed = true,
+            },
             // Anything else but a symlink is a file, stat'ed relative to
             // the open folder and only once its name reads as an episode.
             Ok(t) if !t.is_symlink() => {
@@ -329,10 +415,8 @@ fn scan_dir_recursive(
                         None
                     }
                 };
-                if is_library_file(Path::new(&name))
-                    && let Some(ep) = parse_episode_file(&name, at, stat)
-                {
-                    files.push(ep);
+                if is_library_file(Path::new(&name)) {
+                    found.video(&name, at, stat);
                 }
             }
             // A symlink (or a type readdir could not tell) is followed:
@@ -350,18 +434,21 @@ fn scan_dir_recursive(
                                 &sub,
                                 &child,
                                 stat_files,
-                                files,
+                                found,
                                 depth + 1,
                                 visited,
                             );
+                        } else {
+                            found.missed = true;
                         }
                     }
                     target => {
-                        if is_library_file(Path::new(&name))
-                            && let Some(ep) =
-                                parse_episode_file(&name, at, || target.filter(|_| stat_files))
-                        {
-                            files.push(ep);
+                        if is_library_file(Path::new(&name)) {
+                            found.video(&name, at, || target.clone().filter(|_| stat_files));
+                        } else if target.is_none() {
+                            // A link that leads nowhere may be a season on
+                            // a mount that dropped.
+                            found.missed = true;
                         }
                     }
                 }
@@ -587,7 +674,7 @@ fn parse_quality(lower: &str) -> String {
     }
 }
 
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     if bytes == 0 {
         return String::new();
     }

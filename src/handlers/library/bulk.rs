@@ -465,11 +465,11 @@ async fn delete_one_series_files(
     .await
     .map_err(DeleteFailure::kept)?;
 
-    // The tags go only when the folder did. A kept folder (shared, refused
-    // by the path guard, failed delete) still holds the files, and one that
-    // is gone in part can hold some.
+    // The tags go only when the files did. A folder left alone (shared,
+    // refused by the path guard, failed delete) still holds them, and one
+    // that is gone in part can hold some.
     let partly = matches!(report.folder_status, "recycled_partly" | "removed_partly");
-    if partly || matches!(report.folder_status, "recycled" | "removed" | "missing") {
+    if partly || report.own_files_gone() {
         // Tags are keyed by the series' own numbers, which a split part's
         // file names don't use, and a merged season's file is not its own.
         let still_there = if partly {
@@ -512,7 +512,9 @@ async fn delete_one_series_files(
             }
         }
     }
-    if report.is_clean() {
+    // A folder kept for other seasons' videos is no failure here: the
+    // series stays, and everything of its own is gone.
+    if report.is_clean() || (report.torrent_failures.is_empty() && report.own_files_gone()) {
         Ok(())
     } else {
         Err(DeleteFailure::kept(report.partial_failure_reason()))
@@ -1018,25 +1020,6 @@ mod tests {
         };
         assert_eq!(tagged, vec![6]);
         assert_eq!(imported, vec![6]);
-    }
-
-    /// `S02E05` in a first season's folder is not its episode 5.
-    #[tokio::test]
-    async fn bulk_delete_files_only_takes_no_other_seasons_file_for_its_own() {
-        let Some((_, tagged, imported)) = (PartialDelete {
-            folder: "Show",
-            series: "episodes = 12, cumulative_offset_known = 1",
-            went: "Show - S01E05.mkv",
-            stuck: "Season 02/Show - S02E05.mkv",
-            tagged: &[5],
-        })
-        .run()
-        .await
-        else {
-            return;
-        };
-        assert_eq!(tagged, Vec::<i32>::new());
-        assert_eq!(imported, Vec::<i32>::new());
     }
 
     /// The answer comes at once and the outcome is the terminal progress

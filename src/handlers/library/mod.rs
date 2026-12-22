@@ -134,9 +134,8 @@ struct SeriesTemplate {
     media_root: String,
     episodes: Vec<Episode>,
     ep_total: i32,
-    /// Episodes whose file is under `media_root`, for the delete
-    /// confirmation ("N episode files will be deleted from disk").
-    on_disk_count: i32,
+    /// What "Delete files" takes from the folder, for the remove dialog.
+    removal: cleanup::FolderPlan,
     /// Episodes counted as downloaded for the season badge: on disk or
     /// `completed` (`Episode.downloaded`), so the badge moves when a
     /// download finishes with post-processing off.
