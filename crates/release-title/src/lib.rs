@@ -1477,6 +1477,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_keeps_a_padded_year_like_number_before_its_subtitle() {
+        for title in [
+            "[OZC]Mobile Suit Gundam 0083 Stardust Memory BD Box E03 [1080p] (Blu-ray Dual Audio)",
+            "[OZC]Mobile Suit Gundam 0083 Stardust Memory Remastered Episode 3 (Dual Audio)",
+        ] {
+            let parsed = super::parse(title);
+            assert!(
+                parsed
+                    .series_title
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Mobile Suit Gundam 0083 Stardust Memory")),
+                "{title}: {:?}",
+                parsed.series_title
+            );
+            assert_eq!(parsed.release_episodes(), [3].into(), "{title}");
+        }
+        // A three-digit number padded that way is an episode's.
+        assert_eq!(
+            super::parse("[Group] Show Title 095 Going Wild [1080p]")
+                .series_title
+                .as_deref(),
+            Some("Show Title")
+        );
+    }
+
+    #[test]
     fn blind_sample_shapes() {
         // From 1,000 random titles labeled without the parser's output.
         let p = super::parse;

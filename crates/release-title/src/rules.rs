@@ -3832,7 +3832,11 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
                     let opens_range = next.is_some_and(|n| ctx.toks[n].kind == Kind::RangeOp);
                     // `00` / `00N` before more words is the name's (`Cyborg
                     // 009 Call of Justice`), as in `ambiguous_number`.
+                    // So is a padded 4-digit number (`Gundam 0083 Stardust
+                    // Memory`): no group pads an episode that far before
+                    // its title.
                     let padded = digits >= 2
+                        && digits != 4
                         && tok.text.starts_with('0')
                         && value > 0
                         && (digits == 2 || value >= 10);
