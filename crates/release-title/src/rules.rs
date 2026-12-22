@@ -3564,8 +3564,10 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<TitleZone> {
 /// metadata (`Burn the Witch - #0.8 (1080p)`, `Burn the Witch 0.8 -
 /// Special`, `[BURN THE WITCH][0.8]`). Not an episode, and
 /// [`series_title`] leaves it out: only the names of a franchise can say
-/// whether it is a part of one.
+/// whether it is a part of one. The `S01` an indexer adds goes right behind
+/// the name (`Evangelion 1.0 S01 (1.11)`), so the name ends before it too.
 fn loose_fraction(ctx: &Ctx) -> Option<String> {
+    let added_tag = lone_first_season_tag(ctx).filter(|&i| ctx.toks[i].depth == 0);
     let mut named = false;
     for i in (0..ctx.toks.len()).filter(|&i| !ctx.skip[i]) {
         let tok = &ctx.toks[i];
@@ -3581,10 +3583,11 @@ fn loose_fraction(ctx: &Ctx) -> Option<String> {
                 .group(tok.group)
                 .is_some_and(|g| ctx.content(g).iter().all(|&c| c == i));
         let ends = ctx.next(i).is_none_or(|n| {
-            matches!(
-                ctx.toks[n].kind,
-                Kind::Open(_) | Kind::Close(_) | Kind::SegDash
-            )
+            added_tag == Some(n)
+                || matches!(
+                    ctx.toks[n].kind,
+                    Kind::Open(_) | Kind::Close(_) | Kind::SegDash
+                )
         });
         if alone && ends {
             if matches!(tok.kind, Kind::Decimal { .. }) {

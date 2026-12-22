@@ -1539,3 +1539,89 @@ fn a_release_spelled_apart_matches_the_series_written_as_one_word() {
             .is_none()
     );
 }
+
+/// An indexer's `S01` behind a film's number does not make the film the
+/// series', whose alternate title is the rest of the name.
+#[test]
+fn a_film_told_by_its_number_is_not_the_series_for_an_added_season() {
+    let film = |id, romaji: &str, english: &str, year| GraphNode {
+        title_english: english.to_string(),
+        ..node(id, romaji, "MOVIE", 1, year)
+    };
+    let graph = FranchiseGraph {
+        nodes: vec![
+            GraphNode {
+                title_english: "Neon Genesis Evangelion".to_string(),
+                ..node(30, "Shin Seiki Evangelion", "TV", 26, 1995)
+            },
+            film(
+                2759,
+                "Evangelion Shin Movie: Jo",
+                "Evangelion: 1.0 You Are (Not) Alone",
+                2007,
+            ),
+            film(
+                3784,
+                "Evangelion Shin Movie: Ha",
+                "Evangelion: 2.0 You Can (Not) Advance",
+                2009,
+            ),
+        ],
+        edges: [(2759, 30, "ALTERNATIVE"), (3784, 2759, "PREQUEL")]
+            .map(|(from, to, relation)| GraphEdge {
+                from,
+                to,
+                relation: relation.to_string(),
+            })
+            .to_vec(),
+        ..FranchiseGraph::default()
+    };
+    let taken = |library: &[i64], title: &str| {
+        let rows: Vec<SeriesMeta> = (1..)
+            .zip(library)
+            .map(|(row, id)| {
+                let n = graph.nodes.iter().find(|n| n.id == *id).unwrap();
+                let mut s = series(
+                    row,
+                    n.id,
+                    &n.title_romaji,
+                    n.episodes.unwrap(),
+                    n.season_year.unwrap(),
+                );
+                s.title_english = n.title_english.clone();
+                s.format = n.format.clone();
+                let mut alternates = Vec::new();
+                if n.id == 30 {
+                    s.alternate_titles = "Evangelion".to_string();
+                    alternates.push(s.alternate_titles.clone());
+                }
+                let franchise = graph.build(n.id, &alternates).map(Arc::new);
+                SeriesMeta::from_series(&s).with_franchise(franchise)
+            })
+            .collect();
+        identified_series_match(&item(title), &rows)
+            .found()
+            .map(|m| m.series.anilist_id)
+    };
+    for (film, plain, tagged) in [
+        (
+            2759,
+            "[Beatrice-Raws] Evangelion 1.0 (1.11) You Are (Not) Alone [BDRip 3840x2160 HEVC TrueHD]",
+            "[Beatrice-Raws] Evangelion 1.0 S01 (1.11) You Are (Not) Alone [BDRip 3840x2160 HEVC TrueHD]",
+        ),
+        (
+            3784,
+            "[Beatrice-Raws] Evangelion 2.0 (2.22) You Can (Not) Advance [BDRip 3840x2160 HEVC TrueHD]",
+            "[Beatrice-Raws] Evangelion 2.0 S01 (2.22) You Can (Not) Advance [BDRip 3840x2160 HEVC TrueHD]",
+        ),
+    ] {
+        for title in [plain, tagged] {
+            assert_eq!(taken(&[30], title), None, "{title}");
+            assert_eq!(taken(&[30, film], title), Some(film), "{title}");
+        }
+    }
+    // The series' own release keeps it.
+    let own = "[Group] Evangelion S01 [BD 1080p]";
+    assert_eq!(taken(&[30], own), Some(30));
+    assert_eq!(taken(&[30, 2759, 3784], own), Some(30));
+}

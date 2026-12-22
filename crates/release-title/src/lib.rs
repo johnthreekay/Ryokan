@@ -1572,7 +1572,27 @@ mod tests {
             let name = super::parse(title).series_title.unwrap_or_default();
             assert!(!name.contains("0.8"), "{title}: {name}");
         }
+        // With the season an indexer adds.
+        for (title, number) in [
+            (
+                "[Beatrice-Raws] Evangelion 1.0 S01 (1.11) You Are (Not) Alone [BDRip 3840x2160 HEVC TrueHD]",
+                "1.0",
+            ),
+            (
+                "[Beatrice-Raws] Evangelion 2.0 S01 (2.22) You Can (Not) Advance [BDRip 3840x2160 HEVC TrueHD]",
+                "2.0",
+            ),
+            (
+                "[Erai-raws] Burn the Witch 0.8 S01  - Special [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+                "0.8",
+            ),
+        ] {
+            assert_eq!(fraction(title).as_deref(), Some(number), "{title}");
+        }
         for title in [
+            // Tags no indexer adds.
+            "[Group] Show Title 1.5 S02 [1080p]",
+            "[Group] Show Title 1.5 S01E05 [1080p]",
             // The special and the series in one release.
             "[NanakoRaws] Burn The Witch - 0.8 + Season 1 (1080p).mkv",
             // The name's own, and the sound's.

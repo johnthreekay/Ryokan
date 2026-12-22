@@ -1080,6 +1080,46 @@ fn a_first_season_tag_picks_no_namesake_and_no_listed_film() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The number of a film or special in the name is read past that tag as it
+/// is without it: Evangelion's `1.0` is the first Rebuild film and not the
+/// 1995 series, and `Burn the Witch 0.8` the special and not the show.
+#[test]
+fn a_part_number_before_a_first_season_tag_names_the_part() {
+    let vendored = vendored();
+    let index = vendored.graph.index();
+    let mut wrong = Vec::new();
+    for (title, show, part) in [
+        (
+            "[Beatrice-Raws] Evangelion 1.0 S01 (1.11) You Are (Not) Alone [BDRip 3840x2160 HEVC TrueHD]",
+            30,
+            2759,
+        ),
+        (
+            "[Beatrice-Raws] Evangelion 2.0 S01 (2.22) You Can (Not) Advance [BDRip 3840x2160 HEVC TrueHD]",
+            30,
+            3784,
+        ),
+        (
+            "[Erai-raws] Burn the Witch 0.8 S01  - Special [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            116673,
+            169362,
+        ),
+    ] {
+        for (target, vetoed) in [(show, true), (part, false)] {
+            let franchise = index.franchise(target).expect("vendored");
+            let verdict = identify::identify(&franchise, title);
+            if verdict.is_veto() != vetoed {
+                wrong.push(format!("for {target}: {title}\n    {verdict:?}"));
+            }
+        }
+    }
+    // A number of the show's own name leaves it the show's.
+    let magnitude = index.franchise(6211).expect("vendored");
+    let title = "[Exiled-Destiny] Tokyo Magnitude 8.0 S01 [Dual Audio]";
+    assert_eq!(identify::identify(&magnitude, title), Verdict::Target);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The title as Prowlarr's Nyaa rewrites one it reads no season in, or
 /// `None` for one it leaves alone.
 fn tagged_as_a_first_season(title: &str) -> Option<String> {
@@ -1104,12 +1144,11 @@ fn tagged_as_a_first_season(title: &str) -> Option<String> {
 /// another entry is still kept from it. The ceiling is the titles whose
 /// name is the franchise's alone once tagged (`Golgo 13 S01  - The
 /// Professional`, the film) or a namesake's as well (`You're Under Arrest
-/// S01`, the OVA and the series), two of `Lupin III S01  - Part IV`, whose
-/// part is a season to no parser rule, and `Evangelion 1.0 S01` and `2.0 S01`,
-/// the films, taken for the TV series.
+/// S01`, the OVA and the series), and two of `Lupin III S01  - Part IV`,
+/// whose part is a season to no parser rule.
 #[test]
 fn a_first_season_tag_hands_the_corpus_to_no_other_entry() {
-    const HANDED_OVER_MAX: usize = 11;
+    const HANDED_OVER_MAX: usize = 9;
     // Tagged, `Doraemon S01 (2005) 041` is this one's by its year. Plain, it
     // is read as the 1979 series', "Doraemon" in English.
     const DORAEMON_2005: i64 = 8687;
