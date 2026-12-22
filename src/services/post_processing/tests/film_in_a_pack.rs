@@ -1138,3 +1138,97 @@ async fn a_nameless_episode_ticked_for_a_film_replaces_nothing() {
         assert_ne!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
     }
 }
+
+/// Move mode with Remove Completed on: a whole import leaves the client
+/// with its data at once.
+async fn removes_what_it_imports(fx: &ImportFixture) {
+    sqlx::query("UPDATE download_clients SET remove_completed = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE config SET post_processing_mode = 'move' WHERE id = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+}
+
+/// `[neoHEVC] Tamayura: More Aggressive [Season 2 + OVA]` (nyaa 1258676)
+/// grabbed for the special (AniList 20579), whose file is numbered
+/// `S02E08.5`. The series' episodes land, nothing can say the special is
+/// that file, and the download that holds its only copy stays.
+#[tokio::test]
+async fn a_picked_special_that_cant_be_read_is_not_deleted_with_the_pack() {
+    const RELEASE: &str =
+        "[neoHEVC] Tamayura: More Aggressive [Season 2 + OVA] [BD 1080p x265 HEVC AAC]";
+    const ROOT: &str = "[neoHEVC] Tamayura More Aggressive [Season 2] [BD 1080p x265 HEVC AAC]";
+    const SPECIAL: &str = "Tamayura: More Aggressive - Ichinichi dake no Shuugakuryokou, Nanode";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings =
+        placed_on_tvdb(&[(15731, 195571, 2, Some(0)), (20579, 195571, 0, Some(5))]).await;
+    let mut files = vec![format!(
+        "{ROOT}/OVA - Episode 8.5/Tamayura More Aggressive - S02E08.5.mkv"
+    )];
+    files.extend((1..=12).map(|n| format!("{ROOT}/Tamayura More Aggressive - S02E{n:02}.mkv")));
+    let files = names(&files);
+    let fx = seed_import_fixture("tamayura", RELEASE, &[1], true, &files).await;
+    let mut season = relation(15731, "Tamayura: More Aggressive", "", "TV", "PARENT");
+    season.episodes = Some(12);
+    become_entry(
+        &fx,
+        fx.series_id,
+        20579,
+        (SPECIAL, SPECIAL),
+        "OVA",
+        1,
+        2014,
+        vec![season],
+    )
+    .await;
+    write_sources(&fx, &files);
+    removes_what_it_imports(&fx).await;
+
+    let deleted = import(&fx, "tamayura", &files).await;
+
+    let mut landed = videos_in(&fx, "Tamayura_ More Aggressive");
+    landed.sort();
+    assert_eq!(landed, files[1..]);
+    assert_eq!(
+        videos_in(&fx, &SPECIAL.replace(':', "")),
+        Vec::<String>::new()
+    );
+    assert!(fx.source_dir.join(files[0]).is_file());
+    assert_eq!(deleted, Vec::<String>::new());
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_eq!(mode.as_deref(), Some("partial"));
+}
+
+/// With the picked special landed, a creditless opening is an extra again:
+/// the pack is imported whole and leaves the client.
+#[tokio::test]
+async fn an_extra_beside_the_picked_special_does_not_keep_the_pack() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = ippo_is_a_first_season().await;
+    let mut files = numbered_through();
+    files[75] = "[Group] Hajime no Ippo - The Fighting! - NCOP [1080p].mkv".to_string();
+    let files = names(&files);
+    let release = "[Group] Hajime no Ippo - The Fighting! + Champion Road [1080p]";
+    let fx = special_grab(
+        "ippowhole",
+        release,
+        (264, CHAMPION_ROAD),
+        "PREQUEL",
+        &files,
+    )
+    .await;
+    removes_what_it_imports(&fx).await;
+
+    let deleted = import(&fx, "ippowhole", &files).await;
+
+    assert_eq!(videos_in(&fx, IPPO_DIR).len(), 75);
+    let own = CHAMPION_ROAD.1.replace(':', "");
+    assert_eq!(videos_in(&fx, &own), [files[76]]);
+    let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_eq!(mode.as_deref(), Some("move"));
+    assert_eq!(deleted, ["ippowhole"]);
+}

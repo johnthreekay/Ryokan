@@ -2886,6 +2886,11 @@ async fn import_torrent(
     let mut not_upgrades: Vec<i32> = Vec::new();
     // The ones whose file `playable` refused, in `failed_episodes` too.
     let mut unusable: Vec<i32> = Vec::new();
+    // The grab's own series' videos with no episode in their name, and
+    // whether a special of it landed (its episodes are in
+    // `imported_eps_by_series`).
+    let mut own_unread: Vec<usize> = Vec::new();
+    let mut own_special_landed = false;
 
     // Imported grabs a file of this pass replaced an episode of, by id.
     // Whether each leaves the client is decided once after the loop
@@ -3122,11 +3127,13 @@ async fn import_torrent(
             {
                 Ok(SpecialOutcome::Imported) => {
                     specials_imported += 1;
+                    own_special_landed |= target_series_id == grab.series_id;
                     special_claims.push(grab.episode_numbers.clone());
                     imported_source_paths.push(src.display().to_string());
                 }
                 Ok(SpecialOutcome::AlreadyThere) => {
                     specials_imported += 1;
+                    own_special_landed |= target_series_id == grab.series_id;
                     special_claims.push(grab.episode_numbers.clone());
                 }
                 Ok(SpecialOutcome::Occupied) => {
@@ -3197,8 +3204,12 @@ async fn import_torrent(
                     && grab_list_numbering(&ctx.series)
                         != crate::services::grab_commit::ListNumbering::TitlesOwn;
             let Some(span) = parsed.or(fallback) else {
-                // An extra: not the import's to place, so not left behind.
+                // An extra: not the import's to place, so not left behind
+                // (but see `own_unread` after the loop).
                 settled.insert(*file_idx);
+                if target_series_id == grab.series_id {
+                    own_unread.push(*file_idx);
+                }
                 if first_said(*file_idx) {
                     logger::warn(
                         &state.db,
@@ -4211,6 +4222,15 @@ async fn import_torrent(
                 // pass had moved out of its download (`cut_short`).
                 failed_episodes.extend(resolved.episodes());
             }
+        }
+    }
+
+    // A pack that filled only the series it brought along: what could not
+    // be read may be the very file it was picked for (a special numbered
+    // `S02E08.5`), so it is no extra.
+    if !own_special_landed && !imported_eps_by_series.contains_key(&grab.series_id) {
+        for file_idx in &own_unread {
+            settled.remove(file_idx);
         }
     }
 
