@@ -365,7 +365,7 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
             window.openGrabPicker(url, {
                 title: result.title || '',
                 size: result.size || '',
-                seeders: Number(result.seeders) || 0,
+                seeders: result.seeders,
                 group: result.group || '',
                 infoHash: result.info_hash || '',
                 indexerId: result.indexer_id != null ? result.indexer_id : null,

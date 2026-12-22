@@ -127,7 +127,7 @@ function grabInteractiveResult(epNum, btn) {
         window.openGrabPicker(url, {
             title: result.title || '',
             size: result.size || '',
-            seeders: Number(result.seeders) || 0,
+            seeders: result.seeders,
             group: result.group || '',
             infoHash: result.info_hash || '',
             indexerId: result.indexer_id != null ? result.indexer_id : null,
@@ -241,7 +241,7 @@ function grabInteractiveBatchResult(btn) {
         window.openGrabPicker(url, {
             title: result.title || '',
             size: result.size || '',
-            seeders: Number(result.seeders) || 0,
+            seeders: result.seeders,
             group: result.group || '',
             infoHash: result.info_hash || '',
             indexerId: result.indexer_id != null ? result.indexer_id : null,

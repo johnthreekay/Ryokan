@@ -95,7 +95,7 @@ A SABnzbd client has a **Remove failed downloads** box (on by default) that also
 
 ### Display
 
-- **Preferred title language**: `romaji`, `english` or `native`. This sets the title the UI shows and `{series.title}` uses. Searches match all three. If the [Nyaa card](#nyaa)'s **Skip Japanese, Chinese and Korean titles in automatic searches** is on, automatic searches don't look for the native title in Nyaa's English-translated category.
+- **Preferred title language**: `romaji`, `english` or `native`. This sets the title the UI shows and `{series.title}` uses. Searches match all three. If the [Nyaa card](#nyaa)'s **Skip Japanese, Chinese and Korean titles in automatic searches** is on, automatic searches don't look for the native title in Nyaa's English-translated category. Ryokan asks your other indexers for a title in Japanese, Chinese, Korean or another non-Latin script only when the Nyaa card is set to all anime, or when a custom query token, release group or alternate title of yours is in such a script.
 
 ### Backups
 

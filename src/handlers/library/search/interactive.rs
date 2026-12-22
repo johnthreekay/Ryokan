@@ -31,8 +31,10 @@ struct InteractiveSearchRow {
     score_class: &'static str,
     /// `indexer_name`, or "Nyaa" when empty.
     indexer_display: String,
+    /// `scoring::seeders_unknown`: the row shows a dash, not 0.
+    seeders_unknown: bool,
     /// `result` as JSON for the Grab button's `data-result`, which the
-    /// click handler parses.
+    /// click handler parses. An unknown seeder count is null in it.
     data_result_json: String,
     /// The episode this row's Grab posts for: the partial's episode in
     /// the per-episode flow, the row's own first wanted episode in the
@@ -114,7 +116,12 @@ fn build_interactive_search_partial(
             } else {
                 result.indexer_name.clone()
             };
-            let data_result_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+            let seeders_unknown = crate::services::scoring::seeders_unknown(&result);
+            let mut data_result = serde_json::to_value(&result).unwrap_or_default();
+            if seeders_unknown {
+                data_result["seeders"] = serde_json::Value::Null;
+            }
+            let data_result_json = data_result.to_string();
             let unnumbered_pack =
                 result.is_batch && !crate::services::release_title::parse(&result.title).is_batch();
             let looks_like = result
@@ -132,6 +139,7 @@ fn build_interactive_search_partial(
                 result,
                 score_class,
                 indexer_display,
+                seeders_unknown,
                 data_result_json,
                 grab_episode: grab_episode_number,
                 episode_label: String::new(),

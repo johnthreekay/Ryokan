@@ -301,6 +301,13 @@ pub fn score_indexer_result(
     (total, parts)
 }
 
+/// Whether a result's 0 seeders stands for a count its indexer never gave
+/// (or a Usenet release, which has none): [`score_indexer_result`] left it
+/// without a seeder line, where a count of 0 costs the "none" penalty.
+pub fn seeders_unknown(r: &SearchResult) -> bool {
+    r.seeders == 0 && r.score_breakdown.iter().all(|p| p.label != "Seeders")
+}
+
 /// A `ClassificationResult` rebuilt from a `SearchResult`'s display strings
 /// for the CF evaluator. Confidence, evidence and the decision rule are
 /// defaults: CF evaluation doesn't read them.

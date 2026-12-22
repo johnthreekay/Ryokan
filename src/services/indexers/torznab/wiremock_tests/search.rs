@@ -201,6 +201,12 @@ async fn the_minimum_leaves_a_release_with_no_seeder_count_alone() {
         .map(|r| (r.guid.as_str(), r.seeders, r.leechers))
         .collect();
     assert_eq!(kept, [("GroupA", None, 0), ("GroupC", Some(12), 3)]);
+    // What the indexer has is not what is left of it.
+    let (kept, answered) = client
+        .search_counted(&SearchQuery::default())
+        .await
+        .unwrap();
+    assert_eq!((kept.len(), answered), (2, 3));
 }
 
 /// The per-indexer categories override is sent as written, whatever

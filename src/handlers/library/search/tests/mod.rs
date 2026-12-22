@@ -1180,6 +1180,40 @@ mod handler_endpoints {
         assert!(html.contains("title=\"Blocked group: GroupC."), "{html}");
     }
 
+    /// A torrent whose indexer states no seeder count, or a Usenet
+    /// release, shows a dash and hands the picker no count. A count of 0
+    /// is shown as one.
+    #[test]
+    fn interactive_partial_shows_an_unknown_seeder_count_as_a_dash() {
+        use crate::services::scoring::score_indexer_result;
+        use askama::Template;
+
+        let render = |has_peers| {
+            let mut row = empty_search_result("[Group] Death Note - 05 (BD 1080p).mkv", "");
+            row.score_breakdown = score_indexer_result(&row, &Default::default(), has_peers).1;
+            super::super::interactive::test_helpers::build_partial_for_test(
+                vec![row],
+                Some(5),
+                false,
+            )
+            .render()
+            .expect("partial renders")
+        };
+        let unknown = render(false);
+        assert!(
+            unknown.contains("title=\"No seeder count from this indexer\">-</span>"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("seed-count"), "{unknown}");
+        assert!(unknown.contains("seeders&#34;:null"), "{unknown}");
+        let none = render(true);
+        assert!(
+            none.contains("<span class=\"seed-count\">0</span>"),
+            "{none}"
+        );
+        assert!(none.contains("seeders&#34;:0"), "{none}");
+    }
+
     // ─── Interactive-search partial render ──────────────────────
 
     /// Each field reaches the rendered row, and `data-result` parses back

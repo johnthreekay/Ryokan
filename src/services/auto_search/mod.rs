@@ -2012,10 +2012,16 @@ pub struct SearchMemo {
     nyaa: std::sync::Mutex<HashMap<NyaaMemoKey, Vec<SearchResult>>>,
     /// Per (query, categories, indexer id): a failed indexer is asked
     /// again while the others answer from here.
-    indexers: std::sync::Mutex<HashMap<IndexerMemoKey, Vec<crate::services::indexers::Release>>>,
+    indexers:
+        std::sync::Mutex<HashMap<IndexerMemoKey, crate::services::indexers::IndexerSearchOutcome>>,
 }
 
 type IndexerMemoKey = (String, Vec<i32>, i64);
+
+/// An indexer's answer with fewer items than this is all it has for the
+/// query. Trackers cut their pages at 20 to 100 items and nothing in an
+/// answer says that one was cut.
+const WHOLE_ANSWER: usize = 20;
 
 /// What a Nyaa answer depends on: the search Nyaa is sent (category,
 /// filter, user, `nyaa::query_key`) and the options its rows are scored
@@ -2060,14 +2066,19 @@ impl SearchMemo {
     /// The indexers' answers to `query`. One that names the episode
     /// `number` is asked only of the indexers that have something under its
     /// title: an indexer matches every word, so one with nothing for `Show`
-    /// has no `Show 09`. The title's own answers count too, for the
-    /// episodes they hold (`S01E09` is no word `09`). A title that could not
-    /// be searched is a failed search, not an empty one.
+    /// has no `Show 09`. Releases below its minimum seeders are something:
+    /// a live one may be past the end of the page. The title's own answers
+    /// count too, for the episodes they hold (`S01E09` is no word `09`), and
+    /// an indexer whose whole answer lists the episode (`lists_episode`) is
+    /// not asked for it again. Out of a page that may be cut it still is:
+    /// the copy listed there need not be its best. A title that could not be
+    /// searched is a failed search, not an empty one.
     async fn search_indexers(
         &self,
         all: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
         query: crate::services::indexers::SearchQuery,
         number: Option<i32>,
+        lists_episode: impl Fn(&crate::services::indexers::Release) -> bool,
     ) -> Vec<crate::services::indexers::IndexerSearchOutcome> {
         let Some(title) = number.and_then(|number| title_query(&query.q, number)) else {
             return self.fan_out_search(all, &query).await;
@@ -2077,17 +2088,21 @@ impl SearchMemo {
             ..query.clone()
         };
         let mut outcomes = self.fan_out_search(all, &by_title).await;
-        let holding: Vec<_> = all
+        let may_have_more = |o: &crate::services::indexers::IndexerSearchOutcome| {
+            let lists_it = |releases: &Vec<_>| releases.iter().any(&lists_episode);
+            o.answered >= WHOLE_ANSWER || (o.answered > 0 && !o.result.as_ref().is_ok_and(lists_it))
+        };
+        let ask: Vec<_> = all
             .iter()
             .filter(|idx| {
-                outcomes.iter().any(|o| {
-                    o.indexer_id == idx.id() && o.result.as_ref().is_ok_and(|r| !r.is_empty())
-                })
+                outcomes
+                    .iter()
+                    .any(|o| o.indexer_id == idx.id() && may_have_more(o))
             })
             .cloned()
             .collect();
-        if !holding.is_empty() {
-            outcomes.extend(crate::services::indexers::fan_out_search(&holding, &query).await);
+        if !ask.is_empty() {
+            outcomes.extend(crate::services::indexers::fan_out_search(&ask, &query).await);
         }
         outcomes
     }
@@ -2104,14 +2119,7 @@ impl SearchMemo {
         let mut outcomes: Vec<Option<IndexerSearchOutcome>> = {
             let memo = self.indexers.lock().unwrap();
             all.iter()
-                .map(|idx| {
-                    memo.get(&key(idx.id()))
-                        .map(|releases| IndexerSearchOutcome {
-                            indexer_id: idx.id(),
-                            indexer_name: idx.name().to_string(),
-                            result: Ok(releases.clone()),
-                        })
-                })
+                .map(|idx| memo.get(&key(idx.id())).cloned())
                 .collect()
         };
         let ask: Vec<_> = all
@@ -2126,9 +2134,9 @@ impl SearchMemo {
             for slot in outcomes.iter_mut().filter(|o| o.is_none()) {
                 let outcome = fresh.next();
                 if let Some(o) = &outcome
-                    && let Ok(releases) = &o.result
+                    && o.result.is_ok()
                 {
-                    memo.insert(key(o.indexer_id), releases.clone());
+                    memo.insert(key(o.indexer_id), o.clone());
                 }
                 *slot = outcome;
             }
@@ -2260,6 +2268,14 @@ async fn run_queries(
         SearchTarget::Episode(episode) => Some(ctx.numbering.query_episode(*episode)),
         SearchTarget::Single => None,
     };
+    let lists_episode = |release: &crate::services::indexers::Release| {
+        let SearchTarget::Episode(episode) = ctx.target else {
+            return false;
+        };
+        let release = release_title::parse(&release.title);
+        let parsed = release.for_series(ctx.gate.anchors()).episodes;
+        holds_episode(&release, &parsed, *episode, ctx.numbering)
+    };
     let indexer_half = async {
         if ctx.indexers.is_empty() {
             return Vec::new();
@@ -2275,7 +2291,7 @@ async fn run_queries(
                 };
                 let outcomes = match ctx.memo {
                     Some(memo) => {
-                        memo.search_indexers(ctx.indexers, search_query, number)
+                        memo.search_indexers(ctx.indexers, search_query, number, lists_episode)
                             .await
                     }
                     None => {

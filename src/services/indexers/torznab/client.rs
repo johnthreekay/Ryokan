@@ -10,7 +10,7 @@ use reqwest::Client;
 use super::super::{
     DEFAULT_REQUEST_TIMEOUT_SECS, Indexer, IndexerCaps, Release, SearchQuery, TORZNAB_CAT_ANIME,
 };
-use super::parser::{TorznabError, parse_caps_response, parse_search_response};
+use super::parser::{TorznabError, item_count, parse_caps_response, parse_search_response};
 use crate::models::indexers as model;
 
 /// [`Indexer`] for any torznab / newznab endpoint (Prowlarr, Jackett, a
@@ -206,6 +206,10 @@ impl Indexer for TorznabIndexer {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String> {
+        Ok(self.search_counted(query).await?.0)
+    }
+
+    async fn search_counted(&self, query: &SearchQuery) -> Result<(Vec<Release>, usize), String> {
         let mut params: Vec<(&str, String)> = Vec::new();
         if !query.q.is_empty() {
             params.push(("q", query.q.clone()));
@@ -234,7 +238,7 @@ impl Indexer for TorznabIndexer {
         // Nothing it lists can hold video (`resolve_request_categories`).
         // An answer with no releases, not a failed search.
         if cats.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let cat_csv = cats
             .iter()
@@ -254,8 +258,9 @@ impl Indexer for TorznabIndexer {
         // A full page is ~15 ms of parsing in a release build.
         let (id, priority) = (self.id, self.priority);
         let (name, kind) = (self.name.clone(), self.kind.clone());
-        let parsed = tokio::task::spawn_blocking(move || {
+        let (parsed, answered) = tokio::task::spawn_blocking(move || {
             parse_search_response(&body, &kind, id, priority, &name)
+                .map(|parsed| (parsed, item_count(&body)))
         })
         .await
         .map_err(|e| format!("indexer response parse failed: {e}"))??;
@@ -269,7 +274,7 @@ impl Indexer for TorznabIndexer {
                 release.categories.clone_from(&cats);
             }
         }
-        Ok(self.apply_min_seeders(releases))
+        Ok((self.apply_min_seeders(releases), answered))
     }
 }
 

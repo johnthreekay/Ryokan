@@ -373,15 +373,25 @@ pub trait Indexer: Send + Sync {
     /// releases below the row's `min_seeders`, and stamp each [`Release`]
     /// with the indexer's id, priority and name.
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String>;
+
+    /// [`search`](Self::search), with how many items the indexer answered
+    /// with, the ones dropped here included.
+    async fn search_counted(&self, query: &SearchQuery) -> Result<(Vec<Release>, usize), String> {
+        let releases = self.search(query).await?;
+        let answered = releases.len();
+        Ok((releases, answered))
+    }
 }
 
 /// One indexer's result from [`fan_out_search`], so one failure doesn't
 /// sink the others' results.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IndexerSearchOutcome {
     pub indexer_id: i64,
     pub indexer_name: String,
     pub result: Result<Vec<Release>, String>,
+    /// See [`Indexer::search_counted`]. 0 for a failed search.
+    pub answered: usize,
 }
 
 /// Collapses one release reported by several indexers into one, keyed
@@ -563,10 +573,15 @@ pub async fn fan_out_search(
 ) -> Vec<IndexerSearchOutcome> {
     use futures_util::future::join_all;
     let futures = indexers.iter().map(|idx| async move {
+        let (result, answered) = match idx.search_counted(query).await {
+            Ok((releases, answered)) => (Ok(releases), answered),
+            Err(e) => (Err(e), 0),
+        };
         IndexerSearchOutcome {
             indexer_id: idx.id(),
             indexer_name: idx.name().to_string(),
-            result: idx.search(query).await,
+            result,
+            answered,
         }
     });
     let outcomes = join_all(futures).await;

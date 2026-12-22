@@ -64,6 +64,11 @@ pub fn parse_search_response(
     Ok(Ok(releases))
 }
 
+/// How many items a search response holds, the unusable ones included.
+pub fn item_count(xml: &str) -> usize {
+    item_blocks(xml).take(MAX_ITEMS).count()
+}
+
 /// Most items read from one response; the rest are ignored. Prowlarr
 /// pages at 100 and Jackett's aggregate rarely passes a few hundred.
 pub(crate) const MAX_ITEMS: usize = 1000;

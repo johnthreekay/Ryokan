@@ -5535,10 +5535,12 @@ async fn one_memo_sends_each_bd_probe_query_once_for_the_series() {
     unset_nyaa_base();
 }
 
-/// A torznab indexer that holds `titles`: it answers a search with those
-/// that hold every word of it, and notes each query and when it came.
+/// A torznab indexer that holds `titles`, each with its seeders: it answers
+/// a search with those that hold every word of it, the first `page` of
+/// them, and notes each query and when it came.
 struct TorznabIndex {
-    titles: Vec<String>,
+    titles: Vec<(String, i32)>,
+    page: usize,
     asked: std::sync::Arc<StdMutex<Vec<(std::time::Instant, String)>>>,
 }
 
@@ -5561,10 +5563,11 @@ impl wiremock::Respond for TorznabIndex {
             .titles
             .iter()
             .enumerate()
-            .filter(|(_, title)| words(&q).is_subset(&words(title)))
-            .map(|(n, title)| {
+            .filter(|(_, (title, _))| words(&q).is_subset(&words(title)))
+            .take(self.page)
+            .map(|(n, (title, seeders))| {
                 format!(
-                    r#"<item><title>{title}</title><guid>g{n}</guid><enclosure url="http://tracker.example/dl/{n}" length="1400000000" type="application/x-bittorrent"/><torznab:attr name="seeders" value="12"/><torznab:attr name="infohash" value="{n:040x}"/><torznab:attr name="category" value="5070"/></item>"#
+                    r#"<item><title>{title}</title><guid>g{n}</guid><enclosure url="http://tracker.example/dl/{n}" length="1400000000" type="application/x-bittorrent"/><torznab:attr name="seeders" value="{seeders}"/><torznab:attr name="infohash" value="{n:040x}"/><torznab:attr name="category" value="5070"/></item>"#
                 )
             })
             .collect();
@@ -5579,9 +5582,9 @@ impl wiremock::Respond for TorznabIndex {
 }
 
 /// A search of several episodes asks an indexer for each title once, and
-/// for a title's episodes only when it has something under the title: one
-/// form of each, spaced out, in no foreign script. Nyaa's own list is not
-/// narrowed.
+/// for a title's episodes only when it has something under the title and
+/// that doesn't hold the episode: one form of each, spaced out, in no
+/// foreign script. Nyaa's own list is not narrowed.
 #[tokio::test]
 async fn a_series_search_does_not_flood_an_indexer() {
     use ryokan::services::indexers::pacing;
@@ -5601,9 +5604,13 @@ async fn a_series_search_does_not_flood_an_indexer() {
         .respond_with(TorznabIndex {
             // Episode 4's number is no word of its own.
             titles: vec![
-                "[SubsPlease] Sousou no Frieren - 03 (1080p) [77EB1D8E].mkv".into(),
-                "[Group] Sousou no Frieren S01E04 (1080p).mkv".into(),
+                (
+                    "[SubsPlease] Sousou no Frieren - 03 (1080p) [77EB1D8E].mkv".into(),
+                    12,
+                ),
+                ("[Group] Sousou no Frieren S01E04 (1080p).mkv".into(), 12),
             ],
+            page: 100,
             asked: asked.clone(),
         })
         .mount(&torznab)
@@ -5702,6 +5709,12 @@ async fn a_series_search_does_not_flood_an_indexer() {
         );
     }
     assert!(queries.contains(&"Sousou no Frieren 05"), "{queries:#?}");
+    assert!(
+        !queries
+            .iter()
+            .any(|q| q.ends_with(" 03") || q.ends_with(" 04")),
+        "asked for an episode it listed: {queries:#?}"
+    );
     let span = asked[asked.len() - 1].0 - asked[0].0;
     assert!(
         span >= pacing::GAP * (asked.len() as u32 - 1) - pacing::GAP,
@@ -5726,6 +5739,114 @@ async fn a_series_search_does_not_flood_an_indexer() {
         nyaa_asked.iter().any(|(_, q)| q == "葬送のフリーレン 05"),
         "{nyaa_asked:#?}"
     );
+}
+
+/// Episodes 3 and 4 of `Sousou no Frieren`, searched as a series search
+/// does over an indexer (minimum seeders 1) that holds `titles` and cuts
+/// its pages at 25: the releases taken.
+async fn taken_from_a_cut_page(indexer_id: i64, titles: Vec<(String, i32)>) -> Vec<String> {
+    use std::sync::Arc;
+    let nyaa = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page("")))
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(TorznabIndex {
+            titles,
+            page: 25,
+            asked: Arc::default(),
+        })
+        .mount(&torznab)
+        .await;
+    let state = build_state().await;
+    let row = ryokan::models::indexers::Indexer {
+        id: indexer_id,
+        name: "cut-page-indexer".to_string(),
+        kind: ryokan::models::indexers::KIND_TORZNAB.to_string(),
+        url: format!("{}/api", torznab.uri()),
+        api_key: "k".to_string(),
+        priority: 25,
+        enabled: true,
+        is_private_tracker: false,
+        seed_ratio: None,
+        seed_time_minutes: None,
+        min_seeders: 1,
+        request_timeout_secs: Some(5),
+        download_client_id: None,
+        rss_enabled: false,
+        rss_last_polled_at: None,
+        rss_last_poll_error: String::new(),
+        rss_last_item_count: 0,
+        categories: String::new(),
+        caps_json: String::new(),
+        caps_refreshed_at: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    *state.indexers.write().await = Arc::new(vec![
+        ryokan::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+            .expect("indexer must build"),
+    ]);
+    let mut detail = detail_for(154587, "Sousou no Frieren");
+    detail.episodes = Some(28);
+    let memo = ryokan::services::auto_search::SearchMemo::default();
+    let mut taken = Vec::new();
+    for episode in [3, 4] {
+        let best = ryokan::services::auto_search::find_best_for_target(
+            &state.db,
+            &detail,
+            &default_config(),
+            &SearchTarget::Episode(episode),
+            false,
+            false,
+            &[],
+            &state.indexers,
+            Some(&memo),
+            Asked::Automatically,
+        )
+        .await;
+        taken.extend(best.map(|best| best.title));
+    }
+    unset_nyaa_base();
+    taken
+}
+
+/// Newest first, the title's page holds releases no one seeds any more.
+/// The episode that is seeded is past its end.
+#[tokio::test]
+async fn an_indexer_whose_page_is_all_dead_is_still_asked_for_the_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    let seeded = "[SubsPlease] Sousou no Frieren - 03 (1080p) [77EB1D8E].mkv";
+    let titles = (4..=28)
+        .rev()
+        .map(|n| (format!("[Group] Sousou no Frieren - {n:02} (1080p).mkv"), 0))
+        .chain([(seeded.to_string(), 12)])
+        .collect();
+    assert_eq!(taken_from_a_cut_page(9404, titles).await, [seeded]);
+}
+
+/// A copy of the episode on a page that is cut does not stand for all the
+/// indexer has: the better one is past the end.
+#[tokio::test]
+async fn an_episode_listed_on_a_cut_page_is_still_asked_for() {
+    let _gate = ENV_LOCK.lock().await;
+    let better = "[SubsPlease] Sousou no Frieren - 03 (1080p) [77EB1D8E].mkv";
+    let titles = [("[Group] Sousou no Frieren - 03 (480p).mkv".to_string(), 12)]
+        .into_iter()
+        .chain((5..=28).rev().map(|n| {
+            (
+                format!("[Group] Sousou no Frieren - {n:02} (1080p).mkv"),
+                12,
+            )
+        }))
+        .chain([(better.to_string(), 12)])
+        .collect();
+    assert_eq!(taken_from_a_cut_page(9405, titles).await, [better]);
 }
 
 #[tokio::test]

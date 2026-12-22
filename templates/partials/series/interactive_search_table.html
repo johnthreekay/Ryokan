@@ -47,7 +47,11 @@
             <td class="col-quality">{{ r.result.quality_label }}</td>
             <td class="col-size" style="color:var(--text-dim)">{{ r.result.size }}</td>
             <td class="col-seeds" data-label="Seeds">
+                {% if r.seeders_unknown %}
+                <span style="color:var(--text-dim)" title="No seeder count from this indexer">-</span>
+                {% else %}
                 <span class="seed-count">{{ r.result.seeders }}</span><span class="peer-sep">/</span><span class="leech-count">{{ r.result.leechers }}</span>
+                {% endif %}
             </td>
             <td class="col-grab stack-last">
                 {# `r.grab_episode` is the partial's episode in the per-episode
