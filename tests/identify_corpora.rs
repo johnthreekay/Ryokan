@@ -1204,6 +1204,36 @@ fn a_folder_in_a_series_folder_is_told_by_the_name_it_goes_by() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// AniList links the tellings of Gegege no Kitarou to the 1968 one only, so
+/// the 2018 one is an alternative of an alternative of the ones between. The
+/// pack is a real one of 2020 (Nyaa) and writes no year.
+#[test]
+fn a_telling_linked_only_through_the_first_is_told_by_the_year_of_the_post() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    let pack = "[AT] Gegege no Kitarou 01 ~ 97 [720p] (Legendado)";
+    let later = |id: i64, title: &str, posted: Option<i32>| {
+        let franchise = index.franchise(id).expect("an entry of the graph");
+        let parsed = release_title::parse(title);
+        identify::later_namesake(&franchise, &parsed, posted).map(|tie| tie.entry)
+    };
+    // The 1985, 1996 and 2007 series, each with 97 episodes or more, and the
+    // next one of the name, which the pack could be as well.
+    for (id, next, before) in [(7307, 7619, 1995), (7619, 2165, 2006), (2165, 100978, 2017)] {
+        assert_eq!(later(id, pack, Some(2020)), Some(next), "{id}");
+        assert_eq!(later(id, pack, None), Some(next), "{id}");
+        assert_eq!(later(id, pack, Some(before)), None, "{id}");
+        let dated = pack.replace("Kitarou", "Kitarou (2018)");
+        let franchise = index.franchise(id).unwrap();
+        let verdict = identify::identify(&franchise, &dated);
+        assert!(
+            matches!(&verdict, Verdict::Rival(r) if r.entry == Some(100978)),
+            "{id}: {verdict:?}"
+        );
+    }
+    assert_eq!(later(100978, pack, None), None);
+}
+
 /// A pack whose range no single entry holds is refused for an entry it
 /// does not run through, though their numbers overlap. (Titles from Nyaa.)
 #[test]

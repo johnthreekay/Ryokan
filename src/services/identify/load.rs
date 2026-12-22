@@ -6,8 +6,8 @@
 //! [`load_franchise`] walks those level by level from the target, one
 //! query per level: chain edges (`PREQUEL` / `SEQUEL` / `PARENT`) up to
 //! [`MAX_CHAIN`] entries, one hop through side stories, spin-offs,
-//! alternatives and summaries, and each side entry's own prequels and
-//! sequels. TVDB placements come from anibridge's
+//! alternatives and summaries, each side entry's own prequels and
+//! sequels, and an alternative's alternatives of the target's name. TVDB placements come from anibridge's
 //! loaded mappings, curated offsets from anime-relations. No network: an
 //! entry the caches don't hold is simply not in the franchise, which can
 //! only cost a veto.
@@ -25,6 +25,7 @@ use super::graph::{
     Franchise, FranchiseGraph, GraphEdge, GraphNode, NameFields, OffsetRow, Relation, TvdbRow,
     node_names,
 };
+use super::names::undated_title;
 
 /// Entries on the main chain the walk takes at most.
 pub const MAX_CHAIN: usize = 40;
@@ -262,14 +263,20 @@ pub async fn tracked_entries(db: &SqlitePool, franchise: &Franchise) -> HashSet<
 /// second season (`Rurouni Kenshin: Meiji Kenkaku Romantan - Kyoto
 /// Douran`) says the original's name as the remake does, and missing here
 /// its releases would tie between the two. A side entry's side edges are
-/// never walked. [`FranchiseGraph::around`] runs the same walk over a
-/// graph in memory.
+/// not walked, but for the alternatives of an alternative that carry the
+/// target's name: AniList links the tellings of `Gegege no Kitarou` to the
+/// 1968 one only, so the 1985 one reaches the 2018 one through it.
+/// [`FranchiseGraph::around`] runs the same walk over a graph in memory.
 pub(super) struct Walk {
     nodes: BTreeMap<i64, GraphNode>,
     edges: Vec<GraphEdge>,
     chain: HashSet<i64>,
+    /// The target's titles, years aside ([`undated_names`]).
+    names: HashSet<String>,
     /// Entries off the chain, in the order found.
     side: Vec<i64>,
+    /// The ones of `side` that are alternatives of a chain entry.
+    alternatives: HashSet<i64>,
     /// How many of `side` have been handed out by [`Walk::level`].
     side_walked: usize,
     walked: HashSet<i64>,
@@ -280,10 +287,12 @@ impl Walk {
     pub(super) fn new(root: GraphNode) -> Self {
         let id = root.id;
         Walk {
+            names: undated_names(&root),
             nodes: BTreeMap::from([(id, root)]),
             edges: Vec::new(),
             chain: HashSet::from([id]),
             side: Vec::new(),
+            alternatives: HashSet::new(),
             side_walked: 0,
             walked: HashSet::new(),
             level: vec![id],
@@ -328,7 +337,16 @@ impl Walk {
                 (edge.to, edge.from)
             };
             let on_chain = self.chain.contains(&near);
-            if !on_chain && !matches!(relation, Relation::Prequel | Relation::Sequel) {
+            let namesake = || {
+                relation == Relation::Alternative
+                    && self.alternatives.contains(&near)
+                    && to_node
+                        .as_ref()
+                        .filter(|_| far == edge.to)
+                        .is_some_and(|node| !undated_names(node).is_disjoint(&self.names))
+            };
+            if !on_chain && !matches!(relation, Relation::Prequel | Relation::Sequel) && !namesake()
+            {
                 continue;
             }
             self.edges.push(edge.clone());
@@ -348,6 +366,9 @@ impl Walk {
                 }
             } else if !self.chain.contains(&far) && !self.side.contains(&far) {
                 self.side.push(far);
+                if on_chain && relation == Relation::Alternative {
+                    self.alternatives.insert(far);
+                }
             }
         }
         self.level = next;
@@ -356,6 +377,15 @@ impl Walk {
     pub(super) fn finish(self) -> (BTreeMap<i64, GraphNode>, Vec<GraphEdge>) {
         (self.nodes, self.edges)
     }
+}
+
+/// The entry's titles as [`undated_title`] compares them.
+fn undated_names(node: &GraphNode) -> HashSet<String> {
+    [&node.title_romaji, &node.title_english, &node.title_native]
+        .into_iter()
+        .map(|title| undated_title(title))
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 impl FranchiseGraph {
@@ -973,6 +1003,62 @@ mod tests {
         for side in [10, 12, 13] {
             assert!(!franchise.entry(side).unwrap().on_chain, "{side}");
         }
+    }
+
+    /// The tellings of one story are linked to the first only: the later one
+    /// is read past it by its name, and what else the first is an
+    /// alternative of is not.
+    #[tokio::test]
+    async fn the_walk_reaches_a_namesake_past_the_alternative_between() {
+        let db = test_pool().await;
+        let details = [
+            detail(
+                1,
+                "Show (1968)",
+                "TV",
+                65,
+                &[],
+                &[
+                    (2, "ALTERNATIVE", "TV", 108),
+                    (3, "ALTERNATIVE", "TV", 97),
+                    (5, "ALTERNATIVE", "TV", 12),
+                    (6, "SIDE_STORY", "TV", 12),
+                ],
+            ),
+            detail(2, "Show (1985)", "TV", 108, &[], &[]),
+            detail(
+                3,
+                "Show (2018)",
+                "TV",
+                97,
+                &[],
+                &[(4, "SEQUEL", "TV", 12), (7, "ALTERNATIVE", "TV", 12)],
+            ),
+            detail(4, "Show (2018) 2nd Season", "TV", 12, &[], &[]),
+            detail(5, "Other Telling", "TV", 12, &[], &[]),
+            detail(6, "Show (2003)", "TV", 12, &[], &[]),
+            detail(7, "Show (2024)", "TV", 12, &[], &[]),
+        ];
+        for d in &details {
+            cache(&db, d).await;
+        }
+        // The rows the cache holds name each related entry as its detail does.
+        for d in &details {
+            sqlx::query(
+                "UPDATE provider_relations_cache SET title_romaji = ? WHERE related_provider_id = ?",
+            )
+            .bind(&d.title_romaji)
+            .bind(d.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let graph = load_graph(&db, &details[1], 0).await;
+        let mut ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3, 4]);
+        let franchise = graph.build(2, &[]).unwrap();
+        assert!(!franchise.entry(3).unwrap().on_chain);
     }
 
     /// An entry the chain reaches after a side edge did is walked as the

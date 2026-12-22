@@ -200,6 +200,16 @@ pub(crate) fn clean_title(text: &str) -> String {
     clean_words(text).concat()
 }
 
+/// [`clean_title`] without the year AniList writes after a name several
+/// shows have: `Gegege no Kitarou (1985)` and `(2018)` are one name here.
+pub(super) fn undated_title(text: &str) -> String {
+    let mut words = clean_words(text);
+    if words.len() > 1 && words.last().is_some_and(|w| as_year(w).is_some()) {
+        words.pop();
+    }
+    words.concat()
+}
+
 /// [`clean_title`] with the name's `!`, `?` and apostrophes after it, in
 /// order: `K-On!` and `K-On!!` clean to one name and are two seasons, as
 /// are `WORKING!!`, `WORKING'!!` and `WORKING!!!`.
