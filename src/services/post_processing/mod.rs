@@ -981,7 +981,7 @@ pub(crate) fn staging_path(dest: &Path) -> PathBuf {
 /// Hardlink and copy modes still have the source, so the staged file is
 /// removed. Move mode has consumed the source, so the staged file is moved
 /// back; if that fails the log names it for recovery by hand.
-async fn unstage_upgrade(db: &sqlx::SqlitePool, mode: &str, landing: &Path, src: &Path) {
+pub(crate) async fn unstage_upgrade(db: &sqlx::SqlitePool, mode: &str, landing: &Path, src: &Path) {
     let outcome = if mode == "move" {
         do_file_op("move", landing, src).await
     } else {

@@ -200,6 +200,43 @@ async fn existing_files_for_episode(
         .collect()
 }
 
+/// A Replace's second half, once the new file is staged: retire the old
+/// files through the recycle bin, then rename the staged file onto
+/// `dest`. A refused recycle must not become an overwrite: the staging is
+/// undone (`unstage_upgrade`) and the reason returned. `paths` is (staged,
+/// source, dest).
+async fn retire_and_swap(
+    db: &sqlx::SqlitePool,
+    recycle_bin_path: &str,
+    series_id: i64,
+    series_title: &str,
+    old: &[PathBuf],
+    mode: &str,
+    (staged, src, dest): (&Path, &Path, &Path),
+) -> Result<(), String> {
+    for old_path in old {
+        if let Err(e) = recycle::recycle(
+            db,
+            recycle_bin_path,
+            RecycleKind::Episode,
+            Some(series_id),
+            series_title,
+            old_path,
+        )
+        .await
+        {
+            post_processing::unstage_upgrade(db, mode, staged, src).await;
+            return Err(format!("{}: {e}", old_path.display()));
+        }
+    }
+    tokio::fs::rename(staged, dest).await.map_err(|e| {
+        format!(
+            "the new file is staged at {} but could not be renamed into place: {e}",
+            staged.display()
+        )
+    })
+}
+
 /// Record a renamed file's original name as its release, the way a
 /// download's import records it (a history row naming the library file,
 /// an unclassified tag row), so `ReleaseNames::release_of` finds it. The
@@ -629,10 +666,9 @@ pub async fn run_import(
             )
             .await;
 
+            // A Replace's old files, retired once the new one is in place.
+            let mut old_files: Vec<PathBuf> = Vec::new();
             if replacing {
-                // Retire the old file(s) first, through the recycle bin. A
-                // refused recycle must not become an overwrite: skip the
-                // file and keep the reason.
                 let old = existing_files_for_episode(
                     &state.db,
                     &media_root,
@@ -667,42 +703,7 @@ pub async fn run_import(
                     done_files += 1;
                     continue;
                 }
-                let mut retire_failed = None;
-                for (old_path, _) in &old {
-                    if let Err(e) = recycle::recycle(
-                        &state.db,
-                        &cfg.recycle_bin_path,
-                        RecycleKind::Episode,
-                        Some(row.id),
-                        &series_title,
-                        old_path,
-                    )
-                    .await
-                    {
-                        retire_failed = Some(format!("{}: {e}", old_path.display()));
-                        break;
-                    }
-                }
-                if let Some(e) = retire_failed {
-                    gr.errors
-                        .push(format!("{}: could not replace, {e}", file.rel_path));
-                    report.files_failed += 1;
-                    done_files += 1;
-                    continue;
-                }
-                for held in ep..ep + file.episode_count.max(1) {
-                    let _ = episode_tags::mark_grab_history_replaced(&state.db, row.id, held).await;
-                    // A pinned episode keeps its override (`clear_episode_tag`
-                    // would blank it, which the preview never offered).
-                    let pinned = group
-                        .existing
-                        .as_ref()
-                        .and_then(|e| e.tags.get(&held))
-                        .is_some_and(|t| t.manual_override);
-                    if !pinned {
-                        let _ = episode_tags::clear_episode_tag(&state.db, row.id, held).await;
-                    }
-                }
+                old_files = old.into_iter().map(|(path, _)| path).collect();
             }
 
             // Backstop for a preview that knew of no file for the episode:
@@ -745,13 +746,62 @@ pub async fn run_import(
                 done_files += 1;
                 continue;
             }
-            // Missing folders are made below the media root only: a root
-            // that drops mid-import is not recreated on the local disk.
-            match post_processing::do_file_op_below(Path::new(&media_root), mode, &file.path, &dest)
-                .await
+            // A Replace is place-then-swap, as post-processing's upgrade:
+            // the new file lands under the staging name first and the old
+            // one is retired only once it is there, so a source that cannot
+            // be read, a share that dropped or a full disk leaves the
+            // library's episode in place. Missing folders are made below
+            // the media root only: a root that drops mid-import is not
+            // recreated on the local disk.
+            let landing = if replacing {
+                post_processing::staging_path(&dest)
+            } else {
+                dest.clone()
+            };
+            match post_processing::do_file_op_below(
+                Path::new(&media_root),
+                mode,
+                &file.path,
+                &landing,
+            )
+            .await
             {
                 Ok(_) => {
                     if replacing {
+                        if let Err(e) = retire_and_swap(
+                            &state.db,
+                            &cfg.recycle_bin_path,
+                            row.id,
+                            &series_title,
+                            &old_files,
+                            mode,
+                            (&landing, &file.path, &dest),
+                        )
+                        .await
+                        {
+                            gr.errors
+                                .push(format!("{}: could not replace, {e}", file.rel_path));
+                            report.files_failed += 1;
+                            done_files += 1;
+                            continue;
+                        }
+                        for held in ep..ep + file.episode_count.max(1) {
+                            let _ =
+                                episode_tags::mark_grab_history_replaced(&state.db, row.id, held)
+                                    .await;
+                            // A pinned episode keeps its override
+                            // (`clear_episode_tag` would blank it, which the
+                            // preview never offered).
+                            let pinned = group
+                                .existing
+                                .as_ref()
+                                .and_then(|e| e.tags.get(&held))
+                                .is_some_and(|t| t.manual_override);
+                            if !pinned {
+                                let _ =
+                                    episode_tags::clear_episode_tag(&state.db, row.id, held).await;
+                            }
+                        }
                         gr.replaced += 1;
                         report.files_replaced += 1;
                     } else {
@@ -1736,6 +1786,116 @@ mod tests {
             states,
             vec!["replaced".to_string(), "completed".to_string()]
         );
+    }
+
+    /// A Replace whose new file cannot be placed (the source went away
+    /// between the review and the confirm) leaves the library's file and
+    /// its tag where they are.
+    #[tokio::test]
+    async fn a_replace_that_cannot_place_its_file_keeps_the_library_s() {
+        let f = fixture("hardlink", false).await;
+        let sid = seed_series(&f.state.db, 100, "Show").await;
+        let old = f.media.join("Show/Season 01/Show - 01 [WEB 720p].mkv");
+        touch(&old);
+        let old_class = source::classify_release_sync("Show - 01 [WEB 720p].mkv", None);
+        episode_tags::record_grab(
+            &f.state.db,
+            sid,
+            1,
+            &old_class,
+            "Show - 01 [WEB 720p].mkv",
+            "",
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[1])
+            .await
+            .unwrap();
+
+        let files = vec![candidate(
+            &f.src,
+            "Show/[G] Show - 01 [BD 1080p].mkv",
+            Some(1),
+        )];
+        let mut g = group(files, entry(100, "Show"));
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        assert!(g.existing.is_some());
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+
+        // The source drive drops after the review.
+        fs::remove_file(f.src.join("Show/[G] Show - 01 [BD 1080p].mkv")).unwrap();
+
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(report.files_replaced, 0);
+        assert_eq!(report.files_failed, 1, "{:?}", report.groups[0].errors);
+        assert!(
+            old.exists(),
+            "the library's episode was deleted although nothing replaced it"
+        );
+        let tags = episode_tags::get_for_series(&f.state.db, sid)
+            .await
+            .unwrap();
+        assert!(tags.contains_key(&1), "its tag row went with it");
+    }
+
+    /// A Replace whose old file the recycle bin refuses, in move mode: the
+    /// staged file goes back to the source, so neither copy is lost and
+    /// nothing is left under the staging name.
+    #[tokio::test]
+    async fn a_refused_recycle_puts_a_moved_file_back() {
+        let f = fixture("move", false).await;
+        // A bin whose parent is a regular file can't be created.
+        let blocker = f.media.parent().unwrap().join("blocker");
+        fs::write(&blocker, b"not a dir").unwrap();
+        let mut cfg = crate::models::config::get_config(&f.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        cfg.recycle_bin_path = blocker.join("recycle").to_string_lossy().into_owned();
+        save_config(&f.state.db, &cfg).await.unwrap();
+        let sid = seed_series(&f.state.db, 100, "Show").await;
+        let old = f.media.join("Show/Season 01/Show - 01 [WEB 720p].mkv");
+        touch(&old);
+        let old_class = source::classify_release_sync("Show - 01 [WEB 720p].mkv", None);
+        episode_tags::record_grab(
+            &f.state.db,
+            sid,
+            1,
+            &old_class,
+            "Show - 01 [WEB 720p].mkv",
+            "",
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[1])
+            .await
+            .unwrap();
+
+        let files = vec![candidate(
+            &f.src,
+            "Show/[G] Show - 01 [BD 1080p].mkv",
+            Some(1),
+        )];
+        let src_file = files[0].path.clone();
+        let mut g = group(files, entry(100, "Show"));
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        let id = ready_session(&f.state, &f.src, ImportMode::Move, vec![g]);
+
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(report.files_replaced, 0);
+        assert_eq!(report.files_failed, 1, "{:?}", report.groups[0].errors);
+        assert!(old.exists(), "the library's file stays");
+        assert!(src_file.exists(), "the moved file is back at its source");
+        let season: Vec<String> = fs::read_dir(old.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".mkv") || n.ends_with(".ryokan-new"))
+            .collect();
+        assert_eq!(season, vec!["Show - 01 [WEB 720p].mkv".to_string()]);
     }
 
     #[tokio::test]
