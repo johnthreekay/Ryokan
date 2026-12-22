@@ -110,6 +110,12 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// qBittorrent 5.x gives a link 30 s to answer.
 const LINK_WAIT: Duration = Duration::from_secs(35);
 
+/// Keep the torrent's own folder, whatever the user's "Torrent content
+/// layout" is. "Don't create subfolder" lists a pack's files without it,
+/// and the folder is often all that names the series: the misgrab check
+/// then takes a correct pack for another show's and deletes it.
+const CONTENT_LAYOUT: &str = "Original";
+
 /// How long the upload of a `.torrent` may take.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -611,7 +617,11 @@ impl QbitClient {
         info_hash: &str,
         options: &[AddOption],
     ) -> Result<AddOutcome, String> {
-        let mut form = vec![("urls", url), ("category", self.category.as_str())];
+        let mut form = vec![
+            ("urls", url),
+            ("category", self.category.as_str()),
+            ("contentLayout", CONTENT_LAYOUT),
+        ];
         form.extend_from_slice(options);
         let resp = self.do_post_form("/api/v2/torrents/add", &form).await?;
         self.add_answer(resp, url, info_hash).await
@@ -631,7 +641,8 @@ impl QbitClient {
                 let part = Part::bytes(file.bytes.clone()).file_name("release.torrent");
                 let form = Form::new()
                     .part("torrents", part)
-                    .text("category", self.category.clone());
+                    .text("category", self.category.clone())
+                    .text("contentLayout", CONTENT_LAYOUT);
                 let form = options
                     .iter()
                     .fold(form, |form, &(name, value)| form.text(name, value));

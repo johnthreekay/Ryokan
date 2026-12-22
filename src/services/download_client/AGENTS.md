@@ -114,6 +114,7 @@ What each impl can honor:
 ## qBit quirks (`qbittorrent/mod.rs`)
 
 - `content_path` is exposed natively (≥2.6.1) — no common-prefix computation.
+- Every add sends `contentLayout=Original` (`CONTENT_LAYOUT`): the user's "Don't create subfolder" drops a pack's folder from the file paths, and the misgrab verdict and auto-expand read the show's name there.
 - File-priority scale is **0/1/6/7**; Ryokan only writes 0 (skip) or 1 (normal).
 - qBit 5.x renamed pause/resume → stop/start. Impl tries the new names first and falls back to old without a version probe so 4.x and 5.x both work.
 - **qBit 5.x duplicate-add returns `200 "Fails."`** (5.3: a 409), indistinguishable from the answer it gives for a malformed magnet. `add_answer` disambiguates by probing `/torrents/info?hashes=<hash>` and reports `AddOutcome::AlreadyPresent` when the hash is in the session. Without this, every re-grab of an already-present torrent (RSS re-emissions, upgrade-sweep collisions, post-crash regrabs) hard-fails.

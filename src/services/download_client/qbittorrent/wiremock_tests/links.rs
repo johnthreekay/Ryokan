@@ -382,3 +382,46 @@ async fn lists_two_files(qbit: &MockServer) {
         .mount(qbit)
         .await;
 }
+
+/// With qBittorrent's "Don't create subfolder" a pack's files are listed
+/// without the folder that names the show, and the misgrab check removes
+/// the pack. Every add asks for the torrent's own layout.
+#[tokio::test]
+async fn every_add_keeps_the_torrents_own_folder() {
+    const HASH: &str = "67800d5b21d0ba4480c264c8586701cd4189b466";
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+    let (_indexer, link) = indexer(ResponseTemplate::new(200).set_body_bytes(TORRENT)).await;
+    let (qbit, client) = new_fixture().await;
+    takes_adds(&qbit).await;
+    // The list is there at once, so neither picker add waits for it.
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"name": "Pack/01.mkv", "size": 1, "progress": 0.0, "priority": 1}
+        ])))
+        .mount(&qbit)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&qbit)
+        .await;
+
+    client.add_torrent(&magnet, HASH).await.unwrap();
+    client.add_torrent_paused(&magnet, HASH).await.unwrap();
+    client
+        .add_torrent_with_file_filter(&magnet, HASH, &mut |_| None)
+        .await
+        .unwrap();
+    client.add_torrent(&link, "").await.unwrap();
+
+    let adds = adds(&qbit).await;
+    assert_eq!(adds.len(), 4);
+    for add in &adds[..3] {
+        assert!(add.contains("&contentLayout=Original"), "{add}");
+    }
+    assert!(
+        adds[3].contains("name=\"contentLayout\"\r\n\r\nOriginal"),
+        "{}",
+        adds[3]
+    );
+}
