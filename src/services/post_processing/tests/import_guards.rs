@@ -38,6 +38,8 @@ pub(super) struct ScriptedClient {
     files_delay: Duration,
     /// How many requests for a file list fail before one is answered.
     unanswered_file_lists: Mutex<u32>,
+    /// While set, the client does not answer for its downloads.
+    pub(super) silent: std::sync::atomic::AtomicBool,
     /// When set, the first delete says it has been asked for and answers
     /// once it is let go.
     hold_first_delete: Mutex<Option<Held>>,
@@ -62,6 +64,7 @@ impl ScriptedClient {
             on_get_files: None,
             files_delay: Duration::ZERO,
             unanswered_file_lists: Mutex::new(0),
+            silent: std::sync::atomic::AtomicBool::new(false),
             hold_first_delete: Mutex::new(None),
         }
     }
@@ -122,6 +125,9 @@ impl DownloadClient for ScriptedClient {
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("request failed: error sending request".to_string());
+        }
         let items = self.items.lock().unwrap().clone();
         let first = {
             let mut lists = self.lists.lock().unwrap();

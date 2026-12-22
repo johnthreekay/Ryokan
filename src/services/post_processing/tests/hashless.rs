@@ -6,6 +6,7 @@ use crate::models::grabbed_torrents;
 use crate::services::download_client::{DownloadClient, DownloadItem, DownloadItemState};
 use crate::services::post_processing;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{ScriptedClient, backdate_grab, grab_state, landed, seeding};
@@ -323,16 +324,22 @@ async fn a_second_grab_found_by_its_link_takes_the_hash_over() {
     assert_eq!(landed(&fx).len(), 1);
 }
 
+async fn turn_post_processing_off(fx: &ImportFixture) {
+    sqlx::query("UPDATE config SET post_processing_enabled = 0 WHERE id = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+}
+
 /// With post-processing off the grab is only marked done when its
 /// download is; another grab's download of the same name is not it.
 #[tokio::test]
 async fn with_post_processing_off_another_grabs_download_does_not_finish_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let fx = hashless_grab().await;
-    sqlx::query("UPDATE config SET post_processing_enabled = 0 WHERE id = 1")
-        .execute(&fx.db)
-        .await
-        .unwrap();
+    turn_post_processing_off(&fx).await;
+    // Just sent: its download may not be listed yet.
+    backdate_grab(&fx, fx.grab_id, 5).await;
     let other = grabbed_torrents::record_grab(&fx.db, "abcd", TITLE, fx.series_id, &[2], false)
         .await
         .unwrap()
@@ -350,4 +357,97 @@ async fn with_post_processing_off_another_grabs_download_does_not_finish_it() {
     )
     .await;
     assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+}
+
+/// An expired `.torrent` link, or a download the user deleted: nothing in
+/// the client is the grab's. Post-processing off or on, it ends, and its
+/// episode no longer reads as downloading. A client that does not answer
+/// says nothing about it.
+#[tokio::test]
+async fn a_grab_whose_download_is_not_in_the_client_ends_with_post_processing_off() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for hash in ["", "0123456789abcdef0123456789abcdef01234567"] {
+        let fx = seed_import_fixture(hash, TITLE, &[1], false, &[]).await;
+        turn_post_processing_off(&fx).await;
+        fx.seed_grab_tags(TITLE, &[1]).await;
+        backdate_grab(&fx, fx.grab_id, 300).await;
+        let client = Arc::new(ScriptedClient::new(vec![]));
+        install_pool(
+            &fx.state,
+            vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+        )
+        .await;
+
+        client.silent.store(true, Ordering::SeqCst);
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "pending", "{hash:?}");
+
+        client.silent.store(false, Ordering::SeqCst);
+        post_processing::run_once(&fx.state).await;
+        let (state, reason, _) = super::run_once::state_and_reason(&fx.db, fx.grab_id).await;
+        assert_eq!(
+            (state.as_str(), reason.as_str()),
+            ("removed", ""),
+            "{hash:?}: ended, and not on the blocklist"
+        );
+        assert_eq!(
+            fx.tag_states().await,
+            Vec::<(i32, String)>::new(),
+            "{hash:?}"
+        );
+        assert_eq!(client.deleted(), Vec::<String>::new());
+    }
+}
+
+/// The client lists a download that may be the grab's. With
+/// post-processing off, too, the wait ends with the stall window.
+#[tokio::test]
+async fn a_grab_never_told_apart_ends_with_post_processing_off() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = hashless_grab().await;
+    turn_post_processing_off(&fx).await;
+    fx.seed_grab_tags(TITLE, &[1]).await;
+    let theirs = a_refused_grabs_download(&fx).await;
+
+    backdate_grab(&fx, fx.grab_id, 23 * 3600).await;
+    run_with(&fx, vec![theirs.clone()]).await;
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "pending");
+
+    backdate_grab(&fx, fx.grab_id, 25 * 3600).await;
+    run_with(&fx, vec![theirs]).await;
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "removed");
+    assert_eq!(fx.tag_states().await, Vec::<(i32, String)>::new());
+}
+
+/// Its client is switched off: the download is still in it, and the
+/// other clients' lists say nothing. One whose client was deleted is
+/// looked for in what is left.
+#[tokio::test]
+async fn a_grab_of_a_client_that_is_switched_off_waits_with_post_processing_off() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_import_fixture("abcdabcd", TITLE, &[1], false, &[]).await;
+    turn_post_processing_off(&fx).await;
+    backdate_grab(&fx, fx.grab_id, 300).await;
+    sqlx::query(
+        "INSERT INTO download_clients (id, name, kind, url, enabled) VALUES (7, 'Off', 'qbittorrent', '', 0)",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    grabbed_torrents::set_download_client(&fx.db, fx.grab_id, Some(7))
+        .await
+        .unwrap();
+
+    run_with(&fx, vec![]).await;
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "pending");
+
+    sqlx::query("DELETE FROM download_clients WHERE id = 7")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    grabbed_torrents::set_download_client(&fx.db, fx.grab_id, Some(7))
+        .await
+        .unwrap();
+    run_with(&fx, vec![]).await;
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "removed");
 }
