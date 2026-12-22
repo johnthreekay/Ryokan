@@ -107,14 +107,27 @@ struct GrabbedPack {
 
 /// The pack for `target`, with the `library` entries there too.
 async fn grabbed(hash: &'static str, target: i64, library: &[i64], starts: &str) -> GrabbedPack {
+    let graph = graph();
+    let entry = graph.nodes.iter().find(|n| n.id == target).unwrap();
+    let episodes: Vec<i32> = (1..=entry.episodes.unwrap()).collect();
+    grabbed_as(hash, target, library, pack(starts), &episodes).await
+}
+
+/// [`grabbed`] for a release given by its title and files, with the grab's
+/// own episode list.
+async fn grabbed_as(
+    hash: &'static str,
+    target: i64,
+    library: &[i64],
+    (title, files): (String, Vec<String>),
+    episodes: &[i32],
+) -> GrabbedPack {
     close_providers();
-    let (title, files) = pack(starts);
     let graph = graph();
     let around = graph.around(target).unwrap();
     let node = |id: i64| graph.nodes.iter().find(|n| n.id == id).unwrap();
     let names: Vec<&str> = files.iter().map(String::as_str).collect();
-    let episodes: Vec<i32> = (1..=node(target).episodes.unwrap()).collect();
-    let fx = seed_import_fixture(hash, &title, &episodes, true, &names).await;
+    let fx = seed_import_fixture(hash, &title, episodes, true, &names).await;
     cache_detail(&fx, 12).await;
     let base = metadata_cache::get_by_series_id(&fx.db, fx.series_id)
         .await
@@ -257,11 +270,15 @@ async fn import_ticked(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let landed = import_downloaded(&pack, ticked).await;
+    (landed, targets_episodes(fx).await)
+}
+
+/// The state of each of the target's episodes that says anything.
+async fn targets_episodes(fx: &ImportFixture) -> BTreeMap<i32, String> {
     let tags = episode_tags::get_for_series(&fx.db, fx.series_id)
         .await
         .unwrap();
-    let states = tags.into_iter().map(|(n, tag)| (n, tag.state)).collect();
-    (landed, states)
+    tags.into_iter().map(|(n, tag)| (n, tag.state)).collect()
 }
 
 /// Import what `wanted` takes of the pack, all of it downloaded.
@@ -501,4 +518,37 @@ async fn a_pack_of_two_tagged_seasons_is_filed_from_the_second() {
     assert_eq!(firsts, (1..=23).collect::<Vec<_>>());
     let seconds = numbers(&landed, second, "After Story 2x");
     assert_eq!(seconds[..24], (1..=24).collect::<Vec<_>>());
+}
+
+/// `Kizumonogatari 1-3` narrowed to the third film. The numbers are the three
+/// films', and the third has one episode, so none is missing.
+#[tokio::test]
+async fn a_film_of_a_numbered_pack_misses_none_of_the_others() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (second, third) = (21399, 21400);
+    let title = "[a-S_subs] Kizumonogatari 1-3 (BDRip 1080p x265 AC3)";
+    let files = [
+        "Kizumonogatari [HD]/kizumonogatari_-_01_-_iron-blooded.mkv",
+        "Kizumonogatari [HD]/kizumonogatari_-_02_-_hot-blooded.mkv",
+        "Kizumonogatari [HD]/kizumonogatari_-_03_-_cold-blooded.mkv",
+    ];
+    let release = (title.to_string(), files.map(str::to_string).to_vec());
+    let pack = grabbed_as("kizuthird", third, &[second], release, &[1, 2, 3]).await;
+    let fx = &pack.fx;
+    fx.seed_grab_tags(title, &[1, 2, 3]).await;
+
+    let landed = import_downloaded(&pack, |name| name == files[2]).await;
+
+    let (state, _, _) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(state, "imported");
+    assert_eq!(landed[&second], Vec::<String>::new());
+    assert_eq!(landed[&third].len(), 1, "{landed:?}");
+    let episodes = targets_episodes(fx).await;
+    assert_eq!(episodes, BTreeMap::from([(1, "completed".to_string())]));
+    let warnings: Vec<String> =
+        sqlx::query_scalar("SELECT message FROM logs WHERE message LIKE '%the grab named'")
+            .fetch_all(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(warnings, Vec::<String>::new());
 }

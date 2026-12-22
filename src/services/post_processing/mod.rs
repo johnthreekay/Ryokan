@@ -6165,6 +6165,20 @@ async fn fail_grab_tags_not_on_disk(
             .into_iter()
             .filter(|ep| !files.held().any(|f| f.holds(*ep)))
             .collect();
+        // A film is one episode. The pack's other numbers (`Films 1-3`) are
+        // the films beside it, and none of them is missing here.
+        let (other_films, missing): (Vec<i32>, Vec<i32>) = missing
+            .into_iter()
+            .partition(|ep| *ep > 1 && single_entry::has_one_slot(&series_row));
+        if !other_films.is_empty() {
+            let _ = episode_tags::clear_grab_rows_for_removal(
+                &state.db,
+                series_id,
+                &grab.torrent_name,
+                Some(&other_films),
+            )
+            .await;
+        }
         if missing.is_empty() {
             continue;
         }
