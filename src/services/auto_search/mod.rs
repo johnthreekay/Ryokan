@@ -122,6 +122,9 @@ pub struct GateDiagnostics {
     /// `(release title, the number)`: titles that count past a film or
     /// one-episode entry (`rss::WholeEntryRefusal::PastTheEntry`).
     pub past_the_entry: Vec<(String, String)>,
+    /// `(release title, why)`: packs of a season the series is not
+    /// (`identify::names_another_season`).
+    pub other_season: Vec<(String, &'static str)>,
     /// `(release title, why the group filter refused it)`
     /// (`group_filter::Refusal::reason`).
     pub outside_group_filter: Vec<(String, String)>,
@@ -145,6 +148,7 @@ impl GateDiagnostics {
             && self.past_the_end.is_empty()
             && self.unnumbered.is_empty()
             && self.past_the_entry.is_empty()
+            && self.other_season.is_empty()
             && self.outside_group_filter.is_empty()
             && self.dub_only.is_empty()
     }
@@ -166,6 +170,16 @@ impl GateDiagnostics {
             .any(|(t, _)| t.eq_ignore_ascii_case(title))
         {
             self.past_the_entry.push((title.to_string(), number));
+        }
+    }
+
+    fn note_other_season(&mut self, title: &str, why: &'static str) {
+        if !self
+            .other_season
+            .iter()
+            .any(|(t, _)| t.eq_ignore_ascii_case(title))
+        {
+            self.other_season.push((title.to_string(), why));
         }
     }
 
@@ -359,6 +373,20 @@ impl GateDiagnostics {
                 sample
             ));
         }
+        if !self.other_season.is_empty() {
+            let sample = self
+                .other_season
+                .iter()
+                .take(2)
+                .map(|(t, why)| format!("\"{t}\" ({why})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) held other seasons than this one, for example {}. Interactive search still lists them.",
+                self.other_season.len(),
+                sample
+            ));
+        }
         if !self.outside_group_filter.is_empty() {
             let sample = self
                 .outside_group_filter
@@ -437,6 +465,11 @@ impl GateDiagnostics {
                     .map(|(t, number)| format!("{t} ({number})")),
             )
             .chain(
+                self.other_season
+                    .iter()
+                    .map(|(t, why)| format!("{t} ({why})")),
+            )
+            .chain(
                 self.outside_group_filter
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
@@ -459,6 +492,7 @@ impl GateDiagnostics {
             + self.past_the_end.len()
             + self.unnumbered.len()
             + self.past_the_entry.len()
+            + self.other_season.len()
             + self.outside_group_filter.len()
             + self.dub_only.len()
     }
@@ -1964,6 +1998,16 @@ impl AutoQueryCtx<'_> {
             );
             return None;
         }
+        if self.require_verbatim
+            && let Some(why) = self.other_seasons(&result.title)
+        {
+            tracing::debug!("auto-search: {:?} {why}", result.title);
+            self.fuzzy_rejected
+                .lock()
+                .unwrap()
+                .note_other_season(&result.title, why);
+            return None;
+        }
         // Posted since a remake of the same name began, and the title
         // doesn't say which of the two it is.
         if self.require_verbatim
@@ -2001,6 +2045,24 @@ impl AutoQueryCtx<'_> {
         let mut provenance = alias_match.into_provenance(self.phase);
         provenance.identity = identity;
         Some(provenance)
+    }
+
+    /// What makes a release that names the series other seasons' too, if
+    /// anything.
+    fn other_seasons(&self, title: &str) -> Option<&'static str> {
+        let franchise = self.gate.franchise()?;
+        let release = release_title::parse(title);
+        // An episode search has compared the seasons by now. A season only
+        // its TVDB tag names is the series' own.
+        if matches!(self.target, SearchTarget::Single)
+            && !self
+                .numbering
+                .season_allowed(&release, self.expected_season, self.gate.anchors())
+            && identify::names_another_season(franchise, &release)
+        {
+            return Some("names another season");
+        }
+        None
     }
 
     /// [`Numbering::posted_too_early`] for the episode searched for.

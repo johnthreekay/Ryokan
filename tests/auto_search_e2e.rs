@@ -5636,6 +5636,101 @@ async fn the_batch_auto_grab_takes_only_an_allowed_groups_pack() {
     unset_nyaa_base();
 }
 
+/// A relation card of `detail`.
+fn relation_card(detail: &AnimeDetail, relation: &str) -> ryokan::services::anilist::RelatedEntry {
+    ryokan::services::anilist::RelatedEntry {
+        id: detail.id,
+        id_mal: detail.id_mal,
+        title_romaji: detail.title_romaji.clone(),
+        title_english: detail.title_english.clone(),
+        title_native: detail.title_native.clone(),
+        cover_url: String::new(),
+        format: detail.format.clone(),
+        status: detail.status.clone(),
+        status_display: detail.status_display.clone(),
+        episodes: detail.episodes,
+        relation_type: relation.into(),
+        season_year: detail.season_year,
+        media_type: "ANIME".into(),
+    }
+}
+
+#[tokio::test]
+async fn the_batch_auto_grab_leaves_a_season_the_series_is_not() {
+    // A series just added knows its sequel and nothing further, so no entry
+    // of the franchise is the third season and none claims its pack.
+    use ryokan::services::auto_search::{
+        BatchList, collect_scored_batches_for_target, find_best_batch_for_target_with_diag,
+    };
+    const THIRD: &str =
+        "[Judas] Sousou no Frieren (Season 3) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)";
+    const FIRST: &str =
+        "[Judas] Sousou no Frieren (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)";
+    let _gate = ENV_LOCK.lock().await;
+    let third = nyaa_row(
+        "0820082008200820082008200820082008200820",
+        820,
+        THIRD,
+        "20.0 GiB",
+        900,
+    );
+    let first = nyaa_row(
+        "0821082108210821082108210821082108210821",
+        821,
+        FIRST,
+        "20.0 GiB",
+        10,
+    );
+    let mut detail = detail_for(154587, "Sousou no Frieren");
+    detail.episodes = Some(28);
+    let second = detail_for(182255, "Sousou no Frieren 2nd Season");
+    detail.relations = vec![relation_card(&second, "SEQUEL")];
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let cfg = default_config();
+
+    let (_server, state) = mock_every_query(&third, 154587, "Sousou no Frieren", "").await;
+    let (best, diag) = find_best_batch_for_target_with_diag(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(best.map(|b| b.title), None);
+    assert_eq!(
+        diag.other_season,
+        vec![(THIRD.to_string(), "names another season")]
+    );
+
+    let both = format!("{third}{first}");
+    let (_server, state) = mock_every_query(&both, 154587, "Sousou no Frieren", "").await;
+    let (best, _) = find_best_batch_for_target_with_diag(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(best.map(|b| b.title).as_deref(), Some(FIRST));
+    // A person's list still offers both.
+    let listed = collect_scored_batches_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+        BatchList::Interactive,
+    )
+    .await;
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    unset_nyaa_base();
+}
+
 #[tokio::test]
 async fn the_interactive_batch_list_keeps_refused_packs_last() {
     use ryokan::services::auto_search::{BatchList, collect_scored_batches_for_target};

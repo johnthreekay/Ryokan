@@ -1024,6 +1024,86 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
     ),
 ];
 
+/// Titles that state a season the target is not, and ones that only seem to.
+#[test]
+fn a_stated_season_the_target_is_not_is_another_seasons() {
+    let cases: &[(&str, i64, &str, bool)] = &[
+        // (Constructed: no entry of the franchise is a fourth season.)
+        (
+            "spy-x-family",
+            140960,
+            "[Group] SPY x FAMILY (Season 4) [1080p] (Batch)",
+            true,
+        ),
+        (
+            "spy-x-family",
+            158927,
+            "[Group] SPY x FAMILY (Season 4) [1080p] (Batch)",
+            true,
+        ),
+        (
+            "spy-x-family",
+            140960,
+            "[Group] SPY x FAMILY (Season 1) [1080p] (Batch)",
+            false,
+        ),
+        (
+            "spy-x-family",
+            158927,
+            "[Group] SPY x FAMILY (Season 2) [1080p] (Batch)",
+            false,
+        ),
+        // The season is among the pack's.
+        (
+            "spy-x-family",
+            158927,
+            "[neoDESU] SPY x FAMILY [Season 1-3 + Movie] [BD 1080p HEVC AV1 OPUS AAC] [Dual Audio]",
+            false,
+        ),
+        // TVDB's season of an entry its names give none.
+        (
+            "jujutsu-kaisen",
+            172463,
+            "[Group] Jujutsu Kaisen (Season 3) [1080p] (Batch)",
+            false,
+        ),
+        // A part is no season.
+        (
+            "spy-x-family",
+            142838,
+            "[Group] SPY x FAMILY Part 2 [1080p] (Batch)",
+            false,
+        ),
+        // The subtitle says which season it is, whatever number a group
+        // gives it (TVDB's third).
+        (
+            "kimetsu-no-yaiba",
+            142329,
+            "[Group] Kimetsu no Yaiba - Yuukaku-hen (Season 2) [1080p] (Batch)",
+            false,
+        ),
+        // A film is no season.
+        (
+            "spy-x-family",
+            158928,
+            "[Group] SPY x FAMILY (Season 4) [1080p] (Batch)",
+            false,
+        ),
+    ];
+    for &(name, target, title, expect) in cases {
+        let franchise = load(name)
+            .around(target)
+            .and_then(|graph| graph.build(target, &[]))
+            .unwrap_or_else(|| panic!("{name}: {target} is no entry"));
+        let parsed = ryokan::services::release_title::parse(title);
+        assert_eq!(
+            identify::names_another_season(&franchise, &parsed),
+            expect,
+            "{name} {target}: {title}"
+        );
+    }
+}
+
 #[test]
 fn real_titles_identify_against_real_franchises() {
     let mut failures = Vec::new();

@@ -976,6 +976,37 @@ fn ties<'a>(
         .filter(move |r| !told_apart(r.entry))
 }
 
+/// Whether the title states a season, and not one the target answers to,
+/// for a show that goes on as other entries: `Sousou no Frieren (Season 3)`
+/// for the first season. [`identify`] says nothing of it while the entry of
+/// that season is not in the franchise (not announced, or past the one
+/// step a series just added knows).
+///
+/// Not when the target's seasons are unknown, nor when the name has a word
+/// that of the show's entries only the target has: a group's own count
+/// beside a season's subtitle (`Yuukaku-hen (Season 2)`, TVDB's third).
+pub fn names_another_season(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    let target = franchise.target();
+    let view = TitleView::of(parsed);
+    let stated = &view.claims.seasons;
+    if parsed.seasons.hint_only
+        || stated.is_empty()
+        || target.is_single_entry()
+        || target.seasons.is_empty()
+        || stated.iter().any(|s| target.seasons.contains(s))
+    {
+        return false;
+    }
+    let own = Evidence::own(target, &view);
+    let mut others = franchise
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| *i != franchise.target && e.on_chain && e.is_series())
+        .peekable();
+    others.peek().is_some() && others.any(|(_, e)| words_only_in(&own, e, &view).is_empty())
+}
+
 /// Whether a numbered file, one of a run, can be another entry's episode,
 /// for a target with one episode: the name names an entry with several at
 /// least as well, or it leaves part of the target's name out and either
