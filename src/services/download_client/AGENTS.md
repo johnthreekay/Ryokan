@@ -87,7 +87,7 @@ Distinct from `services::auto_expand` (sibling-series detection inside a batch p
 | SABnzbd | history `Failed`, but for the next cell and `NotFetched` (`HistorySlot::failure`) | `Failed` for want of disk room, for a folder or a move SAB could not make in the completed folder, or for an abort of its own. An unknown history status is `PausedComplete`, so the import runs and the #205 stall timer is the backstop |
 | Transmission | never | `error == 3`, a local error ("No data found! Ensure your drives are connected", disk full, permissions). Tracker warnings and errors (1, 2) map by status as usual, and `tx_seeding_done` uses the same split: class 3 holds the finished-seed sweep back, a tracker warning does not |
 | Deluge | never | `Error` |
-| rTorrent | never | stopped in every sense (`!is_active && !hashing && !is_open`) with a non-empty `d.message` |
+| rTorrent | never | unfinished and stopped in every sense (`!is_active && !hashing && !is_open`) with a non-empty `d.message`. A finished one is `PausedComplete`: `d.message` is the last tracker error, kept for as long as the item is stopped |
 
 A new state that Sonarr does not fail belongs in `Warning`; the errored branch deletes data, and a false positive there costs the user a download that a remount would have brought back.
 

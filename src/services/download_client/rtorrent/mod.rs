@@ -1056,11 +1056,15 @@ fn content_path(base_path: &str, directory: &str, name: &str) -> String {
 
 /// rtorrent has no stalled state, so stalled reads as Downloading/Seeding.
 ///
-/// rtorrent never reports a failed download. A torrent stopped in every
-/// sense with a non-empty `d.message` is `Warning`, never `Errored` (which
-/// blocklists and deletes the data): the message is a tracker or disk fault
-/// the user may fix, and Sonarr's rtorrent client has no failed state
+/// rtorrent never reports a failed download. An unfinished torrent stopped
+/// in every sense with a non-empty `d.message` is `Warning`, never `Errored`
+/// (which blocklists and deletes the data): the message is a tracker or disk
+/// fault the user may fix, and Sonarr's rtorrent client has no failed state
 /// either. A message on a running torrent is normal tracker noise.
+///
+/// A finished torrent has its data whatever the message says, and a stopped
+/// one keeps the last tracker error until it is started again, so waiting for
+/// it to clear would hold the import back for good.
 fn map_state(
     complete: bool,
     is_active: bool,
@@ -1069,7 +1073,7 @@ fn map_state(
     message: &str,
 ) -> DownloadItemState {
     use DownloadItemState::*;
-    if !message.is_empty() && !is_active && !hashing && !is_open {
+    if !complete && !message.is_empty() && !is_active && !hashing && !is_open {
         return Warning;
     }
     if hashing {
@@ -1239,6 +1243,21 @@ mod tests {
         assert_eq!(s, DownloadItemState::Warning);
         assert!(!s.is_errored());
         assert!(!s.is_complete());
+    }
+
+    /// Finished, then stopped in ruTorrent while the tracker was down: the
+    /// message stays for as long as the item is stopped.
+    #[test]
+    fn a_finished_stopped_torrent_is_complete_whatever_its_tracker_said() {
+        let s = map_state(
+            true,
+            false,
+            false,
+            false,
+            "Tracker: [v4 : Could not connect to server]",
+        );
+        assert_eq!(s, DownloadItemState::PausedComplete);
+        assert!(s.is_complete());
     }
 
     #[test]
