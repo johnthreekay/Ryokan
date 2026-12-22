@@ -105,6 +105,28 @@ async fn a_recap_numbered_after_the_finale_never_replaces_it() {
     }
 }
 
+/// The same for a mark glued to the number, and for a version behind the
+/// fraction, which made the name read as the finale's.
+#[tokio::test]
+async fn a_glued_or_versioned_recap_never_replaces_the_finale() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, title) in [
+        ("gluedrecap", "[Group]_Show_Title_Ep13.5_[1080p].mkv"),
+        ("gluedrecapv2", "[Group] Show Title - E13.5v2 [1080p].mkv"),
+        ("taggedrecapv2", "[Group] Show Title S01E13.5v2 [1080p].mkv"),
+    ] {
+        let fx = seed_import_fixture(hash, title, &[13], false, &[title]).await;
+        set_entry(&fx, "TV", Some(13)).await;
+        let old = write_library_episode(&fx, 13);
+        write_nested_sources(&fx, &[title]);
+
+        post_processing::run_once(&fx.state).await;
+
+        assert!(old.exists(), "{hash}: the finale is still in the library");
+        assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()], "{hash}");
+    }
+}
+
 /// A one-episode special's own release is often numbered by its place in
 /// the parent series (`Sword Art Online II: Debriefing - 14.5 - Special`,
 /// https://nyaa.si/view/613468).

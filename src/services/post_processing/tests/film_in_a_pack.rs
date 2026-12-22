@@ -1363,6 +1363,12 @@ async fn a_season_packs_extras_do_not_keep_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     for (hash, beside, is_kept) in [
         ("halfplain", "[Group] Show Title - 02.5 [1080p].mkv", true),
+        ("halfglued", "[Group]_Show_Title_Ep02.5_[1080p].mkv", true),
+        (
+            "halfversion",
+            "[Group] Show Title - E02.5v2 [1080p].mkv",
+            true,
+        ),
         (
             "halffolder",
             "Extras/[Group] Show Title - 02.5 [1080p].mkv",

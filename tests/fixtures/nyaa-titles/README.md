@@ -37,7 +37,7 @@ that review added, was written from the title, and carries a `note`.
 | `scene-dotted` | Scene-style names with a trailing `-GROUP` |
 | `specials-ova` | `S00Exx`, `OVA 01`, `- OVA`, `+ OVAs`, trailing `OVA` / `Specials` |
 | `extras` | NCOP/NCED, creditless, previews, trailers |
-| `half-recap` | `- 13.5`, `_12.5_`, `ep 13.5` |
+| `half-recap` | `- 13.5`, `_12.5_`, `ep 13.5`, `_Ep12.5_`, and packs that only mention one |
 | `revisions` | `v2`, `[v2]`, `V2`, `REPACK`, Title Case "Proper" |
 | `ru-eu` | `[TV-1] [04 of 12]`, `Temporada`, `Saison`, `Saisons 1/2/3`, `Epi 1 - 4`, `Partie 2` |
 | `pipe-dual-titles` | `Title \| Alt \| Season 2` |

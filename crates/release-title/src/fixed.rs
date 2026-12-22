@@ -902,6 +902,90 @@ fn a_half_episode_with_a_letter_is_no_whole_episode() {
     }
 }
 
+/// An `E` or `Ep` glued to a half episode's number marks it as `Ep 12.5`
+/// does. With a version or a part's letter behind the fraction the mark
+/// read as the whole episode, a tag's too.
+#[test]
+fn a_mark_glued_to_a_half_episodes_number_is_no_whole_episode() {
+    for (title, name) in [
+        (
+            "[Exiled-Destiny]_Durarara!!_Ep12.5_(11A71044).mkv",
+            "Durarara!!",
+        ),
+        (
+            "[Exiled-Destiny]_Durarara!!_X2_Shou_Ep04.5_(A53CA1DD).mkv",
+            "Durarara!! X2 Shou",
+        ),
+        ("Show Title Ep02.5.mkv", "Show Title"),
+        ("Show Title - E02.5 [BD].mkv", "Show Title"),
+        (
+            "Show.Title.E02.5.1080p.WEB-DL.AAC2.0.H.264.mkv",
+            "Show Title",
+        ),
+        ("[Group] Show Title [E02.5 1080p].mkv", "Show Title"),
+        ("[Group] Show Title Ep24.9 Recap [1080p].mkv", "Show Title"),
+        ("[Group] Show Title - Ep02.5v2 [1080p].mkv", "Show Title"),
+        ("[Group] Show Title [Ep02.5v2][1080p].mkv", "Show Title"),
+        ("[Group] Show Title Ep16.5A [1080p].mkv", "Show Title"),
+        ("[Group] Show Title - S01E02.5v2 [1080p].mkv", "Show Title"),
+        ("Mob Psycho 100 Ep02.5 [BD].mkv", "Mob Psycho 100"),
+        ("Mob Psycho 100 S01E02.5v2 [BD].mkv", "Mob Psycho 100"),
+    ] {
+        let parsed = parse(title);
+        assert!(parsed.half_episode, "{title}");
+        assert!(episodes(title).is_empty(), "{title}");
+        let span = super::file_mode::parse_episode_span(&title.to_lowercase());
+        assert_eq!(span, None, "{title}");
+        assert_eq!(parsed.series_title.as_deref(), Some(name), "{title}");
+    }
+}
+
+/// Such a mark says nothing of a release that names what it holds, and a
+/// dotted name may only look like it holds one.
+#[test]
+fn a_half_episode_a_title_mentions_is_not_the_release() {
+    for title in [
+        "Show Title S01 + E05.5 [BD]",
+        "Show Title S01-S02 (E05.5) [BD]",
+        "Show Title S01 (E05.5 included) [BD]",
+        "Show Title S01 (E05.5) [Batch]",
+        "Show Title 01-12 (E05.5) [BD]",
+    ] {
+        let parsed = parse(title);
+        assert!(!parsed.half_episode && parsed.is_batch(), "{title}");
+    }
+    for (title, episode) in [
+        ("Show Title - 13 (E12.5) [BD].mkv", 13),
+        ("Show Title - 05 - E04.5 Title [BD].mkv", 5),
+        ("Show Title OVA 01 (Ep12.5) [BD].mkv", 1),
+        (
+            "That Time I Got Reincarnated as a Slime - S00E07 - (S1 Recap E24.9).mkv",
+            7,
+        ),
+        ("Show.Title.E02.1080p.E-AC3.5.1.x264.mkv", 2),
+        ("Show Title E02v2 [1080p E-AC3 5.1].mkv", 2),
+        (
+            "Rurouni.Kenshin.(2023).E24.11é.de.Meiji.14.de.Maig.WEBRip.CS.x264-H3AsO3",
+            24,
+        ),
+    ] {
+        assert!(!parse(title).half_episode, "{title}");
+        let span = super::file_mode::parse_episode_span(&title.to_lowercase());
+        assert_eq!(
+            span.map(|s| (s.first, s.last)),
+            Some((episode, episode)),
+            "{title}"
+        );
+    }
+    for title in [
+        "Show.Title.E02.5.1Ch.BluRay.x264.mkv",
+        "Show.Title.E06.3.Beers.For.Batali.1080p.WEB-DL.mkv",
+        "[UQW] Honzuki no Gekokujou Season 1 - OVA (Ep14.5) [BDRip 1080p HEVC-YUV420P10 FLAC].mkv",
+    ] {
+        assert!(!parse(title).half_episode, "{title}");
+    }
+}
+
 /// A height without its `p` between the year and the metadata is the
 /// resolution. An episode of that number is written with one beside it, or
 /// with no year before it.

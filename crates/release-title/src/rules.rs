@@ -204,6 +204,7 @@ impl Ctx<'_> {
             Kind::Word => !matches!(
                 self.class[j],
                 Class::Plain
+                    | Class::HalfPrefix
                     | Class::SeasonWord
                     | Class::PartWord
                     | Class::VolWord
@@ -569,6 +570,20 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         {
             class[i] = Class::HalfTag(season);
         }
+        // `S01E12.5v2`, `Ep16.5A`: with its fraction split off the mark
+        // looks like a whole episode's.
+        if split_fraction(&lexed.toks, i) {
+            match class[i] {
+                Class::Tag {
+                    season,
+                    first,
+                    last,
+                    ..
+                } if first == last => class[i] = Class::HalfTag(season),
+                Class::EpPrefix(first, last) if first == last => class[i] = Class::HalfPrefix,
+                _ => {}
+            }
+        }
         // `5.1x2`, `7.1x2`: two tracks of that audio layout. The lexer
         // splits the decimal before the `x`, which leaves a `1x2` tag.
         if matches!(class[i], Class::Tag { .. })
@@ -671,6 +686,16 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
     } else {
         episode_claim(&ctx, by_dash.map(|(claim, _)| claim))
     };
+    // Beside anything else the release holds, an `Ep12.5` is a note about it
+    // (`OVA 01 (Ep12.5)`, `S01 + Specials 1-5 + Extra (E5.5) [BATCH]`), and
+    // for the rules below a word like any other.
+    if out.episodes.is_none() && marked_half(&ctx) {
+        out.half_episode = true;
+    } else {
+        for class in ctx.class.iter_mut().filter(|c| **c == Class::HalfPrefix) {
+            *class = Class::Plain;
+        }
+    }
     out.extra = extra(&ctx);
     if out.extra {
         out.episodes = None;
@@ -1991,6 +2016,49 @@ fn half_episode(ctx: &Ctx) -> bool {
     false
 }
 
+/// Whether a version or a part's letter follows the fraction of token `i`
+/// (`Ep12.5v2`, `S01E16.5A`): the lexer reads no decimal there and leaves
+/// the fraction to the next token.
+fn split_fraction(toks: &[Tok], i: usize) -> bool {
+    toks.get(i + 1).is_some_and(|n| {
+        n.sep == Sep::Dot
+            && (matches!(n.num(), Some((1..=9, 1, Some(_))))
+                || matches!(n.lower.as_bytes(), [b'5', b'a'..=b'd']))
+    })
+}
+
+/// `Show Ep12.5`, `Show - E12.5v2`, `Show (E12.5)`: a half episode marked by
+/// a glued `E` or `Ep`. Not a pack that lists one (`Season 2 + Season 1
+/// Recap E24.9`), and in a bracket only one that opens it (not `(S1 Recap
+/// E24.9)`) and says no more of an OVA than its place (`OVA (Ep14.5)`). In
+/// a dotted name the digit can open what follows (`E02.5.1Ch`,
+/// `E06.3.Beers.For.Batali`), so only metadata may.
+fn marked_half(ctx: &Ctx) -> bool {
+    let is_half = |i: usize| {
+        let end = i + usize::from(split_fraction(ctx.toks, i));
+        if ctx.toks[i].depth == 0 {
+            return ctx.boundary_after(end)
+                || ctx
+                    .next(end)
+                    .is_some_and(|n| ctx.toks[n].is_word() && ctx.toks[n].sep != Sep::Dot);
+        }
+        let opens = ctx
+            .prev(i)
+            .filter(|&p| matches!(ctx.toks[p].kind, Kind::Open(_)));
+        ctx.boundary_after(end)
+            && opens.is_some_and(|p| {
+                ctx.prev(p)
+                    .is_none_or(|label| ctx.class[label] != Class::Special)
+            })
+    };
+    (0..ctx.toks.len())
+        .filter(|&i| !ctx.skip[i])
+        .take_while(|&i| ctx.toks[i].kind != Kind::Plus)
+        .any(|i| ctx.class[i] == Class::HalfPrefix && is_half(i))
+        && !ctx.class.contains(&Class::Batch)
+        && seasons(ctx).numbers.len() < 2
+}
+
 /// NCOP / NCED / creditless anywhere; OP / ED / PV / CM / preview /
 /// trailer / menu after the first title word when nothing structural came
 /// before it, or followed by a boundary when an episode did (`- 05 -
@@ -2911,7 +2979,7 @@ fn special(ctx: &Ctx, claim: Option<&EpisodeClaim>, seasons: &Seasons) -> (bool,
         if prev.is_some_and(|p| {
             ctx.toks[p].kind == Kind::SegDash
                 || matches!(ctx.toks[p].kind, Kind::Num { .. } | Kind::Decimal { .. })
-                || matches!(ctx.class[p], Class::EpPrefix(..))
+                || matches!(ctx.class[p], Class::EpPrefix(..) | Class::HalfPrefix)
         }) && ends
         {
             return (true, false);
@@ -3483,8 +3551,14 @@ fn loose_fraction(ctx: &Ctx) -> Option<String> {
                 Kind::Open(_) | Kind::Close(_) | Kind::SegDash
             )
         });
-        if matches!(tok.kind, Kind::Decimal { .. }) && alone && ends {
-            return Some(tok.lower.clone());
+        if alone && ends {
+            if matches!(tok.kind, Kind::Decimal { .. }) {
+                return Some(tok.lower.clone());
+            }
+            if ctx.class[i] == Class::HalfPrefix && tok.lower.contains('.') {
+                let number = tok.lower.trim_start_matches(char::is_alphabetic);
+                return Some(number.to_string());
+            }
         }
     }
     None
@@ -3637,6 +3711,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
                     | Class::EpPrefix(..)
                     | Class::SpecialNum(_)
                     | Class::HalfTag(_)
+                    | Class::HalfPrefix
                     | Class::Version(_)
                     | Class::Batch
                     | Class::End
@@ -3733,6 +3808,7 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
                 | Class::EpPrefix(..)
                 | Class::SpecialNum(_)
                 | Class::HalfTag(_)
+                | Class::HalfPrefix
                 | Class::CjkEpisode
         ) || cjk_episode
             || (ctx.class[i] == Class::EpisodeWord
@@ -3858,7 +3934,11 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
                                 })
                             || matches!(
                                 ctx.class[n],
-                                Class::Tag { .. } | Class::EpPrefix(..) | Class::EpisodeWord
+                                Class::Tag { .. }
+                                    | Class::EpPrefix(..)
+                                    | Class::HalfTag(_)
+                                    | Class::HalfPrefix
+                                    | Class::EpisodeWord
                             )
                     });
                     // A range belongs to the episodes or the pack, whatever

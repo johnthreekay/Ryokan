@@ -762,6 +762,19 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[HorribleSubs] Durarara!! X2 - 36 [1080p].mkv",
         Rival(Structure, 20880),
     ),
+    // AniList calls the specials "Durarara!! Episode 12.5" as well.
+    (
+        "durarara",
+        6746,
+        "[Exiled-Destiny]_Durarara!!_Ep12.5_(11A71044).mkv",
+        Rival(NamesMore, 8408),
+    ),
+    (
+        "durarara",
+        8408,
+        "[Exiled-Destiny]_Durarara!!_Ep12.5_(11A71044).mkv",
+        Target,
+    ),
     (
         "hataraku-maou-sama",
         130592,

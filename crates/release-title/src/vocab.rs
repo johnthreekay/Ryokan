@@ -61,6 +61,8 @@ pub(super) enum Class {
     HalfTag(u32),
     /// `E05`, `EP05`, `EP1157`, `E01-E02`, `E001-E130`.
     EpPrefix(u32, u32),
+    /// `E07.5`, `Ep07.5`.
+    HalfPrefix,
     /// `OVA01`, `SP01`, `OAD1`.
     SpecialNum(u32),
     /// `TV-1` (Russian releases' season marker).
@@ -606,6 +608,10 @@ fn ep_prefix(lower: &str) -> Option<Class> {
         .or_else(|| lower.strip_prefix("epi"))
         .or_else(|| lower.strip_prefix("ep"))
         .or_else(|| lower.strip_prefix('e'))?;
+    if let Some((int, fraction)) = rest.split_once('.') {
+        digits(int)?;
+        return matches!(fraction.as_bytes(), [b'1'..=b'9']).then_some(Class::HalfPrefix);
+    }
     let mut nums = Vec::new();
     for part in rest.split(['-', 'e']) {
         let part = part.trim_start_matches('p');
@@ -859,6 +865,12 @@ mod tests {
         );
         assert_eq!(class_of("EP1157"), Class::EpPrefix(1157, 1157));
         assert_eq!(class_of("E001-E130"), Class::EpPrefix(1, 130));
+        assert_eq!(class_of("Ep12.5"), Class::HalfPrefix);
+        assert_eq!(class_of("E24.9"), Class::HalfPrefix);
+        // A clock time or a sound layout, and a range.
+        for word in ["E02.0", "E02.5.1", "E01-E02.5"] {
+            assert_eq!(class_of(word), Class::Plain, "{word}");
+        }
         assert_eq!(class_of("S01-S04"), Class::SeasonRange(1, 4));
         assert_eq!(class_of("S2"), Class::SeasonShort(2));
         assert_eq!(class_of("OVA01"), Class::SpecialNum(1));
