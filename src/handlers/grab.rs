@@ -1132,6 +1132,19 @@ pub async fn grab_confirm(
             ),
         ));
     }
+    // Last, so that a Confirm that failed leaves another app's torrent with
+    // that app. A grab recorded for one Ryokan does not list would be marked
+    // removed.
+    if !row.we_added_torrent
+        && let Err(e) = client.take_over(&row.info_hash).await
+    {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "The download client did not hand the torrent to Ryokan, so nothing was grabbed. Try Confirm again. ({e})"
+            ),
+        ));
+    }
 
     // Sibling auto-expand sees only the selected files, so a sibling
     // whose episodes were all unticked gets no library row. Commit before
@@ -2277,6 +2290,7 @@ mod tests {
         fail_wanted: std::sync::atomic::AtomicBool,
         fail_unwanted: std::sync::atomic::AtomicBool,
         fail_resume: std::sync::atomic::AtomicBool,
+        fail_take_over: std::sync::atomic::AtomicBool,
         calls: std::sync::Mutex<Vec<String>>,
         /// What `get_files` answers.
         files: std::sync::Mutex<Vec<DownloadFile>>,
@@ -2311,6 +2325,16 @@ mod tests {
             self.calls.lock().unwrap().push("resume".into());
             if self.fail_resume.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("qbit resume failed: 503".into());
+            }
+            Ok(())
+        }
+        async fn take_over(&self, _hash: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push("take over".into());
+            if self
+                .fail_take_over
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("rtorrent request failed: timed out".into());
             }
             Ok(())
         }
@@ -2437,6 +2461,53 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(grabbed_tags, 3);
+    }
+
+    /// The torrent was in the client before the picker opened, under another
+    /// app's label. Confirm takes it over once the rest has gone through, and
+    /// a torrent the preview added has nothing to take over.
+    #[tokio::test]
+    async fn confirm_takes_over_only_a_torrent_the_preview_did_not_add() {
+        for we_added in [false, true] {
+            let db = in_memory_pool().await;
+            seed_pack_preview(&db, "pid-held").await;
+            sqlx::query("UPDATE pending_grabs SET we_added_torrent = ?")
+                .bind(we_added)
+                .execute(&db)
+                .await
+                .unwrap();
+            let client = std::sync::Arc::new(FlakyClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            let confirm = || {
+                grab_confirm(
+                    State(state.clone()),
+                    Json(GrabConfirmForm {
+                        preview_id: "pid-held".into(),
+                        wanted_indices: vec![0, 1, 2],
+                        unblock: false,
+                    }),
+                )
+            };
+            if !we_added {
+                client
+                    .fail_take_over
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let (status, _) = confirm().await.expect_err("nothing is committed");
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert_eq!(commit_footprint(&db, "pid-held").await, (0, 0, true));
+                client
+                    .fail_take_over
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                client.calls.lock().unwrap().clear();
+            }
+            let _ = confirm().await.expect("confirm");
+            let mut expected = vec!["wanted=true [0, 1, 2]", "resume"];
+            if !we_added {
+                expected.push("take over");
+            }
+            assert_eq!(*client.calls.lock().unwrap(), expected);
+            assert_eq!(commit_footprint(&db, "pid-held").await, (1, 3, false));
+        }
     }
 
     /// RSS took the pack for this series (episode 1); a person then picks

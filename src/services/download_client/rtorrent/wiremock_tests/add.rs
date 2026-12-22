@@ -529,16 +529,39 @@ async fn narrowing_a_finished_part_of_a_stopped_pack_starts_it() {
     assert_eq!(calls(&server, "f.priority.set").await.len(), 1);
 }
 
-/// The picker shows a stopped torrent as it is.
+/// The picker only looks at a torrent rtorrent already holds, stopped or
+/// not: it can be another app's, and Cancel puts nothing back. The label is
+/// for the commit to set.
 #[tokio::test]
-async fn opening_the_picker_does_not_start_a_stopped_release() {
-    let (server, client) = holding(held_row(false, 90, 10)).await;
-    let outcome = client
+async fn opening_the_picker_leaves_a_held_torrent_as_it_is() {
+    for row in [held_row(false, 90, 10), held_row(true, 0, 100)] {
+        let (server, client) = holding(row).await;
+        let outcome = client
+            .add_torrent_paused(MAGNET, HASH_LC)
+            .await
+            .expect("add paused");
+        assert_eq!(outcome, AddOutcome::AlreadyPresent);
+        assert_eq!(methods(&server).await, ["d.multicall2"]);
+
+        client.take_over(HASH_LC).await.expect("take over");
+        let labels = calls(&server, "d.custom1.set").await;
+        assert_eq!(labels.len(), 1);
+        assert!(labels[0].contains(HASH_UC), "{}", labels[0]);
+        assert!(labels[0].contains("ryokan-test"), "{}", labels[0]);
+    }
+}
+
+/// Not knowing whether rtorrent holds it, the picker would skip the files of
+/// another app's torrent and delete it on Cancel.
+#[tokio::test]
+async fn the_picker_adds_nothing_when_it_cannot_tell_a_duplicate() {
+    let (server, client) = new_fixture().await;
+    install_xmlrpc(&server, "load.start_verbose", int_response(0)).await;
+    client
         .add_torrent_paused(MAGNET, HASH_LC)
         .await
-        .expect("add paused");
-    assert_eq!(outcome, AddOutcome::AlreadyPresent);
-    assert!(!methods(&server).await.iter().any(|m| m == "d.start"));
+        .unwrap_err();
+    assert!(calls(&server, "load.start_verbose").await.is_empty());
 }
 
 /// The picker's add on a link that takes longer to answer than rtorrent

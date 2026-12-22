@@ -264,6 +264,9 @@ impl RtorrentClient {
         } else {
             match self.find(info_hash).await {
                 Ok(held) => held,
+                // The picker skips the files of a torrent it added and
+                // deletes it on Cancel, so it has to know.
+                Err(e) if purpose == Purpose::Preview => return Err(e),
                 Err(e) => {
                     // Fall through: a duplicate add is harmless, and a
                     // lasting network or auth problem fails the load below
@@ -287,24 +290,20 @@ impl RtorrentClient {
     /// Adopt an existing torrent: stamp the label so list_scoped sees it, as
     /// Deluge and Transmission do. One that stopped short of its files is
     /// started, or the grab would wait on it for good.
+    ///
+    /// The picker only looks. Another app finds its downloads by their label
+    /// and would lose this one even when the person cancels, so the label
+    /// waits for the commit (`take_over`).
     async fn adopt(&self, info_hash: &str, held: &Held, purpose: Purpose) -> Result<(), String> {
-        let start = held.halted
-            && match purpose {
-                Purpose::Grab => !held.wanted_done,
-                Purpose::Narrow => true,
-                Purpose::Preview => false,
-            };
+        let start = match purpose {
+            Purpose::Grab => held.halted && !held.wanted_done,
+            Purpose::Narrow => held.halted,
+            Purpose::Preview => return Ok(()),
+        };
         if start {
             self.resume(info_hash).await?;
         }
-        let _ = self
-            .call_on_torrent(
-                "d.custom1.set",
-                info_hash,
-                &[XmlValue::String(self.label.clone())],
-            )
-            .await;
-        Ok(())
+        self.take_over(info_hash).await
     }
 
     /// Load a release the pre-check did not find, and see it listed.
@@ -600,6 +599,16 @@ impl DownloadClient for RtorrentClient {
             self.pause(&hash).await?;
         }
         Ok(outcome)
+    }
+
+    async fn take_over(&self, info_hash: &str) -> Result<(), String> {
+        self.call_on_torrent(
+            "d.custom1.set",
+            info_hash,
+            &[XmlValue::String(self.label.clone())],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn add_torrent_with_file_filter(

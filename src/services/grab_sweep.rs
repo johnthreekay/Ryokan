@@ -203,6 +203,19 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         );
         return;
     }
+    // As Confirm does, for a torrent the preview found in the client.
+    if !row.we_added_torrent
+        && let Err(e) = client.take_over(&row.info_hash).await
+    {
+        tracing::warn!(
+            target: "ryokan::services::grab_sweep",
+            preview_id = %row.preview_id,
+            info_hash = %row.info_hash,
+            error = %e,
+            "auto-commit could not take the torrent over; no grab is recorded for it"
+        );
+        return;
+    }
 
     // Library attribution for the files taken, as on the confirm path
     // (`selected_file_names` keeps the list in the client's order).
@@ -255,6 +268,7 @@ mod tests {
     struct RecordingClient {
         set_wanted_calls: Mutex<Vec<(String, Vec<usize>, bool)>>,
         resume_calls: Mutex<Vec<String>>,
+        take_over_calls: Mutex<Vec<String>>,
         delete_calls: Mutex<Vec<(String, bool)>>,
         set_wanted_fails: bool,
     }
@@ -286,6 +300,10 @@ mod tests {
         }
         async fn resume(&self, hash: &str) -> Result<(), String> {
             self.resume_calls.lock().unwrap().push(hash.to_string());
+            Ok(())
+        }
+        async fn take_over(&self, hash: &str) -> Result<(), String> {
+            self.take_over_calls.lock().unwrap().push(hash.to_string());
             Ok(())
         }
         async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
@@ -530,6 +548,48 @@ mod tests {
             client.resume_calls.lock().unwrap().clone(),
             vec!["hash-picked".to_string()]
         );
+    }
+
+    /// The walkaway takes over a torrent that was in the client before the
+    /// picker opened, as Confirm does, and not one whose selection was empty.
+    #[tokio::test]
+    async fn sweep_takes_over_a_torrent_the_preview_did_not_add() {
+        for (we_added, selection, taken) in [(false, "[0]", 1), (true, "[0]", 0), (false, "[]", 0)]
+        {
+            let db = in_memory_pool().await;
+            pending_grabs::create(
+                &db,
+                "held",
+                "hash-held",
+                "rtorrent",
+                None,
+                None,
+                "{}",
+                we_added,
+                None,
+            )
+            .await
+            .unwrap();
+            pending_grabs::set_file_list(&db, "held", "[{\"name\":\"a.mkv\",\"size\":1}]")
+                .await
+                .unwrap();
+            pending_grabs::set_wanted_indices(&db, "held", selection)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE pending_grabs SET heartbeat_at = ?")
+                .bind(now_unix() - HEARTBEAT_TTL_SECS - 5)
+                .execute(&db)
+                .await
+                .unwrap();
+            let client = Arc::new(RecordingClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            assert_eq!(sweep_once(&state).await.unwrap(), 1);
+            assert_eq!(
+                client.take_over_calls.lock().unwrap().len(),
+                taken,
+                "we_added={we_added} selection={selection}"
+            );
+        }
     }
 
     /// The release became a grab's download while the picker was open. The

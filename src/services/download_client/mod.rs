@@ -126,6 +126,17 @@ pub trait DownloadClient: Send + Sync {
         self.add_torrent(url, info_hash).await
     }
 
+    /// Put an item the client held before [`add_torrent_paused`](Self::add_torrent_paused)
+    /// where [`list_scoped`](Self::list_scoped) lists it. The picker calls it
+    /// when its grab is committed, never when it opens: the item can be
+    /// another app's.
+    ///
+    /// The default does nothing, for a client whose add has already moved the
+    /// item or refused it.
+    async fn take_over(&self, _info_hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Add a torrent and narrow it to some of its files. `pick` gets the
     /// file names and returns the indices to keep (`None` for all).
     /// Each impl waits for metadata itself and must be idempotent: a
