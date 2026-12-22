@@ -308,7 +308,7 @@ pub async fn import_subtitles(
                 suffix.push_str(tag);
             }
             let dest = dest_dir.join(format!("{dest_stem}{suffix}.{}", candidate.ext));
-            if dest.exists() {
+            if super::name_is_taken(&dest) {
                 report.skipped += 1;
                 continue;
             }
@@ -429,6 +429,28 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("a.srt"), dir.path().join("link.srt")).unwrap();
         let walked = walk_extras(dir.path(), &parse_extensions("srt"));
         assert_eq!(walked.len(), 1);
+    }
+
+    /// A subtitle's name can be a link to a drive that is offline, as the
+    /// episode's file can.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_subtitle_does_not_replace_a_link_whose_target_is_offline() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let video = src_dir.path().join("[Group] Show - 01 (1080p).mkv");
+        std::fs::write(&video, b"v").unwrap();
+        std::fs::write(src_dir.path().join("[Group] Show - 01 (1080p).ass"), b"s").unwrap();
+        let dest = dest_dir.path().join("Show - S01E01 - Title.mkv");
+        let link = dest_dir.path().join("Show - S01E01 - Title.ass");
+        std::os::unix::fs::symlink("/mnt/offline-drive/Show - 01.ass", &link).unwrap();
+        let candidates = walk_extras(src_dir.path(), &parse_extensions("ass"));
+        let span = media::parse_episode_span("[group] show - 01 (1080p).mkv");
+        for mode in ["hardlink", "copy", "move"] {
+            let report = import_subtitles(mode, &video, &dest, span, &candidates, 1).await;
+            assert_eq!((report.imported.len(), report.skipped), (0, 1), "{mode}");
+            assert!(link.is_symlink(), "{mode}");
+        }
     }
 
     #[tokio::test]

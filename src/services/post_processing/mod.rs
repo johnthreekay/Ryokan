@@ -966,6 +966,17 @@ pub(crate) fn files_share_inode(a: &Path, b: &Path) -> bool {
     a == b
 }
 
+/// Whether something has the name `path`, a link whose target is not there
+/// included: a library can hold links to a drive that is offline, and
+/// [`do_file_op`] would put the new file in the link's place. `exists`
+/// follows the link and calls such a name free. Only "not found" is free.
+pub(crate) fn name_is_taken(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The mode an import actually used, for its log line, given the error
 /// that made [`do_file_op_reporting`] copy instead of link. `EXDEV` is
 /// named in words (two filesystems or two Docker mounts); anything else,
@@ -1371,7 +1382,7 @@ async fn import_special_file(
             ext
         ));
     }
-    if dest.exists() {
+    if name_is_taken(&dest) {
         if files_share_inode(src, &dest) {
             taken.insert(dest);
             return Ok(SpecialOutcome::AlreadyThere);

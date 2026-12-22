@@ -593,7 +593,9 @@ pub fn project_group_among(
                     .join(&folder_name)
                     .join(dest_sub)
                     .join(&dest_name);
-                if dest.exists() && !post_processing::files_share_inode(&f.path, &dest) {
+                if post_processing::name_is_taken(&dest)
+                    && !post_processing::files_share_inode(&f.path, &dest)
+                {
                     status = FileStatus::AlreadyOnDisk;
                 }
             }
@@ -1003,6 +1005,44 @@ mod tests {
             status_of(done(dvd), Some(tag(remux, "grabbed"))).0,
             FileStatus::Downloading
         );
+    }
+
+    /// A link at the destination whose target is offline is a file the
+    /// import must not take the place of.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_offline_drive_counts_as_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = "[G] Show - 01 [1080p].mkv";
+        let season = tmp.path().join("Show/Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        std::os::unix::fs::symlink("/mnt/offline-drive/Show - 01.mkv", season.join(name)).unwrap();
+        let mut g = group(
+            vec![
+                file(name, Some(1)),
+                file("[G] Show - 02 [1080p].mkv", Some(2)),
+            ],
+            vec![entry(1, "Show", "Show")],
+            Some(0),
+        );
+        g.existing = Some(ExistingSeries {
+            id: 5,
+            anilist_id: 1,
+            title: "Show".into(),
+            title_romaji: "Show".into(),
+            title_english: "Show".into(),
+            title_native: String::new(),
+            folder_name: "Show".into(),
+            season_year: Some(2020),
+            tags: HashMap::new(),
+        });
+        let owned: HashSet<String> = ["Show".to_string()].into_iter().collect();
+        let mut c = ctx(&owned, &owned);
+        let root = tmp.path().to_string_lossy().into_owned();
+        c.media_root = &root;
+        let v = project_group(&g, &c);
+        assert_eq!(v.files[0].status, FileStatus::AlreadyOnDisk);
+        assert_eq!(v.files[1].status, FileStatus::Import);
     }
 
     #[test]

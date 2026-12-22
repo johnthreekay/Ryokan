@@ -605,7 +605,9 @@ pub async fn run_import(
                         continue;
                     }
                     let dest = specials_dir.join(&file.file_name);
-                    if dest.exists() && !post_processing::files_share_inode(&file.path, &dest) {
+                    if post_processing::name_is_taken(&dest)
+                        && !post_processing::files_share_inode(&file.path, &dest)
+                    {
                         gr.errors.push(format!(
                             "{}: a different file is already in the Specials folder, left alone",
                             file.rel_path
@@ -800,7 +802,7 @@ pub async fn run_import(
             // swap would unlink it outside the recycle bin). The same inode
             // is a re-import and passes to `do_file_op`'s no-op, and a file
             // the Replace retires is gone by the swap.
-            if dest.exists()
+            if post_processing::name_is_taken(&dest)
                 && !post_processing::files_share_inode(&file.path, &dest)
                 && !old_files
                     .iter()
@@ -2644,6 +2646,45 @@ mod tests {
             "{:?}",
             report.groups[0].errors
         );
+    }
+
+    /// A library link whose target is offline still has its name: neither a
+    /// special nor an episode is put in its place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_import_does_not_replace_a_link_whose_target_is_offline() {
+        for mode in [ImportMode::Hardlink, ImportMode::Copy, ImportMode::Move] {
+            let f = fixture("hardlink", false).await;
+            let sid = seed_series(&f.state.db, 100, "Show").await;
+            sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+                .bind(sid)
+                .execute(&f.state.db)
+                .await
+                .unwrap();
+            let special = "[G] Show - OVA 01 [BD 1080p].mkv";
+            let episode = "[G] Show - 01 [BD 1080p].mkv";
+            let links = [
+                f.media.join("Show/Specials").join(special),
+                f.media.join("Show/Season 01").join(episode),
+            ];
+            for link in &links {
+                fs::create_dir_all(link.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink("/mnt/offline-drive/video.mkv", link).unwrap();
+            }
+            let mut ova = candidate(&f.src, &format!("Show/{special}"), Some(1));
+            ova.special = true;
+            let first = candidate(&f.src, &format!("Show/{episode}"), Some(1));
+            let g = group(vec![ova, first], entry(100, "Show"));
+            let id = ready_session(&f.state, &f.src, mode, vec![g]);
+            let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+            assert_eq!(report.files_written, 0, "{mode:?}: {report:?}");
+            for link in &links {
+                assert!(link.is_symlink(), "{mode:?}: {}", link.display());
+            }
+            for name in [special, episode] {
+                assert!(f.src.join("Show").join(name).exists(), "{mode:?}: {name}");
+            }
+        }
     }
 
     #[tokio::test]

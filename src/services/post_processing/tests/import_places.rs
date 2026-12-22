@@ -1944,3 +1944,43 @@ async fn an_import_keeps_other_episodes_whose_names_read_as_its_own() {
     let on_disk = episodes_on_disk(&fx).await;
     assert_eq!(on_disk.len(), 8, "{on_disk:?}");
 }
+
+/// A library can keep its files as links to another drive. While that
+/// drive is offline the link still has the special's name, and a new
+/// special does not take its place.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_special_does_not_replace_a_link_whose_target_is_offline() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (i, mode) in ["hardlink", "copy", "move"].into_iter().enumerate() {
+        let file = "[Group] Show Title - OVA 01 (1080p).mkv";
+        let title = "[Group] Show Title - OVA 01 (1080p)";
+        let hash = format!("offlinespecial{i}");
+        let fx = seed_import_fixture(&hash, title, &[3], false, &[file]).await;
+        sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+            .bind(fx.series_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE config SET post_processing_mode = ? WHERE id = 1")
+            .bind(mode)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        write_sources(&fx, &[file]);
+        let specials = series_dir(&fx).join(post_processing::SPECIALS_FOLDER);
+        std::fs::create_dir_all(&specials).unwrap();
+        let link = specials.join("Show Title - S00E01.mkv");
+        let offline = std::path::Path::new("/mnt/offline-drive/Show Title - S00E01.mkv");
+        std::os::unix::fs::symlink(offline, &link).unwrap();
+
+        let deleted = run_recording_deletes(&fx, &hash, &[file]).await;
+
+        assert_eq!(std::fs::read_link(&link).unwrap(), offline, "{mode}");
+        assert_eq!(std::fs::read_dir(&specials).unwrap().count(), 1, "{mode}");
+        let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+        assert_eq!(state, "failed", "{mode}: {reason}");
+        assert_eq!(deleted, Vec::<String>::new(), "{mode}");
+        assert!(fx.source_dir.join(file).exists(), "{mode}");
+    }
+}
