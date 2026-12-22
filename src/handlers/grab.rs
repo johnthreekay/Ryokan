@@ -2360,6 +2360,8 @@ mod tests {
         files: std::sync::Mutex<Vec<DownloadFile>>,
         /// What `list_scoped` answers.
         listed: std::sync::Mutex<Vec<DownloadItem>>,
+        /// The add says that it was asked, and answers once let go.
+        add_waits: Option<[std::sync::Arc<tokio::sync::Notify>; 2]>,
     }
 
     #[async_trait]
@@ -2368,6 +2370,11 @@ mod tests {
             Ok("flaky".into())
         }
         async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+            if let Some([asked, go]) = &self.add_waits {
+                asked.notify_one();
+                go.notified().await;
+                self.calls.lock().unwrap().push("added".into());
+            }
             Ok(AddOutcome::Added)
         }
         async fn add_torrent_with_file_filter(
@@ -2406,6 +2413,7 @@ mod tests {
             Ok(())
         }
         async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+            self.calls.lock().unwrap().push("delete".into());
             Ok(())
         }
         async fn set_file_wanted(
@@ -2536,6 +2544,66 @@ mod tests {
                 no_file_list(&client, VALID_HASH, "metadata fetch timed out after 20s").await;
             assert_eq!(said.contains("queue is full"), queued, "{said}");
             assert_eq!(said.contains("tracker may be slow"), !queued, "{said}");
+        }
+    }
+
+    /// The page is closed while the client waits for the release's file
+    /// list. What follows that wait is done all the same, and once the
+    /// page has said that it is gone, the torrent goes too.
+    #[tokio::test]
+    async fn a_page_closed_during_the_add_does_not_cut_it_short() {
+        for says_so in [false, true] {
+            let db = in_memory_pool().await;
+            let [asked, go] = [(); 2].map(|()| std::sync::Arc::new(tokio::sync::Notify::new()));
+            let client = std::sync::Arc::new(FlakyClient {
+                add_waits: Some([asked.clone(), go.clone()]),
+                ..Default::default()
+            });
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            let request = tokio::spawn(grab_preview(
+                State(state.clone()),
+                Json(GrabPreviewForm {
+                    url: format!("magnet:?xt=urn:btih:{VALID_HASH}"),
+                    info_hash: VALID_HASH.into(),
+                    series_id: None,
+                    release_metadata: serde_json::json!({"title": PACK_TITLE}),
+                    indexer_id: None,
+                }),
+            ));
+            asked.notified().await;
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+            if says_so {
+                let _ = grab_cancel(
+                    State(state.clone()),
+                    Json(GrabCancelForm {
+                        preview_id: String::new(),
+                        info_hash: Some(VALID_HASH.into()),
+                    }),
+                )
+                .await
+                .expect("cancel");
+            }
+            go.notify_one();
+
+            let mut end = (Vec::new(), None);
+            for _ in 0..200 {
+                let row = pending_grabs::get_by_hash(&db, VALID_HASH).await.unwrap();
+                end = (
+                    client.calls.lock().unwrap().clone(),
+                    row.map(|row| row.we_added_torrent),
+                );
+                if end.1 == Some(true) || end.0.iter().any(|call| call == "delete") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let expected: (Vec<String>, Option<bool>) = if says_so {
+                (vec!["added".into(), "delete".into()], None)
+            } else {
+                (vec!["added".into()], Some(true))
+            };
+            assert_eq!(end, expected, "says_so={says_so}");
         }
     }
 
