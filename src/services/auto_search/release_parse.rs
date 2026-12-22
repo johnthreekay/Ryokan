@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex_lite::Regex;
 
 use crate::services::anilist::AnimeDetail;
-use crate::services::release_title;
+use crate::services::{media, release_title};
 
 use super::collect_aliases;
 
@@ -79,9 +79,16 @@ pub fn part_number_of_titles(titles: &[&str]) -> Option<i32> {
 /// when it can't be narrowed (keeping everything beats skipping the one
 /// file wanted).
 ///
-/// Tried in order: the part number ([`extract_part_number`]: files whose
-/// episodes hold it), then the target's own subtitle
-/// ([`extract_season_subtitle`]: "Stardust Crusaders" in a JoJo pack).
+/// Tried in order, the surest first:
+///
+/// 1. the files whose name writes the target's part after its own show
+///    (`Kizumonogatari II - Nekketsu-hen`, `Code Geass Movie 02`);
+/// 2. the target's own subtitle ([`extract_season_subtitle`]: "Stardust
+///    Crusaders" in a JoJo pack);
+/// 3. the part's number right after its own show (`Kizumonogatari 02`);
+/// 4. that number as a release title writes it, whatever the file names:
+///    smol's Kizumonogatari films are `Monogatari - S09E01` to `E03`.
+///
 /// Non-media files are ignored, and a selection past the target's episode
 /// count (`within_episode_slack`) is refused.
 ///
@@ -90,60 +97,386 @@ pub fn part_number_of_titles(titles: &[&str]) -> Option<i32> {
 /// the siblings instead, which doesn't depend on AniList listing every
 /// sibling.
 pub fn pick_wanted_file_indices(filenames: &[String], detail: &AnimeDetail) -> Option<Vec<usize>> {
-    if let Some(part) = extract_part_number(detail)
-        && let Some(ids) = pick_by_part_number(filenames, part, detail)
-    {
-        return Some(ids);
-    }
-    if let Some(subtitle) = extract_season_subtitle(detail)
-        && let Some(ids) = pick_by_subtitle_include(filenames, &subtitle, detail)
-    {
-        return Some(ids);
-    }
-    None
+    let part = PartInPack::read(filenames, detail);
+    part.as_ref()
+        .and_then(PartInPack::files_that_write_it)
+        .or_else(|| {
+            let subtitle = extract_season_subtitle(detail)?;
+            pick_by_subtitle_include(filenames, &subtitle, detail)
+        })
+        .or_else(|| part.as_ref()?.files_numbered_after_the_show())
+        .or_else(|| part.as_ref()?.files_with_the_number())
 }
 
-/// The files whose episode number is the target's part number.
-///
-/// Assumes one part is one episode number (smol's Kizumonogatari I/II/III
-/// as S09E01-E03); a part spread over several files picks wrong. `None`
-/// when nothing matches, everything matches, or the match set is past the
-/// target's episode count.
-fn pick_by_part_number(
-    filenames: &[String],
+/// The words a part's number follows. The first two count any series'
+/// parts. A film's number is no episode number: `InuYasha - 002` is not
+/// `InuYasha the Movie 2`.
+const PART_WORDS: [&str; 4] = ["part", "chapter", "movie", "film"];
+
+/// A part number in a name, and the text around it.
+struct PartMark {
+    before: String,
+    after: String,
+    /// It follows one of [`PART_WORDS`]. A bare numeral can be the show's
+    /// own (`Lupin III`).
+    worded: bool,
+}
+
+/// Every place `name` writes the number `part`.
+fn part_marks(name: &str, part: i32) -> Vec<PartMark> {
+    [&RE_PART_N, &RE_ROMAN_PART]
+        .into_iter()
+        .flat_map(|re| re.captures_iter(name))
+        .filter_map(|caps| caps.get(1))
+        .filter(|number| {
+            let number = number.as_str();
+            let value = number.parse().ok();
+            value.or_else(|| release_title::roman_value(number).map(|n| n as i32)) == Some(part)
+        })
+        .map(|number| {
+            let before = normalize_subtitle(&name[..number.start()]);
+            PartMark {
+                worded: ends_in_part_word(&before),
+                before,
+                after: normalize_subtitle(&name[number.end()..]),
+            }
+        })
+        .collect()
+}
+
+fn ends_in_part_word(name: &str) -> bool {
+    name.rsplit(' ')
+        .next()
+        .is_some_and(|word| PART_WORDS.contains(&word))
+}
+
+/// The show in the (normalized) text before a part's number: no `the
+/// Movie`, `Gekijouban` or `0079`.
+fn show_before_mark(before: &str) -> String {
+    let four_digits = |word: &str| word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit());
+    let mut words: Vec<&str> = before.split_whitespace().collect();
+    while words
+        .last()
+        .is_some_and(|word| PART_WORDS.contains(word) || *word == "the" || four_digits(word))
+    {
+        words.pop();
+    }
+    let lead = words
+        .iter()
+        .take_while(|word| matches!(**word, "gekijouban" | "gekijoban") || four_digits(word))
+        .count();
+    words[lead..].join(" ")
+}
+
+/// What a pack's video says of the target's part.
+struct PartFile {
+    idx: usize,
+    /// Its show, normalized ([`show_named_by_file`]).
+    show: String,
+    marks: Vec<PartMark>,
+    /// The part's number is its episode, or follows its show.
+    numbered: bool,
+    extra: bool,
+}
+
+/// How surely a mark is the target's part, the surest last.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PartMatch {
+    /// `Movie 8`: no show at all.
+    Nameless,
+    /// `Code Geass Movie 02 - Transgression`: the show's name cut short,
+    /// with words of the target's own title.
+    ShortShow,
+    /// `Crown Handler Chapter 1 - Busy Easy Money`: something more, not in
+    /// the target's title. Another language's name for it, or a special.
+    SaysMore,
+    /// `Crown Handler Chapter 1`.
+    Plain,
+    /// `Kizumonogatari II - Nekketsu-hen`.
+    InFull,
+}
+
+/// A target known by its part number, and a pack's videos read for it.
+struct PartInPack<'a> {
+    filenames: &'a [String],
+    detail: &'a AnimeDetail,
     part: i32,
-    detail: &AnimeDetail,
-) -> Option<Vec<usize>> {
-    // Only for entries of a few episodes (each part one film). A season
-    // titled with a numeral ("Mob Psycho 100 III") would otherwise narrow
-    // its own 12-episode batch to episode 3.
-    const MAX_EPISODES_FOR_PART_NARROWING: i32 = 3;
-    if detail.effective_episode_count() > MAX_EPISODES_FOR_PART_NARROWING {
-        return None;
+    /// The names of its show, and whether a bare number after one counts
+    /// its parts (a film's does not).
+    shows: Vec<(String, bool)>,
+    /// Its titles, normalized, with a space around each.
+    titles: String,
+    files: Vec<PartFile>,
+}
+
+impl<'a> PartInPack<'a> {
+    /// `None` when the number can pick no file of this pack.
+    fn read(filenames: &'a [String], detail: &'a AnimeDetail) -> Option<Self> {
+        // Only for entries of a few episodes (each part one film). A season
+        // titled with a numeral ("Mob Psycho 100 III") would otherwise narrow
+        // its own 12-episode batch to episode 3.
+        const MAX_EPISODES_FOR_PART_NARROWING: i32 = 3;
+        let part = extract_part_number(detail)?;
+        if detail.effective_episode_count() > MAX_EPISODES_FOR_PART_NARROWING {
+            return None;
+        }
+        let titles = [&detail.title_english, &detail.title_romaji];
+        let files = filenames
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| is_media_filename(name))
+            .map(|(idx, name)| PartFile::read(idx, name, part))
+            .collect();
+        let this = Self {
+            filenames,
+            detail,
+            part,
+            shows: shows_of_the_part(&titles, part),
+            titles: titles
+                .map(|title| format!(" {} ", normalize_subtitle(title)))
+                .concat(),
+            files,
+        };
+        // Every video writes it: the part's own pack, whose numbers are its
+        // episodes. More of the target's show than it has episodes: a
+        // season's numeral (`Mob Psycho 100 II - 01` to `13` beside its
+        // OVA), or the show's own (`Lupin III - Film 01` to `10`).
+        let mut videos = this.files.iter().filter(|file| !file.extra);
+        let of_the_show = this
+            .files
+            .iter()
+            .filter(|file| !file.extra && file.marks.iter().any(|mark| this.is_the_show(mark)))
+            .count();
+        (!videos.all(|file| !file.marks.is_empty())
+            && within_expected_episode_count(of_the_show, detail))
+        .then_some(this)
     }
 
-    let mut matches: Vec<usize> = Vec::new();
-    let mut media_count = 0usize;
-    for (idx, name) in filenames.iter().enumerate() {
-        if !is_media_filename(name) {
-            continue;
+    fn is_the_show(&self, mark: &PartMark) -> bool {
+        let show = show_before_mark(&mark.before);
+        self.shows.iter().any(|(name, _)| *name == show)
+    }
+
+    fn matched(&self, mark: &PartMark) -> Option<PartMatch> {
+        let show = show_before_mark(&mark.before);
+        let says_more = mark
+            .after
+            .split(' ')
+            .any(|word| word.len() >= 4 && !PART_WORDS.contains(&word));
+        // Its words, or a telling one of them, in the target's titles.
+        let in_full = says_more
+            && (self.titles.contains(&format!(" {} ", mark.after))
+                || mark.after.split(' ').any(|word| {
+                    word.len() >= 5
+                        && !PART_WORDS.contains(&word)
+                        && !show.split(' ').any(|named| named == word)
+                        && self.titles.contains(&format!(" {word} "))
+                }));
+        if show.is_empty() {
+            return (mark.worded && !says_more).then_some(PartMatch::Nameless);
         }
-        media_count += 1;
-        let base = name.rsplit('/').next().unwrap_or(name);
-        if release_title::parse(base)
-            .release_episodes()
-            .contains(&part)
-        {
-            matches.push(idx);
+        if self.is_the_show(mark) {
+            return match (in_full, says_more) {
+                (true, _) => Some(PartMatch::InFull),
+                (_, false) => Some(PartMatch::Plain),
+                // `Lupin III The Castle of Cagliostro` is another film.
+                _ => mark.worded.then_some(PartMatch::SaysMore),
+            };
+        }
+        let short = self
+            .shows
+            .iter()
+            .any(|(name, _)| name.starts_with(&format!("{show} ")));
+        (short && in_full).then_some(PartMatch::ShortShow)
+    }
+
+    /// The files that write the part in the show's name, the surest ones.
+    fn files_that_write_it(&self) -> Option<Vec<usize>> {
+        let matched: Vec<(usize, PartMatch)> = self
+            .files
+            .iter()
+            .filter_map(|file| {
+                let best = file
+                    .marks
+                    .iter()
+                    .filter_map(|mark| self.matched(mark))
+                    .max();
+                Some((file.idx, best?))
+            })
+            .collect();
+        let best = matched.iter().map(|(_, how)| *how).max()?;
+        self.picked(
+            matched
+                .iter()
+                .filter(|(_, how)| *how == best)
+                .map(|(idx, _)| *idx),
+        )
+    }
+
+    /// The files numbered right after the target's own show. Not another
+    /// show's (`Tsukimonogatari 02`), and not a season's, which counts
+    /// further than films do.
+    fn files_numbered_after_the_show(&self) -> Option<Vec<usize>> {
+        const MOST_PARTS: usize = 10;
+        let of_the_show: Vec<&PartFile> = self
+            .files
+            .iter()
+            .filter(|file| {
+                self.shows
+                    .iter()
+                    .any(|(name, counted)| *counted && *name == file.show)
+            })
+            .collect();
+        if of_the_show.iter().filter(|file| !file.extra).count() > MOST_PARTS {
+            return None;
+        }
+        self.picked(
+            of_the_show
+                .iter()
+                .filter(|file| file.numbered)
+                .map(|file| file.idx),
+        )
+    }
+
+    fn files_with_the_number(&self) -> Option<Vec<usize>> {
+        let ids = media_files_where(self.filenames, |name| {
+            release_title::parse(base_name(name))
+                .release_episodes()
+                .contains(&self.part)
+        });
+        picked(ids.clone(), self.filenames, self.detail)
+            .or_else(|| film_among_the_extras(&ids, self.filenames, self.detail))
+    }
+
+    fn picked(&self, ids: impl Iterator<Item = usize>) -> Option<Vec<usize>> {
+        picked(ids.collect(), self.filenames, self.detail)
+    }
+}
+
+impl PartFile {
+    fn read(idx: usize, path: &str, part: i32) -> Self {
+        let mut show = show_named_by_file(path);
+        // The import's reading of a file name, which takes the bare number
+        // in `Kizumonogatari 02 [BD]`, and the one a release title leaves to
+        // the series' name.
+        let numbered = release_title::parse(base_name(path)).ambiguous_number == Some(part)
+            || media::parse_file_path(path)
+                .is_some_and(|span| !span.special && span.episodes().contains(&part));
+        // `Crown Handler Chapter 1 [BD]`, whose number was read as the
+        // episode's.
+        if numbered && ends_in_part_word(&normalize_subtitle(&show)) {
+            show = format!("{show} {part}");
+        }
+        Self {
+            idx,
+            marks: part_marks(&show, part),
+            show: normalize_subtitle(&show),
+            numbered,
+            extra: is_extra(path),
         }
     }
-    if matches.is_empty() || matches.len() >= media_count {
+}
+
+/// The show each of the target's titles names before its part
+/// (`Kizumonogatari II: Nekketsu-hen`), and whether a bare number after it
+/// counts the parts. A title that writes no part gives its text before the
+/// last subtitle, unless the part is a bare numeral: `Lupin the 3rd` beside
+/// `Lupin III` is the show's name.
+fn shows_of_the_part(titles: &[&String; 2], part: i32) -> Vec<(String, bool)> {
+    let marks: Vec<Vec<PartMark>> = titles.iter().map(|t| part_marks(t, part)).collect();
+    let worded = marks.iter().flatten().any(|mark| mark.worded);
+    let mut shows = Vec::new();
+    for (title, marks) in titles.iter().zip(&marks) {
+        for mark in marks {
+            let of_a_film = mark.before.ends_with("movie") || mark.before.ends_with("film");
+            shows.push((show_before_mark(&mark.before), !of_a_film));
+        }
+        if marks.is_empty() && worded {
+            let last = split_subtitles(title)
+                .rsplit_once('|')
+                .map(|(rest, _)| rest.to_string());
+            let rest = normalize_subtitle(last.as_deref().unwrap_or(title));
+            shows.push((show_before_mark(&rest), false));
+        }
+    }
+    shows.retain(|(name, _)| !name.is_empty());
+    shows
+}
+
+/// The indices of the videos `belongs` takes.
+fn media_files_where(filenames: &[String], belongs: impl Fn(&str) -> bool) -> Vec<usize> {
+    filenames
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| is_media_filename(name) && belongs(name))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Whether a pack's file is a creditless opening, a preview or the like.
+fn is_extra(path: &str) -> bool {
+    media::path_names_extras(path) || release_title::parse(base_name(path)).extra
+}
+
+/// `matches` as a pick: `None` when they are none or all of the pack's
+/// videos, only extras, or past the target's episode count.
+fn picked(matches: Vec<usize>, filenames: &[String], detail: &AnimeDetail) -> Option<Vec<usize>> {
+    let videos = filenames
+        .iter()
+        .filter(|name| is_media_filename(name))
+        .count();
+    (matches.iter().any(|&i| !is_extra(&filenames[i]))
+        && matches.len() < videos
+        && within_expected_episode_count(matches.len(), detail))
+    .then_some(matches)
+}
+
+/// `matches` for a one-episode entry whose film the pack keeps in an extras
+/// folder (`Extras/Kara no Kyoukai - 08`): all of them are extras by their
+/// folder, and some not by name. Not when one video is left outside such
+/// folders: that is the film, and these its extras.
+fn film_among_the_extras(
+    matches: &[usize],
+    filenames: &[String],
+    detail: &AnimeDetail,
+) -> Option<Vec<usize>> {
+    let videos = media_files_where(filenames, |_| true);
+    let outside = videos.iter().filter(|&&i| !is_extra(&filenames[i])).count();
+    if detail.effective_episode_count() != 1
+        || outside == 1
+        || matches.len() == videos.len()
+        || matches.iter().any(|&i| !is_extra(&filenames[i]))
+    {
         return None;
     }
-    if !within_expected_episode_count(matches.len(), detail) {
-        return None;
+    let films: Vec<usize> = matches
+        .iter()
+        .copied()
+        .filter(|&i| !release_title::parse(base_name(&filenames[i])).extra)
+        .collect();
+    (!films.is_empty() && within_expected_episode_count(films.len(), detail)).then_some(films)
+}
+
+/// A file name that opens with its episode number (`S01E01-Jobless
+/// Reincarnation`, `02 - Present`): what follows is the episode's title.
+static RE_OPENS_WITH_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:\[[^\]]*\]\s*)*(?:s\d{1,2}[\s._-]*)?(?:e|ep|episode)?[\s._]*\d{1,4}(?:v\d)?(?:[^a-z0-9]|$)")
+        .unwrap()
+});
+
+/// What a pack's file says of its show: the name before its episode number,
+/// never the episode's own title, which can be the show's subtitle again
+/// (`S01E01-Jobless Reincarnation`).
+fn show_named_by_file(path: &str) -> String {
+    let base = base_name(path);
+    if RE_OPENS_WITH_NUMBER.is_match(base) {
+        return String::new();
     }
-    Some(matches)
+    release_title::parse(base).series_title.unwrap_or_default()
 }
 
 /// The part number of a one-film part past the first (`Kizumonogatari
@@ -156,6 +489,12 @@ pub fn film_part_number(detail: &AnimeDetail) -> Option<i32> {
     extract_part_number(detail).filter(|part| *part > 1)
 }
 
+/// The files named by the target's subtitle: in the show's name or a folder,
+/// or anywhere in the file name (`Monogatari - S09E02 - Kizumonogatari
+/// Nekketsu-hen`). There it can be one episode's title (`S01E01-Jobless
+/// Reincarnation`), so those files must be at least half the target's
+/// episodes. They go before a folder that holds fewer: only the extras'
+/// folder may name the show in full, with every episode beside it.
 fn pick_by_subtitle_include(
     filenames: &[String],
     subtitle: &str,
@@ -165,24 +504,33 @@ fn pick_by_subtitle_include(
     if needle.is_empty() {
         return None;
     }
-    let mut matches: Vec<usize> = Vec::new();
-    let mut media_count = 0usize;
-    for (idx, name) in filenames.iter().enumerate() {
-        if !is_media_filename(name) {
-            continue;
+    // `Crown Handler 1`: its number is not the start of a longer one, and a
+    // file's reading takes it off the show's name.
+    let ends_in_number = needle.ends_with(|c: char| c.is_ascii_digit());
+    let holds = |text: &str| {
+        let text = normalize_subtitle(text);
+        if ends_in_number {
+            format!("{text} ").contains(&format!("{needle} "))
+        } else {
+            text.contains(&needle)
         }
-        media_count += 1;
-        if normalize_subtitle(name).contains(&needle) {
-            matches.push(idx);
-        }
+    };
+    let own_name = |name: &str| holds(base_name(name));
+    let of_the_show = media_files_where(filenames, |name| {
+        let folders = name.rsplit_once(['/', '\\']).map_or("", |(dirs, _)| dirs);
+        holds(folders) || holds(&show_named_by_file(name)) || (ends_in_number && own_name(name))
+    });
+    let anywhere = media_files_where(filenames, holds);
+    let expected = usize::try_from(detail.effective_episode_count()).unwrap_or(0);
+    let episodes_of = |ids: &[usize]| ids.iter().filter(|&&i| !is_extra(&filenames[i])).count();
+    let covers = |ids: &[usize]| expected > 0 && episodes_of(ids) * 2 >= expected;
+    if covers(&anywhere) && !covers(&of_the_show) {
+        return picked(anywhere, filenames, detail);
     }
-    if matches.is_empty() || matches.len() >= media_count {
-        return None;
-    }
-    if !within_expected_episode_count(matches.len(), detail) {
-        return None;
-    }
-    Some(matches)
+    // `None` when it names no episode.
+    picked(of_the_show, filenames, detail).or_else(|| {
+        film_among_the_extras(&media_files_where(filenames, own_name), filenames, detail)
+    })
 }
 
 /// [`within_episode_slack`] against the target's effective episode count
@@ -222,13 +570,18 @@ pub fn extract_season_subtitle(detail: &AnimeDetail) -> Option<String> {
     None
 }
 
-pub(super) fn trailing_subtitle_of(title: &str) -> Option<String> {
+/// `title` with every subtitle delimiter written `|`.
+fn split_subtitles(title: &str) -> String {
     // A colon needs a space after it, so "Re:Zero" stays whole.
-    let normalized = title
+    title
         .replace(['–', '—'], "|")
         .replace(": ", "|")
         .replace('：', "|")
-        .replace(" - ", "|");
+        .replace(" - ", "|")
+}
+
+pub(super) fn trailing_subtitle_of(title: &str) -> Option<String> {
+    let normalized = split_subtitles(title);
     // The last segment: "A: B: C" gives "C".
     let last = normalized.rsplit('|').next()?.trim();
     if last.is_empty() || last.eq_ignore_ascii_case(title.trim()) {
@@ -618,6 +971,225 @@ mod tests {
         assert_eq!(pick_wanted_file_indices(&files, &d), None);
     }
 
+    fn kizu_part_two() -> AnimeDetail {
+        detail_with_titles(
+            "Kizumonogatari Part 2: Nekketsu",
+            "Kizumonogatari II: Nekketsu-hen",
+        )
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_part_is_picked_by_a_number_right_after_the_name() {
+        // nyaa.si 1696502 and the file names of 1141748: no dash before the
+        // film's number.
+        let nav1ko = strings(&[
+            "[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]/Kizumonogatari.2016.2017.1080p.BluRay.AV1.Opus.5.1-nav1ko.nfo",
+            "[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]/[nav1ko] Kizumonogatari 01 [BD 1080p AV1 10-bit OPUS] [96CA9272].mkv",
+            "[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]/[nav1ko] Kizumonogatari 02 [BD 1080p AV1 10-bit OPUS] [B452022D].mkv",
+            "[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]/[nav1ko] Kizumonogatari 03 [BD 1080p AV1 10-bit OPUS] [FC61030C].mkv",
+        ]);
+        assert_eq!(
+            pick_wanted_file_indices(&nav1ko, &kizu_part_two()),
+            Some(vec![2])
+        );
+        let kawaiika = strings(&[
+            "[Kawaiika-Raws] Kizumonogatari 01 [BDRip 1920x816 HEVC FLAC].mkv",
+            "[Kawaiika-Raws] Kizumonogatari 02 [BDRip 1920x816 HEVC FLAC].mkv",
+            "[Kawaiika-Raws] Kizumonogatari 03 [BDRip 1920x816 HEVC FLAC].mkv",
+        ]);
+        assert_eq!(
+            pick_wanted_file_indices(&kawaiika, &kizu_part_two()),
+            Some(vec![1])
+        );
+    }
+
+    #[test]
+    fn a_part_is_picked_by_the_numeral_its_file_writes() {
+        let films = strings(&[
+            "[Group] Kizumonogatari I - Tekketsu-hen v2 (1080).mkv",
+            "[Group] Kizumonogatari II - Nekketsu-hen v2 (1080).mkv",
+            "[Group] Kizumonogatari III - Reiketsu-hen v2 (1080).mkv",
+        ]);
+        assert_eq!(
+            pick_wanted_file_indices(&films, &kizu_part_two()),
+            Some(vec![1])
+        );
+        // An episode titled "Part 2" is not the film.
+        let mut detail = kizu_part_two();
+        detail.title_english = "Kizumonogatari Part 2".to_string();
+        detail.title_romaji = detail.title_english.clone();
+        let episodes = strings(&[
+            "[Group] Bakemonogatari - 09 - Nadeko Snake, Part 1.mkv",
+            "[Group] Bakemonogatari - 10 - Nadeko Snake, Part 2.mkv",
+            "[Group] Bakemonogatari - 11 - Tsubasa Cat, Part 1.mkv",
+        ]);
+        assert_eq!(pick_wanted_file_indices(&episodes, &detail), None);
+    }
+
+    #[test]
+    fn a_franchise_pack_gives_a_part_only_its_own_shows_file() {
+        let pack = strings(&[
+            "Bakemonogatari/[Group] Bakemonogatari 01.mkv",
+            "Bakemonogatari/[Group] Bakemonogatari 02.mkv",
+            "Nisemonogatari/[Group] Nisemonogatari - 02.mkv",
+            "Kizumonogatari/[Group] Kizumonogatari 01.mkv",
+            "Kizumonogatari/[Group] Kizumonogatari 02.mkv",
+        ]);
+        assert_eq!(
+            pick_wanted_file_indices(&pack, &kizu_part_two()),
+            Some(vec![4])
+        );
+        let by_numeral = strings(&[
+            "Nisemonogatari/[Group] Nisemonogatari 02.mkv",
+            "Nisemonogatari/[Group] Nisemonogatari - 02.mkv",
+            "Kizumonogatari/[Group] Kizumonogatari I - Tekketsu-hen.mkv",
+            "Kizumonogatari/[Group] Kizumonogatari II - Nekketsu-hen.mkv",
+        ]);
+        assert_eq!(
+            pick_wanted_file_indices(&by_numeral, &kizu_part_two()),
+            Some(vec![3])
+        );
+        // AnimeTosho 116084, another show's four episodes.
+        let another_show: Vec<String> = (1..=4)
+            .map(|n| format!("[Coalgirls]_Tsukimonogatari_{n:02}_(1920x1080_Blu-ray_FLAC).mkv"))
+            .collect();
+        assert_eq!(
+            pick_wanted_file_indices(&another_show, &kizu_part_two()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_part_of_two_episodes_is_not_narrowed_to_the_one_with_its_number() {
+        let mut detail = detail_with_titles("Show Title II", "Show Title II");
+        detail.format = "OVA".to_string();
+        detail.episodes = Some(2);
+        let own_pack = strings(&[
+            "[Group] Show Title II - 01.mkv",
+            "[Group] Show Title II - 02.mkv",
+            "[Group] Show Title II - NCOP.mkv",
+        ]);
+        assert_eq!(pick_wanted_file_indices(&own_pack, &detail), None);
+        let both_parts = strings(&[
+            "[Group] Show Title - 01.mkv",
+            "[Group] Show Title - 02.mkv",
+            "[Group] Show Title II - 01.mkv",
+            "[Group] Show Title II - 02.mkv",
+        ]);
+        assert_eq!(
+            pick_wanted_file_indices(&both_parts, &detail),
+            Some(vec![2, 3])
+        );
+    }
+
+    fn mushoku_tensei() -> AnimeDetail {
+        let mut detail = detail_with_titles(
+            "Mushoku Tensei: Jobless Reincarnation",
+            "Mushoku Tensei: Isekai Ittara Honki Dasu",
+        );
+        detail.format = "TV".to_string();
+        detail.episodes = Some(11);
+        detail
+    }
+
+    #[test]
+    fn an_episode_titled_like_the_show_does_not_narrow_its_season() {
+        // nyaa.si 1401946 and 1506095: the first episode's title is the
+        // English title's subtitle, and no folder holds it.
+        let part = "Mushoku Tensei S01 1080p Dual Audio BDRip 10 bits DD x265-EMBER";
+        let mut files = strings(&[
+            &format!("{part}/S01E01-Jobless Reincarnation [FB9C6DD2].mkv"),
+            &format!("{part}/S01E02-Teacher [126EC97F].mkv"),
+        ]);
+        files.extend((3..=11).map(|n| format!("{part}/S01E{n:02}.mkv")));
+        assert_eq!(pick_wanted_file_indices(&files, &mushoku_tensei()), None);
+
+        let season = "Mushoku Tensei S01+SP 1080p Dual Audio BDRip 10 bits DDP x265-EMBER/Mushoku Tensei S01P01";
+        let files = strings(&[
+            &format!("{season}/S01E01-Jobless Reincarnation V2 [911C3607].mkv"),
+            &format!("{season}/S01E02-Teacher V2 [8B00D1CB].mkv"),
+        ]);
+        assert_eq!(pick_wanted_file_indices(&files, &mushoku_tensei()), None);
+
+        // The same title after the show's name and the number.
+        let files: Vec<String> = ["Jobless Reincarnation", "Master", "A Friend"]
+            .iter()
+            .enumerate()
+            .map(|(i, title)| format!("Mushoku Tensei (2021) - S01E{:02}v2 - {title}.mkv", i + 1))
+            .collect();
+        assert_eq!(pick_wanted_file_indices(&files, &mushoku_tensei()), None);
+    }
+
+    #[test]
+    fn a_subtitle_in_a_folder_or_after_the_number_still_narrows() {
+        let mut detail = detail_with_titles(
+            "JoJo's Bizarre Adventure: Stardust Crusaders",
+            "JoJo no Kimyou na Bouken: Stardust Crusaders",
+        );
+        detail.episodes = Some(2);
+        // The folders of AnimeTosho 692721, S02's named as S01's is there.
+        let folders = strings(&[
+            "S01 - Phantom Blood & Battle Tendency/[Sergio00166]  Jojo's Bizarre Adventure  S01E01  (BD 1080p AV1 OPUS) [Dual Audio] [Multi Subs].mkv",
+            "S01 - Phantom Blood & Battle Tendency/[Sergio00166]  Jojo's Bizarre Adventure  S01E02  (BD 1080p AV1 OPUS) [Dual Audio] [Multi Subs].mkv",
+            "S02 - Stardust Crusaders/[Sergio00166]  Jojo's Bizarre Adventure  S02E01  (BD 1080p AV1 OPUS) [Dual Audio] [Multi Subs].mkv",
+            "S02 - Stardust Crusaders/[Sergio00166]  Jojo's Bizarre Adventure  S02E02  (BD 1080p AV1 OPUS) [Dual Audio] [Multi Subs].mkv",
+        ]);
+        assert_eq!(
+            pick_wanted_file_indices(&folders, &detail),
+            Some(vec![2, 3])
+        );
+        let after = strings(&[
+            "[Group] JoJo - S01E01 - Phantom Blood.mkv",
+            "[Group] JoJo - S02E01 - Stardust Crusaders - One.mkv",
+            "[Group] JoJo - S02E02 - Stardust Crusaders - Two.mkv",
+        ]);
+        assert_eq!(pick_wanted_file_indices(&after, &detail), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn an_extra_named_in_full_does_not_narrow_the_pack_to_itself() {
+        let files = strings(&[
+            "[Group] Mushoku Tensei - S01E01.mkv",
+            "[Group] Mushoku Tensei - S01E02.mkv",
+            "[Group] Mushoku Tensei - Jobless Reincarnation - NCOP.mkv",
+        ]);
+        assert_eq!(pick_wanted_file_indices(&files, &mushoku_tensei()), None);
+    }
+
+    #[test]
+    fn a_pack_whose_extras_folder_names_the_show_is_not_narrowed_to_it() {
+        // AnimeTosho 241821: the episodes hold the subtitle after their
+        // number, and no root folder has it.
+        const EXTRAS: &str =
+            "Shingu - Secret of the Stellar Wars  Extras (Re-Cap Ep 1-14  No Subs)";
+        let mut files = strings(&[
+            &format!("{EXTRAS}/Opening (no credits, no subs).mkv"),
+            &format!("{EXTRAS}/Preview (Eng audio,  no subs).mkv"),
+            &format!(
+                "{EXTRAS}/Shingu - Secret of the Stellar Wars  Ep 14.5  (Re-Cap Ep 1-14  No Subs).mkv"
+            ),
+        ]);
+        files.extend((1..=26).map(|n| {
+            format!(
+                "[Patjantess][V2] Gakuen Senki Muryou - {n:02} Shingu - Secret of the Stellar Wars.mkv"
+            )
+        }));
+        let mut detail =
+            detail_with_titles("Shingu: Secret of the Stellar Wars", "Gakuen Senki Muryou");
+        detail.format = "TV".to_string();
+        detail.episodes = Some(26);
+        assert_eq!(pick_wanted_file_indices(&files, &detail), None);
+        let in_a_root_folder: Vec<String> = files
+            .iter()
+            .map(|file| format!("[Patjantess] Gakuen Senki Muryou/{file}"))
+            .collect();
+        assert_eq!(pick_wanted_file_indices(&in_a_root_folder, &detail), None);
+    }
+
     #[test]
     fn has_selective_discriminator_true_for_part_number_title() {
         let d = detail_with_titles("Kizumonogatari II: Nekketsu-hen", "");
@@ -640,5 +1212,196 @@ mod tests {
     fn has_selective_discriminator_false_for_franchise_root() {
         let d = detail_with_titles("JoJo's Bizarre Adventure", "JoJo no Kimyou na Bouken");
         assert!(!has_selective_discriminator(&d));
+    }
+
+    #[test]
+    fn a_numeral_of_the_shows_own_name_is_no_part_number() {
+        // nyaa.si 1311835.
+        let files = strings(&[
+            "Lupin III - Film 01 The Secret of Mamo (1978) BD 720p.x264.Tri-Audio.Ita.Eng.Jap [Rady].mkv",
+            "Lupin III - Film 02 The Castle of Cagliostro (1979) BD 1080p.x265.Tri-Audio.Ita.Eng.Jap [Rady].mkv",
+            "Lupin III - Film 03 The Legend of Gold Babylon (1985) BD 1080p.x265.Tri-Audio.Ita.Eng.Jap [Rady].mkv",
+            "Lupin III - Film 04 Farewell to Nostradamus (1995) BD 1080p.x265.Tri-Audio.Ita.Eng.Jap [Rady].mkv",
+            "Lupin III - Film 05 Dead or Alive (1996) BD 1080p.x265.Tri-Audio.Ita.Eng.Jap [Rady].mkv",
+        ]);
+        let mamo = detail_with_titles("Lupin III: The Secret of Mamo", "Lupin III: Lupin vs Clone");
+        assert_eq!(pick_wanted_file_indices(&files, &mamo), Some(vec![0]));
+        let cagliostro = detail_with_titles(
+            "Lupin The 3rd: The Castle of Cagliostro",
+            "Lupin III: Cagliostro no Shiro",
+        );
+        assert_eq!(pick_wanted_file_indices(&files, &cagliostro), Some(vec![1]));
+        // As few films as one entry's files could be, and one not among them.
+        let alive = detail_with_titles("Lupin III: Dead or Alive", "Lupin III: Dead or Alive");
+        for few in [&files[..3], &files[..4]] {
+            assert_eq!(pick_wanted_file_indices(few, &mamo), Some(vec![0]));
+            assert_eq!(pick_wanted_file_indices(few, &alive), None);
+        }
+
+        // nyaa.si 1686965: the only file with the numeral is another film's.
+        let ghibli = strings(&[
+            "Laputa.Castle.in.the.Sky.1986.1080p.BDRip.Dual.Audio.x264-Rapta.mkv",
+            "Lupin.III.The.Castle.of.Cagliostro.1979.1080p.BDRip.Dual.Audio.x264-Rapta.mkv",
+            "My.Neighbor.Totoro.1988.1080p.BDRip.Dual.Audio.x264-Rapta.mkv",
+        ]);
+        assert_eq!(pick_wanted_file_indices(&ghibli, &mamo), None);
+        assert_eq!(
+            pick_wanted_file_indices(&ghibli, &cagliostro),
+            Some(vec![1])
+        );
+    }
+
+    #[test]
+    fn a_tv_episode_is_not_the_film_with_its_number() {
+        // nyaa.si 1838931.
+        let files = strings(&[
+            "PRINCESS PRINCIPAL TV & OVAS/Princess Principal  01.mkv",
+            "PRINCESS PRINCIPAL TV & OVAS/Princess Principal  02.mkv",
+            "PRINCESS PRINCIPAL TV & OVAS/Princess Principal  03.mkv",
+            "PRINCESS PRINCIPAL TV & OVAS/Princess Principal-Crown Handler 1-Busy Easy Money OVA.mkv",
+            "PRINCESS PRINCIPAL TV & OVAS/Princess Principal-Crown Handler 1.mkv",
+            "PRINCESS PRINCIPAL TV & OVAS/Princess Principal-Crown Handler 2-Revealing Reviews OVA.mkv",
+            "PRINCESS PRINCIPAL TV & OVAS/Princess Principal-Crown Handler 2.mkv",
+        ]);
+        let film = detail_with_titles(
+            "Princess Principal: ~Crown Handler~ 1",
+            "Princess Principal: Crown Handler - Chapter 1",
+        );
+        assert_eq!(pick_wanted_file_indices(&files, &film), Some(vec![3, 4]));
+
+        // nyaa.si 1006633.
+        let files = strings(&[
+            "InuYasha Movies [Dual Audio BD 720p]/(Hi10)_InuYasha_Movie_-_02_The_Castle_Beyond_the_Looking_Glass_(BD_720p)_(Raizel)_(3A78DA41).mkv",
+            "InuYasha Movies [Dual Audio BD 720p]/(Hi10)_InuYasha_Movie_-_03_Swords_of_an_Honorable_Ruler_(BD_720p)_(Raizel)_(C09731C8).mkv",
+            "InuYasha [Dual Audio DVD 480p]/(Hi10)_InuYasha_-_002_(DVD_480p)_(a-S)_(F15BD6AB).mkv",
+        ]);
+        let film = detail_with_titles(
+            "InuYasha the Movie 2: The Castle Beyond the Looking Glass",
+            "Inuyasha: Kagami no Naka no Mugenjo",
+        );
+        assert_eq!(pick_wanted_file_indices(&files, &film), Some(vec![0]));
+
+        // nyaa.si 1259676: the film's file has its subtitle and no number.
+        let files = strings(&[
+            "[bonkai77].Eden.of.the.East.Episode.01.[BD.1080p.Dual-Audio.x265.HEVC.10bit].mkv",
+            "[bonkai77].Eden.of.the.East.Episode.02.[BD.1080p.Dual-Audio.x265.HEVC.10bit].mkv",
+            "[bonkai77].Eden.of.the.East.Episode.03.[BD.1080p.Dual-Audio.x265.HEVC.10bit].mkv",
+            "[bonkai77].Eden.of.the.East.Paradise.Lost.[BD.1080p.Dual-Audio.x265.HEVC.10bit].mkv",
+            "[bonkai77].Eden.of.the.East.The.King.of.Eden.[BD.1080p.Dual-Audio.x265.HEVC.10bit].mkv",
+        ]);
+        let film = detail_with_titles(
+            "Eden of the East the Movie II: Paradise Lost",
+            "Higashi no Eden Movie II: Paradise Lost",
+        );
+        assert_eq!(pick_wanted_file_indices(&files, &film), Some(vec![3]));
+    }
+
+    #[test]
+    fn a_seasons_bare_numbers_are_not_the_parts() {
+        let season = |episodes: i32| -> Vec<String> {
+            (1..=episodes)
+                .map(|n| format!("[Group] Example Show {n:02} [BD 1080p].mkv"))
+                .collect()
+        };
+        let film = detail_with_titles("Example Show Part 2", "Example Show II");
+        assert_eq!(pick_wanted_file_indices(&season(12), &film), None);
+        assert_eq!(pick_wanted_file_indices(&season(3), &film), Some(vec![1]));
+    }
+
+    #[test]
+    fn a_film_goes_before_the_special_named_after_it() {
+        // nyaa.si 2181641.
+        let files = strings(&[
+            "Extras (Specials)/[Anime-AV1] Princess Principal Crown Handler Chapter 1 - Busy Easy Money (BD 1080p AV1 OPUS).mkv",
+            "Extras (Specials)/[Anime-AV1] Princess Principal Crown Handler Chapter 3 - Cost for Custom Cars (BD 1080p AV1 OPUS).mkv",
+            "[Anime-AV1] Princess Principal - Crown Handler Chapter 1 (BD 1080p AV1 OPUS)[Dual Audio].mkv",
+            "[Anime-AV1] Princess Principal - Crown Handler Chapter 3 (BD 1080p AV1 OPUS)[Dual Audio].mkv",
+        ]);
+        let pick = |english: &str, romaji: &str| {
+            pick_wanted_file_indices(&files, &detail_with_titles(english, romaji))
+        };
+        assert_eq!(
+            pick(
+                "Princess Principal: ~Crown Handler~ 1",
+                "Princess Principal: Crown Handler - Chapter 1"
+            ),
+            Some(vec![2])
+        );
+        assert_eq!(
+            pick("", "Princess Principal: Crown Handler - Chapter 3"),
+            Some(vec![3])
+        );
+        assert_eq!(
+            pick(
+                "",
+                "Princess Principal: Crown Handler - Chapter 1: BUSY EASY MONEY"
+            ),
+            Some(vec![0])
+        );
+    }
+
+    #[test]
+    fn another_shows_film_of_the_same_number_is_not_taken_with_the_targets() {
+        // nyaa.si 952816.
+        let files = strings(&[
+            "MSG 0079 - Movie 01 of 03 - Mobile Suit Gundam (1981 - 720p TRI Audio).mkv",
+            "MSG 0079 - Movie 02 of 03 - Soldiers of Sorrow (1981 - 720p TRI Audio).mkv",
+            "MS ZETA Gundam - Movie 01 of 03 - Heirs to the Stars (2005 - 720p).mkv",
+            "MS ZETA Gundam - Movie 02 of 03 - Lovers (2005 - 720p).mkv",
+        ]);
+        let film = detail_with_titles(
+            "Mobile Suit Gundam II: Soldiers of Sorrow",
+            "Kidou Senshi Gundam II: Ai Senshi-hen",
+        );
+        assert_eq!(pick_wanted_file_indices(&files, &film), Some(vec![1]));
+
+        // nyaa.si 1393600, which the title gate also takes for the Cosmos
+        // films.
+        let files = strings(&[
+            "[GST] Bishoujo Senshi Sailor Moon Eternal Movie 1 [1080p][Multi-Sub].mkv",
+            "[GST] Bishoujo Senshi Sailor Moon Eternal Movie 2 [1080p][Multi-Sub].mkv",
+        ]);
+        let eternal = detail_with_titles(
+            "Pretty Guardian Sailor Moon Eternal The Movie Part 2",
+            "Bishoujo Senshi Sailor Moon: Eternal - Kouhen",
+        );
+        assert_eq!(pick_wanted_file_indices(&files, &eternal), Some(vec![1]));
+        let cosmos = detail_with_titles(
+            "Pretty Guardian Sailor Moon Cosmos The Movie: Part 2",
+            "Bishoujo Senshi Sailor Moon: Cosmos - Kouhen",
+        );
+        assert_eq!(pick_wanted_file_indices(&files, &cosmos), None);
+    }
+
+    #[test]
+    fn a_film_kept_in_an_extras_folder_is_still_the_parts() {
+        // nyaa.si 1900397. Whole, the import files chapter 1 as chapter 8.
+        let files = strings(&[
+            "[Judas] Kara no Kyoukai - 01 - Fukan Fuukei.mkv",
+            "[Judas] Kara no Kyoukai - 02 - Satsujin Kousatsu (Zen).mkv",
+            "Extras/[Judas] Kara no Kyoukai - 08 - Satsujin Kousatsu (Go).mkv",
+        ]);
+        let film = detail_with_titles(
+            "the Garden of sinners Chapter 8: The Final Chapter",
+            "Kara no Kyoukai: Shuushou",
+        );
+        assert_eq!(pick_wanted_file_indices(&files, &film), Some(vec![2]));
+    }
+
+    #[test]
+    fn an_episode_title_that_ends_in_the_numeral_is_not_the_film() {
+        // nyaa.si 1344522, which does not hold the film.
+        let files = strings(&[
+            "Stage 02 - The White Knight Awakens.mkv",
+            "Turn 02 - Plan for Independent Japan.mkv",
+            "Turn 17 - The Taste of Humiliation.mkv",
+            "Turn 18 - Final Battle Tokyo II.mkv",
+        ]);
+        let film = detail_with_titles(
+            "Code Geass: Lelouch of the Rebellion II - Transgression",
+            "Code Geass: Hangyaku no Lelouch II - Handou",
+        );
+        let picked = pick_wanted_file_indices(&files, &film).unwrap_or_default();
+        assert!(!picked.contains(&3), "{picked:?}");
     }
 }
