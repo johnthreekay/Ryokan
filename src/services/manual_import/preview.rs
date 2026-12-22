@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{CandidateFile, ExistingSeries, ImportSession, SeriesGroup};
+use super::{CandidateFile, ExistingSeries, ExistingTag, ImportSession, SeriesGroup};
 use crate::services::library_link::pick_title;
 use crate::services::recycle::human_bytes;
 use crate::services::{media, naming, post_processing, source};
@@ -427,42 +427,52 @@ pub fn episode_losers(groups: &[SeriesGroup]) -> Vec<HashSet<usize>> {
 }
 
 /// What the library's tags say about importing one numbered file, with the
-/// quality it holds for that episode (empty when it holds none).
+/// quality it holds for the file's episodes (empty when it holds none).
+///
+/// Every episode the file holds is asked about: a Replace retires the
+/// library's file of each, so the new one has to beat them all.
 fn episode_status(f: &CandidateFile, existing: Option<&ExistingSeries>) -> (FileStatus, String) {
-    let first = f.episode.unwrap_or_default();
-    let tags = existing.map(|e| &e.tags);
-    // A pin on any episode the file holds pins it.
-    let pinned = tags.is_some_and(|tags| {
-        f.episodes()
-            .any(|n| tags.get(&n).is_some_and(|t| t.manual_override))
-    });
-    let tag = tags.and_then(|tags| tags.get(&first));
-    let status = match tag {
-        _ if pinned => FileStatus::Pinned,
-        None => FileStatus::Import,
-        Some(t) if t.state == "grabbed" => FileStatus::Downloading,
-        // A failed / cleared tag holds no file; import as new.
-        Some(t) if t.state != "completed" => FileStatus::Import,
-        Some(t) => {
-            let incoming = source::classify_release_sync(&f.file_name, None);
-            // Quality, or the same quality in a newer revision. No group
-            // rule: the user reviews the preview.
-            if source::is_valid_upgrade(&t.classification, &incoming)
+    let tags: Vec<&ExistingTag> = existing
+        .map(|e| f.episodes().filter_map(|n| e.tags.get(&n)).collect())
+        .unwrap_or_default();
+    // A failed or cleared tag holds no file.
+    let on_disk: Vec<&ExistingTag> = tags
+        .iter()
+        .copied()
+        .filter(|t| t.state == "completed")
+        .collect();
+    let status = if tags.iter().any(|t| t.manual_override) {
+        FileStatus::Pinned
+    } else if tags.iter().any(|t| t.state == "grabbed") {
+        FileStatus::Downloading
+    } else if on_disk.is_empty() {
+        FileStatus::Import
+    } else {
+        let incoming = source::classify_release_sync(&f.file_name, None);
+        // Quality, or the same quality in a newer revision. No group rule:
+        // the user reviews the preview.
+        let beats = |t: &ExistingTag| {
+            source::is_valid_upgrade(&t.classification, &incoming)
                 || source::upgrade_policy::is_revision_upgrade(
                     &t.classification,
                     &t.release_title,
                     &incoming,
                     &f.file_name,
                 )
-            {
-                FileStatus::WouldReplace
-            } else {
-                FileStatus::AlreadyPresent
-            }
+        };
+        if on_disk.iter().all(|t| beats(t)) {
+            FileStatus::WouldReplace
+        } else {
+            FileStatus::AlreadyPresent
         }
     };
-    let held = tag.map(|t| t.quality_label.clone()).unwrap_or_default();
-    (status, held)
+    let mut held: Vec<&str> = Vec::new();
+    for t in if on_disk.is_empty() { &tags } else { &on_disk } {
+        if !held.contains(&t.quality_label.as_str()) {
+            held.push(&t.quality_label);
+        }
+    }
+    (status, held.join(", "))
 }
 
 /// Whether importing `f` as an episode would replace the library's file.
@@ -690,9 +700,7 @@ pub fn summarize(session: &ImportSession, views: &[GroupView]) -> SessionSummary
 mod tests {
     use super::*;
     use crate::services::anilist::AnimeEntry;
-    use crate::services::manual_import::{
-        CandidateFile, ExistingSeries, ExistingTag, parse::TitleSource,
-    };
+    use crate::services::manual_import::{CandidateFile, ExistingSeries, parse::TitleSource};
     use crate::services::source::{ClassificationResult, Resolution, Source};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -863,6 +871,73 @@ mod tests {
         let (name, collided) = unique_folder_name("Show", &ctx(&owned, &disk));
         assert_eq!(name, "Show");
         assert!(!collided);
+    }
+
+    /// A Replace takes the library's file of every episode the new file
+    /// holds, so each of them is judged.
+    #[test]
+    fn a_file_of_two_episodes_is_judged_against_both() {
+        let tag = |release: &str, state: &str| {
+            let classification = source::classify_release_sync(release, None);
+            ExistingTag {
+                quality_label: classification.label(),
+                release_title: release.into(),
+                state: state.into(),
+                manual_override: false,
+                classification,
+            }
+        };
+        let dvd = "[Group] Bleach - 014 [DVD 480p].mkv";
+        let remux = "[Group] Bleach - 015 [BD 1080p Remux].mkv";
+        let status_of = |first: Option<ExistingTag>, second: Option<ExistingTag>| {
+            let mut f = file("[Group] Bleach - 014-015 [WEB 720p].mkv", Some(14));
+            f.episode_count = 2;
+            let mut g = group(vec![f], vec![entry(1, "Show", "Show")], Some(0));
+            g.existing = Some(ExistingSeries {
+                id: 5,
+                anilist_id: 1,
+                title: "Show".into(),
+                title_romaji: "Show".into(),
+                title_english: "Show".into(),
+                title_native: String::new(),
+                folder_name: "Show".into(),
+                season_year: Some(2004),
+                tags: [(14, first), (15, second)]
+                    .into_iter()
+                    .filter_map(|(n, t)| Some((n, t?)))
+                    .collect(),
+            });
+            let (owned, disk) = (HashSet::new(), HashSet::new());
+            let v = project_group(&g, &ctx(&owned, &disk)).files.remove(0);
+            (v.status, v.existing_quality)
+        };
+        let done = |release: &str| Some(tag(release, "completed"));
+
+        let (status, have) = status_of(done(dvd), done(remux));
+        assert_eq!(status, FileStatus::AlreadyPresent);
+        assert_eq!(have, "DVD-480p, BD-1080p Remux");
+        assert_eq!(
+            status_of(done(remux), done(dvd)).0,
+            FileStatus::AlreadyPresent
+        );
+        assert_eq!(
+            status_of(done(dvd), done(dvd)),
+            (FileStatus::WouldReplace, "DVD-480p".to_string())
+        );
+        // An episode with no file asks for nothing.
+        assert_eq!(status_of(done(dvd), None).0, FileStatus::WouldReplace);
+        assert_eq!(status_of(None, done(dvd)).0, FileStatus::WouldReplace);
+        assert_eq!(status_of(None, done(remux)).0, FileStatus::AlreadyPresent);
+        assert_eq!(
+            status_of(done(dvd), Some(tag(remux, "failed"))),
+            (FileStatus::WouldReplace, "DVD-480p".to_string())
+        );
+        assert_eq!(status_of(None, None).0, FileStatus::Import);
+        // A download on its way for either one is waited for.
+        assert_eq!(
+            status_of(done(dvd), Some(tag(remux, "grabbed"))).0,
+            FileStatus::Downloading
+        );
     }
 
     #[test]

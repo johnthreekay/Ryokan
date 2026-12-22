@@ -49,7 +49,7 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | Action | Meaning |
 |---|---|
 | Import | You don't have this episode. |
-| Replace | You have it at a lower quality. The import replaces your file. |
+| Replace | You have it at a lower quality. The import replaces your file. A file that holds several episodes has to be better than what you have of each. |
 | Already have | You have it at the same or better quality. Nothing happens. |
 | Downloading | A download for this episode is in progress. |
 | Pinned | Your existing file has a manual quality override and is never replaced. |

@@ -723,6 +723,29 @@ pub async fn run_import(
                     done_files += 1;
                     continue;
                 }
+                // The review judged this file against the qualities on
+                // record. One the library has no quality for yet was not
+                // among them.
+                let judged = |n: i32| {
+                    group
+                        .existing
+                        .as_ref()
+                        .and_then(|e| e.tags.get(&n))
+                        .is_some_and(|t| t.state == "completed")
+                };
+                if let Some(unjudged) = old
+                    .iter()
+                    .find(|f| !(f.episode_number..=f.episode_last).all(judged))
+                {
+                    gr.errors.push(format!(
+                        "{}: the library's file for {} has no quality on record yet, left alone",
+                        file.rel_path,
+                        unjudged.span().label()
+                    ));
+                    report.files_failed += 1;
+                    done_files += 1;
+                    continue;
+                }
                 old_files = old
                     .into_iter()
                     .map(|f| series_root.join(f.filename))
@@ -2450,6 +2473,86 @@ mod tests {
         assert!(
             !f.media.join("Show/Season 01").exists(),
             "the stranger's folder is untouched"
+        );
+    }
+
+    /// Bleach with episodes 14 and 15 as a file each, and a file holding
+    /// both to import. `tagged` are the releases on record.
+    async fn import_a_double_over(
+        tagged: &[(i32, &str)],
+        on_disk: [&str; 2],
+    ) -> (Fixture, ImportReport, Vec<bool>) {
+        let f = fixture("hardlink", true).await;
+        let sid = seed_series(&f.state.db, 269, "Bleach").await;
+        let season = f.media.join("Bleach/Season 01");
+        for name in on_disk {
+            touch(&season.join(name));
+        }
+        for (ep, release) in tagged {
+            let class = source::classify_release_sync(release, None);
+            episode_tags::record_grab(&f.state.db, sid, *ep, &class, release, "", 1, false)
+                .await
+                .unwrap();
+            episode_tags::mark_completed(&f.state.db, sid, &[*ep])
+                .await
+                .unwrap();
+        }
+        let mut file = candidate(
+            &f.src,
+            "Bleach/[Group] Bleach - 014-015 [WEB 720p].mkv",
+            Some(14),
+        );
+        file.episode_count = 2;
+        let mut g = group(vec![file], entry(269, "Bleach"));
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        let kept = on_disk.map(|name| season.join(name).exists()).to_vec();
+        (f, report, kept)
+    }
+
+    const BLEACH_14_DVD: &str = "[Group] Bleach - 014 [DVD 480p].mkv";
+    const BLEACH_15_DVD: &str = "[Group] Bleach - 015 [DVD 480p].mkv";
+    const BLEACH_15_REMUX: &str = "[Group] Bleach - 015 [BD 1080p Remux].mkv";
+
+    /// The file of two beats the first episode's DVD and not the second's
+    /// Remux, so neither goes.
+    #[tokio::test]
+    async fn a_double_does_not_replace_a_better_second_episode() {
+        let (_f, report, kept) = import_a_double_over(
+            &[(14, BLEACH_14_DVD), (15, BLEACH_15_REMUX)],
+            [BLEACH_14_DVD, BLEACH_15_REMUX],
+        )
+        .await;
+        assert_eq!(kept, vec![true, true], "{report:?}");
+        assert_eq!(
+            (report.files_replaced, report.files_written),
+            (0, 0),
+            "{report:?}"
+        );
+
+        let (_f, report, kept) = import_a_double_over(
+            &[(14, BLEACH_14_DVD), (15, BLEACH_15_DVD)],
+            [BLEACH_14_DVD, BLEACH_15_DVD],
+        )
+        .await;
+        assert_eq!(kept, vec![false, false], "{report:?}");
+        assert_eq!(report.files_replaced, 1, "{report:?}");
+    }
+
+    /// The second episode's file is in the library with nothing on record
+    /// for it (put there by hand since the last scan), so nobody compared
+    /// it with the new one.
+    #[tokio::test]
+    async fn a_double_does_not_replace_a_file_with_no_quality_on_record() {
+        let (_f, report, kept) =
+            import_a_double_over(&[(14, BLEACH_14_DVD)], [BLEACH_14_DVD, BLEACH_15_REMUX]).await;
+        assert_eq!(kept, vec![true, true], "{report:?}");
+        assert_eq!(report.files_failed, 1, "{report:?}");
+        assert!(
+            report.groups[0].errors[0].contains("no quality on record"),
+            "{:?}",
+            report.groups[0].errors
         );
     }
 
