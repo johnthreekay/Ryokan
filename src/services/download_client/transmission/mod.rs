@@ -28,7 +28,8 @@
 //! - Before metadata, `files` is empty, the trait's "not ready".
 //! - Labels, file selection and seed limits are saved minutes after they
 //!   are set (352 s measured on 4.1.5) or at a clean stop. A daemon
-//!   killed before that comes back with the bare torrent; see `reclaim`.
+//!   killed before that comes back with the bare torrent; see
+//!   `why_unlisted`.
 //! - A paused magnet never fetches its file list: a stopped torrent
 //!   opens no peer connections. Both adds that wait for the list (the
 //!   picker's and the narrowing one) add running.
@@ -45,6 +46,7 @@ use tokio::sync::RwLock;
 
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+    Unlisted,
 };
 use crate::services::torrent_file::{self, FetchedRelease, LinkError};
 
@@ -664,11 +666,11 @@ impl DownloadClient for TransmissionClient {
         self.fetch_torrents(None).await
     }
 
-    /// The label is put back only on a torrent with none at all, by a
+    /// A label counts as lost only on a torrent with none at all, in a
     /// daemon that started after the grab. A label set by another app or
     /// by hand stands, and so does one cleared by hand on a daemon that
     /// has been up since.
-    async fn reclaim(&self, info_hash: &str, grab_age_secs: i64) -> Result<bool, String> {
+    async fn why_unlisted(&self, info_hash: &str, grab_age_secs: i64) -> Result<Unlisted, String> {
         super::check_info_hash(info_hash)?;
         let hash_lc = info_hash.to_ascii_lowercase();
         let args = self
@@ -680,25 +682,38 @@ impl DownloadClient for TransmissionClient {
         let held: Vec<TxRawTorrent> =
             serde_json::from_value(args.get("torrents").cloned().unwrap_or_else(|| json!([])))
                 .map_err(|e| format!("Transmission torrent-get parse failed: {e}"))?;
-        if !held
+        let Some(torrent) = held
             .iter()
-            .any(|t| t.hash_string.eq_ignore_ascii_case(&hash_lc) && t.labels.is_empty())
-        {
-            return Ok(false);
+            .find(|t| t.hash_string.eq_ignore_ascii_case(&hash_lc))
+        else {
+            return Ok(Unlisted::NotOurs);
+        };
+        if torrent.labels.contains(&self.label) {
+            return Ok(Unlisted::Listed);
+        }
+        if !torrent.labels.is_empty() {
+            return Ok(Unlisted::NotOurs);
         }
         let stats = self.send("session-stats", json!({})).await?;
         let up_for = stats
             .pointer("/current-stats/secondsActive")
             .and_then(|v| v.as_i64());
-        if up_for.is_none_or(|secs| secs >= grab_age_secs) {
-            return Ok(false);
-        }
+        Ok(if up_for.is_some_and(|secs| secs < grab_age_secs) {
+            Unlisted::LostLabel
+        } else {
+            Unlisted::NotOurs
+        })
+    }
+
+    async fn label_again(&self, info_hash: &str) -> Result<(), String> {
+        super::check_info_hash(info_hash)?;
+        let hash_lc = info_hash.to_ascii_lowercase();
         self.send(
             "torrent-set",
             json!({"ids": [hash_lc], "labels": [self.label]}),
         )
         .await?;
-        Ok(true)
+        Ok(())
     }
 
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {

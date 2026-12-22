@@ -13,7 +13,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::fixture::{TEST_SESSION_ID, install_session_handshake};
 use crate::services::download_client::transmission::TransmissionClient;
-use crate::services::download_client::{AddOutcome, DownloadClient};
+use crate::services::download_client::{AddOutcome, DownloadClient, Unlisted};
 
 const URL: &str = "magnet:?xt=urn:btih:4cb540c1e333616f203a899488b8ab6b3cc0d512";
 const NAME: &str = "[SubsPlease] Sousou no Frieren S2 - 10 (480p) [E441F1A4].mkv";
@@ -253,12 +253,15 @@ async fn a_label_lost_when_the_daemon_was_killed_is_put_back() {
     }
     assert_eq!(listed(&client).await, Vec::<String>::new());
 
-    assert_eq!(client.reclaim(HASH, 75).await, Ok(true));
+    assert_eq!(client.why_unlisted(HASH, 75).await, Ok(Unlisted::LostLabel));
+    client.label_again(HASH).await.expect("label");
     assert_eq!(listed(&client).await, [HASH]);
+    // For the other of the two that ask, whose list is older.
+    assert_eq!(client.why_unlisted(HASH, 76).await, Ok(Unlisted::Listed));
 }
 
 #[tokio::test]
-async fn a_torrent_someone_else_has_claimed_is_left_alone() {
+async fn a_torrent_someone_else_has_claimed_is_not_ours() {
     for (added, labels, up_for_secs) in [
         // Another app's label, or the person's.
         (true, vec!["movies".to_string()], 20),
@@ -276,12 +279,9 @@ async fn a_torrent_someone_else_has_claimed_is_left_alone() {
         }
 
         assert_eq!(
-            client.reclaim(HASH, 75).await,
-            Ok(false),
+            client.why_unlisted(HASH, 75).await,
+            Ok(Unlisted::NotOurs),
             "{added} {labels:?} {up_for_secs}"
         );
-        let held = held.lock().unwrap();
-        assert_eq!(held.labels, labels);
-        assert!(held.calls_to("torrent-set").is_empty());
     }
 }

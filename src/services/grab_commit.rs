@@ -220,6 +220,11 @@ pub async fn commit_grab_and_expand(
         }
     };
 
+    // A joined pick skips nothing, but adds to what a narrowed grab keeps.
+    if joined || filenames.iter().any(|name| name.is_empty()) {
+        let _ = grabbed_torrents::mark_files_picked(&state.db, grab_id, joined).await;
+    }
+
     // The grab's own episodes read as downloading from here on, so the Wanted
     // page stops listing them. Auto-expand only fills what the grab didn't
     // claim, so nothing is written twice.
@@ -1453,6 +1458,67 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(tagged_elsewhere, 0);
+    }
+
+    /// Which files were ticked is only in the client, so the grab says that
+    /// there was a choice. A pick that joins a grab under way skips
+    /// nothing: only where that one was narrowed is there one.
+    #[tokio::test]
+    async fn commit_says_whether_a_person_chose_among_the_files() {
+        // A commit starts auto-expand, which asks the metadata providers.
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        const TITLE: &str = "[G] Show 01-02 [1080p]";
+        let one = ["", "[G] Show - 02.mkv"];
+        let both = ["[G] Show - 01.mkv", "[G] Show - 02.mkv"];
+        // (files, what the grab it joins says of its narrowing, chosen)
+        for (files, joins, chosen) in [
+            (one, None, true),
+            (both, None, false),
+            (one, Some(0), false),
+            (both, Some(2), true),
+        ] {
+            let db = in_memory_pool().await;
+            let series_id = seed_series(&db, 300, "Show").await;
+            let state = build_test_app_state(db.clone(), None);
+            let row = pending_grab_for(Some(series_id), "chosen-hash");
+            if let Some(narrowing) = joins {
+                grabbed_torrents::record_grab(&db, "chosen-hash", TITLE, series_id, &[1], true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                sqlx::query("UPDATE grabbed_torrents SET narrowing_owed = ?")
+                    .bind(narrowing)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            let files = files.map(String::from).to_vec();
+            let id = commit_grab_and_expand(&state, &row, files, TITLE, true)
+                .await
+                .expect("commit");
+            assert_eq!(
+                grabbed_torrents::files_were_picked(&db, id).await.unwrap(),
+                chosen,
+                "{joins:?} {chosen}"
+            );
+
+            // Grabbed afresh after its import, it starts with no choice.
+            sqlx::query("UPDATE grabbed_torrents SET state = 'imported'")
+                .execute(&db)
+                .await
+                .unwrap();
+            grabbed_torrents::record_grab(&db, "chosen-hash", TITLE, series_id, &[1], true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!grabbed_torrents::files_were_picked(&db, id).await.unwrap());
+        }
     }
 
     #[tokio::test]

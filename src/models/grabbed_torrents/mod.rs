@@ -111,6 +111,7 @@ pub async fn record_grab(
              automatic = 0,
              routed_files_only = 0,
              narrowing_owed = 0,
+             files_picked = 0,
              grabbed_at = CURRENT_TIMESTAMP,
              verified_at = CASE WHEN verification = 'whitelisted' AND series_id = ?1
                                 THEN verified_at END,
@@ -1313,6 +1314,36 @@ pub async fn owe_what_the_client_lost(db: &SqlitePool, grab_id: i64) -> Result<(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Record that a person chose among the grab's files in the picker. The
+/// choice itself is only in the client. `joined`: the pick added files to a
+/// grab under way and skipped none, so there is a choice to lose only when
+/// that grab's download was narrowed.
+pub async fn mark_files_picked(
+    db: &SqlitePool,
+    grab_id: i64,
+    joined: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE grabbed_torrents SET files_picked = 1 \
+         WHERE id = ?1 AND (?2 = 0 OR narrowing_owed != 0)",
+    )
+    .bind(grab_id)
+    .bind(i64::from(joined))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Whether a person chose among the grab's files ([`mark_files_picked`]).
+pub async fn files_were_picked(db: &SqlitePool, grab_id: i64) -> Result<bool, sqlx::Error> {
+    let picked: Option<i64> =
+        sqlx::query_scalar("SELECT files_picked FROM grabbed_torrents WHERE id = ?")
+            .bind(grab_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(picked.is_some_and(|v| v != 0))
 }
 
 /// A pending grab still to be narrowed. A misgrab held for the person to

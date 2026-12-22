@@ -121,6 +121,21 @@ pub(crate) fn check_release_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Why a grab's torrent is not among the ones its client lists as
+/// Ryokan's ([`DownloadClient::why_unlisted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlisted {
+    /// The client does not have it, or another app or the person has
+    /// claimed it since.
+    NotOurs,
+    /// It is listed now: labeled again since the list was taken.
+    Listed,
+    /// The client stopped uncleanly and came back with the bare torrent.
+    /// Whatever else Ryokan had asked for is lost with the label: the
+    /// files kept, the seed limits.
+    LostLabel,
+}
+
 #[async_trait]
 pub trait DownloadClient: Send + Sync {
     /// Test connection and return the client's version string.
@@ -222,17 +237,20 @@ pub trait DownloadClient: Send + Sync {
         Ok(None)
     }
 
-    /// Take back a torrent [`list_scoped`](Self::list_scoped) misses
-    /// although the client has it: one that came out of an unclean stop
-    /// of the client without what Ryokan lists it by. `true` when it is
-    /// Ryokan's again. `grab_age_secs` is how long ago it was grabbed.
-    /// Whatever else Ryokan had asked for is lost with it (the files
-    /// kept, the seed limits) and is the caller's to ask for again.
-    ///
-    /// Never one another app or the person has claimed since. The default
-    /// is a client that loses nothing.
-    async fn reclaim(&self, _info_hash: &str, _grab_age_secs: i64) -> Result<bool, String> {
-        Ok(false)
+    /// Why [`list_scoped`](Self::list_scoped) missed a torrent grabbed
+    /// `grab_age_secs` ago. The default is a client that loses nothing.
+    async fn why_unlisted(
+        &self,
+        _info_hash: &str,
+        _grab_age_secs: i64,
+    ) -> Result<Unlisted, String> {
+        Ok(Unlisted::NotOurs)
+    }
+
+    /// Give a torrent that [lost its label](Unlisted::LostLabel) Ryokan's
+    /// again.
+    async fn label_again(&self, _info_hash: &str) -> Result<(), String> {
+        Ok(())
     }
 
     /// Files inside a torrent; empty while metadata isn't in yet (qBit

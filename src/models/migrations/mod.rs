@@ -2768,6 +2768,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .await
         .ok();
     }
+    // A person chose among the pack's files in the picker, and only the
+    // client knows which (`grabbed_torrents::mark_files_picked`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN files_picked INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.
