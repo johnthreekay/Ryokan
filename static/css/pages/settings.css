@@ -828,8 +828,9 @@
     flex-shrink: 0;
 }
 
-/* Live status pill: dim while probing, green with the version, red
-   "Unreachable" with the error as its title. Disabled clients get a
+/* Live status pill: dim while probing, green with the version, yellow
+   when the client's own settings are in the way (the warning as its title),
+   red "Unreachable" with the error as its title. Disabled clients get a
    static gray pill. */
 .dc-status-pill {
     flex-shrink: 0;
@@ -841,6 +842,10 @@
 }
 .dc-status-pill-ok {
     --tag-color: var(--green);
+}
+.dc-status-pill-warn {
+    --tag-color: var(--yellow);
+    cursor: help;
 }
 .dc-status-pill-err {
     --tag-color: var(--red);

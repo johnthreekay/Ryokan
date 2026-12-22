@@ -17,7 +17,7 @@ use crate::models::download_clients::{
 };
 use crate::models::log::LogCategory;
 use crate::services::download_client::{
-    DownloadClient, deluge, qbittorrent, rtorrent, sabnzbd, transmission,
+    DownloadClient, deluge, qbittorrent, rtorrent, sabnzbd, split_test_warnings, transmission,
 };
 use crate::services::logger;
 
@@ -881,7 +881,12 @@ pub async fn settings_download_clients_test(
 
     match client.test().await {
         Ok(version) => {
-            let message = match client.settings_warning().await {
+            // SABnzbd's answer has its warnings in it already.
+            let warning = match split_test_warnings(&version).1 {
+                Some(_) => None,
+                None => client.settings_warning().await,
+            };
+            let message = match warning {
                 Some(warning) => format!("Connected: {version}. Warning: {warning}"),
                 None => format!("Connected: {version}"),
             };
@@ -1131,6 +1136,31 @@ mod tests {
             .unwrap();
         assert!(shown.starts_with("HTTP 502: <html>エラー "));
         assert!(shown.ends_with('…'));
+    }
+
+    /// A client that answers but whose own settings keep downloads from
+    /// being imported is not shown as simply connected.
+    #[test]
+    fn the_pill_of_a_client_with_a_warning_carries_it() {
+        let pill = |version: &str| {
+            DownloadClientStatusPillPartial {
+                version: Some(version.to_string()),
+                error: String::new(),
+                kind_label: "SABnzbd",
+            }
+            .render()
+            .unwrap()
+        };
+        let warned = pill("5.2.0 (warning: Set History Retention to Keep all jobs)");
+        assert!(warned.contains("dc-status-pill-warn"), "{warned}");
+        assert!(
+            warned.contains(r#"title="Set History Retention to Keep all jobs""#),
+            "{warned}"
+        );
+        assert!(warned.contains("SABnzbd 5.2.0: warning"), "{warned}");
+        let fine = pill("5.2.0");
+        assert!(fine.contains("dc-status-pill-ok"), "{fine}");
+        assert!(fine.contains("SABnzbd 5.2.0<"), "{fine}");
     }
 
     fn upsert_form(id: Option<i64>, name: &str) -> DownloadClientUpsertForm {

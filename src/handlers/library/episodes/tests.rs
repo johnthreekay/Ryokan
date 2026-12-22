@@ -76,7 +76,7 @@ async fn remove_stamped_source_paths_removes_files_and_immediate_parent() {
     std::fs::write(&f2, b"b").unwrap();
     let stamps = vec![f1.display().to_string(), f2.display().to_string()];
 
-    let removed = remove_stamped_source_paths(&stamps).await;
+    let removed = remove_stamped_source_paths(&test_support::in_memory_pool().await, &stamps).await;
     assert_eq!(removed.len(), 2);
     assert!(!f1.exists());
     assert!(!f2.exists());
@@ -97,7 +97,11 @@ async fn remove_stamped_source_paths_does_not_ascend_above_one_level() {
     let f = job.join("file.mkv");
     std::fs::write(&f, b"data").unwrap();
 
-    let removed = remove_stamped_source_paths(&[f.display().to_string()]).await;
+    let removed = remove_stamped_source_paths(
+        &test_support::in_memory_pool().await,
+        &[f.display().to_string()],
+    )
+    .await;
     assert_eq!(removed.len(), 1);
     assert!(!f.exists(), "stamped file removed");
     assert!(!job.exists(), "empty job folder cleaned (one level up)");
@@ -112,7 +116,7 @@ async fn remove_stamped_source_paths_does_not_ascend_above_one_level() {
 async fn remove_stamped_source_paths_silently_skips_missing_files() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let stamps = vec![tmp.path().join("does-not-exist.mkv").display().to_string()];
-    let removed = remove_stamped_source_paths(&stamps).await;
+    let removed = remove_stamped_source_paths(&test_support::in_memory_pool().await, &stamps).await;
     assert!(removed.is_empty());
 }
 
@@ -128,11 +132,38 @@ async fn remove_stamped_source_paths_preserves_non_empty_parent() {
     std::fs::write(&bystander, b"b").unwrap();
 
     let stamps = vec![target.display().to_string()];
-    let removed = remove_stamped_source_paths(&stamps).await;
+    let removed = remove_stamped_source_paths(&test_support::in_memory_pool().await, &stamps).await;
     assert_eq!(removed.len(), 1);
     assert!(!target.exists());
     assert!(bystander.exists(), "unrelated sibling must survive");
     assert!(dir.exists(), "non-empty parent must not be pruned");
+}
+
+/// A download that was one file in a folder others share: SABnzbd can be
+/// about to unpack the next job there, so the folder stays, empty or not.
+#[tokio::test]
+async fn remove_stamped_source_paths_keeps_the_folder_of_a_single_file_download() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let category = tmp.path().join("anime");
+    std::fs::create_dir(&category).unwrap();
+    let file = category.join("[G] Show Title - 01.mkv");
+    std::fs::write(&file, b"a").unwrap();
+    let file = file.display().to_string();
+    let db = test_support::in_memory_pool().await;
+    let series_id = test_support::seed_series(&db, 1, "Show Title").await;
+    let grab_id =
+        grabbed_torrents::record_grab(&db, "job1", "[G] Show Title - 01", series_id, &[1], false)
+            .await
+            .unwrap()
+            .unwrap();
+    grabbed_torrents::stamp_client_content_path(&db, grab_id, &file)
+        .await
+        .unwrap();
+
+    let removed = remove_stamped_source_paths(&db, std::slice::from_ref(&file)).await;
+
+    assert_eq!(removed, vec![std::path::PathBuf::from(&file)]);
+    assert!(category.exists());
 }
 
 /// Live: cancelling a pending grab deletes the torrent from qBittorrent.

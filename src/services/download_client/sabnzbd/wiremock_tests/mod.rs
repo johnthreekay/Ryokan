@@ -6,3 +6,4 @@ mod category_create;
 mod control;
 mod fixture;
 mod list;
+mod settings;

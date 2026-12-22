@@ -480,7 +480,7 @@ pub async fn delete_episode_file(
                     targets.extend(sources_to_unlink(&state, grab, &library).await);
                 }
                 if !targets.is_empty() {
-                    let removed = remove_stamped_source_paths(&targets).await;
+                    let removed = remove_stamped_source_paths(&state.db, &targets).await;
                     if !removed.is_empty() {
                         logger::info(
                             &state.db,
@@ -605,7 +605,7 @@ pub async fn delete_episode_file(
                             == Some("move");
                     if let Some(stamped) = stamped {
                         let safe = sources_to_unlink(&state, stamped, &library).await;
-                        let removed = remove_stamped_source_paths(&safe).await;
+                        let removed = remove_stamped_source_paths(&state.db, &safe).await;
                         if !removed.is_empty() {
                             logger::info(
                                 &state.db,

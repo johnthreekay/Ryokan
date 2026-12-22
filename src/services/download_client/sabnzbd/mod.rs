@@ -42,6 +42,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::time::Duration;
 
+mod config;
 mod messages;
 #[cfg(test)]
 mod wiremock_tests;
@@ -228,14 +229,30 @@ impl DownloadClient for SabClient {
 
         // Create the category if missing. A failure is a warning on the
         // toast, not a failed test.
-        let cat_msg = match self.ensure_category().await {
+        let mut warnings = Vec::new();
+        let created = match self.ensure_category().await {
             Ok(true) => format!(" (created category '{}' in SAB)", self.category),
             Ok(false) => String::new(),
-            Err(e) => format!(" (warning: {e})"),
+            Err(e) => {
+                warnings.push(e);
+                String::new()
+            }
         };
+        // Warnings too, though Sonarr's Test fails on them: a failed test
+        // reads as "Unreachable" on the pill and in a notification.
+        warnings.extend(self.settings_in_the_way().await);
 
         // The bare version: the Settings pill adds the client name itself.
-        Ok(format!("{version}{cat_msg}"))
+        Ok(super::with_test_warnings(
+            format!("{version}{created}"),
+            &warnings,
+        ))
+    }
+
+    /// Part of [`test`](Self::test)'s answer too, which the pill shows.
+    async fn settings_warning(&self) -> Option<String> {
+        let warnings = self.settings_in_the_way().await;
+        (!warnings.is_empty()).then(|| warnings.join(". "))
     }
 
     async fn add_torrent(&self, url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
@@ -809,6 +826,40 @@ impl SabClient {
         Ok(body.categories)
     }
 
+    /// What in SAB's own settings keeps every finished job of the category
+    /// from being imported, each with what to change. Sonarr's Test looks
+    /// for the same (`Sabnzbd.cs::TestCategory`). A section that can't be
+    /// read says nothing.
+    async fn settings_in_the_way(&self) -> Vec<String> {
+        let (sorters, categories, misc) = tokio::join!(
+            self.get_config_section("sorters"),
+            self.get_config_section("categories"),
+            self.get_config_section("misc"),
+        );
+        config::in_the_way(
+            self.category.trim(),
+            &sorters.unwrap_or_default(),
+            &categories.unwrap_or_default(),
+            &misc.unwrap_or_default(),
+        )
+    }
+
+    /// One section of SAB's config, as it answers it.
+    async fn get_config_section(&self, section: &str) -> Option<serde_json::Value> {
+        let resp = self
+            .http
+            .get(self.endpoint())
+            .query(&self.make_query(&[("mode", "get_config"), ("section", section)]))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mut body: serde_json::Value = resp.json().await.ok()?;
+        Some(body.get_mut("config")?.get_mut(section)?.take())
+    }
+
     /// Create the configured category in SAB when missing: `Ok(true)` when
     /// created, `Ok(false)` when present or none is configured. SAB files a
     /// job with an unknown category under its default, where `list_scoped`
@@ -1100,9 +1151,16 @@ struct GetFilesEntry {
 ///    that does not exist, so the job was never imported.
 /// 2. A file inside it (`/complete/<title>/file.mkv`, single-file extracts
 ///    on some versions): the title-named ancestor.
-/// 3. The complete dir alone (`/complete`, when SAB lost track of the
-///    extraction): `<storage>/<title>`, not checked on disk since these
-///    are SAB's paths, which may not be Ryokan's.
+/// 3. A video in a folder that is not the job's
+///    (`/tv/<show>/Season 1/<show> - S01E07.mkv`): a Sorter moved it, or
+///    the category makes no job folder. SAB names a file only when it is
+///    alone in its folder, so it is the job's own: kept.
+/// 4. The complete dir alone (`/complete`, when SAB lost track of the
+///    extraction, or the folder of case 3 once it holds more than one
+///    file): `<storage>/<title>`, not checked on disk since these are SAB's
+///    paths, which may not be Ryokan's. In the shared folder nothing tells
+///    the job's file from the others, so that path names nothing and the
+///    import waits, saying so.
 ///
 /// Without this the import walks the whole complete dir, claims other
 /// grabs' files, and deleting one episode removes its neighbors' sources.
@@ -1113,19 +1171,29 @@ fn canonical_job_path(storage: &str, title: &str) -> String {
     if title.is_empty() {
         return storage.to_string();
     }
+    let ancestor = title_matching_ancestor(storage, title);
+    // Case 2 goes before case 1 for a job named `<name>.mkv`: it has a file
+    // of that name in its folder of that name, and the folder is the job's.
+    let file_named_as_its_folder =
+        ancestor.is_some() && crate::services::post_processing::is_video_file(title);
     // Case 1.
     if let Some(name) = std::path::Path::new(storage)
         .file_name()
         .and_then(|n| n.to_str())
         && names_job_folder(name, title)
+        && !file_named_as_its_folder
     {
         return storage.to_string();
     }
     // Case 2.
-    if let Some(found) = title_matching_ancestor(storage, title) {
+    if let Some(found) = ancestor {
         return found;
     }
     // Case 3.
+    if crate::services::post_processing::is_video_file(storage) {
+        return storage.to_string();
+    }
+    // Case 4.
     std::path::PathBuf::from(storage)
         .join(title)
         .display()
@@ -1298,6 +1366,43 @@ mod tests {
         assert_eq!(
             canonical_job_path("/downloads/complete/ryokan/Other.1", title),
             format!("/downloads/complete/ryokan/Other.1/{title}")
+        );
+    }
+
+    /// A Sorter for the category, with the series string of SABnzbd's own
+    /// page: `storage` is the renamed file, or the season folder once that
+    /// holds more than one.
+    #[test]
+    fn canonical_job_path_of_a_sorted_file_is_the_file() {
+        let title = "[SubsPlease] Kusuriya no Hitorigoto - 07 (1080p) [1CD005C2]";
+        let season = "/downloads/complete/anime/Kusuriya No Hitorigoto/Season 1";
+        let file = format!("{season}/Kusuriya No Hitorigoto - S01E07 -.mkv");
+        assert_eq!(canonical_job_path(&file, title), file);
+        // Whose files these are can't be told, so no folder that exists.
+        assert_eq!(
+            canonical_job_path(season, title),
+            format!("{season}/{title}")
+        );
+    }
+
+    /// A category whose Folder ends in `*` makes no job folder.
+    #[test]
+    fn canonical_job_path_of_a_file_in_the_category_folder_is_the_file() {
+        let title = "[SubsPlease] Kusuriya no Hitorigoto - 09 (1080p) [B53F460B]";
+        let file = format!("/downloads/complete/anime/{title}.mkv");
+        assert_eq!(canonical_job_path(&file, title), file);
+    }
+
+    #[test]
+    fn canonical_job_path_of_a_job_named_like_its_file_is_the_folder() {
+        let title = "[Group] Show Title - 11.mkv";
+        assert_eq!(
+            canonical_job_path(&format!("/downloads/complete/{title}/{title}"), title),
+            format!("/downloads/complete/{title}")
+        );
+        assert_eq!(
+            canonical_job_path(&format!("/downloads/complete/{title}"), title),
+            format!("/downloads/complete/{title}")
         );
     }
 

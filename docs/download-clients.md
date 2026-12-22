@@ -80,6 +80,8 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
 
     SABnzbd always downloads a whole release, and Ryokan imports only the files it wants.
 
+    Ryokan needs each download in a folder of its own. In SABnzbd, leave this category out of every Sorter under **Config → Sorting**, and don't end its **Folder** in `*` under **Config → Categories**. **Test** warns you about both.
+
     If downloads disappear from Ryokan but are still running in SABnzbd, see [Troubleshooting](troubleshooting.md#sabnzbd-downloads-disappear-from-ryokan-but-still-download-in-sabnzbd).
 
 ## Seeding rules and removal after import

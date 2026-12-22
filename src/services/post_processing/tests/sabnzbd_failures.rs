@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
 
-const RELEASE: &str = "[Group] Show Title - 05 (1080p)";
-const JOB: &str = "8961b021-0358-40cd-b4a7-3ba5fd41d23e";
+pub(super) const RELEASE: &str = "[Group] Show Title - 05 (1080p)";
+pub(super) const JOB: &str = "8961b021-0358-40cd-b4a7-3ba5fd41d23e";
 const RETRIED_JOB: &str = "1f0b7c52-6c1e-4b8e-9d3a-0a5f8e2c4d10";
 /// The same release as SABnzbd names it when the indexer serves the NZB
 /// with a percent-escaped `filename=`.
@@ -21,22 +21,30 @@ const ESCAPED: &str = "%5BGroup%5D Show Title - 05 %281080p%29";
 
 /// SABnzbd's queue and history, and the ids it was told to delete.
 #[derive(Clone, Default)]
-struct Sab(Arc<Mutex<SabState>>);
+pub(super) struct Sab(Arc<Mutex<SabState>>);
 
 #[derive(Default)]
 struct SabState {
     queue: Vec<Value>,
     history: Vec<Value>,
     deleted: Vec<String>,
+    /// `mode=get_config`, by section.
+    config: Value,
+    /// `mode=get_files`, whatever the job.
+    files: Vec<Value>,
 }
 
 impl Sab {
-    fn set(&self, queue: Vec<Value>, history: Vec<Value>) {
+    pub(super) fn set(&self, queue: Vec<Value>, history: Vec<Value>) {
         let mut sab = self.0.lock().unwrap();
         (sab.queue, sab.history) = (queue, history);
     }
 
-    fn deleted(&self) -> Vec<String> {
+    pub(super) fn configure(&self, config: Value) {
+        self.0.lock().unwrap().config = config;
+    }
+
+    pub(super) fn deleted(&self) -> Vec<String> {
         self.0.lock().unwrap().deleted.clone()
     }
 }
@@ -59,7 +67,17 @@ impl Respond for Sab {
             match mode.as_str() {
                 "queue" => json!({"queue": {"slots": sab.queue}}),
                 "history" => json!({"history": {"slots": sab.history}}),
-                _ => json!({"files": []}),
+                "version" => json!({"version": "5.2.0"}),
+                "get_cats" => json!({"categories": ["*", "anime"]}),
+                "get_config" => {
+                    let section = param("section").unwrap_or_default();
+                    let config = match sab.config.get(&section) {
+                        Some(value) => json!({section: value}),
+                        None => json!({}),
+                    };
+                    json!({"config": config})
+                }
+                _ => json!({"files": sab.files}),
             }
         };
         ResponseTemplate::new(200).set_body_json(body)
@@ -67,7 +85,7 @@ impl Respond for Sab {
 }
 
 /// A grab of episode 5 sent to `sab` an hour ago as [`JOB`].
-async fn grab_in(sab: &Sab) -> (ImportFixture, MockServer) {
+pub(super) async fn grab_in(sab: &Sab) -> (ImportFixture, MockServer) {
     let fx = seed_import_fixture(JOB, RELEASE, &[5], false, &[]).await;
     fx.seed_grab_tags(RELEASE, &[5]).await;
     sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-1 hour')")

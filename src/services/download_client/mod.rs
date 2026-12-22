@@ -693,6 +693,27 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
     *cache.write().await = pool;
 }
 
+/// What comes before the warnings in a client's `test` answer.
+const TEST_WARNING: &str = " (warning: ";
+
+/// A `test` answer with what the user has to change in the client itself.
+/// The client can be reached, so the answer is no error.
+pub(crate) fn with_test_warnings(answer: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return answer;
+    }
+    format!("{answer}{TEST_WARNING}{})", warnings.join(". "))
+}
+
+/// The warnings of a `test` answer ([`with_test_warnings`]), and the
+/// answer without them.
+pub(crate) fn split_test_warnings(answer: &str) -> (&str, Option<&str>) {
+    match answer.split_once(TEST_WARNING) {
+        Some((answer, warnings)) => (answer, Some(warnings.strip_suffix(')').unwrap_or(warnings))),
+        None => (answer, None),
+    }
+}
+
 /// Poll `get_files` until it lists files or `timeout` passes, from
 /// 500 ms doubling to 2 s.
 pub async fn wait_for_files(

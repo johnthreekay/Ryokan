@@ -412,7 +412,7 @@ async fn cleanup_files(
         if let Some(stamped) = sources.iter().find(|s| s.grab_id == grab_id) {
             let safe = super::episodes::sources_to_unlink(state, stamped, &library).await;
             if !safe.is_empty() {
-                super::episodes::remove_stamped_source_paths(&safe).await;
+                super::episodes::remove_stamped_source_paths(&state.db, &safe).await;
             }
         }
     }

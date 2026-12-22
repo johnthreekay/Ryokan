@@ -20,9 +20,10 @@ Most questions can be answered in one of three places:
 
 ### SABnzbd downloads disappear from Ryokan but still download in SABnzbd
 
-SABnzbd doesn't have the category Ryokan uses, so it put the download in its default category, where Ryokan doesn't look.
+Open the SABnzbd client under Settings → Download Clients and click **Test**. It checks for the two usual causes:
 
-Open the SABnzbd client under Settings → Download Clients and click **Test**. Ryokan creates the category and moves the download into it.
+- **SABnzbd doesn't have the category Ryokan uses.** It put the download in its default category, where Ryokan doesn't look. Ryokan creates the category when you click Test, and again before a grab if you remove it in SABnzbd.
+- **SABnzbd keeps no finished downloads in its history**, so Ryokan never sees them finish. In SABnzbd, set **History Retention** under **Config → Switches** to keep all jobs.
 
 If the test reports `SAB rejected category creation: HTTP 403`, you gave Ryokan the NZB key. Use the full API key from SABnzbd's **Config → General → Security**.
 
@@ -35,6 +36,7 @@ The download finished but the file hasn't been placed in your library yet.
     - Ryokan can't write to the media root
     - the disk is full
     - Ryokan can't see the download folder at the path the client reports. See [Per-client download paths](download-clients.md#per-client-download-paths).
+    - SABnzbd puts downloads into a folder they share. See the SABnzbd notes under [Download clients](download-clients.md). **Test** on the client tells you if this is the cause.
 
 If it still can't find or read the files after 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with **Give up on stuck imports after (hours)** under Settings → General. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
 

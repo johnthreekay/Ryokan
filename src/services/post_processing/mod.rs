@@ -882,6 +882,36 @@ pub(crate) fn is_video_file(name: &str) -> bool {
     )
 }
 
+/// What a finished usenet job left ([`usenet_job_files`]).
+enum UsenetJobFiles {
+    /// The videos of the job's own folder.
+    Folder(Vec<crate::services::download_client::DownloadFile>),
+    /// The job is this one video, in a folder that is not its own.
+    LoneFile {
+        folder: String,
+        file: crate::services::download_client::DownloadFile,
+    },
+}
+
+/// The files of a usenet job saved at `saved_at`, or `None` when nothing
+/// is there.
+fn usenet_job_files(saved_at: &Path) -> Option<UsenetJobFiles> {
+    let meta = std::fs::metadata(saved_at).ok()?;
+    if meta.is_dir() {
+        return Some(UsenetJobFiles::Folder(walk_video_files(saved_at)));
+    }
+    let name = saved_at.file_name()?.to_str()?;
+    Some(UsenetJobFiles::LoneFile {
+        folder: saved_at.parent()?.to_str()?.to_string(),
+        file: crate::services::download_client::DownloadFile {
+            name: name.to_string(),
+            size: meta.len() as i64,
+            progress: 1.0,
+            wanted: true,
+        },
+    })
+}
+
 /// The video files under `root` as `DownloadFile`s, names relative to
 /// `root` (complete and wanted), for a usenet job: SAB's `get_files` only
 /// answers for queue items, never for history. The depth cap keeps a
@@ -2005,7 +2035,7 @@ async fn import_torrent(
     // (`run_once` maps it through `client_paths`): SAB's per-job folder,
     // or a torrent's own save path, which its file names are relative to.
     // No save path (a torrent still fetching metadata) is not ready.
-    let source_base = torrent_save_path.to_string();
+    let mut source_base = torrent_save_path.to_string();
     if source_base.is_empty() {
         tracing::debug!(
             grab_id = grab.id,
@@ -2024,23 +2054,52 @@ async fn import_torrent(
     // The subtitle import needs to know whether the list is the client's
     // (every file) or the walk's (videos only).
     let files_from_walk = files.is_empty() && client.protocol() == "usenet";
+    // The usenet job is one file in a folder other downloads share
+    // (`sabnzbd::canonical_job_path`): nothing else there is its own.
+    let mut lone_file = false;
     if files_from_walk {
-        let walk_root = Path::new(&source_base).to_path_buf();
-        if walk_root.is_dir() {
-            let walk_root_for_blocking = walk_root.clone();
-            files = tokio::task::spawn_blocking(move || walk_video_files(&walk_root_for_blocking))
-                .await
-                .unwrap_or_default();
-        } else {
-            // A SAB job folder that doesn't resolve on Ryokan's side
-            // (`<storage>/<title>/` guessed from a parent `storage`).
-            tracing::debug!(
-                source_base = %source_base,
-                grab_id = grab.id,
-                hash = %grab.hash,
-                "import_torrent: source_base is not a directory on Ryokan's view — \
-                 SAB-canonical path may not resolve through download_path translation"
-            );
+        let saved_at = PathBuf::from(&source_base);
+        match tokio::task::spawn_blocking(move || usenet_job_files(&saved_at))
+            .await
+            .unwrap_or_default()
+        {
+            Some(UsenetJobFiles::Folder(found)) => files = found,
+            Some(UsenetJobFiles::LoneFile { folder, file }) => {
+                source_base = folder;
+                files = vec![file];
+                lone_file = true;
+            }
+            // Not on Ryokan's side, or a path SAB gave no folder for.
+            None => {
+                if logger::first_in_window(
+                    &format!("import-source-missing:{}:{}", grab.id, grab.hash),
+                    std::time::Duration::from_secs(6 * 3600),
+                ) {
+                    let why = tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        client.settings_warning(),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                        .unwrap_or_else(|| {
+                            "check that the download folder is mounted and that the client's download path is set to where Ryokan sees it".to_string()
+                        });
+                    logger::warn(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Import waiting for '{}': the download client reports it complete, but Ryokan cannot find its folder",
+                            grab.torrent_name
+                        ),
+                        &format!(
+                            "expected {source_base}; {why}. Retrying every tick. hash={}",
+                            grab.hash
+                        ),
+                    )
+                    .await;
+                }
+            }
         }
     }
 
@@ -3659,7 +3718,9 @@ async fn import_torrent(
                     let extensions = extras::parse_extensions(&cfg.extra_file_extensions);
                     // From the client's list, or a walk of the video's
                     // folder when Ryokan listed the videos itself.
-                    let candidates: Vec<PathBuf> = if files_from_walk {
+                    let candidates: Vec<PathBuf> = if lone_file {
+                        Vec::new()
+                    } else if files_from_walk {
                         match src.parent() {
                             Some(dir) => {
                                 let dir = dir.to_path_buf();

@@ -391,7 +391,7 @@ async fn remove_from_client(
         let stamped = grabbed_torrents::get_imported_source_paths(&state.db, grab.id).await;
         let outside_library = paths_outside(&stamped, &cfg.media_root);
         if !outside_library.is_empty() {
-            let removed = remove_stamped_source_paths(&outside_library).await;
+            let removed = remove_stamped_source_paths(&state.db, &outside_library).await;
             if !removed.is_empty() {
                 detail.push_str(&format!(
                     "; unlinked {} source file(s) SAB left behind",
@@ -434,18 +434,31 @@ fn paths_outside(sources: &[String], media_root: &str) -> Vec<String> {
 /// parent directory if that is now empty (the SAB job folder).
 ///
 /// Never prune further up: the next level is the client's complete folder,
-/// which would go too whenever it held only this one job.
-pub async fn remove_stamped_source_paths(sources: &[String]) -> Vec<PathBuf> {
-    let owned: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+/// which would go too whenever it held only this one job. A download that
+/// was a single file is already in such a folder, and SAB may be about to
+/// unpack the next job into it.
+pub async fn remove_stamped_source_paths(
+    db: &sqlx::SqlitePool,
+    sources: &[String],
+) -> Vec<PathBuf> {
+    let mut owned: Vec<(PathBuf, bool)> = Vec::new();
+    for source in sources {
+        let lone = grabbed_torrents::is_a_downloads_content_path(db, source).await;
+        owned.push((PathBuf::from(source), lone));
+    }
     tokio::task::spawn_blocking(move || {
         let mut removed = Vec::new();
-        for p in &owned {
+        let mut in_job_folder = Vec::new();
+        for (p, lone) in &owned {
             if std::fs::remove_file(p).is_ok() {
                 removed.push(p.clone());
+                if !lone {
+                    in_job_folder.push(p.clone());
+                }
             }
         }
         // `remove_dir` fails on a non-empty folder, which is left alone.
-        for p in &removed {
+        for p in &in_job_folder {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::remove_dir(dir);
             }

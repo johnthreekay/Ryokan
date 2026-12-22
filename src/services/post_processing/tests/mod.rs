@@ -27,6 +27,7 @@ mod owed_narrowing;
 mod own_season;
 mod run_once;
 mod sabnzbd_failures;
+mod sabnzbd_output;
 mod script_at_work;
 mod seed_rules;
 mod tvdb_tags;
