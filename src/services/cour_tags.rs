@@ -14,7 +14,9 @@
 //! rips number the same run as season 1, `S01E42`. By its numbers alone
 //! that tag could as well be the show's first season, so it counts on only
 //! when they can't be the cour's own and `identify` says the name is the
-//! cour's.
+//! cour's. A cour longer than what comes before it has some of the numbers
+//! itself: `Stone Ocean S01E13` is Part 2's episode 1 or its 13. Then a grab
+//! for episode 1 settles it, unless the name says the part.
 //!
 //! One Piece is one entry, and TVDB's `S23E01` its episode 1156
 //! ([`later_season`]). Read within its season, that tag is episode 1.
@@ -35,7 +37,7 @@ use crate::services::identify::{self, Franchise, Specials, Verdict};
 use crate::services::media::{self, EpisodeSpan};
 use crate::services::numbering::{Numbering, NumberingSetting, TagSeason};
 use crate::services::post_processing::{name_is_an_extra, single_entry};
-use crate::services::{auto_search, grab_commit};
+use crate::services::{auto_search, grab_commit, release_title};
 
 /// How far past a series' last known episode a number may be and still be
 /// its own: a bundled OVA numbered on, or a count that lags what has aired.
@@ -323,7 +325,10 @@ pub async fn numbering_for(
     };
     let runs_past = match marked {
         Some(_) => marks_run_past_the_end(tags.prior, &spans, count, release),
-        None => runs_past_the_end(tags.prior, &spans, count, release),
+        None => {
+            runs_past_the_end(tags.prior, &spans, count, release)
+                || grab_and_name_count_on(db, row, tags.prior, &files, release).await
+        }
     };
     if !runs_past {
         return Some(numbering);
@@ -506,6 +511,30 @@ fn runs_past_the_end(
             && spans
                 .iter()
                 .all(|span| span.first > count.known && counted_by_grab(prior, span, release)))
+}
+
+/// Whether a single release is grabbed for the episode each file holds
+/// counting on, under the name of the cours before the series. A name that
+/// says the part can be numbered within it.
+async fn grab_and_name_count_on(
+    db: &SqlitePool,
+    row: &Series,
+    prior: i32,
+    files: &[(&String, EpisodeSpan)],
+    release: &Release<'_>,
+) -> bool {
+    if !files
+        .iter()
+        .all(|(_, span)| counted_by_grab(prior, span, release))
+    {
+        return false;
+    }
+    let series = grab_commit::GrabSeries::of(db, row).await;
+    std::iter::once(release.title.to_string())
+        .chain(files.iter().map(|(name, _)| base_name(name)))
+        .map(|name| release_title::parse(&name))
+        .filter(|named| named.series_title.is_some())
+        .all(|named| series.goes_by_an_earlier_name(&named))
 }
 
 /// Whether a single release's grab is for the episode the file holds

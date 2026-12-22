@@ -990,7 +990,7 @@ impl GrabSeries {
     /// it holds a name of the series whole. A year is no word of a name
     /// here: `Ranma 1/2 (1989)` is AniList's title of the sequel and what
     /// the whole show is called.
-    fn goes_by_an_earlier_name(&self, release: &release_title::ParsedTitle) -> bool {
+    pub(crate) fn goes_by_an_earlier_name(&self, release: &release_title::ParsedTitle) -> bool {
         let Some(name) = release.series_title.as_deref() else {
             return false;
         };

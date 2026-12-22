@@ -6,6 +6,7 @@
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{OLD_BODY, landed, library_bodies, write_library_episode};
 use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, write_sources};
+use crate::services::library_link::{self, LibraryLinkOutcome};
 use crate::services::{anibridge, cour_tags, library_add, metadata_sync, post_processing};
 
 /// The fixture's series as a later cour: `episodes` of its own after
@@ -402,6 +403,48 @@ const MUSHOKU: [Entry; 4] = [
     ),
 ];
 
+/// JoJo's first season and its sixth part, whose second entry is longer than
+/// its first: `S01E13` is that one's episode 1 or its 13. The seasons
+/// between are left out.
+const JOJO: [Entry; 4] = [
+    (
+        14719,
+        "JoJo no Kimyou na Bouken (TV)",
+        "JoJo's Bizarre Adventure (TV)",
+        26,
+        2012,
+        1,
+        0,
+    ),
+    (
+        131942,
+        "JoJo no Kimyou na Bouken: Stone Ocean",
+        "JoJo's Bizarre Adventure: STONE OCEAN",
+        12,
+        2021,
+        5,
+        0,
+    ),
+    (
+        146722,
+        "JoJo no Kimyou na Bouken: Stone Ocean Part 2",
+        "JoJo's Bizarre Adventure: STONE OCEAN Part 2",
+        26,
+        2022,
+        5,
+        12,
+    ),
+    (
+        190327,
+        "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+        "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE",
+        1,
+        2026,
+        6,
+        0,
+    ),
+];
+
 /// The fixture's series as Re:Zero 2nd Season Part 2: 38 episodes come
 /// before it in the show and 13 in TVDB's season 2.
 async fn make_rezero_part_2(fx: &ImportFixture) {
@@ -468,6 +511,97 @@ async fn make_third_entry(fx: &ImportFixture, entries: &[Entry; 4], offset: i32)
     let placements = entries.map(|(id, .., season, before)| (id, 900, season, Some(before)));
     anibridge::seed_tvdb_placements_for_tests(&placements).await;
     assert_eq!(metadata_sync::apply_tag_seasons(&fx.db).await, 1);
+}
+
+/// `title` grabbed for episode `claimed` of Stone Ocean Part 2 and imported,
+/// with Stone Ocean in the library too and episodes `claimed` and 13 of Part
+/// 2 there already. What the Search page links the title to, the grab's
+/// state, and the library files that are now the download's.
+async fn import_stone_ocean(
+    title: &str,
+    claimed: i32,
+) -> (Option<(i64, Vec<i32>)>, String, Vec<String>) {
+    let file = format!("{title}.mkv");
+    let files = [file.as_str()];
+    let fx = seed_import_fixture("stoneocean", title, &[claimed], false, &files).await;
+    make_third_entry(&fx, &JOJO, 12).await;
+    let (id, romaji, english, episodes, ..) = JOJO[1];
+    let first = crate::test_support::seed_series(&fx.db, id, english).await;
+    sqlx::query("UPDATE series SET title_romaji = ?, format = 'TV', episodes = ? WHERE id = ?")
+        .bind(romaji)
+        .bind(episodes)
+        .bind(first)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    std::fs::create_dir_all(&fx.source_dir).unwrap();
+    std::fs::write(fx.source_dir.join(&file), "the download").unwrap();
+    for episode in std::collections::BTreeSet::from([claimed, 13]) {
+        write_named_episode(&fx, "Stone Ocean Part 2", episode);
+    }
+
+    import_offline(&fx).await;
+
+    let linked = match library_link::resolve_or_add_series_for_grab(
+        &fx.state,
+        title,
+        false,
+        library_link::ReleaseFiles::Listed(Vec::new()),
+    )
+    .await
+    {
+        LibraryLinkOutcome::LinkedExisting {
+            series,
+            episode_numbers,
+        } => Some((series.anilist_id, episode_numbers)),
+        _ => None,
+    };
+    let bodies = landed(&fx).into_iter().zip(library_bodies(&fx));
+    let new = bodies
+        .filter(|(_, body)| body == "the download")
+        .map(|(name, _)| name)
+        .collect();
+    (linked, state_and_reason(&fx.db, fx.grab_id).await.0, new)
+}
+
+/// What the Search page links to Part 2 the import files there, also under
+/// a number Part 2 has itself.
+#[tokio::test]
+async fn a_number_the_later_cour_has_too_is_the_episode_it_was_grabbed_for() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for (number, own) in [(13, 1), (26, 14), (38, 26)] {
+        let title = format!("[Group] JoJo's Bizarre Adventure STONE OCEAN S01E{number} (1080p)");
+        let (linked, state, new) = import_stone_ocean(&title, own).await;
+        assert_eq!(linked, Some((146722, vec![own])), "{title}");
+        assert_eq!(state, "imported", "{title}");
+        assert_eq!(new.len(), 1, "{title}: {new:?}");
+        assert!(
+            new[0].contains(&format!("S01E{own:02}")),
+            "{title}: {new:?}"
+        );
+    }
+}
+
+/// The show's first season has an episode 13 as well, and a release that
+/// says the part can count within it. Neither is filed as the episode it
+/// was picked for, or in the place of any other.
+#[tokio::test]
+async fn a_number_under_another_name_is_not_taken_for_the_grabs_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for title in [
+        "[Group] JoJo's Bizarre Adventure S01E13 (1080p)",
+        "[Group] JoJo's Bizarre Adventure STONE OCEAN Part 2 S01E13 (1080p)",
+    ] {
+        let (_, state, new) = import_stone_ocean(title, 1).await;
+        assert_eq!((state.as_str(), new), ("pending", Vec::new()), "{title}");
+    }
+    // Picked for the number it has.
+    let title = "[Group] JoJo's Bizarre Adventure STONE OCEAN S01E13 (1080p)";
+    let (_, state, new) = import_stone_ocean(title, 13).await;
+    assert_eq!(state, "imported");
+    assert!(new[0].contains("S01E13"), "{new:?}");
 }
 
 /// TVDB's whole season 2 grabbed for its second cour: `S02E14` to `S02E25`
