@@ -664,6 +664,24 @@ pub(crate) fn folder_read_whole(dir: &Path, depth: usize) -> bool {
     true
 }
 
+/// Whether a scan of a series' folder that found no file for an episode
+/// shows there is none: the media root is a folder, and the series' own is
+/// either absent (`None`: the series has none yet) or was listed whole. Only
+/// under a media root that `library_root::media_root_is_there`.
+pub(crate) async fn folder_is_known(media_root: &str, series_root: Option<&Path>) -> bool {
+    let media_root = std::path::PathBuf::from(media_root);
+    let root = series_root.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        media_root.is_dir()
+            && match &root {
+                None => true,
+                Some(root) => library_root::series_folder_says_all(root),
+            }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Put right a series' `grabbed` rows that nothing is downloading for
 /// (`episode_tags::grabbed_rows_with_no_download`). Every search skips an
 /// episode that reads as downloading, so such a row would keep it from
@@ -696,18 +714,7 @@ async fn settle_rows_with_no_download(
     if dead_rows.is_empty() {
         return;
     }
-    let media_root = std::path::PathBuf::from(&cfg.media_root);
-    let root = series_root.map(Path::to_path_buf);
-    let folder_known = tokio::task::spawn_blocking(move || {
-        media_root.is_dir()
-            && match &root {
-                None => true,
-                Some(root) => library_root::series_folder_says_all(root),
-            }
-    })
-    .await
-    .unwrap_or(false);
-    if !folder_known {
+    if !folder_is_known(&cfg.media_root, series_root).await {
         return;
     }
     let mut settled: Vec<i32> = Vec::new();

@@ -40,7 +40,9 @@ pub use client_cleanup::{
     remove_stamped_source_paths, sweep_finished_seeds, sweep_finished_seeds_now,
 };
 pub(crate) use hashless::download_of as hashless_download;
-pub(crate) use state::{ReleaseNames, claimed_ep_offset, fallback_ep_offset, folder_read_whole};
+pub(crate) use state::{
+    ReleaseNames, claimed_ep_offset, fallback_ep_offset, folder_is_known, folder_read_whole,
+};
 pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_unclassified};
 
 /// `grabbed_torrents.failure_reason` written by the stall timer: the grab

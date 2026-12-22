@@ -2239,6 +2239,158 @@ mod tests {
         assert!(folder.join(PICTURE_DRAMA_2).exists());
     }
 
+    const EIGHTY_SIX: (i64, &str) = (116589, "86 EIGHTY-SIX");
+    const EIGHTY_SIX_1: &str = "Season 01/86 EIGHTY-SIX - S01E01.mkv";
+    const TRIX_1: &str = "[Trix] 86 (Eighty-Six) S01E01 (AV1 1080p Opus).mkv";
+
+    /// What the review says about `file` as episode 1 of 86, and the
+    /// quality it says the library has.
+    async fn review_trix(f: &Fixture, file: &str) -> (FileStatus, String) {
+        let mut g = group(
+            vec![candidate(&f.src, file, Some(1))],
+            entry(EIGHTY_SIX.0, EIGHTY_SIX.1),
+        );
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        assert!(g.existing.is_some());
+        let folders = HashSet::from([g.existing.as_ref().unwrap().folder_name.clone()]);
+        let view = preview::project_group(
+            &g,
+            &ProjectionContext {
+                media_root: &f.media.to_string_lossy(),
+                owned_folders: &folders,
+                disk_folders: &folders,
+                title_pref: "english",
+                series_folder_format: naming::DEFAULT_SERIES_FOLDER_FORMAT,
+                season_folder_format: naming::DEFAULT_SEASON_FOLDER_FORMAT,
+                episode_file_format: naming::DEFAULT_EPISODE_FILE_FORMAT,
+            },
+        );
+        (view.files[0].status, view.files[0].existing_quality.clone())
+    }
+
+    /// Episode 1 in the library, its quality set to BD 1080p by hand.
+    async fn eighty_six_pinned(f: &Fixture) -> (i64, PathBuf) {
+        let (sid, folder) = library_from_before(f, EIGHTY_SIX, 1, &[EIGHTY_SIX_1]).await;
+        episode_tags::set_manual_override(&f.state.db, sid, 1, "BluRay", "1080p", false, false, "")
+            .await
+            .unwrap();
+        (sid, folder)
+    }
+
+    /// Deleted on the series page, the episode is imported again. The
+    /// choice waits for the next file, and protects that one.
+    #[tokio::test]
+    async fn a_quality_set_by_hand_does_not_outlive_its_file() {
+        let pinned = (FileStatus::Pinned, "BD-1080p".to_string());
+        let f = fixture("hardlink", false).await;
+        let (sid, folder) = eighty_six_pinned(&f).await;
+        assert_eq!(review_trix(&f, TRIX_1).await, pinned);
+
+        // What the page's delete does.
+        fs::remove_file(folder.join(EIGHTY_SIX_1)).unwrap();
+        episode_tags::clear_episode_tag(&f.state.db, sid, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            review_trix(&f, TRIX_1).await,
+            (FileStatus::Import, String::new())
+        );
+
+        // Restored from the recycle bin: held again.
+        touch(&folder.join(EIGHTY_SIX_1));
+        assert_eq!(review_trix(&f, TRIX_1).await, pinned);
+        fs::remove_file(folder.join(EIGHTY_SIX_1)).unwrap();
+
+        let report = import_one(&f, EIGHTY_SIX, 1, TRIX_1).await;
+        assert_eq!(
+            (report.files_written, report.files_failed),
+            (1, 0),
+            "{report:?}"
+        );
+        assert!(folder.join("Season 01").join(TRIX_1).exists());
+        let tags = episode_tags::get_for_series(&f.state.db, sid)
+            .await
+            .unwrap();
+        assert!(tags[&1].manual_override);
+        assert_eq!(tags[&1].quality_tag, "BD-1080p");
+        assert_eq!(review_trix(&f, &format!("copy/{TRIX_1}")).await, pinned);
+    }
+
+    /// The pinned episode's next file is on its way. The grab leaves the
+    /// pinned row as it was, so only the grab itself says so.
+    #[tokio::test]
+    async fn a_pinned_episode_on_its_way_waits_for_its_download() {
+        const RSS: &str = "[SubsPlease] 86 - Eighty Six - 01 (1080p) [1B13598F].mkv";
+        for deleted_on_the_page in [true, false] {
+            let f = fixture("hardlink", false).await;
+            let (sid, folder) = eighty_six_pinned(&f).await;
+            fs::remove_file(folder.join(EIGHTY_SIX_1)).unwrap();
+            if deleted_on_the_page {
+                episode_tags::clear_episode_tag(&f.state.db, sid, 1)
+                    .await
+                    .unwrap();
+            }
+            let class = source::classify_release_sync(RSS, None);
+            episode_tags::record_grab(&f.state.db, sid, 1, &class, RSS, "SubsPlease", 1, false)
+                .await
+                .unwrap();
+            crate::models::grabbed_torrents::record_grab(
+                &f.state.db,
+                "aabb",
+                RSS,
+                sid,
+                &[1],
+                false,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                review_trix(&f, TRIX_1).await,
+                (FileStatus::Downloading, String::new())
+            );
+            let report = import_one(&f, EIGHTY_SIX, 1, TRIX_1).await;
+            assert_eq!(report.files_written, 0, "{report:?}");
+        }
+    }
+
+    /// The file went outside Ryokan, so its tag still reads `completed`.
+    /// Only a folder that can be read shows that it is gone.
+    #[tokio::test]
+    async fn a_pin_is_let_go_only_when_its_file_is_known_to_be_gone() {
+        let f = fixture("hardlink", false).await;
+        let (sid, folder) = eighty_six_pinned(&f).await;
+        // Another series, or the root would look like an unmounted share.
+        fs::create_dir(f.media.join("Another Show")).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(review_trix(&f, TRIX_1).await.0, FileStatus::Import);
+
+        // A download the choice was made for is still one.
+        sqlx::query("UPDATE episode_quality_tags SET state = 'grabbed' WHERE series_id = ?")
+            .bind(sid)
+            .execute(&f.state.db)
+            .await
+            .unwrap();
+        assert_eq!(review_trix(&f, TRIX_1).await.0, FileStatus::Downloading);
+
+        // The folder is on a mount that dropped, then the whole library is.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(f.media.join("not mounted"), &folder).unwrap();
+            assert_eq!(review_trix(&f, TRIX_1).await.0, FileStatus::Pinned);
+            fs::remove_file(&folder).unwrap();
+        }
+        fs::rename(&f.media, f.media.with_file_name("unmounted")).unwrap();
+        assert_eq!(review_trix(&f, TRIX_1).await.0, FileStatus::Pinned);
+        // The mount point, empty, of a library that has a file on record.
+        fs::create_dir(&f.media).unwrap();
+        let (other, _) = library_from_before(&f, (100, "Show"), 1, &[]).await;
+        episode_tags::mark_grab_history_completed(&f.state.db, other, 1, "Show - 01.mkv", 5)
+            .await
+            .unwrap();
+        assert_eq!(review_trix(&f, TRIX_1).await.0, FileStatus::Pinned);
+    }
+
     /// A file that is not the episode's by its name, at the very name the
     /// new file would take: not retired, so not overwritten either.
     #[tokio::test]

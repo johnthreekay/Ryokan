@@ -42,7 +42,9 @@ use crate::models::{config, episode_tags, log::LogCategory, series};
 use crate::services::anilist::{self, AnimeEntry};
 use crate::services::release_title::{self, ExtraNumber, SeriesAnchors};
 use crate::services::source::{self, ClassificationResult, WebKind};
-use crate::services::{library_add, logger, media, progress};
+use crate::services::{
+    library_add, library_root, logger, media, own_season, post_processing, progress,
+};
 
 /// AniList lookups in flight at once during matching. Every call still
 /// goes through the AniList throttle; this only stops a large library
@@ -1119,7 +1121,7 @@ async fn reread_with_pick(g: &mut SeriesGroup) {
 async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeries {
     let pref = crate::services::library_link::title_language(db).await;
     let title = crate::services::nfo::title_for_preference(&row, &pref);
-    let tags = episode_tags::get_for_series(db, row.id)
+    let mut tags = episode_tags::get_for_series(db, row.id)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -1146,6 +1148,7 @@ async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeri
             )
         })
         .collect();
+    drop_pins_with_no_file(db, &row, &mut tags).await;
     ExistingSeries {
         id: row.id,
         title_romaji: row.title_romaji.clone(),
@@ -1158,6 +1161,56 @@ async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeri
         folder_name: row.folder_name,
         tags,
     }
+}
+
+/// Leave out the pins of episodes with no file on disk. A quality set by
+/// hand stays when its file is deleted, for the file that comes next, but
+/// until one does it is not a file the library holds. Asked of the disk,
+/// not of the tag's state, which a restored or re-imported file leaves
+/// blank. A library or a folder that can't be read shows nothing, and its
+/// pins hold.
+async fn drop_pins_with_no_file(
+    db: &SqlitePool,
+    row: &series::Series,
+    tags: &mut HashMap<i32, ExistingTag>,
+) {
+    if !tags.values().any(|t| t.manual_override) {
+        return;
+    }
+    let Some(cfg) = config::get_config(db).await.ok().flatten() else {
+        return;
+    };
+    let on_disk = own_season::read_files(
+        db,
+        row.id,
+        i64::from(row.episodes.unwrap_or(0)),
+        media::scan_series_folder(&cfg.media_root, &row.folder_name).await,
+    )
+    .await
+    .present_episodes();
+    let gone = |ep: &i32, t: &ExistingTag| t.manual_override && !on_disk.contains(ep);
+    if !tags.iter().any(|(ep, t)| gone(ep, t)) {
+        return;
+    }
+    let folder =
+        (!row.folder_name.is_empty()).then(|| Path::new(&cfg.media_root).join(&row.folder_name));
+    if !library_root::media_root_is_there(db, &cfg).await
+        || !post_processing::folder_is_known(&cfg.media_root, folder.as_deref()).await
+    {
+        return;
+    }
+    // A grab leaves a pinned row as it is, so the row does not say that one
+    // is under way.
+    let downloading = episode_tags::downloading_episodes(db, row.id).await;
+    tags.retain(|ep, t| {
+        if !gone(ep, t) {
+            return true;
+        }
+        t.manual_override = false;
+        t.quality_label = String::new();
+        t.state = "grabbed".to_string();
+        downloading.contains(ep)
+    });
 }
 
 /// Library row for the group's current pick: by AniList id, and by MAL id
