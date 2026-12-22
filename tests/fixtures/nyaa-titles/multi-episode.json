@@ -421,6 +421,84 @@
       },
       "verified": "hand",
       "note": "`to` after an episode marker is a range (AnimeTosho file list: 14 videos)"
+    },
+    {
+      "title": "Uma Musume Cinderella Gray S01 1080p BDRip DDP5.1 x264 (Vol 5) (Multi-Subs) (Umamusume: Cinderella Gray) (S01E14 S01E15 S01E16)",
+      "url": "https://nyaa.si/view/2094677",
+      "expect": {
+        "batch": true,
+        "seasons": [
+          1
+        ],
+        "episodes": [
+          14,
+          15,
+          16
+        ],
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a disc volume listing its episodes, one tag for each (3 files)"
+    },
+    {
+      "title": "Uma Musume Cinderella Gray S01 1080p BDRip DDP5.1 x264 (Vol 6 & Vol 7) (Multi-Subs) (Umamusume: Cinderella Gray) (S01E17 S01E18 S01E19 S01E20 S01E21 S01E22 S01E23)",
+      "url": "https://nyaa.si/view/2156119",
+      "expect": {
+        "batch": true,
+        "seasons": [
+          1
+        ],
+        "episodes": [
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23
+        ],
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "two disc volumes listing their episodes (7 files)"
+    },
+    {
+      "title": "[qiko] One Piece - Loguetown (Ep. 0045 + 0048 - 0053) [R2J DVDrip x264 AC3]",
+      "url": "https://nyaa.si/view/1751225",
+      "expect": {
+        "group": "qiko",
+        "batch": true,
+        "episodes": [
+          45,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53
+        ]
+      },
+      "verified": "hand",
+      "note": "an episode and a range joined by + (7 files)"
+    },
+    {
+      "title": "Lupin III - Part 2 (1980) Episode 145 & 155 (Miyazaki Collection) (BDRip 1432x1072p x265 HEVC MIX 2.0)(Dual Audio)[MICO XD]",
+      "url": null,
+      "expect": {
+        "group": "MICO XD",
+        "batch": true,
+        "seasons": [
+          2
+        ],
+        "season_part": 2,
+        "episodes": [
+          145,
+          155
+        ],
+        "year": 1980
+      },
+      "verified": "hand",
+      "note": "two episodes joined by & (2 files)"
     }
   ]
 }

@@ -1123,3 +1123,52 @@ fn a_padded_number_opens_a_range_after_any_end_of_the_name() {
         assert_eq!(episodes(title), [episode], "{title}");
     }
 }
+
+/// A title that lists what it holds, a tag for each episode or numbers
+/// joined by `+`, `&` or a comma, holds all of them.
+#[test]
+fn listed_episodes_are_all_read() {
+    for (title, held) in [
+        (
+            "Uma Musume Cinderella Gray S01 1080p BDRip DDP5.1 x264 (Vol 6 & Vol 7) (Multi-Subs) (Umamusume: Cinderella Gray) (S01E17 S01E18 S01E19 S01E20 S01E21 S01E22 S01E23)",
+            (17..=23).collect::<Vec<_>>(),
+        ),
+        (
+            "Uma Musume Cinderella Gray S01 1080p BDRip DDP5.1 x264 (Vol 5) (Multi-Subs) (Umamusume: Cinderella Gray) (S01E14 S01E15 S01E16)",
+            vec![14, 15, 16],
+        ),
+        (
+            "[qiko] One Piece - Loguetown (Ep. 0045 + 0048 - 0053) [R2J DVDrip x264 AC3]",
+            vec![45, 48, 49, 50, 51, 52, 53],
+        ),
+        (
+            "[Obscurerips] Slam Dunk Episode 1-14,16-20 (DVDrip) [Dual Audio (Geneon dub)]",
+            (1..=14).chain(16..=20).collect(),
+        ),
+        ("[Okay-Subs] Ishuzoku Reviewers Episodes 1&2", vec![1, 2]),
+    ] {
+        assert!(parse(title).is_batch(), "{title}");
+        assert_eq!(episodes(title), held, "{title}");
+    }
+}
+
+/// A second tag that is no further episode, and a count of something else,
+/// leave the release its one episode.
+#[test]
+fn a_stray_second_number_is_no_list() {
+    for (title, episode) in [
+        ("[Group] Show Title S02E05 (S01E17) [1080p]", 5),
+        ("[Group] Show Title S01E17 (S01E05) [1080p]", 17),
+        ("[Group] Show Title S01E17 (S02E05) [1080p]", 17),
+        ("[Group] Show Title S01E05 (S01E17) [1080p]", 5),
+        ("Show Title S01E05 S01E05v2 1080p", 5),
+        ("[Group] Show Title Episode 5 + 7 OVAs [1080p]", 5),
+        ("[Group] Show Title Ep 05 + 12 Specials [1080p]", 5),
+    ] {
+        assert_eq!(episodes(title), [episode], "{title}");
+        assert!(!parse(title).is_batch(), "{title}");
+    }
+    // A file keeps its first episode.
+    let file = crate::file_mode::parse_episode_span("show title s01e05 s01e06.mkv");
+    assert_eq!(file.map(|s| (s.first, s.last)), Some((5, 5)));
+}

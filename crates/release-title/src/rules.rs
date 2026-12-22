@@ -335,6 +335,54 @@ impl Ctx<'_> {
         }
     }
 
+    /// The episodes listed from number `k` on: `0045 + 0048 - 0053`,
+    /// `27,69,76`, `145 & 155`. `None` for one number or range alone. A
+    /// count of something else (`5 + 2 OVAs`) is no part of the list.
+    fn episode_list(&self, k: usize) -> Option<Vec<u32>> {
+        let mut list: Vec<u32> = Vec::new();
+        let mut at = k;
+        loop {
+            let a = self.episode_num(at)?;
+            let (b, end) = self.range_after(at, true).unwrap_or((a, at));
+            if b - a > super::MAX_EXPANDED_RANGE as u32 {
+                return None;
+            }
+            list.extend(a..=b);
+            let further = self
+                .next(end)
+                .filter(|&j| matches!(self.toks[j].kind, Kind::Comma | Kind::Plus | Kind::Amp))
+                .and_then(|j| self.next(j))
+                .filter(|&n| self.episode_num(n).is_some_and(|v| v > b))
+                .filter(|&n| {
+                    !self.next(n).is_some_and(|c| {
+                        matches!(
+                            self.class[c],
+                            Class::Special
+                                | Class::Sp
+                                | Class::Extra
+                                | Class::Movie
+                                | Class::Movies
+                        )
+                    })
+                });
+            match further {
+                Some(n) => at = n,
+                None => break,
+            }
+        }
+        // More than the one number or range it opened with.
+        (at != k).then_some(list)
+    }
+
+    /// `claim` for the episodes a title lists one by one.
+    fn list_claim(&self, list: Vec<u32>, season: Option<u32>, rule: ClaimRule) -> EpisodeClaim {
+        let first = list.first().copied().unwrap_or_default();
+        let last = list.last().copied().unwrap_or(first);
+        let mut claim = self.claim(first, last, season, rule);
+        claim.list = list.into_iter().map(|n| n as i32).collect();
+        claim
+    }
+
     /// Whether the range starting at number `k` is written tight: the
     /// operator glued on both sides and two digits or more each side.
     fn tight_from(&self, k: usize) -> bool {
@@ -1207,6 +1255,38 @@ fn tag_run_is_tight(lower: &str, ctx: &Ctx, i: usize) -> bool {
     inner && glued
 }
 
+/// `(S01E17 S01E18 S01E19)`: a disc volume listing what it holds, one tag
+/// for each episode. Read from the first tag, which ends at token `end`,
+/// for as long as the next tag follows directly, names the same season and
+/// counts up. A tag further on, in a bracket of its own or of another
+/// season is another numbering of the same episode.
+fn listed_tags(ctx: &Ctx, end: usize, season: u32, first: u32, last: u32) -> Option<Vec<u32>> {
+    let mut list: Vec<u32> = (first..=last).collect();
+    let mut top = last;
+    let mut at = end;
+    while let Some(mut n) = ctx.next(at) {
+        if matches!(ctx.toks[n].kind, Kind::Comma | Kind::Plus | Kind::Amp) {
+            let Some(after) = ctx.next(n) else { break };
+            n = after;
+        }
+        match ctx.class[n] {
+            Class::Tag {
+                season: s,
+                first: a,
+                last: b,
+                ..
+            } if s == season && a > top => {
+                let (b, tail) = ctx.extend_glued(b, n);
+                list.extend(a..=b);
+                top = b;
+                at = tail;
+            }
+            _ => break,
+        }
+    }
+    (top > last).then_some(list)
+}
+
 /// `S01 (hchcsen fixed E21)`, `(Season 1,2,3 & Fixed S03E05,S03E06)`,
 /// `01-08 END (Corrected ep 7)`: an episode a pack's note says was mended.
 /// It names no episode of its own: the season or range before it is what
@@ -1257,7 +1337,10 @@ fn tag_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
                 last,
                 ..
             } => {
-                let (last, _) = ctx.extend_glued(last, i);
+                let (last, end) = ctx.extend_glued(last, i);
+                if let Some(list) = listed_tags(ctx, end, season, first, last) {
+                    return Some(ctx.list_claim(list, Some(season), ClaimRule::Tag));
+                }
                 let mut claim = ctx.claim(first, last, Some(season), ClaimRule::Tag);
                 claim.tight = first == last || tag_run_is_tight(&ctx.toks[i].lower, ctx, i);
                 return Some(claim);
@@ -1454,6 +1537,13 @@ fn prefix_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
                 k = ctx.next(k)?;
             }
             if let Some(a) = ctx.episode_num(k) {
+                if let Some(list) = ctx.episode_list(k) {
+                    return Some(ctx.list_claim(
+                        list,
+                        ctx.season_marker_before(i),
+                        ClaimRule::EpisodePrefix,
+                    ));
+                }
                 let last = ctx
                     .range_after(k, true)
                     .or_else(|| ctx.to_range(k))
@@ -1496,22 +1586,12 @@ fn episode_word_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
             let Some(a) = ctx.episode_num(k) else {
                 continue;
             };
-            // `Episode 27,69,76`.
-            let mut list = vec![a as i32];
-            let mut at = k;
-            while let Some(c) = ctx.next(at)
-                && ctx.toks[c].kind == Kind::Comma
-                && let Some(n) = ctx.next(c)
-                && let Some(v) = ctx.episode_num(n)
-            {
-                list.push(v as i32);
-                at = n;
-            }
-            if list.len() > 1 {
-                let mut claim = ctx.claim(a, a, None, ClaimRule::EpisodeWord);
-                claim.last = *list.iter().max().unwrap_or(&claim.first);
-                claim.list = list;
-                return Some(claim);
+            if let Some(list) = ctx.episode_list(k) {
+                return Some(ctx.list_claim(
+                    list,
+                    ctx.season_marker_before(i),
+                    ClaimRule::EpisodeWord,
+                ));
             }
             let last = ctx
                 .range_after(k, true)

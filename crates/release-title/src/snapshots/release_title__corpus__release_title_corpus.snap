@@ -552,6 +552,8 @@ Link Click S04E12 SUBFRENCH 720p CR WEB-DL AAC2.0 x264-Tsundere-Raws (VOSTFR, Sh
     eps=12 season=4 group=Tsundere-Raws res=720 amb=- [] series=Link Click
 Love.After.World.Domination.S01.v2.1080p.BluRay.Dual-Audio.Opus.5.1.x265-YURASUKA (Koi wa Sekai Seifuku no Ato de)
     eps=- season=1 group=YURASUKA res=1080 amb=- [batch] series=Love After World Domination S01
+Lupin III - Part 2 (1980) Episode 145 & 155 (Miyazaki Collection) (BDRip 1432x1072p x265 HEVC MIX 2.0)(Dual Audio)[MICO XD]
+    eps=145,155 season=2 group=MICO XD res=1072 amb=- [batch] series=Lupin III - Part 2
 Lupin III - TV Series [Dual Audio Only] (BDRip UNCENSORED 1080p x265 HEVC OPUS 2.0x2)[MICO XD]
     eps=- season=- group=MICO XD res=1080 amb=- [] series=Lupin III - TV Series
 MAGICAL GIRL RAISING PROJECT restart S01E03 1080p AMZN WEB-DL DDP2.0 H.264-VARYG (Mahou Shoujo Ikusei Keikaku: restart, Multi-Subs)
@@ -779,7 +781,7 @@ S02E04E05.720p.BluRay-FUTV
 S02E10 6-50 to SLC [SDTV]
     eps=10 season=2 group=SDTV res=- amb=- [] series=-
 S03E01.S03E02.720p.HDTV.X264-DIMENSION
-    eps=1 season=3 group=DIMENSION res=720 amb=- [] series=-
+    eps=1-2 season=3 group=DIMENSION res=720 amb=- [batch] series=-
 S03E03 - Part 3 Seventeen Seconds [1080p]
     eps=3 season=3 group=- res=1080 amb=- [] series=-
 S03E09 WS PDTV XviD FUtV
@@ -1221,7 +1223,7 @@ Series.S02E01.720p.WEB-DL.DD5.1.H.264.mkv
 Series.S03E01-06.DUAL.BDRip.XviD.AC3.-HELLYWOOD
     eps=1-6 season=3 group=HELLYWOOD res=- amb=- [batch] series=Series
 Series.S03E01.S03E02.720p.HDTV.X264-DIMENSION
-    eps=1 season=3 group=DIMENSION res=720 amb=- [] series=Series
+    eps=1-2 season=3 group=DIMENSION res=720 amb=- [batch] series=Series
 Series.S03E10.Alexandra.720p.WEB-DL.AAC2.0.H.264-CROM.mkv
     eps=10 season=3 group=CROM res=720 amb=- [file] series=Series
 Series.S04E09.Swan.Song.1080p.WEB-DL.DD5.1.H.264-ECI
@@ -1255,7 +1257,7 @@ Series.Title.2009.S01E14.HDTV.XviD-LOL
 Series.Title.2010.S02E14.HDTV.XviD-LOL
     eps=14 season=2 group=LOL res=- amb=- [] series=Series Title 2010
 Series.Title.2x04.2x05.720p.BluRay-FUTV
-    eps=4 season=2 group=FUTV res=720 amb=- [] series=Series Title
+    eps=4-5 season=2 group=FUTV res=720 amb=- [batch] series=Series Title
 Series.Title.4x05.HDTV.XviD-LOL
     eps=5 season=4 group=LOL res=- amb=- [] series=Series Title
 Series.Title.525
@@ -1794,6 +1796,10 @@ Tsuihou sareta Cheat Fuyo Majutsushi wa Kimama na Second Life wo Ouka suru | Chi
     eps=4 season=1 group=- res=1080 amb=- [] series=Tsuihou sareta Cheat Fuyo Majutsushi wa Kimama na Second Life wo Ouka suru / Chii Fuyo / Изгнанный читер-чародей наслаждается беззаботной второй жизнью
 Turkish show 60.Bolum (31.01.2023) 720p WebDL AAC H.264 - TURG
     eps=- season=- group=- res=720 amb=- [] series=Turkish show 60 Bolum
+Uma Musume Cinderella Gray S01 1080p BDRip DDP5.1 x264 (Vol 5) (Multi-Subs) (Umamusume: Cinderella Gray) (S01E14 S01E15 S01E16)
+    eps=14-16 season=1 group=- res=1080 amb=- [batch] series=Uma Musume Cinderella Gray S01
+Uma Musume Cinderella Gray S01 1080p BDRip DDP5.1 x264 (Vol 6 & Vol 7) (Multi-Subs) (Umamusume: Cinderella Gray) (S01E17 S01E18 S01E19 S01E20 S01E21 S01E22 S01E23)
+    eps=17-23 season=1 group=- res=1080 amb=- [batch] series=Uma Musume Cinderella Gray S01
 Uncles Obsession with Cute Things S01E04 Chief Oji and Sweet Things 1080p CR WEB-DL AAC2.0 H.264-VARYG (Ojisan wa Kawaii Mono ga Osuki., Multi-Subs)
     eps=4 season=1 group=VARYG res=1080 amb=- [] series=Uncles Obsession with Cute Things
 Uncles Obsession with Cute Things S01E04 SUBFRENCH 1080p CR WEB-DL AAC2.0 x264-Tsundere-Raws (VOSTFR, Ojisan wa Kawaii Mono ga Osuki, Pops Loves Kawaii Stuff, This Uncle Likes Cute Things, Ojikawa)
@@ -6394,6 +6400,8 @@ Zhen Wu Dianfeng (The Peak of True Martial Arts) S01-S04
     eps=7 season=2 group=orion origin res=1080 amb=- [] series=Anime-Series Title S02
 [pwh] Zegapain movies, ADP, STA [US BD] 1080p, AV1, Opus, PGS
     eps=- season=- group=pwh res=1080 amb=- [batch] series=Zegapain movies, ADP, STA
+[qiko] One Piece - Loguetown (Ep. 0045 + 0048 - 0053) [R2J DVDrip x264 AC3]
+    eps=45,48,49,50,51,52,53 season=- group=qiko res=- amb=- [batch] series=One Piece - Loguetown
 [qx] Touhou Gensou Mangekyou OVA 20 [BDRip 1920x1080 x264] [preliminary version]
     eps=- season=- group=qx res=1080 amb=- [special] series=Touhou Gensou Mangekyou OVA
 [ron] Mahou Shoujo Lyrical Nanoha Vivid - 12.5 (recap) [30931C42].mkv
