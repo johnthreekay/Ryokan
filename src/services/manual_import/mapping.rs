@@ -43,14 +43,15 @@ use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
 
-use super::{CandidateFile, SeriesGroup, matching, parse};
+use super::{CandidateFile, SeriesGroup, entry_anchors, matching, parse};
 use crate::models::{local_metadata, series};
 use crate::services::anibridge::{self, EpisodeSpan, map_tmdb_episode};
 use crate::services::anilist::{self, AnimeDetail, AnimeEntry};
 use crate::services::anime_relations;
-use crate::services::media::EpisodeFile;
+use crate::services::media::{self, EpisodeFile};
 use crate::services::own_season::{OwnSeason, Owner};
 use crate::services::post_processing::OVERFLOW_ALLOWANCE;
+use crate::services::release_title;
 use crate::services::source::{self, Source};
 
 /// A search-style entry from a by-id detail fetch, for a mapped
@@ -678,6 +679,16 @@ fn left_as_parsed(mut group: SeriesGroup, al: i64, season: i32, error: &str) -> 
     group
 }
 
+/// Whether the group matched an OVA or the like, whose own files its name
+/// says (`Show OAD - 08`), and `entry` is a TV season that file is only a
+/// special of. The number then counts the match's episodes, and neither the
+/// season of the folder nor the sequel chain makes it one of `entry`'s.
+fn is_only_a_special_of(f: &CandidateFile, pick: Option<&AnimeEntry>, entry: &AnimeEntry) -> bool {
+    pick.is_some_and(|p| !media::is_tv_format(&p.format))
+        && media::is_tv_format(&entry.format)
+        && release_title::parse(&f.file_name).is_special_for(&entry_anchors(entry))
+}
+
 /// Resolve the groups of one title through the mappings into the groups
 /// that replace them: one per AniList entry their files map to, then the
 /// uncovered files under the search's pick, unticked when it has no such
@@ -894,6 +905,20 @@ async fn map_group(db: &SqlitePool, read: Read) -> Vec<SeriesGroup> {
                 f
             }));
         }
+    }
+    // `Season 04/Show OAD - 08` is not the fourth season's episode 8.
+    for (idx, files) in &mut mapped {
+        let Some(entry) = candidates.iter().find(|e| e.id == order[*idx]) else {
+            continue;
+        };
+        let (specials, own): (Vec<_>, Vec<_>) = std::mem::take(files)
+            .into_iter()
+            .partition(|f| is_only_a_special_of(f, group.picked(), entry));
+        *files = own;
+        unmapped.extend(specials.into_iter().map(|mut f| {
+            f.episode = f.source_episode.take().or(f.episode);
+            f
+        }));
     }
     mapped.retain(|_, files| !files.is_empty());
     if mapped.is_empty() {
@@ -1967,6 +1992,15 @@ pub fn route_absolute(
     (buckets.into_iter().collect(), leftovers)
 }
 
+/// The highest episode number among the files `counted` takes, or 0.
+fn highest(files: &[CandidateFile], counted: impl Fn(&CandidateFile) -> bool) -> i32 {
+    let numbers = files
+        .iter()
+        .filter(|f| counted(f))
+        .filter_map(|f| f.episode);
+    numbers.max().unwrap_or(0)
+}
+
 /// Resolve absolute numbering for a seasonless group whose numbers run
 /// past the matched entry's count. Groups the TMDB mapping shaped, groups
 /// with a season, and groups that fit come back unchanged. The chain is
@@ -1982,13 +2016,7 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
     let Some(count) = pick.episodes.filter(|n| *n > 0) else {
         return vec![group];
     };
-    let last = group
-        .files
-        .iter()
-        .filter(|f| !counts_specials(f, &pick))
-        .filter_map(|f| f.episode)
-        .max()
-        .unwrap_or(0);
+    let last = highest(&group.files, |f| !counts_specials(f, &pick));
     if pick.id <= 0 || last <= count {
         return vec![group];
     }
@@ -2001,16 +2029,24 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
         }
         return vec![group];
     }
+    // Neither a special nor an OVA's file is counted on to the sequel.
+    let stays = |f: &CandidateFile| {
+        counts_specials(f, &pick)
+            || chain
+                .iter()
+                .any(|e| is_only_a_special_of(f, Some(&pick), e))
+    };
+    let last = highest(&group.files, |f| !stays(f));
+    if last <= count {
+        return vec![group];
+    }
     let reached = if pick.format == "MOVIE" {
         1
     } else {
         entries_reached(last, &chain)
     };
-    let (specials, episodes): (Vec<CandidateFile>, Vec<CandidateFile>) = group
-        .files
-        .iter()
-        .cloned()
-        .partition(|f| counts_specials(f, &pick));
+    let (specials, episodes): (Vec<CandidateFile>, Vec<CandidateFile>) =
+        group.files.iter().cloned().partition(|f| stays(f));
     let (mut buckets, leftovers) = route_absolute(&episodes, &chain[..reached]);
     if !buckets.iter().any(|(idx, _)| *idx > 0) {
         let mut group = group;

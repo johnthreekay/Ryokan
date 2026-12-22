@@ -124,7 +124,8 @@ pub struct CandidateFile {
     pub episode: Option<i32>,
     /// How many episodes the file holds: 1 usually, 2 for `S01E05-E06`.
     pub episode_count: i32,
-    /// See `parse::ParsedFile::special`.
+    /// See `parse::ParsedFile::special`. Read anew for each pick by
+    /// [`reread_with_pick`].
     pub special: bool,
     /// See `parse::ParsedFile::special_by_place`. Settled anew for each
     /// pick by [`specials::settle`].
@@ -1100,9 +1101,11 @@ fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
 /// in the series' own name is no episode (`Mob Psycho 100 (BD).mkv`), and
 /// after the name a bare number is. A disc extra's number (`Show -
 /// Interview 4.mkv`) is none either, and only the name can tell it from a
-/// show called that. With no pick the plain reading returns. A file whose
-/// name reads nothing keeps the parse step's number. Whether a file in a
-/// specials folder is a special depends on the pick too.
+/// show called that. So can only the name tell the marker of a TV series'
+/// special (`Show OAD - 08`) from the end of a show's own name. With no pick
+/// the plain reading returns. A file whose name reads nothing keeps the
+/// parse step's number. Whether a file in a specials folder is a special
+/// depends on the pick too.
 async fn reread_with_pick(g: &mut SeriesGroup) {
     let anchors = g.picked().map(entry_anchors);
     for f in &mut g.files {
@@ -1117,6 +1120,8 @@ async fn reread_with_pick(g: &mut SeriesGroup) {
         };
         f.episode = read.map(|s| s.first);
         f.episode_count = read.map_or(1, |s| s.count());
+        f.special =
+            read.unwrap_or(plain).special || media::path_names_specials(Path::new(&f.rel_path));
     }
     specials::settle(g).await;
 }
@@ -1646,6 +1651,29 @@ mod tests {
         g.pick = Some(1);
         reread_with_pick(&mut g).await;
         assert_eq!(g.files[0].episode, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_marker_that_ends_the_shows_name_is_a_tv_series_special() {
+        let special = async |file: &str, title: &str, name: &str, format: &str| {
+            let mut entry = tv(1, name);
+            entry.format = format.into();
+            let mut g = picked_group(title, vec![cf(file, None, None, Some(8), None)], entry);
+            reread_with_pick(&mut g).await;
+            assert_eq!(g.files[0].episode, Some(8), "{file}");
+            g.files[0].is_special_of(&g.candidates[0])
+        };
+        let oad = "[Erai-raws] Shingeki no Kyojin OAD - 08 END [1080p][Multiple Subtitle].mkv";
+        let title = "Shingeki no Kyojin OAD";
+        assert!(special(oad, title, "Shingeki no Kyojin", "TV").await);
+        assert!(!special(oad, title, "Shingeki no Kyojin OVA", "OVA").await);
+        // The show's own name.
+        let show = "A Returner's Magic Should Be Special";
+        let weekly = format!("[Group] {show} - 08 (1080p).mkv");
+        assert!(!special(&weekly, show, show, "TV").await);
+        // The folder says it, whatever the name does.
+        let kept = "Show/Specials/Show - 08.mkv";
+        assert!(special(kept, "Show", "Show", "TV").await);
     }
 
     #[tokio::test]

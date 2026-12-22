@@ -835,6 +835,52 @@ const MEDIA: &[Media] = &[
         None,
     ),
     (1535, "Death Note", "Death Note", "TV", 37, 2006, None),
+    (
+        18397,
+        "Shingeki no Kyojin OVA",
+        "Attack on Titan OVA",
+        "OVA",
+        3,
+        2013,
+        None,
+    ),
+    (
+        110277,
+        "Shingeki no Kyojin: The Final Season",
+        "Attack on Titan Final Season",
+        "TV",
+        16,
+        2021,
+        None,
+    ),
+    (
+        517,
+        "School Rumble Ichi Gakki Hoshuu",
+        "School Rumble OVA",
+        "OVA",
+        2,
+        2005,
+        Some(846),
+    ),
+    (
+        846,
+        "School Rumble Ni Gakki",
+        "School Rumble 2nd Term",
+        "TV",
+        26,
+        2006,
+        None,
+    ),
+    (
+        21316,
+        "High School Fleet",
+        "High School Fleet",
+        "TV",
+        12,
+        2016,
+        None,
+    ),
+    (97667, "High School Fleet OVA", "", "OVA", 2, 2017, None),
     // Not out yet, so AniList has no count: 0 reads as unknown.
     (
         206874,
@@ -984,15 +1030,6 @@ const MEDIA: &[Media] = &[
         None,
     ),
     (
-        14751,
-        "Bishoujo Senshi Sailor Moon: Crystal",
-        "Pretty Guardian Sailor Moon Crystal: Seasons 1-2",
-        "ONA",
-        26,
-        2014,
-        None,
-    ),
-    (
         103712,
         "Bishoujo Senshi Sailor Moon: Eternal - Kouhen",
         "Pretty Guardian Sailor Moon Eternal The Movie Part 2",
@@ -1073,6 +1110,24 @@ const MEDIA: &[Media] = &[
         2025,
         None,
     ),
+    (
+        14751,
+        "Bishoujo Senshi Sailor Moon: Crystal",
+        "Pretty Guardian Sailor Moon Crystal: Seasons 1-2",
+        "ONA",
+        26,
+        2014,
+        Some(21462),
+    ),
+    (
+        21462,
+        "Bishoujo Senshi Sailor Moon: Crystal - Death Busters-hen",
+        "Pretty Guardian Sailor Moon Crystal: Season 3",
+        "TV",
+        13,
+        2016,
+        None,
+    ),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -1112,6 +1167,7 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("SPY x FAMILY Cour 2", &[142838]),
     ("Case Closed", &[235, 2512]),
     ("Lord of Mysteries", &[137667, 199448, 206874, 206875]),
+    ("Sailor Moon Crystal", &[14751, 21462]),
     ("Guimi Zhi Zhu", &[206874, 206875, 199448, 137667]),
     ("That Time I Got Reincarnated as a Slime", &[101280, 161802]),
     ("Kaguya-sama Love Is War", &[101921, 112641, 194884]),
@@ -1177,6 +1233,10 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("Shounen Season 2", &[170892]),
     ("Shounen", &[170892]),
     ("Spice and Wolf", &[145728]),
+    ("Shingeki no Kyojin OAD", &[18397]),
+    ("School Rumble OVA", &[517]),
+    ("High School Fleet", &[21316, 97667]),
+    ("High School Fleet OVA", &[97667, 21316]),
 ];
 
 fn media_json(m: &Media) -> serde_json::Value {
@@ -1391,6 +1451,8 @@ async fn start_franchises() -> MockServer {
         (275039, 0, 5, 5, 160850, 1),
         (275039, 1, 1, 14, 14751, 1),
         (275039, 2, 1, 12, 14751, 15),
+        (1429, 0, 1, 3, 18397, 1),
+        (1429, 4, 1, 16, 110277, 1),
     ])
     .await;
     mock
@@ -1398,8 +1460,10 @@ async fn start_franchises() -> MockServer {
 
 async fn stop_franchises() {
     anibridge::clear_cache_for_tests().await;
+    // Not unset: an import's hydration may still be running, and would ask
+    // the real AniList.
     unsafe {
-        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9");
     }
     anilist::reset_state_for_tests();
 }
@@ -1870,6 +1934,61 @@ async fn a_web_series_specials_are_not_counted_on_to_its_sequel() {
         ),
     ])
     .await;
+    stop_franchises().await;
+}
+
+/// An OVA's files keep their numbers with the OVA: the season folder they
+/// are in, and the season that follows the OVA, are the TV series'.
+#[tokio::test]
+async fn an_ovas_files_are_not_a_tv_seasons_episodes() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let expected = [
+        (
+            "Attack on Titan/Season 04/[Erai-raws] Shingeki no Kyojin OAD - 08 END [1080p][Multiple Subtitle].mkv",
+            18397,
+            8,
+        ),
+        ("School Rumble/School Rumble OVA - 01 (DVD).mkv", 517, 1),
+        ("School Rumble/School Rumble OVA - 03 (DVD).mkv", 517, 3),
+    ];
+    let paths = expected.map(|(path, _, _)| path);
+    for ((path, id, ep), got) in expected.into_iter().zip(proposed(&paths).await) {
+        assert_eq!((got.0, got.1), (id, Some(ep)), "{path}");
+    }
+    stop_franchises().await;
+}
+
+/// One marked special in the folder does not keep the episodes beside it
+/// from the season they are counted on to.
+#[tokio::test]
+async fn a_special_beside_a_web_seriess_episodes_keeps_none_from_the_sequel() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let expected = [
+        (
+            "Sailor Moon Crystal/Sailor Moon Crystal - 25.mkv",
+            14751,
+            25,
+        ),
+        ("Sailor Moon Crystal/Sailor Moon Crystal - 27.mkv", 21462, 1),
+        (
+            "Sailor Moon Crystal/Sailor Moon Crystal - 39.mkv",
+            21462,
+            13,
+        ),
+        (
+            "Sailor Moon Crystal/Sailor Moon Crystal - SP1.mkv",
+            14751,
+            1,
+        ),
+    ];
+    let paths = expected.map(|(path, _, _)| path);
+    for ((path, id, ep), got) in expected.into_iter().zip(proposed(&paths).await) {
+        assert_eq!((got.0, got.1), (id, Some(ep)), "{path}");
+    }
     stop_franchises().await;
 }
 
@@ -3045,6 +3164,54 @@ mod imports {
             let expected = vec![format!("Season 01/{real}"), format!("Specials/{special}")];
             assert_eq!(got, (expected, vec![12], 0), "{folder}");
         }
+        stop_franchises().await;
+    }
+
+    /// The OVA's second file, matched by hand to the show whose real episode
+    /// 2 the library holds at a lower quality.
+    #[tokio::test]
+    async fn an_ova_picked_as_the_show_replaces_no_episode() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let mut l = library().await;
+        let real = "[Group] High School Fleet - 02 (WEB 480p).mkv";
+        let ova = "High School Fleet OVA - 02 (BD 1080p) [Anarchy].mkv";
+        let base = l.src.clone();
+        l.src = base.join("have");
+        put(&l.src.join(real));
+        let id = scan(&l, ImportMode::Copy).await;
+        assert_eq!(confirm(&l, id).await.files_written, 1);
+
+        l.src = base.join("ova");
+        put(&l.src.join(ova));
+        let id = scan(&l, ImportMode::Copy).await;
+        let picked = || {
+            let s = session::get(&l.state.import_sessions, &id).unwrap();
+            let entry = s.groups[0].picked().unwrap();
+            let file = &s.groups[0].files[0];
+            (entry.id, file.episode, file.is_special_of(entry))
+        };
+        assert_eq!(picked(), (97667, Some(2), false));
+        // To the show, back to the OVA, and to the show again.
+        for (pick, special) in [(21316, true), (97667, false), (21316, true)] {
+            manual_import::pick_by_id(&l.state, &id, 0, pick)
+                .await
+                .unwrap();
+            assert_eq!(picked(), (pick, Some(2), special));
+        }
+        let report = confirm(&l, id).await;
+
+        assert_eq!(
+            (report.files_written, report.files_replaced),
+            (1, 0),
+            "{report:?}"
+        );
+        assert_eq!(
+            placed(&l),
+            [format!("Season 01/{real}"), format!("Specials/{ova}")]
+        );
+        assert_eq!(completed(&l, 21316).await, [2]);
         stop_franchises().await;
     }
 
