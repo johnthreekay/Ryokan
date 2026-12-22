@@ -286,6 +286,11 @@ struct SeriesMeta {
     /// `SequelBase::side_entry`): the season's OVA or specials, named by
     /// the season only in a release that says it is a special.
     side_season_bases: Vec<(String, i32)>,
+    /// `season_bases` cut once more, for a part's name whose first cut only
+    /// took the part off: "Mushoku Tensei" and 2 for "Mushoku Tensei II:
+    /// Isekai Ittara Honki Dasu Part 2". It names every part of the season,
+    /// so it counts for a number only this one has (`named_by_season`).
+    whole_season_bases: Vec<(String, i32)>,
     /// The names the franchise's absolute-numbered releases carry,
     /// collapsed: every cut name, the franchise names of the cached
     /// detail, and the titles of the entries before this one
@@ -441,6 +446,7 @@ impl SeriesMeta {
             .collect();
         let mut season_bases: Vec<(String, i32)> = Vec::new();
         let mut side_season_bases: Vec<(String, i32)> = Vec::new();
+        let mut whole_season_bases: Vec<(String, i32)> = Vec::new();
         let mut franchise_names: HashSet<String> = HashSet::new();
         let mut known_words: HashSet<String> = alias_forms
             .iter()
@@ -462,6 +468,13 @@ impl SeriesMeta {
                 }
                 continue;
             }
+            if let Some(whole) = auto_search::sequel_base(&cut.name)
+                && !whole.side_entry
+                && named_season == i32::try_from(whole.position).ok()
+            {
+                let name = auto_search::normalize_title(&whole.name);
+                whole_season_bases.push((collapse_alias(&name), whole.position as i32));
+            }
             known_words.extend(auto_search::name_words(&base));
             if own_season {
                 season_bases.push((collapsed.clone(), cut.position as i32));
@@ -472,6 +485,7 @@ impl SeriesMeta {
             own_names,
             season_bases,
             side_season_bases,
+            whole_season_bases,
             franchise_names,
             known_words,
             series: series.clone(),
@@ -701,7 +715,9 @@ impl SeriesMeta {
     /// E01` is not "Diamond no Ace act II: Second Season". A season's OVA
     /// or specials (`side_season_bases`) are named this way only by a
     /// release that says it is a special: `One Punch Man S2 - OVA4`, not
-    /// the season's own `S2 - 04`.
+    /// the season's own `S2 - 04`. The name of the whole season
+    /// (`whole_season_bases`) is a later part's only with a number counted
+    /// on to it: `Mushoku Tensei S2 - 13`, never `S2 - 05`.
     fn named_by_season(&self, parsed: &ParsedRelease) -> bool {
         let Some(season) = parsed.season_hint else {
             return false;
@@ -720,7 +736,16 @@ impl SeriesMeta {
         };
         !name.is_empty()
             && (named(&self.season_bases)
-                || (parsed.title.special && named(&self.side_season_bases)))
+                || (parsed.title.special && named(&self.side_season_bases))
+                || (named(&self.whole_season_bases)
+                    && self
+                        .series
+                        .numbering()
+                        .counted_on_in_season(
+                            season,
+                            &parsed.title.for_series(&self.anchors).episodes,
+                        )
+                        .is_some()))
     }
 
     /// Whether the release is named by the franchise alone, with no
@@ -4303,6 +4328,14 @@ fn resolve_episode_numbers(
             return (reading.clone(), "explicit_season");
         }
     } else {
+        // `S2 - 13` of a season numbered on through its parts, as the grab's
+        // list and the import read it.
+        if let Some(counted_on) = parsed
+            .season_hint
+            .and_then(|season| numbering.counted_on_in_season(season, reading))
+        {
+            return (counted_on, "absolute_mapped");
+        }
         if parsed.season_bound {
             return (reading.clone(), "explicit_season");
         }

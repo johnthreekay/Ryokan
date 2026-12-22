@@ -487,6 +487,81 @@ async fn relate(
     .unwrap();
 }
 
+/// Season 2's second part, whose episode 1 SubsPlease posted as `S2 - 13`.
+#[tokio::test]
+async fn a_weekly_numbered_on_through_the_season_is_the_second_parts() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let first = (
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 2",
+    );
+    let second = (
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+        "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+    );
+    let next = "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv";
+    let own = "[SubsPlease] Mushoku Tensei S2 - 05 (1080p) [E691CDB3].mkv";
+    for with_first in [true, false] {
+        let db = in_memory_pool().await;
+        let of_first = if with_first {
+            Some(seed_cached(&db, 146065, first, 12, (2023, 2023)).await)
+        } else {
+            None
+        };
+        let of_second = seed_cached(&db, 166873, second, 12, (2024, 2024)).await;
+        relate(
+            &db,
+            146065,
+            "SEQUEL",
+            (166873, second, "TV", Some(12), 2024),
+        )
+        .await;
+        relate(
+            &db,
+            166873,
+            "PREQUEL",
+            (146065, first, "TV", Some(12), 2023),
+        )
+        .await;
+        // The curated rule's 12 before it, all in TVDB's season 2.
+        sqlx::query(
+            "UPDATE series SET cumulative_prior_episodes = 12, \
+             cumulative_offset_source = 'rule', cumulative_offset_season = 2, \
+             cumulative_offset_season_prior = 12 WHERE id = ?",
+        )
+        .bind(of_second)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let (summary, _, decisions) = sync(&db, &[next, own]).await;
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        let mut taken: Vec<(String, i64, Vec<i32>)> = pending
+            .iter()
+            .map(|grab| {
+                (
+                    grab.hash.clone(),
+                    grab.series_id,
+                    grab.episode_numbers.clone(),
+                )
+            })
+            .collect();
+        taken.sort_unstable();
+        let mut expected = vec![(hash(1), of_second, vec![1])];
+        expected.extend(of_first.map(|id| (hash(2), id, vec![5])));
+        assert_eq!(taken, expected, "{summary:?}\n{decisions:#?}");
+
+        // autobrr's push of the week after.
+        let state = build_test_app_state(db, None);
+        let cfg = ryokan::models::config::Config::default();
+        let title = "[SubsPlease] Mushoku Tensei S2 - 14 (1080p).mkv";
+        let pushed = ryokan::services::rss::judge_push(&state, &cfg, title, "", None)
+            .await
+            .map(|grab| (grab.series.id, grab.episodes));
+        assert_eq!(pushed, Ok((of_second, vec![2])));
+    }
+}
+
 /// The 1997 series' sequels in the relation cache, as the walk an add
 /// starts leaves them.
 async fn relate_sequels(db: &sqlx::SqlitePool) {

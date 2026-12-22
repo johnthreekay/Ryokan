@@ -328,6 +328,30 @@ impl Numbering {
         self.tag_prior(season).is_some()
     }
 
+    /// The episodes the `numbers` of a release of season `season` are when
+    /// its group numbers the season on through its parts: `Mushoku Tensei
+    /// S2 - 13`, after a first part of 12, is Part 2's episode 1. `None`
+    /// unless they can only be that: past the series' own count, and within
+    /// it once counted on.
+    ///
+    /// For a number with no real tag, which counts on from
+    /// [`Numbering::offset`] wherever a file is read. So only where that is
+    /// what comes before the entry in its season: Re:Zero 2nd Season Part 2's
+    /// `S2 - 14` would be imported as its episode 14.
+    pub fn counted_on_in_season(
+        &self,
+        season: i32,
+        numbers: &HashSet<i32>,
+    ) -> Option<HashSet<i32>> {
+        let prior = self
+            .tag_prior(season)
+            .filter(|prior| self.reading == Reading::Either && *prior == self.offset)?;
+        let count = self.own_count?;
+        let (first, last) = (*numbers.iter().min()?, *numbers.iter().max()?);
+        (first > prior && last > count && last - prior <= count)
+            .then(|| numbers.iter().map(|n| n - prior).collect())
+    }
+
     /// The reading for the numbers of a release whose claim is a real
     /// season tag of season `tag_season` (`S01E07`), `None` for every
     /// other claim. A tag of [`Numbering::tag_season`] reads absolute
@@ -674,6 +698,38 @@ mod tests {
             prior: 13,
         }));
         assert_eq!(rezero.counted_on(38), Numbering::relative());
+    }
+
+    /// Mushoku Tensei II Part 2, 12 episodes after 12 in TVDB's season 2.
+    #[test]
+    fn a_season_numbered_on_through_its_parts_reads_past_the_count_only() {
+        let part = |offset, prior, count| {
+            Numbering::resolve(offset, OffsetSource::Rule, NumberingSetting::Automatic)
+                .with_tag_season(Some(TagSeason { season: 2, prior }))
+                .with_own_count(count)
+        };
+        let n = part(12, 12, Some(12));
+        assert_eq!(n.counted_on_in_season(2, &set(&[13])), Some(set(&[1])));
+        assert_eq!(n.counted_on_in_season(2, &set(&[24])), Some(set(&[12])));
+        assert_eq!(
+            n.counted_on_in_season(2, &set(&[13, 14])),
+            Some(set(&[1, 2]))
+        );
+        // The first part's, a season's of both parts, and past the season.
+        for numbers in [&[5][..], &[12, 13], &[25], &[]] {
+            assert_eq!(n.counted_on_in_season(2, &set(numbers)), None);
+        }
+        assert_eq!(n.counted_on_in_season(1, &set(&[13])), None);
+        // `- 13` can be the finale of a part of 13, and of one with no count.
+        for count in [Some(13), None] {
+            assert_eq!(
+                part(12, 12, count).counted_on_in_season(2, &set(&[13])),
+                None
+            );
+        }
+        // A bare 14 of Re:Zero's is no episode past the 38 before it.
+        let n = part(38, 13, Some(12));
+        assert_eq!(n.counted_on_in_season(2, &set(&[14])), None);
     }
 
     /// Re:Zero 2nd Season Part 2: 38 episodes before it in the show, 13 in

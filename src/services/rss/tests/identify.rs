@@ -651,7 +651,12 @@ fn a_cour_with_an_episode_0_leaves_13_to_the_next_one() {
             row.cumulative_prior_episodes = before;
             row
         };
-        let (first, second) = (row(1, first, before), row(2, second, 12));
+        let first = row(1, first, before);
+        // Where TVDB has the second cour, as its row stores it.
+        let placed = graph.tvdb.iter().find(|r| r.id == second).unwrap();
+        let mut second = row(2, second, 12);
+        second.cumulative_offset_season = Some(placed.season);
+        second.cumulative_offset_season_prior = placed.episode_offset;
         let taken = |title: &str, tracked: &[&series::Series]| {
             let all: Vec<SeriesMeta> = tracked.iter().map(|s| meta(s, &graph)).collect();
             identified_series_match(&item(title), &all)
@@ -663,8 +668,7 @@ fn a_cour_with_an_episode_0_leaves_13_to_the_next_one() {
                 })
         };
         assert_eq!(taken(next, &[&first]), None, "{next}");
-        // The matcher finds no row for Mushoku Tensei's `S2 - 13`: a miss.
-        let found = (second.anilist_id != 166873).then_some((2, vec![1]));
+        let found = Some((2, vec![1]));
         assert_eq!(taken(next, &[&second]), found, "{next}");
         assert_eq!(taken(next, &[&first, &second]), found, "{next}");
         assert_eq!(taken(own, &[&first]), Some((1, vec![5])), "{own}");
@@ -1255,4 +1259,70 @@ fn a_final_seasons_special_leaves_the_other_specials_release() {
         .found()
         .is_some_and(|m| m.resolved_eps.contains(&1));
     assert!(!taken, "the first special's file as the second's episode");
+}
+
+/// Season 2's two parts, 12 episodes each, which SubsPlease numbered on as
+/// one season.
+#[test]
+fn a_season_numbered_on_through_its_parts_reaches_the_later_one() {
+    let graph: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/franchises/mushoku-tensei.json"
+    ))
+    .unwrap();
+    let row = |id, anilist_id, before| {
+        let node = graph.nodes.iter().find(|n| n.id == anilist_id).unwrap();
+        let mut row = series(
+            id,
+            anilist_id,
+            &node.title_romaji,
+            node.episodes.unwrap(),
+            node.season_year.unwrap(),
+        );
+        row.title_english = node.title_english.clone();
+        row.cumulative_prior_episodes = before;
+        row
+    };
+    let first = row(1, 146065, 23);
+    let mut second = row(2, 166873, 12);
+    second.cumulative_offset_season = Some(2);
+    second.cumulative_offset_season_prior = Some(12);
+    let taken = |title: &str, all: &[SeriesMeta]| {
+        identified_series_match(&item(title), all).found().map(|m| {
+            let mut episodes: Vec<i32> = m.resolved_eps.iter().copied().collect();
+            episodes.sort_unstable();
+            (m.series.id, episodes)
+        })
+    };
+    let both = [meta(&first, &graph), meta(&second, &graph)];
+    let alone = [meta(&second, &graph)];
+    // Before its first metadata sweep a row has no franchise to ask.
+    let unread = [SeriesMeta::from_series(&second)];
+    for (title, episodes) in [
+        (
+            "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv",
+            vec![1],
+        ),
+        ("[SubsPlease] Mushoku Tensei S2 - 14 (1080p).mkv", vec![2]),
+        ("[SubsPlease] Mushoku Tensei S2 - 24 (1080p).mkv", vec![12]),
+        (
+            "[SubsPlease] Mushoku Tensei S2 (13-24) (1080p) [Batch]",
+            (1..=12).collect(),
+        ),
+    ] {
+        for all in [&both[..], &alone, &unread] {
+            assert_eq!(taken(title, all), Some((2, episodes.clone())), "{title}");
+        }
+    }
+    let own = "[SubsPlease] Mushoku Tensei S2 - 05 (1080p) [E691CDB3].mkv";
+    assert_eq!(taken(own, &both), Some((1, vec![5])));
+    for title in [
+        own,
+        // Both parts, a number past the season's end, and another season.
+        "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]",
+        "[SubsPlease] Mushoku Tensei S2 - 25 (1080p).mkv",
+        "[SubsPlease] Mushoku Tensei S3 - 13 (1080p).mkv",
+    ] {
+        assert_eq!(taken(title, &alone), None, "{title}");
+        assert_eq!(taken(title, &unread), None, "{title}");
+    }
 }
