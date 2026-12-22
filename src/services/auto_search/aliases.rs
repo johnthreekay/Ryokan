@@ -1117,7 +1117,8 @@ fn names_a_set_from_here(detail: &AnimeDetail, piece: &str) -> bool {
             .any(|(part, _)| set_goes_on.contains(&part))
 }
 
-fn normalized_parts(title: &str) -> Vec<String> {
+/// A title's [`title_parts`], normalized.
+pub(crate) fn normalized_parts(title: &str) -> Vec<String> {
     title_parts(title)
         .iter()
         .map(|part| normalize_title(part))

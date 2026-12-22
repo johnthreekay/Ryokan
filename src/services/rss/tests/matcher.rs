@@ -2304,6 +2304,155 @@ fn a_film_named_the_movie_takes_no_later_film_of_a_show_named_otherwise() {
     }
 }
 
+/// A film with a name of its own keeps the number a group puts behind it, also
+/// when another of its titles ends with `Movie`.
+#[test]
+fn a_later_film_is_taken_by_its_own_name_and_number() {
+    let graph = small_graph(
+        &[
+            (
+                192809,
+                "Jujutsu Kaisen: Kaigyoku・Gyokusetsu",
+                "JUJUTSU KAISEN: Hidden Inventory / Premature Death – The Movie",
+                "MOVIE",
+                1,
+                2025,
+            ),
+            (
+                145064,
+                "Jujutsu Kaisen 2nd Season",
+                "JUJUTSU KAISEN Season 2",
+                "TV",
+                23,
+                2023,
+            ),
+            (
+                16870,
+                "THE LAST: NARUTO THE MOVIE",
+                "The Last: Naruto the Movie",
+                "MOVIE",
+                1,
+                2014,
+            ),
+            (
+                1735,
+                "NARUTO: Shippuuden",
+                "Naruto: Shippuden",
+                "TV",
+                500,
+                2007,
+            ),
+            (
+                204949,
+                "Ginga Tokkyuu Milky☆Subway: Kakueki Teisha Gekijou Yuki",
+                "Milky☆Subway: The Galactic Limited Express – the Movie",
+                "MOVIE",
+                1,
+                2026,
+            ),
+            (
+                189069,
+                "Ginga Tokkyuu Milky☆Subway",
+                "Milky☆Subway: The Galactic Limited Express",
+                "TV_SHORT",
+                12,
+                2025,
+            ),
+            // AniList's title goes on with "- Akaza Sairai".
+            (
+                178788,
+                "Kimetsu no Yaiba: Mugenjou-hen Movie 1",
+                "Demon Slayer: Kimetsu no Yaiba Infinity Castle",
+                "MOVIE",
+                1,
+                2025,
+            ),
+            (
+                900_001,
+                "Kimetsu no Yaiba: Mugenjou-hen Movie 2",
+                "",
+                "MOVIE",
+                1,
+                2027,
+            ),
+        ],
+        &[
+            (192809, 145064, "ALTERNATIVE"),
+            (16870, 1735, "PARENT"),
+            (204949, 189069, "ALTERNATIVE"),
+            (178788, 900_001, "SEQUEL"),
+        ],
+    );
+    for (id, title, taken) in [
+        (
+            192809,
+            "[Group] Jujutsu Kaisen - Kaigyoku Gyokusetsu (Movie 2) [BD 1080p]",
+            true,
+        ),
+        (
+            192809,
+            "[Group] Jujutsu Kaisen - Hidden Inventory Premature Death (Movie 2) [BD 1080p]",
+            true,
+        ),
+        (
+            16870,
+            "[Group] Naruto Movie 10 - The Last - Naruto the Movie [10bit BD 1080p]",
+            true,
+        ),
+        (
+            204949,
+            "[Group] Milky Subway - The Galactic Limited Express (Movie 2) [BD 1080p]",
+            false,
+        ),
+        // One of its titles says that it is the first.
+        (
+            178788,
+            "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]",
+            false,
+        ),
+        (
+            178788,
+            "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle (Movie 2) [BD 1080p]",
+            false,
+        ),
+        (
+            178788,
+            "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle [BD 1080p]",
+            true,
+        ),
+    ] {
+        let metas = fixture_metas(&graph, &[(1, id)]);
+        let found = best_series_match(&item(title), &metas)
+            .filter(|m| m.alias_score >= 1.0 && m.resolution_mode != CLAIMED_BY_ANOTHER);
+        assert_eq!(found.is_some(), taken, "{id} {title}");
+    }
+}
+
+/// A film's number is written as groups write one, and a tag is none.
+#[test]
+fn a_tag_behind_a_films_title_is_no_number() {
+    for (word, number) in [
+        ("2", Some(2)),
+        ("02v2", Some(2)),
+        ("2nd", Some(2)),
+        ("ii", Some(2)),
+        ("10bit", None),
+        ("8bits", None),
+        ("4k", None),
+        ("25fps", None),
+        ("1080p", None),
+    ] {
+        assert_eq!(number_written(word), number, "{word}");
+    }
+    let goes_on = |title: &str| {
+        let words: Vec<&str> = title.split_whitespace().collect();
+        counts_on_to(&words, "show", 10)
+    };
+    assert!(goes_on("show the movie 10 bd"));
+    assert!(!goes_on("show the movie 10 bit bd"));
+    assert!(!goes_on("show the movie 10 fps"));
+}
+
 /// A film or special takes no release by a part of its title that the show or
 /// another film has too, and still takes one by a name only it has, or by the
 /// name of the set it is the first of.

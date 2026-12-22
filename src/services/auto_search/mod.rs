@@ -37,7 +37,7 @@ pub use aliases::{
     season_variant_aliases, sequel_base, sequel_variant_aliases, series_title_names_more,
     sole_bracket_group, token_overlap_ratio, token_set, with_alternate_titles,
 };
-pub(crate) use aliases::{distinctive_words, is_season_marker_token};
+pub(crate) use aliases::{distinctive_words, is_season_marker_token, normalized_parts};
 use indexer_queries::{indexer_queries, native_script_wanted, title_query};
 pub use pack_detection::{
     PackFacts, TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
@@ -6815,6 +6815,160 @@ mod one_episode_entry_tests {
         ] {
             assert_eq!(search.takes(title), taken, "{title}");
             assert_eq!(takes_by_any_name(&film, title), taken, "{title}");
+        }
+    }
+
+    /// A film with a name of its own keeps the number a group puts behind it,
+    /// also when another of its titles ends with `Movie`, and a tag behind the
+    /// title is no number.
+    #[test]
+    fn an_automatic_search_takes_a_later_film_by_its_own_name_and_number() {
+        let titled = |entry: Entry<'_>, english: &str, show: (&str, Entry<'_>, &str)| {
+            let (relation, show, show_english) = show;
+            let mut film = detail(entry, vec![related(relation, show)]);
+            film.title_english = english.to_string();
+            film.relations[0].title_english = show_english.to_string();
+            film
+        };
+        let jujutsu = titled(
+            (
+                192809,
+                "Jujutsu Kaisen: Kaigyoku・Gyokusetsu",
+                "MOVIE",
+                1,
+                2025,
+            ),
+            "JUJUTSU KAISEN: Hidden Inventory / Premature Death – The Movie",
+            (
+                "ALTERNATIVE",
+                (145064, "Jujutsu Kaisen 2nd Season", "TV", 23, 2023),
+                "JUJUTSU KAISEN Season 2",
+            ),
+        );
+        let evangelion = titled(
+            (3786, "Shin Evangelion Movie:||", "MOVIE", 1, 2021),
+            "Evangelion: 3.0+1.0 Thrice Upon a Time",
+            (
+                "PREQUEL",
+                (3785, "Evangelion Shin Movie: Kyuu", "MOVIE", 1, 2012),
+                "Evangelion: 3.0 You Can (Not) Redo",
+            ),
+        );
+        let entei = titled(
+            (
+                1118,
+                "Pocket Monsters: Kesshoutou no Teiou ENTEI",
+                "MOVIE",
+                1,
+                2000,
+            ),
+            "Pokémon 3: The Movie",
+            (
+                "PARENT",
+                (527, "Pocket Monsters", "TV", 276, 1997),
+                "Pokémon",
+            ),
+        );
+        let the_last = titled(
+            (16870, "THE LAST: NARUTO THE MOVIE", "MOVIE", 1, 2014),
+            "The Last: Naruto the Movie",
+            (
+                "PARENT",
+                (1735, "NARUTO: Shippuuden", "TV", 500, 2007),
+                "Naruto: Shippuden",
+            ),
+        );
+        // The name behind the colon is the show's too.
+        let milky = titled(
+            (
+                204949,
+                "Ginga Tokkyuu Milky☆Subway: Kakueki Teisha Gekijou Yuki",
+                "MOVIE",
+                1,
+                2026,
+            ),
+            "Milky☆Subway: The Galactic Limited Express – the Movie",
+            (
+                "ALTERNATIVE",
+                (189069, "Ginga Tokkyuu Milky☆Subway", "TV_SHORT", 12, 2025),
+                "Milky☆Subway: The Galactic Limited Express",
+            ),
+        );
+        // The second is "The Super Duper Movie 2".
+        let keroro = titled(
+            (2407, "Keroro Gunsou Movie 1", "MOVIE", 1, 2006),
+            "Sergeant Keroro: The Super Duper Movie",
+            (
+                "PARENT",
+                (516, "Keroro Gunsou", "TV", 358, 2004),
+                "Sgt. Frog",
+            ),
+        );
+        // "The Motion Picture" says no more than `Movie`.
+        let clannad = titled(
+            (1723, "Clannad Movie", "MOVIE", 1, 2007),
+            "Clannad: The Motion Picture",
+            ("PARENT", (2167, "Clannad", "TV", 23, 2007), "Clannad"),
+        );
+        for (film, title, taken) in [
+            (
+                &jujutsu,
+                "[Group] Jujutsu Kaisen - Kaigyoku Gyokusetsu (Movie 2) [BD 1080p]",
+                true,
+            ),
+            (
+                &jujutsu,
+                "[Group] Jujutsu Kaisen - Kaigyoku Gyokusetsu Movie 2 [BD 1080p]",
+                true,
+            ),
+            (
+                &jujutsu,
+                "[Group] Jujutsu Kaisen - Hidden Inventory Premature Death (Movie 2) [BD 1080p]",
+                true,
+            ),
+            (&jujutsu, "[Group] Jujutsu Kaisen Movie 3 [BD 1080p]", false),
+            (
+                &evangelion,
+                "[Group] Evangelion 3.0+1.0 Thrice Upon a Time (Movie 4) [BD 1080p]",
+                true,
+            ),
+            (
+                &entei,
+                "[Group] Pocket Monsters - Kesshoutou no Teiou Entei (Movie 3) [BD 1080p]",
+                true,
+            ),
+            (
+                &the_last,
+                "[Group] Naruto Movie 10 - The Last - Naruto the Movie [10bit BD 1080p]",
+                true,
+            ),
+            (
+                &the_last,
+                "[Group] Naruto Movie 10 - The Last - Naruto the Movie [10-bit BD 1080p]",
+                true,
+            ),
+            (
+                &milky,
+                "[Group] Milky Subway - The Galactic Limited Express (Movie 2) [BD 1080p]",
+                false,
+            ),
+            (
+                &milky,
+                "[Group] Milky Subway The Galactic Limited Express the Movie 2 [10bit BD]",
+                false,
+            ),
+            (
+                &keroro,
+                "[Group] Sergeant Keroro The Super Duper Movie 2 [BD 1080p]",
+                false,
+            ),
+            (
+                &clannad,
+                "[Group] Clannad The Motion Picture (Movie 2) [BD 1080p]",
+                false,
+            ),
+        ] {
+            assert_eq!(takes_by_any_name(film, title), taken, "{title}");
         }
     }
 

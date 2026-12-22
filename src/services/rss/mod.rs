@@ -393,6 +393,16 @@ struct OwnTitle {
     /// word, whether or not a related show has that name: `patlabor` for
     /// "Patlabor: The Movie", `kerorogunsou` for "Keroro Gunsou Movie 1".
     film_of: Option<String>,
+    /// The title's parts past the first that say more than that it is a film:
+    /// `hidden inventory premature death` for "JUJUTSU KAISEN: Hidden
+    /// Inventory / Premature Death – The Movie". None for "Clannad: The Motion
+    /// Picture", nor for "Sergeant Keroro: The Super Duper Movie", which has a
+    /// second one.
+    subtitles: Vec<String>,
+    /// No related entry has one of `subtitles`. The title says which film it
+    /// is, so a number behind it is that film's place among the show's. Never
+    /// for a film that one of its titles calls the first.
+    says_which: bool,
 }
 
 fn is_movie_word(word: &str) -> bool {
@@ -402,12 +412,16 @@ fn is_movie_word(word: &str) -> bool {
     )
 }
 
-/// The number a word of a title writes: `2`, `02v2`, `2nd`, `ii`.
+/// The number a word of a title writes: `2`, `02v2`, `2nd`, `ii`. A tag is
+/// none (`10bit`, `4K`).
 fn number_written(word: &str) -> Option<i32> {
-    let digits = word.trim_start_matches(|c: char| c.is_ascii_digit());
-    word[..word.len() - digits.len()]
-        .parse()
-        .ok()
+    let suffix = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let revision = suffix.strip_prefix('v');
+    let counts = matches!(suffix, "" | "st" | "nd" | "rd" | "th")
+        || revision.is_some_and(|v| v.chars().all(|c| c.is_ascii_digit()));
+    counts
+        .then(|| word[..word.len() - suffix.len()].parse().ok())
+        .flatten()
         .or_else(|| release_title::roman_value(word).map(|n| n as i32))
 }
 
@@ -418,16 +432,14 @@ fn number_written(word: &str) -> Option<i32> {
 fn counts_on_to<S: AsRef<str>>(words: &[S], name: &str, number: i32) -> bool {
     collapsed_runs(words, name).any(|(_, end)| {
         let mut movie_words = 0;
-        words[end + 1..]
-            .iter()
-            .map(AsRef::as_ref)
-            .find(|word| {
-                movie_words += usize::from(is_movie_word(word));
-                movie_words > 1
-                    || !is_movie_word(word) && !auto_search::is_generic_title_token(word)
-            })
-            .and_then(number_written)
-            == Some(number)
+        let mut rest = words[end + 1..].iter().map(AsRef::as_ref);
+        let next = rest.find(|word| {
+            movie_words += usize::from(is_movie_word(word));
+            movie_words > 1 || !is_movie_word(word) && !auto_search::is_generic_title_token(word)
+        });
+        // `10-bit`, `60 fps`.
+        let measures = matches!(rest.next(), Some("bit" | "bits" | "fps"));
+        next.and_then(number_written) == Some(number) && !measures
     })
 }
 
@@ -447,6 +459,16 @@ impl OwnTitle {
             show_years: Vec::new(),
             only_names: None,
             film_of: None,
+            subtitles: auto_search::normalized_parts(title)
+                .into_iter()
+                .skip(1)
+                .filter(|part| !auto_search::distinctive_words(part).is_empty())
+                .filter(|part| {
+                    let mut words = part.split_whitespace();
+                    !words.any(|word| is_movie_word(word) || word == "picture")
+                })
+                .collect(),
+            says_which: false,
         };
         if !own.qualifier.is_empty() {
             own.compare_with_show(&own.normalized.clone());
@@ -478,6 +500,23 @@ impl OwnTitle {
         if says_no_more && self.qualifier.iter().all(|word| generic(word)) {
             self.only_names = Some(collapse_alias(show));
         }
+    }
+
+    /// Fills in `says_which` from the related entries' titles, normalized.
+    /// With none of them, nothing says whose a subtitle is.
+    fn compare_with_related(&mut self, related: &[String]) {
+        let is_shared = |part: &String| related.iter().any(|t| holds_whole_words(t, part));
+        self.says_which = self.only_names.is_none()
+            && !related.is_empty()
+            && !self.subtitles.iter().all(is_shared);
+    }
+
+    /// The title numbers the film as the first (`Mugenjou-hen Movie 1`).
+    fn is_the_first_film(&self) -> bool {
+        let words: Vec<&str> = self.normalized.split_whitespace().collect();
+        words
+            .windows(2)
+            .any(|pair| is_movie_word(pair[0]) && number_written(pair[1]) == Some(1))
     }
 
     fn is_in(&self, parsed: &ParsedRelease) -> bool {
@@ -747,6 +786,17 @@ impl SeriesMeta {
                     }
                     own.compare_with_show(&title);
                 }
+            }
+        }
+        let related_titles: Vec<String> = related()
+            .flat_map(|rel| [&rel.title_romaji, &rel.title_english, &rel.title_native])
+            .map(|title| auto_search::normalize_title(title))
+            .filter(|title| !title.is_empty())
+            .collect();
+        // A number from 2 on is never the place of the show's first film.
+        if !self.own_titles.iter().any(OwnTitle::is_the_first_film) {
+            for own in &mut self.own_titles {
+                own.compare_with_related(&related_titles);
             }
         }
         self.synonyms = detail
@@ -1180,7 +1230,8 @@ impl SeriesMeta {
     ///   film's other titles count then too ("Space Battleship Yamato" beside
     ///   "Uchuu Senkan Yamato (Movie)").
     ///
-    /// Not when a title that says more is in the release, nor when a name of
+    /// Not when a title that says more is in the release (`says_which`:
+    /// `Jujutsu Kaisen - Kaigyoku Gyokusetsu (Movie 2)`), nor when a name of
     /// the film gives it that number after the same show's (AniList's "Naruto
     /// Movie 4" is no fourth film of `Naruto Shippuuden`).
     ///
@@ -1207,11 +1258,14 @@ impl SeriesMeta {
                 .film_of
                 .clone()
                 .unwrap_or_else(|| collapse_alias(&own.normalized));
-            let goes_on = is_a_shows_film && counts_on_to(&parsed.all_words, &name, number);
+            let goes_on = is_a_shows_film
+                && !own.says_which
+                && counts_on_to(&parsed.all_words, &name, number);
             if !goes_on && !own.is_in(parsed) {
                 continue;
             }
-            let says_more = own.only_names.is_none() && own.film_of.is_none() && !goes_on;
+            let says_more =
+                own.says_which || own.only_names.is_none() && own.film_of.is_none() && !goes_on;
             if says_more || is_numbered(own.only_names.as_ref().unwrap_or(&name)) {
                 return None;
             }
