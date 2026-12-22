@@ -111,6 +111,9 @@ pub struct GateDiagnostics {
     /// `(release title, the day it was posted)`: releases posted too long
     /// before the episode aired to be it (`Numbering::posted_too_early`).
     pub too_early: Vec<(String, String)>,
+    /// Packs whose episode range runs past the end of the season they name
+    /// and fits no offset (`Numbering::for_release`).
+    pub past_the_end: Vec<String>,
     /// `(release title, why)`: releases turned away from a film or
     /// one-episode entry because they hold more than one episode, or name
     /// none and something else can claim them as well
@@ -139,6 +142,7 @@ impl GateDiagnostics {
             && self.shared.is_empty()
             && self.later_show.is_empty()
             && self.too_early.is_empty()
+            && self.past_the_end.is_empty()
             && self.unnumbered.is_empty()
             && self.past_the_entry.is_empty()
             && self.outside_group_filter.is_empty()
@@ -208,6 +212,16 @@ impl GateDiagnostics {
             .any(|(t, _)| t.eq_ignore_ascii_case(title))
         {
             self.too_early.push((title.to_string(), posted.to_string()));
+        }
+    }
+
+    fn note_past_the_end(&mut self, title: &str) {
+        if !self
+            .past_the_end
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(title))
+        {
+            self.past_the_end.push(title.to_string());
         }
     }
 
@@ -303,6 +317,20 @@ impl GateDiagnostics {
                 sample
             ));
         }
+        if !self.past_the_end.is_empty() {
+            let sample = self
+                .past_the_end
+                .iter()
+                .take(2)
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) had an episode range that runs past the last episode of the season, for example {}. Interactive search still lists them.",
+                self.past_the_end.len(),
+                sample
+            ));
+        }
         if !self.unnumbered.is_empty() {
             let sample = self
                 .unnumbered
@@ -394,6 +422,11 @@ impl GateDiagnostics {
                     .map(|(t, posted)| format!("{t} (posted {posted})")),
             )
             .chain(
+                self.past_the_end
+                    .iter()
+                    .map(|t| format!("{t} (runs past the end of the season)")),
+            )
+            .chain(
                 self.unnumbered
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
@@ -423,6 +456,7 @@ impl GateDiagnostics {
             + self.shared.len()
             + self.later_show.len()
             + self.too_early.len()
+            + self.past_the_end.len()
             + self.unnumbered.len()
             + self.past_the_entry.len()
             + self.outside_group_filter.len()
@@ -449,6 +483,32 @@ fn drop_refused(
                 .note_outside_group_filter(&c.title, refusal.reason(&c.group));
             false
         }
+    });
+}
+
+/// Drop every pack whose episode range can't be the season's own numbers
+/// and fits no offset (`Numbering::for_release`), and note it for the
+/// report. The import would file it under the numbers its files carry. A
+/// SeaDex pick is dropped too: SeaDex vouches for the series, not for how
+/// the files are numbered.
+fn drop_unplaced_ranges(
+    candidates: &mut Vec<SearchResult>,
+    anchors: &SeriesAnchors,
+    numbering: Numbering,
+    diag: &std::sync::Mutex<GateDiagnostics>,
+) {
+    candidates.retain(|c| {
+        let release = release_title::parse(&c.title);
+        let numbers = release.for_series(anchors).episodes;
+        let placed = numbering.for_release(&release, &numbers).is_some();
+        if !placed {
+            tracing::debug!(
+                "auto-search: {:?} runs past the last episode of the season",
+                c.title
+            );
+            diag.lock().unwrap().note_past_the_end(&c.title);
+        }
+        placed
     });
 }
 
@@ -1283,9 +1343,16 @@ pub async fn collect_scored_batches_for_target_with_diag(
     }
     candidates.retain(|c| c.is_batch || is_seadex_match(&c.info_hash, &seadex_hashes));
     // The batch auto-grab takes only a pack the filter admits; the
-    // interactive list keeps the rest, sunk below.
+    // interactive list keeps the rest, sunk below. A `Single` target asks
+    // the gate for no episode, so the pack's range is judged here.
     if list == BatchList::AutoGrab {
         drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+        drop_unplaced_ranges(
+            &mut candidates,
+            gate.anchors(),
+            series_ctx.numbering,
+            &fuzzy_rejected,
+        );
     }
     let past_group_filter = candidates.len();
 

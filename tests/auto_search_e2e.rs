@@ -12165,3 +12165,153 @@ async fn a_batch_search_takes_no_pack_of_others_with_prowlarrs_first_season_tag(
     }
     unset_nyaa_base();
 }
+
+/// What the batch button did for Oshi no Ko's second season: the packs sent
+/// to the client by info hash, each grab's recorded episodes, and the
+/// message of a search that grabbed nothing.
+struct BatchGrab {
+    sent: Vec<String>,
+    episodes: Vec<String>,
+    refused: Option<String>,
+}
+
+/// Press "Search batch" for Oshi no Ko's second season with `offset`
+/// episodes before it and the Episode numbering `setting`, while Nyaa lists
+/// `packs` (title and seeders, the info hash counting up from 1). With
+/// `curated`, the first pack is SeaDex's pick.
+async fn batch_grab_of_oshi_no_ko_2(
+    offset: i32,
+    setting: &str,
+    packs: &[(&str, i32)],
+    curated: bool,
+) -> (BatchGrab, AppState, AnimeDetail) {
+    let rows: String = packs
+        .iter()
+        .zip(1..)
+        .map(|((title, seeders), n)| nyaa_row(&format!("{n:040x}"), n, title, "14.0 GiB", *seeders))
+        .collect();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    set_provider_bases("http://127.0.0.1:9");
+
+    let state = build_state().await;
+    let (series_id, detail) = seed_oshi_no_ko_2(&state.db, true).await;
+    sqlx::query(
+        "UPDATE series SET cumulative_prior_episodes = ?, episode_numbering = ? WHERE id = ?",
+    )
+    .bind(offset)
+    .bind(setting)
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, detail.id, None, &detail)
+        .await
+        .unwrap();
+    ryokan::models::config::save_config(
+        &state.db,
+        &Config {
+            seadex_enabled: curated,
+            ..default_config()
+        },
+    )
+    .await
+    .unwrap();
+    if curated {
+        warm_seadex(&state.db, detail.id, &format!("{:040x}", 1), &[]).await;
+    }
+    let client = install_recording_default_torrent_client(&state).await;
+    let refused = ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .err()
+    .map(|(_, message)| message);
+    let episodes = sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+    let sent = client.add_calls().into_iter().map(|(_, hash)| hash);
+    let grab = BatchGrab {
+        sent: sent.collect(),
+        episodes,
+        refused,
+    };
+    (grab, state, detail)
+}
+
+/// A pack of the season by its counted-on numbers. The season has 13
+/// episodes, so 12 to 24 can't be its own.
+const RUNS_PAST_THE_END: &str = "[Group] Oshi no Ko 2nd Season (12-24) (BD 1080p) [Batch]";
+const OWN_NUMBERS: &str = "[Group] Oshi no Ko 2nd Season (01-13) (WEB 1080p) [Batch]";
+
+/// The button grabbed a `12-24` pack whatever the offset, and its files `12`
+/// and `13` were filed as the season's episodes 12 and 13.
+#[tokio::test]
+async fn the_batch_button_leaves_a_range_no_offset_explains() {
+    use ryokan::services::auto_search::{BatchList, collect_scored_batches_for_target};
+    let _gate = ENV_LOCK.lock().await;
+    let first = format!("{:040x}", 1);
+    let packs = [(RUNS_PAST_THE_END, 50)];
+
+    // After a first season of 11 it is episodes 1 to 13.
+    let (grab, ..) = batch_grab_of_oshi_no_ko_2(11, "", &packs, false).await;
+    assert_eq!(grab.refused, None);
+    assert_eq!(grab.sent, [first]);
+    assert_eq!(grab.episodes, ["[1,2,3,4,5,6,7,8,9,10,11,12,13]"]);
+
+    for (offset, setting, curated) in [
+        (0, "", false),
+        (12, "", false),
+        (11, "anilist", false),
+        // SeaDex picks the release, not its numbering.
+        (12, "", true),
+    ] {
+        let case = format!("offset={offset} setting={setting:?} curated={curated}");
+        let (grab, state, detail) =
+            batch_grab_of_oshi_no_ko_2(offset, setting, &packs, curated).await;
+        assert_eq!(grab.sent, Vec::<String>::new(), "{case}");
+        assert_eq!(grab.episodes, Vec::<String>::new(), "{case}");
+        assert_eq!(
+            grab.refused,
+            Some(format!(
+                "1 batch release(s) had an episode range that runs past the last episode of the \
+                 season, for example \"{RUNS_PAST_THE_END}\". Interactive search still lists \
+                 them."
+            )),
+            "{case}"
+        );
+        // A person's list still holds it.
+        let listed = collect_scored_batches_for_target(
+            &state.db,
+            &detail,
+            &default_config(),
+            &SearchTarget::Single,
+            &[],
+            &state.indexers,
+            BatchList::Interactive,
+        )
+        .await;
+        let titles: Vec<_> = listed.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, [RUNS_PAST_THE_END], "{case}");
+    }
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_batch_button_goes_on_to_the_pack_in_the_seasons_own_numbers() {
+    let _gate = ENV_LOCK.lock().await;
+    let packs = [(RUNS_PAST_THE_END, 900), (OWN_NUMBERS, 3)];
+    let (grab, ..) = batch_grab_of_oshi_no_ko_2(12, "", &packs, false).await;
+    assert_eq!(grab.refused, None);
+    assert_eq!(grab.sent, [format!("{:040x}", 2)]);
+    assert_eq!(grab.episodes, ["[1,2,3,4,5,6,7,8,9,10,11,12,13]"]);
+    unset_nyaa_base();
+}
