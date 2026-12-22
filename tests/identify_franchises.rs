@@ -952,6 +952,25 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[HorribleSubs] Tales of Zestiria the X - 13 [1080p].mkv",
         Target,
     ),
+    // The first of two parts says no part itself. (Nyaa.)
+    (
+        "hataraku-maou-sama",
+        130592,
+        "[Erai-raws] Hataraku Maou-sama!! Part 2 - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][ITA][RUS]",
+        Rival(Structure, 155168),
+    ),
+    (
+        "hataraku-maou-sama",
+        155168,
+        "[Erai-raws] Hataraku Maou-sama!! Part 2 - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][ITA][RUS]",
+        Target,
+    ),
+    (
+        "hataraku-maou-sama",
+        130592,
+        "[Erai-raws] Hataraku Maou-sama!! - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][RUS]",
+        Ambiguous(15809),
+    ),
     // Counted from 1, the episode 0 makes 13 the first cour's last.
     (
         "tales-of-zestiria",

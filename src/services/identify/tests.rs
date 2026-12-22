@@ -3878,3 +3878,33 @@ fn a_first_season_tag_on_a_pack_does_not_hide_whose_it_is() {
         assert!(!verdict(&g, target, arc).is_veto(), "{target}");
     }
 }
+
+/// `Hataraku Maou-sama!!` has no part in its name, and its sequel is the
+/// second part of the same season.
+#[test]
+fn a_series_continued_by_its_second_part_is_the_first() {
+    let g = graph(
+        &[
+            tv(
+                130592,
+                "Hataraku Maou-sama!!",
+                "The Devil is a Part-Timer! Season 2",
+                12,
+                2022,
+            ),
+            tv(
+                155168,
+                "Hataraku Maou-sama!! 2nd Season",
+                "The Devil is a Part-Timer! Season 2 Part 2",
+                12,
+                2023,
+            ),
+        ],
+        &[(155168, 130592)],
+    );
+    let second = "[Erai-raws] Hataraku Maou-sama!! Part 2 - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][ITA][RUS]";
+    assert_rival(verdict(&g, 130592, second), 155168, Tier::Structure);
+    assert_eq!(verdict(&g, 155168, second), Verdict::Target);
+    let first = "[Erai-raws] Hataraku Maou-sama!! - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][RUS]";
+    assert_eq!(verdict(&g, 130592, first), Verdict::Target);
+}

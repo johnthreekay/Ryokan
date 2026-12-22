@@ -998,9 +998,10 @@ fn a_first_season_tag_picks_no_namesake_and_no_listed_film() {
     ] {
         check(1, title, own);
     }
-    // A part or a volume number: not the first cour's for having its name.
+    // A part: the second cour's, and not the first's for having its name.
     let part = "[LostYears] The Case Study of Vanitas - Season 01 Part 02 (S01 P2) (WEB 1080p x264 AAC E-AC3) [Dual-Audio] (Vanitas no Karte \\ Carte)";
-    check(131646, part, tie);
+    check(131646, part, Verdict::is_veto);
+    // A volume number leaves the two alike.
     let volume = "Spy x Family Vol 5 (BDRip 1280x720 H264 AAC)";
     check(140960, volume, tie);
     // The later one of the two leaves it.
@@ -1008,11 +1009,11 @@ fn a_first_season_tag_picks_no_namesake_and_no_listed_film() {
     let volume = "[SallySubs] Bungou Stray Dogs - Vol.01 [BD 1080p FLAC]";
     check(21311, volume, |v| !v.is_veto());
     check(21679, volume, Verdict::is_veto);
-    // Both parts, named in full by the first of its names.
+    // Both parts. The one it numbers has it.
     check(
         108465,
         "BD Mushoku Tensei: Isekai Ittara Honki Dasu / Mushoku Tensei: Jobless Reincarnation Season 1 + Season 1 part 2 + Special 1080p OPUS / ACC",
-        own,
+        Verdict::is_veto,
     );
     // The year says which of two, though both ran in it.
     let dated = "[ZG] Doraemon S01 (2005) 041 (720p)";

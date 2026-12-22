@@ -512,6 +512,7 @@ impl FranchiseGraph {
                 entry.seasons.push(1);
             }
         }
+        self.mark_first_parts(&mut entries);
         Some(Franchise {
             target: target_index,
             place_in_run: self.place_in_run(target, &entries),
@@ -565,6 +566,37 @@ impl FranchiseGraph {
             }
         }
         i32::try_from(run.len()).unwrap_or(i32::MAX)
+    }
+
+    /// A series that says no part, with a sequel that is the second part of
+    /// the same season, is the first: `Hataraku Maou-sama!! Part 2 - 05` is
+    /// not Hataraku Maou-sama!!'s.
+    fn mark_first_parts(&self, entries: &mut [EntryCard]) {
+        let sequels: Vec<(i64, i64)> = self
+            .edges
+            .iter()
+            .filter_map(|edge| match Relation::parse(&edge.relation) {
+                Relation::Sequel => Some((edge.from, edge.to)),
+                Relation::Prequel => Some((edge.to, edge.from)),
+                _ => None,
+            })
+            .collect();
+        let firsts: Vec<usize> = (0..entries.len())
+            .filter(|&i| {
+                let first = &entries[i];
+                first.parts.is_empty()
+                    && first.is_series()
+                    && entries.iter().any(|second| {
+                        second.is_series()
+                            && second.parts.contains(&2)
+                            && sequels.contains(&(first.id, second.id))
+                            && first.seasons.iter().any(|s| second.seasons.contains(s))
+                    })
+            })
+            .collect();
+        for i in firsts {
+            entries[i].parts.push(1);
+        }
     }
 
     /// Every node reached from `start` through chain edges: prequels and
