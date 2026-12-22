@@ -573,6 +573,28 @@ impl SeriesMeta {
         self
     }
 
+    /// Whether a season 0 tag (`S00E01`) is another entry's special and no
+    /// episode of this series (`identify::takes_season_zero`).
+    fn is_another_entrys_special(&self, title: &release_title::ParsedTitle) -> bool {
+        title.is_season_zero()
+            && !identify::takes_season_zero(
+                &self.series.format,
+                self.series.episodes,
+                self.franchise.as_deref(),
+            )
+    }
+
+    /// The episodes `title` gives, read by this series' names.
+    fn reading(&self, title: &release_title::ParsedTitle) -> release_title::SeriesReading {
+        if self.is_another_entrys_special(title) {
+            return release_title::SeriesReading {
+                episodes: HashSet::new(),
+                via: release_title::ReadingSource::None,
+            };
+        }
+        title.for_series(&self.anchors)
+    }
+
     fn with_franchise(mut self, franchise: Option<Arc<identify::Franchise>>) -> Self {
         self.franchise = franchise;
         self
@@ -2480,6 +2502,16 @@ impl<'a> Gates<'a> {
         {
             return Err("Special release of a TV series".to_string());
         }
+        if self
+            .all_meta
+            .iter()
+            .find(|m| m.series.id == found.series.id)
+            .is_some_and(|m| m.is_another_entrys_special(&found.parsed.title))
+        {
+            return Err(
+                "Tagged season 0, a special of the show and no episode of this series".to_string(),
+            );
+        }
 
         let monitored_eps = if let Some(cached) = self.monitored_cache.get(&found.series.id) {
             cached.clone()
@@ -3685,7 +3717,7 @@ fn match_against(
     };
 
     let siblings = related_family(meta, all_meta);
-    let reading = parsed.title.for_series(&meta.anchors);
+    let reading = meta.reading(&parsed.title);
     // The release holds one of the row's own titles whole: its number
     // is the entry's own.
     let own_name = meta

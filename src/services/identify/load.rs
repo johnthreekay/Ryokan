@@ -48,9 +48,10 @@ struct CacheKey {
     detail: (String, String, usize, Option<i32>),
 }
 
-/// Row counts and newest stamps of the two cache tables: any write moves
-/// one of them.
-type Fingerprint = (i64, String, i64, String);
+/// Row counts and newest stamps of the two cache tables (any write moves
+/// one of them), and whether the mappings are in: a franchise built before
+/// they are has no TVDB seasons.
+type Fingerprint = (i64, String, i64, String, bool);
 
 async fn fingerprint(db: &SqlitePool) -> Option<Fingerprint> {
     let row = sqlx::query(
@@ -68,6 +69,7 @@ async fn fingerprint(db: &SqlitePool) -> Option<Fingerprint> {
         row.get("rel_at"),
         row.get("meta_count"),
         row.get("meta_at"),
+        anibridge::tvdb_placements_if_loaded(0).await.is_some(),
     ))
 }
 
@@ -1041,8 +1043,8 @@ mod tests {
                 &[],
             ))
         };
-        let a: Fingerprint = (1, "a".into(), 1, "a".into());
-        let b: Fingerprint = (2, "b".into(), 2, "b".into());
+        let a: Fingerprint = (1, "a".into(), 1, "a".into(), true);
+        let b: Fingerprint = (2, "b".into(), 2, "b".into(), true);
         let mut cache = LoadCache::new();
         store(&mut cache, key(1), &a, franchise(1));
         store(&mut cache, key(2), &a, franchise(2));

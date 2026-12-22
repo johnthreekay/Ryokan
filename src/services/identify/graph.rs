@@ -279,6 +279,9 @@ pub struct Franchise {
     /// numbered by its own name (`EntryCard::sequence`), and the fifth
     /// Detective Conan film is no `Detective Conan 005`.
     pub(super) place_in_run: i32,
+    /// The target is filed among a show's specials
+    /// ([`FranchiseGraph::is_among_specials`]).
+    pub(super) among_specials: bool,
 }
 
 impl Franchise {
@@ -439,8 +442,27 @@ impl FranchiseGraph {
         Some(Franchise {
             target: target_index,
             place_in_run: self.place_in_run(target, &entries),
+            among_specials: self.is_among_specials(&entries[target_index]),
             entries,
         })
+    }
+
+    /// Whether TVDB files `entry` in season 0, the specials of a show. One
+    /// it files in a regular season as well (an OVA with a show of its own)
+    /// only when season 0 starts with it. An entry not in the mappings goes
+    /// by its name (`Quanzhi Gaoshou Specials`).
+    fn is_among_specials(&self, entry: &EntryCard) -> bool {
+        let mut placed = self.tvdb.iter().filter(|r| r.id == entry.id).peekable();
+        if placed.peek().is_none() {
+            return [&entry.names.romaji, &entry.names.english]
+                .into_iter()
+                .flatten()
+                .any(|name| name.format_word);
+        }
+        let (specials, regular): (Vec<&TvdbRow>, Vec<&TvdbRow>) =
+            placed.partition(|r| r.season == 0);
+        !specials.is_empty()
+            && (regular.is_empty() || specials.iter().any(|r| r.episode_offset == Some(0)))
     }
 
     /// `Franchise::place_in_run` for `target`.

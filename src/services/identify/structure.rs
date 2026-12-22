@@ -53,7 +53,6 @@ impl Claims {
             _ => None,
         };
         let part = main_part.filter(|p| *p > 0);
-        let season_zero = parsed.seasons.numbers == [0];
         let episodes = if parsed.extra || parsed.half_episode {
             None
         } else {
@@ -70,7 +69,7 @@ impl Claims {
             part,
             episodes,
             finale: parsed.end_marker,
-            special: parsed.special || season_zero,
+            special: parsed.special || parsed.is_season_zero(),
             movie: parsed.movie,
             year: parsed.year,
             name_year: parsed.name_year,

@@ -360,6 +360,14 @@ impl ParsedTitle {
         self.seasons.numbers.iter().any(|&n| n > 0) && !self.seasons.numbers.contains(&expected)
     }
 
+    /// Whether the title's only season is 0 (`S00E01`), where TVDB files a
+    /// show's specials. It is a place in the show's numbering and not a
+    /// name, so whose number it is depends on where the entry is filed
+    /// (`identify::takes_season_zero`); `OVA 01` is the format's call.
+    pub fn is_season_zero(&self) -> bool {
+        self.seasons.numbers == [0]
+    }
+
     /// Whether the release is a sequel ([`ParsedTitle::names_a_sequel`])
     /// and season `expected` of the series `anchors` name is the first (0,
     /// a series named by no season, is read as 1). Not for a series whose

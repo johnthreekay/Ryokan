@@ -1129,7 +1129,6 @@ pub async fn collect_scored_batches_for_target_with_diag(
         prefer_revisions: series_ctx.prefer_revisions,
         prefer_subs: config.prefer_subs,
         episode_count: detail.effective_episode_count(),
-        reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         own_reading: None,
         air_dates: &series_ctx.air_dates,
@@ -1468,7 +1467,6 @@ async fn collect_scored_for_target(
         prefer_revisions: series_ctx.prefer_revisions,
         prefer_subs: config.prefer_subs,
         episode_count: detail.effective_episode_count(),
-        reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
         own_reading: None,
         air_dates: &series_ctx.air_dates,
@@ -1960,9 +1958,6 @@ struct AutoQueryCtx<'a> {
     /// The series' own episode count (0 when unknown), for
     /// [`seadex_pick_is_another_episode`].
     episode_count: i32,
-    /// Drop releases that name a special (`OVA 01`, `- SP1`): true on the
-    /// automatic passes over a TV-format target.
-    reject_specials: bool,
     /// How the target's release numbers read (`SeriesSearchCtx::numbering`).
     /// Relative for the franchise pass, whose target already carries the
     /// absolute number.
@@ -2360,8 +2355,10 @@ async fn run_queries(
                 rejected_here.insert(dedupe_key);
                 continue;
             }
-            if ctx.reject_specials
-                && release_title::parse(&result.title).is_special_for(ctx.gate.anchors())
+            if ctx.require_verbatim
+                && ctx
+                    .gate
+                    .is_a_special_beside(&release_title::parse(&result.title))
             {
                 tracing::debug!("auto-search: skipping special release {:?}", result.title);
                 rejected_here.insert(dedupe_key);
@@ -2401,8 +2398,10 @@ async fn run_queries(
             rejected_here.insert(dedupe_key);
             continue;
         }
-        if ctx.reject_specials
-            && release_title::parse(&result.title).is_special_for(ctx.gate.anchors())
+        if ctx.require_verbatim
+            && ctx
+                .gate
+                .is_a_special_beside(&release_title::parse(&result.title))
         {
             tracing::debug!("auto-search: skipping special release {:?}", result.title);
             rejected_here.insert(dedupe_key);
@@ -5318,7 +5317,6 @@ mod one_episode_entry_tests {
         own_aliases: Vec<String>,
         aliases: Vec<String>,
         gate: GatePrecompute,
-        format: String,
         seadex: HashSet<String>,
     }
 
@@ -5343,7 +5341,6 @@ mod one_episode_entry_tests {
                     .with_whole_entry(whole_entry),
                 own_aliases: aliases.clone(),
                 aliases,
-                format: entry.format.clone(),
                 seadex: HashSet::new(),
             }
         }
@@ -5399,7 +5396,6 @@ mod one_episode_entry_tests {
                 prefer_revisions: true,
                 prefer_subs: true,
                 episode_count: 1,
-                reject_specials: automatic && media::is_tv_format(&self.format),
                 numbering: Numbering::relative(),
                 own_reading: None,
                 air_dates: &AirDates::default(),

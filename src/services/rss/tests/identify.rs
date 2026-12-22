@@ -1156,3 +1156,79 @@ fn a_volume_named_as_the_first_season_exactly_is_not_the_sequels() {
         }
     }
 }
+
+/// The specials TVDB files in season 0 are an AniList entry of their own,
+/// and the ONA beside it is season 1.
+#[test]
+fn a_season_zero_release_is_no_episode_of_the_series_beside_the_specials() {
+    let ona = |id, anilist_id, romaji: &str, english: &str, episodes| series::Series {
+        format: "ONA".to_string(),
+        title_english: english.to_string(),
+        ..series(id, anilist_id, romaji, episodes, 2025)
+    };
+    let main = ona(
+        1,
+        137667,
+        "Guimi Zhi Zhu: Xiaochou Pian",
+        "Lord of Mysteries",
+        13,
+    );
+    let specials = ona(
+        2,
+        199448,
+        "Guimi Zhi Zhu Specials",
+        "Lord of Mysteries Specials",
+        3,
+    );
+    let placed = |id, season, offset| TvdbRow {
+        id,
+        tvdb_id: 464419,
+        season,
+        episode_offset: Some(offset),
+    };
+    let graph = FranchiseGraph {
+        nodes: [&main, &specials]
+            .map(|row| GraphNode {
+                title_english: row.title_english.clone(),
+                ..node(
+                    row.anilist_id,
+                    &row.title_romaji,
+                    "ONA",
+                    row.episodes.unwrap(),
+                    2025,
+                )
+            })
+            .to_vec(),
+        edges: vec![GraphEdge {
+            from: 137667,
+            to: 199448,
+            relation: "SIDE_STORY".to_string(),
+        }],
+        tvdb: vec![placed(137667, 1, 0), placed(199448, 0, 17)],
+        ..FranchiseGraph::default()
+    };
+    let release = item(
+        "Lord of Mysteries S00E01 Lord of Mysteries Special City of Silver 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)",
+    );
+
+    let alone = vec![meta(&main, &graph)];
+    assert!(alone[0].is_another_entrys_special(&release_title::parse(&release.title)));
+    assert!(
+        identified_series_match(&release, &alone)
+            .found()
+            .is_none_or(|m| m.resolved_eps.is_empty())
+    );
+    // The series' own episode still is.
+    let own = item("Lord of Mysteries S01E01 1080p CR WEB-DL AAC2.0 H.264-VARYG");
+    let found = identified_series_match(&own, &alone).found().unwrap();
+    assert_eq!(found.resolved_eps, HashSet::from([1]));
+
+    // With the specials' entry tracked too, the series still names the
+    // release best, and has no episode for it.
+    let both = vec![meta(&main, &graph), meta(&specials, &graph)];
+    assert!(
+        identified_series_match(&release, &both)
+            .found()
+            .is_none_or(|m| m.series.id == 2 || m.resolved_eps.is_empty())
+    );
+}

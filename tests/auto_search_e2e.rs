@@ -8832,6 +8832,92 @@ async fn the_franchise_pass_takes_no_number_of_the_sequels_own_season() {
 }
 
 #[tokio::test]
+async fn an_automatic_search_takes_no_season_zero_release_for_an_ona_series() {
+    // `S00E01` is the show's special, AniList's entry of its own. A person
+    // still sees it on episode 1's list.
+    use ryokan::services::auto_search::{
+        BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
+        find_best_for_target,
+    };
+    use ryokan::services::custom_formats::CompiledCustomFormat;
+    let _gate = ENV_LOCK.lock().await;
+    let _cache = ryokan::services::anibridge::TEST_CACHE_LOCK.lock().await;
+    ryokan::services::anibridge::seed_tvdb_placements_for_tests(&[(137667, 464419, 1, Some(0))])
+        .await;
+    let special = "Lord of Mysteries S00E01 Lord of Mysteries Special City of Silver 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)";
+    let pack = "Lord of Mysteries S00E18-E20 1440p CR WEB-DL H.264 E-AC-3 [MoodiSubs]";
+    let server = MockServer::start().await;
+    let rows = [
+        nyaa_row(&"1".repeat(40), 1901, special, "1.4 GiB", 183),
+        nyaa_row(&"2".repeat(40), 1902, pack, "4.2 GiB", 60),
+    ]
+    .concat();
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let mut detail = detail_for(137667, "Guimi Zhi Zhu: Xiaochou Pian");
+    detail.title_english = "Lord of Mysteries".into();
+    detail.format = "ONA".into();
+    detail.episodes = Some(13);
+    let cfg = default_config();
+    let cfs: Vec<CompiledCustomFormat> = vec![];
+    let episode = SearchTarget::Episode(1);
+
+    let best = find_best_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &episode,
+        false,
+        false,
+        &cfs,
+        &state.indexers,
+        None,
+        Asked::Automatically,
+    )
+    .await;
+    assert!(best.is_none(), "{best:?}");
+    let best = find_best_batch_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert!(best.is_none(), "{best:?}");
+
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &episode,
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert!(listed.iter().any(|r| r.title == special), "{listed:?}");
+    let batches = collect_scored_batches_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+        BatchList::Interactive,
+    )
+    .await;
+    assert!(batches.iter().any(|r| r.title == pack), "{batches:?}");
+    unset_nyaa_base();
+}
+
+#[tokio::test]
 async fn an_automatic_search_for_a_one_episode_entry_leaves_the_next_entrys_episodes() {
     // The first stage is one episode, and the group counts through.
     use ryokan::services::auto_search::find_best_for_target;

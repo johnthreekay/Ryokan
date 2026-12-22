@@ -752,6 +752,25 @@ pub fn names_only_the_target(franchise: &Franchise, parsed: &ParsedTitle) -> boo
         && !ties(franchise, &view, &t).any(|r| !r.entry.is_single_entry())
 }
 
+/// Whether a season 0 tag (`S00E01`, `ParsedTitle::is_season_zero`) can
+/// number the episodes of an entry: the entry is one release (groups tag
+/// films `S00E01`), a special by its format, or filed among a show's
+/// specials. For any other series the tag is another entry's special:
+/// `Lord of Mysteries S00E01` is no episode 1 of the ONA series.
+///
+/// `franchise` is the entry's. Without it, and with no mappings loaded, a
+/// longer ONA or OVA does not take the tag: a special taken for an episode
+/// replaces the episode.
+pub fn takes_season_zero(
+    format: &str,
+    episodes: Option<i32>,
+    franchise: Option<&Franchise>,
+) -> bool {
+    crate::services::media::EntryShape::of(format, episodes).is_single()
+        || format == "SPECIAL"
+        || franchise.is_some_and(|f| f.among_specials)
+}
+
 /// Whether a title that counts the episodes `first` to `last` counts past
 /// a target that is one release: they are in none of its numberings, nor
 /// its place among one-release entries in a row (`The Final Season Part 3

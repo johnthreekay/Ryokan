@@ -17,7 +17,7 @@ One parser for anime release titles, replacing the separate batch detectors, epi
 - `is_special_for(&SeriesAnchors)`: a trailing `Special` / `OVA` that ends the series' own name (`A Returner's Magic Should Be Special`) is not a special.
 - `is_unnumbered_pack_for(&SeriesAnchors)`: the title names the show and nothing of what it holds (no episode for the series, season, special, extra, movie, half episode; not one video file): `[UTW] Angel Beats! [BD]`. Only the interactive batch list offers one (`auto_search::BatchList`).
 
-`SeriesAnchors::new(aliases)` normalizes aliases the way titles are normalized; build it once per series, not per title (RSS loops items × series). `.with_specials_as_episodes(!media::is_tv_format(format))` carries the series' format: for an OVA / ONA / special / movie entry a special marker is part of the name, so `for_series` reads `OVA 01` as episode 1; for a TV series (the default) a special names no episode.
+`SeriesAnchors::new(aliases)` normalizes aliases the way titles are normalized; build it once per series, not per title (RSS loops items × series). `.with_specials_as_episodes(!media::is_tv_format(format))` carries the series' format: for an OVA / ONA / special / movie entry a special marker is part of the name, so `for_series` reads `OVA 01` as episode 1; for a TV series (the default) a special names no episode. A season 0 tag (`S00E01`, `is_season_zero`) is a place and not a name, and reads as episode 1 here for those formats too: whether the entry is filed there is `identify::takes_season_zero`'s to say.
 
 ## Pipeline
 

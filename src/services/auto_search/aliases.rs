@@ -618,6 +618,20 @@ impl GatePrecompute {
         whole_entry.refusal(title)
     }
 
+    /// Whether `release` is a special of the show and no episode of the
+    /// series: any special for a TV series, and for the other formats one
+    /// tagged season 0, unless the series is filed there itself
+    /// (`identify::takes_season_zero`).
+    pub fn is_a_special_beside(&self, release: &release_title::ParsedTitle) -> bool {
+        if !self.anchors.specials_are_episodes() {
+            return release.is_special_for(&self.anchors);
+        }
+        release.is_season_zero()
+            && !self.franchise.as_deref().is_some_and(|f| {
+                identify::takes_season_zero(&f.target().format, f.target().episodes, Some(f))
+            })
+    }
+
     pub fn anchors(&self) -> &SeriesAnchors {
         &self.anchors
     }
@@ -1330,7 +1344,7 @@ pub fn classify_match_detailed(
         }
 
         let parsed = parsed_title.for_series(&gate.anchors).episodes;
-        if parsed.is_empty() {
+        if parsed.is_empty() || gate.is_a_special_beside(parsed_title) {
             return MatchOutcome::NoMatch;
         }
         // Three or more numbers is a pack, allowed only when asked for (the
@@ -2954,6 +2968,179 @@ mod tests {
                 "{title}"
             );
         }
+    }
+
+    /// The gate of one entry with where TVDB files it: `(season, offset)`.
+    fn gate_of(
+        names: &[&str],
+        format: &str,
+        episodes: i32,
+        placed: &[(i32, i32)],
+    ) -> (Vec<String>, GatePrecompute) {
+        use crate::services::identify::{FranchiseGraph, GraphNode, TvdbRow};
+        let graph = FranchiseGraph {
+            nodes: vec![GraphNode {
+                id: 1,
+                title_romaji: names[0].to_string(),
+                title_english: names[1].to_string(),
+                format: format.to_string(),
+                episodes: Some(episodes),
+                ..GraphNode::default()
+            }],
+            tvdb: placed
+                .iter()
+                .map(|&(season, offset)| TvdbRow {
+                    id: 1,
+                    tvdb_id: 9,
+                    season,
+                    episode_offset: Some(offset),
+                })
+                .collect(),
+            ..FranchiseGraph::default()
+        };
+        let aliases: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let gate = GatePrecompute::build(&aliases)
+            .with_series_format(format)
+            .with_franchise(Arc::new(graph.build(1, &[]).unwrap()));
+        (aliases, gate)
+    }
+
+    const CITY_OF_SILVER: &str = "Lord of Mysteries S00E01 Lord of Mysteries Special City of Silver 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)";
+
+    /// TVDB files the ONA in season 1, so season 0 holds its specials,
+    /// which AniList has as an entry of their own.
+    #[test]
+    fn a_season_zero_tag_is_no_episode_of_a_series_with_a_season_of_its_own() {
+        let lom = ["Guimi Zhi Zhu: Xiaochou Pian", "Lord of Mysteries"];
+        let link_click = ["Shiguang Dailiren", "Link Click"];
+        let agency = ["Lee Shi Zhentan Shiwusuo", "Lee's Detective Agency"];
+        let own = [(1, 0)];
+        for (names, format, episodes, placed, title, episode) in [
+            (lom, "ONA", 13, &own[..], CITY_OF_SILVER, 1),
+            (
+                lom,
+                "ONA",
+                13,
+                &own[..],
+                "Lord of Mysteries S00E03 Lord of Mysteries Special The Marked Hunt Part 2 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)",
+                3,
+            ),
+            // Mappings that don't have the entry, or are not in yet.
+            (lom, "ONA", 13, &[][..], CITY_OF_SILVER, 1),
+            (lom, "OVA", 13, &[][..], CITY_OF_SILVER, 1),
+            (
+                link_click,
+                "ONA",
+                11,
+                &own[..],
+                "[Dae] Link Click - S00E03 (WEB AVC 1080p AAC) (Link Click: The Daily Life in Lightime)",
+                3,
+            ),
+            (
+                agency,
+                "ONA",
+                6,
+                &[][..],
+                "Lee's Detective Agency S00E03 1080p WEB x264 AAC -Tsundere-Raws (CR) (Multi-Subs, VOSTFR, A Holiday of Two Hours)",
+                3,
+            ),
+            // Twelve episodes in season 1, the thirteenth in season 0.
+            (lom, "ONA", 13, &[(1, 0), (0, -12)][..], CITY_OF_SILVER, 1),
+        ] {
+            let (aliases, gate) = gate_of(&names, format, episodes, placed);
+            let target = SearchTarget::Episode(episode);
+            assert!(
+                !matches_target(title, &aliases, &gate, &target, 1, false, 0),
+                "{format} {placed:?}: {title}"
+            );
+            assert!(gate.is_a_special_beside(&release_title::parse(title)));
+        }
+        // The specials pack, which a batch search takes by name alone.
+        let (_, gate) = gate_of(&lom, "ONA", 13, &own);
+        assert!(gate.is_a_special_beside(&release_title::parse(
+            "Lord of Mysteries S00E18-E20 1440p CR WEB-DL H.264 E-AC-3 [MoodiSubs]"
+        )));
+        // The series' own episode, and the name form, which counts the
+        // entry's own episodes for any format but TV.
+        for title in [
+            "Lord of Mysteries S01E01 1080p CR WEB-DL AAC2.0 H.264-VARYG",
+            "[Group] Lord of Mysteries OVA 01 [1080p]",
+        ] {
+            assert!(
+                !gate.is_a_special_beside(&release_title::parse(title)),
+                "{title}"
+            );
+        }
+    }
+
+    /// Films, one-episode entries and the entries TVDB files among a
+    /// show's specials are what the tag is for.
+    #[test]
+    fn a_season_zero_tag_names_a_film_and_an_entry_filed_among_the_specials() {
+        for (names, format, episodes, placed, title, target) in [
+            (
+                [
+                    "HUNTER\u{d7}HUNTER: THE LAST MISSION",
+                    "Hunter x Hunter: The Last Mission",
+                ],
+                "MOVIE",
+                1,
+                &[][..],
+                "Hunter.x.Hunter.2011.The.Last.Mission.S00E02.1080p-Hi10P.BluRay.FLAC5.1.x264-CTR.[BA20236F].mkv",
+                SearchTarget::Single,
+            ),
+            (
+                ["Haikyuu!!: Lev Kenzan!", "HAIKYU!!: Lev Appears!"],
+                "OVA",
+                1,
+                &[(0, 0)][..],
+                "[Poopoo] Haikyu S00E01 (WEB 1080p HEVC AC3) | HAIKYU!!: Lev Appears! | Haikyuu!!: Lev Kenzan! | The Arrival of Lev",
+                SearchTarget::Single,
+            ),
+            (
+                [
+                    "Bokutachi wa Benkyou ga Dekinai OVAs",
+                    "We Never Learn: BOKUBEN OVA",
+                ],
+                "OVA",
+                2,
+                &[(0, 0)][..],
+                "[Moxie] We Never Learn: BOKUBEN S00E01-E02 (BD Remux 1080p x264 8-bit FLAC) | We Never Learn OVAs | Bokutachi wa Benkyou ga Dekinai OVAs",
+                SearchTarget::Episode(1),
+            ),
+            (
+                [
+                    "Go-toubun no Hanayome\u{223d}",
+                    "The Quintessential Quintuplets\u{223d}",
+                ],
+                "SPECIAL",
+                2,
+                &[][..],
+                "[Yameii] The Quintessential Quintuplets - S00E02 [English Dub] [CR WEB-DL 1080p H264 AAC] [102F59B4] (5-toubun no Hanayome\u{223d} | 5-toubun no Hanayome*)",
+                SearchTarget::Episode(2),
+            ),
+        ] {
+            let (aliases, gate) = gate_of(&names, format, episodes, placed);
+            assert!(
+                !gate.is_a_special_beside(&release_title::parse(title)),
+                "{title}"
+            );
+            assert!(
+                matches_target(title, &aliases, &gate, &target, 1, true, 0),
+                "{placed:?}: {title}"
+            );
+        }
+        // The specials' own entry, which TVDB has as S00E18 to E20 and the
+        // group from S00E01, by the mappings or else by its name.
+        let specials = ["Guimi Zhi Zhu Specials", "Lord of Mysteries Specials"];
+        for placed in [&[(0, 17)][..], &[]] {
+            let (_, gate) = gate_of(&specials, "ONA", 3, placed);
+            assert!(!gate.is_a_special_beside(&release_title::parse(CITY_OF_SILVER)));
+        }
+        let (_, film) = gate_of(&["Mirai no Mirai", "Mirai"], "MOVIE", 1, &[]);
+        assert!(!film.is_a_special_beside(&release_title::parse(
+            "Mirai S00E01 Mirai 1080p CR WEB-DL AAC2.0 H.264-VARYG (Mirai no Mirai)"
+        )));
     }
 
     #[test]
