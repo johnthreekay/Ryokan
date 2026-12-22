@@ -610,7 +610,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_cancels_an_abandoned_grab_whose_last_selection_was_empty() {
         // The picker posted `[]`: a cancel, which deletes the torrent this preview
-        // added and drops the row.
+        // added, leaves its files, and drops the row.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,
@@ -642,8 +642,8 @@ mod tests {
         assert_eq!(sweep_once(&state).await.unwrap(), 1);
         assert_eq!(
             client.delete_calls.lock().unwrap().clone(),
-            vec![("hash-empty".to_string(), true)],
-            "the torrent this preview added is deleted with its data"
+            vec![("hash-empty".to_string(), false)],
+            "the torrent this preview added goes, the download folder stays"
         );
         assert!(client.set_wanted_calls.lock().unwrap().is_empty());
         assert!(client.resume_calls.lock().unwrap().is_empty());

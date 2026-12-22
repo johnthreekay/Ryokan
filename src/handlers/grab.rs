@@ -596,11 +596,12 @@ pub async fn grab_preview(
         // The walkaway sweep dropped the row while the add ran, so
         // nothing would resume or cancel the paused torrent. Take back
         // what this add created, unless another preview has the hash now.
+        // Files stay, as in `take_back_preview`.
         let taken_over = pending_grabs::get_by_hash(&state.db, &info_hash)
             .await
             .map_or(true, |row| row.is_some());
         if we_added && !taken_over {
-            let _ = client.delete(&info_hash, true).await;
+            let _ = client.delete(&info_hash, false).await;
         }
         return Err((
             StatusCode::GATEWAY_TIMEOUT,
@@ -1116,8 +1117,14 @@ pub async fn grab_confirm(
 /// marked grabbed with nothing coming.
 ///
 /// A grab recorded before the preview opened doesn't count: its torrent
-/// had left the client, and the re-added one is nobody's. It goes, but
-/// its files stay, since they can be what that earlier grab left.
+/// had left the client, and the re-added one is nobody's.
+///
+/// Never with its files. Every file is skipped before the torrent can
+/// download, so whatever it holds on disk was there before the add (a
+/// release downloaded before Ryokan, a torrent removed with its data
+/// kept), which the client adopts by hash-checking it. A check still
+/// running reads as no progress, so the file list can't prove the folder
+/// empty either. On rTorrent the delete would take the whole folder.
 pub(crate) async fn take_back_preview(
     db: &sqlx::SqlitePool,
     client: &dyn crate::services::download_client::DownloadClient,
@@ -1127,15 +1134,12 @@ pub(crate) async fn take_back_preview(
     if !row.we_added_torrent || row.info_hash.is_empty() {
         return Ok(());
     }
-    let delete_files =
-        match crate::models::grabbed_torrents::grabbed_since(db, &row.info_hash, row.created_at)
-            .await
-        {
-            HashGrabbed::Since => return hand_to_its_grab(db, client, &row.info_hash).await,
-            HashGrabbed::Before => false,
-            HashGrabbed::Never => true,
-        };
-    client.delete(&row.info_hash, delete_files).await
+    if crate::models::grabbed_torrents::grabbed_since(db, &row.info_hash, row.created_at).await
+        == HashGrabbed::Since
+    {
+        return hand_to_its_grab(db, client, &row.info_hash).await;
+    }
+    client.delete(&row.info_hash, false).await
 }
 
 /// A grab was recorded while the picker was open, and its add found the
@@ -1597,10 +1601,11 @@ mod tests {
 
     /// An add as slow as rTorrent's metadata wait: the walkaway sweep
     /// drops the reserved row while it runs (simulated by deleting it
-    /// from inside the add). Records the hashes it is asked to delete.
+    /// from inside the add). Records the hashes it is asked to delete,
+    /// and whether with their files.
     struct SweptDuringAddClient {
         db: sqlx::SqlitePool,
-        deletes: std::sync::Mutex<Vec<String>>,
+        deletes: std::sync::Mutex<Vec<(String, bool)>>,
     }
 
     #[async_trait]
@@ -1635,8 +1640,11 @@ mod tests {
         async fn resume(&self, _hash: &str) -> Result<(), String> {
             Ok(())
         }
-        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
-            self.deletes.lock().unwrap().push(hash.to_string());
+        async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+            self.deletes
+                .lock()
+                .unwrap()
+                .push((hash.to_string(), delete_files));
             Ok(())
         }
         async fn set_file_wanted(
@@ -1679,7 +1687,8 @@ mod tests {
         );
         assert_eq!(
             *client.deletes.lock().unwrap(),
-            vec![VALID_HASH.to_string()]
+            vec![(VALID_HASH.to_string(), false)],
+            "files already in the download folder were adopted by the add"
         );
         assert_eq!(pending_grabs::count(&db).await.unwrap(), 0);
     }
@@ -2571,6 +2580,29 @@ mod tests {
                 "got {res:?}"
             );
         }
+    }
+
+    /// A release already in the download folder (downloaded before Ryokan,
+    /// or removed from the client with its data kept) is adopted by the
+    /// preview's add. Closing the picker takes the torrent back and leaves
+    /// the disk alone: the preview downloads nothing, so no file is its own.
+    #[tokio::test]
+    async fn closing_the_picker_leaves_the_files_in_the_download_folder() {
+        let db = in_memory_pool().await;
+        let client = std::sync::Arc::new(DeleteRecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let preview_id = open_preview(&state).await;
+        let _ = grab_cancel(
+            State(state.clone()),
+            Json(GrabCancelForm {
+                preview_id,
+                info_hash: None,
+            }),
+        )
+        .await
+        .expect("cancel");
+        assert_eq!(*client.deletes.lock().unwrap(), [VALID_HASH]);
+        assert_eq!(*client.with_files.lock().unwrap(), [false]);
     }
 
     /// A release imported before whose torrent has left the client: the
