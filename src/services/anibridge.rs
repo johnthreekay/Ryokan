@@ -177,13 +177,14 @@ pub struct AnimeIds {
 struct MappingCache {
     /// (TMDB show ID, season) → entries. Season 0 is the show's Specials.
     tmdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
-    /// TMDB movie ID → entries, lowest AniList id first. TMDB numbers
+    /// TMDB movie ID → the entries that are that film ([`settle_films`]),
+    /// lowest AniList id first. TMDB numbers
     /// movies and shows separately (`tmdb_movie:128` is Princess Mononoke,
     /// `tmdb_show:128` some series), so this is its own table and the
     /// Radarr shim's only one.
     tmdb_movie_to_anime: HashMap<i64, Vec<AnimeIds>>,
-    /// AniList ID → TMDB movie ID, the lowest when the mappings pair
-    /// the entry with several.
+    /// AniList ID → TMDB movie ID: one the entry's own record names, the
+    /// lowest of several.
     anilist_to_tmdb_movie: HashMap<i64, i64>,
     /// MAL ID → TMDB movie ID, the same for MAL-only rows.
     mal_to_tmdb_movie: HashMap<i64, i64>,
@@ -1360,6 +1361,9 @@ struct CacheBuilder {
     tmdb_movie_to_anime: HashMap<i64, Vec<i64>>,
     anilist_to_tmdb_movie: HashMap<i64, i64>,
     mal_to_tmdb_movie: HashMap<i64, i64>,
+    // `(movie, entry)` for each movie an entry's own record names, the
+    // entry as its AniList id or `-mal_id`.
+    own_films: HashSet<(i64, i64)>,
 }
 
 /// What a record that names an entry and a TVDB season says about the two.
@@ -1574,6 +1578,7 @@ impl CacheBuilder {
             tmdb_movie_to_anime,
             anilist_to_tmdb_movie,
             mal_to_tmdb_movie,
+            own_films,
         } = self;
 
         for (season, (tmdb, span)) in compose_episode_spans(source_key, target_obj, "tmdb_show") {
@@ -1695,6 +1700,11 @@ impl CacheBuilder {
         // entry's own only. A show season's record (`tvdb_show:N:s0`)
         // lists every special of the show beside every movie of the
         // franchise, and pairing those would hand one film's id to all.
+        let own = parse_provider_id(source_key, "anilist")
+            .or_else(|| parse_provider_id(source_key, "mal").map(|mal| -mal));
+        if let Some(own) = own {
+            own_films.extend(tmdb_movie_ids.iter().map(|movie| (*movie, own)));
+        }
         if own_record || parse_provider_id(source_key, "tmdb_movie").is_some() {
             for &movie in &tmdb_movie_ids {
                 let listed = tmdb_movie_to_anime.entry(movie).or_default();
@@ -1813,8 +1823,9 @@ impl CacheBuilder {
             anilist_from_second: _,
             mut anidb_to_anilist,
             tmdb_movie_to_anime,
-            anilist_to_tmdb_movie,
-            mal_to_tmdb_movie,
+            mut anilist_to_tmdb_movie,
+            mut mal_to_tmdb_movie,
+            own_films,
         } = self;
 
         let pairs = IdPairs::new(own_pairs, season_pairs, lone_pairs);
@@ -1857,6 +1868,12 @@ impl CacheBuilder {
         for v in anidb_to_anilist.values_mut() {
             v.sort_unstable();
         }
+        settle_films(
+            &mut tmdb_movie_to_anime,
+            &mut anilist_to_tmdb_movie,
+            &mut mal_to_tmdb_movie,
+            &own_films,
+        );
         // The Radarr shim adds the first entry of a movie.
         for v in tmdb_movie_to_anime.values_mut() {
             v.sort_by_key(|ids| (ids.anilist_id.unwrap_or(i64::MAX), ids.mal_id));
@@ -1877,6 +1894,50 @@ impl CacheBuilder {
             anilist_tvdb_placements,
             anidb_to_anilist,
             counted_with_zero,
+        }
+    }
+}
+
+/// Takes out of each movie the AniList entries that only contain it.
+///
+/// A movie's record lists every entry with the film in it, a two-in-one
+/// release included: The End of Evangelion's (18491) lists Death & Rebirth
+/// (AniList 31) beside the film's own entry (32). The entry's own record
+/// says which film it is, so once one AniList entry names the movie there,
+/// the ones that don't are dropped. A movie no entry's record names keeps
+/// its whole list.
+///
+/// The same for an entry's movie: one its own record names, else one that
+/// still lists it, the lowest id of several.
+fn settle_films(
+    movie_to_anime: &mut HashMap<i64, Vec<AnimeIds>>,
+    anilist_to_movie: &mut HashMap<i64, i64>,
+    mal_to_movie: &mut HashMap<i64, i64>,
+    own_films: &HashSet<(i64, i64)>,
+) {
+    fn note(table: &mut HashMap<i64, i64>, id: i64, movie: i64) {
+        let known = table.entry(id).or_insert(movie);
+        *known = (*known).min(movie);
+    }
+    anilist_to_movie.clear();
+    for (movie, entries) in movie_to_anime.iter_mut() {
+        let is_own = |al: i64| own_films.contains(&(*movie, al));
+        if entries.iter().filter_map(|ids| ids.anilist_id).any(is_own) {
+            entries.retain(|ids| ids.anilist_id.is_none_or(is_own));
+        }
+        for al in entries.iter().filter_map(|ids| ids.anilist_id) {
+            note(anilist_to_movie, al, *movie);
+        }
+    }
+    let mut own: HashMap<i64, i64> = HashMap::new();
+    for (movie, entry) in own_films {
+        note(&mut own, *entry, *movie);
+    }
+    for (entry, movie) in own {
+        if entry > 0 {
+            anilist_to_movie.insert(entry, movie);
+        } else {
+            mal_to_movie.insert(-entry, movie);
         }
     }
 }
@@ -2316,7 +2377,8 @@ mod tests {
         // depend on record order.
         let raw = json!({
             "tmdb_movie:54270": {"anilist:32": {}, "anilist:31": {}},
-            "anilist:32": {"tmdb_movie:54270": {}, "tmdb_movie:18491": {}}
+            "anilist:32": {"tmdb_movie:54270": {}, "tmdb_movie:18491": {}},
+            "anilist:31": {"tmdb_movie:54270": {}}
         });
         let cache = parse_bytes(&serde_json::to_vec(&raw).unwrap()).unwrap();
         let ids: Vec<Option<i64>> = cache.tmdb_movie_to_anime[&54270]
@@ -2325,6 +2387,77 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![Some(31), Some(32)]);
         assert_eq!(cache.anilist_to_tmdb_movie.get(&32), Some(&18491));
+    }
+
+    /// Records of the real mappings (2026-12-20), cut to the ids the movie
+    /// tables read.
+    #[test]
+    fn a_movie_is_the_entry_whose_own_record_names_it() {
+        // 18491 is The End of Evangelion, AniList 32. AniList 31 (Death &
+        // Rebirth) has part of the film in it. 1201387 is AniList 171099;
+        // 165253 shares its MAL entry.
+        let raw = json!({
+            "anilist:31": {
+                "mal:31": {"1": "1"},
+                "tmdb_movie:21832": {"1": "1"},
+                "tmdb_movie:54270": {"1": "1"},
+                "tmdb_movie:857862": {"1": "1"}
+            },
+            "anilist:32": {
+                "mal:32": {"1": "1"},
+                "tmdb_movie:18491": {"1": "1"},
+                "tmdb_movie:54270": {"1": "1"}
+            },
+            "anilist:165253": {"mal:55357": {"1": "1"}, "tmdb_movie:1129610": {"1": "1"}},
+            "anilist:171099": {"tmdb_movie:1201387": {"1": "1"}},
+            "mal:31": {
+                "anilist:31": {"1": "1"},
+                "tmdb_movie:21832": {"1": "1"},
+                "tmdb_movie:54270": {"1": "1"},
+                "tmdb_movie:857862": {"1": "1"}
+            },
+            "mal:55357": {
+                "anilist:165253": {"1": "1"},
+                "tmdb_movie:1129610": {"1": "1"},
+                "tmdb_movie:1201387": {"2": "1"}
+            },
+            "tmdb_movie:18491": {
+                "anidb:202:R": {"1": "1"},
+                "anilist:31": {"1": "1|0"},
+                "anilist:32": {"1": "1"},
+                "imdb_movie:tt0169858": {"1": "1"},
+                "mal:31": {"1": "1|0"},
+                "mal:32": {"1": "1"},
+                "tmdb_show:890:s0": {"1": "1"},
+                "tvdb_movie:2036": {"1": "1"},
+                "tvdb_show:70350:s0": {"1": "1"}
+            },
+            "tmdb_movie:1201387": {"anilist:171099": {"1": "1"}, "mal:55357": {"1": "2"}},
+            // Named by no entry's own record: every entry listed stays.
+            "anilist:1047": {"mal:1047": {"1": "1"}, "tmdb_movie:1658826": {"1": "1"}},
+            "tmdb_movie:10840": {"anilist:1047": {"1": "1"}}
+        });
+        let cache = parse_bytes(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        let ids = |movie: i64| -> Vec<i64> {
+            cache.tmdb_movie_to_anime[&movie]
+                .iter()
+                .filter_map(|e| e.anilist_id)
+                .collect()
+        };
+        assert_eq!(ids(18491), [32]);
+        assert_eq!(ids(21832), [31]);
+        assert_eq!(ids(54270), [31, 32], "both records name the double bill");
+        assert_eq!(ids(1201387), [171099]);
+        assert_eq!(ids(1129610), [165253]);
+        assert_eq!(ids(10840), [1047]);
+        // And back: the film an entry is reported as.
+        let film = |al: i64| cache.anilist_to_tmdb_movie.get(&al).copied();
+        assert_eq!(film(31), Some(21832));
+        assert_eq!(film(32), Some(18491));
+        assert_eq!(film(171099), Some(1201387));
+        assert_eq!(film(165253), Some(1129610));
+        assert_eq!(film(1047), Some(1658826));
+        assert_eq!(cache.mal_to_tmdb_movie.get(&31), Some(&21832));
     }
 
     #[test]
