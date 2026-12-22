@@ -4416,53 +4416,55 @@ async fn mal_sourced_series_only_kitsu_answers_for_keep_their_links() {
     ryokan::services::jikan::reset_state_for_tests().await;
 }
 
-/// The 1997 Berserk in the library, with its franchise cached as the add's
-/// hydration leaves it: AniList leads to the 2016 series only through the
-/// films that retell the 1997 one, and to the 2017 season through that.
-async fn seed_berserk_1997(state: &AppState) {
-    let entry = |id, romaji: &str, english: &str, format: &str, episodes, years: (i32, i32)| {
-        let mut detail = detail_for(id, romaji);
-        detail.title_english = english.into();
-        detail.format = format.into();
-        detail.episodes = Some(episodes);
-        detail.season_year = Some(years.0);
-        detail.end_year = Some(years.1);
-        detail
-    };
-    let film = "Berserk: Ougon Jidai-hen III - Kourin";
-    let mut entries = [
-        entry(
-            33,
-            "Kenpuu Denki Berserk",
-            "Berserk",
-            "TV",
-            25,
-            (1997, 1998),
-        ),
-        entry(12115, film, "", "MOVIE", 1, (2013, 2013)),
-        entry(21560, "Berserk", "Berserk (2016)", "TV", 12, (2016, 2016)),
-        entry(97643, "Berserk 2", "Berserk 2", "TV", 12, (2017, 2017)),
-    ];
-    for (from, relation) in [(0, "ALTERNATIVE"), (1, "SEQUEL"), (2, "SEQUEL")] {
-        let to = entries[from + 1].clone();
-        entries[from].relations = vec![ryokan::services::anilist::RelatedEntry {
-            id: to.id,
-            id_mal: None,
-            title_romaji: to.title_romaji,
-            title_english: to.title_english,
-            title_native: to.title_native,
-            cover_url: String::new(),
-            format: to.format,
-            status: to.status,
-            status_display: String::new(),
-            episodes: to.episodes,
-            relation_type: relation.into(),
-            season_year: to.season_year,
-            media_type: "ANIME".into(),
-        }];
+/// An entry of a franchise as AniList describes it.
+fn entry(
+    id: i64,
+    romaji: &str,
+    english: &str,
+    format: &str,
+    episodes: i32,
+    years: (i32, i32),
+) -> AnimeDetail {
+    let mut detail = detail_for(id, romaji);
+    detail.title_english = english.into();
+    detail.format = format.into();
+    detail.episodes = Some(episodes);
+    detail.season_year = Some(years.0);
+    detail.end_year = Some(years.1);
+    detail
+}
+
+/// The first of `entries` in the library, with the franchise cached as the
+/// add's hydration leaves it. `links`: an entry's place, how the other one
+/// relates to it, the other's place.
+async fn seed_franchise(
+    state: &AppState,
+    mut entries: Vec<AnimeDetail>,
+    links: &[(usize, &str, usize)],
+) {
+    for &(from, relation, to) in links {
+        let to = entries[to].clone();
+        entries[from]
+            .relations
+            .push(ryokan::services::anilist::RelatedEntry {
+                id: to.id,
+                id_mal: None,
+                title_romaji: to.title_romaji,
+                title_english: to.title_english,
+                title_native: to.title_native,
+                cover_url: String::new(),
+                format: to.format,
+                status: to.status,
+                status_display: String::new(),
+                episodes: to.episodes,
+                relation_type: relation.into(),
+                season_year: to.season_year,
+                media_type: "ANIME".into(),
+            });
     }
-    let series_id = seed_series_with_cache(state, 33, "Kenpuu Denki Berserk").await;
-    ryokan::models::metadata_cache::upsert(&state.db, series_id, 33, None, &entries[0])
+    let own = &entries[0];
+    let series_id = seed_series_with_cache(state, own.id, &own.title_romaji).await;
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, own.id, None, own)
         .await
         .unwrap();
     for detail in &entries {
@@ -4475,6 +4477,28 @@ async fn seed_berserk_1997(state: &AppState) {
             .await
             .unwrap();
     }
+}
+
+/// The 1997 Berserk in the library: AniList leads to the 2016 series only
+/// through the films that retell the 1997 one, and to the 2017 season
+/// through that.
+async fn seed_berserk_1997(state: &AppState) {
+    let film = "Berserk: Ougon Jidai-hen III - Kourin";
+    let entries = vec![
+        entry(
+            33,
+            "Kenpuu Denki Berserk",
+            "Berserk",
+            "TV",
+            25,
+            (1997, 1998),
+        ),
+        entry(12115, film, "", "MOVIE", 1, (2013, 2013)),
+        entry(21560, "Berserk", "Berserk (2016)", "TV", 12, (2016, 2016)),
+        entry(97643, "Berserk 2", "Berserk 2", "TV", 12, (2017, 2017)),
+    ];
+    let links = [(0, "ALTERNATIVE", 1), (1, "SEQUEL", 2), (2, "SEQUEL", 3)];
+    seed_franchise(state, entries, &links).await;
 }
 
 /// A Nyaa answering every search with `releases`, each a title and the day
@@ -4562,6 +4586,27 @@ async fn searches_leave_a_remake_only_the_originals_films_lead_to() {
     unset_nyaa_base();
 }
 
+/// What the Search batch button on series `id` grabs.
+async fn batch_grabs(state: &AppState, id: i64) -> Vec<String> {
+    let result = ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await;
+    match result {
+        Ok(axum::response::Json(report)) => report
+            .grabbed
+            .into_iter()
+            .map(|g| g.release_title)
+            .collect(),
+        Err((status, message)) => {
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{message}");
+            Vec::new()
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_batch_search_takes_the_originals_pack_and_not_the_remakes() {
     let _gate = ENV_LOCK.lock().await;
@@ -4586,23 +4631,60 @@ async fn a_batch_search_takes_the_originals_pack_and_not_the_remakes() {
     for (listed, expected) in [(&releases[..3], &[][..]), (&releases[..], &[own][..])] {
         let server = nyaa_with(listed).await;
         set_nyaa_base(&server.uri());
-        let result = ryokan::handlers::library::search::search_batch_releases(
-            axum::extract::State(state.clone()),
-            axum::extract::Path(33),
-            axum::extract::Query(AutoSearchQuery::default()),
-        )
-        .await;
-        let grabbed: Vec<String> = match result {
-            Ok(axum::response::Json(report)) => report
-                .grabbed
-                .into_iter()
-                .map(|g| g.release_title)
-                .collect(),
-            Err((status, message)) => {
-                assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{message}");
-                Vec::new()
-            }
-        };
+        let grabbed = batch_grabs(&state, 33).await;
+        assert_eq!(grabbed, expected);
+        assert_eq!(client.add_calls().len(), expected.len());
+    }
+    unset_nyaa_base();
+}
+
+/// The 1993 JoJo OVA in the library, and the pack of the two Stardust
+/// Crusaders cours, whose numbers the OVA's six overlap.
+#[tokio::test]
+async fn a_batch_search_takes_no_pack_that_holds_none_of_the_series() {
+    let _gate = ENV_LOCK.lock().await;
+    let state = build_state().await;
+    let name = "JoJo no Kimyou na Bouken";
+    let english = "JoJo's Bizarre Adventure";
+    let arc = "Stardust Crusaders";
+    let entries = vec![
+        entry(666, name, english, "OVA", 6, (1993, 1994)),
+        entry(
+            20474,
+            &format!("{name}: {arc}"),
+            &format!("{english}: {arc}"),
+            "TV",
+            24,
+            (2014, 2014),
+        ),
+        entry(
+            20799,
+            &format!("{name}: {arc} - Egypt-hen"),
+            &format!("{english}: {arc} - Battle in Egypt"),
+            "TV",
+            24,
+            (2015, 2015),
+        ),
+    ];
+    let links = [
+        (0, "ALTERNATIVE", 1),
+        (0, "ALTERNATIVE", 2),
+        (1, "SEQUEL", 2),
+    ];
+    seed_franchise(&state, entries, &links).await;
+    let client = install_recording_default_torrent_client(&state).await;
+    let pack = "[HorribleSubs] JoJo's Bizarre Adventure - Stardust Crusaders (1-48) [720p] (Unofficial Batch)";
+    let own = "[Group] JoJo's Bizarre Adventure (1993) 1-6 [720p] (Batch)";
+    for (listed, expected) in [
+        (&[(pack, "20 Jun 2015")][..], &[][..]),
+        (
+            &[(pack, "20 Jun 2015"), (own, "21 Jun 2015")][..],
+            &[own][..],
+        ),
+    ] {
+        let server = nyaa_with(listed).await;
+        set_nyaa_base(&server.uri());
+        let grabbed = batch_grabs(&state, 666).await;
         assert_eq!(grabbed, expected);
         assert_eq!(client.add_calls().len(), expected.len());
     }

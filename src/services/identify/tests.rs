@@ -484,6 +484,93 @@ fn a_pack_across_seasons_spans() {
     );
 }
 
+/// A series of four seasons, the third cut into two cours TVDB counts as
+/// one season, and an OVA of six beside them.
+fn four_seasons() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(1, "Example Show", "", 12, 2012),
+            tv(2, "Example Show Season 2", "", 12, 2013),
+            tv(3, "Example Show: Long Road", "", 12, 2014),
+            tv(4, "Example Show: Long Road - Battle Town", "", 12, 2015),
+            tv(5, "Example Show Season 4", "", 12, 2016),
+            Node {
+                id: 6,
+                romaji: "Example Show OVA",
+                english: "",
+                format: "OVA",
+                episodes: 6,
+                year: 2010,
+            },
+        ],
+        &[(2, 1), (3, 2), (4, 3), (5, 4)],
+    );
+    g.edges.push(GraphEdge {
+        from: 1,
+        to: 6,
+        relation: "ALTERNATIVE".to_string(),
+    });
+    g.tvdb = one_season(&[(3, 0), (4, 12)], 3);
+    g
+}
+
+#[test]
+fn a_pack_spans_only_the_entries_it_runs_through() {
+    let g = four_seasons();
+    // Two cours of one TVDB season, named by the arc: not the first
+    // season's, whose numbers the range overlaps too, nor the OVA's.
+    let arc = "[Group] Example Show - Long Road (01-24) [1080p]";
+    for target in [1, 2, 5, 6] {
+        assert_rival(verdict(&g, target, arc), 3, Tier::Structure);
+    }
+    // Counted on through the seasons, the first two; and the last three.
+    for (title, first, inside) in [
+        ("[Group] Example Show 01-24 [1080p]", 1, &[1, 2][..]),
+        ("[Group] Example Show 25-60 [1080p]", 3, &[3, 4, 5][..]),
+    ] {
+        for target in 1..=6 {
+            let verdict = verdict(&g, target, title);
+            if inside.contains(&target) {
+                assert_eq!(verdict, Verdict::Spans, "{target}: {title}");
+            } else {
+                assert_rival(verdict, first, Tier::Structure);
+            }
+        }
+    }
+    for target in [3, 4] {
+        assert_eq!(verdict(&g, target, arc), Verdict::Spans, "{target}");
+    }
+    // An episode 0 beside the season, whose own number it is.
+    let with_zero = "[Group] Example Show S2 (00-12) [1080p]";
+    assert_rival(verdict(&g, 1, with_zero), 2, Tier::Structure);
+    assert_eq!(verdict(&g, 2, with_zero), Verdict::Spans);
+}
+
+#[test]
+fn a_pack_past_the_last_known_episode_spans_the_entries_it_reaches() {
+    let g = four_seasons();
+    for (title, first, inside) in [
+        (
+            "[Group] Example Show 01-61 [1080p]",
+            1,
+            &[1, 2, 3, 4, 5][..],
+        ),
+        ("[Group] Example Show 40-61 [1080p]", 4, &[4, 5][..]),
+    ] {
+        for target in 1..=6 {
+            let verdict = verdict(&g, target, title);
+            if inside.contains(&target) {
+                assert_eq!(verdict, Verdict::Spans, "{target}: {title}");
+            } else {
+                assert_rival(verdict, first, Tier::Structure);
+            }
+        }
+    }
+    // A pack that says it brings the OVA.
+    let whole = "[Group] Example Show 01-24 + OVA [1080p]";
+    assert_eq!(verdict(&g, 6, whole), Verdict::Spans);
+}
+
 #[test]
 fn the_final_season_is_a_season_of_its_own() {
     let show = graph(

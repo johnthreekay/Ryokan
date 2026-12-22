@@ -29,9 +29,9 @@ pub(super) enum Shared {
 /// `last` is unknown when the count is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Span {
-    shared: Shared,
-    first: i32,
-    last: Option<i32>,
+    pub shared: Shared,
+    pub first: i32,
+    pub last: Option<i32>,
 }
 
 impl Span {

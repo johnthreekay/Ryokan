@@ -31,6 +31,8 @@ pub(super) struct Claims {
     /// The number is marked as the last one (`13 END`).
     pub finale: bool,
     pub special: bool,
+    /// A pack that brings specials beside its episodes (`01-24 + OVA`).
+    pub brings_specials: bool,
     pub movie: bool,
     pub year: Option<i32>,
     /// The year written beside the show's name (`ParsedTitle::name_year`).
@@ -77,6 +79,7 @@ impl Claims {
             episodes,
             finale: parsed.end_marker,
             special: parsed.special || parsed.is_season_zero(),
+            brings_specials: parsed.includes_specials,
             movie: parsed.movie,
             year: parsed.year,
             name_year: parsed.name_year,
@@ -179,7 +182,7 @@ pub(super) fn fit(entry: &EntryCard, claims: &Claims) -> Fits {
     }
 }
 
-fn is_special_format(entry: &EntryCard) -> bool {
+pub(super) fn is_special_format(entry: &EntryCard) -> bool {
     matches!(entry.format.as_str(), "OVA" | "ONA" | "SPECIAL")
 }
 

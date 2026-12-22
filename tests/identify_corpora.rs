@@ -1160,6 +1160,74 @@ fn a_folder_in_a_series_folder_is_told_by_the_name_it_goes_by() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A pack whose range no single entry holds is refused for an entry it
+/// does not run through, though their numbers overlap. (Titles from Nyaa.)
+#[test]
+fn a_pack_is_refused_for_an_entry_it_has_no_episode_of() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    // (title, the entry it starts with, the entries it runs through, others)
+    for (title, start, inside, outside) in [
+        (
+            "[HorribleSubs] JoJo's Bizarre Adventure - Stardust Crusaders (1-48) [720p] (Unofficial Batch)",
+            20474,
+            &[20474, 20799][..],
+            // The 1993 and 2000 OVAs, and the 2012 series.
+            &[666, 665, 14719][..],
+        ),
+        (
+            "[Sergio00166] JoJo's Bizarre Adventure 001-190 (BD 1080p AV1 OPUS) [Dual Audio] [Multi Subs]",
+            14719,
+            &[14719, 20474, 20799][..],
+            &[666, 665][..],
+        ),
+        (
+            "Shingeki no Kyojin (The Final Season) 60-87 (1920x1080 HEVC2 AAC) (Batch)",
+            110277,
+            &[110277, 131681][..],
+            &[16498][..],
+        ),
+        (
+            "[SubsPlease] Enen no Shouboutai S3 (01-25) (1080p) [Batch]",
+            149118,
+            &[149118, 179062][..],
+            &[105310][..],
+        ),
+        (
+            "[UTW]_Fate_stay_night_Unlimited_Blade_Works_-_00-12_[BD][h264-1080p][FLAC]",
+            19603,
+            &[19603][..],
+            // The 2006 series and the film of the same name.
+            &[356, 6922][..],
+        ),
+        (
+            "[iiPython] Black Lagoon 01-29 + Specials [1080p BD Dual-Audio Multi-Sub OPUS AV1 v2]",
+            889,
+            &[889, 1519][..],
+            &[][..],
+        ),
+        (
+            "[SubsPlease] 86 - Eighty Six (01-23) (1080p) [Batch]",
+            116589,
+            &[116589, 131586][..],
+            &[][..],
+        ),
+    ] {
+        for &id in inside {
+            let franchise = index.franchise(id).expect("an entry of the graph");
+            let verdict = identify::identify(&franchise, title);
+            assert_eq!(verdict, Verdict::Spans, "{id}: {title}");
+        }
+        for &id in outside {
+            let franchise = index.franchise(id).expect("an entry of the graph");
+            match identify::identify(&franchise, title) {
+                Verdict::Rival(r) => assert_eq!(r.entry, Some(start), "{id}: {title}"),
+                other => panic!("{id}: {title}: {other:?}"),
+            }
+        }
+    }
+}
+
 /// Vendors `franchises.json.gz`: loads anibridge's mappings (cached under
 /// `ID_CACHE`, default `target/identify-cache`), labels every corpus AniDB
 /// anime with its AniList entries, then fetches from AniList, level by

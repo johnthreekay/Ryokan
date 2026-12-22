@@ -43,8 +43,9 @@
 //! claims the target fails) makes the verdict `Ambiguous`, unless notes
 //! beside the name or a marker the title states point at the target.
 //! Several seasons, or an episode range no entry holds alone, is
-//! `Spans`, unless the year beside the name comes after the target's
-//! run and is not that of a film the pack lists. A title with no
+//! `Spans` for the entries it runs through and a veto for the others
+//! (`pack_title`), unless the year beside the name comes after the
+//! target's run and is not that of a film the pack lists. A title with no
 //! franchise words, or with words no entry has and no entry named in
 //! full, is `Neither`.
 //!
@@ -63,6 +64,7 @@ mod graph;
 mod load;
 mod names;
 mod pack;
+mod pack_title;
 mod shared;
 mod structure;
 
@@ -85,6 +87,7 @@ use crate::services::release_title::{self, ClaimRule, ParsedTitle, fold};
 use graph::{Field, NameFields};
 use names::NameForm;
 pub(crate) use names::clean_title;
+use pack_title::Pack;
 use structure::{Claims, Fit, Fits};
 
 /// Which tier a rival's veto rests on.
@@ -130,8 +133,8 @@ pub enum Verdict {
     Target,
     /// Another entry fits better: a veto.
     Rival(Rival),
-    /// The claims cover several entries (a pack across seasons): never a
-    /// veto.
+    /// The claims cover several entries, the target among them (a pack
+    /// across seasons): never a veto.
     Spans,
     /// Another entry fits as well as the target.
     Ambiguous { entry: i64, title: String },
@@ -408,8 +411,22 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     // `The Final Season` is one season: a pack of it is no pack across the
     // others, however many episodes it counts.
     let another_season = t.fits.final_season == Some(Fit::No) && !view.claims.multi_season;
-    if !dated_later && !another_season && namesake.is_none() && spans(franchise, view, &t, &all) {
-        return Verdict::Spans;
+    if !dated_later && !another_season && namesake.is_none() {
+        match pack_title::of(franchise, view, &t, &all) {
+            Some(Pack::Spans) => return Verdict::Spans,
+            Some(Pack::Others(r)) => {
+                return Verdict::Rival(Rival {
+                    entry: Some(r.id),
+                    title: r.title.clone(),
+                    tier: Tier::Structure,
+                    reason: format!(
+                        "the title's episodes start with {}'s and hold none of the target's",
+                        r.title
+                    ),
+                });
+            }
+            None => {}
+        }
     }
 
     let (rivals, unfit): (Vec<Evidence>, Vec<Evidence>) =
@@ -1974,32 +1991,6 @@ fn veto(
         ));
     }
     None
-}
-
-/// A pack across entries: several seasons, or an episode range no single
-/// entry holds that two or more entries' numberings overlap. Several
-/// seasons that leave the target's out are a pack of the others: `Mob
-/// Psycho 100 (Seasons 1-2)` holds nothing of the third.
-fn spans(franchise: &Franchise, view: &TitleView, t: &Evidence, all: &[Evidence]) -> bool {
-    if view.claims.multi_season {
-        return t.fits.season != Some(structure::Fit::No);
-    }
-    let Some((first, last)) = view.claims.episodes.filter(|(f, l)| l > f) else {
-        return false;
-    };
-    if all.iter().any(|e| e.fits.episode == Some(Fit::Yes)) {
-        return false;
-    }
-    franchise
-        .entries()
-        .iter()
-        .filter(|e| {
-            structure::episode_frames(e)
-                .iter()
-                .any(|&(lo, hi)| lo <= last && hi.is_none_or(|hi| first <= hi))
-        })
-        .count()
-        >= 2
 }
 
 #[cfg(test)]
