@@ -157,7 +157,7 @@ pub(super) fn is_cjk(c: char) -> bool {
 /// first, then the words joined. Years, numbers and season words stay, so
 /// `Fruits Basket 1st Season` and `Fruits Basket` are different names, as
 /// are `Ranma 1/2 (2024)` and `Ranma 1/2`.
-pub(super) fn clean_title(text: &str) -> String {
+pub(crate) fn clean_title(text: &str) -> String {
     clean_words(text).concat()
 }
 

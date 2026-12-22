@@ -9,6 +9,7 @@ use serde_json;
 
 use crate::AppState;
 use crate::handlers::arr_shared::LookupQuery;
+use crate::handlers::arr_title_match::{self, Wanted};
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
 use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service};
@@ -499,7 +500,7 @@ pub async fn add_series(
             newly_added += 1;
         }
     } else {
-        // No mapping: AniList title search, one entry only.
+        // No mapping: the AniList entry of that title, if there is one.
         let search_title = body.title.as_deref().unwrap_or("");
         if search_title.is_empty() {
             return Err((
@@ -513,14 +514,26 @@ pub async fn add_series(
             search_title
         );
 
-        let results = anilist::search_anime(search_title)
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-
-        let best = results.first().ok_or((
-            StatusCode::NOT_FOUND,
-            format!("No AniList results for '{}'", search_title),
-        ))?;
+        // Seerr's word that it is no anime. A live-action remake has the
+        // anime's own title.
+        let other_type = body
+            .series_type
+            .as_deref()
+            .filter(|kind| !kind.is_empty() && !kind.eq_ignore_ascii_case("anime"));
+        let found = match other_type {
+            Some(_) => None,
+            None => arr_title_match::find(search_title, Wanted::Series)
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e))?,
+        };
+        let Some(best) = found else {
+            let why = match other_type {
+                Some(kind) => format!("Seerr sent it as a {kind} series, not as anime"),
+                None => "no AniList series has exactly its title".to_string(),
+            };
+            let id = format!("tvdb_id={tvdb_id}");
+            return Err(arr_title_match::refuse(&state.db, search_title, &id, &why).await);
+        };
 
         let detail = anilist::get_anime_detail(best.id)
             .await

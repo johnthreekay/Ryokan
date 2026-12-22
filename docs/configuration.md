@@ -128,6 +128,7 @@ This shows the Ryokan version and the licenses of what it includes.
 - **Seerr (Sonarr API Compatibility)** and **Seerr (Radarr API Compatibility)**: let Seerr and similar tools request anime from Ryokan as if it were Sonarr or Radarr. The Sonarr API is at `/api/v3/`, the Radarr API at `/radarr/api/v3/`, and each has its own key. Turn on **Enable Scan** in Seerr to see download progress there.
     - **Season numbers** (Sonarr API): the site Seerr takes its series metadata from. Leave it on **TMDB** unless you changed the metadata provider in Seerr to TheTVDB. The two sites number seasons differently: season 2 of Bleach is Thousand-Year Blood War on TMDB and part of the first series on TheTVDB. With the wrong one, a request can add another season than the one you asked for.
     - A request for one season of a show that is a single entry on AniList, like One Piece, monitors that season's episodes only.
+    - Ryokan refuses a request that isn't for an anime, and Seerr shows it as failed. A new anime can be refused too, until the ID lists Ryokan uses have it: Ryokan then adds it only when AniList has exactly the same title (and the same year, for a film). Add it from **Add New** instead. Leave **Anime Series Type** on **Anime** in Seerr's Sonarr server, since Ryokan can't tell a new anime from other shows without it.
 
 ### Media server files
 

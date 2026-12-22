@@ -90,6 +90,7 @@ pub struct RadarrRootFolder {
 pub struct AddMovieBody {
     pub tmdb_id: Option<i64>,
     pub title: Option<String>,
+    pub year: Option<i32>,
     pub quality_profile_id: Option<i32>,
     pub monitored: Option<bool>,
     pub root_folder_path: Option<String>,

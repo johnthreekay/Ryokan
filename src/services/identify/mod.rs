@@ -78,6 +78,7 @@ use crate::services::misgrab::verdict::content_tokens;
 use crate::services::release_title::{self, ParsedTitle, fold};
 use graph::{Field, NameFields};
 use names::NameForm;
+pub(crate) use names::clean_title;
 use structure::{Claims, Fit, Fits};
 
 /// Which tier a rival's veto rests on.
