@@ -113,6 +113,10 @@ pub struct Seasons {
     /// name for the pack, which an episode's own `Part 2` is not. `None` for
     /// a pack of several (`[Season 1 Part 1 + 2]`).
     pub noted_part: Option<i32>,
+    /// The parts of the first list of them (`Part 1+2+3`, `Part 1 & Part
+    /// 2`), which `part` can come before (`Part 6 - Stone Ocean (Part
+    /// 1+2)`). Empty when the title lists none.
+    pub parts: Vec<i32>,
     /// `part` is a disc volume's number (`S03 Vol.02`), not a part the
     /// season was split in.
     pub part_is_volume: bool,
@@ -1935,6 +1939,42 @@ mod tests {
             "[Group] Show Name - 05 (1920x1080)",
         ] {
             assert_eq!(year(title), None, "{title}");
+        }
+    }
+
+    /// Real titles.
+    #[test]
+    fn a_list_of_parts_names_every_part() {
+        let parts = |title: &str| super::parse(title).seasons.parts;
+        for (title, expected) in [
+            (
+                "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]",
+                vec![1, 2, 3],
+            ),
+            (
+                "[Anime Time] Attack on Titan - Shingeki no Kyojin (Season 4) [Part 1 + Part 2] [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Attack on Titan The Final Season",
+                vec![1, 2],
+            ),
+            (
+                "[EMBER] 86 Eighty Six (2021) (Season 1 [Part 01+Part 02] + Specials) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Batch)",
+                vec![1, 2],
+            ),
+            (
+                "[EMBER] Shingeki no Kyojin (2023) (Season 4 Part 03+04) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Attack on Titan Season 4 Part 4 | Shingeki no Kyojin: The Final Season - Kanketsu-hen Kouhen) (Batch)",
+                vec![3, 4],
+            ),
+            (
+                "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 2) [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]",
+                vec![],
+            ),
+            (
+                "[Erai-raws] 86 Eighty-Six Part 2 - 01 ~ 12 [1080p][Multiple Subtitle]",
+                vec![],
+            ),
+            ("[Group] Show Title Part 1 + 2 OVAs [1080p]", vec![]),
+            ("[Group] Show Title Part 1 + 3 [1080p]", vec![]),
+        ] {
+            assert_eq!(parts(title), expected, "{title}");
         }
     }
 

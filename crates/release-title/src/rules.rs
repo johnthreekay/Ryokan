@@ -2269,6 +2269,7 @@ fn seasons(ctx: &Ctx) -> Seasons {
     let mut tag: Option<u32> = None;
     let mut explicit: Vec<u32> = Vec::new();
     let mut part: Option<u32> = None;
+    let mut parts: Vec<i32> = Vec::new();
     let mut marker_seen = false;
     let mut hint_only = false;
     let mut part_pack = false;
@@ -2336,6 +2337,11 @@ fn seasons(ctx: &Ctx) -> Seasons {
                         (None, Class::Roman(n)) => Some(n),
                         _ => None,
                     };
+                    if parts.is_empty()
+                        && let Some(n) = n
+                    {
+                        parts = part_list(ctx, k, n);
+                    }
                     if part.is_none()
                         && let Some(n) = n
                     {
@@ -2410,6 +2416,7 @@ fn seasons(ctx: &Ctx) -> Seasons {
         numbers,
         part: part.map(|p| p as i32),
         noted_part: noted_part(ctx).map(|p| p as i32),
+        parts,
         part_is_volume,
         hint_only,
         part_pack,
@@ -2587,6 +2594,34 @@ fn noted_part(ctx: &Ctx) -> Option<u32> {
         noted = Some(part);
     }
     noted
+}
+
+/// The parts a list starting with part `first` (token `k`) names, in order:
+/// `Part 1+2+3`, `Part 1 & Part 2`, `[Part 01+Part 02]`. Empty when nothing
+/// goes on from it. A number that is not the next one is something else, and
+/// so is one counting what comes with the part (`Part 1 + 2 OVAs`).
+fn part_list(ctx: &Ctx, k: usize, first: u32) -> Vec<i32> {
+    let mut last = (k, first);
+    let mut parts = vec![first as i32];
+    while let Some(joint) = ctx.next(last.0)
+        && (matches!(ctx.toks[joint].kind, Kind::Plus | Kind::Amp)
+            || ctx.toks[joint].lower == "and")
+        && let Some(after) = ctx.next(joint)
+        && let Some(at) = if ctx.class[after] == Class::PartWord {
+            ctx.next(after)
+        } else {
+            Some(after)
+        }
+        && let Some((n, _, None)) = ctx.num(at)
+        && n == last.1 + 1
+        && ctx
+            .next(at)
+            .is_none_or(|w| !matches!(ctx.class[w], Class::Special | Class::Sp | Class::Extra))
+    {
+        parts.push(n as i32);
+        last = (at, n);
+    }
+    if parts.len() > 1 { parts } else { Vec::new() }
 }
 
 /// The end of a season range starting at `S01` (token `i`): `S01-04`,

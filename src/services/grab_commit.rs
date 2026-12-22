@@ -663,7 +663,9 @@ impl GrabSeries {
     /// The series' own reading, [`Reading::Relative`] for a release in the
     /// series' own numbers ([`Self::numbers_are_own`]), or
     /// [`Reading::Absolute`] for one that counts on past the series' end
-    /// ([`Self::counts_on_past_the_end`]).
+    /// ([`Self::counts_on_past_the_end`]) or numbers the parts before the
+    /// series and the series itself in one run
+    /// ([`Self::is_numbered_through`]).
     pub(crate) fn numbering_of<'a>(
         &self,
         title: &str,
@@ -677,6 +679,7 @@ impl GrabSeries {
             Some(_) => HashSet::new(),
             None => release.for_series(&self.anchors).episodes,
         };
+        let mut in_files: Vec<i32> = Vec::new();
         for name in pack {
             if !auto_search::is_media_filename(name) || media::path_names_extras(name) {
                 continue;
@@ -687,10 +690,12 @@ impl GrabSeries {
                 && span.season.is_none()
                 && (!span.special || self.anchors.specials_are_episodes())
             {
-                numbers.extend(span.episodes());
+                in_files.extend(span.episodes());
             }
         }
-        let reading = if self.counts_on_past_the_end(&numbers) {
+        let numbered_through = self.is_numbered_through(&release, &in_files);
+        numbers.extend(in_files);
+        let reading = if numbered_through || self.counts_on_past_the_end(&numbers) {
             Reading::Absolute
         } else if self.numbers_are_own(&release, numbers) {
             Reading::Relative
@@ -709,6 +714,39 @@ impl GrabSeries {
         self.numbering
             .with_own_count(self.episode_count)
             .counts_on_past_the_end(numbers)
+    }
+
+    /// Whether a pack holds the parts before the series and the series
+    /// itself, its files numbered on from one part to the next: `Stone Ocean
+    /// (Part 1+2+3)` with `01` to `38`, for a second part of 26 episodes after
+    /// a first of 12.
+    ///
+    /// Its `01` to `12` are the first part's. Read file by file they are the
+    /// series' own, and the numbers past its count a later series'. The
+    /// numbers alone do not say so (`01` to `24` for a twelve-episode second
+    /// season can be its two cours), so the title has to list the parts. The
+    /// files have to agree: no number twice, as parts numbered apart have
+    /// them, and a run as long as everything up to the series' last episode.
+    /// A part of a season is left out, because a pack of that season can
+    /// count from the season's start, and the offset counts from the show's.
+    fn is_numbered_through(&self, release: &release_title::ParsedTitle, files: &[i32]) -> bool {
+        let Some(own_part) = self.own_part.filter(|_| self.own_season == self.own_part) else {
+            return false;
+        };
+        let Some(count) = self.episode_count.filter(|count| *count > 0) else {
+            return false;
+        };
+        let offset = self.numbering.offset;
+        let unique: HashSet<i32> = files.iter().copied().collect();
+        self.numbering.reading == Reading::Either
+            && release.seasons.parts.contains(&own_part)
+            && release.seasons.parts.contains(&1)
+            && unique.len() == files.len()
+            && unique.iter().min().is_some_and(|first| *first <= offset)
+            && unique
+                .iter()
+                .max()
+                .is_some_and(|last| *last >= offset.saturating_add(count))
     }
 
     /// Whether a release holding the bare `numbers` counts in the series'
@@ -2473,6 +2511,68 @@ mod tests {
                 true
             ),
             (7..=12).collect::<Vec<i32>>()
+        );
+    }
+
+    /// `Part 1+2+3` as one run: the first twelve are the first part's, and
+    /// the series has the 26 after them.
+    #[tokio::test]
+    async fn a_pack_of_every_part_numbered_through_counts_on() {
+        let stone = load_sequel(&STONE_OCEAN_2).await;
+        let all = "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]";
+        let read = |title: &str, numbers: Vec<i32>| {
+            let names: Vec<String> = numbers
+                .iter()
+                .map(|n| format!("JoJo's Bizarre Adventure Part 6 - Stone Ocean - {n:02}.mkv"))
+                .collect();
+            stone
+                .numbering_of(title, names.iter().map(String::as_str))
+                .reading
+        };
+        let run = |last: i32| (1..=last).collect::<Vec<i32>>();
+        assert_eq!(read(all, run(38)), Reading::Absolute);
+        // The parts numbered apart: every number of the first is there
+        // twice.
+        let apart: Vec<i32> = run(12).into_iter().chain(run(26)).collect();
+        assert_eq!(read(all, apart), Reading::Either);
+        // Files that end before the series does say nothing of the run.
+        assert_eq!(read(all, run(26)), Reading::Either);
+        assert_eq!(read(all, run(30)), Reading::Either);
+        // Nor do the numbers without a title that lists the parts.
+        for title in [
+            "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 2) [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]",
+            "[Group] JoJo's Bizarre Adventure Part 6 - Stone Ocean [Batch]",
+            "[Group] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 2+3) [Batch]",
+        ] {
+            assert_eq!(read(title, run(38)), Reading::Either, "{title}");
+        }
+    }
+
+    /// A pack of one season's parts can count from the season's start, and
+    /// the offset holds the seasons before it as well.
+    #[tokio::test]
+    async fn a_pack_of_one_seasons_parts_is_not_read_as_the_shows_run() {
+        let part = load_sequel(&Sequel {
+            anilist_id: 1002,
+            romaji: "Show Title Season 2 Part 2",
+            english: "Show Title Season 2 Part 2",
+            episodes: 12,
+            prequel_id: 1001,
+            prequel_romaji: "Show Title Season 2",
+            prequel_english: "Show Title Season 2",
+            prequel_episodes: 24,
+        })
+        .await;
+        let names: Vec<String> = (1..=36)
+            .map(|n| format!("[Group] Show Title Season 2 - {n:02}.mkv"))
+            .collect();
+        assert_eq!(
+            part.numbering_of(
+                "[Group] Show Title (Season 2) [Part 1+2+3] [Batch]",
+                names.iter().map(String::as_str)
+            )
+            .reading,
+            Reading::Either
         );
     }
 

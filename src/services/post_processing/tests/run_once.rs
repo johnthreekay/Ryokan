@@ -3159,6 +3159,40 @@ async fn run_once_counts_a_second_part_on_from_the_first() {
     .await;
 }
 
+/// The whole show in one run, grabbed for its second part: `01` to `12` are
+/// the first part's and stay where they are, and the good 13 and 14 in the
+/// library make way for the second part's own.
+#[tokio::test]
+async fn run_once_leaves_the_first_part_of_a_pack_of_every_part() {
+    let title = "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) \
+                 [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]";
+    let files: Vec<String> = (1..=38)
+        .map(|n| format!("Stone Ocean/JoJo's Bizarre Adventure Part 6 - Stone Ocean - {n:02}.mkv"))
+        .collect();
+    let landed = import_a_picked_pack(PickedPack {
+        sequel: &STONE_OCEAN_2,
+        held: &[13, 14],
+        held_title: "[Group] JoJo no Kimyou na Bouken - Stone Ocean Part 3 [720p][Batch]",
+        title,
+        picked: (0..files.len()).collect(),
+        files,
+    })
+    .await;
+    let expected: Vec<(String, String)> = (1..=26)
+        .map(|ep| {
+            (
+                format!("S01E{ep:02}"),
+                format!(
+                    "JoJo's Bizarre Adventure Part 6 - Stone Ocean - {}.mkv",
+                    ep + 12
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(landed.library, expected);
+    assert_eq!(landed.completed, (1..=26).collect::<Vec<i32>>());
+}
+
 /// The part in a bracket of its own, and extras numbered `12` to `14`.
 #[tokio::test]
 async fn run_once_counts_a_bracketed_second_part_on_past_its_extras() {

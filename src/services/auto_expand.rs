@@ -2015,6 +2015,77 @@ mod tests {
         assert_eq!(rows, (2..=12).collect::<Vec<_>>());
     }
 
+    /// The whole show grabbed for its second part, as one run: nothing in it
+    /// is past the part's last episode, so no later series is added for the
+    /// files after its 26th.
+    #[tokio::test]
+    async fn a_pack_of_every_part_of_the_show_adds_no_later_series() {
+        // The neighbor fetch goes to a dead address.
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        use crate::test_support::{STONE_OCEAN_2, count_series, in_memory_pool, seed_sequel};
+        let db = in_memory_pool().await;
+        let part_two = seed_sequel(&db, &STONE_OCEAN_2).await;
+        let mut detail =
+            empty_anime_detail(STONE_OCEAN_2.anilist_id, STONE_OCEAN_2.english, Some(26));
+        detail.title_romaji = STONE_OCEAN_2.romaji.to_string();
+        for (id, title, episodes, relation) in [
+            (
+                STONE_OCEAN_2.prequel_id,
+                STONE_OCEAN_2.prequel_english,
+                12,
+                "PREQUEL",
+            ),
+            (
+                190327,
+                "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE",
+                1,
+                "SEQUEL",
+            ),
+            (
+                210482,
+                "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+                11,
+                "SEQUEL",
+            ),
+        ] {
+            let mut related = related_entry(id, title, Some(episodes));
+            related.relation_type = relation.to_string();
+            detail.relations.push(related);
+        }
+        let title = "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]";
+        let grab_id = grabbed_torrents::record_grab(&db, "stoneall", title, part_two, &[], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files: Vec<String> = (1..=38)
+            .map(|n| format!("JoJo's Bizarre Adventure Part 6 - Stone Ocean - {n:02}.mkv"))
+            .collect();
+
+        let added = expand_from_files(
+            &db,
+            &files,
+            &detail,
+            part_two,
+            &[],
+            grab_id,
+            title,
+            &unknown_ctx(),
+        )
+        .await;
+
+        assert_eq!(added, 0);
+        assert_eq!(count_series(&db).await, 1);
+        let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+            .await
+            .unwrap();
+        assert!(routes.iter().all(|r| r.series_id == part_two), "{routes:?}");
+        let grab = grabbed_torrents::get_by_id(&db, grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.episode_numbers, (1..=26).collect::<Vec<_>>());
+    }
+
     /// Two one-film parts of a trilogy in the library, the second with the
     /// offset a relations rule gives it, and a sequel relation to the
     /// third. Returns (second, third, the second's detail).
