@@ -108,10 +108,9 @@ pub struct SabClient {
     /// The row's label: stamped on every add, filtered on in `list_scoped`.
     category: String,
     http: Client,
-    /// Set after the first add-path category check, whatever its outcome:
-    /// retrying a permanent failure (a read-only key) on every grab only
-    /// spams the log. `test()` always checks.
-    category_ensured: std::sync::atomic::AtomicBool,
+    /// The add path's last category check failed. It is made before every
+    /// add, and a failure that lasts (a read-only key) is logged once.
+    category_check_failed: std::sync::atomic::AtomicBool,
 }
 
 impl SabClient {
@@ -127,7 +126,7 @@ impl SabClient {
             api_key: api_key.to_string(),
             category: category.to_string(),
             http,
-            category_ensured: std::sync::atomic::AtomicBool::new(false),
+            category_check_failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -268,10 +267,10 @@ impl DownloadClient for SabClient {
         _info_hash: &str,
     ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
-        // For a row saved without Test: an unknown `cat` falls back to
-        // SAB's default category, and `list_scoped` never sees the job.
-        // Checked once per client.
-        let just_created_category = self.ensure_category_cached_once().await;
+        // An unknown `cat` falls back to SAB's default category, and
+        // `list_scoped` never sees the job. Checked before every add: the
+        // user can delete or rename the category in SAB at any time.
+        let just_created_category = self.ensure_category_for_add().await;
 
         let resp = self
             .http
@@ -574,7 +573,7 @@ impl SabClient {
     ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
         // As in `add_torrent_returning_id`.
-        let just_created_category = self.ensure_category_cached_once().await;
+        let just_created_category = self.ensure_category_for_add().await;
 
         let resp = self
             .http
@@ -923,16 +922,15 @@ impl SabClient {
         Ok(true)
     }
 
-    /// [`ensure_category`] once per client, for the add path. `true` only
-    /// when this call created the category. A failure is logged, never
-    /// fails the grab; Test shows it.
-    async fn ensure_category_cached_once(&self) -> bool {
+    /// [`ensure_category`] for the add path. `true` only when this call
+    /// created the category. A failure is logged, never fails the grab;
+    /// Test shows it.
+    async fn ensure_category_for_add(&self) -> bool {
         use std::sync::atomic::Ordering;
-        if self.category_ensured.load(Ordering::Relaxed) {
-            return false;
-        }
         let result = self.ensure_category().await;
-        self.category_ensured.store(true, Ordering::Relaxed);
+        let failed_before = self
+            .category_check_failed
+            .swap(result.is_err(), Ordering::Relaxed);
         match result {
             Ok(true) => {
                 tracing::info!(
@@ -944,12 +942,14 @@ impl SabClient {
             }
             Ok(false) => false,
             Err(e) => {
-                tracing::warn!(
-                    target: "ryokan::sabnzbd",
-                    category = %self.category,
-                    error = %e,
-                    "SAB ensure_category failed (will retry next process restart)"
-                );
+                if !failed_before {
+                    tracing::warn!(
+                        target: "ryokan::sabnzbd",
+                        category = %self.category,
+                        error = %e,
+                        "SAB ensure_category failed (will retry on the next add)"
+                    );
+                }
                 false
             }
         }
@@ -969,7 +969,7 @@ impl SabClient {
                 category = %self.category,
                 nzo_id = %nzo_id,
                 error = %e,
-                "SAB change_cat after auto-create failed; the just-added job may be in SAB's default bucket. Manual fix: re-tag in SAB's UI, or restart Ryokan to retry."
+                "SAB change_cat after auto-create failed; the just-added job may be in SAB's default bucket. Manual fix: re-tag in SAB's UI."
             );
         }
     }

@@ -333,27 +333,39 @@ async fn add_path_skips_change_cat_when_category_already_exists() {
     server.verify().await;
 }
 
+/// The category deleted or renamed in SAB while Ryokan runs: the next add
+/// makes it again. SAB files a job with an unknown category under `*`,
+/// which `list_scoped` drops, and the grab read as removed.
 #[tokio::test]
-async fn add_path_caches_ensure_so_second_add_skips_get_cats() {
+async fn a_category_that_went_missing_is_made_again_for_the_next_add() {
     let (server, client) = new_with_category("anime").await;
     mount_addurl(&server, "SABnzbd_nzo_xyz").await;
-    let get_cats_mock = Mock::given(method("GET"))
-        .and(path("/api"))
-        .and(query_param("mode", "get_cats"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "categories": ["*", "anime"],
-        })))
-        .expect(1);
-    server.register(get_cats_mock).await;
+    let categories = |names: &[&str]| {
+        Mock::given(query_param("mode", "get_cats")).respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"categories": names})),
+        )
+    };
+    categories(&["*", "anime"])
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    categories(&["*"]).mount(&server).await;
+    for mode in ["set_config", "change_cat"] {
+        Mock::given(query_param("mode", mode))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
 
-    let _ = client
-        .add_torrent_returning_id("https://nzb.example/first.nzb", "")
-        .await
-        .expect("first add must succeed");
-    let _ = client
-        .add_torrent_returning_id("https://nzb.example/second.nzb", "")
-        .await
-        .expect("second add must succeed");
+    for release in ["first", "second"] {
+        client
+            .add_torrent_returning_id(&format!("https://nzb.example/{release}.nzb"), "")
+            .await
+            .expect("the add must succeed");
+    }
     server.verify().await;
 }
 
