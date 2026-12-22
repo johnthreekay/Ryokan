@@ -175,10 +175,13 @@ fn choose(
             };
         }
     }
+    let remote_root = root_keeping(fewest);
     ClientPathMap {
-        remote_root: root_keeping(fewest),
+        // Both name the folder the same: nothing is rewritten, as with no
+        // Download path set.
+        guessed: remote_root != local,
+        remote_root,
         local: local.to_string(),
-        guessed: true,
     }
 }
 
@@ -343,8 +346,14 @@ mod tests {
         assert!(temp.guessed());
         let done = map("/downloads/done", "", "/mnt/dl", false, &["/mnt/dl"]);
         assert!(!temp.same_root(&done));
-        // No Download path, nothing to guess.
+        // No Download path, or the client's own path: nothing to guess.
         assert!(!map("/downloads", "", "", false, &[]).guessed());
+        let own = map("/downloads", "", "/downloads/", false, &["/downloads"]);
+        assert!(!own.guessed());
+        assert_eq!(own.apply("/downloads/Pack"), "/downloads/Pack");
+        // A folder below it that Ryokan does not see still is one.
+        let temp = map("/downloads/temp", "", "/downloads", false, &["/downloads"]);
+        assert!(temp.guessed());
     }
 
     #[test]

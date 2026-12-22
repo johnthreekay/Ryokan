@@ -129,6 +129,10 @@ Ryokan replaces the start of each path the client reports with this value.
 
 Use the folder that holds unfinished downloads as well as finished ones. The rTorrent image above keeps them in `temp` and `complete`, so use the folder with both in it. With only `complete`, imports work, but removing an unfinished download leaves its files on disk.
 
+Ryokan also leaves them when rTorrent has another name for that folder and saves straight into it, with no `temp` or other folder inside, because it can't be sure it sees the right files. A torrent you took only some of the files from counts as unfinished here.
+
+With a Download path set, Ryokan never removes files that were there before rTorrent started the download. If you add a torrent again over files you already have, removing it leaves them on disk.
+
 Leave it empty when both use the same path, as in the [quick start](quick-start.md).
 
 ## Routing grabs to clients

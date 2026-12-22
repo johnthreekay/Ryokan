@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
@@ -229,14 +229,22 @@ impl RtorrentClient {
                 "d.base_path=",
                 "d.directory=",
                 "d.name=",
+                "d.complete=",
                 "d.is_multi_file=",
+                "d.timestamp.started=",
             ])
             .await
         {
             Ok(rows) => rows,
             Err(_) => {
-                self.main_view(&["d.hash=", "d.base_path=", "d.directory=", "d.name="])
-                    .await?
+                self.main_view(&[
+                    "d.hash=",
+                    "d.base_path=",
+                    "d.directory=",
+                    "d.name=",
+                    "d.complete=",
+                ])
+                .await?
             }
         };
         let (own, others): (Vec<ItemPaths>, Vec<ItemPaths>) = rows
@@ -274,7 +282,13 @@ impl RtorrentClient {
                 theirs.extend(listed.iter().filter_map(|f| file_under(&folder, &f.path)));
             }
         }
-        Ok(Some(ItemData::new(target, files, &theirs)))
+        Ok(Some(ItemData::new(
+            target,
+            files,
+            item.complete,
+            item.started,
+            &theirs,
+        )))
     }
 
     /// Whether the client holds this hash (duplicate adds are silent).
@@ -658,8 +672,14 @@ struct ItemPaths {
     base_path: String,
     directory: String,
     name: String,
+    /// Every chunk is there. Never for an item with a file skipped, which
+    /// rTorrent does not finish either: it runs no finish event for it.
+    complete: bool,
     /// `None` when rTorrent did not say.
     multi_file: Option<bool>,
+    /// When rTorrent first started it, in unix seconds. Kept through a stop
+    /// and a restart. 0 for never, `None` when rTorrent did not say.
+    started: Option<i64>,
 }
 
 impl ItemPaths {
@@ -673,7 +693,9 @@ impl ItemPaths {
             base_path: text(1),
             directory: text(2),
             name: text(3),
-            multi_file: cols.get(4).and_then(|v| v.as_int()).map(|v| v != 0),
+            complete: cols.get(4).and_then(|v| v.as_int()).unwrap_or(0) != 0,
+            multi_file: cols.get(5).and_then(|v| v.as_int()).map(|v| v != 0),
+            started: cols.get(6).and_then(|v| v.as_int()),
         })
     }
 
@@ -733,13 +755,23 @@ struct ItemData {
     folders: Vec<PathBuf>,
     /// How many of the item's files another item holds too.
     shared: usize,
+    /// rTorrent has all of it ([`ItemPaths::complete`]).
+    complete: bool,
+    /// [`ItemPaths::started`].
+    started: Option<i64>,
     /// The paths of the client's other items.
     others: Vec<PathBuf>,
 }
 
 impl ItemData {
     /// `theirs` are the paths of the client's other items.
-    fn new(target: PathBuf, files: Vec<PathBuf>, theirs: &HashSet<PathBuf>) -> Self {
+    fn new(
+        target: PathBuf,
+        files: Vec<PathBuf>,
+        complete: bool,
+        started: Option<i64>,
+        theirs: &HashSet<PathBuf>,
+    ) -> Self {
         let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) =
             files.into_iter().partition(|f| theirs.contains(f));
         // A path sorts after every folder above it, so reversed order is
@@ -756,6 +788,8 @@ impl ItemData {
             files: own,
             folders: folders.into_iter().rev().collect(),
             shared: shared.len(),
+            complete,
+            started,
             others: theirs.iter().cloned().collect(),
             target,
         }
@@ -765,7 +799,7 @@ impl ItemData {
     /// is no error, and a folder holding anything else stays. The paths are
     /// rtorrent's, and removed where Ryokan sees them.
     fn remove(&self, download_path: &str) -> Option<DataLeft> {
-        let local = match find_data(&self.target, &self.others, download_path) {
+        let local = match find_data(&self.target, self.complete, &self.others, download_path) {
             Ok(local) => local,
             Err(left) => return Some(left),
         };
@@ -773,17 +807,40 @@ impl ItemData {
             Ok(rest) if !rest.as_os_str().is_empty() => local.join(rest),
             _ => local.clone(),
         };
+        // Without a Download path these are the paths rTorrent itself uses.
+        let mapped = !download_path.trim().is_empty();
+        let mut older = false;
         for file in &self.files {
-            let _ = std::fs::remove_file(seen_at(file));
+            let at = seen_at(file);
+            if mapped && self.was_there_before(&at) {
+                older = true;
+            } else {
+                let _ = std::fs::remove_file(at);
+            }
         }
         for folder in &self.folders {
             let _ = std::fs::remove_dir(seen_at(folder));
         }
-        None
+        older.then_some(DataLeft::Older(local))
+    }
+
+    /// Blocking. Whether the file at `at` was last written before rTorrent
+    /// first started the item. rTorrent makes an item's files at that start
+    /// and the move to its finished folder keeps their times, so an older
+    /// file is another download's: a copy kept after its torrent went, say.
+    fn was_there_before(&self, at: &Path) -> bool {
+        let Some(started) = self.started.and_then(|s| u64::try_from(s).ok()) else {
+            return false;
+        };
+        std::fs::metadata(at)
+            .and_then(|m| m.modified())
+            .is_ok_and(|written| {
+                started == 0 || written < UNIX_EPOCH + Duration::from_secs(started)
+            })
     }
 }
 
-/// Why a delete with files removed none.
+/// Why a delete with files left some.
 #[derive(Debug, PartialEq, Eq)]
 enum DataLeft {
     /// Another torrent's data is where Ryokan sees this one's.
@@ -791,6 +848,11 @@ enum DataLeft {
     /// Another torrent shows that the Download path is not the folder this
     /// one's data is in.
     OtherFolder,
+    /// Something of its name is here, in a folder that is only taken for the
+    /// right one, and the torrent was not complete.
+    Unproven(PathBuf),
+    /// Files of these names were here before the torrent was started.
+    Older(PathBuf),
     /// Ryokan looked here, and there is not even a folder.
     NoFolder(PathBuf),
     /// Nothing was here, in a folder that is only taken for the right one.
@@ -807,6 +869,17 @@ impl DataLeft {
             Self::OtherFolder => "Ryokan does not see the folder they are in. The client's \
                  Download path is another of rTorrent's folders"
                 .to_string(),
+            Self::Unproven(at) => format!(
+                "rTorrent did not have all of it, and what Ryokan sees at {} may be another \
+                 download's. Check that the client's Download path is the folder that holds \
+                 rTorrent's unfinished downloads too",
+                at.display()
+            ),
+            Self::Older(at) => format!(
+                "some or all of what Ryokan sees at {} was there before rTorrent started it, and \
+                 may be another download's",
+                at.display()
+            ),
             Self::NoFolder(at) => format!(
                 "there is no folder at {}, where Ryokan looks for them. Check the client's \
                  Download path",
@@ -833,9 +906,15 @@ impl DataLeft {
 }
 
 /// Blocking. Where Ryokan sees the data of a torrent rtorrent just let go
-/// of, or why it stays. `target` is rtorrent's path for it, `others` those
-/// of the torrents it still has.
-fn find_data(target: &Path, others: &[PathBuf], download_path: &str) -> Result<PathBuf, DataLeft> {
+/// of, or why it stays. `target` is rtorrent's path for it, `complete` says
+/// that rtorrent had all of it, `others` are the paths of the torrents it
+/// still has.
+fn find_data(
+    target: &Path,
+    complete: bool,
+    others: &[PathBuf],
+    download_path: &str,
+) -> Result<PathBuf, DataLeft> {
     let map_of = |folder: &Path| ClientPathMap::of_folder(&folder.to_string_lossy(), download_path);
     let seen_at =
         |map: &ClientPathMap, path: &Path| PathBuf::from(map.apply(&path.to_string_lossy()));
@@ -864,7 +943,16 @@ fn find_data(target: &Path, others: &[PathBuf], download_path: &str) -> Result<P
     }
 
     if local.exists() {
-        Ok(local)
+        // A finished torrent is trusted to be here, as its import trusts it.
+        // An unfinished one can be in a folder of its own that Ryokan does
+        // not see, and this is then another download's, or a finished copy
+        // whose torrent is gone. The files' times don't always tell: the two
+        // can have downloaded side by side.
+        if own.guessed() && !complete {
+            Err(DataLeft::Unproven(local))
+        } else {
+            Ok(local)
+        }
     } else if !local.parent().is_some_and(|folder| folder.is_dir()) {
         Err(DataLeft::NoFolder(local))
     } else if own.guessed() {

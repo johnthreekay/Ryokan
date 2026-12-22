@@ -109,8 +109,8 @@ async fn fault_response_propagates_error_to_caller() {
     );
 }
 
-/// One row of the delete's lookup: hash, base path, directory, name
-/// and whether the item is multi-file.
+/// One row of the delete's lookup: hash, base path, directory, name,
+/// complete (these are) and whether the item is multi-file.
 fn delete_row(base_path: &str, directory: &str, name: &str, multi_file: bool) -> String {
     delete_row_of(HASH_UC, base_path, directory, name, multi_file)
 }
@@ -128,10 +128,31 @@ fn delete_row_of(
             <value><string>{base_path}</string></value>\
             <value><string>{directory}</string></value>\
             <value><string>{name}</string></value>\
+            {COMPLETE}\
             <value><i8>{}</i8></value>\
         </data></array>",
         i64::from(multi_file)
     )
+}
+
+const COMPLETE: &str = "<value><i4>1</i4></value>";
+
+/// The same row for an item with chunks missing.
+fn unfinished(row: String) -> String {
+    assert!(row.contains(COMPLETE));
+    row.replace(COMPLETE, "<value><i4>0</i4></value>")
+}
+
+/// The same row with when rTorrent first started the item, in unix seconds.
+fn started(row: String, at: u64) -> String {
+    let end = "</data></array>";
+    assert!(row.ends_with(end));
+    row.replace(end, &format!("<value><i8>{at}</i8></value>{end}"))
+}
+
+fn a_minute_ago() -> u64 {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap();
+    now.as_secs() - 60
 }
 
 async fn erase_ok(server: &wiremock::MockServer) {
@@ -278,6 +299,11 @@ async fn delete_through(download_path: &std::path::Path, rows: &[String]) {
     let client = client_with_download_path(&server, download_path).await;
     client.delete(HASH_LC, true).await.expect("delete+fs");
     assert_eq!(calls(&server, "d.erase").await.len(), 1);
+    // The rows' columns, in the order they are asked for.
+    let lookup = calls(&server, "d.multicall2").await.remove(0);
+    let at = |getter: &str| lookup.find(getter).expect(getter);
+    assert!(at("d.complete=") < at("d.is_multi_file="));
+    assert!(at("d.is_multi_file=") < at("d.timestamp.started="));
 }
 
 /// Write `file` below `folder`, making its folders.
@@ -417,6 +443,57 @@ async fn delete_with_files_of_an_unseen_folder_leaves_a_twin_without_a_torrent()
     );
 }
 
+/// The same with nothing else in rtorrent to show which folder that is: a
+/// pack is grabbed again after its torrent went and its files stayed, and
+/// removed while it downloads in `temp`. A single file is no different.
+#[tokio::test]
+async fn delete_with_files_of_an_unfinished_download_leaves_a_guessed_folder() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let copies = [
+        write_file(&tmp.path().join(TWIN), "Show - 01.mkv"),
+        write_file(&tmp.path().join(TWIN), "Show - 20.mkv"),
+        write_file(tmp.path(), "Show - 13.mkv"),
+    ];
+    let single = delete_row(
+        &format!("{TEMP}/Show - 13.mkv"),
+        TEMP,
+        "Show - 13.mkv",
+        false,
+    );
+    for row in [pack_row(HASH_UC, TEMP, TWIN), single] {
+        // Alone, and with another download beside it that proves nothing.
+        let other = unfinished(pack_row(OTHER_UC, TEMP, "Other Show"));
+        delete_through(tmp.path(), &[unfinished(row.clone())]).await;
+        delete_through(tmp.path(), &[unfinished(row), other]).await;
+    }
+    for copy in copies {
+        assert!(copy.exists(), "{} is gone", copy.display());
+    }
+}
+
+/// Where Ryokan sees rtorrent's own folder there is nothing to guess, and an
+/// unfinished download goes with its files: below the Download path, and with
+/// none set.
+#[tokio::test]
+async fn delete_with_files_removes_an_unfinished_download_it_sees() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let temp = tmp.path().join("temp");
+    let finished = write_file(
+        &tmp.path().join("complete/ryokan").join(TWIN),
+        "Show - 01.mkv",
+    );
+    let same_paths = temp.to_string_lossy().into_owned();
+    for (save, download_path) in [
+        (TEMP, tmp.path()),
+        (same_paths.as_str(), std::path::Path::new("")),
+    ] {
+        write_file(&temp.join(TWIN), "Show - 01.mkv");
+        delete_through(download_path, &[unfinished(pack_row(HASH_UC, save, TWIN))]).await;
+        assert!(!temp.join(TWIN).exists(), "{save}");
+    }
+    assert!(finished.exists());
+}
+
 /// The finished one is still removed, with others on their way in `temp`.
 #[tokio::test]
 async fn delete_with_files_removes_a_finished_pack_while_others_download() {
@@ -425,7 +502,7 @@ async fn delete_with_files_removes_a_finished_pack_while_others_download() {
     delete_through(
         tmp.path(),
         &[
-            pack_row(OTHER_UC, TEMP, "Other Show"),
+            unfinished(pack_row(OTHER_UC, TEMP, "Other Show")),
             pack_row(HASH_UC, DONE, TWIN),
         ],
     )
@@ -456,17 +533,108 @@ async fn delete_with_files_leaves_a_folder_another_torrent_is_in() {
     }
 }
 
+/// `write_file`, last written an hour ago.
+fn an_older_copy(folder: &std::path::Path, file: &str) -> std::path::PathBuf {
+    let path = write_file(folder, file);
+    let hour = std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now() - hour))
+        .unwrap();
+    path
+}
+
+/// The Download path is filled in with rtorrent's own path. Nothing is
+/// guessed then, and an unfinished download at the top of it goes too.
+#[tokio::test]
+async fn delete_with_files_trusts_a_download_path_that_is_rtorrents_own() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let root = tmp.path().to_string_lossy().into_owned();
+    write_file(&tmp.path().join(TWIN), "Show - 01.mkv");
+    let single = write_file(tmp.path(), "Show - 13.mkv");
+    let single_row = delete_row(&single.to_string_lossy(), &root, "Show - 13.mkv", false);
+    for row in [pack_row(HASH_UC, &root, TWIN), single_row] {
+        delete_through(tmp.path(), &[started(unfinished(row), a_minute_ago())]).await;
+    }
+    assert!(!tmp.path().join(TWIN).exists(), "the pack stays");
+    assert!(!single.exists(), "the single file stays");
+}
+
+/// Downloads run in `/ssd/torrents` and finish in `/hdd/torrents`, and only
+/// `/hdd` is there for Ryokan. The folder of the same name is found below the
+/// Download path, so nothing says it is a guess, and the copy in it is older.
+#[tokio::test]
+async fn delete_with_files_leaves_a_copy_in_a_folder_of_the_same_name() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let done = tmp.path().join("torrents");
+    let copy = an_older_copy(&done.join(TWIN), "Show - 01.mkv");
+    write_file(&done.join("Other Show"), "Show - 01.mkv");
+    let pack = unfinished(pack_row(HASH_UC, "/ssd/torrents", TWIN));
+    let pack = started(pack, a_minute_ago());
+    let other = pack_row(OTHER_UC, "/hdd/torrents", "Other Show");
+    delete_through(tmp.path(), &[pack.clone(), other]).await;
+    assert!(copy.exists(), "gone, with a finished torrent beside it");
+    delete_through(tmp.path(), &[pack]).await;
+    assert!(copy.exists(), "gone");
+}
+
+/// Complete says nothing of where the torrent is: one loaded over data that
+/// is all there gets no finish-move and stays in `temp`.
+#[tokio::test]
+async fn delete_with_files_of_a_complete_download_in_temp_leaves_an_older_copy() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let copy = an_older_copy(&tmp.path().join(TWIN), "Show - 01.mkv");
+    let pack = started(pack_row(HASH_UC, TEMP, TWIN), a_minute_ago());
+    delete_through(tmp.path(), &[pack]).await;
+    assert!(copy.exists(), "the finished copy is gone");
+}
+
+/// The finish-move fails on a folder that is there, and rtorrent has set the
+/// torrent's folder to it by then. Only what this torrent wrote goes. One
+/// that was never started wrote nothing.
+#[tokio::test]
+async fn delete_with_files_leaves_the_copy_a_finish_move_failed_on() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let done = tmp.path().join("complete/ryokan").join(TWIN);
+    let copy = an_older_copy(&done, "Show - 01.mkv");
+    let new = write_file(&done, "Show - 20.mkv");
+    let pack = pack_row(HASH_UC, DONE, TWIN);
+    delete_through(tmp.path(), &[started(pack.clone(), 0)]).await;
+    assert!(copy.exists() && new.exists(), "never started");
+    delete_through(tmp.path(), &[started(pack, a_minute_ago())]).await;
+    assert!(copy.exists(), "the kept copy is gone");
+    assert!(!new.exists());
+}
+
+/// A finished download, its files written after its start, goes: from a
+/// folder Ryokan sees and from the top of the Download path.
+#[tokio::test]
+async fn delete_with_files_removes_what_was_written_after_the_start() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let done = tmp.path().join("complete/ryokan").join(TWIN);
+    for (at, save) in [(done, DONE), (tmp.path().join(TWIN), "/downloads")] {
+        write_file(&at, "Show - 01.mkv");
+        let pack = started(pack_row(HASH_UC, save, TWIN), a_minute_ago());
+        delete_through(tmp.path(), &[pack]).await;
+        assert!(!at.exists(), "{save}");
+    }
+}
+
 /// Files that were not found are told apart: with no folder where they
-/// should be the Download path is wrong, and with one it may be.
+/// should be the Download path is wrong, and with one it may be. So are
+/// files that are there and may not be the torrent's.
 #[test]
-fn a_delete_that_finds_no_files_says_so() {
+fn a_delete_that_leaves_files_says_why() {
     use crate::services::download_client::rtorrent::{DataLeft, find_data};
     use std::path::Path;
 
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let root = tmp.path().to_string_lossy().into_owned();
-    let remove =
-        |target: &str, download_path: &str| find_data(Path::new(target), &[], download_path).err();
+    let left = |target: &str, complete: bool, download_path: &str| {
+        find_data(Path::new(target), complete, &[], download_path).err()
+    };
+    let remove = |target: &str, download_path: &str| left(target, true, download_path);
 
     let gone = format!("{root}/gone");
     assert_eq!(
@@ -481,6 +649,14 @@ fn a_delete_that_finds_no_files_says_so() {
         remove("/downloads/temp/x.mkv", &root),
         Some(DataLeft::NotFound(tmp.path().join("x.mkv")))
     );
+    // Something of its name is there, which only a finished one had to be.
+    let there = write_file(tmp.path(), "there.mkv");
+    assert_eq!(
+        left("/downloads/temp/there.mkv", false, &root),
+        Some(DataLeft::Unproven(there.clone()))
+    );
+    assert_eq!(left("/downloads/there.mkv", true, &root), None);
+    assert_eq!(left(&there.to_string_lossy(), false, ""), None);
     // A move-mode import took it from a folder that is really there.
     std::fs::create_dir(tmp.path().join("temp")).unwrap();
     assert_eq!(remove("/downloads/temp/x.mkv", &root), None);
