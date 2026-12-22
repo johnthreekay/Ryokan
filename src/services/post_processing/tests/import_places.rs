@@ -1666,3 +1666,47 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
     let names = ReleaseNames::load(&fx.db, fx.series_id).await;
     assert_eq!(names.release_of(&files[0]), Some(batch));
 }
+
+/// A library that existed before Ryokan, its files named `<Name with a
+/// number> (<year>) <NN>.mkv` (`Cyborg 009 (1979) 31.mkv` in the
+/// AnimeTosho corpus). The scan read every one as the name's number, so an
+/// upgrade of that one episode retired the whole season.
+#[tokio::test]
+async fn an_upgrade_of_one_episode_keeps_the_other_files_of_a_show_named_with_a_number() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[New] Golgo 13 - 13 (1080p).mkv"];
+    let fx = seed_import_fixture(
+        "golgo13",
+        "[New] Golgo 13 - 13 (1080p)",
+        &[13],
+        false,
+        &files,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET title_romaji = 'Golgo 13', title_english = 'Golgo 13' WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+    let old: Vec<std::path::PathBuf> = (1..=14)
+        .map(|n| write_in_series(&fx, &format!("Golgo 13 (2008) {n:02}.mkv")))
+        .collect();
+
+    post_processing::run_once(&fx.state).await;
+
+    let gone: Vec<String> = old
+        .iter()
+        .filter(|p| !p.exists())
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        gone,
+        vec!["Golgo 13 (2008) 13.mkv".to_string()],
+        "importing episode 13 removed {} files (state {:?})",
+        gone.len(),
+        state_and_reason(&fx.db, fx.grab_id).await
+    );
+}

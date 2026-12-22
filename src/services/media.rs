@@ -2019,6 +2019,18 @@ mod tests {
         );
     }
 
+    /// A name ending in its own number, a bracketed year, then the episode
+    /// and nothing else (a real BD rip's files, and the way many kept
+    /// libraries are named): the episode is the number after the year.
+    #[test]
+    fn the_number_after_a_bracketed_year_ending_the_name_is_the_episode() {
+        assert_eq!(span("Cyborg 009 (1979) 31.mkv"), Some((None, 31, 31)));
+        assert_eq!(span("Golgo 13 (2008) 14.mkv"), Some((None, 14, 14)));
+        assert_eq!(span("Golgo_13_(2008)_14.mkv"), Some((None, 14, 14)));
+        assert_eq!(span("Eyeshield 21 (2005) 001.mkv"), Some((None, 1, 1)));
+        assert_eq!(span("Kaiju No. 8 (2024) 01.mkv"), Some((None, 1, 1)));
+    }
+
     #[test]
     fn glued_and_titled_dash_shapes() {
         assert_eq!(

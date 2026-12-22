@@ -1939,6 +1939,7 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
     // The last bare number before the metadata, as Sonarr's bare absolute
     // pattern reads it: `Show 99 (extra) 12 (1080p)` is 12.
     let mut found = None;
+    let mut found_at = 0;
     for k in 0..ctx.toks.len() {
         if ctx.skip[k] || ctx.toks[k].depth > 0 {
             continue;
@@ -2012,8 +2013,11 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
         }
         let hit = match n {
             // A number ending the name only when no bracketed one came
-            // before it.
-            None => digits >= 2 && found.is_none(),
+            // before it, or only a bracketed year stands between them:
+            // `Cyborg 009 (1979) 31` is the name, its year and the episode.
+            None => {
+                digits >= 2 && (found.is_none() || only_bracketed_years_between(ctx, found_at, k))
+            }
             Some(j) => match ctx.toks[j].kind {
                 Kind::Open(_) => true,
                 // `Stand By Me Doraemon 2 - Movie`: the number is the title's,
@@ -2064,9 +2068,21 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
                 return Some(value as i32);
             }
             found = Some(value as i32);
+            found_at = k;
         }
     }
     found
+}
+
+/// Whether the tokens strictly between `from` and `to` are bracketed years
+/// and nothing else (`(1979)`).
+fn only_bracketed_years_between(ctx: &Ctx, from: usize, to: usize) -> bool {
+    to > from + 1
+        && (from + 1..to).all(|j| {
+            let tok = &ctx.toks[j];
+            matches!(tok.kind, Kind::Open(_) | Kind::Close(_))
+                || tok.depth > 0 && ctx.num(j).is_some_and(|(v, d, _)| is_year(v, d))
+        })
 }
 
 /// A standard height written without `p` (`10-bit 1080 BluRay`), read
