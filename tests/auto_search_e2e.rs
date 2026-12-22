@@ -7120,6 +7120,65 @@ async fn the_sweep_takes_no_pack_over_a_single_it_sent() {
 }
 
 #[tokio::test]
+async fn the_sweep_takes_no_single_after_a_file_that_holds_its_episode() {
+    // Only the file of two has episode 1. Episode 2's own release outranks
+    // it, and is taken only when the client did not take the file.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let _nyaa = nyaa_listing(&[
+        ("[Pairs] Cover Show - 01-02 [BD 1080p].mkv", 0x8041),
+        ("[Other] Cover Show - 02 [BD 1080p].mkv", 0x8042),
+        ("[Other] Cover Show - 03 [BD 1080p].mkv", 0x8043),
+    ])
+    .await;
+    for (refused, expected) in [(false, [0x8041, 0x8043]), (true, [0x8042, 0x8043])] {
+        let (state, series_id, client, _root) = series_on_disk(
+            9805,
+            "Cover Show",
+            &[
+                (1, "(720p) [WEB]"),
+                (2, "(720p) [WEB]"),
+                (3, "(720p) [WEB]"),
+            ],
+            Config {
+                preferred_groups: "Other".into(),
+                ..default_config()
+            },
+        )
+        .await;
+        if refused {
+            client.refuse(&format!("{:040x}", 0x8041), "Fails.");
+        }
+        ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        let added: Vec<String> = client.add_calls().into_iter().map(|(_, h)| h).collect();
+        assert_eq!(
+            added,
+            expected.map(|n| format!("{n:040x}")),
+            "refused: {refused}\n{}",
+            dump_logs(&state.db).await
+        );
+        // Each episode is on its way once.
+        let history: Vec<(i32, i64)> = sqlx::query_as(
+            "SELECT episode_number, COUNT(*) FROM episode_grab_history WHERE series_id = ? \
+             GROUP BY episode_number ORDER BY episode_number",
+        )
+        .bind(series_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        let grabbed: &[(i32, i64)] = if refused {
+            &[(2, 1), (3, 1)]
+        } else {
+            &[(1, 1), (2, 1), (3, 1)]
+        };
+        assert_eq!(history, grabbed, "refused: {refused}");
+    }
+    unset_nyaa_base();
+}
+
+#[tokio::test]
 async fn a_missing_episode_takes_a_file_that_also_holds_a_sent_one() {
     // Nothing else has episode 2. An upgrade can wait, a missing episode is
     // worth downloading its neighbor twice.

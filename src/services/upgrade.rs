@@ -769,10 +769,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         )
         .await;
 
-        // Episodes a batch grabbed earlier in this series' loop covers.
-        // Without it a pack is re-found and re-grabbed once per remaining
-        // target, and `episode_tags::record_grab` inserts a history row each
-        // time.
+        // Episodes a release taken earlier in this series' loop covers: a
+        // batch, or one file holding several. Without it a pack is re-found
+        // and re-grabbed once per remaining target, and
+        // `episode_tags::record_grab` inserts a history row each time.
         let mut covered_by_batch: HashSet<i32> = HashSet::new();
         // A release tried earlier in this pass is never tried again,
         // whatever numbering its list was recorded in (an unmarked
@@ -1165,6 +1165,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         continue;
                     }
                     total_upgrades_grabbed += 1;
+                    // Only once the client has it: after a refused file of
+                    // two episodes, the second may still have its own release.
+                    covered_by_batch.extend(&ep_nums);
                     logger::info(
                         &state.db,
                         LogCategory::Grab,
