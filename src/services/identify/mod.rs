@@ -488,14 +488,28 @@ pub struct Tie {
 /// never makes a tie.
 pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
     let view = TitleView::of(parsed);
-    let target = franchise.target();
-    let t = Evidence::own(target, &view);
+    let t = Evidence::own(franchise.target(), &view);
     if t.said.is_empty() {
         return None;
     }
+    ties(franchise, &view, &t)
+        .min_by_key(|r| (r.unsaid_marked.unwrap_or(usize::MAX), !r.entry.on_chain))
+        .map(|r| Tie {
+            entry: r.entry.id,
+            title: r.entry.title.clone(),
+        })
+}
+
+/// Every entry [`tied_entry`] picks the closest of.
+fn ties<'a>(
+    franchise: &'a Franchise,
+    view: &'a TitleView,
+    t: &'a Evidence<'a>,
+) -> impl Iterator<Item = Evidence<'a>> {
+    let target = franchise.target();
     // The title's name is exactly the target's, and no title of `other`
     // is that name give or take a word that says no entry.
-    let told_apart = |other: &EntryCard| {
+    let told_apart = move |other: &EntryCard| {
         view.exact.iter().any(|(name, _)| {
             target.exact_names.contains(name)
                 && !other
@@ -509,14 +523,107 @@ pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != franchise.target)
-        .map(|(_, r)| Evidence::against(r, target, &view))
-        .filter(|r| !r.said.is_empty() && !r.fits.incompatible() && ties_with(&t, r))
-        .filter(|r| !told_apart(r.entry))
-        .min_by_key(|r| (r.unsaid_marked.unwrap_or(usize::MAX), !r.entry.on_chain))
-        .map(|r| Tie {
-            entry: r.entry.id,
-            title: r.entry.title.clone(),
+        .map(move |(_, r)| Evidence::against(r, target, view))
+        .filter(|r| !r.said.is_empty() && !r.fits.incompatible() && ties_with(t, r))
+        .filter(move |r| !told_apart(r.entry))
+}
+
+/// Whether a numbered file, one of a run, can be another entry's episode,
+/// for a target with one episode: the name names an entry with several at
+/// least as well, or it leaves part of the target's name out and either
+/// gives a season or has no other entry to be compared with.
+///
+/// Numbers don't rule that entry out, as they do in [`tied_entry`]:
+/// `Ghost in the Shell - Stand Alone Complex - S03E01` is no episode of
+/// the entries AniList has under that name, and still not the 1995 film.
+pub fn may_be_a_series_episode(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    let view = TitleView::of(parsed);
+    let target = franchise.target();
+    let t = Evidence::own(target, &view);
+    let nothing_to_go_by = franchise.entries().len() == 1 || view.claims.season.is_some();
+    if t.said.is_empty() || nothing_to_go_by && t.unsaid_marked != Some(0) {
+        return true;
+    }
+    franchise
+        .entries
+        .iter()
+        .filter(|entry| entry.id != target.id && !entry.is_single_entry())
+        .map(|entry| Evidence::against(entry, target, &view))
+        .any(|r| (!r.fits.incompatible() || r.fits.misnumbered_only()) && names_as_well(&t, &r))
+}
+
+/// Whether `file` is one of a run, numbered no higher than `highest`, that
+/// counts the films of a target released in parts. `Monogatari - S09E01`
+/// to `S09E03` are the three Kizumonogatari films, though the show they
+/// name is not the target. A run longer than the parts AniList has is a
+/// series', and so is one that an entry with several episodes fits by its
+/// name. An entry whose season AniList doesn't say (`Monogatari Series: Off
+/// & Monster Season`) fits any, so it yields to a file that names the film
+/// after the number.
+pub fn may_count_its_parts(
+    franchise: &Franchise,
+    file: &str,
+    parsed: &ParsedTitle,
+    highest: i32,
+) -> bool {
+    let part_of = |entry: &EntryCard| {
+        let part = entry.sequence.or_else(|| entry.parts.iter().max().copied());
+        part.filter(|_| entry.is_single_entry())
+    };
+    let target = franchise.target();
+    let parts = franchise.entries.iter().filter_map(part_of).max();
+    if part_of(target).is_none() || parts.is_none_or(|parts| highest > parts) {
+        return false;
+    }
+    let holds = |entry: &EntryCard, word: &String| {
+        NameFields::ALL
+            .iter()
+            .flat_map(|field| entry.names.get(*field))
+            .any(|form| form.latin.contains(word))
+    };
+    let view = TitleView::of(parsed);
+    let written = NameForm::of(file).latin;
+    let names_the_film_beside = |series: &EntryCard| {
+        written
+            .iter()
+            .any(|word| holds(target, word) && !holds(series, word))
+    };
+    !franchise
+        .entries
+        .iter()
+        .filter(|entry| !entry.is_single_entry())
+        .map(|entry| Evidence::against(entry, target, &view))
+        .any(|r| {
+            !r.said.is_empty()
+                && !r.fits.incompatible()
+                && (r.fits.confirmed() || !names_the_film_beside(r.entry))
         })
+}
+
+/// Whether a file's name is the target's, said in full with nothing
+/// beside it, and no entry with several episodes can claim it as well.
+/// `Jujutsu Kaisen 0` and `Jujutsu Kaisen 0 The Movie` for the film, not
+/// `Jujutsu Kaisen` or `Jujutsu Kaisen 0 Interview`.
+pub fn names_only_the_target(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    let view = TitleView::of(parsed);
+    let target = franchise.target();
+    let t = Evidence::own(target, &view);
+    // What is left of the CJK text once the target's own runs are out.
+    let mut cjk_left = view.cjk_text.clone();
+    for run in NameFields::ALL
+        .iter()
+        .flat_map(|field| target.names.get(*field))
+        .flat_map(|form| &form.cjk)
+    {
+        cjk_left = cjk_left.replace(run.as_str(), " ");
+    }
+    t.unsaid_marked == Some(0)
+        && view.latin.iter().all(|word| t.said.contains(word))
+        && !cjk_left.chars().any(names::is_cjk)
+        && !t.fits.incompatible()
+        // A film's `Special` is not the film.
+        && t.fits.format != Some(structure::Fit::Unknown)
+        && !ties(franchise, &view, &t).any(|r| !r.entry.is_single_entry())
 }
 
 /// A later show of the target's name that a release posted in the year

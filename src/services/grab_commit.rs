@@ -20,6 +20,7 @@ use crate::services::auto_search;
 use crate::services::logger;
 use crate::services::notifications;
 use crate::services::numbering::{self, Numbering, Reading};
+use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::release_title::{self, SeriesAnchors};
 use crate::services::source::ClassificationResult;
 use crate::services::{media, post_processing};
@@ -104,7 +105,8 @@ pub async fn commit_grab_and_expand(
             .chain(filenames.iter().map(String::as_str)),
     );
     let numbering = series.numbering;
-    let ep_nums = episode_numbers_for_commit(release_title, &filenames, &series);
+    let ep_nums =
+        committed_episodes(&state.db, series_id, release_title, &filenames, &series).await;
 
     // Set when the pick joined this series' existing grab of the release.
     let mut joined = false;
@@ -335,6 +337,30 @@ pub async fn link_series(
         | LibraryLinkOutcome::NoMatch { .. } => None,
     };
     (series_id, Some(outcome))
+}
+
+/// [`episode_numbers_for_commit`] for a library series. A pack that holds a
+/// film (or a one-episode entry) and its series numbers the series, and
+/// the grab is for the film.
+pub(crate) async fn committed_episodes(
+    db: &SqlitePool,
+    series_id: i64,
+    release_title: &str,
+    filenames: &[String],
+    series: &GrabSeries,
+) -> Vec<i32> {
+    let row = crate::models::series::get_by_id(db, series_id)
+        .await
+        .ok()
+        .flatten();
+    if let Some(row) = &row {
+        let kept = PackFile::all_of(filenames.iter().map(String::as_str));
+        let single = single_entry::read_for_series(db, row, kept).await;
+        if single.is_some_and(|single| single.decided()) {
+            return vec![1];
+        }
+    }
+    episode_numbers_for_commit(release_title, filenames, series)
 }
 
 /// The episodes a confirmed grab is for: the kept files' own numbers when

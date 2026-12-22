@@ -70,6 +70,14 @@ impl ScriptedClient {
         self
     }
 
+    /// Leaves only these files of the download ticked.
+    pub(super) fn with_only_wanted(mut self, hash: &str, wanted: &[usize]) -> Self {
+        for (i, f) in self.files.get_mut(hash).unwrap().iter_mut().enumerate() {
+            f.wanted = wanted.contains(&i);
+        }
+        self
+    }
+
     pub(super) fn deleted(&self) -> Vec<String> {
         self.deleted.lock().unwrap().clone()
     }

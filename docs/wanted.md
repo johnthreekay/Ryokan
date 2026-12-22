@@ -66,7 +66,7 @@ Use the **Search for** menu at the top of the window to choose what's listed:
 
 Press **Grab** on the release you want.
 
-Grabbing a batch opens the file picker with only your missing episodes ticked. If you're missing two episodes of a twelve-episode pack, only those two files download unless you tick more.
+Grabbing a batch opens the file picker with only your missing episodes ticked. If you're missing two episodes of a twelve-episode pack, only those two files download unless you tick more. For a film that comes in a pack with its series, the film's own file is the one ticked.
 
 Nothing is grabbed until you press **Confirm**. Closing the picker or leaving the page cancels the grab.
 

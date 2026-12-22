@@ -10,6 +10,7 @@ mod client_cleanup;
 mod ended_grab_rows;
 mod file_ops;
 mod filenames;
+mod film_in_a_pack;
 mod grab_claims_episode;
 mod hashless;
 mod import_guards;

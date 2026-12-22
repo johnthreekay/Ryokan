@@ -26,6 +26,7 @@ use crate::AppState;
 use crate::models::pending_grabs;
 use crate::services::download_client::{self, AddOutcome};
 use crate::services::grab_commit;
+use crate::services::post_processing::single_entry::{self, PackFile};
 
 /// POST body for `/api/grab/preview`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -84,9 +85,11 @@ pub struct PreviewFile {
     pub size: i64,
     /// The episodes the file name parses to (`Show - 05.mkv` is `[5]`,
     /// `05-06` is `[5, 6]`), empty for extras, specials, and non-media
-    /// files. Filled when the list is served, so the picker can
-    /// pre-select the files a caller wants: the Wanted page's batch
-    /// grab keeps only the missing episodes.
+    /// files. For a film or one-episode entry in a pack with its series,
+    /// `[1]` for the file named as the entry and empty for the series'
+    /// (`post_processing::single_entry`). Filled when the list is served,
+    /// so the picker can pre-select the files a caller wants: the Wanted
+    /// page's batch grab keeps only the missing episodes.
     #[serde(default)]
     pub episodes: Vec<i32>,
     /// Why the file is not part of the show ([`file_extra_tags`]), empty
@@ -770,13 +773,27 @@ pub async fn grab_preview_status(
         None => Default::default(),
     };
     let release_title = extract_release_title(&row.release_metadata_json).unwrap_or_default();
+    // For a film or one-episode entry, the files as the import reads them:
+    // in a pack with its series the numbers are the series', and the file
+    // named as the film is the one to pick.
+    let single = match &series_row {
+        Some(row) => {
+            let videos = PackFile::all_of(file_list.iter().map(|f| f.name.as_str()));
+            single_entry::read_for_series(&state.db, row, videos).await
+        }
+        None => None,
+    };
     // One or two parses per file; a BD pack has hundreds.
     let file_list = tokio::task::spawn_blocking(move || {
         let numbering =
             series.numbering_of(&release_title, file_list.iter().map(|f| f.name.as_str()));
         let anchors = series.anchors();
-        for f in &mut file_list {
-            f.episodes = file_episodes_for(&f.name, numbering, anchors);
+        for (idx, f) in file_list.iter_mut().enumerate() {
+            f.episodes = match &single {
+                Some(single) if single.entry == Some(idx) => vec![1],
+                Some(single) if single.others.contains(&idx) => Vec::new(),
+                _ => file_episodes_for(&f.name, numbering, anchors),
+            };
             f.extra = file_extra_tags(&f.name, anchors)
                 .into_iter()
                 .map(str::to_string)
@@ -1248,7 +1265,7 @@ mod tests {
         AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
     };
     use crate::test_support::{
-        NARUTO_SHIPPUDEN, build_test_app_state, in_memory_pool, seed_sequel,
+        NARUTO_SHIPPUDEN, build_test_app_state, in_memory_pool, seed_sequel, seed_series,
     };
     use async_trait::async_trait;
 
@@ -1393,6 +1410,123 @@ mod tests {
             .map(|f| f.episodes.clone())
             .collect();
         assert_eq!(labels, (251..=500).map(|n| vec![n]).collect::<Vec<_>>());
+    }
+
+    /// The Wanted page ticks the files whose `episodes` hold the wanted
+    /// one, 1 for a film. In a pack with the series that is the film's own
+    /// file, not the season's `S01E01`, and the grab covers the film alone.
+    #[tokio::test]
+    async fn preview_offers_the_films_own_file_as_its_episode() {
+        use crate::models::metadata_cache;
+        use crate::services::anilist::AnimeDetail;
+
+        let db = in_memory_pool().await;
+        let film = seed_series(&db, 131573, "JUJUTSU KAISEN 0").await;
+        sqlx::query("UPDATE series SET format = 'MOVIE', episodes = 1 WHERE id = ?")
+            .bind(film)
+            .execute(&db)
+            .await
+            .unwrap();
+        let detail: AnimeDetail = serde_json::from_value(serde_json::json!({
+            "id": 131573,
+            "id_mal": null,
+            "title_romaji": "Jujutsu Kaisen 0",
+            "title_english": "JUJUTSU KAISEN 0",
+            "title_native": "",
+            "cover_url": "",
+            "banner_url": "",
+            "format": "MOVIE",
+            "status": "FINISHED",
+            "status_display": "Finished",
+            "episodes": 1,
+            "duration": 104,
+            "season": "",
+            "season_year": 2021,
+            "end_year": 2021,
+            "description": "",
+            "genres": [],
+            "average_score": null,
+            "average_score_display": null,
+            "score_is_ten_point": false,
+            "score_class": "",
+            "next_airing_episode": null,
+            "next_airing_at": null,
+            "synonyms": [],
+            "streaming_episodes": [],
+            "relations": [{
+                "id": 113415,
+                "id_mal": null,
+                "title_romaji": "Jujutsu Kaisen",
+                "title_english": "JUJUTSU KAISEN",
+                "title_native": "",
+                "cover_url": "",
+                "format": "TV",
+                "status": "FINISHED",
+                "status_display": "Finished",
+                "episodes": 24,
+                "relation_type": "SEQUEL",
+                "season_year": 2020,
+                "media_type": "ANIME",
+            }],
+        }))
+        .unwrap();
+        metadata_cache::upsert(&db, film, 131573, None, &detail)
+            .await
+            .unwrap();
+        let mut names: Vec<String> = (1..=24)
+            .map(|n| {
+                format!("[Sokudo] Jujutsu Kaisen - S01E{n:02} [1080p BD AV1][multi audio].mkv")
+            })
+            .collect();
+        names.push("[Sokudo] Jujutsu Kaisen 0 [1080p BD AV1][multi audio].mkv".to_string());
+        let files: Vec<PreviewFile> = names
+            .iter()
+            .map(|name| PreviewFile {
+                name: name.clone(),
+                size: 8192,
+                episodes: Vec::new(),
+                extra: Vec::new(),
+            })
+            .collect();
+        pending_grabs::create(
+            &db,
+            "pid-film",
+            VALID_HASH,
+            "qbittorrent",
+            None,
+            Some(film),
+            "{}",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        pending_grabs::set_file_list(&db, "pid-film", &serde_json::to_string(&files).unwrap())
+            .await
+            .unwrap();
+
+        let state = build_test_app_state(db.clone(), None);
+        let status = grab_preview_status(State(state), Path("pid-film".to_string()))
+            .await
+            .unwrap();
+        let offered: Vec<usize> = status
+            .file_list
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.episodes.contains(&1))
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(offered, [24]);
+        assert!(status.file_list[..24].iter().all(|f| f.episodes.is_empty()));
+
+        // Every file kept, and the film's alone.
+        for kept in [(0..25).collect(), vec![24]] {
+            let kept = grab_commit::selected_file_names(names.iter().map(String::as_str), &kept);
+            let title = "[Sokudo] Jujutsu Kaisen S1+0 Movie [1080p BD AV1][dual audio]";
+            let series = grab_commit::GrabSeries::load(&db, film).await;
+            let covers = grab_commit::committed_episodes(&db, film, title, &kept, &series).await;
+            assert_eq!(covers, [1]);
+        }
     }
 
     #[tokio::test]

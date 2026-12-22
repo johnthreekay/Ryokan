@@ -1170,3 +1170,60 @@ fn a_siblings_subtitle_the_parents_name_holds_routes_no_file() {
     assert_eq!(siblings[0].anilist_id, 31292);
     assert_eq!(siblings[0].file_indices, (24..63).collect::<Vec<_>>());
 }
+
+/// `[Breeze] Jujutsu Kaisen S1+0 Movie`, grabbed for the film: the season's
+/// files start at their own `S01E01`, so none of them continues the film.
+#[test]
+fn a_season_beside_its_film_is_not_numbered_on_from_the_film() {
+    let mut parent = detail_with_titles("JUJUTSU KAISEN 0", "Jujutsu Kaisen 0");
+    parent.id = 131573;
+    parent.relations = vec![related(
+        113415,
+        "JUJUTSU KAISEN",
+        "Jujutsu Kaisen",
+        "SEQUEL",
+        Some(24),
+    )];
+    let root = "[Breeze] Jujutsu Kaisen - S1 Movie [1080p BD AV1][dual audio]/";
+    let film = format!("{root}[Breeze] Jujutsu Kaisen 0 [1080p BD AV1][multi audio].mkv");
+    let tagged = (1..=24).map(|n| {
+        format!("{root}[Breeze] Jujutsu Kaisen - S01E{n:02} [1080p BD AV1][multi audio].mkv")
+    });
+    let bare = (1..=24).map(|n| format!("[Group] Jujutsu Kaisen - {n:02} [1080p].mkv"));
+    for season in [tagged.collect::<Vec<_>>(), bare.collect::<Vec<_>>()] {
+        let mut files = season;
+        files.push(film.clone());
+        let siblings = detect_sibling_entries_in_pack(&files, &parent);
+        assert!(
+            siblings.is_empty(),
+            "{:?}",
+            siblings
+                .iter()
+                .map(|s| (s.anilist_id, s.episode_offset, &s.file_indices))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Films numbered through a pack are told apart, each an entry of one
+/// episode. The series among their relations takes none of them.
+#[test]
+fn a_run_of_films_is_split_between_them() {
+    let mut parent = detail_with_titles("", "Tank Club Finale Part 1");
+    let film = |id, title: &str| RelatedEntry {
+        format: "MOVIE".to_string(),
+        ..related(id, "", title, "SEQUEL", Some(1))
+    };
+    parent.relations = vec![
+        related(9, "", "Tank Club", "SEQUEL", Some(12)),
+        film(2, "Tank Club Finale Part 2"),
+    ];
+    let files: Vec<String> = (1..=2)
+        .map(|n| format!("[Group] Tank Club Finale - {n:02} [1080p].mkv"))
+        .collect();
+    let siblings = detect_sibling_entries_in_pack(&files, &parent);
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0].anilist_id, 2);
+    assert_eq!(siblings[0].file_indices, vec![1]);
+    assert_eq!(siblings[0].episode_offset, 1);
+}

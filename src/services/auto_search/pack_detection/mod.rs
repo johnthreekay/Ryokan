@@ -4,7 +4,8 @@
 //! (Owarimonogatari and its 2nd Season).
 
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
-use crate::services::media;
+use crate::services::identify::{self, Franchise};
+use crate::services::{media, release_title};
 
 use super::{is_media_filename, normalize_subtitle, trailing_subtitle_of, within_episode_slack};
 
@@ -498,6 +499,26 @@ fn detect_sibling_via_episode_range(
         overflow_count
     );
 
+    // A film (or any one-episode entry) counts as an episode only in a run
+    // of films, `01` to `08`, each its own entry. A series' run in the same
+    // pack starts at its own episode 1: packed after the film, every file
+    // would land an episode too low.
+    let parent_is_single = parent_detail.episodes == Some(1);
+    if parent_is_single {
+        let franchise = Franchise::from_detail(parent_detail, &[]);
+        let a_series_run = overflow.iter().any(|(idx, _)| {
+            let path = &filenames[*idx];
+            let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            let parsed = release_title::parse(base);
+            identify::may_be_a_series_episode(&franchise, &parsed)
+                && !identify::may_count_its_parts(&franchise, base, &parsed, overflow_max)
+        });
+        if a_series_run {
+            tracing::debug!("auto-expand: fallback bail reason=series-run-beside-a-single-entry");
+            return Vec::new();
+        }
+    }
+
     // Parent title prefixes (English and romaji) for continuation
     // matching.
     let parent_en = normalize_subtitle(&parent_detail.title_english);
@@ -554,6 +575,15 @@ fn detect_sibling_via_episode_range(
                 continue;
             }
         };
+
+        if parent_is_single && sib_cap > 1 {
+            tracing::debug!(
+                "auto-expand: fallback skip rel='{}' reason=series-after-a-single-entry sib_cap={}",
+                rel_label,
+                sib_cap
+            );
+            continue;
+        }
 
         // The relation's title starts with a parent prefix and is longer
         // (equal would be a self-match, not a continuation).

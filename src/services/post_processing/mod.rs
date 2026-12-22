@@ -19,6 +19,7 @@ pub mod client_cleanup;
 mod client_paths;
 pub mod extras;
 mod hashless;
+pub(crate) mod single_entry;
 mod state;
 pub mod temp_sweep;
 
@@ -254,11 +255,14 @@ pub(crate) struct BatchPlan {
     /// past the series' last episode). The loop skips these with a
     /// warning and never reads them again on its own.
     pub(crate) skipped: HashMap<usize, &'static str>,
+    /// Files in `slots` by their name, as a film's or a one-episode
+    /// entry's own (`single_entry`).
+    pub(crate) named_entries: HashSet<usize>,
 }
 
 /// What the preflight knows about a target series besides its
 /// numbering and its names.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PackSeries {
     /// The series' final episode count (`series.episodes`), 0 when the
     /// provider gives none. Not the aired bound: a count that can be
@@ -271,6 +275,9 @@ pub(crate) struct PackSeries {
     /// ([`release_title_span`]). `None` for a sibling, or a title that
     /// names no episode.
     pub(crate) release_span: Option<(i32, i32)>,
+    /// The pack's files as a film or one-episode entry's; `None` for a
+    /// series with numbered episodes.
+    pub(crate) single: Option<single_entry::SingleEntryFiles>,
 }
 
 /// How many files past a series' last episode a pack may hold before
@@ -299,6 +306,8 @@ pub(crate) fn release_title_span(title: &str, row: &series::Series) -> Option<(i
     let all = own.iter().chain(relative.iter()).filter(|n| **n > 0);
     Some((*all.clone().min()?, *all.max()?))
 }
+const SKIP_NOT_THE_SINGLE_ENTRY: &str =
+    "its name does not say it is this film or single episode, and the download holds others";
 
 /// Whether the series can only be a first season: an offset worked out as
 /// 0, no season in any of its names, no later TVDB season on record, and
@@ -399,6 +408,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
     let mut named: Vec<Named<'_>> = Vec::new();
     let mut specials: HashSet<usize> = HashSet::new();
     let mut skipped: HashMap<usize, &'static str> = HashMap::new();
+    let mut named_entries: HashSet<usize> = HashSet::new();
     let no_anchors = crate::services::release_title::SeriesAnchors::default();
 
     for (file_idx, series_id, route_offset, numbering, name) in files {
@@ -430,6 +440,20 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         if media::path_names_extras(name) {
             continue;
         }
+        let single = facts.get(series_id).and_then(|f| f.single.as_ref());
+        // The file named as the film is its one episode, whatever number
+        // the name writes or leaves out.
+        let the_entry = single.is_some_and(|s| s.entry == Some(*file_idx));
+        if single.is_some_and(|s| s.others.contains(file_idx)) {
+            skipped.insert(*file_idx, SKIP_NOT_THE_SINGLE_ENTRY);
+            continue;
+        }
+        let parsed = if the_entry {
+            named_entries.insert(*file_idx);
+            Some(media::EpisodeSpan::single(None, 1))
+        } else {
+            parsed
+        };
         let Some(span) = parsed else {
             continue;
         };
@@ -445,7 +469,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         named.push(Named {
             file_idx: *file_idx,
             series_id: *series_id,
-            route_offset: *route_offset,
+            route_offset: if the_entry { Some(0) } else { *route_offset },
             numbering: (*numbering).into(),
             span,
             name: filename,
@@ -578,6 +602,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
     let mut plan = BatchPlan {
         specials,
         skipped,
+        named_entries,
         ..BatchPlan::default()
     };
     let mut taken: HashMap<(i64, i32), usize> = HashMap::new();
@@ -2189,12 +2214,26 @@ async fn import_torrent(
     // (`validate_batch_episode_map`). Decided by the files received, not
     // the stored batch flag: a multi-video download through the
     // single-file path could put two files on one slot.
-    let batch_episode_plan = if requires_episode_map_preflight(grab.is_batch, video_files.len()) {
+    //
+    // So is the one file ticked of a pack, for a film or one-episode
+    // entry: the files beside it say whether it is that.
+    let ticked_of_a_pack = video_files.len() == 1
+        && files.iter().enumerate().any(|(idx, file)| {
+            idx != video_files[0].0 && is_video_file(&file.name) && !is_sample_file(&file.name)
+        });
+    let preflight_ran = requires_episode_map_preflight(grab.is_batch, video_files.len())
+        || ticked_of_a_pack
+            && series::get_by_id(&state.db, grab.series_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some_and(|row| single_entry::has_one_slot(&row));
+    let batch_episode_plan = if preflight_ran {
         let mut numbering_by_series = HashMap::new();
         let mut anchors_by_series = HashMap::new();
         let mut facts_by_series: HashMap<i64, PackSeries> = HashMap::new();
         let mut tv_series: HashSet<i64> = HashSet::new();
         let mut batch_files = Vec::with_capacity(video_files.len());
+        let wanted_now: HashSet<usize> = video_files.iter().map(|(idx, _)| *idx).collect();
         for (file_idx, file) in &video_files {
             let route = routes_by_file.get(file_idx).copied();
             let target_series_id = route
@@ -2215,6 +2254,25 @@ async fn import_torrent(
                         target_series_id,
                         crate::services::grab_commit::series_anchors(&row),
                     );
+                    // The download's whole list, not only what may land.
+                    let own_files: Vec<single_entry::PackFile> = files
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, file)| {
+                            is_video_file(&file.name)
+                                && !unsafe_video_indices.contains(idx)
+                                && routes_by_file
+                                    .get(idx)
+                                    .map_or(grab.series_id, |(series_id, _)| *series_id)
+                                    == target_series_id
+                        })
+                        .map(|(idx, file)| single_entry::PackFile {
+                            idx,
+                            name: file.name.clone(),
+                            wanted: wanted_now.contains(&idx),
+                        })
+                        .collect();
+                    let single = single_entry::read_for_series(&state.db, &row, own_files).await;
                     facts_by_series.insert(
                         target_series_id,
                         PackSeries {
@@ -2228,6 +2286,7 @@ async fn import_torrent(
                             release_span: (grab.is_batch && target_series_id == grab.series_id)
                                 .then(|| release_title_span(&grab.torrent_name, &row))
                                 .flatten(),
+                            single,
                         },
                     );
                     let value = if target_series_id == grab.series_id {
@@ -2255,7 +2314,6 @@ async fn import_torrent(
     } else {
         BatchPlan::default()
     };
-    let preflight_ran = requires_episode_map_preflight(grab.is_batch, video_files.len());
     // The ffprobe of every video this pass may land, run in parallel once,
     // just before the first file is placed, so a grab that waits or is
     // refused probes nothing.
@@ -2483,7 +2541,11 @@ async fn import_torrent(
         // A file the preflight found to be no episode of this series. It
         // is left behind (keeping the download) unless it is a stranger.
         if let Some(reason) = batch_episode_plan.skipped.get(file_idx) {
-            if !claims_by_name(*file_idx, name_span) {
+            // A film's grab claims no number of the season packed with it,
+            // which is the download's all the same where the client lists
+            // what it holds.
+            let the_downloads_own = *reason == SKIP_NOT_THE_SINGLE_ENTRY && !files_from_walk;
+            if !the_downloads_own && !claims_by_name(*file_idx, name_span) {
                 settled.insert(*file_idx);
                 continue;
             }
@@ -3024,9 +3086,12 @@ async fn import_torrent(
             source_probes = probe_sources(&source_base, candidates).await;
         }
         // An automatic grab replaces a file only as an upgrade (never a
-        // pinned one); a person's pick lands whatever it is. Judged before
+        // pinned one); a person's pick lands whatever it is, except the
+        // film packed with the series they picked it for. Judged before
         // anything is placed.
-        if automatic
+        let nobody_picked = target_series_id != grab.series_id
+            && batch_episode_plan.named_entries.contains(file_idx);
+        if (automatic || nobody_picked)
             && is_upgrade
             && let Some(rejection) = automatic_replacement_refusal(
                 state,
@@ -3042,6 +3107,45 @@ async fn import_torrent(
             )
             .await
         {
+            let refused: Vec<i32> = resolved.episodes().collect();
+            // The series' import is whole without the film, which the
+            // library has: no failure, and what the grab wrote for the
+            // film is undone.
+            if nobody_picked {
+                if first_said(*file_idx) {
+                    logger::info(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Keeping the file of '{}': '{}' came with '{}' and does not replace it. {}",
+                            ctx.series.title,
+                            filename_only,
+                            grab.torrent_name,
+                            rejection.message()
+                        ),
+                        &format!(
+                            "existing={} grab_id={}",
+                            existing_for_ep[0].0.display(),
+                            grab.id
+                        ),
+                    )
+                    .await;
+                }
+                let _ = episode_tags::clear_grab_rows_for_removal(
+                    &state.db,
+                    target_series_id,
+                    &grab.torrent_name,
+                    Some(&refused),
+                )
+                .await;
+                // Where a whole import deletes the download at once
+                // (`client_cleanup::remove_after_import`), the film would
+                // go with it. Left behind, it stays.
+                if cfg.post_processing_mode == "move" || client.protocol() == "usenet" {
+                    settled.remove(file_idx);
+                }
+                continue;
+            }
             let reason = format!("{} is not replaced. {}", slot, rejection.message());
             logger::warn(
                 &state.db,
@@ -3068,7 +3172,6 @@ async fn import_torrent(
             // As in the same-episodes refusal above. A `completed` row
             // still describes the file on disk and a pinned one was never
             // taken over; both stay.
-            let refused: Vec<i32> = resolved.episodes().collect();
             let _ = episode_tags::mark_grab_failed_for_episodes(
                 &state.db,
                 target_series_id,

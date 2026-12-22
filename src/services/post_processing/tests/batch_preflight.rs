@@ -830,8 +830,7 @@ fn plan_with(
 fn count(episode_count: i32) -> PackSeries {
     PackSeries {
         episode_count,
-        first_season_only: false,
-        release_span: None,
+        ..PackSeries::default()
     }
 }
 
@@ -916,13 +915,13 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
     let first_season = PackSeries {
         episode_count: 24,
         first_season_only: true,
-        release_span: None,
+        ..PackSeries::default()
     };
     let files = vec![
         tagged(0, "[Judas] Kaiji - S02E01.mkv"),
         tagged(1, "[Judas] Kaiji - S02E02.mkv"),
     ];
-    let plan = plan_with(&files, first_season).unwrap();
+    let plan = plan_with(&files, first_season.clone()).unwrap();
     assert!(plan.slots.is_empty(), "{:?}", plan.slots);
     assert_eq!(plan.skipped.len(), 2);
 
@@ -1014,8 +1013,8 @@ fn in_folder(idx: usize, folder: &str, n: i32) -> PackFile {
 fn volume(lo: i32, hi: i32) -> PackSeries {
     PackSeries {
         episode_count: 28,
-        first_season_only: false,
         release_span: Some((lo, hi)),
+        ..PackSeries::default()
     }
 }
 

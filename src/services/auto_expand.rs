@@ -17,6 +17,7 @@ use crate::models::{config, episode_tags, grabbed_torrents, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::grab_commit::GrabSeries;
 use crate::services::numbering::{Numbering, Reading};
+use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
 use crate::services::{anilist, auto_search, logger, media, metadata_sync};
@@ -586,7 +587,22 @@ async fn expand(
         parent_episode_numbers.iter().copied().collect();
     let mut all_parent_eps: std::collections::BTreeSet<i32> =
         parent_eps_covered.iter().copied().collect();
+    // A film's pack can hold a whole series, whose episodes the grab does
+    // not cover. The import reads the files the same way.
+    let not_the_parents = match &parent_row {
+        Some(row) => {
+            let mut files = PackFile::all_of(filenames.iter().map(String::as_str));
+            files.retain(|f| !claimed.contains(&f.idx));
+            single_entry::read_for_series(db, row, files).await
+        }
+        None => None,
+    }
+    .map(|single| single.others)
+    .unwrap_or_default();
     for &file_idx in &parent_file_indices {
+        if not_the_parents.contains(&file_idx) {
+            continue;
+        }
         let Some(name) = filenames.get(file_idx) else {
             continue;
         };
