@@ -55,6 +55,10 @@ async fn web_get_hosts_empty_returns_descriptive_error() {
 pub(super) struct FakeWeb {
     /// The daemons' ids, in list order.
     hosts: Vec<&'static str>,
+    /// The list has them by host name, not by IP address.
+    by_name: bool,
+    /// Those that don't answer when asked for their status.
+    silent: Vec<&'static str>,
     /// Those that are running.
     running: Vec<&'static str>,
     /// The daemon the web process is on.
@@ -80,6 +84,8 @@ impl FakeWeb {
     pub(super) fn new(on: Option<&'static str>) -> Self {
         Self {
             hosts: vec!["host-a"],
+            by_name: false,
+            silent: Vec::new(),
             running: vec!["host-a"],
             on,
             default_daemon: "",
@@ -113,14 +119,25 @@ impl FakeWeb {
         let result = match (method.as_str(), self.on) {
             ("auth.login", _) => Ok(json!(true)),
             ("web.connected", on) => Ok(json!(on.is_some())),
-            ("web.get_hosts", _) => Ok(self
-                .hosts
-                .iter()
-                .map(|id| json!([id, format!("{id}.lan"), 58846, "localclient"]))
+            ("web.get_hosts", _) => Ok((1..)
+                .zip(&self.hosts)
+                .map(|(n, id)| {
+                    let address = if self.by_name {
+                        format!("{id}.lan")
+                    } else {
+                        format!("10.0.0.{n}")
+                    };
+                    json!([id, address, 58846, "localclient"])
+                })
                 .collect()),
+            ("web.get_host_status", _) if self.silent.contains(&first_param.as_str()) => {
+                Err(("no answer", 3))
+            }
+            // The daemon's IP address is compared with what the list says,
+            // so one listed by name is never "Connected".
             ("web.get_host_status", on) => Ok(json!([
                 first_param,
-                if on == Some(first_param.as_str()) {
+                if !self.by_name && on == Some(first_param.as_str()) {
                     "Connected"
                 } else if self.running.contains(&first_param.as_str()) {
                     "Online"
@@ -547,11 +564,99 @@ async fn another_daemon_is_not_taken_for_one_that_is_down() {
     let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
     let err = client.list_scoped().await.unwrap_err();
     assert!(
-        err.starts_with("Deluge daemon not connected. The one at host-a.lan:58846"),
+        err.starts_with("Deluge daemon not connected. The one at 10.0.0.1:58846"),
         "{err}"
     );
     assert!(crate::services::upgrade::client_unreachable(&err));
     assert_eq!(web.lock().unwrap().on, None);
+}
+
+/// Two daemons listed by host name, and the web UI on the second.
+fn two_daemons_by_name() -> FakeWeb {
+    let mut fake = two_daemons(Some("host-b"));
+    fake.by_name = true;
+    fake
+}
+
+/// Both run and are listed by name, so Deluge doesn't say which one the web
+/// UI is on. Once it has lost it, the first is not taken for it: that one
+/// has none of Ryokan's downloads, which would all be marked removed.
+#[tokio::test]
+async fn an_unknown_daemon_is_not_replaced_by_the_first() {
+    let (server, web) = serve(two_daemons_by_name()).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("the first connect");
+    web.lock().unwrap().on = None;
+    let err = client.list_scoped().await.unwrap_err();
+    assert!(err.starts_with("Deluge daemon not connected."), "{err}");
+    assert!(crate::services::upgrade::client_unreachable(&err));
+    assert_eq!(web.lock().unwrap().on, None);
+
+    // Connected by hand, it goes on.
+    web.lock().unwrap().on = Some("host-b");
+    client.list_scoped().await.expect("a list");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
+}
+
+/// The web UI starts with its default daemon, so that one is given back
+/// when it can't be told which one it was on.
+#[tokio::test]
+async fn an_unknown_daemon_is_taken_for_the_web_uis_default() {
+    let mut fake = two_daemons_by_name();
+    fake.default_daemon = "host-b";
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("the first connect");
+    web.lock().unwrap().on = None;
+    client.get_files("aa").await.expect("a call after it");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
+}
+
+/// The first is down, so the one that runs is the one in use.
+#[tokio::test]
+async fn the_only_daemon_running_is_the_one_in_use() {
+    let mut fake = two_daemons_by_name();
+    fake.running = vec!["host-b"];
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("the first connect");
+    web.lock().unwrap().on = None;
+    client.get_files("aa").await.expect("a call after it");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
+}
+
+/// The daemon in use is too busy to say its status, and the other one is
+/// up. That doesn't make the other one the daemon in use.
+#[tokio::test]
+async fn a_daemon_that_does_not_answer_is_not_ruled_out() {
+    let mut fake = two_daemons_by_name();
+    fake.silent = vec!["host-b"];
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("the first connect");
+    web.lock().unwrap().on = None;
+    client.get_files("aa").await.unwrap_err();
+    assert_eq!(web.lock().unwrap().on, None);
+}
+
+/// A daemon Ryokan connected the web UI to itself is known, whatever the
+/// list calls it.
+#[tokio::test]
+async fn a_daemon_ryokan_connected_is_given_back() {
+    let mut fake = two_daemons_by_name();
+    fake.on = None;
+    fake.default_daemon = "host-b";
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("the first connect");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
+    {
+        let mut web = web.lock().unwrap();
+        web.on = None;
+        web.default_daemon = "";
+    }
+    client.get_files("aa").await.expect("a call after it");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
 }
 
 /// A Deluge that runs inside its desktop app answers in the app's language.

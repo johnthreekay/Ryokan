@@ -119,7 +119,7 @@ pub struct DelugeClient {
     last_answer: std::sync::Mutex<Option<Instant>>,
     /// The daemon last used, for a web UI that lists several and has lost
     /// its connection.
-    last_host: std::sync::Mutex<Option<String>>,
+    last_host: std::sync::Mutex<LastHost>,
     /// The torrents last seen under our label, which get it back when it is
     /// removed in Deluge.
     labeled: std::sync::Mutex<HashSet<String>>,
@@ -215,7 +215,7 @@ impl DelugeClient {
             link_timeout: LINK_TIMEOUT,
             connected: Arc::new(AtomicBool::new(false)),
             last_answer: std::sync::Mutex::new(None),
-            last_host: std::sync::Mutex::new(None),
+            last_host: std::sync::Mutex::new(LastHost::NoneYet),
             labeled: std::sync::Mutex::new(HashSet::new()),
             connect_lock: Arc::new(Mutex::new(())),
         }
@@ -305,55 +305,83 @@ impl DelugeClient {
     }
 
     /// The daemon the web UI is on, `None` when it can't be told.
+    ///
+    /// Deluge says "Connected" only for one listed by its IP address. One
+    /// listed by a host name is "Online", as any other that runs, so it is
+    /// known only when no other can be it.
     async fn current_host(&self) -> Option<String> {
         let hosts = self.hosts().await.ok()?;
         if let [only] = hosts.as_slice() {
             return Some(only.id.clone());
         }
-        // All at once: the one it is on answers right away, one that can't
-        // be reached doesn't.
+        // All at once: one that can't be reached is slow to say so.
         let mut checks: FuturesUnordered<_> = hosts
             .into_iter()
             .map(|host| async move {
                 let status = self
                     .rpc_within(HOST_STATUS_TIMEOUT, "web.get_host_status", json!([host.id]))
-                    .await
-                    .ok()?;
-                (status.get(1)?.as_str()? == "Connected").then_some(host.id)
+                    .await;
+                (host.id, status)
             })
             .collect();
-        while let Some(found) = checks.next().await {
-            if found.is_some() {
-                return found;
+        let mut candidates = Vec::new();
+        while let Some((id, status)) = checks.next().await {
+            let status = status.unwrap_or_default();
+            match status.get(1).and_then(Value::as_str) {
+                Some("Connected") => return Some(id),
+                Some("Offline") => {}
+                // No answer in time counts too: a busy daemon is slow.
+                _ => candidates.push(id),
             }
         }
-        None
+        match candidates.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
+    }
+
+    /// The daemon the web UI is set to start with.
+    async fn default_daemon(&self) -> Option<String> {
+        let config = self.rpc("web.get_config", json!([])).await.ok()?;
+        Some(config.get("default_daemon")?.as_str()?.to_string())
     }
 
     /// Connects a web UI that has no daemon to one.
     ///
     /// With several listed, the one Ryokan last used, else the one the web
-    /// UI is set to start with, else the first. When that one isn't
-    /// running, no other is taken in its place: the downloads would go to
-    /// a daemon nobody picked, and its list would read as every download
-    /// in flight removed.
+    /// UI is set to start with, else the first if Ryokan has used none yet.
+    /// When that one isn't running, or it can't be told which one Ryokan
+    /// used, no other is taken in its place: the downloads would go to a
+    /// daemon nobody picked, and its list would read as every download in
+    /// flight removed.
     async fn connect_web_ui(&self) -> Result<(), String> {
         let hosts = self.hosts().await?;
         let host = match hosts.as_slice() {
             [] => return Err("Deluge web.get_hosts returned no hosts".into()),
             [only] => only,
             [first, ..] => {
+                let listed = |id: &str| hosts.iter().find(|h| h.id == id);
                 let last = self.last_host.lock().unwrap().clone();
-                let default = self
-                    .rpc("web.get_config", json!([]))
-                    .await
-                    .ok()
-                    .and_then(|c| Some(c.get("default_daemon")?.as_str()?.to_string()));
-                [last, default]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|id| hosts.iter().find(|h| h.id == id))
-                    .unwrap_or(first)
+                let mut pick = match &last {
+                    LastHost::Id(id) => listed(id),
+                    LastHost::NoneYet | LastHost::Unclear => None,
+                };
+                if pick.is_none()
+                    && let Some(id) = self.default_daemon().await
+                {
+                    pick = listed(&id);
+                }
+                match pick {
+                    Some(host) => host,
+                    None if last == LastHost::NoneYet => first,
+                    None => {
+                        return Err(format!(
+                            "{DAEMON_NOT_CONNECTED}. Deluge's web UI lists more than one, and \
+                             Ryokan can't tell which one it was using. Connect the web UI to that \
+                             one, and remove those that aren't used."
+                        ));
+                    }
+                }
             }
         };
         self.rpc("web.connect", json!([host.id])).await?;
@@ -371,6 +399,7 @@ impl DelugeClient {
                 host.address
             ));
         }
+        *self.last_host.lock().unwrap() = LastHost::Id(host.id.clone());
         Ok(())
     }
 
@@ -400,9 +429,11 @@ impl DelugeClient {
         // whoever uses that web UI is on the same daemon.
         if self.web_connected().await != Ok(true) {
             self.connect_web_ui().await?;
-        }
-        if let Some(host) = self.current_host().await {
-            *self.last_host.lock().unwrap() = Some(host);
+        } else {
+            // Not kept from before when it can't be told: it may have been
+            // switched in the browser since.
+            let host = self.current_host().await;
+            *self.last_host.lock().unwrap() = host.map_or(LastHost::Unclear, LastHost::Id);
         }
 
         // `list_scoped`'s label filter and the add's labeling need it.
@@ -986,6 +1017,16 @@ enum LabelState {
     Gone,
     /// The torrents keep their labels, unseen, until it is on again.
     PluginOff,
+}
+
+/// The daemon of the web UI's list that Ryokan last used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LastHost {
+    /// None was used yet.
+    NoneYet,
+    Id(String),
+    /// The web UI was on one and didn't say which.
+    Unclear,
 }
 
 /// A daemon in the web UI's Connection Manager.
