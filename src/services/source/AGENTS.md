@@ -22,7 +22,7 @@ Setting a manual override via `/api/library/manual-override` writes `manual_over
 
 ## A title that states its source beats a guess
 
-Once a filename keyword names a source (`source::states_source`), `aggregate` drops the evidence that only guesses another one: the group's row (a user's own included), the air date, and audio read off the title (`overruled_guess`). A group that mostly does BD still does a web batch, and the group's 0.95 used to outvote the title's own `WEB`. The description, the folder and ffprobe are not guesses and still count. A platform tag states nothing (it can be a title word), nor does a bare `web` that may be one (`source_filename::web_is_a_source_tag`: in brackets or capitals, past the show's name).
+Once a filename keyword names a source (`source::states_source`), `aggregate` drops the evidence that only guesses another one: the group's row (a user's own included), the air date, and audio read off the title (`overruled_guess`). A group that mostly does BD still does a web batch, and the group's 0.95 used to outvote the title's own `WEB`. The description, the folder and ffprobe are not guesses and still count. A platform tag states nothing (it can be a title word), nor does a bare `web` that may be one (`source_filename::web_is_a_source_tag`: in brackets or capitals, past the show's name). A strong BD keyword also keeps its side against a streaming dub's `DDP` / E-AC-3 (`bd_codec_choice`).
 
 ## Release-group identity map (`group_source_map`)
 

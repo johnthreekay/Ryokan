@@ -27,8 +27,7 @@ pub struct GroupSourceEntry {
 /// Don't seed `WebDl`: it would label seeded groups "WEBDL-1080p" and
 /// everyone else "WEB-1080p".
 pub const SEED_WEB_KIND: &[(&str, WebKind)] = &[
-    // ffprobe found E-AC-3 audio (a WEB fingerprint) on every episode of
-    // EMBER's Wajutsushi batch.
+    // Its Wajutsushi batch names no source and is a re-encoded stream.
     ("EMBER", WebKind::WebRip),
 ];
 
@@ -215,10 +214,10 @@ pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
     ("AkihitoSubs", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("Arukoru", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("EDGE", Source::BluRay, 0.95, "TRaSH BD tier 08"),
-    // TRaSH lists EMBER as BD tier 08, but it almost always ships WebRip
-    // re-encodes (see SEED_WEB_KIND). 0.85, not 0.95: EMBER's occasional
-    // BD rips must let a 0.90 ffprobe BD fingerprint (FLAC, PGS subs, DVD
-    // dimensions) out-rank this prior.
+    // TRaSH lists EMBER as BD tier 08, but what it ships without a source
+    // in the title is almost always a WebRip re-encode (see SEED_WEB_KIND).
+    // Its BD rips say `[BDRip]`, which beats this prior. Their files don't
+    // show it: the dub is the stream's E-AC-3 and the subtitles are ASS.
     (
         "EMBER",
         Source::Web,

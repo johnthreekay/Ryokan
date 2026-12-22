@@ -126,10 +126,10 @@ pub fn aggregate(evidence: &[SourceEvidence]) -> ClassificationResult {
         guess && !stated.is_empty() && !stated.contains(&e.source)
     };
 
-    // BD encoders often use AAC for size, and the AAC-means-Web evidence from
-    // the file name (0.75) and ffprobe (0.85) then ties a `[BD]` title and
-    // trips rule 4. When the file name carries a strong BD keyword, AAC is a
-    // codec choice, not a source signal: drop that evidence.
+    // BD encoders often use AAC for size, and take a dub from the streaming
+    // release as it is (E-AC-3), so with a strong BD keyword in the file name
+    // the codec-means-Web evidence is a codec choice, not a source signal:
+    // it would tie a `[BD]` title and trip rule 4, or outvote it.
     let has_strong_bd_filename_keyword = evidence.iter().any(|e| {
         e.source == Source::BluRay
             && e.origin == Origin::Filename
@@ -142,7 +142,8 @@ pub fn aggregate(evidence: &[SourceEvidence]) -> ClassificationResult {
         has_strong_bd_filename_keyword
             && e.source == Source::Web
             && (e.detail.starts_with("web audio (")
-                || e.detail == "AAC audio without lossless track")
+                || e.detail == "AAC audio without lossless track"
+                || e.detail == "E-AC-3 / DD+ audio codec")
     };
     let evidence: Vec<SourceEvidence> = evidence
         .iter()
@@ -2044,5 +2045,56 @@ mod tests {
         assert!(!result.needs_review, "{result:?}");
         // Not listed, so a title with no source is not called BD either.
         assert!(classify_group(&db, "NH").await.is_none());
+    }
+
+    /// EMBER's BD rips carry the streaming English dub as E-AC-3 beside an
+    /// AAC track and ASS subtitles, so nothing in the bytes says BluRay.
+    /// The title's `[BDRip]` decides.
+    #[rstest]
+    #[case(
+        "[EMBER] Frieren: Beyond Journey`s End (2023) (Season 1) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Sousou no Frieren) (Batch)"
+    )]
+    #[case(
+        "[EMBER] Kaiju No. 8 (2024) (Season 1) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Kaijuu 8-gou) (Batch)"
+    )]
+    #[tokio::test]
+    async fn a_bdrip_with_a_streaming_dub_stays_bluray(#[case] title: &str) {
+        let db = migrated_db().await;
+        let probe = r#"{"streams": [
+            {"codec_name": "hevc", "codec_type": "video", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "disposition": {"attached_pic": 0}, "tags": {}},
+            {"codec_name": "eac3", "codec_type": "audio", "disposition": {"attached_pic": 0}, "tags": {}},
+            {"codec_name": "aac", "codec_type": "audio", "disposition": {"attached_pic": 0}, "tags": {}},
+            {"codec_name": "ass", "codec_type": "subtitle", "disposition": {"attached_pic": 0}, "tags": {}}]}"#;
+        let filename = classify_filename(title);
+        let group = classify_group(&db, "EMBER").await.expect("seeded");
+        let measured = crate::services::source_ffprobe::scan_ffprobe_json(probe).evidence;
+        assert!(!measured.is_empty());
+        // As a season pack of a show long over, as a pack of one that ended
+        // this year (no opinion), and as a single file (leans WEB).
+        for (status, is_batch, years_ago) in [
+            ("FINISHED", true, 3),
+            ("", true, 0),
+            ("RELEASING", false, 0),
+        ] {
+            let mut evidence = filename.evidence.clone();
+            evidence.push(group.evidence.clone());
+            evidence.extend(classify_temporal(
+                status,
+                Some(current_year() - years_ago),
+                Some(current_year() - years_ago),
+                is_batch,
+                current_year(),
+            ));
+            evidence.extend(measured.clone());
+            let result = aggregate(&evidence);
+            assert_eq!(result.source, Source::BluRay, "{status}: {result:?}");
+            assert!(!result.needs_review, "{status}: {result:?}");
+        }
+        // With no source in the title the same bytes are the WebRip that
+        // the group mostly ships.
+        let mut evidence = classify_filename("[EMBER] Show Title - 01 [1080p]").evidence;
+        evidence.push(group.evidence.clone());
+        evidence.extend(measured);
+        assert_eq!(aggregate(&evidence).source, Source::Web);
     }
 }
