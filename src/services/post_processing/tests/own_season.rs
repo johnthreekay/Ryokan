@@ -182,6 +182,103 @@ async fn an_automatic_upgrade_leaves_a_file_in_another_seasons_folder() {
     );
 }
 
+/// Season 2's second part, 12 episodes after 12: its old files count on
+/// from the first part's. The new episode 5 takes the place of `S2 - 17`,
+/// whether or not a tag gives the season, and of nothing else.
+#[tokio::test]
+async fn an_upgrade_replaces_a_second_part_s_counted_on_file() {
+    use crate::services::anibridge;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_placements_for_tests(&[(1, 9, 2, Some(12))]).await;
+    for (hash, old, beside) in [
+        (
+            "countedmarker",
+            "[Old] Show Title S2 - 17.mkv",
+            "[Old] Show Title S2 - 18.mkv",
+        ),
+        (
+            "countedtag",
+            "Show Title S02E17.mkv",
+            "Show Title S02E18.mkv",
+        ),
+    ] {
+        let files = ["[New] Show Title - 05 (1080p).mkv"];
+        let fx =
+            seed_import_fixture(hash, "[New] Show Title - 05 (1080p)", &[5], false, &files).await;
+        sqlx::query(
+            "UPDATE series SET format = 'TV', episodes = 12, cumulative_prior_episodes = 12, \
+             cumulative_offset_known = 1, cumulative_offset_source = 'rule', \
+             cumulative_offset_season = 2 WHERE id = ?",
+        )
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        write_sources(&fx, &files);
+        let dir = fx.media_root.path().join("Show Title");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The first part's episode 5, merged in.
+        let first_part = "[Other] Show Title S02E05.mkv";
+        for name in [old, beside, first_part] {
+            std::fs::write(dir.join(name), OLD_BODY).unwrap();
+        }
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(landed(&fx), vec!["Show Title - S01E05.mkv".to_string()]);
+        assert!(!dir.join(old).exists(), "{old} stayed beside the new file");
+        assert!(dir.join(beside).exists(), "{beside} was removed");
+        assert!(dir.join(first_part).exists(), "{first_part} was removed");
+    }
+    anibridge::clear_cache_for_tests().await;
+}
+
+/// TVDB keeps the part in season 1 after 11 episodes, so the `S01E12` in
+/// its folder is its episode 1. The new episode 12 lands beside it.
+#[tokio::test]
+async fn an_import_of_the_last_episode_leaves_a_second_part_s_first() {
+    use crate::services::anibridge;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_placements_for_tests(&[(1, 9, 1, Some(11))]).await;
+    let files = ["[New] Show Title - 23 (1080p).mkv"];
+    let fx = seed_import_fixture(
+        "countedlast",
+        "[New] Show Title - 23 (1080p)",
+        &[12],
+        false,
+        &files,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET format = 'TV', episodes = 12, cumulative_prior_episodes = 11, \
+         cumulative_offset_known = 1, cumulative_offset_source = 'rule', \
+         cumulative_offset_season = 1 WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+    let dir = fx.media_root.path().join("Show Title");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = ["[Old] Show Title S01E12.mkv", "[Old] Show Title S01E13.mkv"];
+    for name in old {
+        std::fs::write(dir.join(name), OLD_BODY).unwrap();
+    }
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(landed(&fx), vec!["Show Title - S01E12.mkv".to_string()]);
+    for name in old {
+        assert!(dir.join(name).exists(), "{name} was removed");
+    }
+    anibridge::clear_cache_for_tests().await;
+}
+
 /// A new episode 2 of a 12-episode season after 13, in a folder that also
 /// holds the next part's files under a name with no season. `15` is the
 /// next part's episode 3: only `S2 - 02` gives way, whether a person or

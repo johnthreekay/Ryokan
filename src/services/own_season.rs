@@ -27,9 +27,10 @@
 //! takes the place of an own file.
 //!
 //! A sequel's files can also count on from the entries before it, as its
-//! releases do: `Kusuriya no Hitorigoto - 55` is season 3's episode 7. One
-//! name does not say which numbering it is in, so files named alike are
-//! read together ([`OwnSeason::whose`]): they
+//! releases do: `Kusuriya no Hitorigoto - 55` is season 3's episode 7,
+//! and `S01E13` is episode 2 of a second part TVDB keeps in season 1. One
+//! name does not say which numbering it is in (`S01E12` can be either),
+//! so files named alike are read together ([`OwnSeason::whose`]): they
 //! count on when one of their numbers is past the series' own count and
 //! is one of its episodes counted on, and none is a number only the
 //! series' own numbering or an earlier entry has. Otherwise every file
@@ -52,7 +53,7 @@
 //! give is still shown meanwhile ([`OwnSeason::unconfirmed`]), so a
 //! library kept under season folders keeps its files on the pages.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use sqlx::SqlitePool;
 
@@ -98,6 +99,9 @@ pub struct OwnSeason {
     /// The episodes before the entry that a number outside a tag may
     /// count on from (`Numbering::absolute_offset`).
     offset: i32,
+    /// Seasons the entry starts partway into, with the episodes before it
+    /// there: a tag of one may count on from them.
+    placed: BTreeMap<i32, i32>,
     /// The numbers of later seasons that are another entry's, as
     /// `(season, first, last)`. `None` when the mappings cannot say.
     others: Option<Vec<(i32, i32, i32)>>,
@@ -233,6 +237,12 @@ impl OwnSeason {
                 undecided: true,
                 count,
                 offset,
+                // Checked against the mappings when it was stored.
+                placed: numbering
+                    .tag_season
+                    .map(|tag| (tag.season, tag.prior))
+                    .into_iter()
+                    .collect(),
                 others: None,
                 elsewhere: anime_relations::numbers_elsewhere(row.anilist_id, offset),
             };
@@ -246,6 +256,7 @@ impl OwnSeason {
                 unclear.insert(placed.season);
             }
         }
+        let placed = placed_partway(&placements, offset);
         let others = others_in(row.anilist_id, &placements, own.iter().chain(&unclear)).await;
         let mut alone = BTreeSet::new();
         if !later_part && !shared {
@@ -255,8 +266,8 @@ impl OwnSeason {
                 }
             }
         }
-        let placed = split.is_some() || tvdb_season.is_some() || !named.is_empty();
-        let first = if placed || later_part {
+        let has_season = split.is_some() || tvdb_season.is_some() || !named.is_empty();
+        let first = if has_season || later_part {
             Some(false)
         } else {
             is_first_season(db, row, &placements).await
@@ -266,13 +277,14 @@ impl OwnSeason {
             unclear,
             unconfirmed: BTreeSet::new(),
             split,
-            known: placed || first == Some(true),
+            known: has_season || first == Some(true),
             alone,
             later,
             later_part,
             undecided: first.is_none(),
             count,
             offset,
+            placed,
             others,
             elsewhere: anime_relations::numbers_elsewhere(row.anilist_id, offset),
         }
@@ -330,8 +342,9 @@ impl OwnSeason {
     }
 
     /// Whose each of a folder's files is, in their order. Files named
-    /// alike are read together, so a file that is ambiguous on its own is
-    /// read as the ones beside it are.
+    /// alike are read together, so a file that is on its own ambiguous
+    /// (`S01E12` in a second part of 12 episodes) is read as the ones
+    /// beside it are.
     pub fn whose(&self, files: &[EpisodeFile]) -> Vec<Whose> {
         let mut runs: HashMap<&str, Vec<&EpisodeFile>> = HashMap::new();
         for file in files {
@@ -378,19 +391,36 @@ impl OwnSeason {
     }
 
     /// The episodes before the series that a run of files named alike
-    /// counts on from. `None` when it does not.
+    /// counts on from. `None` when it does not, or when two readings of it
+    /// disagree.
     fn counts_on(&self, run: &[&EpisodeFile]) -> Option<CountsOn> {
         if self.count <= 0 {
             return None;
         }
         let past = run.iter().find(|f| f.episode_last > self.count)?;
+        let tag = past.tag_season();
+        let season = match tag {
+            Some(season) => Some(season),
+            None => marked_season(&past.filename)?.or(past.season_number),
+        };
+        let placed = season
+            .and_then(|season| self.placed.get(&season))
+            .map(|offset| CountsOn {
+                offset: *offset,
+                season,
+                sure: true,
+            });
         // A tag counts within its season, never from the first one.
-        if past.tag_season().is_some() {
-            return None;
-        }
-        let season = marked_season(&past.filename)?.or(past.season_number);
-        self.bare_counts_on(season, run)
-            .filter(|c| c.offset > 0 && self.run_counts_on(c.offset, run))
+        let bare = match tag {
+            Some(_) => None,
+            None => self.bare_counts_on(season, run),
+        };
+        let mut fitting = placed
+            .into_iter()
+            .chain(bare)
+            .filter(|c| c.offset > 0 && self.run_counts_on(c.offset, run));
+        let found = fitting.next()?;
+        fitting.all(|c| c.offset == found.offset).then_some(found)
     }
 
     /// Bare numbers read as counted from the first season on. Under a
@@ -555,6 +585,16 @@ fn marked_season(path: &str) -> Option<Option<i32>> {
         [season] => Some(Some(*season)),
         _ => None,
     }
+}
+
+/// The seasons `placements` start the entry partway into, with the
+/// episodes before it there. None for an entry nothing counts on to.
+fn placed_partway(placements: &[anibridge::TvdbPlacement], offset: i32) -> BTreeMap<i32, i32> {
+    placements
+        .iter()
+        .filter(|p| offset > 0 && placements.iter().filter(|q| q.season == p.season).count() == 1)
+        .filter_map(|p| Some((p.season, p.episode_offset.filter(|before| *before > 0)?)))
+        .collect()
 }
 
 /// The numbers of `seasons` the mappings give to an entry other than
@@ -1222,6 +1262,21 @@ mod tests {
         id
     }
 
+    /// 86 Part 2 (12 episodes), which TVDB keeps in season 1 after the
+    /// first part's 11.
+    async fn eighty_six(db: &SqlitePool) -> i64 {
+        anibridge::seed_tvdb_placements_for_tests(&[(131_586, 378_609, 1, Some(11))]).await;
+        let id = seed_series(db, 131_586, "86: Eighty Six Part 2").await;
+        set(
+            db,
+            id,
+            "episodes = 12, cumulative_prior_episodes = 11, cumulative_offset_known = 1, \
+             cumulative_offset_source = 'rule', cumulative_offset_season = 1",
+        )
+        .await;
+        id
+    }
+
     const ASW: [&str; 5] = [
         "[ASW] Kusuriya no Hitorigoto - 55 [1080p HEVC x265 10Bit][AAC].mkv",
         "[ASW] Kusuriya no Hitorigoto - 56 [1080p HEVC x265 10Bit][AAC].mkv",
@@ -1498,13 +1553,119 @@ mod tests {
         anibridge::clear_cache_for_tests().await;
     }
 
-    /// A season's folder over absolute numbers in the first seconds after a
-    /// start: on the page and on disk, not replaced until the mappings bear
-    /// the season out.
     #[tokio::test]
-    async fn until_the_mappings_load_a_season_folder_s_numbers_are_unconfirmed() {
+    async fn a_second_part_s_tags_count_on_in_tvdb_s_season() {
         let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
         let db = in_memory_pool().await;
+        let id = eighty_six(&db).await;
+        // `S01E12` is on its own the part's last episode or its first.
+        let trix = [
+            "[Trix] 86 (Eighty-Six) S01E12 (AV1 1080p Opus).mkv",
+            "[Trix] 86 (Eighty-Six) S01E13 (AV1 1080p Opus).mkv",
+            "[Trix] 86 (Eighty-Six) S01E15 (AV1 1080p Opus).mkv",
+            "[Trix] 86 (Eighty-Six) S01E18 (AV1 1080p Opus).mkv",
+        ];
+        assert_eq!(read_names(&db, id, &trix).await, (vec![1, 2, 4, 7], vec![]));
+        let ember = [
+            "S01E12- Welcome [F6C94ABF].mkv",
+            "S01E13-Its too Late [C4F8F006].mkv",
+            "S01E23-Handler One [EAE00624].mkv",
+        ];
+        assert_eq!(read_names(&db, id, &ember).await, (vec![1, 2, 12], vec![]));
+        // Ryokan's own names beside them, the last episode's included.
+        let own = "Season 01/86 EIGHTY-SIX Part 2 - S01E12 - Shin.mkv";
+        assert_eq!(
+            read_names(&db, id, &[trix[0], trix[1], own]).await,
+            (vec![1, 2, 12], vec![])
+        );
+        // Nothing to tell by, and the whole show's files in one folder.
+        assert_eq!(read_names(&db, id, &trix[..1]).await, (vec![12], vec![]));
+        let whole = [
+            "[Trix] 86 (Eighty-Six) S01E01 (AV1 1080p Opus).mkv",
+            trix[1],
+        ];
+        assert_eq!(read_names(&db, id, &whole).await, (vec![1, 13], vec![]));
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    #[tokio::test]
+    async fn a_second_part_of_a_later_season_counts_on_in_it() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        anibridge::seed_tvdb_placements_for_tests(&[
+            (166_873, 371_310, 2, Some(12)),
+            (131_681, 267_440, 4, Some(16)),
+        ])
+        .await;
+        let id = seed_series(
+            &db,
+            166_873,
+            "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+        )
+        .await;
+        set(
+            &db,
+            id,
+            "episodes = 12, cumulative_prior_episodes = 12, cumulative_offset_known = 1, \
+             cumulative_offset_source = 'rule', cumulative_offset_season = 2",
+        )
+        .await;
+        for names in [
+            [
+                "[EMBER] Mushoku Tensei S2 - 13.mkv",
+                "[EMBER] Mushoku Tensei S2 - 24.mkv",
+            ],
+            ["Mushoku Tensei S02E13.mkv", "Mushoku Tensei S02E24.mkv"],
+        ] {
+            assert_eq!(
+                read_names(&db, id, &names).await,
+                (vec![1, 12], vec![]),
+                "{names:?}"
+            );
+        }
+        // The first part's stay as they are: maybe the series' own.
+        let first_part = ["Mushoku Tensei S02E05.mkv"];
+        assert_eq!(read_names(&db, id, &first_part).await, (vec![], vec![5]));
+
+        // A season's offset is not the show's: Attack on Titan's last
+        // season, second part.
+        let id = seed_series(&db, 131_681, "Shingeki no Kyojin: The Final Season Part 2").await;
+        set(
+            &db,
+            id,
+            "episodes = 12, cumulative_prior_episodes = 75, cumulative_offset_known = 1, \
+             cumulative_offset_source = 'rule'",
+        )
+        .await;
+        let names = [
+            "Shingeki no Kyojin S04E17.mkv",
+            "Season 4/Shingeki no Kyojin - 18.mkv",
+            "Shingeki no Kyojin - 78.mkv",
+        ];
+        assert_eq!(read_names(&db, id, &names).await, (vec![1, 2, 3], vec![]));
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// In the first seconds after a start the season stored with the
+    /// offset still says how a tag counts.
+    #[tokio::test]
+    async fn until_the_mappings_load_the_stored_season_s_tags_count_on() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = eighty_six(&db).await;
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let read = OwnSeason::of_placed(&db, &row, None).await.read(
+            named(&[
+                "[Trix] 86 (Eighty-Six) S01E12 (AV1 1080p Opus).mkv",
+                "[Trix] 86 (Eighty-Six) S01E13 (AV1 1080p Opus).mkv",
+            ]),
+            12,
+        );
+        assert_eq!(read.shown_episodes(), HashSet::from([1, 2]));
+        assert!(read.unclear.is_empty());
+
+        // A season's folder over absolute numbers: on the page as named,
+        // and their episodes not downloaded.
         let id = apothecary(&db).await;
         let row = series::get_by_id(&db, id).await.unwrap().unwrap();
         let read = OwnSeason::of_placed(&db, &row, None).await.read(

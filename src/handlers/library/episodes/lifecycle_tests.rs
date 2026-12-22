@@ -1383,6 +1383,98 @@ async fn a_delete_and_its_undo_keep_the_plex_file_in_step() {
     anibridge::clear_cache_for_tests().await;
 }
 
+// ─── A second part numbered on from the first ───────────────────────
+
+/// 86 Part 2 under TVDB's numbering, which keeps both parts in season 1:
+/// `S01E12` is its episode 1. Deleting episode 12 must not take it, and
+/// a restored file goes back to the episode it holds.
+#[tokio::test]
+async fn a_second_part_s_files_are_deleted_and_restored_by_its_own_episodes() {
+    use crate::services::anibridge;
+    use crate::test_support::{Sequel, seed_sequel};
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_placements_for_tests(&[(131_586, 378_609, 1, Some(11))]).await;
+    let db = in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    config::save_config(
+        &db,
+        &config::Config {
+            media_root: tmp.path().join("media").display().to_string(),
+            recycle_bin_path: tmp.path().join("bin").display().to_string(),
+            recycle_bin_age_days: 30,
+            ..config::Config::default()
+        },
+    )
+    .await
+    .unwrap();
+    let series_id = seed_sequel(
+        &db,
+        &Sequel {
+            anilist_id: 131_586,
+            romaji: "86: Eighty Six Part 2",
+            english: "86 EIGHTY-SIX Part 2",
+            episodes: 12,
+            prequel_id: 116_589,
+            prequel_romaji: "86: Eighty Six",
+            prequel_english: "86 EIGHTY-SIX",
+            prequel_episodes: 11,
+        },
+    )
+    .await;
+    let folder = tmp.path().join("media").join("86 EIGHTY-SIX Part 2");
+    std::fs::create_dir_all(&folder).unwrap();
+    let trix = |n: i32| {
+        folder.join(format!(
+            "[Trix] 86 (Eighty-Six) S01E{n} (AV1 1080p Opus).mkv"
+        ))
+    };
+    for n in [12, 13, 15, 18] {
+        std::fs::write(trix(n), format!("episode {n}")).unwrap();
+    }
+    let state = build_test_app_state(db.clone(), None);
+    let delete = |episode: i32| {
+        let state = state.clone();
+        async move {
+            delete_episode_file(State(state), HxRequest(false), Path((series_id, episode))).await
+        }
+    };
+
+    assert_eq!(delete(12).await.status(), StatusCode::NOT_FOUND);
+    assert!(trix(12).exists(), "episode 1's file went as episode 12's");
+
+    let resp = delete(2).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!trix(13).exists());
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["episode_numbers"], serde_json::json!([2]), "{body}");
+    let entry = body["recycle_entry_id"].as_str().unwrap().to_string();
+
+    // Episode 2 arrived again under Ryokan's own name.
+    let again = folder.join("86 EIGHTY-SIX Part 2 - S01E02.mkv");
+    std::fs::write(&again, b"new").unwrap();
+    let restore =
+        || crate::handlers::library::recycle::restore(State(state.clone()), Path(entry.clone()));
+    assert_eq!(restore().await.status(), StatusCode::CONFLICT);
+    assert!(!trix(13).exists());
+
+    std::fs::remove_file(&again).unwrap();
+    assert_eq!(restore().await.status(), StatusCode::OK);
+    assert!(trix(13).exists());
+    let tagged: Vec<i32> = sqlx::query_scalar(
+        "SELECT episode_number FROM episode_quality_tags \
+         WHERE series_id = ? AND state = 'completed'",
+    )
+    .bind(series_id)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(tagged, [2]);
+    anibridge::clear_cache_for_tests().await;
+}
+
 /// Hataraku Maou-sama!! (12 episodes after 13) with only its second
 /// part's files in the folder, which that group numbers on with no season:
 /// `15` is the second part's episode 3, not episode 2.
