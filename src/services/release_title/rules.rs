@@ -315,6 +315,16 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         {
             class[i] = Class::HalfTag(season);
         }
+        // `5.1x2`, `7.1x2`: two tracks of that audio layout. The lexer
+        // splits the decimal before the `x`, which leaves a `1x2` tag.
+        if matches!(class[i], Class::Tag { .. })
+            && tok.sep == Sep::Dot
+            && i > 0
+            && matches!(lexed.toks[i - 1].kind, Kind::Num { digits: 1, .. })
+            && matches!(tok.lower.as_bytes(), [a, b'x', b] if a.is_ascii_digit() && b.is_ascii_digit())
+        {
+            class[i] = Class::Meta;
+        }
     }
     let mut ctx = Ctx {
         text: &text,

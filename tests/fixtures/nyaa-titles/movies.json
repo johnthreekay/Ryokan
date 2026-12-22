@@ -209,6 +209,30 @@
         "batch": false
       },
       "verified": "hand"
+    },
+    {
+      "title": "given - The Movie (2020) (BDRip 1920x1080p x265 HEVC OPUS 5.1x2)(Dual Audio)[MICO XD]",
+      "url": "https://nyaa.si/view/2118370",
+      "category": "1_2",
+      "expect": {
+        "group": "MICO XD",
+        "resolution": 1080,
+        "year": 2020,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "an audio layout written 5.1x2 (two 5.1 tracks) is metadata, never the tag 1x2"
+    },
+    {
+      "title": "GANTZ - O (2016) (BDRip 1920x1036p x265 HEVC AAC 5.1x2)(Dual Audio)[MICO XD]",
+      "url": "https://nyaa.si/view/2118431",
+      "expect": {
+        "group": "MICO XD",
+        "year": 2016,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "an audio layout written 5.1x2 (two 5.1 tracks) is metadata, never the tag 1x2; from the AnimeTosho corpus"
     }
   ]
 }

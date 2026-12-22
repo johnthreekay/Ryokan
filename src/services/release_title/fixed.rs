@@ -386,3 +386,84 @@ fn a_bracketed_name_that_opens_with_its_number_is_no_episode() {
     assert_eq!(episodes("[Group][葬送的芙莉莲][12 完][1080p]"), [12]);
     assert_eq!(episodes("[Group] Sousou no Frieren [12 完][1080p]"), [12]);
 }
+
+/// An audio layout written `5.1x2` (two 5.1 tracks, as sxales and MICO XD
+/// name every BD) was read as the `1x2` tag, season 1 episode 2, which beat
+/// the episode the name gives: every file of a pack read as episode 2, and
+/// importing episode 2 retired the whole series' files.
+#[test]
+fn an_audio_layout_count_is_no_tag() {
+    use crate::services::media;
+    // Real files of https://nyaa.si/view/1227493 (sxales, Gundam 0083 BD pack).
+    for (name, ep) in [
+        (
+            "Mobile Suit Gundam 0083 Stardust Memory - 01 (BDRip 1440x1080p x265 HEVC TrueHD, AC3, FLACx2 5.1x2+2.0x2)(Dual Audio)[sxales](v2).mkv",
+            1,
+        ),
+        (
+            "Mobile Suit Gundam 0083 Stardust Memory - 05 (BDRip 1440x1080p x265 HEVC TrueHD, AC3, FLACx2 5.1x2+2.0x2)(Dual Audio)[sxales](v2).mkv",
+            5,
+        ),
+        (
+            "Mobile Suit Gundam 0083 Stardust Memory - 13 END (BDRip 1440x1080p x265 HEVC TrueHD, AC3, FLAC 5.1x2+2.0)(Dual Audio)[sxales](v2).mkv",
+            13,
+        ),
+        // https://nyaa.si/view/1392334 (sxales, Tenchi Muyo! Ryo-Ohki S1-S5), Season 3 folder.
+        (
+            "Tenchi Muyo! Ryo-Ohki 3 - 04v2 (BDRip 1440x1080p x265 HEVC FLACx2, AC3 5.1x2+2.0)(Dual Audio)[sxales].mkv",
+            4,
+        ),
+    ] {
+        let span = media::parse_episode_span(&name.to_lowercase());
+        assert_eq!(
+            span.map(|s| (s.season, s.first, s.last)),
+            Some((None, ep, ep)),
+            "{name}"
+        );
+        let anchors = super::SeriesAnchors::new(&[
+            "Mobile Suit Gundam 0083: Stardust Memory",
+            "Kidou Senshi Gundam 0083: Stardust Memory",
+            "Tenchi Muyo! Ryo-Ohki",
+        ]);
+        let named = media::parse_episode_span_for(&name.to_lowercase(), &anchors);
+        assert_eq!(
+            named.map(|s| (s.first, s.last)),
+            Some((ep, ep)),
+            "named: {name}"
+        );
+    }
+    // The 19.2 GiB whole-series pack itself reads as episode 2, no batch.
+    let pack = parse(
+        "Mobile Suit Gundam 0083 Stardust Memory +  The Mayfly of Space 1 & 2 (BDRip 1440x1080p x265 HEVC TrueHD, AC3, FLACx2 5.1x2+2.0x2)(Dual Audio)[sxales](v2)",
+    );
+    assert_ne!(
+        pack.release_episodes().into_iter().collect::<Vec<_>>(),
+        vec![2]
+    );
+    // Films (https://nyaa.si/view/2118370, /view/2118431) name no episode 2.
+    for film in [
+        "given - The Movie (2020) (BDRip 1920x1080p x265 HEVC OPUS 5.1x2)(Dual Audio)[MICO XD]",
+        "GANTZ - O (2016) (BDRip 1920x1036p x265 HEVC AAC 5.1x2)(Dual Audio)[MICO XD]",
+        "Given - The Movie (2020) (BDRip 1920x1080p x265 HEVC OPUS 5.1x2)(Dual Audio)[MICO XD].mkv",
+    ] {
+        assert!(episodes(film).is_empty(), "{film}: {:?}", episodes(film));
+        assert_ne!(
+            media::parse_episode_span(&film.to_lowercase()).map(|s| (s.season, s.first)),
+            Some((Some(1), 2)),
+            "{film}"
+        );
+    }
+    // A tag after a dot is still a tag, the name's own number before it
+    // included.
+    for (title, ep) in [
+        ("Series.Title.1x05.720p.HDTV-GRP", 5),
+        ("Series.Title.8.1x05.720p.HDTV-GRP", 5),
+        ("Series Title 1x1", 1),
+    ] {
+        assert_eq!(
+            parse(title).episodes.map(|c| (c.season, c.first)),
+            Some((Some(1), ep)),
+            "{title}"
+        );
+    }
+}
