@@ -531,6 +531,20 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         {
             class[i] = Class::Meta;
         }
+        // `Koi wa 10 cm Datta`: a length in the name. A disc's `Vol.1 CM`
+        // or `Show 01 CM` is a commercial.
+        if tok.text == "cm"
+            && let [.., before, number] = &lexed.toks[..i]
+            && number.num().is_some()
+            && !number.text.starts_with('0')
+            && let Some(after) = lexed.toks.get(i + 1)
+            && [before, number, after].iter().all(|t| t.depth == tok.depth)
+            && [before, after]
+                .iter()
+                .all(|t| t.is_word() && classify(t) == Class::Plain)
+        {
+            class[i] = Class::Plain;
+        }
     }
     let mut ctx = Ctx {
         text: &text,

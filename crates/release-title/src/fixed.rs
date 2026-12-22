@@ -855,3 +855,28 @@ fn an_extras_word_in_a_release_note_leaves_the_tag_alone() {
         assert!(episodes(title).is_empty(), "{title}");
     }
 }
+
+/// `10 cm` inside a name is a length. A disc's commercials are extras.
+#[test]
+fn a_length_in_the_name_is_no_commercial() {
+    let file =
+        |name: &str| super::file_mode::parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+    let title = "[HorribleSubs] Itsudatte Bokura no Koi wa 10 cm Datta. - 05 [1080p].mkv";
+    let parsed = parse(title);
+    assert!(!parsed.extra);
+    assert_eq!(
+        parsed.series_title.as_deref(),
+        Some("Itsudatte Bokura no Koi wa 10 cm Datta")
+    );
+    assert_eq!(episodes(title), [5]);
+    assert_eq!(file(title), Some(5));
+    for name in [
+        "[Group] Series Title Vol.1 CM [1080p].mkv",
+        "[Group] Series Title 01 CM Collection.mkv",
+        "[Group] Series Title - 05 CM.mkv",
+        "[Group] Series Title CM 01 [1080p].mkv",
+    ] {
+        assert!(parse(name).extra, "{name}");
+        assert_eq!(file(name), None, "{name}");
+    }
+}

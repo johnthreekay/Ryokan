@@ -368,6 +368,55 @@
       },
       "verified": "hand",
       "note": "Custom ED says how the tagged episode was made (AnimeTosho 694494)"
+    },
+    {
+      "title": "Itsudatte Bokura no Koi wa 10 cm Datta. - 05 (1280x720 HEVC2 AAC).mkv",
+      "url": "https://nyaa.si/view/990206",
+      "expect": {
+        "episodes": [
+          5
+        ],
+        "resolution": 720,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Itsudatte Bokura no Koi wa 10 cm Datta."
+        ],
+        "episodes": [
+          5
+        ]
+      },
+      "verified": "hand",
+      "note": "10 cm in the name is a length, not a commercial"
+    },
+    {
+      "title": "[Erai-raws] Itsudatte Bokura no Koi wa 10 cm Datta. - 01~06 [1080p][Multiple Subtitle]",
+      "url": "https://nyaa.si/view/992112",
+      "expect": {
+        "group": "Erai-raws",
+        "episodes": {
+          "first": 1,
+          "last": 6
+        },
+        "resolution": 1080,
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "Itsudatte Bokura no Koi wa 10 cm Datta."
+        ],
+        "episodes": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      },
+      "verified": "hand",
+      "note": "the pack of the same show"
     }
   ]
 }
