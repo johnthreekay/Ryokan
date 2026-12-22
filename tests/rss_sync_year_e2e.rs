@@ -12,7 +12,7 @@ use ryokan::services::anilist::AnimeDetail;
 use ryokan::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
 };
-use ryokan::services::rss::{SyncSummary, sync_once};
+use ryokan::services::rss::{SyncSummary, match_library_title, sync_once};
 use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
 use std::sync::{Arc, Mutex};
 use wiremock::matchers::{method, path};
@@ -27,13 +27,18 @@ const BATCH: &str = "[Some-Stuffs] Pocket Monsters (2023) 137-150 (1080p) [Mini-
 const OWN: &str = "[Group] Pocket Monsters - 160 [480p]";
 /// Packs of three Pocket Monsters series, none with a year: the words after
 /// the bracketed name say which one it is.
-const DIAMOND_PEARL_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond &amp; Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB";
+const DIAMOND_PEARL_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB";
 const ADVANCED_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Full Advanced Generation Series (Eps 1-192 + Movies 6-9 + Specials and Bonus Content) SOFTSUB";
-const OWN_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Indigo League (Eps 01-82 + Movie 01, 20 &amp; 21) HARDSUB";
+const OWN_PACK: &str =
+    "[SOSSubs] Pocket Monsters (Pokemon) - Indigo League (Eps 01-82 + Movie 01, 20 & 21) HARDSUB";
 /// The 2026 Keroro remake's episode 11 as groups title it, with its year
 /// and without.
 const REMAKE_DATED: &str = "[SubsPlease] Keroro Gunsou (2026) - 11 (1080p) [C54BEC78].mkv";
 const REMAKE_BARE: &str = "[Doomdos] - Keroro Gunsou - S01E11 [1080p IQ WEB-DL] [Keroro]";
+
+/// Three seasons of the 2019 Fruits Basket, whose first season AniList
+/// has as an alternative of the 2001 series.
+const REMAKE_PACK: &str = "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]";
 
 struct RecordingClient {
     hashes: Mutex<Vec<String>>,
@@ -94,6 +99,7 @@ fn feed_body(titles: &[&str]) -> String {
         .enumerate()
         .map(|(n, title)| {
             let hash = hash(n + 1);
+            let title = title.replace('&', "&amp;");
             format!(
                 "<item><title>{title}</title><link>https://feed.example/view/{n}</link>\
                  <guid>guid-{n}</guid>\
@@ -270,6 +276,12 @@ async fn the_later_show_in_the_library_takes_its_own_releases() {
     assert_eq!(pending[0].episode_numbers, [161]);
 }
 
+/// The cached relation of a series to its remake.
+async fn relate_remake(db: &sqlx::SqlitePool, original: i64, remake: i64, title: &str, year: i32) {
+    let remake = (remake, (title, ""), "TV", None, year);
+    relate(db, original, "ALTERNATIVE", remake).await;
+}
+
 /// A cached relation: `to` (its id, romaji and English titles, format,
 /// episodes and year) is `from`'s `relation`.
 async fn relate(
@@ -354,7 +366,6 @@ async fn a_series_with_no_files_takes_no_pack_named_after_its_sequel() {
         (DIAMOND_PEARL_PACK, "Pocket Monsters Diamond & Pearl"),
         (ADVANCED_PACK, "Pocket Monsters Advanced Generation"),
     ] {
-        let title = title.replace("&amp;", "&");
         let decision = decisions
             .iter()
             .find(|d| d.title == title)
@@ -436,7 +447,6 @@ async fn a_series_titled_with_a_year_takes_no_pack_of_the_older_ones() {
         ),
         (OWN_PACK, "Pocket Monsters Indigo League"),
     ] {
-        let title = title.replace("&amp;", "&");
         let decision = decisions
             .iter()
             .find(|d| d.title == title)
@@ -559,4 +569,90 @@ async fn an_ended_series_takes_nothing_of_a_remake_only_its_films_lead_to() {
         let why = "Could be Berserk (2016), a later show of the same name";
         assert!(decision.reason.starts_with(why), "{}", decision.reason);
     }
+}
+
+#[tokio::test]
+async fn an_ended_series_takes_no_pack_of_its_remakes_seasons() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let original = seed_cached(
+        &db,
+        120,
+        ("Fruits Basket", "Fruits Basket"),
+        26,
+        (2001, 2001),
+    )
+    .await;
+    relate_remake(&db, 120, 105334, "Fruits Basket: 1st Season", 2019).await;
+    let own = "[Group] Fruits Basket (2001) S1 [480p] [Batch]";
+
+    // The Search page links no grab of it to the 2001 series, whose
+    // episodes the import would replace.
+    let link = async |title| match_library_title(&db, title, true).await.map(|m| m.0.id);
+    assert_eq!(link(REMAKE_PACK).await, None);
+    assert_eq!(link(own).await, Some(original));
+
+    let (summary, hashes, decisions) = sync(&db, &[REMAKE_PACK, own]).await;
+
+    assert_eq!(hashes, [hash(2)], "{summary:?}\n{decisions:#?}");
+    let decision = decisions.iter().find(|d| d.title == REMAKE_PACK).unwrap();
+    assert!(
+        decision
+            .reason
+            .starts_with("Looks like Fruits Basket: 1st Season (structure: "),
+        "{}",
+        decision.reason
+    );
+}
+
+#[tokio::test]
+async fn the_remake_in_the_library_takes_the_pack_of_its_seasons() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    seed_cached(
+        &db,
+        120,
+        ("Fruits Basket", "Fruits Basket"),
+        26,
+        (2001, 2001),
+    )
+    .await;
+    let remake = seed_cached(
+        &db,
+        105334,
+        ("Fruits Basket: 1st Season", "Fruits Basket (2019)"),
+        25,
+        (2019, 2019),
+    )
+    .await;
+    relate_remake(&db, 120, 105334, "Fruits Basket: 1st Season", 2019).await;
+
+    let (summary, hashes, decisions) = sync(&db, &[REMAKE_PACK]).await;
+
+    assert_eq!(hashes, [hash(1)], "{summary:?}\n{decisions:#?}");
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].series_id, remake);
+}
+
+#[tokio::test]
+async fn an_ended_series_takes_no_pack_of_a_later_series_on_its_chain() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    // AniList has the 1979 series as the 1973 one's sequel.
+    seed_cached(&db, 501, ("Doraemon", "Doraemon"), 26, (1973, 1973)).await;
+    let later = (2471, ("Doraemon (1979)", ""), "TV", None, 1979);
+    relate(&db, 501, "SEQUEL", later).await;
+
+    let pack = "Doraemon (1979) - S01-S04 - Hindi+Tamil+Telugu dub (India) [ATTKC]";
+    let (summary, hashes, decisions) = sync(&db, &[pack]).await;
+
+    assert!(hashes.is_empty(), "{summary:?}\n{decisions:#?}");
+    assert!(
+        decisions[0]
+            .reason
+            .starts_with("Looks like Doraemon (1979) (structure: "),
+        "{}",
+        decisions[0].reason
+    );
 }

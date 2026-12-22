@@ -391,7 +391,10 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         is_year(v, d).then_some(v as i32)
     });
     out.year_range = year_range(&ctx);
-    out.name_year = name_year(&ctx);
+    if let Some((year, after_film)) = name_year(&ctx) {
+        out.name_year = Some(year);
+        out.name_year_after_film = after_film;
+    }
     out.hash = ctx
         .groups
         .iter()
@@ -469,7 +472,8 @@ fn year_range(ctx: &Ctx) -> bool {
 /// word or number of the name, with no metadata before it. An alternate
 /// name starts afresh (`Show - 01 [1080p] | Other Name (2026)`), and so
 /// does one inside a bracket (`Show - 01 1080p (Other Name (2026))`).
-fn name_year(ctx: &Ctx) -> Option<i32> {
+/// With `ParsedTitle::name_year_after_film`.
+fn name_year(ctx: &Ctx) -> Option<(i32, bool)> {
     let year = |k: usize| {
         ctx.num(k)
             .filter(|&(value, digits, _)| is_year(value, digits))
@@ -486,15 +490,16 @@ fn name_year(ctx: &Ctx) -> Option<i32> {
     (0..ctx.toks.len()).filter(|&i| !ctx.skip[i]).find_map(|i| {
         let found = year(i)?;
         let tok = &ctx.toks[i];
-        let from = match ctx.group(tok.group) {
+        let (from, span) = match ctx.group(tok.group) {
             Some(g) => {
-                let alone = ctx.content(g).iter().all(|&k| {
+                let content = ctx.content(g);
+                let alone = content.iter().all(|&k| {
                     year(k).is_some() || matches!(ctx.toks[k].kind, Kind::RangeOp | Kind::SegDash)
                 });
                 if !alone {
                     return None;
                 }
-                g.open
+                (g.open, content.len() > 1)
             }
             None => {
                 // `Cyberpunk 2077 Edgerunners`, `1979.04.03`: a word of
@@ -508,7 +513,8 @@ fn name_year(ctx: &Ctx) -> Option<i32> {
                 if goes_on {
                     return None;
                 }
-                i
+                let dash = next.is_some_and(|n| matches!(n.kind, Kind::RangeOp | Kind::SegDash));
+                (i, dash && year(i + 2).is_some())
             }
         };
         let inside = ctx
@@ -531,7 +537,22 @@ fn name_year(ctx: &Ctx) -> Option<i32> {
             .collect();
         let named = before.first().is_some_and(|&k| is_name(k))
             && !before.iter().any(|&k| ctx.class[k].is_meta());
-        named.then_some(found)
+        // What the pack holds, the last piece first.
+        let mut listed = before.iter().filter_map(|&k| match ctx.class[k] {
+            Class::Movie | Class::Movies => Some(true),
+            Class::SeasonWord
+            | Class::SeasonShort(_)
+            | Class::SeasonRange(..)
+            | Class::TvSeason(_)
+            | Class::CjkSeason(_)
+            | Class::Tag { .. }
+            | Class::EpPrefix(..) => Some(false),
+            _ => (ctx.toks[k].kind == Kind::RangeOp).then_some(false),
+        });
+        // A span starts with the first season's year (`S1-S4 + Movie 3
+        // (2015-2024)`).
+        let after_film = !span && listed.next() == Some(true) && listed.any(|film| !film);
+        named.then_some((found, after_film))
     })
 }
 

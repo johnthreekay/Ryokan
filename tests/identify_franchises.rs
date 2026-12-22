@@ -183,6 +183,34 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[Erai-raws] Fruits Basket the Final - 12 [1080p].mkv",
         Target,
     ),
+    // The same on a pack of the remake's three seasons, which spans the
+    // remake's entries and none of the 2001 series'.
+    (
+        "fruits-basket",
+        120,
+        "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]",
+        Rival(Structure, 105334),
+    ),
+    (
+        "fruits-basket",
+        105334,
+        "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]",
+        Spans,
+    ),
+    // A pack dated by the first season it holds.
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[EMBER] Shingeki no Kyojin (2013-2021) (Season 1+2+3+4 {Part 1}) [BDRip] [1080p Dual Audio HEVC 10 bits] (Attack on Titan)",
+        Spans,
+    ),
+    // The year is the film's, listed behind the seasons.
+    (
+        "kimetsu-no-yaiba",
+        101922,
+        "[Xspitfire911] Kimetsu No Yaiba S01 > S04 + FILM Mugenjou Hen 2025 BDRIP 1080p X265 10bit VOSTFR",
+        Spans,
+    ),
     // Same words, both long enough, but the name is the 1999 series'
     // exactly (the 2011 one is `HUNTER×HUNTER (2011)`): Sonarr's reading.
     // An alternate title on the 2011 series restores the tie.

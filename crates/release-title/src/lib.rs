@@ -136,6 +136,10 @@ pub struct ParsedTitle {
     /// 2019]`, `(Channel 2013 Restored)`) or a date (`[2019.12.03]`),
     /// which `year` may be.
     pub name_year: Option<i32>,
+    /// `name_year` is a lone year behind a film the title lists after its
+    /// seasons or episodes (`Show S01-S04 + Film 2025`): the film's, or
+    /// the whole pack's (`Show Season Collection + Movie 2013`).
+    pub name_year_after_film: bool,
     /// Vertical resolution (1080 for `1080p` or `1920x1080`).
     pub resolution: Option<u32>,
     pub seasons: Seasons,
@@ -1319,6 +1323,72 @@ mod tests {
             "[Group] Show Name - 05 (1920x1080)",
         ] {
             assert_eq!(year(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_lone_year_behind_a_film_the_pack_lists_is_told_apart() {
+        for (title, year, after_film) in [
+            (
+                "[Xspitfire911] Kimetsu No Yaiba S01 > S04 + FILM Mugenjou Hen 2025 BDRIP 1080p X265 10bit VOSTFR",
+                2025,
+                true,
+            ),
+            (
+                "[TheFantastics] Psycho-Pass - S01 & S02 + Film 2015 VOSTFR (Bluray x264 10bits 1080p DTS / FLAC)",
+                2015,
+                true,
+            ),
+            // The show's year, which the title alone can't tell from the
+            // film's (of 2015).
+            (
+                "Date A Live Season Collection +OVA + Movie 2013 720p BluRay x264 10bit AAC-Shiniori",
+                2013,
+                true,
+            ),
+            ("[Group] Show 01-24 + Movie (2015) [1080p]", 2015, true),
+            // A span is the whole pack's.
+            (
+                "[SanKyuu] OVERLORD | オーバーロード S1-S4 + Movie 3 The Sacred Kingdom (2015-2024) [BD 1080p AV1 OPUS][Dual-Audio]",
+                2015,
+                false,
+            ),
+            (
+                "Osomatsu-san S1+S2+S3+Movies 2015-2020 720p BluRay WEB-DL x264 10bit AAC-Shiniori",
+                2015,
+                false,
+            ),
+            (
+                "[Group] Show S1-S3 + Movie 2015 - 2020 [1080p]",
+                2015,
+                false,
+            ),
+            // Beside the name, behind the seasons, behind an OVA.
+            (
+                "[EMBER] Fruits Basket (2019-2022) (Season 1+2+3+Movie) (Complete) [BDRip] [1080p Dual Audio HEVC 10 bits] (Batch)",
+                2019,
+                false,
+            ),
+            (
+                "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]",
+                2019,
+                false,
+            ),
+            ("[Group] Show Movie + S1 + S2 (2019) [1080p]", 2019, false),
+            (
+                "[jaaj] Clannad S01+S02+OVA (2007) (BD 1080p AV1 OPUS)",
+                2007,
+                false,
+            ),
+            // A film alone, dated as itself.
+            ("[Group] Show Movie 2015 [1080p]", 2015, false),
+        ] {
+            let parsed = super::parse(title);
+            assert_eq!(
+                (parsed.name_year, parsed.name_year_after_film),
+                (Some(year), after_film),
+                "{title}"
+            );
         }
     }
 

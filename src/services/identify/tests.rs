@@ -1481,6 +1481,148 @@ fn a_pack_dated_after_every_entry_does_not_span_them() {
     assert_eq!(verdict(&g, 2966, second), Verdict::Spans);
 }
 
+#[test]
+fn a_pack_of_several_seasons_dated_after_the_run_is_another_shows() {
+    // The remake is in reach, so its year is some entry's.
+    let mut g = graph(
+        &[
+            tv(120, "Fruits Basket", "Fruits Basket", 26, 2001),
+            tv(
+                105334,
+                "Fruits Basket 1st Season",
+                "Fruits Basket",
+                25,
+                2019,
+            ),
+        ],
+        &[],
+    );
+    g.edges = vec![GraphEdge {
+        from: 120,
+        to: 105334,
+        relation: "ALTERNATIVE".to_string(),
+    }];
+    g.nodes[0].end_year = Some(2001);
+    g.nodes[1].end_year = Some(2019);
+    for title in [
+        "[sekkusu&ok] Fruits Basket (2019) S1 & S2 & S3 (The Final) - [Multi-Subs + VOSTFR] [1080p WEB-DL]",
+        "[EMBER] Fruits Basket (2019-2022) (Season 1+2+3+Movie) (Complete) [BDRip] [1080p Dual Audio HEVC 10 bits] (Batch)",
+    ] {
+        assert_rival(verdict(&g, 120, title), 105334, Tier::Structure);
+        assert_eq!(verdict(&g, 105334, title), Verdict::Spans, "{title}");
+    }
+    // A range no entry holds alone is dated the same way, and is no
+    // single entry's.
+    let range = "[Group] Fruits Basket (2019) 01-50 [1080p]";
+    assert_other_show(verdict(&g, 120, range), "Fruits Basket (2019)");
+    assert_eq!(verdict(&g, 105334, range), Verdict::Spans);
+    // The 2001 series' year, or none, says nothing against it.
+    for title in [
+        "[Group] Fruits Basket (2001) S1 & S2 [480p]",
+        "[Group] Fruits Basket S1 & S2 & S3 [1080p]",
+    ] {
+        assert_eq!(verdict(&g, 120, title), Verdict::Spans, "{title}");
+    }
+}
+
+#[test]
+fn a_pack_is_dated_by_its_first_season_on_one_chain_too() {
+    // AniList has the 1979 series as the sequel of the 1973 one.
+    let mut g = graph(
+        &[
+            tv(501, "Doraemon", "", 26, 1973),
+            tv(2471, "Doraemon (1979)", "", 1787, 1979),
+        ],
+        &[(2471, 501)],
+    );
+    g.nodes[0].end_year = Some(1973);
+    g.nodes[1].end_year = Some(2005);
+    let later = "Doraemon (1979) - S01-S04 - Hindi+Tamil+Telugu dub (India) [ATTKC]";
+    assert_rival(verdict(&g, 501, later), 2471, Tier::Structure);
+    assert_eq!(verdict(&g, 2471, later), Verdict::Spans);
+
+    // A pack from the first season on is every season's, and so is one
+    // dated the year after it (Tokyo Ghoul began and ended in 2014).
+    let mut g = graph(
+        &[
+            tv(16498, "Shingeki no Kyojin", "Attack on Titan", 25, 2013),
+            tv(
+                20958,
+                "Shingeki no Kyojin Season 2",
+                "Attack on Titan Season 2",
+                12,
+                2017,
+            ),
+        ],
+        &[(20958, 16498)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([2013, 2017]) {
+        node.end_year = Some(end);
+    }
+    let whole = "[EMBER] Shingeki no Kyojin (2013-2021) (Season 1+2+3+4 {Part 1}) [BDRip] [1080p Dual Audio HEVC 10 bits] (Attack on Titan)";
+    for id in [16498, 20958] {
+        assert_eq!(verdict(&g, id, whole), Verdict::Spans, "{id}");
+    }
+
+    let mut g = graph(
+        &[
+            tv(20605, "Tokyo Ghoul", "Tokyo Ghoul", 12, 2014),
+            tv(20850, "Tokyo Ghoul √A", "Tokyo Ghoul √A", 12, 2015),
+        ],
+        &[(20850, 20605)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([2014, 2015]) {
+        node.end_year = Some(end);
+    }
+    let late = "[Deadmau- RAWS] Tokyo Ghoul / 東京喰種-トーキョーグール- (2015-2018) [S01-04 + OVA] [RUS] + [JAP] [XviD] BDRip 400p";
+    assert_eq!(verdict(&g, 20605, late), Verdict::Spans);
+}
+
+#[test]
+fn a_films_year_behind_the_seasons_dates_no_pack() {
+    let mut g = graph(
+        &[
+            tv(1, "Show", "", 12, 2013),
+            tv(2, "Show Season 2", "", 12, 2017),
+            tv(3, "Show Season 3", "", 12, 2018),
+            movie(4, "Show: Lost City", 2018),
+            movie(5, "Show: Last City", 2020),
+            tv(6, "Show Zero", "", 12, 2015),
+            movie(7, "Show Zero: Dawn", 2015),
+        ],
+        &[(2, 1), (3, 2), (4, 3), (5, 4)],
+    );
+    for (id, relation) in [(6, "ALTERNATIVE"), (7, "SIDE_STORY")] {
+        g.edges.push(GraphEdge {
+            from: 1,
+            to: id,
+            relation: relation.to_string(),
+        });
+    }
+    for node in &mut g.nodes {
+        node.end_year = node.season_year;
+    }
+    for title in [
+        "[Group] Show S01-S03 + Movie Last City 2020 [1080p]",
+        "[Group] Show S1+S2+S3 + Last City Movie (2020) [1080p]",
+        // The third season is of that year too, and no pack's first.
+        "[Group] Show S01-S03 + Film 2018 [1080p]",
+    ] {
+        assert_eq!(verdict(&g, 1, title), Verdict::Spans, "{title}");
+    }
+    for title in [
+        // The franchise has no film of that year: another show's pack.
+        "[Group] Show S01-S03 + Movie 2024 [1080p]",
+        // A series that is its own first season began that year.
+        "[Group] Show Zero S01-S03 + Movie 2015 [1080p]",
+        // The year is not behind the film.
+        "[Group] Show (2020) S01-S03 + Movie [1080p]",
+        "[Group] Show S01-S03 (2020) + Movie [1080p]",
+    ] {
+        assert!(verdict(&g, 1, title).is_veto(), "{title}");
+    }
+}
+
 /// A 2004 series that ended in 2011 and its 2026 remake, on the air with no
 /// episode count, as AniList has them: the remake is an `ALTERNATIVE`, and
 /// so is a 2014 short whose name is one word of the series'.

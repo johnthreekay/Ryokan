@@ -40,8 +40,10 @@
 //! claims the target fails) makes the verdict `Ambiguous`, unless notes
 //! beside the name or a marker the title states point at the target.
 //! Several seasons, or an episode range no entry holds alone, is
-//! `Spans`. A title with no franchise words, or with words no entry has
-//! and no entry named in full, is `Neither`.
+//! `Spans`, unless the year beside the name comes after the target's
+//! run and is not that of a film the pack lists. A title with no
+//! franchise words, or with words no entry has and no entry named in
+//! full, is `Neither`.
 //!
 //! Missing data (no synonyms, unknown counts, no TVDB row) only removes
 //! vetoes: a claim an entry can't judge is `Unknown`, which never
@@ -192,17 +194,14 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     }
     // The year beside the title's name when the target had ended by it.
     let later = structure::year_after_the_run(target, &view.claims);
-    // A pack dated after every entry is another show's, not a pack across
-    // these (`Spice and Wolf (2024) 01-25` for the two 2008 seasons).
-    let dated_past_all = later.is_some_and(|year| {
-        franchise
-            .entries()
-            .iter()
-            .all(|e| structure::year_fit(e, year) == Fit::No)
-    });
+    // Groups date a pack by its first season (`(2013-2021) (Season 1+2+3)`),
+    // so with such a year every season in it came after the target: `Fruits
+    // Basket (2019) S1 & S2 & S3` is the remake's, no pack across the 2001
+    // series' own. A film listed last may have brought its own year.
+    let dated_later = later.is_some() && !structure::is_the_films_year(franchise, &view.claims);
     // Another show the title carries the target's name on to.
     let namesake = view.carried_past_the_year(franchise, &t);
-    if !dated_past_all && namesake.is_none() && spans(franchise, view, &t, &all) {
+    if !dated_later && namesake.is_none() && spans(franchise, view, &t, &all) {
         return Verdict::Spans;
     }
     // A number that is another entry's in the numbering the two share fits

@@ -623,6 +623,19 @@ fn a_remake_past_another_telling_is_told_by_the_year_of_the_post() {
     assert_eq!(later(210, "[Group] Ranma 1/2 01-18 [DVD]", 2026), None);
 }
 
+/// A pack that lists a film behind its seasons, with the film's year.
+/// (Title from Nyaa, December 2026.)
+#[test]
+fn a_films_year_does_not_date_the_seasons_before_it() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    let pack = "[TheFantastics] Psycho-Pass - S01 & S02 + Film 2015 VOSTFR (Bluray x264 10bits 1080p DTS / FLAC)";
+    for id in [13601, 20513] {
+        let franchise = index.franchise(id).unwrap();
+        assert_eq!(identify::identify(&franchise, pack), Verdict::Spans, "{id}");
+    }
+}
+
 /// Vendors `franchises.json.gz`: loads anibridge's mappings (cached under
 /// `ID_CACHE`, default `target/identify-cache`), labels every corpus AniDB
 /// anime with its AniList entries, then fetches from AniList, level by

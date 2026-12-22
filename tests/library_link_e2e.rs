@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use ryokan::models::{config, series};
+use ryokan::models::{config, metadata_cache, series};
 use ryokan::services::anilist;
 use ryokan::services::library_link::{LibraryLinkOutcome, resolve_or_add_series_for_grab};
 use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
@@ -411,6 +411,78 @@ async fn a_release_noted_as_another_entry_adds_no_series() {
             other => panic!("{release}: {other:?}"),
         }
     }
+    teardown();
+}
+
+/// A pack of the seasons and a later film, named with the film's year, is
+/// linked to the first season in the library. The film is five steps down
+/// AniList's chain, which the metadata sweep has cached.
+#[tokio::test]
+async fn a_pack_with_a_films_year_links_to_its_first_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    let names = ["Kimetsu no Yaiba", "Demon Slayer: Kimetsu no Yaiba"];
+    let mut detail = detail_response(101922, names[0]);
+    let media = &mut detail["data"]["Media"];
+    media["title"]["english"] = json!(names[1]);
+    media["status"] = json!("FINISHED");
+    media["episodes"] = json!(26);
+    media["seasonYear"] = json!(2019);
+    media["endDate"]["year"] = json!(2019);
+    for (marker, body) in [
+        (
+            "SEARCH_MATCH",
+            search_response_for(101922, names[0], names[1], ""),
+        ),
+        ("Media(id:", detail),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains(marker))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&mock)
+            .await;
+    }
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let first_season = seed_series(&db, 101922, names[0]).await;
+    let cached = anilist::get_anime_detail(101922).await.unwrap();
+    metadata_cache::upsert(&db, first_season, 101922, None, &cached)
+        .await
+        .unwrap();
+    let chain = [
+        (101922, "", "TV", 2019),
+        (112151, "Mugen Ressha-hen", "MOVIE", 2020),
+        (142329, "Yuukaku-hen", "TV", 2022),
+        (145139, "Katanakaji no Sato-hen", "TV", 2023),
+        (166240, "Hashira Geiko-hen", "TV", 2024),
+        (178788, "Mugenjou-hen Movie 1 - Akaza Sairai", "MOVIE", 2025),
+    ];
+    for pair in chain.windows(2) {
+        let (id, subtitle, format, year) = pair[1];
+        sqlx::query(
+            "INSERT INTO provider_relations_cache (provider_id, related_provider_id, \
+             relation_type, title_romaji, format, status, season_year, media_type) \
+             VALUES (?, ?, 'SEQUEL', ?, ?, 'FINISHED', ?, 'ANIME')",
+        )
+        .bind(pair[0].0)
+        .bind(id)
+        .bind(format!("Kimetsu no Yaiba: {subtitle}"))
+        .bind(format)
+        .bind(year)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let pack = "[Xspitfire911] Kimetsu No Yaiba S01 > S04 + FILM Mugenjou Hen 2025 BDRIP 1080p X265 10bit VOSTFR";
+    let outcome = resolve_or_add_series_for_grab(&state, pack, false).await;
+    let linked = match &outcome {
+        LibraryLinkOutcome::LinkedByAnilist { series, .. } => series.id,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(linked, first_season);
     teardown();
 }
 

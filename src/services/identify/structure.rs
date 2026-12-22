@@ -4,7 +4,7 @@
 
 use crate::services::release_title::ParsedTitle;
 
-use super::graph::EntryCard;
+use super::graph::{EntryCard, Franchise};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fit {
@@ -31,6 +31,8 @@ pub(super) struct Claims {
     pub year: Option<i32>,
     /// The year written beside the show's name (`ParsedTitle::name_year`).
     pub name_year: Option<i32>,
+    /// That year follows a film (`ParsedTitle::name_year_after_film`).
+    pub name_year_after_film: bool,
 }
 
 impl Claims {
@@ -72,6 +74,7 @@ impl Claims {
             movie: parsed.movie,
             year: parsed.year,
             name_year: parsed.name_year,
+            name_year_after_film: parsed.name_year_after_film,
         }
     }
 
@@ -291,6 +294,24 @@ pub(super) fn year_after_the_run(entry: &EntryCard, claims: &Claims) -> Option<i
     let end = entry.end_year?;
     let by_alternate = entry.names.alternates.iter().any(|f| f.year == Some(year));
     (year > end + 1 && !by_alternate && year_fit(entry, year) == Fit::No).then_some(year)
+}
+
+/// Whether the year beside a pack's name is that of the film it lists
+/// last (`S01 > S04 + FILM Mugenjou Hen 2025`), which dates none of its
+/// seasons: the franchise has a film of that year, and no series that
+/// began then and could be the first season of another show's pack.
+pub(super) fn is_the_films_year(franchise: &Franchise, claims: &Claims) -> bool {
+    let Some(year) = claims.name_year.filter(|_| claims.name_year_after_film) else {
+        return false;
+    };
+    let of_year = || {
+        franchise
+            .entries()
+            .iter()
+            .filter(|e| e.season_year == Some(year))
+    };
+    of_year().any(|e| e.format == "MOVIE")
+        && !of_year().any(|e| e.is_series() && !e.seasons.iter().any(|s| *s > 1))
 }
 
 fn format_fit(entry: &EntryCard, claims: &Claims) -> Option<Fit> {
