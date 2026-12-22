@@ -188,3 +188,33 @@ async fn list_scoped_reports_seeding_done_from_the_ratio_stop_keys() {
     assert!(done("done000000000000"));
     assert!(!done("seed000000000000"));
 }
+
+/// A label typed with a capital letter (`Anime`) is the label Deluge
+/// made of it (`anime`): the list asks for that one, so the client's own
+/// downloads are found.
+#[tokio::test]
+async fn a_label_with_capitals_lists_by_the_label_deluge_stores() {
+    let server = wiremock::MockServer::start().await;
+    super::fixture::install_handshake(&server).await;
+    let client = crate::services::download_client::deluge::DelugeClient::new(
+        &server.uri(),
+        "hunter2",
+        "Anime",
+    );
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({
+            "method": "core.get_torrents_status",
+            "params": [{"label": "anime"}, []],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": torrent_dict(true),
+            "error": null,
+            "id": 1,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let items = client.list_scoped().await.expect("list_scoped");
+    assert_eq!(items.len(), 1);
+}

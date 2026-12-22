@@ -30,7 +30,8 @@ pub struct UpgradeSummary {
 /// Whether a failed add (or `DownloadClient::test`) means the client could
 /// not be reached or would not let Ryokan in, as opposed to refusing this
 /// release. Read off the clients' error text: reqwest's transport error, a
-/// refused login, a gateway answering for a client that is down.
+/// refused login, a gateway answering for a client that is down, a label
+/// Deluge can't hold.
 pub(crate) fn client_unreachable(err: &str) -> bool {
     const SIGNS: &[&str] = &[
         "error sending request",
@@ -38,6 +39,7 @@ pub(crate) fn client_unreachable(err: &str) -> bool {
         "qbit auth failed",
         "Deluge auth failed",
         "Deluge daemon not connected",
+        "Deluge label '",
         "Transmission auth failed",
         "rtorrent auth failed",
         "SAB rejected addurl: API key",
@@ -2537,6 +2539,7 @@ mod tests {
             "Deluge request failed: error sending request for url (http://deluge:8112/json)",
             "Deluge auth failed: invalid password",
             "Deluge daemon not connected. The web UI can't reach it, so check that deluged is running.",
+            "Deluge label 'my anime' is not valid. Deluge labels can only use letters, digits, dots, - and _.",
             "Transmission request failed: error sending request for url (http://t:9091/transmission/rpc)",
             "Transmission auth failed: check username/password",
             "rtorrent request failed: error sending request",

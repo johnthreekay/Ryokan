@@ -474,6 +474,14 @@ pub async fn settings_download_clients_upsert(
             "/settings?tab=downloads&err=URL+required",
         );
     }
+    if form.kind == KIND_DELUGE
+        && let Some(e) = deluge::label_error(&form.label)
+    {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            &format!("/settings?tab=downloads&err={}", urlencoding::encode(&e)),
+        );
+    }
     // Permissive: each client normalizes the URL itself (adding `http://`
     // for a scheme-less local address).
     if reqwest::Url::parse(url).is_err() && reqwest::Url::parse(&format!("http://{url}")).is_err() {
@@ -1483,6 +1491,42 @@ mod tests {
         let location = extract_location(resp);
         assert!(location.contains("err=Invalid+client+kind"));
         assert_eq!(list_all(&state.db).await.unwrap().len(), 0);
+    }
+
+    /// Deluge's Label plugin takes `[a-z0-9_-.]` after lower-casing: a
+    /// label it refuses is refused at save, a capital letter or a dot is
+    /// fine.
+    #[tokio::test]
+    async fn upsert_refuses_a_deluge_label_deluge_cannot_hold() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let mut form = upsert_form(None, "Deluge");
+        form.kind = "deluge".to_string();
+        form.label = "My Anime".to_string();
+        let resp = settings_download_clients_upsert(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Form(form),
+        )
+        .await;
+        let location = extract_location(resp);
+        assert!(location.contains("err=Deluge%20label"), "{location}");
+        assert_eq!(list_all(&state.db).await.unwrap().len(), 0);
+
+        for (n, label) in ["Anime", "anime.hd"].into_iter().enumerate() {
+            let mut form = upsert_form(None, &format!("Deluge {n}"));
+            form.kind = "deluge".to_string();
+            form.label = label.to_string();
+            let resp = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let location = extract_location(resp);
+            assert!(!location.contains("err="), "{label}: {location}");
+            assert_eq!(list_all(&state.db).await.unwrap().len(), n + 1);
+        }
     }
 
     #[tokio::test]

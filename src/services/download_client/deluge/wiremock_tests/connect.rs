@@ -525,3 +525,18 @@ async fn a_daemon_that_restarts_as_it_is_listed_is_not_listed_unchecked() {
         "{err}"
     );
 }
+
+/// A label Deluge refuses (`My Anime`: a space) fails the connection, so
+/// Test says so, instead of connecting and leaving every download
+/// unlabeled and unseen.
+#[tokio::test]
+async fn a_label_deluge_refuses_fails_the_connection() {
+    let server = MockServer::start().await;
+    super::fixture::install_handshake(&server).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "My Anime");
+    let err = client.test().await.expect_err("an invalid label");
+    assert!(
+        err.starts_with("Deluge label 'my anime' is not valid"),
+        "{err}"
+    );
+}

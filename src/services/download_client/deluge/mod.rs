@@ -170,11 +170,7 @@ impl DelugeClient {
         Self {
             base_url: normalize_base_url(base_url),
             password: password.to_string(),
-            label: if label.is_empty() {
-                "ryokan".to_string()
-            } else {
-                label.to_string()
-            },
+            label: label_id(label),
             http,
             request_timeout: REQUEST_TIMEOUT,
             connected: Arc::new(AtomicBool::new(false)),
@@ -275,6 +271,11 @@ impl DelugeClient {
         // Another task may have connected while we waited for the lock.
         if self.connected.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        // A label Deluge refuses would leave every download unlabeled,
+        // so invisible to `list_scoped`: fail here, where Test shows it.
+        if let Some(e) = label_error(&self.label) {
+            return Err(e);
         }
 
         let ok: bool =
@@ -520,6 +521,34 @@ const DAEMON_NOT_CONNECTED: &str = "Deluge daemon not connected";
 
 /// Read by `download_client::still_starting`.
 pub(super) const DAEMON_STARTING: &str = "Deluge daemon still starting";
+
+/// The label as Deluge's Label plugin stores it: lower case
+/// (`label.add("Anime")` creates `anime`, and `label.set_torrent` and the
+/// list filter then know only `anime`), `ryokan` when blank.
+pub fn label_id(label: &str) -> String {
+    let label = label.trim();
+    if label.is_empty() {
+        "ryokan".to_string()
+    } else {
+        label.to_lowercase()
+    }
+}
+
+/// Why Deluge would refuse `label`, `None` when it takes it. The Label
+/// plugin checks for `[a-z0-9_-.]` after lower-casing; its own error text
+/// leaves out the dot.
+pub fn label_error(label: &str) -> Option<String> {
+    let id = label_id(label);
+    let valid = id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
+    (!valid).then(|| {
+        format!(
+            "Deluge label '{}' is not valid. Deluge labels can only use letters, digits, dots, - and _.",
+            label.trim()
+        )
+    })
+}
 
 fn is_disconnect_error(msg: &str) -> bool {
     // A web process that has had no daemon since it started has no
@@ -987,6 +1016,19 @@ mod tests {
         ));
         assert!(!is_duplicate_add_error("Tracker returned error 429"));
         assert!(!is_duplicate_add_error(""));
+    }
+
+    #[test]
+    fn a_label_is_what_deluge_stores() {
+        assert_eq!(label_id(""), "ryokan");
+        assert_eq!(label_id(" Anime "), "anime");
+        assert_eq!(label_id("anime-batch_2"), "anime-batch_2");
+        assert!(label_error("Anime").is_none());
+        assert!(label_error("anime.hd").is_none());
+        assert!(label_error("").is_none());
+        assert!(label_error("My Anime").is_some());
+        assert!(label_error("anime/tv").is_some());
+        assert!(label_error("アニメ").is_some());
     }
 
     #[test]
