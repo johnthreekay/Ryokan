@@ -9629,3 +9629,39 @@ async fn a_batch_whose_page_says_it_is_a_bluray_is_an_upgrade() {
     }
     unset_nyaa_base();
 }
+
+/// The files are episodes of a WEB release, and a batch that never says what
+/// it is reads as a BluRay by the show's age.
+#[tokio::test]
+async fn the_sweep_takes_no_bluray_by_guess_over_known_web_files() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = ssa_files_on_disk(9996).await;
+    for episode in [1, 2] {
+        sqlx::query(
+            "UPDATE episode_quality_tags SET release_title = ?, release_group = 'SubsPlease', \
+             classification_evidence = ? WHERE series_id = ? AND episode_number = ?",
+        )
+        .bind(format!("[SubsPlease] Jujutsu Kaisen - {episode:02} (1080p)"))
+        .bind(
+            r#"[{"source":"Web","confidence":0.95,"origin":"group","detail":"group table: SubsPlease"}]"#,
+        )
+        .bind(series_id)
+        .bind(episode)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+    for (rows, grabbed) in [
+        (vec![RIP_TIME_BATCH], vec![]),
+        (vec![RIP_TIME_BATCH, BD_BATCH], vec![BD_BATCH.1]),
+    ] {
+        let _nyaa = nyaa_listing_with_blank_pages(&state.db, &rows).await;
+        ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        let added: Vec<String> = client.add_calls().into_iter().map(|(_, h)| h).collect();
+        let expected: Vec<String> = grabbed.iter().map(|n| format!("{n:040x}")).collect();
+        assert_eq!(added, expected, "{rows:?}\n{}", dump_logs(&state.db).await);
+    }
+    unset_nyaa_base();
+}
