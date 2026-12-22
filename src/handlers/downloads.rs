@@ -192,8 +192,10 @@ pub(crate) struct QueueLoad {
     /// No client answered (or none is configured): `items` is empty
     /// because nothing could be read, not because nothing is queued.
     pub nothing_loaded: bool,
-    /// Which client's queue listed each item, by hash.
-    pub client_of: std::collections::HashMap<String, i64>,
+    /// The client whose queue listed each item, in `items`' order. Not
+    /// by hash: one torrent can sit in two clients, and each row's
+    /// actions go to its own.
+    pub client_of: Vec<i64>,
 }
 
 /// Every enabled client's queue. One failing client doesn't blank the
@@ -230,11 +232,10 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
             lead: "No download client is configured.".to_string(),
             pointer: "add",
             nothing_loaded: true,
-            client_of: Default::default(),
+            client_of: Vec::new(),
         };
     }
-    let mut torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
-    let mut client_of: std::collections::HashMap<String, i64> = Default::default();
+    let mut listed: Vec<(i64, crate::services::download_client::DownloadItem)> = Vec::new();
     // Clients that answered with an error (or could not be reached),
     // and clients that had not answered when `client_limit` ran out.
     let mut errors: Vec<(i64, String)> = Vec::new();
@@ -252,12 +253,7 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     lists.sort_by_key(|(id, _)| *id);
     for (id, list) in lists {
         match list {
-            Ok(Ok(mut items)) => {
-                for item in &items {
-                    client_of.entry(item.hash.clone()).or_insert(id);
-                }
-                torrents.append(&mut items);
-            }
+            Ok(Ok(items)) => listed.extend(items.into_iter().map(|item| (id, item))),
             Ok(Err(e)) => errors.push((id, e)),
             Err(_) => slow.push(id),
         }
@@ -271,7 +267,7 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
                 | DownloadItemState::CheckingDownload
         )
     };
-    torrents.sort_by(|a, b| {
+    listed.sort_by(|(_, a), (_, b)| {
         let a_down = if is_downloading(a.state_kind) { 0 } else { 1 };
         let b_down = if is_downloading(b.state_kind) { 0 } else { 1 };
         a_down.cmp(&b_down).then(
@@ -280,6 +276,7 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
                 .unwrap_or(std::cmp::Ordering::Equal),
         )
     });
+    let (client_of, torrents): (Vec<i64>, Vec<_>) = listed.into_iter().unzip();
     if errors.is_empty() && slow.is_empty() {
         return QueueLoad {
             items: torrents,
@@ -390,7 +387,8 @@ fn views_of(loaded: &QueueLoad) -> Vec<QueueTorrentView> {
     loaded
         .items
         .iter()
-        .map(|t| torrent_to_view(t, loaded.client_of.get(&t.hash).copied().unwrap_or(0)))
+        .zip(&loaded.client_of)
+        .map(|(t, client_id)| torrent_to_view(t, *client_id))
         .collect()
 }
 
@@ -1345,5 +1343,33 @@ mod tests {
             let view = torrent_to_view(&item, 0);
             assert_eq!(view.is_paused, expected_paused, "is_paused for {v:?}");
         }
+    }
+
+    /// The same torrent in two clients (`QueueClient` lists one hash
+    /// whatever its name). Each queue row names the client that listed
+    /// it, since that is where the page sends Pause, Resume and Remove
+    /// with "Also delete downloaded files".
+    #[tokio::test]
+    async fn one_hash_in_two_clients_each_row_names_its_own_client() {
+        let state = state_with_clients(&[
+            Some("[G] Show - 01 (in client one).mkv"),
+            Some("[G] Show - 01 (in client two).mkv"),
+        ])
+        .await;
+        let html = queue_page(&state).await;
+        let client_of_row = |name: &str| -> String {
+            let row = html
+                .split("<tr ")
+                .find(|row| row.contains(name))
+                .unwrap_or_else(|| panic!("no row for {name}: {html}"));
+            let at = row.find("data-client=\"").expect("the row names a client") + 13;
+            row[at..].split('"').next().unwrap().to_string()
+        };
+        assert_eq!(client_of_row("(in client one)"), "1");
+        assert_eq!(
+            client_of_row("(in client two)"),
+            "2",
+            "client two's row carries client one's id, so its Remove deletes client one's copy"
+        );
     }
 }
