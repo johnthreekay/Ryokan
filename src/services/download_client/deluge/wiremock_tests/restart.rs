@@ -63,15 +63,13 @@ impl FakeWeb {
                 ok(json!(["core.get_torrents_status"]))
             }
             "web.connect" => ok(Value::Null),
-            "web.get_plugins" => {
-                ok(json!({"enabled_plugins": ["Label"], "available_plugins": ["Label"]}))
-            }
             _ if !self.connected => {
                 self.unanswered += 1;
                 ok(Value::Null).set_delay(Duration::from_secs(60))
             }
             m if self.hung_method == Some(m) => ok(Value::Null).set_delay(Duration::from_secs(60)),
             "daemon.get_version" => ok(json!("2.2.0")),
+            "core.get_enabled_plugins" => ok(json!(["Label"])),
             "core.get_session_status" => ok(self.ticks.clone()),
             "core.get_torrents_status" => ok(json!({})),
             _ => ok(Value::Null),

@@ -4746,10 +4746,11 @@ async fn a_deluge_daemon_still_loading_its_torrents_ends_no_grab() {
                     }
                     ok(json!([]))
                 }
-                "web.get_plugins" => {
-                    ok(json!({"enabled_plugins": ["Label"], "available_plugins": ["Label"]}))
-                }
                 _ if !web.connected => ok(Value::Null).set_delay(Duration::from_secs(60)),
+                "core.get_enabled_plugins" => ok(json!(["Label"])),
+                "label.add" => ResponseTemplate::new(200).set_body_json(
+                    json!({"result": null, "error": {"message": "Label already exists"}, "id": 1}),
+                ),
                 "core.get_session_status" => {
                     let ticks = web.daemon_started.elapsed().as_millis() / 500;
                     ok(json!({"net.on_tick_counter": ticks as i64}))

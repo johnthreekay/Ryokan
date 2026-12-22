@@ -123,7 +123,7 @@ impl FakeWeb {
             // The web process's own copy, which a move to another daemon
             // leaves as it was.
             ("web.get_plugins", _) => Ok(json!({
-                "enabled_plugins": if self.label_on.is_empty() { vec![] } else { vec!["Label"] },
+                "enabled_plugins": self.label_on.first().map(|_| "Label").into_iter().collect::<Vec<_>>(),
                 "available_plugins": ["Label"],
             })),
             (_, None) => Err((
@@ -150,6 +150,7 @@ impl FakeWeb {
                 }
             }
             ("daemon.get_version", _) => Ok(json!("2.2.0")),
+            ("core.get_torrent_status" | "core.get_torrents_status", _) => Ok(json!({})),
             _ => Ok(Value::Null),
         };
         let (result, error) = match result {
@@ -234,15 +235,8 @@ async fn label_plugin_unavailable_returns_install_hint() {
         json!([["host-abc", "127.0.0.1", 58846, "localclient"]]),
     )
     .await;
-    install_rpc(
-        &server,
-        "web.get_plugins",
-        json!({
-            "enabled_plugins": [],
-            "available_plugins": [],
-        }),
-    )
-    .await;
+    install_rpc(&server, "core.get_enabled_plugins", json!([])).await;
+    install_rpc(&server, "core.enable_plugin", json!(false)).await;
     install_rpc(&server, "web.connect", json!(null)).await;
     let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
     let err = client.test().await.unwrap_err();
@@ -266,15 +260,7 @@ async fn label_add_swallows_already_exists_error() {
         json!([["host-abc", "127.0.0.1", 58846, "localclient"]]),
     )
     .await;
-    install_rpc(
-        &server,
-        "web.get_plugins",
-        json!({
-            "enabled_plugins": ["Label"],
-            "available_plugins": ["Label"],
-        }),
-    )
-    .await;
+    install_rpc(&server, "core.get_enabled_plugins", json!(["Label"])).await;
     install_rpc(&server, "web.connect", json!(null)).await;
     super::fixture::install_rpc_error(
         &server,
@@ -314,15 +300,7 @@ async fn connect_is_serialized_under_concurrent_callers() {
         json!([["host-abc", "127.0.0.1", 58846, "localclient"]]),
     )
     .await;
-    install_rpc(
-        &server,
-        "web.get_plugins",
-        json!({
-            "enabled_plugins": ["Label"],
-            "available_plugins": ["Label"],
-        }),
-    )
-    .await;
+    install_rpc(&server, "core.get_enabled_plugins", json!(["Label"])).await;
     install_rpc(&server, "web.connect", json!(null)).await;
     install_rpc(&server, "label.add", json!(null)).await;
     install_rpc(&server, "daemon.get_version", json!("2.2.0")).await;
@@ -361,12 +339,7 @@ async fn a_session_deluge_no_longer_knows_is_logged_in_again() {
         json!([["host-abc", "127.0.0.1", 58846, "localclient"]]),
     )
     .await;
-    install_rpc(
-        &server,
-        "web.get_plugins",
-        json!({"enabled_plugins": ["Label"], "available_plugins": ["Label"]}),
-    )
-    .await;
+    install_rpc(&server, "core.get_enabled_plugins", json!(["Label"])).await;
     install_rpc(&server, "web.connect", json!(null)).await;
     install_rpc(&server, "label.add", json!(null)).await;
     install_rpc(&server, "daemon.get_version", json!("2.2.0")).await;
@@ -416,4 +389,94 @@ async fn a_label_deluge_refuses_fails_the_connection() {
         err.starts_with("Deluge label 'my anime' is not valid"),
         "{err}"
     );
+}
+
+fn two_daemons(on: Option<&'static str>) -> FakeWeb {
+    let mut fake = FakeWeb::new(on);
+    fake.hosts = vec!["host-a", "host-b"];
+    fake.running = vec!["host-a", "host-b"];
+    fake.label_on = vec!["host-a", "host-b"];
+    fake
+}
+
+/// The user's web UI is on the second daemon of its list. Ryokan uses that
+/// one: connecting to the first would switch the browser, Sonarr and
+/// Ryokan's own downloads to another daemon.
+#[tokio::test]
+async fn the_daemon_the_web_ui_is_on_is_the_one_used() {
+    let (server, web) = serve(two_daemons(Some("host-b"))).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("test()");
+    let web = web.lock().unwrap();
+    assert_eq!(web.on, Some("host-b"));
+    assert_eq!(web.count("web.connect"), 0);
+}
+
+/// The default localhost entry stays first in the list of a web UI that
+/// runs a daemon elsewhere, and nothing listens there. A connect to it
+/// would drop the connection that works.
+#[tokio::test]
+async fn a_first_daemon_that_is_down_costs_the_web_ui_nothing() {
+    let mut fake = two_daemons(Some("host-b"));
+    fake.running = vec!["host-b"];
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("test()");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
+}
+
+/// The Label plugin is a daemon's own. The web process still names the
+/// first daemon's plugins after a move to the second, where it is off.
+#[tokio::test]
+async fn the_label_plugin_is_turned_on_at_the_daemon_in_use() {
+    let mut fake = two_daemons(Some("host-b"));
+    fake.label_on = vec!["host-a"];
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("test()");
+    let web = web.lock().unwrap();
+    assert!(web.label_on.contains(&"host-b"));
+    assert_eq!(web.count("web.connect"), 0);
+}
+
+/// A web UI that restarted has no daemon. The one Ryokan was using is
+/// connected again, not the first of the list.
+#[tokio::test]
+async fn a_web_ui_that_lost_its_daemon_gets_the_same_one_back() {
+    let (server, web) = serve(two_daemons(Some("host-b"))).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("the first connect");
+    web.lock().unwrap().on = None;
+    client.get_files("aa").await.expect("a call after it");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
+}
+
+/// With nothing used yet, the daemon the web UI is set to start with comes
+/// before the first of the list.
+#[tokio::test]
+async fn the_web_uis_own_default_daemon_comes_before_the_first() {
+    let mut fake = two_daemons(None);
+    fake.default_daemon = "host-b";
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("test()");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
+}
+
+/// The daemon to use is down and another one runs. Its list has none of
+/// Ryokan's downloads, so moving there would mark them all removed: an
+/// error leaves them waiting.
+#[tokio::test]
+async fn another_daemon_is_not_taken_for_one_that_is_down() {
+    let mut fake = two_daemons(None);
+    fake.running = vec!["host-b"];
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    let err = client.list_scoped().await.unwrap_err();
+    assert!(
+        err.starts_with("Deluge daemon not connected. The one at host-a.lan:58846"),
+        "{err}"
+    );
+    assert!(crate::services::upgrade::client_unreachable(&err));
+    assert_eq!(web.lock().unwrap().on, None);
 }

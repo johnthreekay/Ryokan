@@ -57,15 +57,7 @@ pub(super) async fn install_handshake(server: &MockServer) {
         json!([["host-abc", "127.0.0.1", 58846, "localclient"]]),
     )
     .await;
-    install_rpc(
-        server,
-        "web.get_plugins",
-        json!({
-            "enabled_plugins": ["Label"],
-            "available_plugins": ["Label"],
-        }),
-    )
-    .await;
+    install_rpc(server, "core.get_enabled_plugins", json!(["Label"])).await;
     install_rpc(server, "web.connect", json!(null)).await;
     install_rpc(server, "label.add", json!(null)).await;
     install_rpc(server, "daemon.get_version", json!("2.2.0")).await;

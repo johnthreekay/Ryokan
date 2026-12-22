@@ -30,6 +30,7 @@
 //!     deserializer here uses `#[serde(default)]`.
 
 use async_trait::async_trait;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,6 +58,10 @@ const RECHECK_WAIT: Duration = Duration::from_secs(1);
 const RECHECK_POLL: Duration = Duration::from_millis(50);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a daemon gets to say whether it is running. One that can't be
+/// reached at all takes the web process much longer to give up on.
+const HOST_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the web process gets to learn the daemon's methods after a
 /// connect or a plugin turned on.
@@ -90,6 +95,9 @@ pub struct DelugeClient {
     connected: Arc<AtomicBool>,
     /// When the daemon last answered a call.
     last_answer: std::sync::Mutex<Option<Instant>>,
+    /// The daemon last used, for a web UI that lists several and has lost
+    /// its connection.
+    last_host: std::sync::Mutex<Option<String>>,
     /// One handshake at a time, so a burst of first callers doesn't all
     /// log in and set up the Label plugin.
     connect_lock: Arc<Mutex<()>>,
@@ -181,6 +189,7 @@ impl DelugeClient {
             request_timeout: REQUEST_TIMEOUT,
             connected: Arc::new(AtomicBool::new(false)),
             last_answer: std::sync::Mutex::new(None),
+            last_host: std::sync::Mutex::new(None),
             connect_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -252,18 +261,90 @@ impl DelugeClient {
             .is_some_and(|at| at.elapsed() < CONNECTION_FRESH_FOR)
     }
 
-    /// The first daemon in the web process's Connection Manager.
-    async fn first_host(&self) -> Result<String, String> {
-        let hosts_raw = self.rpc("web.get_hosts", json!([])).await?;
-        let hosts: Vec<Value> = serde_json::from_value(hosts_raw)
+    /// The daemons in the web UI's Connection Manager.
+    async fn hosts(&self) -> Result<Vec<DelugeHost>, String> {
+        let raw: Vec<Value> = serde_json::from_value(self.rpc("web.get_hosts", json!([])).await?)
             .map_err(|e| format!("Deluge web.get_hosts parse failed: {e}"))?;
-        Ok(hosts
-            .first()
-            .and_then(|h| h.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .ok_or("Deluge web.get_hosts returned no hosts")?
-            .to_string())
+        // `[id, address, port, user]`
+        Ok(raw
+            .iter()
+            .filter_map(|h| {
+                Some(DelugeHost {
+                    id: h.get(0)?.as_str()?.to_string(),
+                    address: format!("{}:{}", h.get(1)?.as_str()?, h.get(2)?),
+                })
+            })
+            .collect())
+    }
+
+    /// The daemon the web UI is on, `None` when it can't be told.
+    async fn current_host(&self) -> Option<String> {
+        let hosts = self.hosts().await.ok()?;
+        if let [only] = hosts.as_slice() {
+            return Some(only.id.clone());
+        }
+        // All at once: the one it is on answers right away, one that can't
+        // be reached doesn't.
+        let mut checks: FuturesUnordered<_> = hosts
+            .into_iter()
+            .map(|host| async move {
+                let status = self
+                    .rpc_within(HOST_STATUS_TIMEOUT, "web.get_host_status", json!([host.id]))
+                    .await
+                    .ok()?;
+                (status.get(1)?.as_str()? == "Connected").then_some(host.id)
+            })
+            .collect();
+        while let Some(found) = checks.next().await {
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Connects a web UI that has no daemon to one.
+    ///
+    /// With several listed, the one Ryokan last used, else the one the web
+    /// UI is set to start with, else the first. When that one isn't
+    /// running, no other is taken in its place: the downloads would go to
+    /// a daemon nobody picked, and its list would read as every download
+    /// in flight removed.
+    async fn connect_web_ui(&self) -> Result<(), String> {
+        let hosts = self.hosts().await?;
+        let host = match hosts.as_slice() {
+            [] => return Err("Deluge web.get_hosts returned no hosts".into()),
+            [only] => only,
+            [first, ..] => {
+                let last = self.last_host.lock().unwrap().clone();
+                let default = self
+                    .rpc("web.get_config", json!([]))
+                    .await
+                    .ok()
+                    .and_then(|c| Some(c.get("default_daemon")?.as_str()?.to_string()));
+                [last, default]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|id| hosts.iter().find(|h| h.id == id))
+                    .unwrap_or(first)
+            }
+        };
+        self.rpc("web.connect", json!([host.id])).await?;
+        // A daemon that is down is no error to `web.connect`.
+        if self.web_connected().await == Ok(false) {
+            let several = if hosts.len() > 1 {
+                " Deluge's web UI lists more than one: connect it to the one Ryokan should use, \
+                 and remove those that aren't used."
+            } else {
+                ""
+            };
+            return Err(format!(
+                "{DAEMON_NOT_CONNECTED}. The one at {} isn't running, or its login in the \
+                 Connection Manager is wrong.{several}",
+                host.address
+            ));
+        }
+        Ok(())
     }
 
     /// Handshake: `auth.login`, `web.connect` when the web process has no
@@ -288,16 +369,13 @@ impl DelugeClient {
             return Err("Deluge auth failed: invalid password".into());
         }
 
-        // Every login gets the connection the web process already has.
+        // Every login gets the connection the web process already has, and
+        // whoever uses that web UI is on the same daemon.
         if self.web_connected().await != Ok(true) {
-            let host_id = self.first_host().await?;
-            self.rpc("web.connect", json!([host_id])).await?;
-            // A daemon that is down is not an error to `web.connect`.
-            if self.web_connected().await == Ok(false) {
-                return Err(format!(
-                    "{DAEMON_NOT_CONNECTED}. The web UI can't reach it, so check that deluged is running."
-                ));
-            }
+            self.connect_web_ui().await?;
+        }
+        if let Some(host) = self.current_host().await {
+            *self.last_host.lock().unwrap() = Some(host);
         }
 
         // `list_scoped`'s label filter and the add's labeling need it.
@@ -326,36 +404,36 @@ impl DelugeClient {
                 answer => return answer,
             }
         }
-        // It has missed the list. A connect makes it ask again.
-        let host_id = self.first_host().await?;
-        self.rpc("web.connect", json!([host_id])).await?;
+        // It has missed the list. A connect makes it ask again, to the
+        // daemon it is on.
+        let host = self
+            .current_host()
+            .await
+            .ok_or("Deluge's web UI doesn't say which daemon it is on")?;
+        self.rpc("web.connect", json!([host])).await?;
         self.rpc(method, params).await
     }
 
-    /// Turns the Label plugin on when it is available but off.
+    /// Turns the daemon's Label plugin on when it is off.
     async fn ensure_label_plugin(&self) -> Result<(), String> {
-        #[derive(Deserialize)]
-        struct Plugins {
-            enabled_plugins: Vec<String>,
-            available_plugins: Vec<String>,
-        }
-        let plugins: Plugins =
-            serde_json::from_value(self.rpc("web.get_plugins", json!([])).await?)
-                .map_err(|e| format!("Deluge web.get_plugins parse failed: {e}"))?;
-
-        if plugins.enabled_plugins.iter().any(|p| p == "Label") {
+        // Not `web.get_plugins`: that is the web process's own copy, which
+        // still names the last daemon's plugins after a move to another.
+        let enabled: Vec<String> = serde_json::from_value(
+            self.rpc_once_known("core.get_enabled_plugins", json!([]))
+                .await?,
+        )
+        .map_err(|e| format!("Deluge core.get_enabled_plugins parse failed: {e}"))?;
+        if enabled.iter().any(|p| p == "Label") {
             return Ok(());
         }
-        if !plugins.available_plugins.iter().any(|p| p == "Label") {
+        // Answers false for a plugin it doesn't have or can't load.
+        if self.rpc("core.enable_plugin", json!(["Label"])).await? == json!(false) {
             return Err(
-                "Deluge Label plugin is not installed. Install the Label plugin in \
-                 Deluge (bundled; just needs enabling) and retry the connection test."
+                "Deluge could not turn on its Label plugin. If Label is missing in Deluge under \
+                 Preferences > Plugins, install it there, then test the connection again."
                     .into(),
             );
         }
-
-        self.rpc_once_known("core.enable_plugin", json!(["Label"]))
-            .await?;
         Ok(())
     }
 
@@ -535,6 +613,12 @@ impl DelugeClient {
 /// What [`DelugeClient::rpc`] puts before a transport error.
 const REQUEST_FAILED: &str = "Deluge request failed";
 
+/// A daemon in the web UI's Connection Manager.
+struct DelugeHost {
+    id: String,
+    address: String,
+}
+
 /// Read by `upgrade::client_unreachable`: no search can grab anything.
 const DAEMON_NOT_CONNECTED: &str = "Deluge daemon not connected";
 
@@ -571,11 +655,13 @@ pub fn label_error(label: &str) -> Option<String> {
 
 fn is_disconnect_error(msg: &str) -> bool {
     // A web process that has had no daemon since it started has no
-    // `core.*` methods, so a call answers "Unknown method". A session it
-    // no longer knows (`session_timeout`, an hour with no call by
-    // default) answers "Not authenticated" while the daemon connection,
+    // `core.*` methods, so a call answers "Unknown method". One whose last
+    // connect failed has the methods and no daemon to send them to. A
+    // session it no longer knows (`session_timeout`, an hour with no call
+    // by default) answers "Not authenticated" while the daemon connection,
     // which is the web process's own, is still up.
     msg.contains("Unknown method")
+        || msg.contains("has no attribute 'send_request'")
         || msg.contains("Not connected to a daemon")
         || msg.contains("Not authenticated")
 }
