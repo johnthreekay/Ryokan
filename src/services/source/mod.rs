@@ -2097,4 +2097,76 @@ mod tests {
         evidence.extend(measured);
         assert_eq!(aggregate(&evidence).source, Source::Web);
     }
+
+    /// Raw groups are not all BD encoders: most capture TV or a stream, and
+    /// what their titles say comes first.
+    #[rstest]
+    #[case(
+        "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv",
+        Source::Web,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[New-raws] Yu-Gi-Oh! Duel Monsters GX (Digital Remaster) - 50 [1080p] [WEB-DL].mkv",
+        Source::Web,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[NC-Raws] D4DJ All Mix / D4DJ All Mix - 04 (Baha 1920x1080 AVC AAC MP4)",
+        Source::Web,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[Pandoratv-raws] Doraemon[ドラえもん] (2005) 2022.03.12 - (697) (EX-BS 1280x720).mp4",
+        Source::Hdtv,
+        Resolution::R720p
+    )]
+    #[case(
+        "[Raws-Maji] Love Live! Superstar!! / ラブライブ！スーパースター!! - 04 [TVRip 1920x1080 HEVC AAC]",
+        Source::Tv,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[Ohys-Raws] [Exiled-Destiny] Yoake Mae yori Ruriiro na (DVD 1024x576 x264 AAC)",
+        Source::Dvd,
+        Resolution::R576p
+    )]
+    #[case(
+        "[LowPower-Raws] MIX MEISEI STORY 2ND SEASON ~二度目の夏、空の向こうへ~ (BD 1080P x265 Ma10p FLAC)",
+        Source::BluRay,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[neko-raws] Sword Art Online Alicization [BD][1080p][FLAC]",
+        Source::BluRay,
+        Resolution::R1080p
+    )]
+    #[tokio::test]
+    async fn raw_groups_are_placed_by_what_they_release(
+        #[case] title: &str,
+        #[case] source: Source,
+        #[case] resolution: Resolution,
+    ) {
+        let db = migrated_db().await;
+        let result = classify_release(&db, title, None, None, None).await;
+        assert_eq!(
+            (result.source, result.resolution),
+            (source, resolution),
+            "{result:?}"
+        );
+        assert!(!result.needs_review, "{result:?}");
+    }
+
+    /// A TV capture with no source word is never called BD, whatever group
+    /// made it.
+    #[rstest]
+    #[case("[Ohys-Raws] Boku no Tsuma wa Kanjou ga Nai - 06 (AT-X 1280x720 x264 AAC).mp4")]
+    #[case("[Koi-Raws] Beheneko - 05 「エルフ娘とドラゴン娘」 (MX 1920x1080 x264 AAC).mp4")]
+    #[case("[Fumi-Raws] One Piece - 1094 (UHB 1920x1080 x264 AAC).mkv")]
+    #[tokio::test]
+    async fn a_tv_capture_from_a_raw_group_is_not_bd(#[case] title: &str) {
+        let db = migrated_db().await;
+        let result = classify_release(&db, title, None, None, None).await;
+        assert!(!passes_bd_only_filter(&result), "{result:?}");
+    }
 }

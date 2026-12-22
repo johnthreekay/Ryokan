@@ -28,7 +28,9 @@ Once a filename keyword names a source (`source::states_source`), `aggregate` dr
 
 Seeded at startup from a built-in table; seeded rows are re-upserted on every boot but **user-added or user-edited rows are preserved**. The Settings → Release Groups tab also surfaces a "Suggested Mappings" panel derived from repeat manual overrides (N episodes from the same group pinned to the same source), which the user can promote into the identity map.
 
-When editing seeding logic: do not overwrite user edits. When touching the suggestion query: it reads from `episode_quality_tags` rows with `manual_override = 1`.
+A group is seeded only for a source its titles leave out: a group that ships more than one and says when it is a BD (NH, Raws-Maji, Ohys-Raws) has no row. "Raws" in the name is no sign of BD: Lilith-Raws and NC-Raws are web, Pandoratv-Raws is TV.
+
+When editing seeding logic: do not overwrite user edits. A seed that is removed or changed leaves the verdicts it decided on the tag rows; `reset_overruled_group_verdicts` is the one-shot that sent those back to the classify sweep. When touching the suggestion query: it reads from `episode_quality_tags` rows with `manual_override = 1`.
 
 The `group_source_map` table owns its own `CREATE TABLE` next to its model module (not in `migrations.rs`) and uses a one-shot `schema_migrations` ledger entry for any data rewrite — see `models/group_source_map.rs`.
 

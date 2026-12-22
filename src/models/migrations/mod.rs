@@ -1447,6 +1447,7 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
 
     // Must run after the episode_quality_tags columns above exist.
     group_source_map::reconcile_episode_seed_drift(db).await?;
+    group_source_map::reset_overruled_group_verdicts(db).await?;
 
     // Floor for a candidate's summed Custom Format score. i32::MIN means no
     // floor.
