@@ -278,9 +278,48 @@ impl AppState {
         }
     }
 
-    /// [`Self::client_for_release_with_id`] for a release a person picked,
-    /// with the Nyaa card's pin read here.
-    pub async fn client_for_pick(&self, indexer_id: Option<i64>) -> ClientRoute {
+    /// The client that is already downloading `info_hash`, by its pending
+    /// grab. A second grab of a release joins that download, so it has to be
+    /// asked there: the same release found through another source can be
+    /// routed to another client, which would download it again with no row
+    /// of its own.
+    ///
+    /// `None` when nothing is downloading it, or when the grab names no
+    /// client that still exists: it is then routed like a new one.
+    pub(crate) async fn client_downloading(&self, info_hash: &str) -> Option<ClientRoute> {
+        let grab = models::grabbed_torrents::get_pending_by_hash(&self.db, info_hash)
+            .await
+            .ok()
+            .flatten()?;
+        let id = grab.download_client_id?;
+        if let Some(client) = self.client_by_id(id).await {
+            return Some(Ok((client, id)));
+        }
+        let name = self.client_name(id).await?;
+        Some(Err(format!(
+            "Download client turned off: this release is already downloading in {name}. Turn it \
+             on, or cancel that download and grab the release again."
+        )))
+    }
+
+    /// The client for a grab of `info_hash`: the one that is downloading it
+    /// already ([`Self::client_downloading`]), else its source's
+    /// ([`Self::client_for_release_with_id`]).
+    pub async fn client_for_grab(
+        &self,
+        info_hash: &str,
+        indexer_id: Option<i64>,
+        nyaa_pin: Option<i64>,
+    ) -> ClientRoute {
+        match self.client_downloading(info_hash).await {
+            Some(route) => route,
+            None => self.client_for_release_with_id(indexer_id, nyaa_pin).await,
+        }
+    }
+
+    /// [`Self::client_for_grab`] for a release a person picked, with the
+    /// Nyaa card's pin read here.
+    pub async fn client_for_pick(&self, info_hash: &str, indexer_id: Option<i64>) -> ClientRoute {
         let nyaa_pin = match indexer_id {
             Some(_) => None,
             None => models::config::get_config(&self.db)
@@ -289,7 +328,7 @@ impl AppState {
                 .flatten()
                 .and_then(|cfg| cfg.nyaa_download_client_id),
         };
-        self.client_for_release_with_id(indexer_id, nyaa_pin).await
+        self.client_for_grab(info_hash, indexer_id, nyaa_pin).await
     }
 
     /// The torrent default, for paths with no indexer or Nyaa pin.
@@ -639,6 +678,48 @@ mod resolve_grab_client_tests {
             .await
             .unwrap();
         assert_eq!(id, 2);
+    }
+
+    /// The release is downloading in client 2 already, so a second grab of
+    /// it is asked for there, whatever its own source's client is.
+    #[tokio::test]
+    async fn a_release_that_is_downloading_goes_to_the_client_that_has_it() {
+        let state = state_with_clients_turned_off().await;
+        let series = test_support::seed_series(&state.db, 1, "Show").await;
+        let grab =
+            test_support::seed_grabbed_torrent(&state.db, series, HASH, "Show - 01", &[1]).await;
+        let stamp = async |id: Option<i64>| {
+            models::grabbed_torrents::set_download_client(&state.db, grab, id)
+                .await
+                .unwrap();
+        };
+
+        stamp(Some(2)).await;
+        let (_, id) = state.client_for_pick(HASH, None).await.unwrap();
+        assert_eq!(id, 2);
+
+        stamp(Some(3)).await;
+        let why = state.client_for_pick(HASH, None).await.err().unwrap();
+        assert!(
+            why.starts_with(
+                "Download client turned off: this release is already downloading in Seedbox."
+            ),
+            "{why}"
+        );
+
+        // Nothing says where it is, or its client is gone: a new grab.
+        for id in [None, Some(999)] {
+            stamp(id).await;
+            let (_, id) = state.client_for_pick(HASH, None).await.unwrap();
+            assert_eq!(id, 1);
+        }
+        // Over: a new grab too.
+        stamp(Some(2)).await;
+        models::grabbed_torrents::mark_removed(&state.db, grab)
+            .await
+            .unwrap();
+        let (_, id) = state.client_for_pick(HASH, None).await.unwrap();
+        assert_eq!(id, 1);
     }
 
     /// A stamp naming a deleted client falls back to the hash heuristic.

@@ -20,12 +20,12 @@
 
 Resolution helpers on `AppState`:
 
-- `client_for_indexer(indexer_id)` — indexer's `download_client_id` pin → per-protocol default → None.
-- `client_for_nyaa(nyaa_pin)` — `config.nyaa_download_client_id` → torrent default. **Always falls back to torrent** (Nyaa items are magnets / .torrent URLs).
-- `client_for_release_with_id(indexer_id, nyaa_pin)` — the one a search result goes through: its indexer's client, or the Nyaa card's for a result with no indexer row. The automatic paths (series search, upgrade sweep, batch auto-grab) passed `None` to the indexer resolver for a Nyaa result, which reads no pin, so they sent it to the torrent default whatever the card said.
+- `client_for_source(source, pin, protocol)`: every new grab's rule: the pin → per-protocol default. A `ClientRoute`: the client with its id, or the reason there is none. **A pin that can't be followed is an error, never the default**: a client that is turned off (not in the pool, row still there) or of the other protocol. Only a deleted client's pin falls through. `client_for_indexer_with_id`, `client_for_nyaa_with_id` (torrent, always) and `client_for_release_with_id` (its indexer's client, or the Nyaa card's for a result with no indexer row) wrap it.
+- `client_for_grab(info_hash, indexer_id, nyaa_pin)`, and `client_for_pick` for a person's pick: what a grab path calls: **the client already downloading the release** (`client_downloading`, by its pending grab), else the source's. A second grab joins the first one's row, so sent anywhere else it would download twice with one row. That client turned off is an error too.
 - `default_download_client()` — returns the **torrent** default. Every internal default-only call site is torrent-flavored; usenet routing always goes through an indexer pin or its protocol default.
-- `client_by_id(id)` — direct lookup; returns None if the row was deleted from the pool mid-request.
-- `resolve_grab_client(download_client_id, hash)` — used by post-processing's per-grab routing. Three-layer fallback: stamped id → SAB hash-shape heuristic (`hash.starts_with("SABnzbd_nzo_")` routes to ANY usenet client in the pool) → torrent default. **The hash-shape heuristic is load-bearing** for grabs predating the `download_client_id` stamp migration: without it, a NULL-stamped SAB nzo_id falls through to qBit's `delete` endpoint, qBit silently 200s on unknown hashes, and the symptom is "delete-from-disk leaves the SAB job alive forever."
+- `client_by_id(id)`: direct lookup; None for a client that was deleted or is turned off. `client_name(id)` tells the two apart (None once deleted).
+- `resolve_grab_client(download_client_id, hash)`: an existing grab's client: stamped id → a usenet client for a usenet job's id (`protocol_of_id`: `SABnzbd_nzo_...` or a UUID) → torrent default. **None for a stamp whose client is only turned off** (`why_no_grab_client` has the text): the default would be asked to delete a hash it never had, and qBit answers 200. The id check is for grabs with no stamp: without it a SAB id reaches qBit's `delete` the same way and the job stays.
+- `DownloadClientPool::could_hold(id)`: the clients an unstamped download can be in, by its id's protocol. Only when every one of them has answered is it gone (the import pass, the pass with post-processing off and the series page's poll), and for an hour after its client's entry was deleted not even then: the user may be adding it again (`may_get_its_client_back`).
 
 `grabbed_torrents.download_client_id` is stamped at grab time so post-processing routes back through the same client even after defaults change. Don't introduce a "current active client" abstraction — the single-slot pre-pool shape is gone deliberately.
 
@@ -193,19 +193,12 @@ CI never runs these — they're for hand-validation when touching a client impl.
 
 The same ground as "Multi-client routing pool" above, as the root notes had it, with the fallbacks spelled out.
 
-`AppState::client_for_indexer_with_id` resolves:
+`AppState::client_for_source` resolves, for an indexer, the Nyaa card or a direct feed:
 
-1. **Indexer's `download_client_id` pin** if set and present in the pool.
-2. **Per-protocol default** — torznab indexer with no pin → `default_torrent_id`; newznab → `default_usenet_id`. Unknown indexer kind / not in cache snapshot → torrent default.
-3. None — caller surfaces "no download client configured."
-
-`client_for_nyaa` reads `config.nyaa_download_client_id` then **always falls back to torrent default** (Nyaa items are magnets / .torrent URLs; usenet fallback would just trip the protocol guard at add-time).
+1. **The source's pin**, if its client is in the pool and takes the source's protocol. Turned off, or of the other protocol: an `Err`, logged once in six hours. The client form also refuses a Type change that would strand a pin (`pins_it_would_strand`), and `download_clients::update` clears the grab stamps of a client that changed protocol.
+2. **Per-protocol default**: torznab and Nyaa → `default_torrent_id`; newznab → `default_usenet_id`. Unknown indexer kind / not in cache snapshot → torrent default.
+3. `Err(NO_DOWNLOAD_CLIENT)`, "Download client not configured".
 
 `default_download_client` returns the **torrent** default — every internal default-only call site is torrent-flavored (manual grabs, library re-grab, RSS's "is anything configured" gate). Usenet routing always goes through an indexer pin or its protocol default. **A search's "is anything configured" check is `upgrade::grab_routes(state, &cfg)`**, the clients a grab could go to (the Nyaa card's while Nyaa is searched, and each indexer's): asking for the torrent default refused every auto-search and upgrade pass of a setup with SABnzbd alone. A found release with no client to go to (a Nyaa torrent in that setup) is passed over for the next one.
-
-**`resolve_grab_client(download_client_id, hash)`** — used by post-processing's per-grab routing. Three-layer fallback:
-1. The stamped client id, if it still exists in the pool.
-2. **Hash-shape heuristic** — `hash.starts_with("SABnzbd_nzo_")` routes to ANY usenet client in the pool. Old grabs predating the `download_client_id` stamp migration have NULL stamps; without this branch, a SAB nzo_id sent to qBit's `delete` endpoint silently 200s (qBit ignores unknown hashes), and the user's symptom is "delete-from-disk leaves the SAB job alive forever."
-3. The torrent default (legacy fall-through; correct for BT v1 infohashes).
 
 `grabbed_torrents.download_client_id` is stamped at grab time so post-processing routes back through the same client even if defaults change.

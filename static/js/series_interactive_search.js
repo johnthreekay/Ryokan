@@ -177,7 +177,9 @@ function grabInteractiveResult(epNum, btn) {
         window.ryokanToast({
             kind: 'success',
             category: 'grab',
-            title: `Episode ${epNum} queued`,
+            title: data.already_in
+                ? `Episode ${epNum}: already downloading in ${data.already_in}`
+                : `Episode ${epNum} queued`,
             body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
         // Rows and dialog are this series' only while its page shows.
@@ -278,12 +280,16 @@ function grabInteractiveBatchResult(btn) {
         if (!r.ok) {
             throw new Error(text && text.trim().length > 0 ? text : 'Grab failed');
         }
+        let data = {};
+        try { data = JSON.parse(text); } catch (_) {}
         btn.textContent = 'Sent';
         btn.classList.add('btn-success');
         window.ryokanToast({
             kind: 'success',
             category: 'grab',
-            title: 'Batch queued',
+            title: data.already_in
+                ? `Batch already downloading in ${data.already_in}`
+                : 'Batch queued',
             body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
         if (seriesPage() !== page) return;

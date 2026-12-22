@@ -1896,6 +1896,105 @@ mod handler_endpoints {
         }
     }
 
+    /// A release that is downloading is picked again, from a source that
+    /// routes elsewhere. The grab joins the download in the client that has
+    /// it. Sent to its source's own client, the release would download
+    /// there a second time with no row, never imported or removed.
+    #[tokio::test]
+    async fn a_second_grab_of_a_downloading_release_is_sent_to_the_client_that_has_it() {
+        use crate::test_support::{
+            build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+        };
+        use axum::extract::{Json, Path, State};
+
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 808, "Grab Show").await;
+        let detail = empty_anime_detail(808, "Grab Show");
+        crate::models::metadata_cache::upsert(&db, series_id, 808, None, &detail)
+            .await
+            .unwrap();
+        for (id, name) in [(1, "Main"), (2, "Seedbox")] {
+            sqlx::query(
+                "INSERT INTO download_clients (id, name, kind, url) \
+                 VALUES (?, ?, 'qbittorrent', 'http://client')",
+            )
+            .bind(id)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let state = build_test_app_state(db.clone(), None);
+        let main = Arc::new(GrabRecordingClient::new());
+        let seedbox = Arc::new(GrabRecordingClient::new());
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let install = async |with_seedbox: bool| {
+            let mut pool = crate::DownloadClientPool {
+                clients: [(1, main.clone() as _)].into(),
+                default_torrent_id: Some(1),
+                default_usenet_id: None,
+            };
+            if with_seedbox {
+                pool.clients.insert(2, seedbox.clone() as _);
+            }
+            *state.download_clients.write().await = Arc::new(pool);
+        };
+        let title = "[Group] Grab Show - 03-04 (1080p) [WEB].mkv";
+        let grab = seed_grabbed_torrent(&db, series_id, hash, title, &[3]).await;
+        crate::models::grabbed_torrents::set_download_client(&db, grab, Some(2))
+            .await
+            .unwrap();
+        let body = serde_json::json!({
+            "url": format!("magnet:?xt=urn:btih:{hash}"),
+            "title": title,
+            "info_hash": hash,
+        });
+
+        // From Nyaa this time, whose client is the default.
+        install(true).await;
+        let single = super::super::grab::grab_interactive_result(
+            State(state.clone()),
+            Path((808, 4)),
+            Json(body.clone()),
+        )
+        .await
+        .expect("joins the download");
+        let batch = super::super::grab::grab_batch_result(
+            State(state.clone()),
+            Path(808),
+            Json(body.clone()),
+        )
+        .await
+        .expect("joins the download");
+        assert_eq!(single.0["already_in"], "Seedbox");
+        assert_eq!(batch.0["already_in"], "Seedbox");
+        assert!(main.add_calls().is_empty(), "{:?}", main.add_calls());
+        let rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT id, download_client_id FROM grabbed_torrents")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(grab, 2)]);
+
+        // Turned off, that client still has the download.
+        sqlx::query("UPDATE download_clients SET enabled = 0 WHERE id = 2")
+            .execute(&db)
+            .await
+            .unwrap();
+        install(false).await;
+        let (status, why) = super::super::grab::grab_interactive_result(
+            State(state.clone()),
+            Path((808, 4)),
+            Json(body),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(why.contains("already downloading in Seedbox"), "{why}");
+        assert!(main.add_calls().is_empty(), "{:?}", main.add_calls());
+    }
+
     /// A page open on a removed series sends its library id, which must
     /// not be read as an AniList id (removed series 21 would search One
     /// Piece).

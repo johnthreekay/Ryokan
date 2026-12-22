@@ -129,7 +129,7 @@ With more than one client, Ryokan chooses in this order:
 2. For Nyaa, the client set on the Nyaa card.
 3. The default client for the type of download: the torrent default for torznab indexers and Nyaa, the Usenet default for newznab indexers.
 
-The download keeps the client it was sent to, so changing a default later doesn't affect downloads already running.
+The download keeps the client it was sent to, so changing a default later doesn't affect downloads already running. If you grab a release again while it's downloading, Ryokan adds to that download, even when the new grab comes from an indexer with another client. To move a release to another client, cancel the download first.
 
 If the client set on an indexer, a feed or the Nyaa card is turned off, Ryokan grabs nothing from that source until you turn the client back on or choose another one. It doesn't use the default client instead. Settings → Indexers marks such a client **(turned off)**, and System → Logs says which source is waiting.
 

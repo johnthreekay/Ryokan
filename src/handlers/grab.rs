@@ -561,7 +561,7 @@ async fn add_for_preview(
     // The client is fixed here and stamped on the row: confirm and
     // cancel must reach the client holding the paused torrent.
     let (client, dispatch_client_id) = state
-        .client_for_pick(form.indexer_id)
+        .client_for_pick(&info_hash, form.indexer_id)
         .await
         .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
     let client_kind = client.sonarr_impl_name().to_string();

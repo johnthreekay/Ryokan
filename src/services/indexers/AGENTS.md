@@ -56,4 +56,4 @@ The Nyaa-description-body signal is unavailable here; classification degrades to
 
 ## Per-indexer download client pin
 
-Each indexer row carries an optional `download_client_id`. Resolution chain at grab time (`AppState::client_for_indexer_with_id`): pin → per-protocol default (torznab → torrent default; newznab → usenet default) → torrent fallback. Deep dive in root AGENTS.md under "Download-client routing."
+Each indexer row carries an optional `download_client_id`. Resolution chain at grab time (`AppState::client_for_indexer_with_id`): pin → per-protocol default (torznab → torrent default; newznab → usenet default). A pin whose client is turned off, or takes the other protocol, is an error and not the default. Deep dive: `src/services/download_client/AGENTS.md`.

@@ -407,12 +407,17 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
             // Errors are plain text: read text to keep the message.
             var text = await r.text();
             if (!r.ok) throw new Error(text && text.trim().length > 0 ? text : 'Grab failed');
+            var data = {};
+            try { data = JSON.parse(text); } catch (_) {}
             btn.textContent = 'Sent';
             btn.classList.add('btn-success');
             window.ryokanToast({
                 kind: 'success',
                 category: 'grab',
-                title: epNum === null ? 'Batch queued' : 'Episode ' + epNum + ' queued',
+                title: data.already_in
+                    ? (epNum === null ? 'Batch' : 'Episode ' + epNum + ':')
+                        + ' already downloading in ' + data.already_in
+                    : epNum === null ? 'Batch queued' : 'Episode ' + epNum + ' queued',
                 body: result.title + (result.group ? ' (' + result.group + ')' : ''),
             });
             setTimeout(function () {

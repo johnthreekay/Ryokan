@@ -730,11 +730,16 @@ async fn run_auto_search_targets_with_upgrades(
                 passed_over.get_or_insert_with(|| answer.clone());
                 continue;
             }
-            // Per-release routing: the indexer's client pin, or the Nyaa
-            // card's client. A release with no client to go to is passed
-            // over. The id is stamped on the grab row for later deletes.
+            // Per-release routing: the client downloading it already, else
+            // the indexer's client pin, or the Nyaa card's client. A release
+            // with no client to go to is passed over. The id is stamped on
+            // the grab row for later deletes.
             let route = state
-                .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
+                .client_for_grab(
+                    &result.info_hash,
+                    result.indexer_id,
+                    cfg.nyaa_download_client_id,
+                )
                 .await;
             let (qbit, dispatch_client_id) = match route {
                 Ok(route) => route,

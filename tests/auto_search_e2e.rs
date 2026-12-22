@@ -1501,7 +1501,7 @@ async fn seed_series_with_cache(state: &AppState, anilist_id: i64, title: &str) 
 #[tokio::test]
 async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
     // Full happy path: the handler picks the only candidate, dispatches it to
-    // the torrent default (via `client_for_nyaa`), writes the grab row and the
+    // the torrent default (via `client_for_grab`), writes the grab row and the
     // quality tag, and reports one grab.
     let _gate = ENV_LOCK.lock().await;
 

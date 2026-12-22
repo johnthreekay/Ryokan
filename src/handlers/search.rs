@@ -910,10 +910,10 @@ async fn send_release(
     } else {
         crate::services::nyaa::extract_hash(&form.url)
     };
-    // The indexer's pin, else (no `indexer_id` means Nyaa) the Nyaa pin,
-    // else the default.
+    // The client downloading it already, else the indexer's pin, else (no
+    // `indexer_id` means Nyaa) the Nyaa pin, else the default.
     let (client, dispatch_client_id) = state
-        .client_for_pick(form.indexer_id)
+        .client_for_pick(&info_hash, form.indexer_id)
         .await
         .map_err(|why| (axum::http::StatusCode::BAD_REQUEST, why))?;
     // Not `AheadGrab`, deliberately: the series is only resolved below,

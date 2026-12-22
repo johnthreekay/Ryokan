@@ -150,7 +150,7 @@ async fn resolve_dispatch_for_item_finds_the_default_client() {
         source: RssSource::Nyaa,
     };
     let pins: HashMap<i64, Option<i64>> = HashMap::new();
-    let result = resolve_dispatch_for_item(&state, &cfg, &item, &pins).await;
+    let result = resolve_dispatch_for_item(&state, &cfg, &item, "", &pins).await;
     assert!(
         result.is_ok(),
         "Nyaa item with default torrent client must resolve"

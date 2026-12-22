@@ -138,7 +138,7 @@ async fn send_batch(
     }
 
     let (qbit, dispatch_client_id) = state
-        .client_for_pick(indexer_id)
+        .client_for_pick(&info_hash, indexer_id)
         .await
         .map_err(|why| (axum::http::StatusCode::BAD_REQUEST, why))?;
 
@@ -199,6 +199,8 @@ async fn send_batch(
         }
     };
     let effective_hash = added.hash.clone();
+    // The client the release was downloading in already, for the toast.
+    let mut already_in: Option<String> = None;
 
     // Classified as a batch: the finished-series BluRay rule reads it.
     let classification = crate::services::source::classify_release(
@@ -253,8 +255,8 @@ async fn send_batch(
         // No row of its own: the release is already downloading. For
         // this series its grab takes these episodes on; for another
         // series nothing stands behind an OK, and none is given.
-        if grab_id.is_none()
-            && crate::models::grabbed_torrents::join_pending_grab(
+        if grab_id.is_none() {
+            if crate::models::grabbed_torrents::join_pending_grab(
                 &state.db,
                 &effective_hash,
                 sid,
@@ -263,11 +265,13 @@ async fn send_batch(
             )
             .await
             .is_none()
-        {
-            return Err((
-                axum::http::StatusCode::CONFLICT,
-                "This release is already downloading for another series.".to_string(),
-            ));
+            {
+                return Err((
+                    axum::http::StatusCode::CONFLICT,
+                    "This release is already downloading for another series.".to_string(),
+                ));
+            }
+            already_in = state.client_name(dispatch_client_id).await;
         }
         // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
         if let Some(gid) = grab_id {
@@ -362,6 +366,7 @@ async fn send_batch(
         "title": title,
         "tier": classification.label(),
         "selective_files": added.kept(),
+        "already_in": already_in,
     })))
 }
 
@@ -429,7 +434,7 @@ async fn send_episode(
     }
 
     let (qbit, dispatch_client_id) = state
-        .client_for_pick(indexer_id)
+        .client_for_pick(&info_hash, indexer_id)
         .await
         .map_err(|why| (axum::http::StatusCode::BAD_REQUEST, why))?;
 
@@ -486,6 +491,8 @@ async fn send_episode(
         }
     };
     let effective_hash = added.hash.clone();
+    // The client the release was downloading in already, for the toast.
+    let mut already_in: Option<String> = None;
 
     // No Nyaa view URL comes with the request, so the description layer
     // is skipped; the series layer runs for a library series.
@@ -538,8 +545,8 @@ async fn send_episode(
             .recorded(&state.db, &qbit, grab_id, &title, &detail)
             .await;
         // As in `grab_batch_result`: an OK has a grab behind it.
-        if grab_id.is_none()
-            && crate::models::grabbed_torrents::join_pending_grab(
+        if grab_id.is_none() {
+            if crate::models::grabbed_torrents::join_pending_grab(
                 &state.db,
                 &effective_hash,
                 sid,
@@ -548,11 +555,13 @@ async fn send_episode(
             )
             .await
             .is_none()
-        {
-            return Err((
-                axum::http::StatusCode::CONFLICT,
-                "This release is already downloading for another series.".to_string(),
-            ));
+            {
+                return Err((
+                    axum::http::StatusCode::CONFLICT,
+                    "This release is already downloading for another series.".to_string(),
+                ));
+            }
+            already_in = state.client_name(dispatch_client_id).await;
         }
         // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
         if let Some(gid) = grab_id {
@@ -611,5 +620,6 @@ async fn send_episode(
     Ok(Json(serde_json::json!({
         "ok": true,
         "selective_files": added.kept(),
+        "already_in": already_in,
     })))
 }

@@ -23,7 +23,7 @@ The authoritative description of every stage is in the `AGENTS.md` files. The ro
 | Misgrab Restore (re-add + whitelist by hash) | `src/handlers/library/misgrabs.rs` |
 | Auto-expand sibling routes for a pack | `src/services/auto_expand.rs` (`grabbed_torrent_series` rows, per-sibling tag backfill) |
 
-The grab stamps `download_client_id` (routing back to the same client later), `source_url`, `episode_numbers`, `is_batch`, and match provenance (`match_kind` / `match_phase` on `episode_grab_history`). Client choice: `AppState::client_for_indexer_with_id` (indexer pin → per-protocol default), `client_for_nyaa` (config pin → torrent default), `resolve_grab_client` (stamped id → `SABnzbd_nzo_` hash-shape heuristic → torrent default) in `src/lib.rs`.
+The grab stamps `download_client_id` (routing back to the same client later), `source_url`, `episode_numbers`, `is_batch`, and match provenance (`match_kind` / `match_phase` on `episode_grab_history`). Client choice: `AppState::client_for_grab` (the client already downloading the release → the source's pin → per-protocol default) and `resolve_grab_client` (stamped id → a usenet client for a SABnzbd id → torrent default) in `src/lib.rs`. A client that is turned off is never swapped for the default.
 
 **2. Misgrab verification** (`src/services/misgrab/`). `grabbed_torrents.verification` is written once: NULL → `verified` / `misgrab` / `unverifiable` / `whitelisted`. Three writers race for it: the grab-time wait in `auto_expand::expand_from_files`, the import path (`import_torrent` judges an unjudged grab before importing), and the `misgrab_sweep` task (60s). A `misgrab` verdict means `remediate`: client delete unless seed rules apply, `mark_failed_by_hash_with_reason("misgrab")` (the failed row is the blocklist entry), a re-search gated by `RESEARCH_LOOP_BREAKER` (3 per series per 24h), or flag-and-hold when `config.misgrab_auto_remove` is off. `get_all_pending` excludes misgrab rows, so post-processing never sees one.
 
@@ -83,7 +83,7 @@ Start at the most likely cause and grep down. The `logs` table (System → Logs)
 |---|---|
 | grab row state, blocklist, verification | `src/models/grabbed_torrents/mod.rs` (`record_grab`, `get_all_pending`, `stamp_verification`, `mark_failed_*`, `whitelist_by_hash`) |
 | picker / auto-commit | `src/handlers/grab.rs`, `src/services/grab_sweep.rs`, `src/services/grab_commit.rs` |
-| client resolution | `src/lib.rs` (`client_for_indexer_with_id`, `client_for_nyaa`, `resolve_grab_client`) |
+| client resolution | `src/lib.rs` (`client_for_grab`, `client_for_source`, `resolve_grab_client`) |
 | misgrab verdict + remediation | `src/services/misgrab/verdict.rs`, `src/services/misgrab/mod.rs` |
 | import loop, preflight, stall timer | `src/services/post_processing/mod.rs` (`import_torrent`, `validate_batch_episode_map`, `escalate_if_stalled`) |
 | library scan / reclassify | `src/services/post_processing/state.rs`, `src/handlers/library/crud/mod.rs` |

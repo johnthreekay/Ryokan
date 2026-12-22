@@ -33,17 +33,22 @@ fn source_dedup_key(s: &RssSource) -> (&'static str, Option<i64>) {
     }
 }
 
-/// The client an item is sent to, by its source's pin
-/// (`config.nyaa_download_client_id`, `indexers.download_client_id`,
-/// `direct_rss_feeds.download_client_id`), else a default. An `Err` rejects this item only, with that reason.
+/// The client an item is sent to: the one downloading it already, else by
+/// its source's pin (`config.nyaa_download_client_id`,
+/// `indexers.download_client_id`, `direct_rss_feeds.download_client_id`),
+/// else a default. An `Err` rejects this item only, with that reason.
 /// `direct_feed_pins` is loaded once per sync so the grab loop does no
 /// query per item.
 async fn resolve_dispatch_for_item(
     state: &AppState,
     cfg: &config::Config,
     item: &RssItem,
+    info_hash: &str,
     direct_feed_pins: &std::collections::HashMap<i64, Option<i64>>,
 ) -> crate::ClientRoute {
+    if let Some(route) = state.client_downloading(info_hash).await {
+        return route;
+    }
     match &item.source {
         RssSource::Nyaa => {
             state
@@ -1813,8 +1818,9 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         } else {
             cand.item.info_hash.clone()
         };
-        let route = resolve_dispatch_for_item(state, &cfg, &cand.item, &direct_feed_pins).await;
-        let (client, dispatch_client_id) = match route {
+        let route =
+            resolve_dispatch_for_item(state, &cfg, &cand.item, &info_hash, &direct_feed_pins).await;
+        let (mut client, mut dispatch_client_id) = match route {
             Ok(route) => route,
             Err(why) => {
                 skipped += 1;
@@ -1854,21 +1860,27 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         // is not sent: the client answers Ok and adds nothing.
         if info_hash.is_empty() && client.protocol() == "torrent" {
             use crate::services::torrent_file::ReleaseLink;
-            let no_torrent = match crate::services::torrent_file::read_release_link(&grab_url).await
-            {
+            let not_sent = match crate::services::torrent_file::read_release_link(&grab_url).await {
                 ReleaseLink::Torrent(hash) => {
                     info_hash = hash;
-                    None
+                    match state.client_downloading(&info_hash).await {
+                        Some(Ok(holder)) => {
+                            (client, dispatch_client_id) = holder;
+                            None
+                        }
+                        Some(Err(why)) => Some(why),
+                        None => None,
+                    }
                 }
                 ReleaseLink::Unread => None,
                 ReleaseLink::NoRelease => {
-                    Some("The link is a web page, neither a torrent nor an NZB")
+                    Some("The link is a web page, neither a torrent nor an NZB".to_string())
                 }
                 ReleaseLink::Nzb => {
-                    Some("The link is an NZB, and its download client takes torrents")
+                    Some("The link is an NZB, and its download client takes torrents".to_string())
                 }
             };
-            if let Some(why) = no_torrent {
+            if let Some(why) = not_sent {
                 skipped += 1;
                 let reason = format!(
                     "{} | {}",

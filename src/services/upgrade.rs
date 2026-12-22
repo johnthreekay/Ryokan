@@ -901,7 +901,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 // client all hold in one sweep. A release with no client to
                 // go to is passed over for the next.
                 let route = state
-                    .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
+                    .client_for_grab(
+                        &result.info_hash,
+                        result.indexer_id,
+                        cfg.nyaa_download_client_id,
+                    )
                     .await;
                 let (client, dispatch_client_id) = match route {
                     Ok(route) => route,

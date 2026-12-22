@@ -747,9 +747,14 @@ async fn search_and_send_batch(
             Err((axum::http::StatusCode::NOT_FOUND, message))
         }
         Some(result) => {
-            // The indexer's client pin, or the Nyaa card's client.
+            // The client downloading it already, else the indexer's client
+            // pin, or the Nyaa card's client.
             let route = state
-                .client_for_release_with_id(result.indexer_id, cfg.nyaa_download_client_id)
+                .client_for_grab(
+                    &result.info_hash,
+                    result.indexer_id,
+                    cfg.nyaa_download_client_id,
+                )
                 .await;
             let (qbit, dispatch_client_id) = match route {
                 Ok(route) => route,
