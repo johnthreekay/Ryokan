@@ -765,10 +765,13 @@ struct TitleView {
     /// The main names as `names::clean_title` reads them, each with the
     /// words it was joined from.
     exact: Vec<(String, Vec<String>)>,
-    /// The main names that write a mark, as `names::clean_title` and
-    /// `names::marked_title` read them. A name with none says nothing of
-    /// marks: groups drop them (`Kaguya-sama - Love is War` for `Love is
-    /// War?`).
+    /// The same for the main names that write a disc volume, without it
+    /// ([`TitleView::exact_for`]).
+    exact_before_volume: Vec<(String, Vec<String>)>,
+    /// The main names that write a mark, without a disc volume, as
+    /// `names::clean_title` and `names::marked_title` read them. A name
+    /// with none says nothing of marks: groups drop them (`Kaguya-sama -
+    /// Love is War` for `Love is War?`).
     marked: Vec<(String, String)>,
 }
 
@@ -791,6 +794,10 @@ impl TitleView {
             .filter(|f| !f.latin.is_empty() && f.latin.iter().all(|t| !latin.contains(t)))
             .map(|f| f.latin.iter().cloned().collect())
             .collect();
+        let clean = |name: &str| {
+            let words = names::clean_words(name);
+            (!words.is_empty()).then(|| (words.concat(), words))
+        };
         Self {
             name: zones.names.first().cloned().unwrap_or_default(),
             end_marker: parsed.end_marker,
@@ -806,16 +813,18 @@ impl TitleView {
                 .ambiguous_number
                 .filter(|_| !parsed.extra && !parsed.half_episode),
             part_word: parsed.seasons.part,
-            exact: zones
+            exact: zones.names.iter().filter_map(|n| clean(n)).collect(),
+            exact_before_volume: zones
                 .names
                 .iter()
-                .map(|n| names::clean_words(n))
-                .filter(|words| !words.is_empty())
-                .map(|words| (words.concat(), words))
+                .map(|n| (n, names::before_volume(n)))
+                .filter(|(name, before)| before.len() < name.len())
+                .filter_map(|(_, before)| clean(before))
                 .collect(),
             marked: zones
                 .names
                 .iter()
+                .map(|n| names::before_volume(n))
                 .map(|n| (names::clean_title(n), names::marked_title(n)))
                 .filter(|(clean, marked)| !clean.is_empty() && marked.len() > clean.len())
                 .collect(),
@@ -851,10 +860,19 @@ impl TitleView {
         })
     }
 
+    /// The names to hold against `entry`'s titles word for word. A show
+    /// comes out in disc volumes, so its name is also the one before the
+    /// volume: `Railgun T Vol.3` is Railgun T's name exactly, and not
+    /// Railgun's. A film has none: `Little Witch Academia - Volume 5` is
+    /// not the 2013 film's name.
+    fn exact_for(&self, entry: &EntryCard) -> impl Iterator<Item = &(String, Vec<String>)> {
+        let before_volume = entry.is_series().then_some(&self.exact_before_volume);
+        self.exact.iter().chain(before_volume.into_iter().flatten())
+    }
+
     /// The title's name is exactly one of the entry's titles.
     fn is_exactly(&self, entry: &EntryCard) -> bool {
-        self.exact
-            .iter()
+        self.exact_for(entry)
             .any(|(name, _)| entry.exact_names.contains(name))
     }
 
@@ -865,10 +883,12 @@ impl TitleView {
     /// season. It names `entry` and not `other`, whatever `NameForm`
     /// keeps of the difference (it drops a lone letter). Words that name
     /// no entry don't count: `Show + OVA` is the series and its OVA, not
-    /// the entry titled `Show OVA`.
+    /// the entry titled `Show OVA`. Nor does a name both have (AniList
+    /// calls two entries `Gintama. (2017)`).
     fn names_past(&self, entry: &EntryCard, other: &EntryCard) -> bool {
-        self.exact.iter().any(|(name, words)| {
+        self.exact_for(entry).any(|(name, words)| {
             entry.exact_names.contains(name)
+                && !other.exact_names.contains(name)
                 && other.exact_names.iter().any(|shorter| {
                     let mut taken = 0;
                     let rest = words

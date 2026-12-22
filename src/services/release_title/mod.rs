@@ -107,6 +107,9 @@ pub struct Seasons {
     pub numbers: Vec<i32>,
     /// `Part N` / `P2` / `Vol N` of a season.
     pub part: Option<i32>,
+    /// `part` is a disc volume's number (`S03 Vol.02`), not a part the
+    /// season was split in.
+    pub part_is_volume: bool,
     /// `numbers` came only from a `Part` / `Cour` hint (`Part 2 - 03`),
     /// with no explicit season marker.
     pub hint_only: bool,
@@ -1081,6 +1084,17 @@ mod tests {
         assert_eq!(
             p("Yu-Gi-Oh! Duel Monsters S02 - Batch 1 [DVDrip JP MULTI]").ambiguous_number,
             None
+        );
+        // Every volume of a list, not the first alone.
+        for title in [
+            "[Group] Alpha 8 Bravo Vol.1 & 2 [BD 1080p]",
+            "[Group] Alpha 8 Bravo Vol 1, 2 and 3 [BD 1080p]",
+        ] {
+            assert_eq!(p(title).ambiguous_number, None, "{title}");
+        }
+        assert_eq!(
+            p("[Group] Alpha & 24 [BD 1080p]").ambiguous_number,
+            Some(24)
         );
         assert_eq!(
             p("[Erai-raws] Stand By Me Doraemon 2 - Movie [720p][Multiple Subtitle]")

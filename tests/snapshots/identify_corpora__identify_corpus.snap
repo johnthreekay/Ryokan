@@ -356,10 +356,6 @@ missed [20832] [20832: rival 98874 (structure)] relatives [98874: target] x3
     [Erai-raws] Overlord - Shikkoku no Senshi - Movie [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA]
 missed [20884, 21120, 21244, 21348, 98884, 98885, 107263, 107351, 111790, 153658, 174871, 187261] [107351: rival 20464 (names_fully)] relatives [20464: target] x1
     [Poopoo] Haikyu S00E05 (WEB 1080p HEVC AC3) | HAIKYU!!: Special Feature! The Spring Tournament of Their Youth | Haikyuu!! Tokushuu! Haru-kou Volley ni Kaketa Seishun
-missed [20912, 21255, 21376, 21638, 98338, 98876, 100178, 101992, 150429, 177008] [20912: rival 109731 (names_more)] relatives [] x1
-    [MTBB] Hibike! Euphonium Vol. 3 (BD 1080p FLAC) (ReinForce raws patch)
-missed [20912, 21255, 21376, 21638, 98338, 98876, 100178, 101992, 150429, 177008] [20912: rival 21460 (names_more)] relatives [] x1
-    [MTBB] Hibike! Euphonium Vol. 2 (BD 1080p FLAC) (ReinForce raws patch)
 missed [20920, 21660, 101166, 112125, 127368] [20920: rival 101167 (structure)] relatives [] x2
     [BlurayDesuYo] DanMachi - 14 (OVA 01) (BD 1280x720 10bit AAC) (Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka)
 missed [20920, 21660, 101166, 112125, 127368] [20920: rival 112124 (structure)] relatives [] x1
@@ -400,8 +396,6 @@ missed [21262] [21262: rival 100815 (structure)] relatives [5081: rival 21262 (n
     [WBDP] [Coalgirls] Owarimonogatari S1 [BD][1080p-FLAC]
 missed [21298] [21298: rival 98997 (names_more)] relatives [] x2
     [BakedFish] Minami Kamakura Koukou Joshi Jitensha-bu: Kita yo, Taiwan! - 13 - Special [720p][AAC].mp4
-missed [21355, 108632, 119661, 163134, 189046] [21355: rival 210687 (names_fully), 108632: rival 210687 (names_fully), 119661: rival 210687 (names_fully)] relatives [] x1
-    [Shaula Armpits Worshipper] Re⁚Zero kara Hajimeru Isekai Seikatsu S4 - Break Time Vol. 1 & Vol. 2 - Episode 1-8 [BD 1920x1080 x264 FLAC]
 missed [21366] [21366: rival 98478 (structure)] relatives [] x1
     [neoHEVC] March Comes in Like a Lion [Season 2] [BD 1080p x265 HEVC AAC] [Dual Audio]
 missed [21406] [21406: rival 98536 (structure)] relatives [] x1
@@ -578,12 +572,8 @@ missed [666] [666: rival 665 (structure)] relatives [665: target] x1
     [Mangamannn] JoJo's Bizarre Adventure 1993 - 01-07 (480i DVD)
 missed [6872, 7290] [6872: rival by year] relatives [] x1
     Cyborg 009 (1968) [TSHS - HnG] episode 14 [6137C6F8].mp4
-missed [6956] [6956: rival 10521 (names_more)] relatives [10521: target, 20819: rival 10521 (names_more)] x1
-    [BlurayDesuYo] Working!!! - Vol. 2 (1920x1080 10bit FLAC)
-missed [6956] [6956: rival 20819 (names_fully)] relatives [10521: rival 20819 (names_fully), 20819: tie 6956] x1
+missed [6956] [6956: rival 20819 (names_fully)] relatives [10521: rival 20819 (names_fully), 20819: tie 6956] x8
     [BlurayDesuYo] Working!!! (BD 1920x1080 10bit FLAC)
-missed [6956] [6956: rival 20819 (names_more)] relatives [10521: rival 20819 (names_more), 20819: target] x1
-    [BlurayDesuYo] Working!!! - Vol. 3 (BD 1920x1080 10bit FLAC)
 missed [719] [719: rival 5784 (structure)] relatives [] x1
     [izu & MiraiAnime] Ai no Kusabi (2012) - OVA (R2JP DVD-Encode ENG) | 間の楔 / The Space Between
 missed [76] [76: rival 10153 (structure)] relatives [] x2
@@ -734,8 +724,6 @@ tie [112641] [112641: target] relatives [101921: tie 112641] x2
     [Anime Time] Kaguya Sama - Love Is War Season 02 OVA [1080p][HEVC 10bit x265][AAC][Eng Sub]
 tie [112641] [112641: tie 101921] relatives [101921: tie 112641] x4
     [ToonsHub] Kaguya-sama Love is War S00E15 1080p CR WEB-DL DUAL AAC2.0 H.264 (Dual-Audio, Multi-Subs)
-tie [124223] [] relatives [98514: tie 124223] x1
-    [Okay-Subs] Uma Musume Pretty Derby S2 - Volume 1 (BD 1080p)
 tie [125351] [125351: tie 136137] relatives [216645: tie 125351] x2
     [Gecko] Hetalia World Stars - S01 + ExtraS S00E01-S00E03/13-15 (ヘタリア World★Stars; Hetalia World★Stars) [CTHP.WEB-DL 1080P AVC, AAC, D-SUB][BATCH]
 tie [125368, 151384, 165557, 194884] [194884: rival 101921 (names_fully)] relatives [101921: tie 112641, 112641: tie 101921] x2
@@ -766,8 +754,6 @@ tie [1531, 1815, 3221, 3956, 6330, 6773, 12823, 14957, 17551] [] relatives [355:
     Shakugan.no.Shana.S03.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD
 tie [1531, 1815, 3221, 6330, 6572, 7375, 12823, 14957, 17551] [] relatives [355: tie 6572] x1
     Shakugan.no.Shana.OVA.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD
-tie [153344] [] relatives [103555: tie 153344] x2
-    [Commie] Mix 2nd Season - Volume 1 [BD 1080p AAC]
 tie [15809] [15809: target] relatives [130592: tie 15809] x1
     [Exiled-Destiny] The Devil Is A Part Timer
 tie [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 146984 (names_fully), 146984: target] relatives [110277: rival 146984 (names_fully), 131681: tie 16498] x9
@@ -812,8 +798,6 @@ tie [1894, 5458, 6951, 21265, 102505, 123074] [1894: tie 481, 5458: target] rela
     Yu☆Gi☆Oh! [Season 0] [1080p] [Neo-Raws] [01] [遊☆戯☆王]
 tie [1894, 5458, 6951, 21265, 102505, 123074] [1894: tie 481, 5458: tie 550] relatives [481: tie 550] x5
     Yu☆Gi☆Oh! [Season 0] [1080p] [Neo-Raws] [02] [遊☆戯☆王]
-tie [19391, 99147, 104578] [] relatives [16498: tie 99147] x6
-    [SallySubs] Shingeki no Kyojin S03 - Vol.01 [BD 1080p FLAC]
 tie [195604] [195604: target] relatives [97940: tie 155017] x6
     [AnoZu] Black Clover S02E01 1080p CR WEB-DL AAC 2.0 H.264 | Black Clover 2nd Season
 tie [195604] [] relatives [97940: tie 155017] x75
@@ -836,8 +820,6 @@ tie [21209, 21247, 21489, 100451, 102508] [] relatives [20678: rival 21110 (name
     [Nep_Blanc] Shinmai Maou No Testament BURST OVA [1080p] [x265] [10Bit] [Subbed]
 tie [212503] [] relatives [148116: tie 212503] x12
     [ASW] Hyouken no Majutsushi ga Sekai wo Suberu S2 - 01 [1080p HEVC x265 10Bit][AAC]
-tie [21311, 103223, 141249, 163263] [21311: target, 103223: tie 21311] relatives [21679: tie 21311] x2
-    [SallySubs] Bungou Stray Dogs - Vol.01 [BD 1080p FLAC]
 tie [21316] [21316: target] relatives [101499: tie 21316] x2
     [GJM] Haifuri (High School Fleet) - S01 (BD 1080p)
 tie [21316] [21316: tie 97667] relatives [97667: target, 101499: tie 21316] x1
@@ -882,10 +864,10 @@ tie [6213] [6213: tie 16049] relatives [104462: tie 6213] x4
     [Nep_Blanc] A Certain Scientific Railgun - Toaru Kagaku no Railgun [1080p] [x265] [10Bit] [Dual Audio] [Subbed]
 tie [6336] [6336: target] relatives [80: tie 95] x2
     [Kawatare] Mobile Suit Gundam Unicorn S01 (BD 1080p DD+ x265) | Kidou Senshi Gundam Unicorn
-tie [6956] [6956: rival 20819 (names_fully)] relatives [10521: rival 20819 (names_fully), 20819: tie 6956] x1
+tie [6956] [6956: rival 20819 (names_fully)] relatives [10521: rival 20819 (names_fully), 20819: tie 6956] x8
     [BlurayDesuYo] Working!!! (BD 1920x1080 10bit FLAC)
-tie [6956] [6956: tie 10521] relatives [10521: tie 6956, 20819: tie 6956] x6
-    [BlurayDesuYo] Working!!! - Vol. 1 (BD 1920x1080 10bit FLAC)
+tie [6956] [6956: tie 10521] relatives [10521: tie 6956, 20819: tie 6956] x1
+    [VCB-Studio] WORKING!!
 tie [8023, 9047, 9063, 16049, 19697, 20686, 122041] [16049: tie 6213] relatives [6213: tie 16049] x1
     [Nep_Blanc] A Certain Scientific Railgun S - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed]
 tie [8078] [8078: target] relatives [3358: tie 8078] x1
@@ -1538,10 +1520,6 @@ wrong [6922] [6922: target] relatives [356: rival 19603 (names_more), 19603: tar
     [UTW Style Subs] Fate/stay night: Unlimited Blade Works - 00 [1080p]
 wrong [6941, 10074, 11787, 17699] [] relatives [10033: target] x1
     [ToonsHub] Toriko EP01 1080p NF WEB-DL DUAL AAC2.0 H.264 (Toriko X One Piece Collaboration Specials, Dual-Audio, English-Sub)
-wrong [6956] [6956: rival 10521 (names_more)] relatives [10521: target, 20819: rival 10521 (names_more)] x1
-    [BlurayDesuYo] Working!!! - Vol. 2 (1920x1080 10bit FLAC)
-wrong [6956] [6956: rival 20819 (names_more)] relatives [10521: rival 20819 (names_more), 20819: target] x1
-    [BlurayDesuYo] Working!!! - Vol. 3 (BD 1920x1080 10bit FLAC)
 wrong [779, 780, 781, 1363, 1364, 1365, 1366, 1367, 1368, 1369, 1505, 1506, 2171, 2512, 2513, 2514, 2515, 2597, 4447, 5348, 5460, 5578, 6115, 6198, 6231, 6438, 6467, 8331, 8609, 9963, 10531, 10703, 12117, 13837, 13839, 14735, 18429, 20546, 20859, 20878, 21470, 21646, 98222, 98604, 100653, 106206, 113653, 131770, 139179, 142219, 156841, 158997, 166060, 169754, 184369, 212994] [] relatives [235: target] x1
     Detective Conan S03E1204 Who Kidnapped Conan and Azusa Part One 1080p CR WEB-DL AAC2.0 H 264-VARYG (Meitantei Conan: Seikimatsu no Majutsushi, Multi-Subs)
 wrong [807, 2685, 4938] [2685: target, 4938: rival 177 (names_fully)] relatives [177: target, 969: rival 177 (marker)] x1

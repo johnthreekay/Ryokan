@@ -5,9 +5,14 @@
 //! diacritics folded, a name that is wholly one bracket group keeps its
 //! text (`[Oshi No Ko]`), a four-digit year becomes a year marker, and
 //! season / part markers, Roman sequence numbers, generic words and lone
-//! letters are removed. What is left are the name's distinctive tokens:
-//! Latin words and numbers, and CJK runs, which are matched by
-//! containment because CJK text has no word breaks.
+//! letters are removed, and a volume and its number are one word. What is
+//! left are the name's distinctive tokens: Latin words and numbers, and
+//! CJK runs, which are matched by containment because CJK text has no
+//! word breaks.
+
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
 
 use crate::services::auto_search::{is_generic_title_token, sole_bracket_group};
 use crate::services::release_title;
@@ -67,7 +72,10 @@ impl NameForm {
         } else {
             (
                 release_title::season_marker(raw),
-                parsed.seasons.part.filter(|p| *p > 0),
+                parsed
+                    .seasons
+                    .part
+                    .filter(|p| *p > 0 && !parsed.seasons.part_is_volume),
             )
         };
         let (text, sequence) = strip_roman_sequence(raw);
@@ -89,7 +97,7 @@ impl NameForm {
                 }
             }
         }
-        let latin = strip_markers(latin);
+        let latin = strip_markers(join_volumes(latin));
         form.format_word = latin.iter().any(|t| FORMAT_WORDS.contains(&t.as_str()));
         for t in latin {
             if let Some(year) = as_year(&t) {
@@ -162,6 +170,15 @@ pub(super) fn marked_title(text: &str) -> String {
         })
         .collect();
     clean_title(text) + &marks
+}
+
+/// The name before the disc volume a title writes after it: `Working!!!`
+/// of `Working!!! - Vol 2`, and `Railgun S` of `Railgun S Volume`, where
+/// the parser has read the range (`1-3`) as no part of the name.
+pub(super) fn before_volume(name: &str) -> &str {
+    static VOLUME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)[\s\-:,]*\bvol(?:umes?)?[\s.]*(?:\d|$)").unwrap());
+    VOLUME.find(name).map_or(name, |m| &name[..m.start()])
 }
 
 /// The [`clean_title`] part of a [`marked_title`].
@@ -311,6 +328,27 @@ fn is_glued_marker(t: &str) -> bool {
         t.strip_prefix(prefix)
             .is_some_and(|rest| is_number(rest) && rest.len() <= 2)
     })
+}
+
+/// `Vol.2` and `Volume 02` as the one word `vol2`: a volume's number is
+/// not a number of the name, so a first season's `Show Vol.2` does not
+/// say the `2` of a sequel's `Show 2`, and a name that is a volume's own
+/// (`Star Wars: Visions Volume 3`) still tells it from the others. Each
+/// number after the word is another volume (`Vol. 4-5`).
+fn join_volumes(tokens: Vec<String>) -> Vec<String> {
+    let volume_word = |t: &str| matches!(t, "vol" | "volume" | "volumes");
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut in_volumes = false;
+    for token in tokens {
+        if in_volumes && is_number(&token) {
+            out.pop_if(|word| volume_word(word));
+            out.push(format!("vol{}", token.trim_start_matches('0')));
+        } else {
+            in_volumes = volume_word(&token);
+            out.push(token);
+        }
+    }
+    out
 }
 
 /// Season and part markers out of a token list: `season 2`, `2nd season`,

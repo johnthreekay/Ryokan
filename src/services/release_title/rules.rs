@@ -1636,6 +1636,7 @@ fn seasons(ctx: &Ctx) -> Seasons {
     let mut marker_seen = false;
     let mut hint_only = false;
     let mut part_pack = false;
+    let mut part_is_volume = false;
     for i in 0..ctx.toks.len() {
         if ctx.skip[i] {
             continue;
@@ -1712,8 +1713,10 @@ fn seasons(ctx: &Ctx) -> Seasons {
                 if marker_seen
                     && let Some(k) = ctx.next(i)
                     && let Some((n, _, _)) = ctx.num(k)
+                    && part.is_none()
                 {
-                    part = part.or(Some(n));
+                    part = Some(n);
+                    part_is_volume = true;
                 }
             }
             _ => {}
@@ -1740,6 +1743,7 @@ fn seasons(ctx: &Ctx) -> Seasons {
     Seasons {
         numbers,
         part: part.map(|p| p as i32),
+        part_is_volume,
         hint_only,
         part_pack,
     }
@@ -2145,6 +2149,31 @@ fn keywords(ctx: &Ctx, out: &mut ParsedTitle) {
 
 // ── Ambiguous trailing number ──────────────────────────────────────────
 
+/// Whether the number at `k` is a further volume of a list (`Vol.1 & 2`,
+/// `Vol 1, 2 and 3`): the disc's number, as the first one is.
+fn lists_a_volume(ctx: &Ctx, k: usize) -> bool {
+    let mut at = k;
+    loop {
+        let before = ctx.prev(at).filter(|&joint| {
+            matches!(ctx.toks[joint].kind, Kind::Amp | Kind::Comma)
+                || ctx.toks[joint].lower == "and"
+        });
+        let Some(number) = before
+            .and_then(|joint| ctx.prev(joint))
+            .filter(|&n| ctx.num(n).is_some())
+        else {
+            return false;
+        };
+        if ctx
+            .prev(number)
+            .is_some_and(|w| ctx.class[w] == Class::VolWord)
+        {
+            return true;
+        }
+        at = number;
+    }
+}
+
 /// A bare number after the title that no rule placed: before a subtitle
 /// dash (`86 - Eighty Six`, `Cyborg 009 - Legend`), before a bracket
 /// (`Mob Psycho 100 (BD)`, `Dark_Gathering_24_[`), at the very end
@@ -2208,6 +2237,9 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
                 )
                 || matches!(ctx.toks[p].kind, Kind::Hash | Kind::Plus | Kind::RangeOp)
         }) {
+            continue;
+        }
+        if lists_a_volume(ctx, k) {
             continue;
         }
         // `Doraemon - 1986.07.18 (0875)`: a date's parts.

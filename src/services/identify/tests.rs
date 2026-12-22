@@ -1746,3 +1746,244 @@ fn a_pack_of_seasons_leaves_an_entry_of_no_known_season_alone() {
     let title = "[Group] Alpha Bravo (Seasons 1-2 + Movies) [BD 1080p] (Batch)";
     assert_eq!(verdict(&g, 3, title), Verdict::Spans);
 }
+
+/// A first season's disc volume is the first season's, whatever its
+/// number. Real titles, and sequels whose real AniList synonyms end in the
+/// number ("Kisekoi 2", "... мире 4").
+#[test]
+fn a_volume_number_is_no_season_marker() {
+    let mut darling = graph(
+        &[
+            tv(
+                132405,
+                "Sono Bisque Doll wa Koi wo Suru",
+                "My Dress-Up Darling",
+                12,
+                2022,
+            ),
+            tv(
+                154768,
+                "Sono Bisque Doll wa Koi wo Suru Season 2",
+                "My Dress-Up Darling Season 2",
+                12,
+                2025,
+            ),
+        ],
+        &[(154768, 132405)],
+    );
+    darling.nodes[1].synonyms = vec![
+        "Sono Kisekae Ningyou wa Koi wo suru".to_string(),
+        "Kisekoi 2".to_string(),
+    ];
+    let mut rezero = graph(
+        &[
+            tv(
+                21355,
+                "Re:Zero kara Hajimeru Isekai Seikatsu",
+                "Re:ZERO -Starting Life in Another World-",
+                25,
+                2016,
+            ),
+            tv(
+                189046,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 4th Season",
+                "Re:ZERO -Starting Life in Another World- Season 4",
+                19,
+                2026,
+            ),
+        ],
+        &[(189046, 21355)],
+    );
+    rezero.nodes[0].synonyms = vec!["ReZero".to_string(), "Re Zero".to_string()];
+    rezero.nodes[1].synonyms = vec!["Re:ZERO – Жизнь с нуля в альтернативном мире 4".to_string()];
+    let mut kaijuu = graph(
+        &[
+            tv(153288, "Kaijuu 8-gou", "Kaiju No. 8", 12, 2024),
+            tv(
+                178754,
+                "Kaijuu 8-gou 2nd Season",
+                "Kaiju No. 8 Season 2",
+                11,
+                2025,
+            ),
+        ],
+        &[(178754, 153288)],
+    );
+    kaijuu.nodes[0].synonyms = vec!["8Kaijuu".to_string(), "KAIJU No. EIGHT".to_string()];
+    kaijuu.nodes[1].synonyms = vec!["KAIJU No. EIGHT 2".to_string()];
+    for (g, first, sequel, title) in [
+        (
+            &darling,
+            132405,
+            154768,
+            "[NAFT] Sono Bisque Doll wa Koi wo Suru Vol.2 (My Dress-Up Darling 03-04) (BDRip 1080p AV1 10bit) [Dual-Audio]",
+        ),
+        (
+            &darling,
+            132405,
+            154768,
+            "[NAFT] Sono Bisque Doll wa Koi wo Suru Vol.3 (My Dress-Up Darling 05-06) (BDRip 1080p AV1 10bit) [Dual-Audio]",
+        ),
+        (
+            &rezero,
+            21355,
+            189046,
+            "[Doki] Re Zero kara Hajimeru Isekai Seikatsu - Vol 4 (1920x1080 Hi10P BD FLAC)",
+        ),
+        (
+            &rezero,
+            21355,
+            189046,
+            "[BlurayDesuYo] Re Zero kara Hajimeru Isekai Seikatsu - Vol. 4-5 (BD 1280x720 10bit AAC)",
+        ),
+        (
+            &kaijuu,
+            153288,
+            178754,
+            "[Almighty] Kaijuu 8-gou Vol.1 & 2 [BD 1920x1080 x264 10bit FLAC][Multiple subs]",
+        ),
+    ] {
+        assert_eq!(verdict(g, first, title), Verdict::Target, "{title}");
+        let v = verdict(g, sequel, title);
+        assert!(v.is_veto(), "{title}: {v:?}");
+    }
+    // A sequel's own volume is the sequel's, whatever its number: the
+    // volume is neither another season nor a part of this one.
+    for (g, first, sequel, title) in [
+        (
+            &darling,
+            132405,
+            154768,
+            "[Group] Sono Bisque Doll wa Koi wo Suru Season 2 Vol.1 [BD 1080p]",
+        ),
+        (
+            &rezero,
+            21355,
+            189046,
+            "[Almighty] Re:Zero kara Hajimeru Isekai Seikatsu S4 - Vol.2 [BD 1920x1080 x264 FLAC][Multi Subs]",
+        ),
+    ] {
+        assert_eq!(verdict(g, sequel, title), Verdict::Target, "{title}");
+        assert_rival(verdict(g, first, title), sequel, Tier::Structure);
+    }
+}
+
+/// A disc volume of a season named by its marks: the marks still decide,
+/// not the volume's number (AniList's synonym for WORKING'!! is "Working!!
+/// 2").
+#[test]
+fn a_volume_leaves_a_name_told_apart_by_its_marks() {
+    let mut g = graph(
+        &[
+            tv(6956, "WORKING!!", "Wagnaria!!", 13, 2010),
+            tv(10521, "WORKING'!!", "Wagnaria!!2", 13, 2011),
+            tv(20819, "WORKING!!!", "Wagnaria!!3", 13, 2015),
+        ],
+        &[(10521, 6956), (20819, 10521)],
+    );
+    g.nodes[1].synonyms = vec!["Working!! 2".to_string()];
+    for title in [
+        "[BlurayDesuYo] Working!!! - Vol. 1 (BD 1920x1080 10bit FLAC)",
+        "[BlurayDesuYo] Working!!! - Vol. 2 (1920x1080 10bit FLAC)",
+    ] {
+        for other in [6956, 10521] {
+            let v = verdict(&g, other, title);
+            assert!(
+                matches!(&v, Verdict::Rival(r) if r.entry == Some(20819)),
+                "{other} {title}: {v:?}"
+            );
+        }
+        let own = verdict(&g, 20819, title);
+        assert!(!own.is_veto(), "{title}: {own:?}");
+    }
+}
+
+/// An entry named by its own volume number keeps it, however the release
+/// writes the word.
+#[test]
+fn a_volume_number_in_the_entrys_name_still_tells_it_apart() {
+    let g = graph(
+        &[
+            tv(1, "Alpha Bravo", "", 9, 2021),
+            tv(2, "Alpha Bravo Volume 2", "", 9, 2023),
+            tv(3, "Alpha Bravo Volume 3", "", 9, 2025),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    for title in [
+        "[Group] Alpha Bravo Volume 3 - 01 ~ 09 [1080p] [BATCH]",
+        "[Group] Alpha Bravo Vol. 03 - 01 ~ 09 [1080p] [BATCH]",
+    ] {
+        assert_eq!(verdict(&g, 3, title), Verdict::Target, "{title}");
+        for other in [1, 2] {
+            let v = verdict(&g, other, title);
+            assert!(v.is_veto(), "{other} {title}: {v:?}");
+        }
+    }
+}
+
+/// A film's volume number is no more than one word of its name: it does
+/// not take a series' disc of that number (AniList calls the second
+/// Naruto film "Naruto THE Movie vol.2").
+#[test]
+fn a_films_volume_number_does_not_take_a_series_disc() {
+    let mut g = graph(
+        &[
+            tv(20, "NARUTO", "Naruto", 220, 2002),
+            tv(1735, "NARUTO: Shippuuden", "Naruto: Shippuden", 500, 2007),
+            movie(
+                936,
+                "NARUTO: Dai Gekitotsu! Maboroshi no Chitei Iseki Dattebayo",
+                2005,
+            ),
+        ],
+        &[(1735, 20), (936, 20)],
+    );
+    g.nodes[2].synonyms = vec!["Naruto THE Movie vol.2".to_string()];
+    let title = "[uP] Naruto Shippuden - Vol.02 (BDRip 1080p x264 AAC Multi)";
+    assert_eq!(verdict(&g, 1735, title), Verdict::Target);
+}
+
+/// Only a show comes out in disc volumes: the 2013 film whose name the
+/// disc's is without its volume does not take the TV series' disc. Nor
+/// does a name two entries both have speak against one of them (AniList
+/// gives `Gintama. (2017)` to both).
+#[test]
+fn a_volume_is_read_off_a_shows_name_and_not_a_films() {
+    let witch = graph(
+        &[
+            tv(
+                21858,
+                "Little Witch Academia (TV)",
+                "Little Witch Academia",
+                25,
+                2017,
+            ),
+            movie(14349, "Little Witch Academia", 2013),
+        ],
+        &[(21858, 14349)],
+    );
+    let disc = "[Asenshi] Little Witch Academia - Volume 5 [BD 810p AAC]";
+    let v = verdict(&witch, 21858, disc);
+    assert!(!v.is_veto(), "{v:?}");
+
+    let mut gintama = graph(
+        &[
+            tv(97889, "Gintama.", "Gintama Season 4", 12, 2017),
+            tv(
+                99714,
+                "Gintama.: Porori-hen",
+                "Gintama.: Slip Arc",
+                13,
+                2017,
+            ),
+        ],
+        &[(99714, 97889)],
+    );
+    for node in &mut gintama.nodes {
+        node.synonyms = vec!["Gintama. (2017)".to_string()];
+    }
+    let disc = "[ReinForce] Gintama. 2017 Vol 3 (BDRip 1920x1080 x264 FLAC)";
+    let v = verdict(&gintama, 97889, disc);
+    assert!(!v.is_veto(), "{v:?}");
+}

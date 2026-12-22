@@ -1004,3 +1004,135 @@ fn a_pack_of_seasons_reaches_an_ova_series_and_an_unnumbered_first_season() {
         assert_eq!(taken_by(&alpha, &library, title), Some(1), "{library:?}");
     }
 }
+
+/// A first season's disc volume is not the sequel's by its number: the
+/// sequel's AniList names hold a bare "Kisekoi 2".
+#[test]
+fn a_volume_of_the_first_season_is_not_the_sequels() {
+    let mut graph = FranchiseGraph {
+        nodes: vec![
+            node(132405, "Sono Bisque Doll wa Koi wo Suru", "TV", 12, 2022),
+            node(
+                154768,
+                "Sono Bisque Doll wa Koi wo Suru Season 2",
+                "TV",
+                12,
+                2025,
+            ),
+        ],
+        edges: vec![GraphEdge {
+            from: 154768,
+            to: 132405,
+            relation: "PREQUEL".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    graph.nodes[1].synonyms = vec!["Kisekoi 2".to_string()];
+    let first = series(2, 132405, "Sono Bisque Doll wa Koi wo Suru", 12, 2022);
+    let second = series(
+        1,
+        154768,
+        "Sono Bisque Doll wa Koi wo Suru Season 2",
+        12,
+        2025,
+    );
+    let release = item(
+        "[NAFT] Sono Bisque Doll wa Koi wo Suru Vol.2 (My Dress-Up Darling 03-04) (BDRip 1080p AV1 10bit) [Dual-Audio]",
+    );
+    // The first season is not in the library: nothing takes its volume.
+    let only_second = [meta(&second, &graph)];
+    assert!(
+        identified_series_match(&release, &only_second)
+            .found()
+            .is_none()
+    );
+    // It is, whichever row is older: its own.
+    let both = [meta(&second, &graph), meta(&first, &graph)];
+    assert!(
+        identified_series_match(&release, &both)
+            .found()
+            .is_some_and(|m| m.series.id == 2)
+    );
+    // The sequel's own volume is still the sequel's.
+    let own = item("[Group] Sono Bisque Doll wa Koi wo Suru Season 2 Vol.2 [BD 1080p]");
+    assert!(
+        identified_series_match(&own, &both)
+            .found()
+            .is_some_and(|m| m.series.id == 1)
+    );
+}
+
+/// `Railgun T` is not in Railgun's names, so its discs are never the
+/// first season's: T's episodes 7 to 9 were filed as the first season's.
+#[test]
+fn a_volume_of_a_sequel_told_by_one_letter_is_the_sequels() {
+    let railgun = [
+        Entry {
+            id: 6213,
+            romaji: "Toaru Kagaku no Railgun",
+            english: "A Certain Scientific Railgun",
+            format: "TV",
+            episodes: 24,
+            year: 2009,
+            tvdb: &[1],
+            after: None,
+        },
+        Entry {
+            id: 16049,
+            romaji: "Toaru Kagaku no Railgun S",
+            english: "A Certain Scientific Railgun S",
+            format: "TV",
+            episodes: 24,
+            year: 2013,
+            tvdb: &[2],
+            after: Some(6213),
+        },
+        Entry {
+            id: 104462,
+            romaji: "Toaru Kagaku no Railgun T",
+            english: "A Certain Scientific Railgun T",
+            format: "TV",
+            episodes: 25,
+            year: 2020,
+            tvdb: &[3],
+            after: Some(16049),
+        },
+    ];
+    let t = "[Misaka-Fans] Toaru Kagaku no Railgun T Vol.3 BDRip [x265 Ma10p FLAC AAC]";
+    let s = "[Subara] Toaru Kagaku no Railgun S Volume 1-3 (BD 1280x720 Hi10p AAC)";
+    for (title, library, wanted) in [
+        (t, &[6213, 104462][..], Some(104462)),
+        (t, &[104462, 6213], Some(104462)),
+        (t, &[6213, 16049, 104462], Some(104462)),
+        (t, &[6213], None),
+        (s, &[6213, 16049], Some(16049)),
+        (s, &[6213], None),
+    ] {
+        assert_eq!(
+            taken_by(&railgun, library, title),
+            wanted,
+            "{library:?} {title}"
+        );
+    }
+}
+
+/// The sequel is `One Punch Man 2` and the disc `One Punch Man - Vol.02`.
+#[test]
+fn a_volume_named_as_the_first_season_exactly_is_not_the_sequels() {
+    for title in [
+        "[ARRG] One Punch Man - Vol.02 (Dual Audio) [BD 1080p FLAC]_Rokey",
+        "[SallySubs] One Punch Man - Vol.02 [BD 1080p FLAC]",
+    ] {
+        for (library, wanted) in [
+            (&[97668][..], None),
+            (&[97668, 21087], Some(21087)),
+            (&[21087, 97668], Some(21087)),
+        ] {
+            assert_eq!(
+                taken_by(&ONE_PUNCH_MAN, library, title),
+                wanted,
+                "{library:?} {title}"
+            );
+        }
+    }
+}
