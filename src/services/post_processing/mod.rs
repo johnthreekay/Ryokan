@@ -40,6 +40,9 @@ pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_un
 /// never became importable.
 pub const IMPORT_STALLED_REASON: &str = "import_stalled";
 
+/// Why a replacement is searched for, in the log lines.
+const FAILED_DOWNLOAD: &str = "a failed download";
+
 /// `grabbed_torrents.failure_reason` for a grab Ryokan chose itself
 /// whose files were all refused at import because none was an upgrade
 /// over the file already on disk (see `automatic_replacement_refusal`).
@@ -4741,10 +4744,11 @@ async fn import_pending(
 
     let mut any_imported = false;
 
-    // Series already sent to the re-search in this sweep: several
-    // grabs of one series failing in the same tick (a dropped mount)
-    // get one search, not one per grab.
-    let mut researched: HashSet<i64> = HashSet::new();
+    // Failed downloads to find another release for, by series: grabs that
+    // fail in the same pass share one search, after the pass has seen
+    // them all.
+    let mut to_replace: std::collections::BTreeMap<i64, Vec<grabbed_torrents::GrabbedTorrent>> =
+        std::collections::BTreeMap::new();
     for grab in &pending {
         // A stop waits for the download being imported and starts no
         // other. The unit is the download, not the file: a pack cut
@@ -4959,13 +4963,11 @@ async fn import_pending(
             )
             .await;
             crate::services::redownload::remove_failed_from_client(state, grab).await;
-            if researched.insert(grab.series_id) {
-                crate::services::redownload::after_failed_download(
-                    state,
-                    grab,
-                    "a failed download",
-                )
-                .await;
+            if crate::services::redownload::may_search_again(state, grab, FAILED_DOWNLOAD).await {
+                to_replace
+                    .entry(grab.series_id)
+                    .or_default()
+                    .push(grab.clone());
             }
             continue;
         }
@@ -5272,6 +5274,12 @@ async fn import_pending(
                 }
                 escalate_if_stalled(state, &cfg, grab).await;
             }
+        }
+    }
+
+    if !stop.requested() {
+        for grabs in to_replace.values() {
+            crate::services::redownload::search_replacements(state, grabs, FAILED_DOWNLOAD).await;
         }
     }
 

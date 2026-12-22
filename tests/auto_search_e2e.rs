@@ -2289,6 +2289,89 @@ async fn pending_grabs(db: &sqlx::SqlitePool) -> Vec<(Vec<i32>, String)> {
     grabs
 }
 
+/// A disk that filled up fails several of a season's downloads at once.
+/// Each episode is searched for again, up to the loop breaker, and the log
+/// names the one that is left.
+#[tokio::test]
+async fn every_episode_that_fails_in_one_pass_is_searched_for_again() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Wrong] Research Show - 03 (1080p) [WEB].mkv", 0x9a03),
+        ("[Wrong] Research Show - 04 (1080p) [WEB].mkv", 0x9a04),
+        ("[Wrong] Research Show - 05 (1080p) [WEB].mkv", 0x9a05),
+        ("[Right] Research Show - 03 (1080p) [WEB].mkv", 0x9b03),
+        ("[Right] Research Show - 04 (1080p) [WEB].mkv", 0x9b04),
+        ("[Right] Research Show - 05 (1080p) [WEB].mkv", 0x9b05),
+    ])
+    .await;
+    let (state, series_id, client, _root) = series_on_disk(
+        9013,
+        "Research Show",
+        &[],
+        Config {
+            post_processing_enabled: true,
+            auto_redownload_failed: true,
+            ..default_config()
+        },
+    )
+    .await;
+    for ep in 3..=5 {
+        let hash = format!("{:040x}", 0x9a00 + ep);
+        let title = format!("[Wrong] Research Show - {ep:02} (1080p) [WEB].mkv");
+        ryokan::test_support::seed_grabbed_torrent(&state.db, series_id, &hash, &title, &[ep])
+            .await;
+        client
+            .listed
+            .lock()
+            .unwrap()
+            .push(errored_item(&hash, &title));
+    }
+
+    ryokan::services::post_processing::run_once(&state).await;
+
+    assert_eq!(
+        wait_for_log_like(
+            &state.db,
+            "Re-search after a failed download for 2 releases of %grabbed 2 release(s)"
+        )
+        .await,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let again = pending_grabs(&state.db).await;
+    assert_eq!(again.len(), 2, "{again:?}");
+    let failed: Vec<(String, String)> =
+        sqlx::query_as("SELECT torrent_name, state FROM grabbed_torrents WHERE state = 'failed'")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(
+        again.iter().all(|(_, title)| title.starts_with("[Right]")),
+        "{again:?}"
+    );
+    // The third is past the loop breaker, and says so.
+    let left: Vec<i32> = (3..=5)
+        .filter(|ep| !again.iter().any(|(eps, _)| eps == &vec![*ep]))
+        .collect();
+    assert_eq!(left.len(), 1, "{again:?}");
+    assert_eq!(
+        wait_for_log_like(
+            &state.db,
+            &format!(
+                "Not re-searching after a failed download for '[Wrong] Research Show - {:02}%",
+                left[0]
+            )
+        )
+        .await,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
 /// The download of an upgrade fails. The file on disk is still there, so
 /// the re-search takes nothing that is no upgrade of it: the import would
 /// refuse the release after the download and blocklist it.

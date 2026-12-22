@@ -531,7 +531,8 @@ async fn schedule_research(state: &AppState, grab: &GrabbedTorrent) {
         .await;
         return;
     }
-    crate::services::redownload::search_replacement(state, grab, "misgrab").await;
+    crate::services::redownload::search_replacements(state, std::slice::from_ref(grab), "misgrab")
+        .await;
 }
 
 /// A held misgrab (auto-remove off) whose torrent the user deleted in the

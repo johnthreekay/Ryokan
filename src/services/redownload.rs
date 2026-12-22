@@ -44,10 +44,11 @@ pub fn decide(enabled: bool, recent_failures: i64) -> Result<(), Skip> {
     Ok(())
 }
 
-/// Search for a replacement after `grab` failed in the download client,
-/// when [`decide`] allows. `why` is the cause for the log lines ("a
-/// download client error"). The caller has already failed the grab.
-pub async fn after_failed_download(state: &AppState, grab: &GrabbedTorrent, why: &str) {
+/// Whether [`decide`] allows a search for a replacement after `grab`
+/// failed in the download client; the log says when not. `why` is the
+/// cause for the log lines ("a failed download"). The caller has already
+/// failed the grab.
+pub async fn may_search_again(state: &AppState, grab: &GrabbedTorrent, why: &str) -> bool {
     // Both reads fail closed: a database hiccup must not turn into an
     // unbounded run of searches.
     let enabled = config::get_config(&state.db)
@@ -60,7 +61,7 @@ pub async fn after_failed_download(state: &AppState, grab: &GrabbedTorrent, why:
         .await
         .unwrap_or(LOOP_BREAKER);
     match decide(enabled, recent) {
-        Ok(()) => search_replacement(state, grab, why).await,
+        Ok(()) => true,
         Err(Skip::Disabled) => {
             logger::debug(
                 &state.db,
@@ -72,6 +73,7 @@ pub async fn after_failed_download(state: &AppState, grab: &GrabbedTorrent, why:
                 "",
             )
             .await;
+            false
         }
         Err(Skip::LoopBreaker(n)) => {
             logger::warn(
@@ -84,6 +86,7 @@ pub async fn after_failed_download(state: &AppState, grab: &GrabbedTorrent, why:
                 "the series needs a look; check the download client and the configured indexers",
             )
             .await;
+            false
         }
     }
 }
@@ -149,11 +152,19 @@ pub async fn remove_failed_from_client(state: &AppState, grab: &GrabbedTorrent) 
     }
 }
 
-/// The search itself: an episode search for one episode, else the
-/// series' auto-search over every missing monitored episode. Shared with
-/// the misgrab sweep.
-pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &str) {
-    let Some(series_row) = series::get_by_id(&state.db, grab.series_id)
+/// The search itself, for the failed `grabs` of one series: an episode
+/// search for each grab of one episode, and for any other the series'
+/// auto-search over every missing monitored episode. Shared with the
+/// misgrab sweep.
+///
+/// Grabs that failed together go in one call. The releases a client never
+/// got are blocklisted while the series is searched, and the end of one
+/// search would lift that for another.
+pub async fn search_replacements(state: &AppState, grabs: &[GrabbedTorrent], why: &str) {
+    let Some(first) = grabs.first() else {
+        return;
+    };
+    let Some(series_row) = series::get_by_id(&state.db, first.series_id)
         .await
         .ok()
         .flatten()
@@ -163,88 +174,106 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
     // The library id, never the AniList id: both search entry points read
     // an id as internal first, so an AniList id would search another series.
     let series_id = series_row.id;
-    let single_episode = if !grab.is_batch && grab.episode_numbers.len() == 1 {
-        Some(grab.episode_numbers[0])
-    } else {
-        None
-    };
-    // Another download of the episode is under way (a `v2` beside the
-    // failed `v1`): that is the replacement.
-    if let Some(ep) = single_episode
-        && crate::models::episode_tags::downloading_episodes(&state.db, series_id)
-            .await
-            .contains(&ep)
-    {
-        logger::debug(
-            &state.db,
-            LogCategory::AutoSearch,
-            &format!(
-                "Not re-searching after {} for '{}': another download of episode {} is under way",
-                why, grab.torrent_name, ep
-            ),
-            &format!("series_id={series_id}"),
-        )
-        .await;
-        return;
+    let mut episodes: Vec<i32> = Vec::new();
+    let mut whole_series = false;
+    for grab in grabs {
+        match grab.episode_numbers[..] {
+            [episode] if !grab.is_batch => episodes.push(episode),
+            _ => whole_series = true,
+        }
     }
-    let grab_id = grab.id;
-    let title = grab.torrent_name.clone();
+    episodes.sort_unstable();
+    episodes.dedup();
+    let grab_ids: Vec<i64> = grabs.iter().map(|grab| grab.id).collect();
+    let titles: Vec<&str> = grabs.iter().map(|g| g.torrent_name.as_str()).collect();
+    let what = match titles[..] {
+        [title] => format!("'{title}'"),
+        _ => format!("{} releases of '{}'", titles.len(), series_row.title),
+    };
+    let titles = titles.join("; ");
     let why = why.to_string();
     let state = state.clone();
     tokio::spawn(async move {
-        use crate::handlers::library::search::{
-            AutoSearchQuery, auto_search_series, run_replacement_search,
-        };
-        let _ =
-            grabbed_torrents::block_not_fetched(&state.db, series_id, grab_id, WINDOW_HOURS).await;
-        let outcome = match single_episode {
-            Some(ep) => {
-                let target = match metadata_cache::get_by_series_id(&state.db, series_id).await {
-                    Ok(Some(cached)) => auto_search::SearchTarget::for_episode(&cached.detail, ep),
-                    _ => auto_search::SearchTarget::Episode(ep),
-                };
-                run_replacement_search(
-                    &state,
-                    &series_row,
-                    vec![target],
-                    crate::services::nyaa::Asked::Automatically,
-                )
-                .await
-                .map(|r| r.grabbed.len())
-            }
-            None => auto_search_series(
-                axum::extract::State(state.clone()),
-                axum::extract::Path(series_id),
-                axum::extract::Query(AutoSearchQuery::default()),
-            )
-            .await
-            .map(|json| json.0.grabbed.len()),
-        };
+        for grab_id in grab_ids {
+            let _ =
+                grabbed_torrents::block_not_fetched(&state.db, series_id, grab_id, WINDOW_HOURS)
+                    .await;
+        }
+        let outcome = search_again(&state, &series_row, whole_series, &episodes).await;
         let _ = grabbed_torrents::unblock_not_fetched(&state.db, Some(series_id)).await;
         match outcome {
-            Ok(n) => {
+            Ok((grabbed, skipped)) => {
                 logger::info(
                     &state.db,
                     LogCategory::AutoSearch,
-                    &format!(
-                        "Re-search after {} for '{}' grabbed {} release(s)",
-                        why, title, n
-                    ),
-                    &format!("series_id={series_id}"),
+                    &format!("Re-search after {why} for {what} grabbed {grabbed} release(s)"),
+                    &format!("series_id={series_id} failed=[{titles}] skipped={skipped:?}"),
                 )
                 .await
             }
-            Err((_, e)) => {
+            Err(e) => {
                 logger::warn(
                     &state.db,
                     LogCategory::AutoSearch,
-                    &format!("Re-search after {} for '{}' failed", why, title),
+                    &format!("Re-search after {why} for {what} failed"),
                     &e,
                 )
                 .await
             }
         }
     });
+}
+
+/// How many releases the searches took, and why each other target got
+/// none. An episode the series' search took a release for is not searched
+/// again; one it leaves out (not monitored) still is.
+async fn search_again(
+    state: &AppState,
+    series_row: &series::Series,
+    whole_series: bool,
+    episodes: &[i32],
+) -> Result<(usize, Vec<String>), String> {
+    use crate::handlers::library::search::{
+        AutoSearchQuery, auto_search_series, run_replacement_search,
+    };
+    let mut grabbed = 0;
+    let mut skipped = Vec::new();
+    if whole_series {
+        let report = auto_search_series(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(series_row.id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .map_err(|(_, e)| e)?
+        .0;
+        grabbed += report.grabbed.len();
+        skipped.extend(report.skipped);
+    }
+    if !episodes.is_empty() {
+        let cached = metadata_cache::get_by_series_id(&state.db, series_row.id)
+            .await
+            .ok()
+            .flatten();
+        let targets = episodes
+            .iter()
+            .map(|&episode| match &cached {
+                Some(cached) => auto_search::SearchTarget::for_episode(&cached.detail, episode),
+                None => auto_search::SearchTarget::Episode(episode),
+            })
+            .collect();
+        let report = run_replacement_search(
+            state,
+            series_row,
+            targets,
+            crate::services::nyaa::Asked::Automatically,
+        )
+        .await
+        .map_err(|(_, e)| e)?;
+        grabbed += report.grabbed.len();
+        skipped.extend(report.skipped);
+    }
+    Ok((grabbed, skipped))
 }
 
 #[cfg(test)]

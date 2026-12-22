@@ -91,7 +91,7 @@ Distinct from `services::auto_expand` (sibling-series detection inside a batch p
 
 A new state that Sonarr does not fail belongs in `Warning`; the errored branch deletes data, and a false positive there costs the user a download that a remount would have brought back.
 
-**`NotFetched`** (SABnzbd only) is a job whose NZB never came: an indexer's daily grab limit, an indexer that is down. `run_once` ends it in the errored branch, but the row is `removed` with `failure_reason = 'not_fetched'`: nobody tried the release, so it is not blocklisted. It counts for the loop breaker, and `redownload::search_replacement` blocks that release, and the series' others grabbed in the last 24 h, for its own search only (`block_not_fetched`), or it would take the same one again. Every start lifts a block a restart left.
+**`NotFetched`** (SABnzbd only) is a job whose NZB never came: an indexer's daily grab limit, an indexer that is down. `run_once` ends it in the errored branch, but the row is `removed` with `failure_reason = 'not_fetched'`: nobody tried the release, so it is not blocklisted. It counts for the loop breaker, and `redownload::search_replacements` blocks that release, and the series' others grabbed in the last 24 h, for its own search only (`block_not_fetched`), or it would take the same one again. Every start lifts a block a restart left.
 
 ## Seed rules and `seeding_done` (#28, #228)
 
