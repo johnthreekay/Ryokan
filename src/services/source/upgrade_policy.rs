@@ -308,6 +308,9 @@ pub enum UpgradeRejection {
     /// Nothing states the file's source, so it may already be as good as
     /// the release or better.
     ExistingSourceUnsure,
+    /// The file's resolution could not be read, and the release's source is
+    /// no better than the file's.
+    ExistingResolutionUnread,
     /// The release is a BluRay by guess alone, and the file is as good if
     /// it is not one.
     BluRayNotStated,
@@ -361,6 +364,10 @@ impl UpgradeRejection {
             Self::ExistingSourceUnsure => {
                 "Existing file's source is not known, so it may already be a BluRay".to_string()
             }
+            Self::ExistingResolutionUnread => {
+                "Existing file's resolution could not be read, so it may already be as good"
+                    .to_string()
+            }
             Self::BluRayNotStated => "The release does not say it is a BluRay".to_string(),
             Self::Pinned => "Existing file is pinned".to_string(),
             Self::SpanNotCovered => {
@@ -408,6 +415,7 @@ impl UpgradeRejection {
         match self {
             Self::SameRelease
             | Self::ExistingUnclassified
+            | Self::ExistingResolutionUnread
             | Self::SpanNotCovered
             | Self::SeasonUnclear
             | Self::FileNotSeen
@@ -441,7 +449,10 @@ impl UpgradeRejection {
     pub fn tries_the_next(self) -> bool {
         matches!(
             self,
-            Self::SameRelease | Self::ExistingSourceUnsure | Self::BluRayNotStated
+            Self::SameRelease
+                | Self::ExistingSourceUnsure
+                | Self::ExistingResolutionUnread
+                | Self::BluRayNotStated
         )
     }
 }
@@ -480,7 +491,8 @@ impl std::fmt::Display for UpgradeRejection {
 /// the import reads the file itself and can store less than the title
 /// suggested, and the release would be taken again for good. Afterwards, an
 /// upgrade by quality or score has to rest on what is known, not on a guess
-/// ([`source_too_unsure`], [`bluray_by_guess`]).
+/// ([`source_too_unsure`], [`better_by_unread_resolution`],
+/// [`bluray_by_guess`]).
 ///
 /// `from_rss` turns on the age window. `existing.age_days` of `None`
 /// never trips it.
@@ -503,6 +515,9 @@ pub fn judge_upgrade(
     if kind != UpgradeKind::Revision && not_lower {
         if source_too_unsure(existing, candidate) {
             return Err(UpgradeRejection::ExistingSourceUnsure);
+        }
+        if better_by_unread_resolution(existing, candidate) {
+            return Err(UpgradeRejection::ExistingResolutionUnread);
         }
         if bluray_by_guess(existing, candidate) {
             return Err(UpgradeRejection::BluRayNotStated);
@@ -615,6 +630,19 @@ fn source_too_unsure(existing: &ExistingFile<'_>, candidate: &UpgradeCandidate<'
         }
         _ => false,
     }
+}
+
+/// Whether only a resolution that could not be read makes `candidate` the
+/// better one. `Show - 02 [BD].mkv` with no ffprobe to ask ranks below every
+/// web release that names its resolution. A better source still replaces it.
+fn better_by_unread_resolution(
+    existing: &ExistingFile<'_>,
+    candidate: &UpgradeCandidate<'_>,
+) -> bool {
+    let (file, release) = (existing.classification, candidate.classification);
+    file.resolution == Resolution::Unknown
+        && release.resolution != Resolution::Unknown
+        && source_rank(release) <= source_rank(file)
 }
 
 /// Whether `candidate` is a BluRay by guess alone, and no improvement if the
@@ -1408,6 +1436,45 @@ mod tests {
     }
 
     #[test]
+    fn a_stated_source_with_an_unread_resolution_gives_way_only_to_a_better_source() {
+        let mut p = policy(bd1080());
+        p.resolution_ceiling = Resolution::R2160p;
+        const CR: &str = "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 03 [1080p CR WEB-DL AVC AAC][MultiSub][93F5CC80]";
+        const WEB_4K: &str = "[GroupB] Jujutsu Kaisen - S03E03 [2160p WEB-DL]";
+        const BD_720: &str = "[GroupB] Jujutsu Kaisen - S03E03 [BD 720p]";
+        const BD_1080: &str = "[GroupB] Jujutsu Kaisen - S03E03 [BD 1080p]";
+        const REMUX: &str = "[GroupB] Jujutsu Kaisen - S03E03 [BD Remux 1080p]";
+        let unread = Err(UpgradeRejection::ExistingResolutionUnread);
+        let better = Ok(UpgradeKind::Quality);
+        for (tag, release, verdict) in [
+            ("BD", CR, unread),
+            ("BD", WEB_4K, unread),
+            ("BD", BD_720, unread),
+            ("BD", BD_1080, unread),
+            ("BD", REMUX, better),
+            ("WEB-DL", CR, unread),
+            ("WEB-DL", WEB_4K, unread),
+            ("WEB-DL", BD_720, better),
+            ("WEB-DL", BD_1080, better),
+        ] {
+            let name = format!("[GroupA] Jujutsu Kaisen - S03E03 [{tag}].mkv");
+            let mut file = scanned(&name, &[]);
+            file.resolution = Resolution::Unknown;
+            assert!(!file.source_is_a_guess(), "{name}");
+            assert_eq!(
+                judge_scanned(&p, &file, &name, release),
+                verdict,
+                "{tag}: {release}"
+            );
+        }
+        // A resolution that was read is compared as ever.
+        let name = "[GroupA] Jujutsu Kaisen - S03E03 [BD 480p].mkv";
+        let mut file = scanned(name, &[]);
+        file.resolution = Resolution::R480p;
+        assert_eq!(judge_scanned(&p, &file, name, CR), better);
+    }
+
+    #[test]
     fn a_file_known_to_be_web_still_takes_a_better_score() {
         let mut p = policy(bd1080());
         p.format_cutoff_score = 1000;
@@ -1608,6 +1675,7 @@ mod tests {
         }
         qualities.push(cls(Source::BluRay, Resolution::R1080p, true, false));
         qualities.push(cls(Source::BluRay, Resolution::R1080p, false, true));
+        qualities.push(cls(Source::BluRay, Resolution::Unknown, false, false));
 
         let mut settings = Vec::new();
         for cutoff in &qualities {
